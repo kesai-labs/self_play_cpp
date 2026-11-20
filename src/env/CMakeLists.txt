@@ -1,0 +1,12 @@
+# env: everything between the simulator (sim/) and the trainer. See README.md for the map to the reference files.
+spc_add_library(spc_env
+    SOURCES
+        cpu_topology.cpp
+        drive_worker.cpp
+        env_config.cpp
+        env_metrics.cpp
+        env_pool.cpp
+        float16.cpp
+        numpy_rng.cpp
+        seed_chain.cpp
+    LIBS spc_base spc_sim)

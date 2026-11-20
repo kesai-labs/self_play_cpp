@@ -1,0 +1,84 @@
+# sim: the reference simulator behind a C API
+
+The driving simulator of the reference trainer (PufferDrive, package `opengigaflow`, commit in `REFERENCE_COMMIT`),
+compiled as one C translation unit, plus the port of the reference's C binding layer. C++ code reaches the simulator
+only through `sim_api.h`; it never duplicates a simulator constant.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `drive/*.h` | Verbatim copies of `opengigaflow/ocean/drive/{drive,map_data,idm,pdm,constants,datatypes,rng,error}.h`. Never edit them; `tools/check_sim_drift.sh` (also the CTest test `sim_drift_check`) fails on any byte difference. |
+| `REFERENCE_COMMIT` | Commit, source directory and file list of the copies. |
+| `sim_env_config.h` | `SimEnvConfig`: every key of the YAML `env:` section, in YAML order, with the YAML default (C++ only) and a comment. Rules for the reflection-based config system are in the header. |
+| `sim_api.h` | The C API (opaque `SimVecEnv`, layout, action tables, validation, partition, map cache, logs). |
+| `sim.c` | The translation unit: includes `drive/drive.h` once and implements `sim_api.h`. |
+| `CMakeLists.txt` | `spc_sim_c` (the archive, gcc 15) and `spc_sim` (what consumers link; see "Linking"). |
+
+## Mapping to the reference
+
+| `sim_api.h` | Reference |
+|---|---|
+| `sim_validate_env_config` | `drive.py` `Drive.__init__` checks (drive.py:156-447), `binding.c` `my_shared` (binding.c:253-268) and `my_init` (binding.c:483-681) checks, in that order |
+| `sim_scripted_pedestrian_slots` | `drive.py` `_scripted_pedestrian_slots` (drive.py:637-640), Python `round(x, 6)` reproduced with correctly rounded printf/strtod |
+| `sim_observation_layout` | `drive.py` `num_obs` (drive.py:377-400) and `compute_effective_road_obs_count`; cross-checked against `drive.h` `compute_observation_size` on every call |
+| `sim_discrete_action_table` | `ocean/torch.py` `action_table` (torch.py:270-283), float32 |
+| `sim_partition_plan` | `binding.c` `my_shared` (binding.c:206-397) with `eval_mode` 0 |
+| `sim_vec_env_create` | `env_binding.h` `env_init` + `vectorize` (env_binding.h:17-162), `binding.c` `my_init` with the kwargs of `drive.py` `_env_init_kwargs` (drive.py:523-635) |
+| `sim_vec_env_reset` / `_step` / `_destroy` | `env_binding.h` `vec_reset` (with `my_reseed`), `vec_step`, `vec_close` |
+| `sim_vec_env_log`, `sim_log_key_name` | `env_binding.h` `vec_log` (env_binding.h:268-312) and `binding.c` `my_log` (binding.c:741-789); values are the float32 values handed to Python, keys in dict insertion order |
+| `sim_map_cache_preload` / `_release` | `binding.c` `map_cache_preload_py` / `map_cache_release_py` (binding.c:399-481) |
+
+`drive.py`'s stateful parts (the numpy RNG, `reset`, `step` with resampling) are in `src/env/drive_worker.cpp`.
+
+Drive constructor keys that the YAML does not set keep their training values in `sim.c` (`SIM_TRAINING_EVAL_MODE`,
+`SIM_CONDITIONING_ACCEL_SCALE`, `SIM_COSIM_*`, `SIM_USE_EXACT_EPISODE_SEED`): eval mode, co-simulation, replay
+capture and the eval batching are not ported.
+
+## Invariants
+
+- **Floating point:** `sim.c` is compiled by `/usr/bin/gcc-15` with `-O3 -fwrapv -ffp-contract=off` and no `-march`
+  in every preset (the reference's flags from `setup.py`). Without `-ffp-contract=off` trajectories stop being
+  bit-identical. No `-flto`: g++ 16 does the final link and cannot read GCC 15 LTO bytecode; with contraction off and
+  no fast-math, inlining cannot change results. Values cross the API as the reference converts them: config doubles
+  become float exactly where `my_init` casts (`(float) unpack(...)`), derived values (`int(n * (1 - dropout))`, the
+  `max_speed_mps` default, ...) are computed in double first, as Python does.
+- **Threads:** `drive/map_data.h` keeps a process-global map cache. Every function that can touch it takes one
+  internal mutex (`g_sim_map_cache_mutex`): `sim_map_cache_*`, `sim_partition_plan`, `sim_vec_env_create`,
+  `sim_vec_env_destroy`. Reset, step and log take no lock and may run concurrently on different `SimVecEnv`s;
+  shared geometry is read-only after creation (TSan-clean in `tests/env/test_env_pool.cpp` and the trace tests).
+  In the reference every worker process had its own cache copy; here all threads share one. The geometry is built
+  deterministically, so who builds it first does not change results.
+- **Buffers** (`SimAgentBuffers`, caller-owned, one row per agent): observations float32 `[rows][row_float_count]`,
+  actions float32 `[rows][2]`, rewards float32, terminals/truncations/masks uint8. Sub-env `i` owns rows
+  `[agent_offsets[i], agent_offsets[i+1])`.
+- **Seeds** given to the simulator must be below 2^63 (the binding's non-negative int64 rule).
+- **Defaults** of `SimEnvConfig` exist only in C++ (`SIM_DEFAULT`); C code always receives a filled struct.
+  Enum values equal the simulator's `#define`s (`_Static_assert`s at the top of `sim.c`).
+
+## Linking
+
+Consumers link `spc_sim`, an interface target that names the `spc_sim_c` archive by path. Linking the C target
+directly makes CMake add the C compiler's implicit link directory (`/usr/lib/gcc/x86_64-linux-gnu/15`) to g++ 16
+links, and the linker then picks GCC 15's `libstdc++.a` (undefined `std::__cow_string` symbols). Setting
+`CMAKE_C_IMPLICIT_LINK_DIRECTORIES` to empty in the top-level `CMakeLists.txt` (as it does for CUDA) would make the
+wrapper unnecessary.
+
+## Tests
+
+- `tests/sim/`: the 16 reference C tests (`tests/drive/*.c` of the reference, compiled unchanged against `sim/drive`
+  through a build-tree include directory, run from the reference root), `test_sim_api.cpp` (SimEnvConfig vs the YAML
+  via reflection, enum naming, layout, action tables, validation, partition, map cache, map-load failures),
+  `sim_drift_check`.
+- Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`).
+- Under the asan preset the reference C tests run with `tests/sim/ubsan_reference_suppressions.txt`: one known
+  out-of-bounds read in the reference's `roll_goals` (`list_goal_lane[current_goal_idx - 1]` with index -1, rolling
+  goals with route source) is suppressed; every other UBSan finding stays fatal.
+
+## Known limitations
+
+- Eval mode, co-simulation setters, replay capture, `vec_get*`, `vec_per_episode_log` are not ported (training only).
+- Replay simulation mode is ported (partition probing, sub-env creation) but not covered by a parity trace; the
+  reference loops forever when no map has controllable agents, `sim_partition_plan` gives up after 100000 empty
+  draws instead; and where the reference lets the last sub-env write past its rows (its row count capped at
+  num_agents), `sim_vec_env_create` fails with a message.

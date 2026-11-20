@@ -1,0 +1,254 @@
+#include "config/trainer_config.hpp"
+
+#include "config/yaml_subset.hpp"
+
+#include <array>
+#include <fstream>
+#include <sstream>
+
+namespace spc {
+
+namespace {
+
+// Top-level entries of the reference's config files that belong to the Python tooling.
+constexpr std::array<std::string_view, 3> IGNORED_YAML_KEYS = {"eval", "git", "no_model_upload"};
+
+std::string join_lines(const std::vector<std::string> &lines, std::string_view separator) {
+    std::string joined;
+    for (const std::string &line : lines) {
+        if (!joined.empty()) joined += separator;
+        joined += line;
+    }
+    return joined;
+}
+
+void require(std::vector<std::string> &violations, bool condition, std::string message) {
+    if (!condition) violations.push_back(std::move(message));
+}
+
+// Port of the train/vec part of _validate_cross_field_constraints in config_schema.py (training context).
+void collect_cross_field_violations(const TrainerConfig &config, std::vector<std::string> &violations) {
+    const TrainConfig &train = config.train;
+    const VecConfig &vec = config.vec;
+
+    require(violations, !(train.batch_size.is_auto && train.bptt_horizon.is_auto),
+            "train: batch_size and bptt_horizon cannot both be 'auto'");
+    require(violations, train.batch_size.is_auto || train.batch_size.value > 0,
+            "train.batch_size: must be a positive integer");
+    require(violations, train.bptt_horizon.is_auto || train.bptt_horizon.value > 0,
+            "train.bptt_horizon: must be a positive integer");
+    require(violations, vec.num_workers.is_auto || vec.num_workers.value > 0,
+            "vec.num_workers: must be a positive integer");
+    require(violations, vec.batch_size.is_auto || vec.batch_size.value > 0,
+            "vec.batch_size: must be a positive integer");
+    constexpr int64_t MAX_C_SEED = 0x7FFFFFFF;
+    require(violations, !vec.seed || *vec.seed <= MAX_C_SEED,
+            std::format("vec.seed: must not exceed the C RNG maximum {}", MAX_C_SEED));
+    if (!violations.empty()) return;  // the rules below divide by these values
+
+    require(violations,
+            train.minibatch_size <= train.max_minibatch_size || train.minibatch_size % train.max_minibatch_size == 0,
+            "train.minibatch_size: must be divisible by train.max_minibatch_size when it exceeds that value");
+    require(violations, train.batch_size.is_auto || train.batch_size.value >= train.minibatch_size,
+            "train.batch_size: must be at least train.minibatch_size");
+
+    int64_t effective_minibatch_size = std::min(train.minibatch_size, train.max_minibatch_size);
+    int64_t total_agents = (int64_t) vec.num_envs * config.env.num_agents;
+    if (train.adv_filter_fixed_minibatch_count) {
+        const char *path = "train.adv_filter_fixed_minibatch_count";
+        require(violations, train.adv_filter_enabled, std::format("{}: requires train.adv_filter_enabled", path));
+        require(violations, train.adv_filter_leak_fraction <= 0.0,
+                std::format("{}: cannot be combined with train.adv_filter_leak_fraction", path));
+        require(violations, !train.min_batch_size, std::format("{}: cannot be combined with train.min_batch_size", path));
+        if (!train.bptt_horizon.is_auto || !train.batch_size.is_auto) {
+            int64_t resolved_batch_size =
+                train.batch_size.is_auto ? total_agents * train.bptt_horizon.value : train.batch_size.value;
+            int64_t fixed_transition_count = (int64_t) *train.adv_filter_fixed_minibatch_count * train.minibatch_size;
+            require(violations, fixed_transition_count <= resolved_batch_size,
+                    std::format("{}: {} transitions exceed the batch_size ({})", path, fixed_transition_count,
+                                resolved_batch_size));
+        }
+    }
+    if (!train.bptt_horizon.is_auto) {
+        int horizon = train.bptt_horizon.value;
+        require(violations, effective_minibatch_size % horizon == 0,
+                "train.minibatch_size: the effective minibatch size must be divisible by train.bptt_horizon");
+        if (train.batch_size.is_auto) {
+            int64_t derived_batch_size = total_agents * horizon;
+            require(violations, derived_batch_size >= train.minibatch_size,
+                    std::format("train.batch_size: the derived batch_size ({}) must be at least train.minibatch_size ({})",
+                                derived_batch_size, train.minibatch_size));
+        } else {
+            int64_t segments = train.batch_size.value / horizon;
+            require(violations, total_agents <= segments,
+                    std::format("train.batch_size: total agents ({}) must be <= segments ({}) (batch_size {} // "
+                                "bptt_horizon {})",
+                                total_agents, segments, train.batch_size.value, horizon));
+        }
+    } else {
+        require(violations, train.batch_size.value >= total_agents,
+                std::format("train.batch_size: batch_size {} must be at least total agents {} to automatically "
+                            "derive bptt_horizon",
+                            train.batch_size.value, total_agents));
+        if (train.batch_size.value >= total_agents) {
+            int64_t horizon = train.batch_size.value / total_agents;
+            require(violations, effective_minibatch_size % horizon == 0,
+                    std::format("train.minibatch_size: the effective minibatch size ({}) must be divisible by the "
+                                "auto-computed bptt_horizon ({})",
+                                effective_minibatch_size, horizon));
+        }
+    }
+    require(violations, !train.render_num_maps || *train.render_num_maps <= config.env.num_maps,
+            "train.render_num_maps: must not exceed env.num_maps");
+}
+
+// What the reference can be configured to do but this trainer does not implement. Each line names the key, so a
+// user sees exactly which setting to change instead of getting silently different behaviour.
+void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::string> &violations) {
+    const PolicyConfig &policy = config.policy;
+    const TrainConfig &train = config.train;
+    const char *suffix = " (the only value this C++ trainer implements)";
+    auto supported = [&](bool condition, std::string_view key, std::string_view required_value) {
+        require(violations, condition, std::format("{}: must be {}{}", key, required_value, suffix));
+    };
+    supported(policy.encoder_activation == Activation::relu, "policy.encoder_activation", "relu");
+    supported(policy.encoder_layer_norm, "policy.encoder_layer_norm", "true");
+    supported(policy.backbone_activation == Activation::gelu, "policy.backbone_activation", "gelu");
+    supported(!policy.backbone_layer_norm, "policy.backbone_layer_norm", "false");
+    supported(policy.backbone_num_layers >= 1, "policy.backbone_num_layers", "at least 1");
+    supported(policy.actor_num_layers == 1, "policy.actor_num_layers", "1");
+    supported(policy.critic_num_layers == 1, "policy.critic_num_layers", "1");
+    supported(!policy.actor_head_layer_norm, "policy.actor_head_layer_norm", "false");
+    supported(!policy.critic_head_layer_norm, "policy.critic_head_layer_norm", "false");
+    supported(policy.fp32_heads, "policy.fp32_heads", "true");
+    supported(policy.fused_slot_encoder, "policy.fused_slot_encoder", "true");
+    supported(policy.action_type == ActionType::discrete, "policy.action_type", "discrete");
+    for (auto [key, width] : {std::pair{"policy.partner_input_size", policy.partner_input_size},
+                              std::pair{"policy.lane_input_size", policy.lane_input_size},
+                              std::pair{"policy.boundary_input_size", policy.boundary_input_size},
+                              std::pair{"policy.traffic_control_input_size", policy.traffic_control_input_size}}) {
+        require(violations, width == 64 || width == 128 || width == 256,
+                std::format("{}: the fused slot encoder supports the widths 64, 128 and 256, got {}", key, width));
+    }
+    supported(train.precision == Precision::bfloat16, "train.precision", "bfloat16");
+    supported(!train.tf32, "train.tf32", "false");
+    supported(train.rollout_dtype == RolloutDtype::float16, "train.rollout_dtype", "float16");
+    supported(train.device == "cuda", "train.device", "cuda");
+    supported(!train.min_batch_size, "train.min_batch_size", "null");
+    supported(train.adv_filter_leak_fraction == 0.0, "train.adv_filter_leak_fraction", "0");
+    supported(!train.render, "train.render", "false");
+    supported(config.vec.num_workers.is_auto || config.vec.num_workers.value == config.vec.num_envs, "vec.num_workers",
+              "auto or equal to vec.num_envs");
+    supported(config.vec.backend == VectorBackend::Multiprocessing, "vec.backend", "Multiprocessing");
+    // The reference lets batch_size exceed one pass over the agents (several segments per agent and epoch).
+    if (!train.batch_size.is_auto && !train.bptt_horizon.is_auto) {
+        int64_t one_pass = (int64_t) config.vec.num_envs * config.env.num_agents * train.bptt_horizon.value;
+        supported(train.batch_size.value == one_pass, "train.batch_size",
+                  "auto or vec.num_envs * env.num_agents * train.bptt_horizon");
+    }
+    supported(!config.wandb, "wandb", "false; upload the TensorBoard files with `wandb sync` instead");
+}
+
+}  // namespace
+
+ConfigResult config_load_yaml_text(TrainerConfig &config, std::string_view text, std::string_view source_name) {
+    auto entries = cfg::parse_yaml_subset(text, IGNORED_YAML_KEYS);
+    if (!entries) return std::unexpected(std::format("{}: {}", source_name, entries.error()));
+    for (const cfg::YamlEntry &entry : *entries) {
+        cfg::SetResult result = cfg::set_by_path(config, entry.path, entry.value_text);
+        if (result.status == cfg::SetStatus::unknown_key) {
+            return std::unexpected(
+                std::format("{}: line {}: unknown setting '{}'", source_name, entry.line_number, entry.path));
+        }
+        if (result.status == cfg::SetStatus::bad_value) {
+            return std::unexpected(
+                std::format("{}: line {}: {}: {}", source_name, entry.line_number, entry.path, result.message));
+        }
+    }
+    return {};
+}
+
+ConfigResult config_load_yaml_file(TrainerConfig &config, const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return std::unexpected(std::format("cannot open config file '{}'", path));
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return config_load_yaml_text(config, buffer.str(), path);
+}
+
+ConfigResult config_apply_override(TrainerConfig &config, std::string_view assignment) {
+    size_t equals = assignment.find('=');
+    if (equals == std::string_view::npos || equals == 0) {
+        return std::unexpected(std::format("override '{}' is not of the form section.key=value", assignment));
+    }
+    std::string_view path = assignment.substr(0, equals);
+    std::string_view value_text = assignment.substr(equals + 1);
+    cfg::SetResult result = cfg::set_by_path(config, path, value_text);
+    if (result.status == cfg::SetStatus::unknown_key) {
+        return std::unexpected(std::format("override '{}': unknown setting '{}'", assignment, path));
+    }
+    if (result.status == cfg::SetStatus::bad_value) {
+        return std::unexpected(std::format("override '{}': {}", assignment, result.message));
+    }
+    return {};
+}
+
+ConfigResult config_validate(const TrainerConfig &config) {
+    std::vector<std::string> violations;
+    cfg::collect_constraint_violations(config, "", violations);
+    if (violations.empty()) collect_cross_field_violations(config, violations);
+    collect_unsupported_settings(config, violations);
+    if (violations.empty()) return {};
+    return std::unexpected("invalid configuration:\n  " + join_lines(violations, "\n  "));
+}
+
+std::string config_to_yaml(const TrainerConfig &config, bool include_runtime) {
+    std::vector<cfg::KeyValue> key_values;
+    cfg::collect_key_values(config, "", key_values);
+    std::string yaml;
+    std::string open_section;
+    for (const cfg::KeyValue &key_value : key_values) {
+        size_t dot = key_value.path.find('.');
+        if (dot == std::string::npos) {
+            yaml += std::format("{}: {}\n", key_value.path, key_value.value_text);
+            open_section.clear();
+            continue;
+        }
+        std::string section = key_value.path.substr(0, dot);
+        if (section == "runtime" && !include_runtime) continue;
+        if (section != open_section) {
+            yaml += std::format("{}:\n", section);
+            open_section = section;
+        }
+        yaml += std::format("  {}: {}\n", key_value.path.substr(dot + 1), key_value.value_text);
+    }
+    return yaml;
+}
+
+ResolvedSizes config_resolve_sizes(const TrainerConfig &config, int world_size) {
+    const TrainConfig &train = config.train;
+    ResolvedSizes sizes{};
+    sizes.worker_count = config.vec.num_envs;
+    sizes.workers_per_batch =
+        config.vec.batch_size.is_auto ? std::max(config.vec.num_envs / 2, 1) : config.vec.batch_size.value;
+    sizes.agents_per_worker = config.env.num_agents;
+    sizes.total_agents = (int64_t) sizes.worker_count * sizes.agents_per_worker;
+    if (train.batch_size.is_auto) {
+        sizes.horizon = train.bptt_horizon.value;
+        sizes.batch_size = sizes.total_agents * sizes.horizon;
+    } else if (train.bptt_horizon.is_auto) {
+        sizes.batch_size = train.batch_size.value;
+        sizes.horizon = (int) (sizes.batch_size / sizes.total_agents);
+    } else {
+        sizes.batch_size = train.batch_size.value;
+        sizes.horizon = train.bptt_horizon.value;
+    }
+    sizes.minibatch_size = std::min(train.minibatch_size, train.max_minibatch_size);
+    sizes.accumulate_minibatches = (int) std::max<int64_t>(1, train.minibatch_size / train.max_minibatch_size);
+    sizes.optimizer_batch_size = sizes.minibatch_size * sizes.accumulate_minibatches;
+    sizes.rank_total_timesteps = train.total_timesteps / world_size;
+    sizes.schedule_epochs = sizes.rank_total_timesteps / sizes.batch_size;
+    return sizes;
+}
+
+}  // namespace spc

@@ -1,0 +1,321 @@
+// env_pool.cpp: the batch protocol and its fixed order, reset draining (test_vector_driver.py), independence from
+// thread timing, the float16 transport (test_float16_transport_delivers_the_rounded_env_observations), pinning
+// (test_pinned_workers_run_on_their_planned_cpu), the observation buffer, and fail-fast on failing workers.
+#include "env/cpu_topology.hpp"
+#include "env/env_pool.hpp"
+#include "env/float16.hpp"
+#include "tests/env/crc32.hpp"
+#include "tests/harness/test_harness.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <stdfloat>
+#include <unistd.h>
+
+namespace {
+
+std::string carla_dir() {
+    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla";
+}
+
+SimEnvConfig small_config() {
+    SimEnvConfig config{};
+    std::snprintf(config.map_dir, sizeof config.map_dir, "%s", carla_dir().c_str());
+    config.num_maps = 8;
+    config.num_agents = 12;
+    config.max_agents_per_env = 6;
+    config.scenario_length = 30;
+    config.init_step_min_horizon = 10;
+    return config;
+}
+
+spc::EnvPoolConfig pool_config(int worker_count, int workers_per_batch, bool float16) {
+    spc::EnvPoolConfig config;
+    config.worker_count = worker_count;
+    config.workers_per_batch = workers_per_batch;
+    config.seed = 42;
+    config.observations_float16 = float16;
+    return config;
+}
+
+// Deterministic actions in [-1, 1] for one batch.
+void fill_actions(std::vector<float> &actions, int step, int row_count) {
+    actions.resize(static_cast<size_t>(row_count) * 2);
+    for (size_t idx = 0; idx < actions.size(); ++idx) {
+        actions[idx] = static_cast<float>(static_cast<int>((idx * 31 + static_cast<size_t>(step) * 17) % 41) - 20) / 20.0f;
+    }
+}
+
+// Everything one recv shows, as a checksum per stream (observations in the transport dtype).
+struct RecvDigest {
+    int first_row;
+    uint32_t observations, rewards, terminals, truncations, masks;
+    int log_count;
+    bool operator==(const RecvDigest &) const = default;
+};
+
+RecvDigest digest(const spc::EnvBatch &batch, const spc::ObservationLayout &layout) {
+    size_t rows = static_cast<size_t>(batch.agent_row_count);
+    size_t values = rows * static_cast<size_t>(layout.row_float_count);
+    uint32_t observations = batch.observations_float16
+        ? golden::crc32_zlib(batch.observations_float16, values * sizeof(uint16_t))
+        : golden::crc32_zlib(batch.observations_float32, values * sizeof(float));
+    return RecvDigest{batch.first_agent_row, observations, golden::crc32_zlib(batch.rewards, rows * sizeof(float)),
+                      golden::crc32_zlib(batch.terminals, rows), golden::crc32_zlib(batch.truncations, rows),
+                      golden::crc32_zlib(batch.masks, rows), batch.log_count};
+}
+
+std::vector<RecvDigest> run_steps(spc::EnvPool *pool, int recv_count) {
+    std::vector<RecvDigest> digests;
+    std::vector<float> actions;
+    spc::ObservationLayout layout = spc::env_pool_observation_layout(pool);
+    for (int step = 0; step < recv_count; ++step) {
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        digests.push_back(digest(batch, layout));
+        fill_actions(actions, step, batch.agent_row_count);
+        spc::env_pool_send(pool, actions.data());
+    }
+    return digests;
+}
+
+std::string create_error(const SimEnvConfig &env_config, const spc::EnvPoolConfig &config) {
+    try {
+        spc::env_pool_destroy(spc::env_pool_create(env_config, config));
+    } catch (const spc::EnvError &error) {
+        return error.what();
+    }
+    return {};
+}
+
+std::filesystem::path write_map_dir(const char *name, bool with_good_map, bool with_bad_map) {
+    std::filesystem::path directory = std::filesystem::path(SPC_TEST_OUTPUT_DIR) / name;
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    std::ifstream source(carla_dir() + "/opendrive__Town01.bin", std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+    if (with_good_map) std::ofstream(directory / "a_good.bin", std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (with_bad_map) std::ofstream(directory / "b_bad.bin", std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size() / 3));
+    return directory;
+}
+
+}  // namespace
+
+TEST_CASE(recv_returns_the_batches_in_fixed_order) {
+    SimEnvConfig env_config = small_config();
+    spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(6, 2, false));
+    CHECK_EQ(spc::env_pool_agent_count(pool), 72);
+    CHECK_EQ(spc::env_pool_batch_agent_count(pool), 24);
+    spc::env_pool_async_reset(pool, 1);
+    std::vector<float> actions(48, 0.0f);
+    for (int step = 0; step < 7; ++step) {
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        CHECK_EQ(batch.first_agent_row, 24 * (step % 3));
+        CHECK_EQ(batch.agent_row_count, 24);
+        CHECK(batch.observations_float32 != nullptr && batch.observations_float16 == nullptr);
+        spc::env_pool_send(pool, actions.data());
+    }
+    spc::env_pool_destroy(pool);
+}
+
+// test_reset_drains_pending_workers_and_steps_again: a reset right after recv finds half the workers idle and half
+// mid-step; both reset, and the next recv returns batch 0 again.
+TEST_CASE(reset_drains_pending_workers_and_steps_again) {
+    SimEnvConfig env_config = small_config();
+    spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(4, 2, false));
+    spc::env_pool_async_reset(pool, 1);
+    CHECK_EQ(spc::env_pool_recv(pool).first_agent_row, 0);
+    std::vector<float> actions(48, 0.0f);
+    spc::env_pool_send(pool, actions.data());
+    CHECK_EQ(spc::env_pool_recv(pool).first_agent_row, 24);
+    spc::env_pool_async_reset(pool, 2);
+    for (int step = 0; step < 4; ++step) {
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        CHECK_EQ(batch.first_agent_row, 24 * (step % 2));
+        spc::env_pool_send(pool, actions.data());
+    }
+    spc::env_pool_async_reset(pool, std::nullopt);  // reset while a batch is in flight, without reseeding
+    CHECK_EQ(spc::env_pool_recv(pool).first_agent_row, 0);
+    spc::env_pool_destroy(pool);  // with a command in flight
+}
+
+// Results depend only on each worker's command sequence, never on thread timing or how many workers share a CPU.
+TEST_CASE(streams_do_not_depend_on_thread_timing) {
+    SimEnvConfig env_config = small_config();
+    std::vector<RecvDigest> first, second;
+    for (std::vector<RecvDigest> *digests : {&first, &second}) {
+        spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(4, 2, true));
+        spc::env_pool_async_reset(pool, 9);
+        *digests = run_steps(pool, 80);
+        spc::env_pool_async_reset(pool, 10);
+        std::vector<RecvDigest> after_reset = run_steps(pool, 40);
+        digests->insert(digests->end(), after_reset.begin(), after_reset.end());
+        spc::env_pool_destroy(pool);
+    }
+    CHECK(first == second);
+    int logs = 0;
+    for (const RecvDigest &recv : first) logs += recv.log_count;
+    CHECK(logs > 0);  // episodes finished and were logged
+}
+
+TEST_CASE(float16_transport_delivers_the_rounded_float32_observations) {
+    SimEnvConfig env_config = small_config();
+    spc::EnvPool *exact = spc::env_pool_create(env_config, pool_config(2, 1, false));
+    spc::EnvPool *rounded = spc::env_pool_create(env_config, pool_config(2, 1, true));
+    spc::env_pool_async_reset(exact, 3);
+    spc::env_pool_async_reset(rounded, 3);
+    size_t values = static_cast<size_t>(spc::env_pool_batch_agent_count(exact))
+        * static_cast<size_t>(spc::env_pool_observation_layout(exact).row_float_count);
+    std::vector<uint16_t> converted(values);
+    std::vector<float> actions;
+    int differing_from_float32 = 0;
+    for (int step = 0; step < 30; ++step) {
+        spc::EnvBatch exact_batch = spc::env_pool_recv(exact);
+        spc::EnvBatch rounded_batch = spc::env_pool_recv(rounded);
+        REQUIRE(rounded_batch.observations_float16 != nullptr && rounded_batch.observations_float32 == nullptr);
+        spc::convert_float32_to_float16(exact_batch.observations_float32, converted.data(), values);
+        CHECK(std::equal(converted.begin(), converted.end(), rounded_batch.observations_float16));
+        for (size_t idx = 0; idx < values; ++idx) {
+            float value = exact_batch.observations_float32[idx];
+            differing_from_float32 += static_cast<float>(static_cast<std::float16_t>(value)) != value ? 1 : 0;
+        }
+        CHECK(std::equal(exact_batch.rewards, exact_batch.rewards + exact_batch.agent_row_count, rounded_batch.rewards));
+        fill_actions(actions, step, exact_batch.agent_row_count);
+        spc::env_pool_send(exact, actions.data());
+        spc::env_pool_send(rounded, actions.data());
+    }
+    CHECK(differing_from_float32 > 0);  // the transport really rounds
+    spc::env_pool_destroy(exact);
+    spc::env_pool_destroy(rounded);
+}
+
+TEST_CASE(observation_buffer_covers_every_agent_and_is_page_aligned) {
+    SimEnvConfig env_config = small_config();
+    for (bool float16 : {false, true}) {
+        spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(4, 2, float16));
+        spc::EnvPoolObservationBuffer buffer = spc::env_pool_observation_buffer(pool);
+        size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        CHECK_EQ(reinterpret_cast<uintptr_t>(buffer.data) % page, uintptr_t{0});
+        CHECK_EQ(buffer.byte_count % page, size_t{0});
+        CHECK(buffer.byte_count >= static_cast<size_t>(spc::env_pool_agent_count(pool)) * 824 * (float16 ? 2 : 4));
+        spc::env_pool_async_reset(pool, 1);
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        const void *first_rows = float16 ? static_cast<const void *>(batch.observations_float16)
+                                         : static_cast<const void *>(batch.observations_float32);
+        CHECK(first_rows == buffer.data);
+        spc::env_pool_destroy(pool);
+    }
+}
+
+// test_pinned_workers_run_on_their_planned_cpu
+TEST_CASE(pinned_workers_run_on_their_planned_cpu) {
+    SimEnvConfig env_config = small_config();
+    spc::EnvPoolConfig config = pool_config(2, 2, false);
+    config.pin_workers = true;
+    std::vector<int> process_cpus = spc::current_thread_affinity();
+    spc::EnvPool *pool = spc::env_pool_create(env_config, config);
+    const std::vector<int> &worker_cpus = spc::env_pool_worker_cpus(pool);
+    REQUIRE(worker_cpus.size() == size_t{2});
+    for (size_t worker = 0; worker < 2; ++worker) {
+        CHECK(std::find(process_cpus.begin(), process_cpus.end(), worker_cpus[worker]) != process_cpus.end());
+        CHECK_EQ(spc::env_pool_worker_affinities(pool)[worker], std::vector<int>{worker_cpus[worker]});
+    }
+    const std::vector<spc::CacheDomainShare> &shares = spc::env_pool_worker_shares(pool);
+    REQUIRE(shares.size() == size_t{2});
+    double lowest = std::min(shares[0].start, shares[1].start), highest = std::max(shares[0].end, shares[1].end);
+    CHECK_EQ(lowest, 0.0);
+    CHECK_EQ(highest, 1.0);
+    const std::vector<int> &driver_cpus = spc::env_pool_driver_cpus(pool);
+    spc::env_pool_bind_driver_thread(pool);
+    CHECK_EQ(spc::current_thread_affinity(), driver_cpus.empty() ? process_cpus : driver_cpus);
+    for (int cpu : worker_cpus) CHECK(std::find(driver_cpus.begin(), driver_cpus.end(), cpu) == driver_cpus.end());
+    spc::env_pool_release_driver_thread(pool);
+    CHECK_EQ(spc::current_thread_affinity(), process_cpus);
+    spc::env_pool_destroy(pool);
+}
+
+TEST_CASE(drained_metrics_are_the_received_logs) {
+    SimEnvConfig env_config = small_config();
+    spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(2, 1, false));
+    spc::env_pool_async_reset(pool, 5);
+    spc::EnvMetricSums expected;
+    std::vector<float> actions;
+    for (int step = 0; step < 120; ++step) {
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        for (int log_idx = 0; log_idx < batch.log_count; ++log_idx) spc::env_metric_sums_accumulate(expected, batch.logs[log_idx]);
+        fill_actions(actions, step, batch.agent_row_count);
+        spc::env_pool_send(pool, actions.data());
+    }
+    spc::EnvMetricSums drained;
+    spc::env_pool_drain_metrics(pool, &drained);
+    CHECK(expected.present[0]);
+    CHECK_EQ(drained.value_sum, expected.value_sum);
+    CHECK_EQ(drained.weight_sum, expected.weight_sum);
+    spc::EnvMetricSums empty;
+    spc::env_pool_drain_metrics(pool, &empty);
+    CHECK(spc::finalize_env_metrics(empty).empty());
+    spc::env_pool_destroy(pool);
+}
+
+TEST_CASE(invalid_configs_fail_before_any_worker_starts) {
+    SimEnvConfig env_config = small_config();
+    env_config.num_maps = 7;
+    CHECK(create_error(env_config, pool_config(2, 1, false)).find("allow_map_subset") != std::string::npos);
+    env_config = small_config();
+    env_config.dt = -1.0;
+    CHECK(create_error(env_config, pool_config(2, 1, false)).find("env.dt") != std::string::npos);
+}
+
+// A worker that cannot create its sub-environments fails pool creation with its index and reason.
+TEST_CASE(a_worker_failing_at_creation_fails_the_pool) {
+    std::filesystem::path directory = write_map_dir("bad_map_only", false, true);
+    SimEnvConfig env_config = small_config();
+    std::snprintf(env_config.map_dir, sizeof env_config.map_dir, "%s", directory.c_str());
+    env_config.num_maps = 1;
+    env_config.preload_map_cache = false;
+    std::string error = create_error(env_config, pool_config(3, 1, false));
+    CHECK(error.find("env worker 0 failed") != std::string::npos);
+    CHECK(error.find("b_bad.bin") != std::string::npos);
+    env_config.preload_map_cache = true;  // the preload meets the bad map first
+    CHECK(create_error(env_config, pool_config(3, 1, false)).find("map_cache_preload failed") != std::string::npos);
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}
+
+// A worker that fails while recreating its scenarios (resample onto a corrupt map) makes recv throw instead of
+// hanging, and the pool can still be destroyed.
+TEST_CASE(a_worker_failing_mid_run_fails_recv) {
+    std::filesystem::path directory = write_map_dir("good_and_bad_maps", true, true);
+    SimEnvConfig env_config = small_config();
+    std::snprintf(env_config.map_dir, sizeof env_config.map_dir, "%s", directory.c_str());
+    env_config.num_maps = 2;
+    env_config.num_agents = 2;
+    env_config.min_agents_per_env = 2;
+    env_config.max_agents_per_env = 2;  // one sub-env per worker: each (re)sample picks one of the two maps
+    env_config.preload_map_cache = false;
+    env_config.resample_frequency = 2;
+    bool saw_mid_run_failure = false;
+    for (uint64_t seed = 0; seed < 32 && !saw_mid_run_failure; ++seed) {
+        spc::EnvPoolConfig config = pool_config(1, 1, false);
+        config.seed = seed;
+        spc::EnvPool *pool = nullptr;
+        try {
+            pool = spc::env_pool_create(env_config, config);
+        } catch (const spc::EnvError &) {
+            continue;  // this seed already picked the corrupt map at creation
+        }
+        spc::env_pool_async_reset(pool, seed);
+        std::vector<float> actions(4, 0.0f);
+        try {
+            for (int step = 0; step < 60; ++step) {
+                spc::env_pool_recv(pool);
+                spc::env_pool_send(pool, actions.data());
+            }
+        } catch (const spc::EnvError &error) {
+            saw_mid_run_failure = true;
+            CHECK(std::string(error.what()).find("env worker 0 failed") != std::string::npos);
+        }
+        spc::env_pool_destroy(pool);
+    }
+    CHECK(saw_mid_run_failure);
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}

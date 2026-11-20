@@ -1,0 +1,12 @@
+# The files in sim/drive/ are verbatim copies of the reference simulator at this commit.
+# tools/check_sim_drift.sh compares them byte for byte; never edit them by hand.
+commit c36636c52c46595833fe54023c3a683fad2ba019
+source_dir opengigaflow/ocean/drive
+file constants.h
+file datatypes.h
+file drive.h
+file error.h
+file idm.h
+file map_data.h
+file pdm.h
+file rng.h

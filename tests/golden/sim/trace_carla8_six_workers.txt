@@ -1,0 +1,318 @@
+# reference trace: tools/export_sim_goldens.py trace, case carla8_six_workers
+case carla8_six_workers
+labels cpu
+env map_dir str opengigaflow/resources/carla
+env num_maps int 8
+env num_agents int 16
+env scenario_length int 40
+env init_step_min_horizon int 20
+env max_agents_per_env int 8
+vec workers 6 batch 2 seed 99 transport float32 pin 0
+action_seed 1800507518
+reset 1
+recv 0 rows 0 32 obs ca173397 rew c2a8fa9d term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 1 rows 32 32 obs a0a253b1 rew c2a8fa9d term 190a55ad trunc 190a55ad mask 98fc3bfa infos 0 00000000
+recv 2 rows 64 32 obs c8c28d5e rew c2a8fa9d term 190a55ad trunc 190a55ad mask 95bc7bba infos 0 00000000
+recv 3 rows 0 32 obs 83410ee8 rew 0429391d term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 4 rows 32 32 obs ce91e263 rew 826cac0e term 190a55ad trunc 190a55ad mask 98fc3bfa infos 0 00000000
+recv 5 rows 64 32 obs ae0ff3ea rew 0e82d4db term 190a55ad trunc 190a55ad mask 95bc7bba infos 0 00000000
+recv 6 rows 0 32 obs ca14d545 rew 516f770d term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 7 rows 32 32 obs 83bea1a7 rew edc8e34f term 190a55ad trunc 190a55ad mask 98fc3bfa infos 0 00000000
+recv 8 rows 64 32 obs 8ad68a37 rew ca906177 term 190a55ad trunc 190a55ad mask 95bc7bba infos 0 00000000
+recv 9 rows 0 32 obs ead90995 rew d63458cc term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 10 rows 32 32 obs 72d614d9 rew 0819d39c term 190a55ad trunc 190a55ad mask 98fc3bfa infos 0 00000000
+recv 11 rows 64 32 obs ab313f19 rew 47d79bfa term 190a55ad trunc 190a55ad mask 95bc7bba infos 0 00000000
+recv 12 rows 0 32 obs 2b326f36 rew 59877a23 term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 13 rows 32 32 obs bd0eddae rew 1b18e9ec term 190a55ad trunc 190a55ad mask 98fc3bfa infos 0 00000000
+recv 14 rows 64 32 obs 58ad7c8f rew 840aedbe term 82af19c2 trunc 190a55ad mask 0e1937d5 infos 0 00000000
+recv 15 rows 0 32 obs cdc07f4a rew 4c1ff8f9 term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 16 rows 32 32 obs e9860cb1 rew cb1bf25d term 190a55ad trunc 190a55ad mask 98fc3bfa infos 0 00000000
+recv 17 rows 64 32 obs ba0bafd4 rew da795f04 term 82af19c2 trunc 190a55ad mask 0e1937d5 infos 0 00000000
+recv 18 rows 0 32 obs 399e8727 rew 2649f1dc term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 19 rows 32 32 obs 898000b1 rew 6a3450d7 term 86d0d633 trunc 190a55ad mask 0726b864 infos 0 00000000
+recv 20 rows 64 32 obs 9ff3f3b0 rew 6f906ae5 term 82af19c2 trunc 190a55ad mask 0e1937d5 infos 0 00000000
+recv 21 rows 0 32 obs d02d6822 rew 2e4fc4ce term 190a55ad trunc 190a55ad mask 1b34d0f2 infos 0 00000000
+recv 22 rows 32 32 obs 4005ded1 rew 179bbdfe term 86d0d633 trunc 190a55ad mask 0726b864 infos 0 00000000
+recv 23 rows 64 32 obs fedb1b91 rew 933ce6fd term 73751c68 trunc 190a55ad mask ffc3327f infos 0 00000000
+recv 24 rows 0 32 obs 31bfcf66 rew 8e5083cc term 5b460fb6 trunc 190a55ad mask c6a20977 infos 0 00000000
+recv 25 rows 32 32 obs 80e23bd8 rew b19cfea3 term 86d0d633 trunc 190a55ad mask 0726b864 infos 0 00000000
+recv 26 rows 64 32 obs e43b0cc5 rew 94d35a08 term e3a8c368 trunc 190a55ad mask 7865f93c infos 0 00000000
+recv 27 rows 0 32 obs d0985ef5 rew ec87b7f5 term 2ad3845a trunc 190a55ad mask b737829b infos 0 00000000
+recv 28 rows 32 32 obs ae86c999 rew a16ad997 term 86d0d633 trunc 190a55ad mask 0726b864 infos 0 00000000
+recv 29 rows 64 32 obs 109f6b9c rew 3df51a3e term 3e3e1aed trunc 190a55ad mask 7865f93c infos 0 00000000
+recv 30 rows 0 32 obs 8b976b03 rew 18fcb873 term f6a7333f trunc 190a55ad mask 6b4335fe infos 0 00000000
+recv 31 rows 32 32 obs 8e08a8c7 rew 9b0abe95 term 59b7a122 trunc ba5371e5 mask d5d28991 infos 1 9b368d1f
+recv 32 rows 64 32 obs e5f8b95a rew f572b235 term 3dc28157 trunc 190a55ad mask 7b996286 infos 0 00000000
+recv 33 rows 0 32 obs 9f9bae12 rew ae9478c1 term f712ce22 trunc 190a55ad mask 6af6c8e3 infos 0 00000000
+recv 34 rows 32 32 obs 4b63bdb5 rew 666aec03 term f77dc38e trunc 190a55ad mask f12d669a infos 0 00000000
+recv 35 rows 64 32 obs a8061f5b rew 27145eee term 3dc28157 trunc 190a55ad mask 7b996286 infos 0 00000000
+recv 36 rows 0 32 obs 86b93e56 rew ec2b0555 term eecd1f9c trunc 7dc5d664 mask 2d91c6d4 infos 1 5b2fb668
+recv 37 rows 32 32 obs 8cc01495 rew 9fb74d2c term 2e126289 trunc 190a55ad mask 5f45f70b infos 0 00000000
+recv 38 rows 64 32 obs df1a2335 rew 5216da52 term a0cd6021 trunc d5a56b48 mask f105c989 infos 1 31356528
+recv 39 rows 0 32 obs 02c2d5be rew 1f6f9636 term 0ec7ccfb trunc 2beebd83 mask 9fa1f84b infos 1 3993aab7
+recv 40 rows 32 32 obs 18408f21 rew 3145fa1d term af3707ae trunc 190a55ad mask de60922c infos 0 00000000
+recv 41 rows 64 32 obs 19ba0617 rew e28771a4 term 18f6cd99 trunc 190a55ad mask 5ead2e48 infos 0 00000000
+recv 42 rows 0 32 obs e8c26da1 rew 5b6651a3 term 5e8c3d5a trunc 190a55ad mask 0b321bd1 infos 0 00000000
+recv 43 rows 32 32 obs 26497c6c rew 775e9860 term af3707ae trunc 190a55ad mask de60922c infos 0 00000000
+recv 44 rows 64 32 obs f4104cb6 rew c43b57b3 term b3cba776 trunc 62f979a5 mask 2e94ff44 infos 2 e12a10b8
+recv 45 rows 0 32 obs b523b578 rew dd7c953e term 47970c1b trunc 7716547a mask 652e1a06 infos 1 987855e5
+recv 46 rows 32 32 obs 4126ea64 rew 8c35d826 term af3707ae trunc 190a55ad mask de60922c infos 0 00000000
+recv 47 rows 64 32 obs bef8b332 rew f79a96f9 term 2e5c192d trunc 190a55ad mask b3859ea2 infos 0 00000000
+recv 48 rows 0 32 obs e7c5fe4e rew f52583d2 term 5e8c3d5a trunc 190a55ad mask 0b321bd1 infos 0 00000000
+recv 49 rows 32 32 obs f43d3cc3 rew cb73c1fb term af3707ae trunc 190a55ad mask de60922c infos 0 00000000
+recv 50 rows 64 32 obs f5390640 rew 9f24831f term 2e5c192d trunc 190a55ad mask b3859ea2 infos 0 00000000
+recv 51 rows 0 32 obs 09538157 rew 36ddca3a term 5e8c3d5a trunc 190a55ad mask 0b321bd1 infos 0 00000000
+recv 52 rows 32 32 obs 5eaad0a6 rew 985a205b term 28a29a62 trunc 4e002727 mask 3d980d8d infos 1 a2ba7b64
+recv 53 rows 64 32 obs b7aa102d rew d31ec5b6 term 2e5c192d trunc 190a55ad mask b3859ea2 infos 0 00000000
+recv 54 rows 0 32 obs 76a9bbf7 rew 2bce18a1 term e777e6b2 trunc d5a56b48 mask 81aeb0de infos 1 0f2a39d0
+recv 55 rows 32 32 obs 19207328 rew 9e21cf5d term fcd84c12 trunc 2f46f786 mask e201da62 infos 1 545e27f8
+recv 56 rows 64 32 obs f766da5a rew 660cf879 term c02b8f0e trunc bab3e6c1 mask 276a614e infos 2 6b38e224
+recv 57 rows 0 32 obs 708dd3a9 rew 4d7103f6 term 7dd893f6 trunc 190a55ad mask b3c3f912 infos 0 00000000
+recv 58 rows 32 32 obs 2c2f6021 rew 933a61e3 term f46c94e3 trunc 190a55ad mask 71c6e847 infos 0 00000000
+recv 59 rows 64 32 obs 27b80e69 rew 47445441 term 190a55ad trunc 190a55ad mask 8a343af3 infos 0 00000000
+recv 60 rows 0 32 obs 2d3320bb rew c148f0d0 term 7dd893f6 trunc 190a55ad mask b3c3f912 infos 0 00000000
+recv 61 rows 32 32 obs d7791279 rew f0518c3e term f46c94e3 trunc 190a55ad mask 71c6e847 infos 0 00000000
+recv 62 rows 64 32 obs 7bd0dedf rew ae35cfdc term 190a55ad trunc 190a55ad mask 8a343af3 infos 0 00000000
+recv 63 rows 0 32 obs 43150a93 rew 938efefd term 7dd893f6 trunc 190a55ad mask b3c3f912 infos 0 00000000
+recv 64 rows 32 32 obs 28b572d5 rew 0a7b86dc term 12cd850a trunc 4a42bcd5 mask da377e42 infos 2 cf4bc968
+recv 65 rows 64 32 obs 4e75e7a9 rew a651827d term 190a55ad trunc 190a55ad mask 8a343af3 infos 0 00000000
+recv 66 rows 0 32 obs d4101267 rew 40f38d14 term b1729368 trunc 190a55ad mask 7f69f98c infos 0 00000000
+recv 67 rows 32 32 obs 9973f93b rew dab6ae29 term 735a827f trunc 190a55ad mask 89ef4ae5 infos 0 00000000
+recv 68 rows 64 32 obs 0bbf762f rew 5d06b41d term 190a55ad trunc 190a55ad mask 8a343af3 infos 0 00000000
+recv 69 rows 0 32 obs 91ef5300 rew aff9b4bc term 00b3c012 trunc 3746e153 mask a9517e82 infos 1 88cd92c3
+recv 70 rows 32 32 obs bed44c7c rew ee7dda67 term b80651da trunc 5289a817 mask c0bf8a05 infos 1 44debf06
+recv 71 rows 64 32 obs 28fad204 rew 8ad41178 term 190a55ad trunc 190a55ad mask 8a343af3 infos 0 00000000
+recv 72 rows 0 32 obs d050988b rew cc97703d term 086c0dbb trunc 190a55ad mask 8fc207d5 infos 0 00000000
+recv 73 rows 32 32 obs f6aaf423 rew 52d8593b term 704bd512 trunc 190a55ad mask 8b3c77bf infos 0 00000000
+recv 74 rows 64 32 obs 0a2bf2a2 rew 626c4740 term 246a7c1d trunc 190a55ad mask 8a343af3 infos 0 00000000
+recv 75 rows 0 32 obs daf7ccce rew c2e093c0 term 16e4bef0 trunc 6294b95b mask f389f45c infos 1 dd59340b
+recv 76 rows 32 32 obs d873a323 rew 2339395f term 704bd512 trunc 190a55ad mask 8b3c77bf infos 0 00000000
+recv 77 rows 64 32 obs 5eb66fae rew f6279e15 term dc02a62d trunc 190a55ad mask 725ce0c3 infos 0 00000000
+recv 78 rows 0 32 obs db06ec5d rew eb0d3235 term 0fb912c4 trunc 190a55ad mask 881718aa infos 0 00000000
+recv 79 rows 32 32 obs ce36726b rew 016ec957 term 6c615143 trunc 493f7a4d mask c6962113 infos 1 30a2966a
+recv 80 rows 64 32 obs 23f8f7c5 rew f7fa677c term 64bec148 trunc 190a55ad mask cae087a6 infos 0 00000000
+recv 81 rows 0 32 obs 33f4a270 rew 501b3fd7 term 0fb912c4 trunc 190a55ad mask 881718aa infos 0 00000000
+recv 82 rows 32 32 obs b25ac294 rew 5ee42d20 term 6dd4ac5e trunc 190a55ad mask 96a30ef3 infos 0 00000000
+recv 83 rows 64 32 obs f51e0fab rew 24980150 term e2adf716 trunc 190a55ad mask 4cf3b1f8 infos 0 00000000
+recv 84 rows 0 32 obs 84349029 rew e87a8e5e term 0e7b78f3 trunc 2beebd83 mask d02efbae infos 1 de704d39
+recv 85 rows 32 32 obs a3a1208b rew 5ada2288 term ac5a739e trunc 190a55ad mask 572dd133 infos 0 00000000
+recv 86 rows 64 32 obs c3cd6250 rew 6c08824f term 2e07f788 trunc 2a2cd7b4 mask 36a37daa infos 1 c820715d
+recv 87 rows 0 32 obs 45c862b8 rew 64ebdd33 term e4417cc9 trunc a7b410d8 mask a8e8fde8 infos 1 f888abbf
+recv 88 rows 32 32 obs ceaa2b67 rew 8f8dd072 term bb72175e trunc 4b89744f mask 6d5a8d73 infos 1 59405e1f
+recv 89 rows 64 32 obs d60e2523 rew 534de674 term 6771b9c3 trunc 76d43e4d mask 6a5b9453 infos 1 70f9a699
+recv 90 rows 0 32 obs 425db95b rew 9b09694d term 190a55ad trunc 190a55ad mask e3a94908 infos 0 00000000
+recv 91 rows 32 32 obs f1854859 rew 995fe66e term c4ae0e3c trunc 190a55ad mask 3fd9ac91 infos 0 00000000
+recv 92 rows 64 32 obs ddee3cac rew 94c6929d term 6771b9c3 trunc 190a55ad mask 0585ffb3 infos 0 00000000
+recv 93 rows 0 32 obs 0e94e995 rew eb040757 term 7716547a trunc 7716547a mask 8db548df infos 1 28e96fd6
+recv 94 rows 32 32 obs 3551db10 rew 577454b6 term c4ae0e3c trunc 190a55ad mask 3fd9ac91 infos 0 00000000
+recv 95 rows 64 32 obs fa8ede64 rew 3610053b term 55250b78 trunc 3746e153 mask f65f92c8 infos 1 c4c77072
+recv 96 rows 0 32 obs 00a36407 rew c0760fb3 term 9eac9eee trunc 190a55ad mask 640f824b infos 0 00000000
+recv 97 rows 32 32 obs 2a8ebf9e rew 3cb3069b term 08040ea2 trunc 190a55ad mask f373ac0f infos 0 00000000
+recv 98 rows 64 32 obs a96f65bf rew ee2e0498 term bae76046 trunc 190a55ad mask d8132636 infos 0 00000000
+recv 99 rows 0 32 obs a775b692 rew 05b8177c term 9eac9eee trunc 190a55ad mask 640f824b infos 0 00000000
+recv 100 rows 32 32 obs 7a434c2d rew 7d954e72 term c8e08472 trunc 4e002727 mask 9dffb74e infos 1 f1fc4875
+recv 101 rows 64 32 obs fed06eba rew f5a3d3a0 term 5dfac6d1 trunc 190a55ad mask 3f0e80a1 infos 0 00000000
+recv 102 rows 0 32 obs 00f8803b rew 5ff65817 term 54415328 trunc 190a55ad mask aee24f8d infos 0 00000000
+recv 103 rows 32 32 obs e55c523a rew 40626c2d term fb87f495 trunc 190a55ad mask 730e1e2c infos 0 00000000
+recv 104 rows 64 32 obs 8bfca651 rew e4c069e2 term 5dfac6d1 trunc 190a55ad mask 3f0e80a1 infos 0 00000000
+recv 105 rows 0 32 obs dbdcc07c rew 3c53c282 term 95cf8ce8 trunc 3746e153 mask 6f6c904d infos 1 e252276f
+recv 106 rows 32 32 obs 486c88da rew d65e6de6 term fb87f495 trunc 190a55ad mask 730e1e2c infos 0 00000000
+recv 107 rows 64 32 obs a4adff63 rew 4bd3cd52 term 5fb4f9b8 trunc 58506cda mask d682327e infos 2 19726402
+recv 108 rows 0 32 obs 933b7f0b rew e734f759 term 54415328 trunc 190a55ad mask 412024b3 infos 0 00000000
+recv 109 rows 32 32 obs aab495e3 rew 709bf9ae term fa459ea2 trunc 190a55ad mask 72cc741b infos 0 00000000
+recv 110 rows 64 32 obs 8d5e61d4 rew 1a0bd47c term ece3c168 trunc 190a55ad mask 97d80b09 infos 0 00000000
+recv 111 rows 0 32 obs 8ceb8725 rew a47d8412 term 54415328 trunc 190a55ad mask 412024b3 infos 0 00000000
+recv 112 rows 32 32 obs 7f99fa4f rew 228b85ca term 4ea0c7de trunc 190a55ad mask c6292d67 infos 0 00000000
+recv 113 rows 64 32 obs b423b6ba rew b12d30fd term ece3c168 trunc 190a55ad mask 97d80b09 infos 0 00000000
+recv 114 rows 0 32 obs e39bf792 rew 783ed8f8 term 3126686e trunc c37b9311 mask 1cf7294c infos 1 01f60342
+recv 115 rows 32 32 obs ff988ca1 rew 56778b54 term cd359df2 trunc ba5371e5 mask b2928977 infos 1 a05707ec
+recv 116 rows 64 32 obs 1dc36627 rew 47b268a4 term 2049c1f6 trunc 190a55ad mask 5b720b97 infos 0 00000000
+recv 117 rows 0 32 obs 4ac8f2e7 rew 8e3f48d9 term 54685055 trunc d5a56b48 mask cd3f21d8 infos 1 3945e266
+recv 118 rows 32 32 obs 2a0cd059 rew b52a0091 term 3f354c32 trunc 190a55ad mask bcdb1bf9 infos 0 00000000
+recv 119 rows 64 32 obs 1444dac7 rew 0ca971a7 term 2049c1f6 trunc 190a55ad mask 5b720b97 infos 0 00000000
+recv 120 rows 0 32 obs bcb1fcc0 rew 65983d73 term 81b3cc18 trunc 190a55ad mask 0f77f7ec infos 0 00000000
+recv 121 rows 32 32 obs b73afeff rew f20e123a term e44809ad trunc 7f73d866 mask f387a17e infos 1 991b1391
+recv 122 rows 64 32 obs 8e61e026 rew 821d6adb term 2049c1f6 trunc 190a55ad mask 5b720b97 infos 0 00000000
+recv 123 rows 0 32 obs 4df90f30 rew f327317f term 390fab7d trunc 190a55ad mask b7cb9089 infos 0 00000000
+recv 124 rows 32 32 obs e1a5ff38 rew b8f8ac92 term 8efbc2c0 trunc 5289a817 mask b562b012 infos 1 979e3bd9
+recv 125 rows 64 32 obs 3dfa8223 rew 6636443f term 2049c1f6 trunc 190a55ad mask 5b720b97 infos 0 00000000
+recv 126 rows 0 32 obs fa19ce06 rew 627f4274 term 9c843b73 trunc 190a55ad mask 12400087 infos 0 00000000
+recv 127 rows 32 32 obs 658481dc rew 5bb6dad7 term d8848a6d trunc 190a55ad mask f9179e93 infos 0 00000000
+recv 128 rows 64 32 obs cbf9c653 rew d7155215 term a16ca4d1 trunc 51dffbbc mask e64e3143 infos 1 a8efcb8d
+recv 129 rows 0 32 obs 0f1d484b rew 77e0055c term 9c843b73 trunc 190a55ad mask 12400087 infos 0 00000000
+recv 130 rows 32 32 obs 20226887 rew c94560f4 term cfff9e2e trunc bb98b97f mask 75c9c6bf infos 1 2b8c4805
+recv 131 rows 64 32 obs 50b960da rew 1f0126f3 term 95a54d2b trunc 0460634a mask 7f5ba92b infos 1 952c3f9f
+recv 132 rows 0 32 obs dbcecb90 rew 007ae249 term 9c843b73 trunc 190a55ad mask 12400087 infos 0 00000000
+recv 133 rows 32 32 obs cd1af668 rew 86625d83 term 8405b4db trunc 190a55ad mask 4a54cb1b infos 0 00000000
+recv 134 rows 64 32 obs 1164ce20 rew 4ae289a9 term b762c43c trunc 190a55ad mask 74e56938 infos 0 00000000
+recv 135 rows 0 32 obs c372a5bd rew 484f9f05 term 8bac5fb3 trunc a7b410d8 mask 7daf414e infos 1 859091d0
+recv 136 rows 32 32 obs 20bf9707 rew 38bb2e02 term 8405b4db trunc 190a55ad mask 4a54cb1b infos 0 00000000
+recv 137 rows 64 32 obs a66439f5 rew 699f821f term b762c43c trunc 190a55ad mask 74e56938 infos 0 00000000
+recv 138 rows 0 32 obs 4fa3b72f rew 6d069f2e term a131ff1b trunc 7716547a mask ba25612c infos 1 208b7153
+recv 139 rows 32 32 obs e5912b77 rew 7221be5b term 8405b4db trunc 190a55ad mask 4a54cb1b infos 0 00000000
+recv 140 rows 64 32 obs 8a73a39f rew d5b3e391 term b762c43c trunc 190a55ad mask 74e56938 infos 0 00000000
+recv 141 rows 0 32 obs 8c495e3a rew b02b0123 term 754586ef trunc 190a55ad mask 004d190f infos 0 00000000
+recv 142 rows 32 32 obs 455c7dc4 rew 27fbbf1f term 8405b4db trunc 190a55ad mask 4a54cb1b infos 0 00000000
+recv 143 rows 64 32 obs 0443365a rew 595c0670 term 3ef379ea trunc 190a55ad mask fd74d4ee infos 0 00000000
+recv 144 rows 0 32 obs b998a7eb rew 6354cac6 term 74f07bf2 trunc b8e57fe7 mask cc4202b0 infos 1 e15a3fd6
+recv 145 rows 32 32 obs 51b73df1 rew 3a197461 term 8405b4db trunc 190a55ad mask 4a54cb1b infos 0 00000000
+recv 146 rows 64 32 obs 6c1121df rew b2f83e66 term e365a06f trunc 190a55ad mask 20e20d6b infos 0 00000000
+recv 147 rows 0 32 obs 2a09eeab rew 16c3f2ef term e96f9e34 trunc 2beebd83 mask f08eb3f2 infos 1 8df0071e
+recv 148 rows 32 32 obs 426f03d9 rew fb082afa term 6318124c trunc 190a55ad mask ad496d8c infos 0 00000000
+recv 149 rows 64 32 obs 100cf414 rew 4cda0659 term 6f30cfaa trunc 190a55ad mask acb762ae infos 0 00000000
+reset 2
+recv 150 rows 0 32 obs 40b159d0 rew b01daee8 term 3d45418a trunc 190a55ad mask 62319fcc infos 0 00000000
+recv 151 rows 32 32 obs c52ece50 rew db021051 term 6318124c trunc 190a55ad mask 7973dcb3 infos 0 00000000
+recv 152 rows 64 32 obs 32bf432d rew 98b51d1d term cb793593 trunc 190a55ad mask 67fabf54 infos 0 00000000
+recv 153 rows 0 32 obs 5b5c769a rew 933b24e2 term 190a55ad trunc 190a55ad mask 62319fcc infos 0 00000000
+recv 154 rows 32 32 obs 35f002ed rew 7af2985a term 190a55ad trunc 190a55ad mask 7973dcb3 infos 0 00000000
+recv 155 rows 64 32 obs fa506664 rew ef4e6fab term 190a55ad trunc 190a55ad mask 67fabf54 infos 0 00000000
+recv 156 rows 0 32 obs 05d44da0 rew 6f85cce5 term 190a55ad trunc 190a55ad mask 62319fcc infos 0 00000000
+recv 157 rows 32 32 obs 3807b697 rew 67660a3b term 190a55ad trunc 190a55ad mask 7973dcb3 infos 0 00000000
+recv 158 rows 64 32 obs 1843b5f5 rew 62b0b391 term 190a55ad trunc 190a55ad mask 67fabf54 infos 0 00000000
+recv 159 rows 0 32 obs 6c627a1d rew cafddb8a term 190a55ad trunc 190a55ad mask 62319fcc infos 0 00000000
+recv 160 rows 32 32 obs 36e3a19a rew 186fbafc term 190a55ad trunc 190a55ad mask 7973dcb3 infos 0 00000000
+recv 161 rows 64 32 obs fb0fbf68 rew 291c386c term 190a55ad trunc 190a55ad mask 67fabf54 infos 0 00000000
+recv 162 rows 0 32 obs 1e234adc rew 825862f6 term 190a55ad trunc 190a55ad mask 62319fcc infos 0 00000000
+recv 163 rows 32 32 obs dc0eb3dc rew 89b33690 term 190a55ad trunc 190a55ad mask 7973dcb3 infos 0 00000000
+recv 164 rows 64 32 obs 90145afa rew b69ef642 term 190a55ad trunc 190a55ad mask 67fabf54 infos 0 00000000
+recv 165 rows 0 32 obs d64af113 rew dd963f91 term 190a55ad trunc 190a55ad mask 62319fcc infos 0 00000000
+recv 166 rows 32 32 obs 767d6516 rew 3bc84464 term 190a55ad trunc 190a55ad mask 7973dcb3 infos 0 00000000
+recv 167 rows 64 32 obs 0ad6a055 rew 41d866a3 term 190a55ad trunc 190a55ad mask 67fabf54 infos 0 00000000
+recv 168 rows 0 32 obs 1e2c3b97 rew b1625ffc term 256ab6a5 trunc 190a55ad mask 5e517cc4 infos 0 00000000
+recv 169 rows 32 32 obs dc8cf802 rew bd2c9612 term 3e6cb156 trunc 190a55ad mask 5e153848 infos 0 00000000
+recv 170 rows 64 32 obs 1c9e6229 rew a38aebf9 term 82af19c2 trunc 190a55ad mask fc5ff33b infos 0 00000000
+recv 171 rows 0 32 obs 35a1da26 rew 1baea3a5 term 3242d265 trunc 190a55ad mask 49791804 infos 0 00000000
+recv 172 rows 32 32 obs 7bc3e5bf rew 2b59e2dc term 981bbae2 trunc 190a55ad mask f86233fc infos 0 00000000
+recv 173 rows 64 32 obs 1cf0e90b rew 3fc87777 term e1a8c0e6 trunc 190a55ad mask 9f582a1f infos 0 00000000
+recv 174 rows 0 32 obs 4e0ebd8a rew dc5e3100 term 3242d265 trunc 190a55ad mask 49791804 infos 0 00000000
+recv 175 rows 32 32 obs 62adca38 rew 1ae9ecc8 term 981bbae2 trunc 190a55ad mask f86233fc infos 0 00000000
+recv 176 rows 64 32 obs 66580eb5 rew 6f2375ca term e1a8c0e6 trunc 190a55ad mask 9f582a1f infos 0 00000000
+recv 177 rows 0 32 obs cd0a59ed rew df3f6998 term efd40be0 trunc 190a55ad mask 94efc181 infos 0 00000000
+recv 178 rows 32 32 obs e97d5110 rew eb6a0fb4 term ef1c8a74 trunc 190a55ad mask 8f65036a infos 0 00000000
+recv 179 rows 64 32 obs bb0c1fed rew af2416a5 term 4fc05177 trunc 190a55ad mask 3130bb8e infos 0 00000000
+recv 180 rows 0 32 obs f6811bb3 rew 9aa878d2 term efd40be0 trunc 190a55ad mask 94efc181 infos 0 00000000
+recv 181 rows 32 32 obs 753b32f3 rew 22f04d00 term d27ca3c4 trunc 5289a817 mask ace8c8a0 infos 1 bba99be4
+recv 182 rows 64 32 obs 8a751eba rew 6d784211 term 849c82d2 trunc 190a55ad mask 3130bb8e infos 0 00000000
+recv 183 rows 0 32 obs 5983ae76 rew 84b3c463 term 6ef16ec7 trunc 190a55ad mask 15caa4a6 infos 0 00000000
+recv 184 rows 32 32 obs 0936f7a2 rew ceea523e term 86d0d633 trunc 190a55ad mask e76b351a infos 0 00000000
+recv 185 rows 64 32 obs bfeb6a32 rew 455a7d5d term 93e79691 trunc 190a55ad mask 264bafcd infos 0 00000000
+recv 186 rows 0 32 obs 421edc92 rew af581b11 term 854cca08 trunc 89f8a426 mask 889018a5 infos 2 ae72a85c
+recv 187 rows 32 32 obs 238c1c45 rew ec4fd572 term 46494228 trunc 190a55ad mask 27f2a101 infos 0 00000000
+recv 188 rows 64 32 obs 5e8944f2 rew 78ef5f22 term af877599 trunc 190a55ad mask 264bafcd infos 0 00000000
+recv 189 rows 0 32 obs fd55b948 rew 080b37b4 term 03c803c7 trunc bbb96a9f mask 2b00c3ae infos 1 29fb5d73
+recv 190 rows 32 32 obs d68acf0d rew 3defed47 term a154e4bf trunc 190a55ad mask c0ef0796 infos 0 00000000
+recv 191 rows 64 32 obs 83439f71 rew ebcf633f term cae04edf trunc 190a55ad mask 432c948b infos 0 00000000
+recv 192 rows 0 32 obs 832ee80e rew 87741b89 term f28836fd trunc 190a55ad mask 89b3fc9c infos 0 00000000
+recv 193 rows 32 32 obs c9d4c90b rew 134d46a4 term 592e369e trunc 4b89744f mask da5425b2 infos 1 a013659a
+recv 194 rows 64 32 obs 40153c3e rew b39bf2c5 term 06d04272 trunc 453a5a3d mask dcc06059 infos 2 1e2ad1e4
+recv 195 rows 0 32 obs b66890a5 rew 8e8289bc term f28836fd trunc 190a55ad mask 89b3fc9c infos 0 00000000
+recv 196 rows 32 32 obs 33b2140f rew 1a410afc term e96ce779 trunc 190a55ad mask 88d70450 infos 0 00000000
+recv 197 rows 64 32 obs 8340b354 rew 075588d3 term 7c6d6eeb trunc 190a55ad mask 9f7cbf95 infos 0 00000000
+recv 198 rows 0 32 obs 5b2e5993 rew 1b1b66be term f28836fd trunc 190a55ad mask 89b3fc9c infos 0 00000000
+recv 199 rows 32 32 obs d21e72cd rew fffd8d6e term e78b0fa8 trunc 190a55ad mask 8630ec81 infos 0 00000000
+recv 200 rows 64 32 obs 7effbb3a rew 44b0543b term 084c32de trunc 190a55ad mask eb5de3a0 infos 0 00000000
+recv 201 rows 0 32 obs 4b6d9617 rew 2940194a term 9a7c4b5f trunc c37b9311 mask 8420ba78 infos 1 962f9a1d
+recv 202 rows 32 32 obs 44daa95e rew 1e54c56e term 7c2e43c7 trunc bb98b97f mask a87c587f infos 1 77c5eafe
+recv 203 rows 64 32 obs 216bcb46 rew 13b0f0c9 term 084c32de trunc 190a55ad mask eb5de3a0 infos 0 00000000
+recv 204 rows 0 32 obs 999a2bbc rew ad8e9211 term 466d6f81 trunc 190a55ad mask 3d56a5e0 infos 0 00000000
+recv 205 rows 32 32 obs 9f21a18f rew 1b0d2332 term 800f7b66 trunc e8d05007 mask fb34b107 infos 1 9c159f33
+recv 206 rows 64 32 obs b7b61577 rew ed538289 term 80bed580 trunc 51dffbbc mask 3568e181 infos 1 4d267d30
+recv 207 rows 0 32 obs ea6656bd rew 94e5acb6 term d9b7ec1f trunc 190a55ad mask a28c267e infos 0 00000000
+recv 208 rows 32 32 obs 3f4a9045 rew 7beb3f31 term 42b20e2b trunc 4e002727 mask 5de4c627 infos 1 1cc640bb
+recv 209 rows 64 32 obs bf45cf94 rew ab4e891a term 190a55ad trunc 190a55ad mask 7dbd4f90 infos 0 00000000
+recv 210 rows 0 32 obs 58f5a087 rew 814684cc term 1c4058c4 trunc 7716547a mask 7e60a3e4 infos 1 4350f47b
+recv 211 rows 32 32 obs 94602c8d rew 54c05c80 term 71d57ecc trunc 190a55ad mask a486253c infos 0 00000000
+recv 212 rows 64 32 obs 63eff6a6 rew 06bf4c90 term 190a55ad trunc 190a55ad mask 7dbd4f90 infos 0 00000000
+recv 213 rows 0 32 obs f4c8a59e rew 4e3eb7a8 term ea620d75 trunc a7b410d8 mask 8d88c597 infos 1 a5c5c62e
+recv 214 rows 32 32 obs 92cf7930 rew 97969b1c term 706083d1 trunc 493f7a4d mask fa54e20d infos 1 d5d15eb7
+recv 215 rows 64 32 obs 9e17d5b8 rew 8470acf6 term fe17f33a trunc 190a55ad mask 9aa0e907 infos 0 00000000
+recv 216 rows 0 32 obs 0fe1309a rew 0269c428 term 51167bc2 trunc 190a55ad mask 333680e2 infos 0 00000000
+recv 217 rows 32 32 obs f0570d20 rew b147c4a1 term dab90613 trunc 2f46f786 mask fa15ac76 infos 1 70f1c0a6
+recv 218 rows 64 32 obs b5e60736 rew da7a7e3d term ffd5990d trunc 190a55ad mask 9b628330 infos 0 00000000
+recv 219 rows 0 32 obs d6b43a94 rew 06c7ee01 term bed410fc trunc 3746e153 mask 1d7a341c infos 1 7528e173
+recv 220 rows 32 32 obs 84721fb2 rew 9497109d term 190a55ad trunc 190a55ad mask cc590e5d infos 0 00000000
+recv 221 rows 64 32 obs effa7faa rew 751e2dd1 term fe606410 trunc 190a55ad mask 9ad77e2d infos 0 00000000
+recv 222 rows 0 32 obs efe9b97b rew 81a77a9b term 8c80a247 trunc 190a55ad mask 01623259 infos 0 00000000
+recv 223 rows 32 32 obs 3ae5b57d rew a218e184 term a0f18e45 trunc 190a55ad mask 75a2d5b5 infos 0 00000000
+recv 224 rows 64 32 obs 268c4340 rew 8e780416 term ef5cbd0b trunc 190a55ad mask 8beba736 infos 0 00000000
+recv 225 rows 0 32 obs 31aeb1e1 rew 93824c46 term 992fca50 trunc b8e57fe7 mask e4a2a2f9 infos 1 537cd7f2
+recv 226 rows 32 32 obs 0d3d2373 rew 748ef5a1 term a0f18e45 trunc 190a55ad mask 75a2d5b5 infos 0 00000000
+recv 227 rows 64 32 obs 85113a37 rew a0b2ffec term e1bb55da trunc 190a55ad mask 850c4fe7 infos 0 00000000
+recv 228 rows 0 32 obs febf1a4f rew a377a9db term c8af18ad trunc 190a55ad mask 454d88b3 infos 0 00000000
+recv 229 rows 32 32 obs 9e41342e rew a43ed29c term a0f18e45 trunc 190a55ad mask 75a2d5b5 infos 0 00000000
+recv 230 rows 64 32 obs d9db9e1a rew e0e8d6e0 term e1bb55da trunc 190a55ad mask 850c4fe7 infos 0 00000000
+recv 231 rows 0 32 obs 80c71ba9 rew a1cb698e term 530a54c2 trunc 190a55ad mask dee8c4dc infos 0 00000000
+recv 232 rows 32 32 obs 532fdecd rew 80440e19 term a1447358 trunc 190a55ad mask 741728a8 infos 0 00000000
+recv 233 rows 64 32 obs c9a89198 rew 051796bb term e1bb55da trunc 190a55ad mask 850c4fe7 infos 0 00000000
+recv 234 rows 0 32 obs bf2e1b4e rew 057a1360 term 530a54c2 trunc 190a55ad mask dee8c4dc infos 0 00000000
+recv 235 rows 32 32 obs ac5d0414 rew 8074ebe8 term a1447358 trunc 190a55ad mask 741728a8 infos 0 00000000
+recv 236 rows 64 32 obs 04cf77fa rew 52d5f339 term f6c04199 trunc 190a55ad mask 92775ba4 infos 0 00000000
+recv 237 rows 0 32 obs f694c2db rew 89e330fe term 92848b02 trunc 3746e153 mask 1f661b1c infos 1 5c1caab6
+recv 238 rows 32 32 obs d0b1cb9b rew bb825c01 term 3a37998c trunc 190a55ad mask ef64c27c infos 0 00000000
+recv 239 rows 64 32 obs a9b0e2cd rew f570ca13 term 071a4433 trunc 94ff523f mask f7cdef6d infos 1 681ee212
+recv 240 rows 0 32 obs 8cb1938f rew 34c04615 term 530a54c2 trunc 190a55ad mask f0a47022 infos 0 00000000
+recv 241 rows 32 32 obs 713446d1 rew e0fc1e19 term 9fbc0982 trunc 190a55ad mask 4aef5272 infos 0 00000000
+recv 242 rows 64 32 obs bf22577e rew 4cdcd22a term a63395a7 trunc 2a2cd7b4 mask 08d89687 infos 1 11e5e4b8
+recv 243 rows 0 32 obs 09044ae9 rew 95659636 term 530a54c2 trunc 190a55ad mask f0a47022 infos 0 00000000
+recv 244 rows 32 32 obs fcba91a9 rew c6262050 term 5316091c trunc 190a55ad mask 864552ec infos 0 00000000
+recv 245 rows 64 32 obs 45c954c5 rew 2854d270 term c55ee61f trunc 190a55ad mask 834273fb infos 0 00000000
+recv 246 rows 0 32 obs d67e144f rew 7d54c058 term 4f7a1f24 trunc d5a56b48 mask dfb34b23 infos 1 0a4d0ef8
+recv 247 rows 32 32 obs ad541314 rew 10f2b84d term 571a5d54 trunc 190a55ad mask 824906a4 infos 0 00000000
+recv 248 rows 64 32 obs 1849f153 rew ef36fc6b term c55ee61f trunc 190a55ad mask 834273fb infos 0 00000000
+recv 249 rows 0 32 obs 3b354a5b rew 5e22a1cd term b0b25126 trunc 190a55ad mask 131c75c6 infos 0 00000000
+recv 250 rows 32 32 obs 1dcb9099 rew c297d351 term f8dd2e72 trunc bb98b97f mask 59e952d3 infos 1 a272047a
+recv 251 rows 64 32 obs 8065bdb5 rew 631e2bd2 term c55ee61f trunc 190a55ad mask 834273fb infos 0 00000000
+recv 252 rows 0 32 obs cd645334 rew 49c9f6f9 term 8dd27896 trunc 2beebd83 mask fa298935 infos 1 2e20b4e3
+recv 253 rows 32 32 obs 5e403800 rew 1483e415 term 39008131 trunc 4b89744f mask 1b7d24fd infos 1 bb8ce4e5
+recv 254 rows 64 32 obs 6b8ff0bc rew 16c21b59 term c55ee61f trunc 190a55ad mask 834273fb infos 0 00000000
+recv 255 rows 0 32 obs 038ac9c8 rew 81dd8bcb term f35d119d trunc 7716547a mask 3eef34aa infos 1 1f895a8f
+recv 256 rows 32 32 obs e4322ee1 rew 23787294 term 9cad5eef trunc 190a55ad mask 49fe051f infos 0 00000000
+recv 257 rows 64 32 obs c07b99c9 rew e4742fe8 term c55ee61f trunc 190a55ad mask 834273fb infos 0 00000000
+recv 258 rows 0 32 obs a3e286e4 rew 8bcc9569 term ea4620dc trunc 190a55ad mask 50f3357d infos 0 00000000
+recv 259 rows 32 32 obs fb3c62c4 rew c04eb3dd term 6d775b45 trunc e8d05007 mask b82400b5 infos 1 4db908b0
+recv 260 rows 64 32 obs c47486ae rew 4f6944a0 term 5e2d0ccb trunc 190a55ad mask 1831992f infos 0 00000000
+recv 261 rows 0 32 obs 1b4e76d1 rew 7d318ad7 term 9ace15a3 trunc 7dc5d664 mask c770c3c5 infos 1 02734a0a
+recv 262 rows 32 32 obs 6f7c193c rew c5658c11 term 1d883bc8 trunc 2f46f786 mask 414addee infos 1 84e75f05
+recv 263 rows 64 32 obs ecdebb79 rew 271ea903 term adaef6fc trunc 190a55ad mask ebb26318 infos 0 00000000
+recv 264 rows 0 32 obs 7cb6f452 rew 64a1e6e0 term 190a55ad trunc 190a55ad mask 4cedf6ed infos 0 00000000
+recv 265 rows 32 32 obs d21e4b47 rew a38494b7 term a3974e02 trunc 5289a817 mask a4e73fc6 infos 1 86bf8b1f
+recv 266 rows 64 32 obs a0ac2477 rew 664fc281 term 6c4132a6 trunc 7f934f42 mask 17ed6e3e infos 2 5c932420
+recv 267 rows 0 32 obs 2358d2f6 rew bb1411c4 term 190a55ad trunc 190a55ad mask 4cedf6ed infos 0 00000000
+recv 268 rows 32 32 obs 56393c75 rew 1ae7e1af term 1fd573f9 trunc 1e3508c7 mask fe7d2872 infos 2 f9ebf362
+recv 269 rows 64 32 obs 0fbfe2e0 rew 03e861ce term 5fe301ff trunc ba7b00a8 mask 8cd2a34c infos 1 2ab09304
+metric n 0x1.7400000000000p+8
+metric pedestrian_collision_rate 0x0.0p+0
+metric pedestrian_crossings 0x1.6058170dc370ep-9
+metric pedestrian_bystanders 0x1.605816e1b86e2p-8
+metric offroad_rate 0x1.06e1b8bf4fd3fp-1
+metric episode_length 0x1.1181605a2689ap+4
+metric collision_rate 0x0.0p+0
+metric episode_return -0x1.ef56041302c0bp-1
+metric red_light_violation_rate 0x1.605816739ce74p-7
+metric stop_sign_violation_rate 0x0.0p+0
+metric comfort_violation_count 0x1.611c67b581606p-3
+metric velocity_progress_sum 0x1.3d8a87cc8f23dp-3
+metric num_goals_reached 0x1.6058165d9765ep-8
+metric lane_center_rate 0x1.226ba3b18c632p-2
+metric dnf_rate 0x1.e739cee1b86e2p-2
+metric score 0x0.0p+0
+metric avg_speed_per_agent 0x1.be34efa318c63p+0
+metric avg_distance_per_infraction 0x1.1a21b22ec4ec5p+4
+metric reward_components/collision 0x0.0p+0
+metric reward_components/offroad -0x1.8b8ff8a5d9766p-1
+metric reward_components/red_light -0x1.a4d688e739ce7p-8
+metric reward_components/stop_sign 0x0.0p+0
+metric reward_components/goal 0x1.6058165d9765ep-8
+metric reward_components/lane_align -0x1.1b761c1cbe73ap-6
+metric reward_components/lane_center -0x1.bfded8f23c8f2p-7
+metric reward_components/comfort -0x1.28507ba98c632p-3
+metric reward_components/velocity 0x1.0ef0a946e1b87p-9
+metric reward_components/timestep -0x1.d65648f86e1b8p-14
+metric reward_components/reverse -0x1.48c99f3bbdef8p-8
+metric reward_components/overspeed -0x1.ef1b8dcc1a269p-7
+metric total_distance_travelled 0x1.adcf557340000p+11
+metric total_infractions 0x1.8600000000000p+7
+metric distance_per_agent 0x1.27c87cde739cep+3
+metric infractions_per_agent 0x1.0c6318c6318c6p-1
+end

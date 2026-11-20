@@ -1,0 +1,420 @@
+// sim_api.h and sim_env_config.h: the YAML defaults and key order, the enum naming rule, observation layout and
+// action tables, the ported validation (test_drive_config.py), the partition (my_shared), sub-environment creation,
+// map-load failures (test_map_load_failure.py) and the map cache bookkeeping.
+#include "sim/sim_api.h"
+#include "tests/env/sim_env_config_text.hpp"
+#include "tests/harness/test_harness.hpp"
+
+#include <bit>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::string reference_map(const char *name) {
+    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla/" + name;
+}
+
+bool contains(const std::string &text, const std::string &part) {
+    return text.find(part) != std::string::npos;
+}
+
+std::string validation_error(const SimEnvConfig &config) {
+    char error[SIM_ERROR_CAPACITY] = {};
+    return sim_validate_env_config(&config, error, sizeof error) == 0 ? std::string() : std::string(error);
+}
+
+// A small, fast config on one carla map.
+SimEnvConfig small_config(int num_agents) {
+    SimEnvConfig config{};
+    config.num_agents = num_agents;
+    config.scenario_length = 40;
+    config.preload_map_cache = false;
+    return config;
+}
+
+// One worker's buffers for config.num_agents rows.
+struct Buffers {
+    std::vector<float> observations, actions, rewards;
+    std::vector<unsigned char> terminals, truncations, masks;
+    SimAgentBuffers view{};
+
+    explicit Buffers(const SimEnvConfig &config) {
+        SimObservationLayout layout;
+        sim_observation_layout(&config, &layout);
+        size_t rows = static_cast<size_t>(config.num_agents);
+        observations.assign(rows * static_cast<size_t>(layout.row_float_count), 0.0f);
+        actions.assign(rows * 2, 0.0f);
+        rewards.assign(rows, 0.0f);
+        terminals.assign(rows, 0);
+        truncations.assign(rows, 0);
+        masks.assign(rows, 1);
+        view = SimAgentBuffers{observations.data(), actions.data(), rewards.data(), terminals.data(),
+                               truncations.data(), masks.data()};
+    }
+};
+
+// Partition with seed, then create the sub-envs; NULL on failure (error in *error).
+SimVecEnv *create_vec_env(const SimEnvConfig &config, const std::vector<std::string> &maps, uint64_t seed,
+                          Buffers &buffers, std::string *error) {
+    std::vector<const char *> map_pointers;
+    for (const std::string &path : maps) map_pointers.push_back(path.c_str());
+    std::vector<int> offsets(static_cast<size_t>(config.num_agents) + 1), map_ids(static_cast<size_t>(config.num_agents));
+    int env_count = 0, maps_consumed = 0;
+    char message[SIM_ERROR_CAPACITY] = {};
+    if (sim_partition_plan(&config, map_pointers.data(), static_cast<int>(maps.size()), seed, config.num_agents,
+                           offsets.data(), map_ids.data(), &env_count, &maps_consumed, message, sizeof message) != 0) {
+        *error = message;
+        return nullptr;
+    }
+    std::vector<uint64_t> seeds;
+    for (int env_idx = 0; env_idx < env_count; ++env_idx) seeds.push_back(seed * 1000 + static_cast<uint64_t>(env_idx));
+    SimVecEnv *vec = sim_vec_env_create(&config, map_pointers.data(), env_count, offsets.data(), map_ids.data(),
+                                        seeds.data(), buffers.view, message, sizeof message);
+    if (vec == nullptr) *error = message;
+    return vec;
+}
+
+std::string output_dir(const char *name) {
+    std::string path = std::string(SPC_TEST_OUTPUT_DIR) + "/" + name;
+    std::filesystem::create_directories(path);
+    return path;
+}
+
+std::vector<char> read_bytes(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::vector<char>((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+void write_bytes(const std::string &path, const std::vector<char> &bytes) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+template <class Field>
+bool same_field(const Field &a, const Field &b) {
+    if constexpr (std::is_same_v<Field, SimOptionalDouble>) {
+        return a.has_value == b.has_value && (!a.has_value || std::bit_cast<uint64_t>(a.value) == std::bit_cast<uint64_t>(b.value));
+    } else if constexpr (std::is_same_v<Field, double>) {
+        return std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b);
+    } else if constexpr (std::is_array_v<Field>) {
+        return std::strcmp(a, b) == 0;
+    } else {
+        return a == b;
+    }
+}
+
+}  // namespace
+
+// sim_env_config.h rule: one field per YAML key, same order, YAML default.
+TEST_CASE(env_config_fields_match_the_yaml_keys_order_and_defaults) {
+    std::vector<std::vector<std::string>> yaml = golden::read_token_lines(golden::sim_golden_path("env_yaml_defaults.txt"));
+    const SimEnvConfig defaults{};
+    size_t field_idx = 0;
+    template for (constexpr std::meta::info member : std::define_static_array(
+                      std::meta::nonstatic_data_members_of(^^SimEnvConfig, std::meta::access_context::unchecked()))) {
+        REQUIRE(field_idx < yaml.size());
+        const std::vector<std::string> &line = yaml[field_idx];
+        CHECK_EQ(std::string(std::meta::identifier_of(member)), line[0]);
+        SimEnvConfig expected{};
+        golden::set_env_field(expected, line[0], line[1], line.size() > 2 ? line[2] : std::string());
+        if (!CHECK(same_field(defaults.[:member:], expected.[:member:]))) test::note("default differs: " + line[0]);
+        ++field_idx;
+    }
+    CHECK_EQ(field_idx, yaml.size());
+}
+
+// Every enum option of the YAML maps to an enumerator by the prefix rule, and every enumerator follows it.
+TEST_CASE(enum_options_follow_the_prefix_rule) {
+    std::set<std::string> options;
+    template for (constexpr std::meta::info member : std::define_static_array(
+                      std::meta::nonstatic_data_members_of(^^SimEnvConfig, std::meta::access_context::unchecked()))) {
+        constexpr std::meta::info type = std::meta::dealias(std::meta::type_of(member));
+        if constexpr (std::meta::is_enum_type(type)) {
+            template for (constexpr std::meta::info enumerator : std::define_static_array(std::meta::enumerators_of(type))) {
+                options.insert(std::string(std::meta::identifier_of(member)) + "=" +
+                               golden::sim_enum_option_text(std::meta::identifier_of(type), std::meta::identifier_of(enumerator)));
+            }
+        }
+    }
+    for (const char *expected : {"simulation_mode=gigaflow", "simulation_mode=replay", "collision_behavior=stop",
+                                 "control_mode=control_vehicles", "control_mode=control_sdc_only",
+                                 "init_mode=create_controllable_types", "non_vehicle_controller=auto",
+                                 "sdc_controller=pdm", "goal_regen_mode=rolling", "goal_source=gt_map"}) {
+        CHECK(options.contains(expected));
+    }
+    SimControlMode control_mode{};
+    CHECK(golden::parse_sim_enum("control_sdc_only", control_mode) && control_mode == SIM_CONTROL_MODE_CONTROL_SDC_ONLY);
+    CHECK(!golden::parse_sim_enum("sdc_only", control_mode));
+}
+
+TEST_CASE(default_observation_layout_is_824_floats) {
+    SimEnvConfig config{};
+    SimObservationLayout layout;
+    sim_observation_layout(&config, &layout);
+    CHECK_EQ(layout.ego_feature_count, 11);
+    CHECK_EQ(layout.reward_coefficient_count, 18);
+    CHECK_EQ(layout.goal_feature_count, 9);
+    CHECK_EQ(layout.context_feature_count, 27);
+    CHECK_EQ(layout.partner_slot_count, 20);
+    CHECK_EQ(layout.partner_feature_count, 11);
+    CHECK_EQ(layout.lane_slot_count, 35);  // int(70 * (1 - 0.5))
+    CHECK_EQ(layout.lane_feature_count, 10);
+    CHECK_EQ(layout.boundary_slot_count, 30);  // int(50 * (1 - 0.4)) = int(30.000000000000004)
+    CHECK_EQ(layout.boundary_feature_count, 6);
+    CHECK_EQ(layout.traffic_control_slot_count, 4);
+    CHECK_EQ(layout.traffic_control_feature_count, 8);
+    CHECK_EQ(layout.traffic_control_type_count, 4);
+    CHECK_EQ(layout.traffic_control_state_count, 5);
+    CHECK_EQ(layout.valid_count_feature_count, 4);
+    CHECK_EQ(layout.row_float_count, 824);
+}
+
+// test_drive_config.py test_yellow_remaining_obs_widens_traffic_control_rows, plus the other derived blocks.
+TEST_CASE(layout_follows_the_config) {
+    SimEnvConfig config{};
+    SimObservationLayout with_yellow, without_yellow, plain;
+    sim_observation_layout(&config, &with_yellow);
+    config.obs_traffic_light_yellow_remaining = false;
+    sim_observation_layout(&config, &without_yellow);
+    CHECK_EQ(with_yellow.traffic_control_feature_count, without_yellow.traffic_control_feature_count + 1);
+    CHECK_EQ(with_yellow.row_float_count - without_yellow.row_float_count, 4);
+    config.reward_conditioning = false;
+    config.num_goals = 5;
+    config.obs_dropout_lane = 0.0;
+    config.obs_slots_partners_n = 0;
+    sim_observation_layout(&config, &plain);
+    CHECK_EQ(plain.context_feature_count, 15);
+    CHECK_EQ(plain.lane_slot_count, 70);
+    CHECK_EQ(plain.row_float_count, 11 + 15 + 70 * 10 + 30 * 6 + 4 * 7 + 4);
+}
+
+TEST_CASE(action_tables_come_from_the_simulator) {
+    int long_count = 0, lat_count = 0;
+    const float *jerk_long = sim_jerk_long_values(&long_count);
+    const float *jerk_lat = sim_jerk_lat_values(&lat_count);
+    CHECK_EQ(std::vector<float>(jerk_long, jerk_long + long_count), (std::vector<float>{-15.0f, -4.0f, 0.0f, 4.0f}));
+    CHECK_EQ(std::vector<float>(jerk_lat, jerk_lat + lat_count), (std::vector<float>{-4.0f, 0.0f, 4.0f}));
+    CHECK_EQ(sim_action_float_count(), 2);
+    REQUIRE(sim_discrete_action_count() == 12);
+    std::vector<float> table(24);
+    sim_discrete_action_table(table.data());
+    // class k = long_idx * 3 + lat_idx; long -4 -> -4 / 15 in float32 (torch.where(a < 0, a / -a[0], a / a[-1]))
+    std::vector<float> expected;
+    for (float long_value : {-1.0f, -4.0f / 15.0f, 0.0f, 1.0f}) {
+        for (float lat_value : {-1.0f, 0.0f, 1.0f}) {
+            expected.push_back(long_value);
+            expected.push_back(lat_value);
+        }
+    }
+    CHECK_ARRAY_EQ(table, expected);
+}
+
+TEST_CASE(default_config_is_valid) {
+    SimEnvConfig config{};
+    CHECK_EQ(validation_error(config), std::string());
+}
+
+// test_drive_config.py test_speed_limit_randomization_validation / test_conditioning_speed_scale_validation, and the
+// other Drive constructor and binding checks.
+TEST_CASE(validation_rejects_what_the_reference_rejects) {
+    struct Case {
+        void (*edit)(SimEnvConfig &);
+        const char *expected_text;
+    };
+    const Case cases[] = {
+        {[](SimEnvConfig &c) { c.speed_limit_random_prob = 1.5; }, "speed_limit_random_prob"},
+        {[](SimEnvConfig &c) { c.speed_limit_random_delta_mps = -1.0; }, "speed_limit_random_delta_mps"},
+        {[](SimEnvConfig &c) { c.speed_limit_random_min_mps = 20.0; c.speed_limit_random_max_mps = 10.0; }, "min <= max"},
+        {[](SimEnvConfig &c) { c.conditioning_speed_scale = 0.9; }, "conditioning_speed_scale"},
+        {[](SimEnvConfig &c) { c.init_step_min_horizon = 0; }, "stagger_first_episode"},
+        {[](SimEnvConfig &c) { c.init_step_min_horizon = c.scenario_length + 1; }, "stagger_first_episode"},
+        {[](SimEnvConfig &c) { c.spawn_lateral_offset_max_frac = 1.5; }, "spawn_lateral_offset_max_frac"},
+        {[](SimEnvConfig &c) { c.spawn_heading_max_deg = 181.0; }, "spawn_heading_max_deg"},
+        {[](SimEnvConfig &c) { c.pose_noise_xy_m = -0.1; }, "pose noise"},
+        {[](SimEnvConfig &c) { c.traffic_light_green_min_s = 11.0; }, "traffic light cycle"},
+        {[](SimEnvConfig &c) { c.traffic_light_yellow_max_s = 1.0; }, "traffic light cycle"},
+        {[](SimEnvConfig &c) { c.replay_expert_agents = 2; }, "replay_expert_agents"},
+        {[](SimEnvConfig &c) { c.use_map_cache = false; }, "preload_map_cache requires use_map_cache"},
+        {[](SimEnvConfig &c) { c.scripted_pedestrian_ratio = -1.0; }, "scripted_pedestrian_ratio"},
+        {[](SimEnvConfig &c) { c.simulation_mode = SIM_SIMULATION_MODE_REPLAY; }, "scripted_pedestrian_ratio > 0"},
+        {[](SimEnvConfig &c) { c.sdc_controller = SIM_CONTROLLER_PDM; }, "pdm controller"},
+        {[](SimEnvConfig &c) { c.obs_norm_speed_mps = 0.0; }, "obs_norm_speed_mps"},
+        {[](SimEnvConfig &c) { c.obs_lane_width_clip_min_m = 5.0; c.obs_lane_width_clip_max_m = 4.0; }, "obs_lane_width_clip"},
+        {[](SimEnvConfig &c) { c.obs_dropout_lane = 1.5; }, "obs_dropout_lane"},
+        {[](SimEnvConfig &c) { c.obs_slots_lane_n = -1; }, "obs_slots_lane_n"},
+        {[](SimEnvConfig &c) { c.min_agents_per_env = 200; }, "min_agents_per_env must be <= max_agents_per_env"},
+        {[](SimEnvConfig &c) { c.num_agents = 0; }, "num_agents must be >= min_agents_per_env"},
+        {[](SimEnvConfig &c) { c.num_goals = 21; }, "num_goals"},
+        {[](SimEnvConfig &c) { c.goal_heading_max_deg = 200.0; }, "goal_heading_max_deg"},
+        {[](SimEnvConfig &c) { c.partner_blindness_prob_min = 0.5; }, "partner_blindness_prob_min"},
+        {[](SimEnvConfig &c) { c.max_speed_mps = SimOptionalDouble{true, -1.0}; }, "max_speed_mps"},
+        {[](SimEnvConfig &c) { c.goal_source = static_cast<SimGoalSource>(9); }, "enum"},
+    };
+    for (const Case &test_case : cases) {
+        SimEnvConfig config{};
+        test_case.edit(config);
+        std::string error = validation_error(config);
+        if (!CHECK(contains(error, test_case.expected_text))) {
+            test::note(std::format("expected '{}' in '{}'", test_case.expected_text, error));
+        }
+    }
+}
+
+// drive.py _scripted_pedestrian_slots: int(ceil(round(ratio * agents, 6))).
+TEST_CASE(scripted_pedestrian_slots_round_like_python) {
+    SimEnvConfig config{};
+    CHECK_EQ(sim_scripted_pedestrian_slots(&config, 1), 1);
+    CHECK_EQ(sim_scripted_pedestrian_slots(&config, 7), 3);    // ceil(2.1)
+    CHECK_EQ(sim_scripted_pedestrian_slots(&config, 10), 3);   // 0.3 * 10 = 3.0000000000000004 -> round -> 3
+    CHECK_EQ(sim_scripted_pedestrian_slots(&config, 20), 6);
+    CHECK_EQ(sim_scripted_pedestrian_slots(&config, 150), 45);
+    config.scripted_pedestrian_ratio = 0.0;
+    CHECK_EQ(sim_scripted_pedestrian_slots(&config, 150), 0);
+}
+
+TEST_CASE(log_keys_follow_my_log) {
+    CHECK_EQ(sim_log_key_count(0), 32);
+    CHECK_EQ(sim_log_key_count(1), 40);
+    CHECK_EQ(std::string(sim_log_key_name(0)), "n");
+    CHECK_EQ(std::string(sim_log_key_name(18)), "total_distance_travelled_sum");
+    CHECK_EQ(std::string(sim_log_key_name(31)), "reward_components/overspeed");
+    CHECK_EQ(std::string(sim_log_key_name(39)), "multi_lane_score");
+    CHECK(sim_log_key_name(40) == nullptr);
+}
+
+TEST_CASE(gigaflow_partition_covers_every_agent_within_the_bounds) {
+    SimEnvConfig config{};
+    std::vector<const char *> maps(8, "unused.bin");  // gigaflow sampling reads no map
+    std::vector<int> offsets(1025), map_ids(1024), first_offsets;
+    for (uint64_t seed : {uint64_t{0}, uint64_t{7}, uint64_t{123456789}}) {
+        int env_count = 0, maps_consumed = 0;
+        REQUIRE(sim_partition_plan(&config, maps.data(), 8, seed, 1024, offsets.data(), map_ids.data(), &env_count,
+                                   &maps_consumed, nullptr, 0) == 0);
+        CHECK_EQ(offsets[0], 0);
+        CHECK_EQ(offsets[static_cast<size_t>(env_count)], 1024);
+        CHECK_EQ(maps_consumed, env_count);
+        for (int env_idx = 0; env_idx < env_count; ++env_idx) {
+            int count = offsets[static_cast<size_t>(env_idx) + 1] - offsets[static_cast<size_t>(env_idx)];
+            CHECK(count >= config.min_agents_per_env && count <= config.max_agents_per_env);
+            CHECK(map_ids[static_cast<size_t>(env_idx)] >= 0 && map_ids[static_cast<size_t>(env_idx)] < 8);
+        }
+        if (seed == 0) first_offsets.assign(offsets.begin(), offsets.begin() + env_count + 1);
+    }
+    int env_count = 0, maps_consumed = 0;
+    REQUIRE(sim_partition_plan(&config, maps.data(), 8, 0, 1024, offsets.data(), map_ids.data(), &env_count,
+                               &maps_consumed, nullptr, 0) == 0);
+    CHECK_EQ(std::vector<int>(offsets.begin(), offsets.begin() + env_count + 1), first_offsets);  // deterministic
+    config.min_agents_per_env = 8;
+    config.max_agents_per_env = 8;
+    config.num_agents = 64;
+    REQUIRE(sim_partition_plan(&config, maps.data(), 8, 3, 64, offsets.data(), map_ids.data(), &env_count,
+                               &maps_consumed, nullptr, 0) == 0);
+    CHECK_EQ(env_count, 8);
+    char error[SIM_ERROR_CAPACITY] = {};
+    CHECK(sim_partition_plan(&config, maps.data(), 8, 3, 63, offsets.data(), map_ids.data(), &env_count,
+                             &maps_consumed, error, sizeof error) != 0);  // capacity below num_agents
+    CHECK(sim_partition_plan(&config, maps.data(), 8, uint64_t{1} << 63, 64, offsets.data(), map_ids.data(),
+                             &env_count, &maps_consumed, error, sizeof error) != 0);  // seed beyond 63 bits
+}
+
+TEST_CASE(sub_envs_step_deterministically_and_log_finished_episodes) {
+    SimEnvConfig config = small_config(24);
+    std::vector<std::string> maps = {reference_map("opendrive__Town01.bin"), reference_map("opendrive__Town02.bin")};
+    config.num_maps = 2;
+    Buffers first(config), second(config);
+    std::string error;
+    SimVecEnv *vec_a = create_vec_env(config, maps, 5, first, &error);
+    SimVecEnv *vec_b = create_vec_env(config, maps, 5, second, &error);
+    REQUIRE(vec_a != nullptr && vec_b != nullptr);
+    sim_vec_env_reset(vec_a, nullptr);
+    sim_vec_env_reset(vec_b, nullptr);
+    int logs = 0;
+    for (int step = 0; step < 60; ++step) {
+        for (size_t idx = 0; idx < first.actions.size(); ++idx) {
+            first.actions[idx] = second.actions[idx] = static_cast<float>((step * 7 + static_cast<int>(idx)) % 5) * 0.4f - 0.8f;
+        }
+        sim_vec_env_step(vec_a);
+        sim_vec_env_step(vec_b);
+        SimLogValues log_a, log_b;
+        int emitted_a = sim_vec_env_log(vec_a, 1.0f, &log_a);
+        int emitted_b = sim_vec_env_log(vec_b, 1.0f, &log_b);
+        CHECK_EQ(emitted_a, emitted_b);
+        if (emitted_a) {
+            ++logs;
+            CHECK_EQ(log_a.count, 32);
+            CHECK(log_a.values[0] >= 1.0f);
+            CHECK(std::memcmp(log_a.values, log_b.values, sizeof log_a.values) == 0);
+        }
+    }
+    CHECK(logs > 0);  // scenario_length 40: every agent finishes at least one episode
+    CHECK_ARRAY_EQ(first.observations, second.observations);
+    CHECK_ARRAY_EQ(first.rewards, second.rewards);
+    CHECK_ARRAY_EQ(first.masks, second.masks);
+    // reseeding changes the episode
+    std::vector<uint64_t> seeds(static_cast<size_t>(sim_vec_env_count(vec_b)), 99);
+    sim_vec_env_reset(vec_b, seeds.data());
+    sim_vec_env_reset(vec_a, nullptr);
+    CHECK(first.observations != second.observations);
+    sim_vec_env_destroy(vec_a);
+    sim_vec_env_destroy(vec_b);
+    CHECK_EQ(sim_map_cache_live_count(), 0);  // use_map_cache without preload: the last close frees the entry
+}
+
+TEST_CASE(map_cache_preload_is_shared_and_released) {
+    SimEnvConfig config = small_config(8);
+    std::vector<std::string> maps = {reference_map("opendrive__Town01.bin"), reference_map("opendrive__Town02.bin")};
+    std::vector<const char *> map_pointers = {maps[0].c_str(), maps[1].c_str()};
+    config.num_maps = 2;
+    char error[SIM_ERROR_CAPACITY] = {};
+    REQUIRE(sim_map_cache_preload(&config, map_pointers.data(), 2, error, sizeof error) == 2);
+    CHECK_EQ(sim_map_cache_live_count(), 2);
+    Buffers buffers(config);
+    std::string create_error;
+    SimVecEnv *vec = create_vec_env(config, maps, 3, buffers, &create_error);
+    REQUIRE(vec != nullptr);
+    CHECK_EQ(sim_map_cache_live_count(), 2);  // cache hits, no new entries
+    sim_vec_env_destroy(vec);
+    CHECK_EQ(sim_map_cache_live_count(), 2);  // the preload still holds them
+    REQUIRE(sim_map_cache_release(&config, map_pointers.data(), 2, error, sizeof error) == 0);
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+    CHECK(sim_map_cache_release(&config, map_pointers.data(), 2, error, sizeof error) != 0);  // nothing left to release
+}
+
+// test_map_load_failure.py: a map bin that cannot be loaded fails creation with an error, not a crash.
+TEST_CASE(unloadable_maps_fail_creation_cleanly) {
+    std::vector<char> map_bytes = read_bytes(reference_map("opendrive__Town01.bin"));
+    REQUIRE(map_bytes.size() > 1024);
+    std::string directory = output_dir("bad_maps");
+    std::vector<char> truncated(map_bytes.begin(), map_bytes.begin() + static_cast<std::ptrdiff_t>(map_bytes.size() / 2));
+    write_bytes(directory + "/truncated.bin", truncated);
+    std::vector<std::string> failures;
+    for (int32_t agent_count : {-1, 2147483647}) {
+        std::vector<char> corrupted = map_bytes;
+        std::memcpy(corrupted.data(), &agent_count, sizeof agent_count);
+        write_bytes(directory + "/agents_" + std::to_string(agent_count) + ".bin", corrupted);
+    }
+    for (const char *name : {"truncated.bin", "agents_-1.bin", "agents_2147483647.bin"}) {
+        for (bool use_map_cache : {true, false}) {
+            SimEnvConfig config = small_config(8);
+            config.use_map_cache = use_map_cache;
+            config.num_maps = 1;
+            Buffers buffers(config);
+            std::string error;
+            SimVecEnv *vec = create_vec_env(config, {directory + "/" + name}, 3, buffers, &error);
+            CHECK(vec == nullptr);
+            if (!CHECK(contains(error, "failed to initialise the env for map"))) test::note(error);
+            sim_vec_env_destroy(vec);
+            CHECK_EQ(sim_map_cache_live_count(), 0);
+        }
+        SimEnvConfig config = small_config(8);
+        std::string path = directory + "/" + name;
+        const char *pointer = path.c_str();
+        char error[SIM_ERROR_CAPACITY] = {};
+        CHECK(sim_map_cache_preload(&config, &pointer, 1, error, sizeof error) < 0);
+        CHECK_EQ(sim_map_cache_live_count(), 0);
+    }
+}

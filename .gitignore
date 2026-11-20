@@ -1,1 +1,5 @@
 /toolchain/
+/build/
+/runs/
+/tests/golden_large/
+__pycache__/

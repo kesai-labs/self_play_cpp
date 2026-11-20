@@ -1,0 +1,161 @@
+#include "ppo/ppo_update.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+
+namespace spc {
+
+void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, const Policy &policy, int chunk_rows,
+                             int64_t largest_reduction_count) {
+    SPC_CHECK(chunk_rows >= 1);
+    workspace.chunk_rows = chunk_rows;
+    train_workspace_create(device, workspace.train, policy.shape, chunk_rows);
+    workspace.advantage_stats = gpu::device_alloc<float>(device, 2, "update.advantage_stats");
+    workspace.advantage_sums = gpu::device_alloc<double>(device, 2, "update.advantage_sums");
+    workspace.loss_stat_sums = gpu::device_alloc<double>(device, LOSS_STAT_COUNT, "update.loss_stat_sums");
+    workspace.grad_sum_squares = gpu::device_alloc<double>(device, 2, "update.grad_sum_squares");
+    // the widest reduction writes 5 partial sums per block
+    int64_t largest = std::max<int64_t>({largest_reduction_count, policy.layout.total_count, chunk_rows});
+    workspace.partial_scratch_count = spc_reduce_partial_count(largest) * 5;
+    workspace.partial_scratch = gpu::device_alloc<double>(device, workspace.partial_scratch_count, "update.partial_scratch");
+    workspace.first_moment = gpu::device_alloc<float>(device, policy.layout.total_count, "update.adam_first_moment");
+    workspace.second_moment = gpu::device_alloc<float>(device, policy.layout.total_count, "update.adam_second_moment");
+    workspace.optimizer_step_count = 0;
+}
+
+void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, UpdateWorkspace &workspace,
+                              const RolloutView &rollout, const int32_t *row_index, int64_t row_count,
+                              const PpoSettings &settings, float ent_coef, float grad_weight) {
+    SPC_CHECK(row_count >= 2, "a minibatch needs at least two transitions for the advantage std, got {}", row_count);
+    SPC_CHECK(spc_reduce_partial_count(row_count) <= workspace.partial_scratch_count);
+    const cudaStream_t stream = device.stream;
+    const int action_count = policy.shape.sizes.action_count;
+
+    // ---- advantage mean and unbiased std over the minibatches of all ranks (rl.py:502-517)
+    gpu::device_stage(device, "advantage statistics");
+    const int64_t total_count = row_count * comm.world_size;
+    SPC_CUDA(spc_indexed_sum(stream, rollout.advantages, row_index, row_count, workspace.partial_scratch,
+                             workspace.advantage_sums));
+    comm_allreduce_sum_device_f64(comm, device, workspace.advantage_sums, 1);
+    SPC_CUDA(spc_indexed_squared_deviation(stream, rollout.advantages, row_index, row_count, workspace.advantage_sums,
+                                           total_count, workspace.partial_scratch, workspace.advantage_sums + 1));
+    comm_allreduce_sum_device_f64(comm, device, workspace.advantage_sums + 1, 1);
+    SPC_CUDA(spc_finish_advantage_stats(stream, workspace.advantage_sums, workspace.advantage_sums + 1, total_count,
+                                        workspace.advantage_stats));
+
+    const float mean_scale = 1.0f / (float) row_count;
+    // each rank contributes 1 / world_size of the averaged gradient
+    const float rank_grad_weight = grad_weight / (float) comm.world_size;
+    for (int64_t chunk_begin = 0; chunk_begin < row_count; chunk_begin += workspace.chunk_rows) {
+        const int chunk_row_count = (int) std::min<int64_t>(workspace.chunk_rows, row_count - chunk_begin);
+        const int32_t *chunk_index = row_index + chunk_begin;
+
+        policy_prepare_chunk(device, policy, workspace.train, rollout.observations, chunk_index, chunk_row_count);
+        policy_forward_train(device, policy, Network::actor, workspace.train, chunk_row_count);
+        SpcPolicyLoss policy_loss{
+            .logits = workspace.train.head_out,
+            .row_index = chunk_index,
+            .actions = rollout.actions,
+            .old_logprobs = rollout.logprobs,
+            .advantages = rollout.advantages,
+            .advantage_stats = workspace.advantage_stats,
+            .grad_logits_out = workspace.train.grad_head_out,
+            .partial_scratch = workspace.partial_scratch,
+            .stat_sums = workspace.loss_stat_sums,
+            .row_count = chunk_row_count,
+            .action_count = action_count,
+            .clip_coef = settings.clip_coef,
+            .ent_coef = ent_coef,
+            .mean_scale = mean_scale,
+            .grad_weight = rank_grad_weight,
+        };
+        gpu::device_stage(device, "loss");
+        SPC_CUDA(spc_ppo_policy_loss(stream, &policy_loss));
+        policy_backward(device, policy, Network::actor, workspace.train, chunk_row_count);
+
+        policy_forward_train(device, policy, Network::critic, workspace.train, chunk_row_count);
+        SpcValueLoss value_loss{
+            .values = workspace.train.head_out,
+            .row_index = chunk_index,
+            .old_values = rollout.values,
+            .advantages = rollout.advantages,
+            .grad_values_out = workspace.train.grad_head_out,
+            .partial_scratch = workspace.partial_scratch,
+            .stat_sums = workspace.loss_stat_sums + LOSS_STAT_VALUE,
+            .row_count = chunk_row_count,
+            .vf_coef = settings.vf_coef,
+            .vf_clip_coef = settings.vf_clip_coef,
+            .mean_scale = mean_scale,
+            .grad_weight = rank_grad_weight,
+        };
+        gpu::device_stage(device, "loss");
+        SPC_CUDA(spc_ppo_value_loss(stream, &value_loss));
+        policy_backward(device, policy, Network::critic, workspace.train, chunk_row_count);
+    }
+}
+
+void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateWorkspace &workspace,
+                        const PpoSettings &settings, double learning_rate) {
+    const cudaStream_t stream = device.stream;
+    const ParamLayout &layout = policy.layout;
+    gpu::device_stage(device, "optimizer step");
+    comm_allreduce_sum_device_f32(comm, device, policy.grads, layout.total_count);
+
+    // clip_grad_norm_ over the actor's and the critic's parameters (rl.py:542-549). The parameter buffer holds the
+    // actor's tensors first, then the critic's, so each group is one contiguous range.
+    struct Range {
+        int64_t begin, end;
+    };
+    const NetworkParamOffsets &actor = layout.networks[(int) Network::actor];
+    const NetworkParamOffsets &critic = layout.networks[(int) Network::critic];
+    std::array<Range, 2> groups = {Range{actor.begin, actor.end}, Range{critic.begin, critic.end}};
+    int group_count = 2;
+    if (!settings.separate_grad_clip) {
+        groups[0] = Range{0, layout.total_count};
+        group_count = 1;
+    }
+
+    workspace.optimizer_step_count += 1;
+    const double step = (double) workspace.optimizer_step_count;
+    const double bias_correction1 = 1.0 - std::pow(settings.adam_beta1, step);
+    const double bias_correction2 = 1.0 - std::pow(settings.adam_beta2, step);
+    for (int group = 0; group < group_count; ++group) {
+        const int64_t begin = groups[group].begin, count = groups[group].end - groups[group].begin;
+        SPC_CUDA(spc_sum_squares(stream, policy.grads + begin, count, workspace.partial_scratch,
+                                 workspace.grad_sum_squares + group));
+        // PyTorch passes these Python floats to float32 tensor operations: computed in double, used as float32
+        SpcAdamW adamw{
+            .params = policy.params + begin,
+            .grads = policy.grads + begin,
+            .first_moment = workspace.first_moment + begin,
+            .second_moment = workspace.second_moment + begin,
+            .grad_sum_squares = workspace.grad_sum_squares + group,
+            .n = count,
+            .max_grad_norm = settings.max_grad_norm,
+            .decay_factor = (float) (1.0 - learning_rate * settings.adam_weight_decay),
+            .one_minus_beta1 = (float) (1.0 - settings.adam_beta1),
+            .beta2 = (float) settings.adam_beta2,
+            .one_minus_beta2 = (float) (1.0 - settings.adam_beta2),
+            .step_size = (float) (learning_rate / bias_correction1),
+            .bias_correction2_sqrt = (float) std::sqrt(bias_correction2),
+            .eps = (float) settings.adam_eps,
+        };
+        SPC_CUDA(spc_adamw_step(stream, &adamw));
+    }
+    if (group_count == 1) {
+        // one norm for everything: report it for both groups
+        SPC_CUDA(cudaMemcpyAsync(workspace.grad_sum_squares + 1, workspace.grad_sum_squares, sizeof(double),
+                                 cudaMemcpyDeviceToDevice, stream));
+    }
+    policy_refresh_weights(device, policy);
+    SPC_CUDA(spc_zero_f32(stream, policy.grads, layout.total_count));
+    gpu::device_stage(device, "other");
+}
+
+double cosine_annealing_learning_rate(double base_learning_rate, int64_t epoch, int64_t schedule_epochs) {
+    if (schedule_epochs <= 0) return base_learning_rate;
+    return 0.5 * base_learning_rate * (1.0 + std::cos(std::numbers::pi * (double) epoch / (double) schedule_epochs));
+}
+
+}  // namespace spc

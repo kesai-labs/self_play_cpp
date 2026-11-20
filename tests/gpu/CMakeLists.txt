@@ -1,0 +1,5 @@
+if(NOT TARGET spc_gpu)
+    return()
+endif()
+spc_add_test(test_slot_encoder SOURCES test_slot_encoder.cpp LIBS spc_gpu LABELS gpu)
+spc_add_test(test_tensor_core_peak SOURCES test_tensor_core_peak.cpp LIBS spc_gpu LABELS gpu)

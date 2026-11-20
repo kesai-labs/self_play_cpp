@@ -1,0 +1,6 @@
+if(NOT TARGET spc_policy)
+    return()
+endif()
+# Needs tests/golden_large/policy_full.safetensors; tools/export_policy_goldens.py full creates it.
+spc_add_test(test_policy_parity SOURCES test_policy_parity.cpp LIBS spc_policy LABELS gpu parity)
+spc_add_test(test_policy_init SOURCES test_policy_init.cpp LIBS spc_policy LABELS cpu)

@@ -1,0 +1,18 @@
+# gpu: CUDA kernels behind the C-style interface gpu_api.h, plus the host-side device utilities.
+if(NOT SPC_ENABLE_CUDA)
+    return()
+endif()
+spc_add_library(spc_gpu
+    SOURCES
+        device.cpp
+        tensor_core_peak.cpp
+        kernels/dense.cu
+        kernels/optimizer.cu
+        kernels/ppo.cu
+        kernels/select.cu
+        kernels/slot_encoder.cu
+        kernels/tensor_core_peak.cu
+        reference/slot_encoder_reference.cpp
+    LIBS spc_base CUDA::cudart_static CUDA::cublas)
+# Same code generation options as the reference's NVRTC build of these kernels.
+set_source_files_properties(kernels/slot_encoder.cu PROPERTIES COMPILE_OPTIONS "--extra-device-vectorization")

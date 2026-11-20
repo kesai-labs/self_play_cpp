@@ -1,0 +1,1013 @@
+/* The simulator translation unit: the verbatim reference sources (sim/drive/) plus the port of the reference's
+ * C binding layer behind sim/sim_api.h. Reference line numbers below are for PufferDrive at sim/REFERENCE_COMMIT.
+ *
+ * Built by the system gcc 15 with the reference's floating-point flags (-O3 -fwrapv -ffp-contract=off, no -march):
+ * bit-identical trajectories depend on them. See sim/CMakeLists.txt.
+ */
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Exactly one translation unit may include the simulator: its headers define non-static functions and have no
+ * include guards. sim/drive is a system include directory, so the reference's own warnings stay out of ours. */
+#include <drive.h>
+
+#include "sim/sim_api.h"
+
+/* ---- The config enums must keep the simulator's values (constants.h) ---- */
+_Static_assert(SIM_SIMULATION_MODE_GIGAFLOW == SIMULATION_MODE_GIGAFLOW, "simulation_mode");
+_Static_assert(SIM_SIMULATION_MODE_REPLAY == SIMULATION_MODE_REPLAY, "simulation_mode");
+_Static_assert(SIM_INFRACTION_BEHAVIOR_IGNORE == INFRACTION_BEHAVIOR_IGNORE, "infraction behavior");
+_Static_assert(SIM_INFRACTION_BEHAVIOR_STOP == INFRACTION_BEHAVIOR_STOP, "infraction behavior");
+_Static_assert(SIM_CONTROL_MODE_CONTROL_VEHICLES == CONTROL_MODE_VEHICLES, "control_mode");
+_Static_assert(SIM_CONTROL_MODE_CONTROL_SDC_ONLY == CONTROL_MODE_SDC_ONLY, "control_mode");
+_Static_assert(SIM_CONTROLLER_STATIC == CONTROLLER_STATIC, "controller");
+_Static_assert(SIM_CONTROLLER_POLICY == CONTROLLER_POLICY, "controller");
+_Static_assert(SIM_CONTROLLER_REPLAY == CONTROLLER_REPLAY, "controller");
+_Static_assert(SIM_CONTROLLER_IDM == CONTROLLER_IDM, "controller");
+_Static_assert(SIM_CONTROLLER_PDM == CONTROLLER_PDM, "controller");
+_Static_assert(SIM_NON_VEHICLE_CONTROLLER_STATIC == CONTROLLER_STATIC, "non_vehicle_controller");
+_Static_assert(SIM_NON_VEHICLE_CONTROLLER_POLICY == CONTROLLER_POLICY, "non_vehicle_controller");
+_Static_assert(SIM_NON_VEHICLE_CONTROLLER_REPLAY == CONTROLLER_REPLAY, "non_vehicle_controller");
+_Static_assert(SIM_NON_VEHICLE_CONTROLLER_IDM == CONTROLLER_IDM, "non_vehicle_controller");
+_Static_assert(SIM_NON_VEHICLE_CONTROLLER_PDM == CONTROLLER_PDM, "non_vehicle_controller");
+_Static_assert(SIM_INIT_MODE_CREATE_ALL_VALID == INIT_MODE_CREATE_ALL_VALID, "init_mode");
+_Static_assert(SIM_INIT_MODE_CREATE_CONTROLLABLE_TYPES == INIT_MODE_CREATE_CONTROLLABLE_TYPES, "init_mode");
+_Static_assert(SIM_GOAL_REGEN_MODE_FINITE == GOAL_REGEN_FINITE, "goal_regen_mode");
+_Static_assert(SIM_GOAL_REGEN_MODE_ROLLING == GOAL_REGEN_ROLLING, "goal_regen_mode");
+_Static_assert(SIM_GOAL_SOURCE_ROUTE == GOAL_SOURCE_ROUTE, "goal_source");
+_Static_assert(SIM_GOAL_SOURCE_MAP == GOAL_SOURCE_MAP, "goal_source");
+_Static_assert(SIM_GOAL_SOURCE_GT == GOAL_SOURCE_GT, "goal_source");
+_Static_assert(SIM_GOAL_SOURCE_EXTERNAL == GOAL_SOURCE_EXTERNAL, "goal_source");
+_Static_assert(SIM_GOAL_SOURCE_GT_MAP == GOAL_SOURCE_GT_MAP, "goal_source");
+/* C and C++ must lay SimEnvConfig out identically: every enum field is int-sized in both languages. */
+_Static_assert(sizeof(SimSimulationMode) == sizeof(int), "enum size");
+_Static_assert(sizeof(SimNonVehicleController) == sizeof(int), "enum size");
+/* vec_log and my_log treat Log as an array of floats. */
+_Static_assert(sizeof(Log) % sizeof(float) == 0, "Log must hold only floats");
+
+/* Values of Drive constructor keys the YAML does not set (drive.py:28-155 defaults, training). */
+#define SIM_TRAINING_EVAL_MODE 0
+#define SIM_TRAINING_NUM_EVAL_SCENARIOS 16 /* drive.py num_eval_scenarios; my_shared reads it for eval_training_render */
+#define SIM_CONDITIONING_ACCEL_SCALE 1.0   /* drive.py conditioning_accel_scale */
+#define SIM_COSIM_PARTNER_SLOTS 0
+#define SIM_COSIM_EVAL_SEMANTICS 0
+#define SIM_USE_EXACT_EPISODE_SEED 0 /* eval_mode and eval_scenario_seeds only */
+/* Seeds must survive the binding's non-negative int64 conversion (binding.c:19-36). */
+#define SIM_SEED_LIMIT (UINT64_C(1) << 63)
+
+/* Serialises every access to the global map cache of map_data.h (g_map_cache): init, c_close, preload, release. */
+static pthread_mutex_t g_sim_map_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+__attribute__((format(printf, 3, 4))) static int sim_fail(char *error, size_t error_capacity, const char *format,
+                                                          ...) {
+    if (error != NULL && error_capacity > 0) {
+        va_list args;
+        va_start(args, format);
+        vsnprintf(error, error_capacity, format, args);
+        va_end(args);
+    }
+    return -1;
+}
+
+/* ---- Derived values: drive.py Drive.__init__ (drive.py:156-447), in Python's double arithmetic ---- */
+
+typedef struct SimDerivedConfig {
+    double max_speed_mps;       /* drive.py:158: base_max_speed_mps when max_speed_mps is null */
+    int obs_slots_lane_kept;    /* drive.py:362 compute_effective_road_obs_count */
+    int obs_slots_boundary_kept;
+    int non_vehicle_controller; /* drive.py:434-438: "auto" resolved */
+} SimDerivedConfig;
+
+/* drive.py:15-16: int(max_count * (1.0 - float(dropout))), truncating toward zero. */
+static int sim_effective_road_obs_count(int max_count, double dropout) {
+    return (int) ((double) max_count * (1.0 - dropout));
+}
+
+static void sim_derive_config(const SimEnvConfig *config, SimDerivedConfig *derived) {
+    derived->max_speed_mps = config->max_speed_mps.has_value ? config->max_speed_mps.value : config->base_max_speed_mps;
+    derived->obs_slots_lane_kept = sim_effective_road_obs_count(config->obs_slots_lane_n, config->obs_dropout_lane);
+    derived->obs_slots_boundary_kept
+        = sim_effective_road_obs_count(config->obs_slots_boundary_n, config->obs_dropout_boundary);
+    if (config->non_vehicle_controller == SIM_NON_VEHICLE_CONTROLLER_AUTO) {
+        int follows_route = config->non_sdc_controller == SIM_CONTROLLER_IDM
+            || config->non_sdc_controller == SIM_CONTROLLER_PDM;
+        derived->non_vehicle_controller = follows_route ? CONTROLLER_REPLAY : (int) config->non_sdc_controller;
+    } else {
+        derived->non_vehicle_controller = (int) config->non_vehicle_controller;
+    }
+}
+
+int sim_scripted_pedestrian_slots(const SimEnvConfig *config, int agents_in_env) {
+    if (!(config->scripted_pedestrian_ratio > 0.0)) {
+        return 0; /* drive.py:638: ratio <= 0.0 */
+    }
+    /* Python's round(x, 6) rounds the exact binary value correctly to 6 decimals and parses it back; glibc's
+     * printf and strtod are correctly rounded too, so this reproduces it bit for bit. */
+    char text[64];
+    snprintf(text, sizeof text, "%.6f", config->scripted_pedestrian_ratio * (double) agents_in_env);
+    return (int) ceil(strtod(text, NULL));
+}
+
+/* ---- Observation layout and action tables ---- */
+
+void sim_observation_layout(const SimEnvConfig *config, SimObservationLayout *layout) {
+    SimDerivedConfig derived;
+    sim_derive_config(config, &derived);
+    layout->ego_feature_count = EGO_FEATURES;
+    layout->reward_coefficient_count = config->reward_conditioning ? NUM_REWARD_COEFS : 0;
+    layout->goal_feature_count = config->num_goals * GOAL_FEATURES;
+    layout->context_feature_count = layout->reward_coefficient_count + layout->goal_feature_count;
+    layout->partner_slot_count = config->obs_slots_partners_n;
+    layout->partner_feature_count = PARTNER_ROW_FEATURES;
+    layout->lane_slot_count = derived.obs_slots_lane_kept;
+    layout->lane_feature_count = LANE_ROW_FEATURES;
+    layout->boundary_slot_count = derived.obs_slots_boundary_kept;
+    layout->boundary_feature_count = BOUNDARY_FEATURES;
+    layout->traffic_control_slot_count = config->obs_slots_traffic_controls_n;
+    layout->traffic_control_feature_count
+        = TRAFFIC_CONTROL_FEATURES + (config->obs_traffic_light_yellow_remaining ? TRAFFIC_CONTROL_YELLOW_REMAINING_FEATURES : 0);
+    layout->traffic_control_type_count = NUM_TRAFFIC_CONTROL_TYPES;
+    layout->traffic_control_state_count = NUM_TRAFFIC_CONTROL_STATES;
+    layout->valid_count_feature_count = OBS_VALID_COUNT_FEATURES;
+    layout->row_float_count = layout->ego_feature_count + layout->context_feature_count
+        + layout->partner_slot_count * layout->partner_feature_count
+        + layout->lane_slot_count * layout->lane_feature_count
+        + layout->boundary_slot_count * layout->boundary_feature_count
+        + layout->traffic_control_slot_count * layout->traffic_control_feature_count + layout->valid_count_feature_count;
+
+    /* The simulator's own size formula (drive.h compute_observation_size) must agree: it sizes what c_step writes. */
+    Drive probe;
+    memset(&probe, 0, sizeof probe);
+    probe.obs_slots_partners_n = config->obs_slots_partners_n;
+    probe.obs_slots_lane_kept = derived.obs_slots_lane_kept;
+    probe.obs_slots_boundary_kept = derived.obs_slots_boundary_kept;
+    probe.obs_slots_traffic_controls_n = config->obs_slots_traffic_controls_n;
+    probe.obs_traffic_light_yellow_remaining = (int) config->obs_traffic_light_yellow_remaining;
+    probe.reward_conditioning = (int) config->reward_conditioning;
+    probe.num_goals = config->num_goals;
+    if (compute_observation_size(&probe) != layout->row_float_count) {
+        fprintf(stderr, "sim_observation_layout: row size %d differs from compute_observation_size %d\n",
+                layout->row_float_count, compute_observation_size(&probe));
+        abort();
+    }
+}
+
+int sim_action_float_count(void) {
+    return 2;
+}
+
+const float *sim_jerk_long_values(int *count) {
+    *count = NUM_JERK_LONG_ACTIONS;
+    return JERK_LONG;
+}
+
+const float *sim_jerk_lat_values(int *count) {
+    *count = NUM_JERK_LAT_ACTIONS;
+    return JERK_LAT;
+}
+
+int sim_discrete_action_count(void) {
+    return NUM_JERK_LONG_ACTIONS * NUM_JERK_LAT_ACTIONS;
+}
+
+void sim_discrete_action_table(float *table) {
+    const float long_negative_scale = -JERK_LONG[0];
+    const float long_positive_scale = JERK_LONG[NUM_JERK_LONG_ACTIONS - 1];
+    const float lat_scale = JERK_LAT[NUM_JERK_LAT_ACTIONS - 1];
+    for (int class_idx = 0; class_idx < sim_discrete_action_count(); class_idx++) {
+        float jerk_long = JERK_LONG[class_idx / NUM_JERK_LAT_ACTIONS];
+        float jerk_lat = JERK_LAT[class_idx % NUM_JERK_LAT_ACTIONS];
+        table[2 * class_idx] = jerk_long < 0.0f ? jerk_long / long_negative_scale : jerk_long / long_positive_scale;
+        table[2 * class_idx + 1] = jerk_lat / lat_scale;
+    }
+}
+
+/* ---- Validation ---- */
+
+static int sim_enum_in_range(int value, int first, int last) {
+    return value >= first && value <= last;
+}
+
+int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t error_capacity) {
+    const SimEnvConfig *c = config;
+    SimDerivedConfig derived;
+    sim_derive_config(c, &derived);
+
+    /* Enum values (drive.py's dict lookups would raise KeyError on unknown option strings). */
+    if (!sim_enum_in_range((int) c->simulation_mode, SIM_SIMULATION_MODE_GIGAFLOW, SIM_SIMULATION_MODE_REPLAY)
+        || !sim_enum_in_range((int) c->collision_behavior, SIM_INFRACTION_BEHAVIOR_IGNORE, SIM_INFRACTION_BEHAVIOR_STOP)
+        || !sim_enum_in_range((int) c->offroad_behavior, SIM_INFRACTION_BEHAVIOR_IGNORE, SIM_INFRACTION_BEHAVIOR_STOP)
+        || !sim_enum_in_range((int) c->traffic_light_behavior, SIM_INFRACTION_BEHAVIOR_IGNORE,
+                              SIM_INFRACTION_BEHAVIOR_STOP)
+        || !sim_enum_in_range((int) c->stop_sign_behavior, SIM_INFRACTION_BEHAVIOR_IGNORE, SIM_INFRACTION_BEHAVIOR_STOP)
+        || !sim_enum_in_range((int) c->control_mode, SIM_CONTROL_MODE_CONTROL_VEHICLES,
+                              SIM_CONTROL_MODE_CONTROL_SDC_ONLY)
+        || !sim_enum_in_range((int) c->sdc_controller, SIM_CONTROLLER_STATIC, SIM_CONTROLLER_PDM)
+        || !sim_enum_in_range((int) c->non_sdc_controller, SIM_CONTROLLER_STATIC, SIM_CONTROLLER_PDM)
+        || !sim_enum_in_range((int) c->non_vehicle_controller, SIM_NON_VEHICLE_CONTROLLER_AUTO,
+                              SIM_NON_VEHICLE_CONTROLLER_PDM)
+        || !sim_enum_in_range((int) c->init_mode, SIM_INIT_MODE_CREATE_ALL_VALID,
+                              SIM_INIT_MODE_CREATE_CONTROLLABLE_TYPES)
+        || !sim_enum_in_range((int) c->goal_regen_mode, SIM_GOAL_REGEN_MODE_FINITE, SIM_GOAL_REGEN_MODE_ROLLING)
+        || !sim_enum_in_range((int) c->goal_source, SIM_GOAL_SOURCE_ROUTE, SIM_GOAL_SOURCE_GT_MAP)) {
+        return sim_fail(error, error_capacity, "an enum option of the env config holds an unknown value");
+    }
+    if (memchr(c->map_dir, '\0', SIM_PATH_CAPACITY) == NULL) {
+        return sim_fail(error, error_capacity, "map_dir is not NUL-terminated within SIM_PATH_CAPACITY");
+    }
+
+    /* drive.py Drive.__init__ (drive.py:156-447), double arithmetic, in its order. */
+    if (!(0.0 <= c->spawn_lateral_offset_max_frac && c->spawn_lateral_offset_max_frac <= 1.0)) {
+        return sim_fail(error, error_capacity, "spawn_lateral_offset_max_frac must be in [0, 1], got %g",
+                        c->spawn_lateral_offset_max_frac);
+    }
+    if (!(0.0 <= c->spawn_heading_max_deg && c->spawn_heading_max_deg <= 180.0)) {
+        return sim_fail(error, error_capacity, "spawn_heading_max_deg must be in [0, 180], got %g",
+                        c->spawn_heading_max_deg);
+    }
+    if (c->pose_noise_xy_m < 0.0 || c->pose_noise_yaw_deg < 0.0) {
+        return sim_fail(error, error_capacity, "pose noise must be >= 0, got xy %g, yaw %g", c->pose_noise_xy_m,
+                        c->pose_noise_yaw_deg);
+    }
+    if (!(0.0 <= c->speed_limit_random_prob && c->speed_limit_random_prob <= 1.0)) {
+        return sim_fail(error, error_capacity, "speed_limit_random_prob must be in [0, 1], got %g",
+                        c->speed_limit_random_prob);
+    }
+    if (!isfinite(c->speed_limit_random_delta_mps) || c->speed_limit_random_delta_mps < 0.0) {
+        return sim_fail(error, error_capacity, "speed_limit_random_delta_mps must be finite and >= 0, got %g",
+                        c->speed_limit_random_delta_mps);
+    }
+    if (!(0.0 < c->speed_limit_random_min_mps && c->speed_limit_random_min_mps <= c->speed_limit_random_max_mps
+          && c->speed_limit_random_max_mps < INFINITY)) {
+        return sim_fail(error, error_capacity,
+                        "speed_limit_random_min_mps/max_mps must satisfy 0 < min <= max, got %g / %g",
+                        c->speed_limit_random_min_mps, c->speed_limit_random_max_mps);
+    }
+    if (!isfinite(c->conditioning_speed_scale) || c->conditioning_speed_scale < 1.0) {
+        return sim_fail(error, error_capacity, "conditioning_speed_scale must be finite and >= 1, got %g",
+                        c->conditioning_speed_scale);
+    }
+    if (!(0.0 < c->traffic_light_green_min_s && c->traffic_light_green_min_s <= 10.0)
+        || !(0.0 < c->traffic_light_yellow_min_s && c->traffic_light_yellow_min_s <= c->traffic_light_yellow_max_s
+             && c->traffic_light_yellow_max_s < INFINITY)) {
+        return sim_fail(error, error_capacity,
+                        "traffic light cycle: need 0 < traffic_light_green_min_s <= 10 and 0 < yellow_min <= "
+                        "yellow_max. Got: %g, %g, %g",
+                        c->traffic_light_green_min_s, c->traffic_light_yellow_min_s, c->traffic_light_yellow_max_s);
+    }
+    if (c->replay_expert_agents != 0 && c->replay_expert_agents != 1) {
+        return sim_fail(error, error_capacity, "replay_expert_agents must be 0 or 1. Got: %d", c->replay_expert_agents);
+    }
+    if (c->preload_map_cache && !c->use_map_cache) {
+        return sim_fail(error, error_capacity, "preload_map_cache requires use_map_cache to be true");
+    }
+    if (!isfinite(c->scripted_pedestrian_ratio) || c->scripted_pedestrian_ratio < 0.0) {
+        return sim_fail(error, error_capacity, "scripted_pedestrian_ratio must be finite and >= 0. Got: %g",
+                        c->scripted_pedestrian_ratio);
+    }
+    if (c->scripted_pedestrian_ratio > 0.0 && c->simulation_mode != SIM_SIMULATION_MODE_GIGAFLOW) {
+        return sim_fail(error, error_capacity,
+                        "scripted_pedestrian_ratio > 0 needs gigaflow simulation_mode without cosim_partner_slots");
+    }
+    if (c->goal_source == SIM_GOAL_SOURCE_EXTERNAL && c->simulation_mode != SIM_SIMULATION_MODE_GIGAFLOW) {
+        return sim_fail(error, error_capacity,
+                        "goal_source 'external' is only supported in gigaflow simulation_mode (co-sim)");
+    }
+    if (!(0.0 < c->pdm_horizon_s && c->pdm_horizon_s < INFINITY)) {
+        return sim_fail(error, error_capacity, "pdm_horizon_s must be finite and > 0. Got: %g", c->pdm_horizon_s);
+    }
+    if ((c->sdc_controller == SIM_CONTROLLER_PDM || c->non_sdc_controller == SIM_CONTROLLER_PDM)
+        && c->simulation_mode == SIM_SIMULATION_MODE_GIGAFLOW && c->goal_source != SIM_GOAL_SOURCE_ROUTE) {
+        return sim_fail(error, error_capacity,
+                        "the pdm controller follows the agent's route: gigaflow needs goal_source 'route'");
+    }
+    if (!isfinite(c->obs_norm_speed_mps) || c->obs_norm_speed_mps <= 0.0) {
+        return sim_fail(error, error_capacity, "obs_norm_speed_mps must be finite and > 0. Got: %g",
+                        c->obs_norm_speed_mps);
+    }
+    if (!isfinite(c->red_light_train_front_margin_m) || c->red_light_train_front_margin_m < 0.0) {
+        return sim_fail(error, error_capacity, "red_light_train_front_margin_m must be finite and >= 0. Got: %g",
+                        c->red_light_train_front_margin_m);
+    }
+    if (!isfinite(c->obs_partner_split_length_m) || c->obs_partner_split_length_m < 0.0) {
+        return sim_fail(error, error_capacity, "obs_partner_split_length_m must be finite and >= 0. Got: %g",
+                        c->obs_partner_split_length_m);
+    }
+    if (!(0.0 <= c->obs_lane_width_clip_min_m && c->obs_lane_width_clip_min_m < INFINITY)
+        || !(0.0 <= c->obs_lane_width_clip_max_m && c->obs_lane_width_clip_max_m < INFINITY)
+        || (c->obs_lane_width_clip_max_m > 0.0 && c->obs_lane_width_clip_min_m > c->obs_lane_width_clip_max_m)) {
+        return sim_fail(error, error_capacity,
+                        "obs_lane_width_clip_min_m/max_m must be finite, >= 0 and min <= max (max 0 disables), got "
+                        "%g / %g",
+                        c->obs_lane_width_clip_min_m, c->obs_lane_width_clip_max_m);
+    }
+    if (c->eval_standstill_jerk_deadband_mps3 < 0.0) {
+        return sim_fail(error, error_capacity, "eval_standstill_jerk_deadband_mps3 must be >= 0. Got: %g",
+                        c->eval_standstill_jerk_deadband_mps3);
+    }
+    if (!(0.0 <= c->obs_dropout_lane && c->obs_dropout_lane <= 1.0 && 0.0 <= c->obs_dropout_boundary
+          && c->obs_dropout_boundary <= 1.0)) {
+        return sim_fail(error, error_capacity, "obs_dropout_lane and obs_dropout_boundary must be within [0, 1]");
+    }
+    if (c->obs_slots_lane_n < 0 || c->obs_slots_boundary_n < 0) {
+        return sim_fail(error, error_capacity, "obs_slots_lane_n and obs_slots_boundary_n must be >= 0");
+    }
+
+    /* binding.c my_shared (binding.c:253-268). */
+    if (c->min_agents_per_env <= 0 || c->max_agents_per_env <= 0) {
+        return sim_fail(error, error_capacity, "min_agents_per_env and max_agents_per_env must be > 0");
+    }
+    if (c->min_agents_per_env > c->max_agents_per_env) {
+        return sim_fail(error, error_capacity, "min_agents_per_env must be <= max_agents_per_env");
+    }
+    if (c->simulation_mode == SIM_SIMULATION_MODE_GIGAFLOW && c->num_agents < c->min_agents_per_env) {
+        return sim_fail(error, error_capacity, "num_agents must be >= min_agents_per_env");
+    }
+    if (c->eval_training_render && c->num_agents < c->max_agents_per_env) {
+        return sim_fail(error, error_capacity, "eval_training_render requires num_agents >= max_agents_per_env");
+    }
+
+    /* binding.c my_init (binding.c:483-681): the same values after the float conversions the binding applies. */
+    float green_min_s = (float) c->traffic_light_green_min_s;
+    float yellow_min_s = (float) c->traffic_light_yellow_min_s;
+    float yellow_max_s = (float) c->traffic_light_yellow_max_s;
+    if (!(green_min_s > 0.0f) || green_min_s > TL_DEFAULT_GREEN_DURATION || !(yellow_min_s > 0.0f)
+        || !(yellow_max_s >= yellow_min_s) || !isfinite(yellow_max_s)) {
+        return sim_fail(error, error_capacity,
+                        "traffic light cycle: need 0 < green_min <= 10 and 0 < yellow_min <= yellow_max");
+    }
+    float goal_heading_max_deg = (float) c->goal_heading_max_deg;
+    if (goal_heading_max_deg < 0.0f || goal_heading_max_deg > 180.0f) {
+        return sim_fail(error, error_capacity, "goal_heading_max_deg must be in [0, 180]. Got: %d",
+                        (int) goal_heading_max_deg);
+    }
+    if (c->num_goals < 1 || c->num_goals > MAX_GOALS) {
+        return sim_fail(error, error_capacity, "num_goals must be in [1, %d]. Got: %d", MAX_GOALS, c->num_goals);
+    }
+    float max_speed_mps = (float) derived.max_speed_mps;
+    if (!(max_speed_mps > 0.0f) || !isfinite(max_speed_mps)) {
+        return sim_fail(error, error_capacity, "max_speed_mps must be a positive finite float");
+    }
+    float speed_limit_random_prob = (float) c->speed_limit_random_prob;
+    float speed_limit_random_delta_mps = (float) c->speed_limit_random_delta_mps;
+    float speed_limit_random_min_mps = (float) c->speed_limit_random_min_mps;
+    float speed_limit_random_max_mps = (float) c->speed_limit_random_max_mps;
+    if (!(speed_limit_random_prob >= 0.0f && speed_limit_random_prob <= 1.0f)) {
+        return sim_fail(error, error_capacity, "speed_limit_random_prob must be in [0, 1]");
+    }
+    if (!(speed_limit_random_delta_mps >= 0.0f) || !isfinite(speed_limit_random_delta_mps)) {
+        return sim_fail(error, error_capacity, "speed_limit_random_delta_mps must be finite and >= 0");
+    }
+    if (!(speed_limit_random_min_mps > 0.0f && speed_limit_random_min_mps <= speed_limit_random_max_mps)
+        || !isfinite(speed_limit_random_max_mps)) {
+        return sim_fail(error, error_capacity, "speed limit clip must satisfy 0 < min <= max (finite)");
+    }
+    float conditioning_speed_scale = (float) c->conditioning_speed_scale;
+    if (!(conditioning_speed_scale >= 1.0f) || !isfinite(conditioning_speed_scale)) {
+        return sim_fail(error, error_capacity, "conditioning_speed_scale must be finite and >= 1");
+    }
+    if (c->stagger_first_episode
+        && (c->init_step_min_horizon < 1 || c->init_step + c->init_step_min_horizon > c->scenario_length)) {
+        return sim_fail(error, error_capacity,
+                        "stagger_first_episode needs 1 <= init_step_min_horizon <= scenario_length - init_step");
+    }
+    float pdm_horizon_s = (float) c->pdm_horizon_s;
+    if (!(pdm_horizon_s > 0.0f) || !isfinite(pdm_horizon_s)) {
+        return sim_fail(error, error_capacity, "pdm_horizon_s must be a positive finite float");
+    }
+    float red_light_train_front_margin_m = (float) c->red_light_train_front_margin_m;
+    if (!(red_light_train_front_margin_m >= 0.0f) || !isfinite(red_light_train_front_margin_m)) {
+        return sim_fail(error, error_capacity, "red_light_train_front_margin_m must be finite and >= 0");
+    }
+    float obs_partner_split_length_m = (float) c->obs_partner_split_length_m;
+    if (!(obs_partner_split_length_m >= 0.0f) || !isfinite(obs_partner_split_length_m)) {
+        return sim_fail(error, error_capacity, "obs_partner_split_length_m must be finite and >= 0");
+    }
+    float lane_width_clip_min_m = (float) c->obs_lane_width_clip_min_m;
+    float lane_width_clip_max_m = (float) c->obs_lane_width_clip_max_m;
+    if (!(lane_width_clip_min_m >= 0.0f) || !isfinite(lane_width_clip_min_m) || !(lane_width_clip_max_m >= 0.0f)
+        || !isfinite(lane_width_clip_max_m)
+        || (lane_width_clip_max_m > 0.0f && lane_width_clip_min_m > lane_width_clip_max_m)) {
+        return sim_fail(error, error_capacity, "obs_lane_width_clip_min_m/max_m must be finite, >= 0 and min <= max");
+    }
+    float partner_blindness_prob = (float) c->partner_blindness_prob;
+    float partner_blindness_prob_min = (float) c->partner_blindness_prob_min;
+    if (!(partner_blindness_prob_min >= 0.0f && partner_blindness_prob_min <= partner_blindness_prob)) {
+        return sim_fail(error, error_capacity, "partner_blindness_prob_min must be within [0, partner_blindness_prob]");
+    }
+    return 0;
+}
+
+/* ---- One sub-environment: binding.c my_init (binding.c:483-692) ---- */
+
+/* my_reseed (binding.c:38-43). */
+static void sim_reseed(Drive *env, uint64_t seed) {
+    env->init_seed = seed;
+    rng_seed(&env->seed_stream_rng, seed);
+    env->timestep = -1; /* defeats c_reset's timestep==0 fast path so the new stream regenerates the episode */
+}
+
+/* Fills env from the config like my_init does from drive.py's kwargs, then runs init(). The caller holds
+ * g_sim_map_cache_mutex. On failure the env still needs c_close (as env_init does). */
+static int sim_init_drive(Drive *env, const SimEnvConfig *c, const char *map_file, int max_agents, uint64_t seed,
+                          char *error, size_t error_capacity) {
+    if (sim_validate_env_config(c, error, error_capacity) != 0) {
+        return -1;
+    }
+    if (seed >= SIM_SEED_LIMIT) {
+        return sim_fail(error, error_capacity, "seed must be a non-negative 63-bit integer");
+    }
+    SimDerivedConfig derived;
+    sim_derive_config(c, &derived);
+
+    env->reward_goal = (float) c->reward_goal;
+    env->reward_collision = (float) c->reward_collision;
+    env->reward_offroad = (float) c->reward_offroad;
+    env->reward_comfort = (float) c->reward_comfort;
+    env->reward_lane_align = (float) c->reward_lane_align;
+    env->reward_vel_align = (float) c->reward_vel_align;
+    env->reward_lane_center = (float) c->reward_lane_center;
+    env->reward_center_bias = (float) c->reward_center_bias;
+    env->reward_velocity = (float) c->reward_velocity;
+    env->reward_reverse = (float) c->reward_reverse;
+    env->reward_stop_line = (float) c->reward_stop_line;
+    env->reward_timestep = (float) c->reward_timestep;
+    env->reward_overspeed = (float) c->reward_overspeed;
+    env->collision_behavior = (int) c->collision_behavior;
+    env->offroad_behavior = (int) c->offroad_behavior;
+    env->disable_red_light_infractions = (int) c->disable_red_light_infractions;
+    env->disable_stop_sign_infractions = (int) c->disable_stop_sign_infractions;
+    env->traffic_light_green_min_s = (float) c->traffic_light_green_min_s;
+    env->traffic_light_yellow_min_s = (float) c->traffic_light_yellow_min_s;
+    env->traffic_light_yellow_max_s = (float) c->traffic_light_yellow_max_s;
+    env->traffic_light_behavior = (int) c->traffic_light_behavior;
+    env->stop_sign_behavior = (int) c->stop_sign_behavior;
+    env->use_map_cache = (int) c->use_map_cache;
+    env->use_neighbor_cache = (int) c->use_neighbor_cache;
+    sim_reseed(env, seed);
+    env->use_exact_episode_seed = SIM_USE_EXACT_EPISODE_SEED;
+    env->goal_radius = (float) c->goal_radius;
+    env->min_goal_spacing = (float) c->min_goal_spacing;
+    env->max_goal_spacing = (float) c->max_goal_spacing;
+    env->goal_heading_max_deg = (float) c->goal_heading_max_deg;
+    env->num_goals = c->num_goals;
+    env->goal_regen_mode = (int) c->goal_regen_mode;
+    env->goal_source = (int) c->goal_source;
+    env->obs_slots_boundary_n = c->obs_slots_boundary_n;
+    env->obs_slots_lane_n = c->obs_slots_lane_n;
+    env->obs_slots_partners_n = c->obs_slots_partners_n;
+    env->obs_slots_traffic_controls_n = c->obs_slots_traffic_controls_n;
+    env->obs_traffic_light_yellow_remaining = (int) c->obs_traffic_light_yellow_remaining;
+    env->traffic_lights_enabled = (int) c->traffic_lights_enabled;
+    env->stop_signs_enabled = (int) c->stop_signs_enabled;
+    env->obs_lane_stride = c->obs_lane_stride;
+    env->obs_boundary_stride = c->obs_boundary_stride;
+    env->obs_stride_merge_segments = (int) c->obs_stride_merge_segments;
+    env->dt = (float) c->dt;
+    env->base_max_speed_mps = (float) c->base_max_speed_mps;
+    env->max_speed_mps = (float) derived.max_speed_mps;
+    env->spawn_lateral_offset_max_frac = (float) c->spawn_lateral_offset_max_frac;
+    env->spawn_heading_max_deg = (float) c->spawn_heading_max_deg;
+    env->pose_noise_xy_m = (float) c->pose_noise_xy_m;
+    /* binding.c:561, float arithmetic evaluated left to right */
+    env->pose_noise_yaw_rad = (float) c->pose_noise_yaw_deg * (float) M_PI / 180.0f;
+    env->speed_limit_random_prob = (float) c->speed_limit_random_prob;
+    env->speed_limit_random_delta_mps = (float) c->speed_limit_random_delta_mps;
+    env->speed_limit_random_min_mps = (float) c->speed_limit_random_min_mps;
+    env->speed_limit_random_max_mps = (float) c->speed_limit_random_max_mps;
+    env->goal_speed = (float) c->goal_speed;
+    env->conditioning_accel_scale = (float) SIM_CONDITIONING_ACCEL_SCALE;
+    env->conditioning_speed_scale = (float) c->conditioning_speed_scale;
+    env->goal_reach_requires_speed = (int) c->goal_reach_requires_speed;
+    env->scenario_length = c->scenario_length;
+    env->termination_mode = (int) c->termination_mode;
+    env->inactive_agent_threshold = (float) c->inactive_agent_threshold;
+    env->map_name = strdup(map_file);
+    if (env->map_name == NULL) {
+        return sim_fail(error, error_capacity, "strdup failed for the map path");
+    }
+    env->num_controllable_agents = max_agents;
+    env->num_max_agents = c->max_agents_per_env;
+    env->cosim_partner_slots = SIM_COSIM_PARTNER_SLOTS;
+    env->cosim_eval_semantics = SIM_COSIM_EVAL_SEMANTICS;
+    env->scripted_pedestrian_slots = sim_scripted_pedestrian_slots(c, max_agents);
+    env->init_step = c->init_step;
+    env->init_step_min_horizon = c->init_step_min_horizon;
+    env->stagger_first_episode = (int) c->stagger_first_episode;
+    env->init_mode = (int) c->init_mode;
+    env->control_mode = (int) c->control_mode;
+    env->sdc_controller = (int) c->sdc_controller;
+    env->non_sdc_controller = (int) c->non_sdc_controller;
+    env->non_vehicle_controller = derived.non_vehicle_controller;
+    env->pdm_horizon_seconds = (float) c->pdm_horizon_s;
+    env->replay_expert_agents = c->replay_expert_agents;
+    env->simulation_mode = (int) c->simulation_mode;
+    env->reward_conditioning = (int) c->reward_conditioning;
+    env->reward_randomization = (int) c->reward_randomization;
+    env->compute_eval_metrics = (int) c->compute_eval_metrics;
+    env->eval_mode = SIM_TRAINING_EVAL_MODE;
+    env->obs_norm_speed_mps = (float) c->obs_norm_speed_mps;
+    env->eval_training_render = (int) c->eval_training_render;
+    env->obs_norm_goal_offset_m = (float) c->obs_norm_goal_offset_m;
+    env->obs_norm_xy_offset_m = (float) c->obs_norm_xy_offset_m;
+    env->obs_norm_veh_length_m = (float) c->obs_norm_veh_length_m;
+    env->obs_norm_veh_width_m = (float) c->obs_norm_veh_width_m;
+    env->obs_norm_road_seg_length_m = (float) c->obs_norm_road_seg_length_m;
+    env->obs_norm_road_seg_width_m = (float) c->obs_norm_road_seg_width_m;
+    env->obs_norm_z_m = (float) c->obs_norm_z_m;
+    env->eval_perceived_size_margin_m = (float) c->eval_perceived_size_margin_m;
+    env->red_light_train_front_margin_m = (float) c->red_light_train_front_margin_m;
+    env->obs_partner_split_length_m = (float) c->obs_partner_split_length_m;
+    env->obs_lane_width_clip_min_m = (float) c->obs_lane_width_clip_min_m;
+    env->obs_lane_width_clip_max_m = (float) c->obs_lane_width_clip_max_m;
+    env->eval_standstill_jerk_deadband_mps3 = (float) c->eval_standstill_jerk_deadband_mps3;
+    env->obs_range_traffic_control_m = (float) c->obs_range_traffic_control_m;
+    env->obs_range_partner_m = (float) c->obs_range_partner_m;
+    env->obs_range_road_front_m = (float) c->obs_range_road_front_m;
+    env->obs_range_road_behind_m = (float) c->obs_range_road_behind_m;
+    env->obs_range_road_side_m = (float) c->obs_range_road_side_m;
+    env->obs_slots_lane_kept = derived.obs_slots_lane_kept;
+    env->obs_slots_boundary_kept = derived.obs_slots_boundary_kept;
+    env->partner_blindness_prob = (float) c->partner_blindness_prob;
+    env->partner_blindness_prob_min = (float) c->partner_blindness_prob_min;
+    env->partner_blindness_trigger_prob = (float) c->partner_blindness_trigger_prob;
+    env->partner_blindness_duration = (int) ceilf((float) c->partner_blindness_duration_seconds / env->dt);
+    env->phantom_braking_prob = (float) c->phantom_braking_prob;
+    env->phantom_braking_trigger_prob = (float) c->phantom_braking_trigger_prob;
+    env->phantom_braking_duration = (int) ceilf((float) c->phantom_braking_duration_seconds / env->dt);
+
+    if (init(env) != 0) {
+        return sim_fail(error, error_capacity, "failed to initialise the env for map %s (reason on stderr)", map_file);
+    }
+    /* forces c_reset's full path, so a logged episode_seed replays the same whichever reset made the episode */
+    env->timestep = -1;
+    return 0;
+}
+
+/* ---- Map cache: binding.c map_cache_preload_py / map_cache_release_py (binding.c:399-481) ---- */
+
+static int sim_map_cache_config(const SimEnvConfig *c, int map_count, Drive *config, char *error,
+                                size_t error_capacity) {
+    if (map_count <= 0) {
+        return sim_fail(error, error_capacity, "map_files must contain between 1 and INT_MAX paths");
+    }
+    memset(config, 0, sizeof *config);
+    config->use_neighbor_cache = (int) c->use_neighbor_cache;
+    config->obs_lane_stride = c->obs_lane_stride;
+    config->obs_boundary_stride = c->obs_boundary_stride;
+    config->obs_stride_merge_segments = (int) c->obs_stride_merge_segments;
+    config->obs_range_road_front_m = (float) c->obs_range_road_front_m;
+    config->obs_range_road_behind_m = (float) c->obs_range_road_behind_m;
+    config->obs_range_road_side_m = (float) c->obs_range_road_side_m;
+    if (config->obs_lane_stride < 1 || config->obs_boundary_stride < 1 || !isfinite(config->obs_range_road_front_m)
+        || !isfinite(config->obs_range_road_behind_m) || !isfinite(config->obs_range_road_side_m)
+        || config->obs_range_road_front_m < 0.0f || config->obs_range_road_behind_m < 0.0f
+        || config->obs_range_road_side_m < 0.0f) {
+        return sim_fail(error, error_capacity, "invalid map cache configuration");
+    }
+    return 0;
+}
+
+int sim_map_cache_preload(const SimEnvConfig *config, const char *const *map_paths, int map_count, char *error,
+                          size_t error_capacity) {
+    Drive cache_config;
+    if (sim_map_cache_config(config, map_count, &cache_config, error, error_capacity) != 0) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_sim_map_cache_mutex);
+    int cached = preload_map_cache(&cache_config, (const char **) map_paths, map_count);
+    pthread_mutex_unlock(&g_sim_map_cache_mutex);
+    if (cached < 0) {
+        return sim_fail(error, error_capacity, "map_cache_preload failed to load or build a map binary");
+    }
+    return cached;
+}
+
+int sim_map_cache_release(const SimEnvConfig *config, const char *const *map_paths, int map_count, char *error,
+                          size_t error_capacity) {
+    Drive cache_config;
+    if (sim_map_cache_config(config, map_count, &cache_config, error, error_capacity) != 0) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_sim_map_cache_mutex);
+    int released = release_preloaded_map_cache(&cache_config, (const char **) map_paths, map_count);
+    pthread_mutex_unlock(&g_sim_map_cache_mutex);
+    if (released != 0) {
+        return sim_fail(error, error_capacity, "map_cache_release failed: preload configuration drifted");
+    }
+    return 0;
+}
+
+int sim_map_cache_live_count(void) {
+    pthread_mutex_lock(&g_sim_map_cache_mutex);
+    int live = 0;
+    for (int i = 0; i < g_map_cache_count; i++) {
+        if (g_map_cache[i] != NULL) {
+            live++;
+        }
+    }
+    pthread_mutex_unlock(&g_sim_map_cache_mutex);
+    return live;
+}
+
+/* ---- Partition: binding.c my_shared (binding.c:206-397), eval_mode 0 ---- */
+
+/* binding.c:197-204 free_probe_env. */
+static void sim_free_probe_env(Drive *env) {
+    free_loaded_map_data(env);
+    free(env->active_agent_indices);
+    free(env->static_agent_indices);
+    free(env->expert_static_agent_indices);
+    free(env);
+}
+
+/* Replay-mode draws without a single controllable agent before sim_partition_plan gives up; the reference loops
+ * forever on such a map set. */
+#define SIM_REPLAY_EMPTY_DRAW_LIMIT 100000
+
+static int sim_partition_plan_locked(const SimEnvConfig *c, const char *const *map_paths, int num_maps,
+                                     uint64_t seed, int capacity, int *agent_offsets, int *map_ids, int *env_count_out,
+                                     int *maps_consumed_out, char *error, size_t error_capacity) {
+    const int eval_mode = SIM_TRAINING_EVAL_MODE;
+    const int num_agents = c->num_agents;
+    const int min_agents_per_env = c->min_agents_per_env;
+    const int max_agents_per_env = c->max_agents_per_env;
+    const int eval_training_render = (int) c->eval_training_render;
+    const int eval_target_count = SIM_TRAINING_NUM_EVAL_SCENARIOS;
+    if (num_maps <= 0) {
+        return sim_fail(error, error_capacity, "num_maps must be > 0");
+    }
+    if (seed >= SIM_SEED_LIMIT) {
+        return sim_fail(error, error_capacity, "seed must be a non-negative 63-bit integer");
+    }
+    if (min_agents_per_env <= 0 || max_agents_per_env <= 0) {
+        return sim_fail(error, error_capacity, "min_agents_per_env and max_agents_per_env must be > 0");
+    }
+    if (min_agents_per_env > max_agents_per_env) {
+        return sim_fail(error, error_capacity, "min_agents_per_env must be <= max_agents_per_env");
+    }
+    if (c->simulation_mode == SIM_SIMULATION_MODE_GIGAFLOW && num_agents < min_agents_per_env) {
+        return sim_fail(error, error_capacity, "num_agents must be >= min_agents_per_env");
+    }
+    if (eval_training_render && num_agents < max_agents_per_env) {
+        return sim_fail(error, error_capacity, "eval_training_render requires num_agents >= max_agents_per_env");
+    }
+    if (capacity < num_agents) {
+        return sim_fail(error, error_capacity, "partition capacity %d is below num_agents %d", capacity, num_agents);
+    }
+
+    Rng shared_rng;
+    rng_seed(&shared_rng, seed);
+
+    if (c->simulation_mode == SIM_SIMULATION_MODE_GIGAFLOW) {
+        int environment_limit = eval_mode || eval_training_render ? eval_target_count : num_agents;
+        /* agent_counts reuses map_ids as scratch: both have one entry per sub-env, written in the same order. */
+        int *agent_counts = map_ids;
+        int remaining = num_agents;
+        int env_count = 0;
+        while (remaining > 0 && env_count < environment_limit) {
+            int count;
+            if (eval_training_render) {
+                count = min_agents_per_env + rng_below(&shared_rng, max_agents_per_env - min_agents_per_env + 1);
+            } else if (remaining <= max_agents_per_env) {
+                count = remaining;
+            } else {
+                /* leaves at least min_agents_per_env agents for the envs that follow */
+                int count_max = remaining - min_agents_per_env < max_agents_per_env ? remaining - min_agents_per_env
+                                                                                    : max_agents_per_env;
+                count = count_max <= min_agents_per_env
+                    ? min_agents_per_env
+                    : min_agents_per_env + rng_below(&shared_rng, count_max - min_agents_per_env + 1);
+            }
+            if (count > remaining) {
+                break;
+            }
+            agent_counts[env_count++] = count;
+            remaining -= count;
+        }
+        int offset = 0;
+        for (int i = 0; i < env_count; i++) {
+            int count = agent_counts[i];
+            map_ids[i] = rng_below(&shared_rng, num_maps); /* eval_mode 0: maps are sampled */
+            agent_offsets[i] = offset;
+            offset += count;
+        }
+        agent_offsets[env_count] = offset;
+        *env_count_out = env_count;
+        *maps_consumed_out = env_count;
+        return 0;
+    }
+
+    int total_agent_count = 0;
+    int env_count = 0;
+    int max_envs = num_agents;
+    int maps_consumed = 0;
+    int draws_since_progress = 0;
+    while (total_agent_count < num_agents && env_count < max_envs) {
+        int map_id = rng_below(&shared_rng, num_maps);
+        const char *map_file = map_paths[map_id];
+
+        Drive *env = (Drive *) calloc(1, sizeof(Drive));
+        if (env == NULL) {
+            return sim_fail(error, error_capacity, "out of memory probing map %s", map_file);
+        }
+        env->init_mode = (int) c->init_mode;
+        env->control_mode = (int) c->control_mode;
+        env->replay_expert_agents = c->replay_expert_agents;
+        env->simulation_mode = (int) c->simulation_mode;
+        env->init_step = c->init_step;
+        env->goal_source = (int) c->goal_source;
+        env->goal_radius = (float) c->goal_radius;
+        env->num_max_agents = max_agents_per_env;
+        env->eval_mode = eval_mode;
+        if (load_map_binary(map_file, env) != 0) {
+            sim_free_probe_env(env);
+            return sim_fail(error, error_capacity, "Failed to load map binary: %s", map_file);
+        }
+        if (init_grid_map(env) != 0) {
+            sim_free_probe_env(env);
+            return sim_fail(error, error_capacity, "Failed to build grid map for map: %s", map_file);
+        }
+        set_active_agents(env);
+        int active_agent_count = env->active_agent_count;
+        sim_free_probe_env(env);
+
+        maps_consumed++;
+        if (active_agent_count == 0) {
+            if (++draws_since_progress >= SIM_REPLAY_EMPTY_DRAW_LIMIT) {
+                return sim_fail(error, error_capacity, "replay partition: %d map draws without controllable agents",
+                                draws_since_progress);
+            }
+            continue;
+        }
+        draws_since_progress = 0;
+        map_ids[env_count] = map_id;
+        agent_offsets[env_count] = total_agent_count;
+        total_agent_count += active_agent_count;
+        env_count++;
+    }
+    if (total_agent_count >= num_agents) {
+        total_agent_count = num_agents;
+    }
+    agent_offsets[env_count] = total_agent_count;
+    *env_count_out = env_count;
+    *maps_consumed_out = maps_consumed;
+    return 0;
+}
+
+int sim_partition_plan(const SimEnvConfig *config, const char *const *map_paths, int num_maps, uint64_t seed,
+                       int capacity, int *agent_offsets, int *map_ids, int *env_count, int *maps_consumed,
+                       char *error, size_t error_capacity) {
+    pthread_mutex_lock(&g_sim_map_cache_mutex);
+    int status = sim_partition_plan_locked(config, map_paths, num_maps, seed, capacity, agent_offsets, map_ids,
+                                           env_count, maps_consumed, error, error_capacity);
+    pthread_mutex_unlock(&g_sim_map_cache_mutex);
+    return status;
+}
+
+/* ---- Sub-environment vector: env_binding.h env_init, vectorize, vec_* ---- */
+
+struct SimVecEnv {
+    int env_count;
+    Drive **envs; /* [env_count], each calloc'ed, owned */
+};
+
+/* c_close + free under the cache mutex (c_close may release shared map geometry). */
+static void sim_close_drive(Drive *env) {
+    pthread_mutex_lock(&g_sim_map_cache_mutex);
+    c_close(env);
+    pthread_mutex_unlock(&g_sim_map_cache_mutex);
+    free(env);
+}
+
+SimVecEnv *sim_vec_env_create(const SimEnvConfig *config, const char *const *map_paths, int env_count,
+                              const int *agent_offsets, const int *map_ids, const uint64_t *env_seeds,
+                              SimAgentBuffers buffers, char *error, size_t error_capacity) {
+    if (env_count <= 0) {
+        sim_fail(error, error_capacity, "a worker needs at least one sub-environment, got %d", env_count);
+        return NULL;
+    }
+    SimObservationLayout layout;
+    sim_observation_layout(config, &layout);
+    SimVecEnv *vec = (SimVecEnv *) calloc(1, sizeof(SimVecEnv));
+    Drive **envs = (Drive **) calloc((size_t) env_count, sizeof(Drive *));
+    if (vec == NULL || envs == NULL) {
+        free(vec);
+        free(envs);
+        sim_fail(error, error_capacity, "out of memory allocating %d sub-environments", env_count);
+        return NULL;
+    }
+    vec->envs = envs;
+    for (int env_idx = 0; env_idx < env_count; env_idx++) {
+        int agent_start = agent_offsets[env_idx];
+        int agent_end = agent_offsets[env_idx + 1];
+        Drive *env = (Drive *) calloc(1, sizeof(Drive));
+        if (env == NULL || agent_start < 0 || agent_end <= agent_start || agent_end > config->num_agents) {
+            free(env);
+            sim_vec_env_destroy(vec);
+            sim_fail(error, error_capacity, "sub-environment %d: invalid agent rows [%d, %d) or out of memory",
+                     env_idx, agent_start, agent_end);
+            return NULL;
+        }
+        /* env_binding.h:89-94: the sub-env's slice of the worker's buffers */
+        env->observations = buffers.observations + (size_t) agent_start * (size_t) layout.row_float_count;
+        env->actions = buffers.actions + (size_t) agent_start * 2;
+        env->rewards = buffers.rewards + agent_start;
+        env->terminals = buffers.terminals + agent_start;
+        env->truncations = buffers.truncations + agent_start;
+        env->masks = buffers.masks + agent_start;
+        pthread_mutex_lock(&g_sim_map_cache_mutex);
+        int status = sim_init_drive(env, config, map_paths[map_ids[env_idx]], agent_end - agent_start,
+                                    env_seeds[env_idx], error, error_capacity);
+        if (status != 0) {
+            c_close(env); /* as env_init does after a failed my_init */
+        } else if (env->active_agent_count > agent_end - agent_start) {
+            /* Replay mode only: my_shared caps the last sub-env's rows at num_agents, and the reference then writes
+             * past them. Gigaflow sub-envs always have exactly their rows. */
+            status = sim_fail(error, error_capacity, "sub-environment %d on map %s has %d agents for %d rows", env_idx,
+                              map_paths[map_ids[env_idx]], env->active_agent_count, agent_end - agent_start);
+            c_close(env);
+        }
+        pthread_mutex_unlock(&g_sim_map_cache_mutex);
+        if (status != 0) {
+            free(env);
+            sim_vec_env_destroy(vec);
+            return NULL;
+        }
+        envs[env_idx] = env;
+        vec->env_count = env_idx + 1;
+    }
+    return vec;
+}
+
+int sim_vec_env_count(const SimVecEnv *vec) {
+    return vec->env_count;
+}
+
+void sim_vec_env_reset(SimVecEnv *vec, const uint64_t *seeds) {
+    if (seeds != NULL) {
+        for (int i = 0; i < vec->env_count; i++) {
+            sim_reseed(vec->envs[i], seeds[i]);
+        }
+    }
+    for (int i = 0; i < vec->env_count; i++) {
+        c_reset(vec->envs[i]);
+    }
+}
+
+void sim_vec_env_step(SimVecEnv *vec) {
+    for (int i = 0; i < vec->env_count; i++) {
+        c_step(vec->envs[i]);
+    }
+}
+
+void sim_vec_env_destroy(SimVecEnv *vec) {
+    if (vec == NULL) {
+        return;
+    }
+    for (int i = 0; i < vec->env_count; i++) {
+        sim_close_drive(vec->envs[i]);
+    }
+    free(vec->envs);
+    free(vec);
+}
+
+/* my_log keys (binding.c:741-789), insertion order; the eval-only keys come last. */
+static const char *const SIM_LOG_KEY_NAMES[SIM_LOG_KEY_CAPACITY] = {
+    "n",
+    "pedestrian_collision_rate",
+    "pedestrian_crossings",
+    "pedestrian_bystanders",
+    "offroad_rate",
+    "episode_length",
+    "collision_rate",
+    "episode_return",
+    "red_light_violation_rate",
+    "stop_sign_violation_rate",
+    "comfort_violation_count",
+    "velocity_progress_sum",
+    "num_goals_reached",
+    "lane_center_rate",
+    "dnf_rate",
+    "score",
+    "avg_speed_per_agent",
+    "avg_distance_per_infraction",
+    "total_distance_travelled_sum",
+    "total_infraction_count",
+    "reward_components/collision",
+    "reward_components/offroad",
+    "reward_components/red_light",
+    "reward_components/stop_sign",
+    "reward_components/goal",
+    "reward_components/lane_align",
+    "reward_components/lane_center",
+    "reward_components/comfort",
+    "reward_components/velocity",
+    "reward_components/timestep",
+    "reward_components/reverse",
+    "reward_components/overspeed",
+    "at_fault_collision_rate",
+    "driving_direction_score",
+    "speed_limit_compliance",
+    "making_progress_rate",
+    "progress_ratio",
+    "comfort_score",
+    "multi_lane_time",
+    "multi_lane_score",
+};
+#define SIM_LOG_TRAINING_KEY_COUNT 32
+
+int sim_log_key_count(int compute_eval_metrics) {
+    return compute_eval_metrics ? SIM_LOG_KEY_CAPACITY : SIM_LOG_TRAINING_KEY_COUNT;
+}
+
+const char *sim_log_key_name(int key_idx) {
+    if (key_idx < 0 || key_idx >= SIM_LOG_KEY_CAPACITY) {
+        return NULL;
+    }
+    return SIM_LOG_KEY_NAMES[key_idx];
+}
+
+/* my_log (binding.c:741-789) with the dict replaced by values[] in key order. */
+static void sim_my_log(SimLogValues *values, const Drive *env, const Log *log, float n) {
+    float total_distance_travelled = log->total_distance_travelled * n;
+    float total_infractions = roundf(log->total_infractions * n);
+    float avg_distance_per_infraction = total_distance_travelled / fmaxf(1.0f, total_infractions);
+    float *out = values->values;
+    int k = 0;
+    out[k++] = n;
+    out[k++] = log->pedestrian_collision_rate;
+    out[k++] = log->pedestrian_crossings;
+    out[k++] = log->pedestrian_bystanders;
+    out[k++] = log->offroad_rate;
+    out[k++] = log->episode_length;
+    out[k++] = log->collision_rate;
+    out[k++] = log->episode_return;
+    out[k++] = log->red_light_violation_rate;
+    out[k++] = log->stop_sign_violation_rate;
+    out[k++] = log->comfort_violation_count;
+    out[k++] = log->velocity_progress_sum;
+    out[k++] = log->num_goals_reached;
+    out[k++] = log->lane_center_rate;
+    out[k++] = log->dnf_rate;
+    out[k++] = log->score;
+    out[k++] = log->avg_speed_per_agent;
+    out[k++] = avg_distance_per_infraction;
+    out[k++] = total_distance_travelled;
+    out[k++] = total_infractions;
+    out[k++] = log->reward_collision;
+    out[k++] = log->reward_offroad;
+    out[k++] = log->reward_red_light;
+    out[k++] = log->reward_stop_sign;
+    out[k++] = log->reward_goal;
+    out[k++] = log->reward_lane_align;
+    out[k++] = log->reward_lane_center;
+    out[k++] = log->reward_comfort;
+    out[k++] = log->reward_velocity;
+    out[k++] = log->reward_timestep;
+    out[k++] = log->reward_reverse;
+    out[k++] = log->reward_overspeed;
+    if (env->compute_eval_metrics) {
+        out[k++] = log->at_fault_collision_rate;
+        out[k++] = log->driving_direction_score;
+        out[k++] = log->speed_limit_compliance;
+        out[k++] = log->making_progress_rate;
+        out[k++] = log->progress_ratio;
+        out[k++] = log->comfort_score;
+        out[k++] = log->multi_lane_time;
+        out[k++] = log->multi_lane_score;
+    }
+    values->count = k;
+}
+
+/* vec_log (env_binding.h:268-312). */
+int sim_vec_env_log(SimVecEnv *vec, float min_agent_episodes, SimLogValues *values) {
+    const int num_keys = (int) (sizeof(Log) / sizeof(float));
+    Log aggregate = {0};
+    float *aggregate_fields = (float *) &aggregate;
+    for (int i = 0; i < vec->env_count; i++) {
+        const float *env_fields = (const float *) &vec->envs[i]->log;
+        for (int j = 0; j < num_keys; j++) {
+            aggregate_fields[j] += env_fields[j];
+        }
+    }
+    if (aggregate.n < min_agent_episodes) {
+        return 0;
+    }
+    for (int i = 0; i < vec->env_count; i++) {
+        float *env_fields = (float *) &vec->envs[i]->log;
+        for (int j = 0; j < num_keys; j++) {
+            env_fields[j] = 0.0f;
+        }
+    }
+    float n = aggregate.n;
+    for (int i = 0; i < num_keys; i++) {
+        aggregate_fields[i] /= n;
+    }
+    sim_my_log(values, vec->envs[0], &aggregate, n);
+    return 1;
+}

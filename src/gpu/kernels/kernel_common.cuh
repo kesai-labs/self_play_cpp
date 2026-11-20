@@ -1,0 +1,89 @@
+// Device-side helpers shared by the kernel files: tensor-core (mma) and asynchronous-copy PTX wrappers, bf16 and
+// f16 conversions, and the observation accessors that implement SpcObsBlock (gpu_api.h).
+//
+// The PTX helpers are taken unchanged from the reference's NVRTC source
+// (PufferDrive/opengigaflow/ocean/cuda_slot_encoder.py, CUDA_MMA_HELPERS and CUDA_CP_ASYNC_HELPERS).
+#pragma once
+
+#include "gpu/gpu_api.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+#define SPC_NEG_INF __int_as_float(0xff800000)
+
+__device__ __forceinline__ uint32_t smem_u32(const void *p) { return (uint32_t) __cvta_generic_to_shared(p); }
+
+// float32 -> bfloat16 bits, round to nearest even (the same instruction PyTorch's cast uses on the GPU)
+__device__ __forceinline__ uint32_t f32_to_bf16_bits(float f) {
+    uint16_t r;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(f));
+    return r;
+}
+__device__ __forceinline__ float bf16_bits_to_f32(uint32_t b) { return __uint_as_float(b << 16); }
+__device__ __forceinline__ float bf16_round(float f) { return bf16_bits_to_f32(f32_to_bf16_bits(f)); }
+// two floats -> two bf16 in one 32-bit word, lo in the low half
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+// c += a (16x16 bf16, row-major fragment) * b (16x8 bf16, column-major fragment), f32 accumulation
+__device__ __forceinline__ void mma_16816(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldmatrix_x4(uint32_t r[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t r[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+__device__ __forceinline__ void cp_async16(uint32_t smem_addr, const void *gptr) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(smem_addr), "l"(gptr));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N));
+}
+
+// ---- f16 observations
+
+__device__ __forceinline__ float f16_bits_to_f32(uint16_t bits) { return __half2float(__ushort_as_half(bits)); }
+
+// First value of the physical observation row behind logical batch row batch_row.
+__device__ __forceinline__ const uint16_t *obs_row(const SpcObsBlock &obs, int64_t batch_row) {
+    int64_t physical_row = obs.row_index ? (int64_t) obs.row_index[batch_row] : batch_row;
+    return obs.rows + physical_row * obs.row_stride;
+}
+
+// Number of valid slots of this block for logical batch row batch_row, in [0, slot_count]: from the counts array
+// when the caller extracted one, else from the row's count column, clamped like the reference's
+// count_observations[:, i].long().clamp_(0, capacity).
+__device__ __forceinline__ int obs_valid_count(const SpcObsBlock &obs, int64_t batch_row) {
+    if (obs.counts != nullptr) return obs.counts[batch_row];
+    if (obs.count_column < 0) return obs.slot_count;
+    int count = (int) f16_bits_to_f32(obs_row(obs, batch_row)[obs.count_column]);
+    return min(max(count, 0), obs.slot_count);
+}
+
+// Feature `feature` of slot `slot`, after the one-hot expansion of traffic-control type and state.
+__device__ __forceinline__ float obs_feature(const SpcObsBlock &obs, const uint16_t *row, int slot, int feature) {
+    const uint16_t *slot_values = row + obs.column_offset + slot * obs.raw_feature_count;
+    int continuous_count = obs.one_hot_type_count > 0 ? obs.raw_feature_count - 2 : obs.raw_feature_count;
+    if (feature < continuous_count) return f16_bits_to_f32(slot_values[feature]);
+    int one_hot_index = feature - continuous_count;
+    if (one_hot_index < obs.one_hot_type_count) {
+        return (int) f16_bits_to_f32(slot_values[continuous_count]) == one_hot_index ? 1.0f : 0.0f;
+    }
+    one_hot_index -= obs.one_hot_type_count;
+    return (int) f16_bits_to_f32(slot_values[continuous_count + 1]) == one_hot_index ? 1.0f : 0.0f;
+}

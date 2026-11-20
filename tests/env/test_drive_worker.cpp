@@ -1,0 +1,224 @@
+// drive_worker.cpp (the Drive object of drive.py): first-episode staggering (test_stagger_first_episode.py), map-load
+// failures (test_map_load_failure.py), the resample truncation protocol, and reset semantics.
+#include "env/drive_worker.hpp"
+#include "tests/harness/test_harness.hpp"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <set>
+
+namespace {
+
+std::string carla_dir() {
+    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla";
+}
+
+// One worker's buffers.
+struct Buffers {
+    std::vector<float> observations, actions, rewards;
+    std::vector<unsigned char> terminals, truncations, masks;
+
+    explicit Buffers(const SimEnvConfig &config) {
+        size_t rows = static_cast<size_t>(config.num_agents);
+        observations.assign(rows * static_cast<size_t>(spc::observation_layout(config).row_float_count), 0.0f);
+        actions.assign(rows * 2, 0.0f);
+        rewards.assign(rows, 0.0f);
+        terminals.assign(rows, 0);
+        truncations.assign(rows, 0);
+        masks.assign(rows, 1);
+    }
+    SimAgentBuffers view() {
+        return SimAgentBuffers{observations.data(), actions.data(), rewards.data(), terminals.data(), truncations.data(),
+                               masks.data()};
+    }
+};
+
+std::vector<std::string> carla_maps() {
+    SimEnvConfig config{};
+    std::snprintf(config.map_dir, sizeof config.map_dir, "%s", carla_dir().c_str());
+    config.num_maps = 8;
+    return spc::list_map_files(config);
+}
+
+// test_stagger_first_episode.py: 16 single-agent sub-envs on one map, no early termination, no resampling.
+constexpr int kScenarioLength = 120;
+constexpr int kMinHorizon = 20;
+SimEnvConfig stagger_config(bool stagger) {
+    SimEnvConfig config{};
+    config.num_agents = 16;
+    config.min_agents_per_env = 1;
+    config.max_agents_per_env = 1;
+    config.num_maps = 1;
+    config.scenario_length = kScenarioLength;
+    config.init_step_min_horizon = kMinHorizon;
+    config.resample_frequency = 1000000;
+    config.termination_mode = false;
+    config.stagger_first_episode = stagger;
+    config.preload_map_cache = false;
+    return config;
+}
+
+// Per agent, the ticks at which it was truncated (zero actions).
+std::vector<std::vector<int>> truncation_ticks(uint64_t seed, bool stagger, int tick_count) {
+    SimEnvConfig config = stagger_config(stagger);
+    Buffers buffers(config);
+    spc::DriveWorker *worker = spc::drive_worker_create(config, carla_maps(), seed, std::nullopt, buffers.view());
+    spc::drive_worker_reset(*worker, seed);
+    std::vector<std::vector<int>> ticks(16);
+    SimLogValues log;
+    for (int tick = 1; tick <= tick_count; ++tick) {
+        spc::drive_worker_step(*worker, &log);
+        for (size_t agent = 0; agent < 16; ++agent) {
+            if (buffers.truncations[agent]) ticks[agent].push_back(tick);
+        }
+    }
+    spc::drive_worker_destroy(worker);
+    return ticks;
+}
+
+std::vector<int> first_episode_ends(uint64_t seed, bool stagger) {
+    std::vector<int> ends;
+    for (const std::vector<int> &agent_ticks : truncation_ticks(seed, stagger, kScenarioLength + 1)) {
+        ends.push_back(agent_ticks.empty() ? -1 : agent_ticks.front());
+    }
+    return ends;
+}
+
+std::string creation_error(const SimEnvConfig &config, const std::vector<std::string> &maps) {
+    Buffers buffers(config);
+    try {
+        spc::DriveWorker *worker = spc::drive_worker_create(config, maps, 3, std::nullopt, buffers.view());
+        spc::drive_worker_destroy(worker);
+    } catch (const spc::EnvError &error) {
+        return error.what();
+    }
+    return {};
+}
+
+}  // namespace
+
+TEST_CASE(first_episode_is_staggered_and_later_episodes_are_full_length) {
+    std::vector<std::vector<int>> ticks = truncation_ticks(0, true, 2 * kScenarioLength + 2);
+    std::set<int> first_ends;
+    for (const std::vector<int> &agent_ticks : ticks) {
+        REQUIRE(agent_ticks.size() >= 2);
+        CHECK(agent_ticks[0] >= kMinHorizon && agent_ticks[0] <= kScenarioLength);
+        first_ends.insert(agent_ticks[0]);
+        CHECK_EQ(agent_ticks[1], agent_ticks[0] + kScenarioLength + 1);  // one deferred-reset tick, then a full episode
+    }
+    CHECK(first_ends.size() >= 2);
+}
+
+TEST_CASE(flag_off_keeps_full_length_first_episode) {
+    CHECK_EQ(first_episode_ends(0, false), std::vector<int>(16, kScenarioLength));
+}
+
+TEST_CASE(first_episode_ends_are_deterministic_per_seed) {
+    CHECK_EQ(first_episode_ends(7, true), first_episode_ends(7, true));
+    CHECK(first_episode_ends(7, true) != first_episode_ends(8, true));
+}
+
+TEST_CASE(unloadable_map_raises_on_creation) {
+    std::filesystem::path directory = std::filesystem::path(SPC_TEST_OUTPUT_DIR) / "truncated_map";
+    std::filesystem::create_directories(directory);
+    std::ifstream source(carla_dir() + "/opendrive__Town01.bin", std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+    std::ofstream(directory / "truncated.bin", std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size() / 2));
+    std::vector<std::string> maps = {(directory / "truncated.bin").string()};
+    for (SimSimulationMode mode : {SIM_SIMULATION_MODE_GIGAFLOW, SIM_SIMULATION_MODE_REPLAY}) {
+        SimEnvConfig config{};
+        config.num_agents = 8;
+        config.min_agents_per_env = 8;
+        config.max_agents_per_env = 8;
+        config.num_maps = 1;
+        config.scenario_length = 50;
+        config.termination_mode = false;
+        config.stagger_first_episode = false;
+        config.preload_map_cache = false;
+        config.simulation_mode = mode;
+        config.scripted_pedestrian_ratio = 0.0;  // gigaflow only
+        std::string error = creation_error(config, maps);
+        CHECK(!error.empty());
+        test::note(error);
+    }
+    SimEnvConfig config{};
+    config.num_maps = 9;
+    CHECK(creation_error(config, carla_maps()).find("num_maps 9") != std::string::npos);
+}
+
+// drive.py step: every resample_frequency ticks the rows are truncated and masked, the next step resamples without
+// applying actions and clears rewards, terminals and truncations.
+TEST_CASE(resampling_is_announced_by_a_truncation_step) {
+    SimEnvConfig config = stagger_config(false);
+    config.resample_frequency = 5;
+    config.num_maps = 8;
+    config.min_agents_per_env = 2;
+    config.max_agents_per_env = 6;
+    Buffers buffers(config);
+    spc::DriveWorker *worker = spc::drive_worker_create(config, carla_maps(), 11, std::nullopt, buffers.view());
+    spc::drive_worker_reset(*worker, 11);
+    SimLogValues log;
+    for (int tick = 1; tick <= 4; ++tick) {
+        spc::drive_worker_step(*worker, &log);
+        CHECK_EQ(buffers.truncations, std::vector<unsigned char>(16, 0));
+    }
+    spc::drive_worker_step(*worker, &log);  // tick 5: announce
+    CHECK_EQ(buffers.truncations, std::vector<unsigned char>(16, 1));
+    CHECK_EQ(buffers.masks, std::vector<unsigned char>(16, 0));
+    CHECK(worker->resample_pending);
+    std::fill(buffers.rewards.begin(), buffers.rewards.end(), 5.0f);
+    std::fill(buffers.terminals.begin(), buffers.terminals.end(), 1);
+    CHECK(!spc::drive_worker_step(*worker, &log));  // resample: no step, no log
+    CHECK(!worker->resample_pending);
+    CHECK_EQ(worker->tick, 0);
+    CHECK_EQ(buffers.truncations, std::vector<unsigned char>(16, 0));
+    CHECK_EQ(buffers.rewards, std::vector<float>(16, 0.0f));
+    CHECK_EQ(buffers.terminals, std::vector<unsigned char>(16, 0));
+    CHECK(worker->vec_env != nullptr);
+    spc::drive_worker_destroy(worker);
+}
+
+// drive.py reset: a seed reseeds every sub-env from default_rng(seed); truncations are cleared, rewards and terminals
+// keep their values; without a seed the sub-envs continue their own seed streams.
+TEST_CASE(reset_reseeds_only_with_a_seed_and_clears_only_truncations) {
+    SimEnvConfig config = stagger_config(true);
+    config.num_maps = 8;
+    Buffers first(config), second(config);
+    spc::DriveWorker *worker_a = spc::drive_worker_create(config, carla_maps(), 21, std::nullopt, first.view());
+    spc::DriveWorker *worker_b = spc::drive_worker_create(config, carla_maps(), 21, std::nullopt, second.view());
+    spc::drive_worker_reset(*worker_a, 4);
+    spc::drive_worker_reset(*worker_b, 4);
+    CHECK_ARRAY_EQ(first.observations, second.observations);
+    std::fill(first.rewards.begin(), first.rewards.end(), 2.5f);
+    std::fill(first.terminals.begin(), first.terminals.end(), 1);
+    std::fill(first.truncations.begin(), first.truncations.end(), 1);
+    spc::drive_worker_reset(*worker_a, 5);
+    CHECK_EQ(first.rewards, std::vector<float>(16, 2.5f));
+    CHECK_EQ(first.terminals, std::vector<unsigned char>(16, 1));
+    CHECK_EQ(first.truncations, std::vector<unsigned char>(16, 0));
+    CHECK(first.observations != second.observations);
+    spc::drive_worker_reset(*worker_a, 4);
+    CHECK_ARRAY_EQ(first.observations, second.observations);  // the same seed gives the same episode again
+    spc::drive_worker_reset(*worker_a, std::nullopt);
+    CHECK(first.observations != second.observations);  // the seed stream moved on
+    spc::drive_worker_destroy(worker_a);
+    spc::drive_worker_destroy(worker_b);
+}
+
+TEST_CASE(map_cache_preload_round_trip) {
+    SimEnvConfig config{};
+    std::vector<std::string> maps = carla_maps();
+    config.num_maps = 8;
+    int before = sim_map_cache_live_count();
+    CHECK_EQ(spc::preload_map_cache(config, maps), before + 8);
+    spc::release_map_cache(config, maps);
+    CHECK_EQ(sim_map_cache_live_count(), before);
+    bool threw = false;
+    try {
+        spc::release_map_cache(config, maps);
+    } catch (const spc::EnvError &) {
+        threw = true;
+    }
+    CHECK(threw);
+}

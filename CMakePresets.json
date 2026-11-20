@@ -1,0 +1,74 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": { "major": 4, "minor": 0, "patch": 0 },
+    "configurePresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_MAKE_PROGRAM": "${sourceDir}/toolchain/ninja-1.13.2/ninja",
+                "CMAKE_C_COMPILER": "/usr/bin/gcc-15",
+                "CMAKE_CXX_COMPILER": "${sourceDir}/toolchain/gcc-16.2.0/bin/g++",
+                "CMAKE_CUDA_COMPILER": "${sourceDir}/toolchain/cuda-13.0.2/bin/nvcc",
+                "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-15",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+            }
+        },
+        {
+            "name": "release",
+            "displayName": "Release: optimised, with debug symbols, all modules",
+            "inherits": "base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+        },
+        {
+            "name": "debug",
+            "displayName": "Debug: no optimisation, assertions on, all modules",
+            "inherits": "base",
+            "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+        },
+        {
+            "name": "asan",
+            "displayName": "AddressSanitizer + UBSan: CPU modules only",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "SPC_SANITIZER": "address,undefined",
+                "SPC_ENABLE_CUDA": "OFF"
+            }
+        },
+        {
+            "name": "tsan",
+            "displayName": "ThreadSanitizer: CPU modules only",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "SPC_SANITIZER": "thread",
+                "SPC_ENABLE_CUDA": "OFF"
+            }
+        }
+    ],
+    "buildPresets": [
+        { "name": "release", "configurePreset": "release" },
+        { "name": "debug", "configurePreset": "debug" },
+        { "name": "asan", "configurePreset": "asan" },
+        { "name": "tsan", "configurePreset": "tsan" }
+    ],
+    "testPresets": [
+        { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
+        { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
+        {
+            "name": "asan",
+            "configurePreset": "asan",
+            "output": { "outputOnFailure": true },
+            "filter": { "include": { "label": "cpu" } }
+        },
+        {
+            "name": "tsan",
+            "configurePreset": "tsan",
+            "output": { "outputOnFailure": true },
+            "filter": { "include": { "label": "cpu" } }
+        }
+    ]
+}

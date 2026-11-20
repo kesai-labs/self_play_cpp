@@ -1,0 +1,6 @@
+if(NOT TARGET spc_config)
+    return()
+endif()
+spc_add_test(test_reflect SOURCES test_reflect.cpp LIBS spc_config LABELS cpu)
+spc_add_test(test_yaml_subset SOURCES test_yaml_subset.cpp LIBS spc_config LABELS cpu)
+spc_add_test(test_trainer_config SOURCES test_trainer_config.cpp LIBS spc_config LABELS cpu parity)
