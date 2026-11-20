@@ -17,7 +17,7 @@
 //
 // Buffers: pool-owned, page-aligned, one row per agent (all workers' agents, worker after worker), allocated once at
 // creation; EnvBatch views stay valid until the next env_pool_recv, env_pool_async_reset or env_pool_destroy.
-// Nothing is allocated and no lock is taken per step besides the futex wake/sleep of std::atomic wait/notify.
+// Nothing is allocated and no lock is taken per step besides the futex wake/sleep of futex_sequence.hpp.
 //
 // Failures: a worker that cannot create or recreate its scenarios (bad map, ...) makes env_pool_create,
 // env_pool_recv or env_pool_async_reset throw EnvError with the worker index and reason instead of hanging; the pool

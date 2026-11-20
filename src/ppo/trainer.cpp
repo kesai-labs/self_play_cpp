@@ -487,9 +487,22 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     const bool is_root = comm_is_root(comm);
 
     // ---- device, CPU binding, seeds (rl.py:1320-1341)
-    gpu::device_open(trainer.device, comm.local_rank);
+    // Rank i of a node uses GPU i, as torchrun's LOCAL_RANK does. When the launcher shows every task a single GPU
+    // (Slurm --gpus-per-task), that one is GPU 0 for each of them.
+    int visible_device_count = 0;
+    SPC_CUDA(cudaGetDeviceCount(&visible_device_count));
+    int device_index = comm.local_rank;
+    if (visible_device_count < comm.local_size) {
+        const char *reduce_mode = std::getenv("SPC_COMM_GPU_REDUCE");
+        bool gpu_sharing_allowed = reduce_mode != nullptr && std::string_view(reduce_mode) == "host";
+        if (visible_device_count != 1 && !gpu_sharing_allowed) {
+            fail(trainer, std::format("{} ranks on this node but {} visible GPUs", comm.local_size, visible_device_count));
+        }
+        device_index = comm.local_rank % visible_device_count;
+    }
+    gpu::device_open(trainer.device, device_index);
     comm_attach_device(comm, trainer.device);
-    bool cpus_bound = bind_process_to_gpu_numa_node(comm.local_rank, comm.local_size);
+    bool cpus_bound = bind_process_to_gpu_numa_node(device_index, std::min(comm.local_size, visible_device_count));
     bool pin_workers = config.runtime.pin_workers.is_auto ? cpus_bound : config.runtime.pin_workers.value;
 
     int64_t train_seed = train.seed ? *train.seed

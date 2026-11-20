@@ -7,6 +7,7 @@ spc_add_library(spc_env
         env_metrics.cpp
         env_pool.cpp
         float16.cpp
+        futex_sequence.cpp
         numpy_rng.cpp
         seed_chain.cpp
     LIBS spc_base spc_sim)

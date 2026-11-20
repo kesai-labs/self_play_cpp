@@ -16,6 +16,7 @@ and the final `environment/*` metrics are bit-identical to the reference (tests/
 | `env_pool.{hpp,cpp}` | `vector.py` `Multiprocessing` (vector.py:264-512) and `_worker_process` (207-261) | The threaded pool the trainer uses. |
 | `cpu_topology.{hpp,cpp}` | `vector.py:163-204` `read_cpu_cores`, `plan_worker_cpus`, `cache_domain_shares`; `vector.py:355-363`; `rl.py` `parse_cpulist`, `rank_core_share` | Pinning plan, driver core, cache-domain shares, affinity syscalls. |
 | `env_metrics.{hpp,cpp}` | `utils.py` `accumulate_environment_metric` / `finalize_environment_metrics`, `rl.py:404-409` (weights) and `mean_and_log:715-731` (rank merge) | `EnvMetricSums`. |
+| `futex_sequence.{hpp,cpp}` | (none) | The pool's wake/sleep: release store + `FUTEX_WAKE`, acquire load + `FUTEX_WAIT`. |
 | `float16.{hpp,cpp}` | `vector.py:259-260` torch `copy_` float32 -> float16 | AVX-512 `VCVTPS2PH`, round to nearest even. |
 
 ## Using the pool (what the trainer needs to know)
@@ -49,8 +50,9 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
   last command. `async_reset` blocks until every in-flight command finished, then returns while the resets run.
   `send` never blocks. `destroy` blocks for in-flight commands.
 - **Threads:** call every `env_pool_*` function from one driver thread. The pool is not thread-safe; worker threads
-  only touch their own rows and their `DriveWorker`. Wake/sleep is `std::atomic::wait/notify` per worker (futex), no
-  locks and no allocation per step (a resample re-creates sub-environments, which allocates inside the simulator, as
+  only touch their own rows and their `DriveWorker`. Wake/sleep is a raw futex per worker and direction
+  (`futex_sequence.hpp`; not `std::atomic::wait`, which loses wakeups in GCC 16.2's libstdc++), no locks and no
+  allocation per step (a resample re-creates sub-environments, which allocates inside the simulator, as
   in the reference).
 - **Order and determinism:** `recv` returns batch 0, 1, ..., then 0 again; after `async_reset` the next `recv` is
   batch 0. `send` steps the batch last received. Each worker sees exactly the command sequence its Python process

@@ -4,6 +4,7 @@
 #include "env/cpu_topology.hpp"
 #include "env/drive_worker.hpp"
 #include "env/float16.hpp"
+#include "env/futex_sequence.hpp"
 #include "env/seed_chain.hpp"
 
 #include <atomic>
@@ -42,9 +43,10 @@ void page_buffer_free(PageBuffer &buffer) {
     buffer = PageBuffer{};
 }
 
-// One worker thread's mailbox. The driver writes command/reset_seed, then publishes them by storing
-// command_sequence (release); the worker writes its results, then publishes them by storing done_sequence
-// (release). Each side reads the other's fields only after an acquire load of the matching sequence.
+// One worker thread's mailbox. The driver writes command/reset_seed, then publishes them by advancing
+// command_sequence; the worker writes its results, then publishes them by setting done_sequence to the command's
+// sequence number. Both go through futex_sequence.hpp (release store + futex wake, acquire load + futex wait), so each
+// side reads the other's fields only after seeing the matching sequence.
 struct alignas(64) WorkerSlot {
     // fixed before the thread starts
     int worker_idx = 0;
@@ -176,8 +178,7 @@ void worker_main(const EnvPool *pool, WorkerSlot *slot) {
     initialize_worker_rows(*pool, slot->worker_idx);
     uint32_t seen_sequence = 0;
     while (true) {
-        slot->command_sequence.wait(seen_sequence, std::memory_order_acquire);
-        seen_sequence = slot->command_sequence.load(std::memory_order_acquire);
+        seen_sequence = futex_sequence_wait_change(slot->command_sequence, seen_sequence);
         WorkerCommand command = slot->command;
         slot->log_emitted = false;
         if (command == WorkerCommand::exit) {
@@ -191,8 +192,7 @@ void worker_main(const EnvPool *pool, WorkerSlot *slot) {
                 slot->failure = error.what();
             }
         }
-        slot->done_sequence.store(seen_sequence, std::memory_order_release);
-        slot->done_sequence.notify_one();
+        futex_sequence_publish(slot->done_sequence, seen_sequence);
         if (command == WorkerCommand::exit) return;
     }
 }
@@ -203,18 +203,14 @@ void post_command(WorkerSlot &slot, WorkerCommand command, std::optional<uint64_
     slot.reset_seed = reset_seed;
     slot.posted_sequence += 1;
     slot.pending = true;
-    slot.command_sequence.store(slot.posted_sequence, std::memory_order_release);
-    slot.command_sequence.notify_one();
+    futex_sequence_publish(slot.command_sequence, slot.posted_sequence);
 }
 
 // Waits for the worker's last command; false when the worker has failed (now or earlier).
 bool wait_command_done(WorkerSlot &slot) {
     if (slot.pending) {
         uint32_t done = slot.done_sequence.load(std::memory_order_acquire);
-        while (done != slot.posted_sequence) {
-            slot.done_sequence.wait(done, std::memory_order_acquire);
-            done = slot.done_sequence.load(std::memory_order_acquire);
-        }
+        while (done != slot.posted_sequence) done = futex_sequence_wait_change(slot.done_sequence, done);
         slot.pending = false;
     }
     return !slot.failed;
