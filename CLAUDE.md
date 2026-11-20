@@ -10,7 +10,8 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
 - Never modify `/home/jaeger/ordnung/internal/PufferDrive` or `/home/jaeger/ordnung/internal/ppo.cpp`. They are read-only references.
 - On the cluster use only the nodes `rtx-01` and `rtx-06`, always through Slurm, and never more than 7 GPUs in total across all jobs and both nodes (multi-node tests may use both nodes with fewer GPUs each).
 - On the cluster this project lives in its own new folder. Work only inside it. Never delete data from any existing folder there; treat everything outside the project folder as read-only.
-- SSH from the dev PC is denied for agents: never retry it and never route it through another session.
+- The cluster project folder is `/cephfs/home/bjaeger/self_play_cpp`. A user hook blocks every command that writes to a remote machine unless it starts with `APPROVED_NETWORK_WRITE=1`; that prefix means the user approved it, so use it only for what PLAN.md says the user approved.
+- Cluster access from the dev PC is `ssh kesai-00 '<command>'` (host first, no client options). Use no other host over SSH, never read `~/.ssh`, and never route SSH through another session.
 - This PC is the user's desktop: size every heavy run first and cap it with `systemd-run --user --scope -p MemoryMax=<n>G -p MemorySwapMax=0`.
 - Priorities: correct > fast > memory-efficient > short. Procedural style preferred. Zero compiler warnings.
 - Every module gets unit tests in the same change as its code. Run the whole suite before calling anything done.
