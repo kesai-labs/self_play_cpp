@@ -1,0 +1,29 @@
+# self_play_cpp
+
+C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training time.
+
+**Read PLAN.md before doing anything.** It holds the goal, the user's decisions, the toolchain setup, the reference pointers, the milestones and the progress log. Update its progress log (section 10) as you work.
+
+## Hard rules
+- No sudo, not even as a probe. Hand the user the exact command if root is needed.
+- No containers.
+- Never modify `/home/jaeger/ordnung/internal/PufferDrive` or `/home/jaeger/ordnung/internal/ppo.cpp`. They are read-only references.
+- On the cluster use only the nodes `rtx-01` and `rtx-06`, always through Slurm, and never more than 7 GPUs in total across all jobs and both nodes (multi-node tests may use both nodes with fewer GPUs each).
+- On the cluster this project lives in its own new folder. Work only inside it. Never delete data from any existing folder there; treat everything outside the project folder as read-only.
+- SSH from the dev PC is denied for agents: never retry it and never route it through another session.
+- This PC is the user's desktop: size every heavy run first and cap it with `systemd-run --user --scope -p MemoryMax=<n>G -p MemorySwapMax=0`.
+- Priorities: correct > fast > memory-efficient > short. Procedural style preferred. Zero compiler warnings.
+- Every module gets unit tests in the same change as its code. Run the whole suite before calling anything done.
+- `toolchain/` holds the local CUDA and GCC installs. It is gitignored; never add it to git.
+- This code is read and edited only by agents. Write it so an agent can navigate, verify and change it safely, as long as that costs no SPS or MFU. The PufferDrive `CLAUDE.md` standards are inspiration, not rules.
+
+## Models
+- Never run sub-agents on Sonnet or Haiku. Use Fable, or Opus 5.5 when the task allows.
+- The user will not buy usage credits: avoid broad research fan-outs and keep PLAN.md section 10 current, so work can resume after a usage-limit stop.
+
+## Git
+- Development happens on `main`.
+- Never commit. The user makes all commits.
+- Never push, create or switch branches, stash, reset, or otherwise change git state.
+- Read-only git commands (`status`, `diff`, `log`, `show`) are fine.
+- Leave your changes in the working tree and tell the user what changed.
