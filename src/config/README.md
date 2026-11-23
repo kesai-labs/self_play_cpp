@@ -1,0 +1,43 @@
+# config: one declaration per parameter
+
+| File | What it is |
+|---|---|
+| `reflect.hpp` | C++26 reflection over config structs: listing, parsing (`set_by_path`), printing, constraint annotations (`[[=cfg::positive]]`). Supported member types are listed at the top of the file. |
+| `yaml_subset.{hpp,cpp}` | Reader for the part of YAML the reference's config files use. |
+| `trainer_config.{hpp,cpp}` | The config structs (`vec`, `policy`, `train`, `extensions`, `runtime`; `env` is `SimEnvConfig` in `sim/sim_env_config.h`), YAML loading, `section.key=value` overrides, validation, YAML output, derived sizes. |
+
+Adding a parameter = adding one member with its default (and an annotation if it has a range). Parameters of the
+reference go into the section they have there, in the YAML's order; `tests/config/test_trainer_config.cpp` fails if
+names, order or defaults differ from `opengigaflow/config/opengigaflow.yaml`. Parameters that exist only here go
+into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
+what is trained, `ExtensionConfig` (`extensions`) when they change the model (today: `extensions.encoder_norm`
+and `extensions.shared_network`).
+Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
+`config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
+
+The second network design is two keys: `policy.backbone_activation=relu` (a reference key) and
+`extensions.encoder_norm=rms_norm` (`src/policy/README.md`). `policy.fp32_heads=false` (a reference key: bf16
+heads) is accepted with `policy.backbone_activation=relu` only, and together with `train.tf32=true`: the
+reference refuses `tf32=false` ("pure float32 products") with bf16 heads, in training and in evaluation, and this
+trainer follows it. The value changes nothing here, because no float32 matrix product is left with bf16 heads.
+`extensions.shared_network=true` (one backbone for actor and critic) is accepted on top of both, with either
+encoder norm. It is a key of this trainer although the reference once had `policy.shared_network`: the reference
+removed the option, and its tooling refuses a `config.yaml` that sets it. The evaluation's copy in `eval/` reads
+every key of `extensions` from `config_full.yaml` (`eval/README.md`), so a new extension needs its counterpart
+there before a run of it can be evaluated.
+
+**The written files are read by other code.** `config.yaml` is loaded by the reference's Python tooling with
+PyYAML, which follows YAML 1.1: a float needs a point in its mantissa (`1.0e-08`; `1e-08` is a string there, and the
+trainer wrote `train.adam_eps` that way until 2026-11-21, so the run directories written before then read it as a
+string). `format_scalar(double)` in `reflect.hpp` writes floats accordingly, and `string_needs_quotes` quotes every
+text PyYAML would take for something else: the booleans and null of YAML 1.1 in any capitalisation (`yes`, `No`,
+`ON`, `True`, `NULL`), and anything that starts like a number or a date (`0085`, `0x1F`, `1_000`, `2026-11-21`,
+`./runs/a`). The wandb uploader reads the same files with the same typing (`src/wandb/run_data.hpp`;
+`tests/golden/wandb/` pins it to PyYAML's reading of the golden files). The contract is pinned from both
+sides by `tests/golden/config/<design>/config.yaml` and `config_full.yaml` (the three network designs with all
+other settings at their defaults): `the_config_files_of_a_run_are_the_golden_files` fails when the writer produces
+anything else (write them anew with `SPC_WRITE_GOLDEN_CONFIGS=1 build/release/tests/config/test_trainer_config`),
+and `eval/tests/spc/test_trainer_run_dirs.py` reads the same files with the reference's loaders and checks every
+key, type and value against the reference's own resolved configuration.
+
+`spc_train --print-config [overrides]` prints the effective configuration.

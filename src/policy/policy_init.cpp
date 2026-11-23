@@ -64,21 +64,34 @@ std::vector<float> orthogonal_matrix(int rows, int columns, double gain, uint64_
 
 std::vector<float> policy_init_params(const ParamLayout &layout, uint64_t seed) {
     std::vector<float> params(layout.total_count, 0.0f);
-    for (size_t tensor_idx = 0; tensor_idx < layout.tensors.size(); ++tensor_idx) {
+    // The random stream of a matrix is keyed by the tensor's position in the reference design's layout, so that a
+    // seed gives every design the same matrices: an RMSNorm has no bias tensor, and the position skips the place
+    // where a LayerNorm's bias would be; a shared network has no critic backbone, and the critic head's positions
+    // skip the places where its tensors would be.
+    uint32_t stream = 0;
+    uint32_t backbone_positions = 0;  // positions of one backbone in the reference design's layout
+    bool at_critic_head = false;
+    for (size_t tensor_idx = 0; tensor_idx < layout.tensors.size(); ++tensor_idx, ++stream) {
         const ParamTensor &tensor = layout.tensors[tensor_idx];
         float *values = &params[tensor.offset];
+        if (layout.design.shared_network && !at_critic_head && tensor.name.starts_with("critic_head.")) {
+            stream += backbone_positions;
+            at_critic_head = true;
+        }
         if (tensor.shape.size() == 2) {
             double gain = std::numbers::sqrt2;
             if (tensor.name == "actor_head.2.weight") gain = 0.01;
             if (tensor.name == "critic_head.2.weight") gain = 1.0;
             std::vector<float> matrix =
-                orthogonal_matrix((int) tensor.shape[0], (int) tensor.shape[1], gain, seed, (uint32_t) tensor_idx);
+                orthogonal_matrix((int) tensor.shape[0], (int) tensor.shape[1], gain, seed, stream);
             std::copy(matrix.begin(), matrix.end(), values);
         } else if (tensor.name.ends_with(".1.weight")) {
-            // the second module of an encoder is its LayerNorm (Linear, LayerNorm, ReLU, Linear)
+            // the second module of an encoder is its norm (Linear, LayerNorm or RMSNorm, ReLU, Linear)
             std::fill_n(values, tensor.element_count, 1.0f);
+            if (layout.design.encoder_norm == EncoderNorm::rms_norm) ++stream;
         }
         // biases and LayerNorm biases stay 0
+        if (tensor.name.starts_with("actor_backbone.")) backbone_positions = stream + 1;
     }
     return params;
 }

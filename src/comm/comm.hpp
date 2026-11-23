@@ -5,7 +5,8 @@
 // Two backends implement this interface:
 //   single rank   every reduction is the identity (comm_single.cpp)
 //   MPI + NCCL    MPI (C API) starts the ranks, broadcasts the NCCL id and reduces small host values; NCCL reduces
-//                 GPU buffers on the trainer's stream (comm_mpi_nccl.cpp, built when SPC_ENABLE_MPI is on)
+//                 GPU buffers on a stream of its own, ordered against the trainer's stream with events
+//                 (comm_mpi_nccl.cpp, built when SPC_ENABLE_MPI is on)
 // A rank is always rank 0 of a world of 1 until comm_init_distributed has run.
 #pragma once
 
@@ -39,9 +40,23 @@ void comm_finalize(Comm &comm);
 // Aborts every rank of the run (a failed rank must not leave the others waiting in a reduction).
 [[noreturn]] void comm_abort(Comm &comm, const std::string &message);
 
-// In-place sum over all ranks of a device buffer, enqueued on the device's stream (no host synchronisation).
+// In-place sum over all ranks of a device buffer, in the order of the device's stream: it sees what was queued
+// there before the call, and what is queued there after the call sees the sum (no host synchronisation).
 void comm_allreduce_sum_device_f32(Comm &comm, gpu::Device &device, float *values, int64_t count);
 void comm_allreduce_sum_device_f64(Comm &comm, gpu::Device &device, double *values, int64_t count);
+
+// The same sum in two halves, for a reduction that can run while the device's stream computes something else
+// (the gradients of one network while the other network's passes run: what the reference's
+// DistributedDataParallel does with its gradient buckets during backward()).
+//   start  the reduction begins as soon as what is queued on the device's stream so far has finished, on the
+//          communication stream; the device's stream is not held up. Several reductions may be started; they
+//          run one after the other.
+//   join   what is queued on the device's stream from here on waits for every started reduction.
+// Between start and join nothing on the device's stream may read or write values. Every rank must start and join
+// at the same points of its program. With a single rank both are no-ops; with the host reduction (tests on one
+// GPU) the whole reduction happens inside start.
+void comm_allreduce_sum_device_f32_start(Comm &comm, gpu::Device &device, float *values, int64_t count);
+void comm_allreduce_join(Comm &comm, gpu::Device &device);
 
 // Reductions of host values over all ranks.
 int64_t comm_allreduce_min_i64(Comm &comm, int64_t value);

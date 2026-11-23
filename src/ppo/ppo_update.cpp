@@ -26,7 +26,8 @@ void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, co
 
 void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, UpdateWorkspace &workspace,
                               const RolloutView &rollout, const int32_t *row_index, int64_t row_count,
-                              const PpoSettings &settings, float ent_coef, float grad_weight) {
+                              const PpoSettings &settings, float ent_coef, float grad_weight,
+                              bool completes_optimizer_step) {
     SPC_CHECK(row_count >= 2, "a minibatch needs at least two transitions for the advantage std, got {}", row_count);
     SPC_CHECK(spc_reduce_partial_count(row_count) <= workspace.partial_scratch_count);
     const cudaStream_t stream = device.stream;
@@ -47,12 +48,20 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
     const float mean_scale = 1.0f / (float) row_count;
     // each rank contributes 1 / world_size of the averaged gradient
     const float rank_grad_weight = grad_weight / (float) comm.world_size;
+    // A shared network (PolicyDesign::shared_network) computes its backbone once per chunk: one forward pass that
+    // leaves the logits and the values, both loss gradients, one backward pass. Two networks run one after the other
+    // through the same workspace buffers.
+    const bool shared = policy.shape.design.shared_network;
     for (int64_t chunk_begin = 0; chunk_begin < row_count; chunk_begin += workspace.chunk_rows) {
         const int chunk_row_count = (int) std::min<int64_t>(workspace.chunk_rows, row_count - chunk_begin);
         const int32_t *chunk_index = row_index + chunk_begin;
 
         policy_prepare_chunk(device, policy, workspace.train, rollout.observations, chunk_index, chunk_row_count);
-        policy_forward_train(device, policy, Network::actor, workspace.train, chunk_row_count);
+        if (shared) {
+            policy_forward_train_shared(device, policy, workspace.train, chunk_row_count);
+        } else {
+            policy_forward_train(device, policy, Network::actor, workspace.train, chunk_row_count);
+        }
         SpcPolicyLoss policy_loss{
             .logits = workspace.train.head_out,
             .row_index = chunk_index,
@@ -72,15 +81,26 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
         };
         gpu::device_stage(device, "loss");
         SPC_CUDA(spc_ppo_policy_loss(stream, &policy_loss));
-        policy_backward(device, policy, Network::actor, workspace.train, chunk_row_count);
-
-        policy_forward_train(device, policy, Network::critic, workspace.train, chunk_row_count);
+        if (!shared) {
+            policy_backward(device, policy, Network::actor, workspace.train, chunk_row_count);
+            const bool last_chunk = chunk_begin + workspace.chunk_rows >= row_count;
+            if (completes_optimizer_step && last_chunk && settings.overlap_gradient_allreduce && comm.world_size > 1) {
+                // The actor's gradients are final (its tensors come first in the parameter buffer), and nothing
+                // reads or writes them until the optimizer step: their sum over the ranks travels while the critic
+                // computes. (A shared network has one backward pass for everything: nothing is final before it.)
+                const NetworkParamOffsets &actor = policy.layout.networks[(int) Network::actor];
+                SPC_CHECK(actor.begin == 0 && workspace.grads_reduce_started_count == 0);
+                comm_allreduce_sum_device_f32_start(comm, device, policy.grads, actor.end);
+                workspace.grads_reduce_started_count = actor.end;
+            }
+            policy_forward_train(device, policy, Network::critic, workspace.train, chunk_row_count);
+        }
         SpcValueLoss value_loss{
-            .values = workspace.train.head_out,
+            .values = shared ? workspace.train.critic_head_out : workspace.train.head_out,
             .row_index = chunk_index,
             .old_values = rollout.values,
             .advantages = rollout.advantages,
-            .grad_values_out = workspace.train.grad_head_out,
+            .grad_values_out = shared ? workspace.train.critic_grad_head_out : workspace.train.grad_head_out,
             .partial_scratch = workspace.partial_scratch,
             .stat_sums = workspace.loss_stat_sums + LOSS_STAT_VALUE,
             .row_count = chunk_row_count,
@@ -91,7 +111,11 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
         };
         gpu::device_stage(device, "loss");
         SPC_CUDA(spc_ppo_value_loss(stream, &value_loss));
-        policy_backward(device, policy, Network::critic, workspace.train, chunk_row_count);
+        if (shared) {
+            policy_backward_shared(device, policy, workspace.train, chunk_row_count);
+        } else {
+            policy_backward(device, policy, Network::critic, workspace.train, chunk_row_count);
+        }
     }
 }
 
@@ -100,10 +124,16 @@ void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateW
     const cudaStream_t stream = device.stream;
     const ParamLayout &layout = policy.layout;
     gpu::device_stage(device, "optimizer step");
-    comm_allreduce_sum_device_f32(comm, device, policy.grads, layout.total_count);
+    // the gradients whose all-reduce has not been started yet (all of them, or the critic's), then wait for all
+    const int64_t started = workspace.grads_reduce_started_count;
+    comm_allreduce_sum_device_f32_start(comm, device, policy.grads + started, layout.total_count - started);
+    comm_allreduce_join(comm, device);
+    workspace.grads_reduce_started_count = 0;
 
     // clip_grad_norm_ over the actor's and the critic's parameters (rl.py:542-549). The parameter buffer holds the
-    // actor's tensors first, then the critic's, so each group is one contiguous range.
+    // actor's tensors first, then the critic's, so each group is one contiguous range. With a shared network the
+    // actor's range is the backbone and the actor head and the critic's is the critic head: the groups the reference
+    // formed by name when it had the option ("critic" in the parameter's name; pufferl.py at 73ffdcbb).
     struct Range {
         int64_t begin, end;
     };

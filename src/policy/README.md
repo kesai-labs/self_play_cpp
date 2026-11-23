@@ -1,0 +1,99 @@
+# policy: the Drive policy on the GPU
+
+Port of `opengigaflow/ocean/torch.py` (`Drive`, `DriveBackbone`) and `opengigaflow/pytorch.py` (`layer_init`).
+
+| File | What it is |
+|---|---|
+| `policy.{hpp,cpp}` | Shapes (`policy_shape`), the flat parameter buffer and its state_dict names (`param_layout`), FLOP counting for MFU, working copies of the weights, the inference forward pass (rollouts) and the training forward and backward passes: of one network (`policy_forward_train`, `policy_backward`), or of a shared network with both heads (`policy_forward_train_shared`, `policy_backward_shared`). |
+| `policy_init.{hpp,cpp}` | Orthogonal initialisation (Gram-Schmidt on Philox Gaussians), gains as in the reference. |
+| `policy_io.{hpp,cpp}` | Parameters to and from safetensors tensors named like the PyTorch state_dict. |
+
+## Network designs
+`PolicyDesign` (in `PolicyShape`, from the config) selects between the reference's design and the parts of the
+second one, which exists because it is faster on the GPU (user's ablation of 2026-11-21):
+
+| Part | Config key | What changes | Update step on an RTX PRO 6000 (393,216 rows) |
+|---|---|---|---|
+| reference | defaults | GELU trunk, LayerNorm encoders | 214.0 ms, MFU 44.3 % |
+| ReLU trunk | `policy.backbone_activation=relu` (the reference has this key) | no pass over the activations for the activation: the first ReLU is the encoder kernels' last store, the others are epilogues of the matrix products (`gpu/linear.hpp`), the backward pass masks inside the input-gradient products, which read ReLU bit masks; the bias gradients come out of the weight-gradient products. The encoder kernels write the first mask. Left: one pass per hidden layer that writes its mask, and the two casts at the float32 head | 202.9 ms, MFU 46.7 % |
+| RMSNorm encoders | `extensions.encoder_norm=rms_norm` (this trainer only) | `torch.nn.RMSNorm(width, eps=1e-5)` in place of `nn.LayerNorm`: no mean, no bias. The parameters `<encoder>.1.bias` do not exist (2,304 fewer; 80 tensors instead of 92). The backward kernel needs two row reductions instead of four | 199.5 ms, MFU 47.4 % |
+| second design | both | | **187.9 ms, MFU 50.5 %**; rollout inference of 32,768 rows 5.03 -> 4.53 ms. In a 300-epoch run on 7 GPUs: 201 against 228 ms per minibatch step, epoch MFU 49.0 against 44.5 % |
+| bf16 heads | `policy.fp32_heads=false train.tf32=true` (reference keys; the reference demands the second with the first; here for the ReLU trunk only) | the heads compute in bfloat16 like the trunk, as PyTorch does under autocast: Linear -> ReLU -> Linear as two more tensor-core products (`RELU_BIAS`, `BIAS`), logits and values rounded to bf16 and then cast for the float32 loss; the loss gradient is rounded to bf16 on its way back, each head layer's weight and bias gradient come from one product (`BGRADB`), and the input gradients are masked inside the products (`DRELU`: the head's own ReLU mask, then the trunk's last one). No float32 product and no cast of the trunk's output is left. Same parameter tensors | on top of the second design: **169.8 ms, MFU 55.6 %** (head stages 9.1 ms instead of 28.8 ms); rollout inference of 32,768 rows 4.54 -> 4.22 ms (MFU 62.7 %) |
+| shared network | `extensions.shared_network=true` (this trainer only: the reference had it as `policy.shared_network` until its commit `cda8d310` removed the option; here on the ReLU trunk with bf16 heads only, either encoder norm) | one backbone (the six encoders and the trunk) for actor and critic, a head each. The tensors `critic_backbone.*` do not exist: 4,070,925 parameters instead of 7,613,709 on top of the second design. One backbone pass per row in the rollout and in the update: 19.36 M matmul FLOPs forward and 57.66 M forward + backward per transition instead of 37.66 M and 112.15 M (51.4 %). In the update both heads read the trunk's output; their two bf16 gradients of it are added in float32 and rounded once (`spc_add_bf16`), as autograd adds them under autocast, and one backward pass runs through the backbone. The value loss therefore trains the backbone too, weighted by `train.vf_coef`. The gradient-clipping groups are the ones the reference formed by name: the backbone with the actor head, and the critic head alone | on top of bf16 heads (both measured in one job, 2026-11-23): **92.4 ms, MFU 52.6 %** against 170.0 ms, 55.5 %; rollout inference of 32,768 rows 4.22 -> 2.43 ms (MFU 62.6 -> 55.9 %), of 16,384 rows, the collectors' batch, 2.14 -> 1.49 ms (61.7 -> 45.6 %). What does not halve: the two heads (9.1 ms), the input preparation (2.3 ms) and the sum of the two gradients (1.6 ms), together 13 of the 92 ms. In a full 8-GPU run: an update step in 54 % of the time, the rollout unchanged at 2.5 s (it waits for the simulator), see PLAN.md section 10 |
+
+- The matrix products and therefore the FLOP count of the MFU are the same in every design with two networks. A
+  shared network computes and counts its backbone once (`policy_flops`): its MFU is measured against the FLOPs it
+  really computes, so compare designs by SPS and step time, not by MFU alone.
+- A seed gives every design the same initial matrices (`policy_init.cpp`); a shared network gets the actor's
+  backbone and both heads of the design with two networks.
+- Checkpoints record the design, including the heads' precision and whether the backbone is shared, and refuse to
+  load into another one (`ppo/checkpoint.hpp`).
+- The ReLU trunk's forward pass is bit-identical to the reference's (`backbone_activation: relu` there). Its weight
+  gradients are too while cuBLASLt makes one pass over the rows; for large batches it splits the rows into groups
+  and adds the groups in float32, which is closer to the exactly rounded product than what PyTorch calls (98.5 %
+  of the values exactly rounded at 393,216 rows against 56 %, `tests/gpu/test_dense.cpp`).
+- **How it trains is the open question** (PLAN.md section 10, 2026-11-21): in the first 300 epochs on 7 GPUs the
+  second design reached a tenth of the reference design's score with the same seed. Runs of each part alone and
+  of a second seed, and the full ablation run, are what decides whether it is usable.
+
+## Things to know
+- The parameter buffer holds all actor tensors, then all critic tensors, so the two gradient-clipping groups are
+  contiguous ranges. Checkpoint files use state_dict order (both backbones, then both heads).
+- The actor and the critic are processed one after the other in the update; their losses do not interact.
+- A shared network (`PolicyDesign::shared_network`) is the exception to both. Its backbone is the actor's part of
+  the buffer and the critic's range is its head alone; the critic's backbone offsets in `ParamLayout` are the
+  actor's, so code that reads "the critic's encoders" reads the shared ones. `policy_forward_train` and
+  `policy_backward` refuse it; the update calls `policy_forward_train_shared` (backbone once, both heads) and
+  `policy_backward_shared` (both heads, the bf16 sum of their gradients, one pass through trunk and encoders).
+  Its model file holds the backbone once (`actor_backbone.*`); `tools/convert_checkpoint.py to-pt` writes it twice
+  for PyTorch, whose state_dict of such a policy has it under both names.
+- The ego and context encoders run through the fused slot-encoder kernels as one always-valid slot. The reference
+  runs them as dense PyTorch layers: same math, slightly different (more exact) weight-gradient rounding. One
+  piece is computed as in the reference: their second-layer weight gradient is a single cuBLAS product
+  (`policy_backward`), because the fused path's sparse kernel for it costs ten times as much with one slot.
+- Inference runs the critic's encoder kernels on the device's side stream while the main stream runs the actor's
+  (`gpu::device_fork` / `device_join`); they write different buffers. Everything else is on the main stream. A
+  shared network has one set of encoders and one trunk, all on the main stream, and then the two heads.
+- The encoders' inputs are decoded from the observation rows once per batch (`EncoderInputs`: inference before the
+  two networks' encoders, training in `policy_prepare_chunk`, which reads the minibatch's rows through its row
+  index), in the forward kernel's order and, for training, also in the backward kernel's (`SpcSlotInput` in
+  `gpu/gpu_api.h`). `policy_forward_train` and `policy_backward` of both networks read those.
+- Supported architecture family: see `config_validate` in `src/config/trainer_config.cpp`.
+
+## Tests and goldens
+- `tests/policy/test_policy_parity.cpp`: forward and backward against PyTorch. On the released checkpoint logits
+  and values are bit-identical for all rows; gradients are bit-identical except the ego/context encoder weights.
+  The second design's parts against PyTorch too: the ReLU trunk against the reference's own (bit-identical
+  logits), RMSNorm against `torch.nn.RMSNorm` swapped into a reference policy. That is only possible with the
+  reference's encoders as PyTorch modules, which are themselves a bf16 step away from its fused kernels in 6 to 8 %
+  of the encoder outputs; the file comment has the measured distances and why the tolerances are what they are.
+- `tests/policy/test_policy_init.cpp`, `tests/policy/test_row_independence.cpp` (both designs).
+- Goldens: `tools/export_policy_goldens.py <mode>`, run from the reference checkout with its venv. `small` (in git)
+  is a random 64-wide policy, `full` (gitignored, 184 MB) the released checkpoint; `small_relu`, `small_dense`,
+  `small_rms`, `small_design2`, `small_design2_bf16_heads` (in git, 1.6 MB each) and `full_dense`, `full_design2`,
+  `full_design2_bf16_heads` (gitignored, 67 MB each) are the design modes described in the script, and
+  `small_relu_bf16_heads_shared`, `small_design2_bf16_heads_shared` (in git, 0.9 MB each) and
+  `full_design2_bf16_heads_shared` (gitignored, 36 MB) its shared modes.
+- The shared network is tested twice in `test_policy_parity.cpp` (`tests/policy/shared_network_twin.hpp`). Against
+  its "twin", this trainer's two networks with the critic's backbone a copy of the actor's: logits, values and all
+  head gradients bit for bit, the backbone's gradient the sum of the twin's two (within 0.8 % of a tensor's peak,
+  cosine above 0.9999: the twin rounds each head's gradient on its own way down, the shared pass rounds their sum
+  once). And against PyTorch (`policy_*_bf16_heads_shared` goldens: a reference policy with `critic_backbone =
+  actor_backbone` and one backbone pass, as the reference's code had it; `share_the_backbone` in the export tool).
+  With the reference's fused encoders nothing differs but the code: logits, values, encoder outputs and every head
+  gradient are bit-identical, and so are the backbone's gradients up to the two known exceptions (the LayerNorm
+  parameters' float32 sums at 1e-7, the ego/context first-layer weights at 0.6 % of the peak). That pins the one
+  rounding point this design adds. With RMSNorm encoders the bounds are the second design's.
+  `test_ppo_update` checks the minibatch gradient and the two clipping groups' norms against PyTorch's
+  (`ppo/grad_group_norms`, from `PPOTrainer._clip_gradients`), `test_policy_init`, `test_checkpoint`,
+  `test_trainer` and `test_multi_rank` the rest (layout and FLOPs, files, a run end to end, two ranks).
+- The weight gradient of a bf16 head's output layer (12 or 1 columns) is not a matrix product: cuBLASLt's
+  product with the bias gradient takes 23 ms of a 192 ms step for it, and `cublasGemmEx`, which PyTorch calls,
+  adds partial sums in bf16 there (up to fifteen bf16 steps off on small entries). The kernel
+  `spc_narrow_weight_gradient_bf16` adds the row products in float32 by a fixed tree and rounds once (exactly
+  rounded in 3,072 of 3,072 values at 393,216 rows, `tests/gpu/test_dense.cpp`).
+- bf16 heads are tested twice in `test_policy_parity.cpp`: against PyTorch with `policy.fp32_heads=false` (the
+  second design's tolerances; 36 to 41 % of the logits bit-identical, since both sides round them to bf16), and
+  against this trainer's float32 heads on the same parameters and inputs, where everything in front of the head is
+  bit-identical and the difference is the heads' rounding alone (logits within 0.8 % of the peak, every gradient
+  tensor with a cosine above 0.999; a wrong mask in the head's backward pass fails all three cases).

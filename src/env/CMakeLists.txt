@@ -10,4 +10,5 @@ spc_add_library(spc_env
         futex_sequence.cpp
         numpy_rng.cpp
         seed_chain.cpp
+        simulator_peak.cpp
     LIBS spc_base spc_sim)

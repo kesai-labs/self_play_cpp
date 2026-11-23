@@ -58,17 +58,26 @@ struct StageProfile {
     double current_start_seconds = 0.0;
 };
 
+struct LtState;  // cuBLASLt handle, plans and workspace (linear.cpp)
+
 struct Device {
     int index = -1;
-    cudaStream_t stream = nullptr;
-    cublasHandle_t cublas = nullptr;
+    cudaStream_t stream = nullptr;       // the main stream: every operation runs here unless it says otherwise
+    cudaStream_t side_stream = nullptr;  // for kernels that may overlap with the main stream (device_fork)
+    cudaEvent_t fork_event = nullptr;    // orders the side stream behind the main stream's earlier work
+    cudaEvent_t join_event = nullptr;    // orders the main stream behind the side stream's work
+    cublasHandle_t cublas = nullptr;     // bound to the main stream; null when opened without_cublas
+    size_t lt_workspace_bytes = 0;       // scratch memory cuBLASLt may use for one product (DeviceOptions)
     int sm_count = 0;                 // streaming multiprocessors; sizes the kernel grids
     size_t total_memory_bytes = 0;
     std::string name;
     std::vector<DeviceAllocation> allocations;
     size_t allocated_byte_count = 0;
     StageProfile *stage_profile = nullptr;  // not owned; see StageProfile
+    LtState *lt_state = nullptr;            // created by the first cuBLASLt product, destroyed by device_close
 };
+
+void lt_state_destroy(Device &device);  // linear.cpp
 
 // Marks the start of the stage `name` (and the end of the previous one). No-op unless profiling is on.
 void device_stage_slow(const Device &device, const char *name);
@@ -78,11 +87,39 @@ inline void device_stage(const Device &device, const char *name) {
 // Ends the running stage without starting a new one (call before reading the profile).
 void device_stage_end(const Device &device);
 
-// Selects the device for the calling thread and creates its stream and cuBLAS handle.
-void device_open(Device &device, int device_index);
-// Waits for the stream, frees every allocation, destroys the stream and the handle.
+struct DeviceOptions {
+    // A thread sleeps while it waits for the GPU (cudaDeviceScheduleBlockingSync) instead of spinning on a CPU,
+    // which CUDA does by default. The trainer sets it so that threads that wait for the GPU need no core next to
+    // the simulator workers; a wait then returns some tens of microseconds later. The setting belongs to the
+    // GPU's context: it holds for every Device opened on that GPU in this process afterwards.
+    bool blocking_sync = false;
+    // false: no cuBLAS handle (Device::cublas stays null). For devices that only run forward passes, which use
+    // cuBLASLt alone; the backward products of linear.hpp need the handle.
+    bool with_cublas = true;
+    // What cuBLASLt may use as scratch memory for one product; it bounds the algorithms its heuristic can pick.
+    // 32 MiB is PyTorch's default for current cuBLAS versions.
+    size_t lt_workspace_bytes = (size_t) 32 << 20;
+};
+
+// Selects the device for the calling thread and creates its streams and, by default, its cuBLAS handle. Several
+// Device objects may be open on one GPU: each has streams, plans and scratch memory of its own, so different
+// threads can run forward passes at the same time, one thread per Device (a thread that did not open the Device
+// calls cudaSetDevice(device.index) first).
+void device_open(Device &device, int device_index, DeviceOptions options = {});
+// Waits for the streams, frees every allocation, destroys the streams and the handle.
 void device_close(Device &device);
+// Waits for both streams.
 void device_synchronize(const Device &device);
+
+// Two independent groups of kernels can share the GPU: launched on different streams, the blocks of one fill the
+// SMs that the other leaves idle (a grid rarely fills a whole number of waves of blocks).
+//   cudaStream_t side = device_fork(device);   // the side stream starts after everything queued on the main one
+//   ... launch group A on `side`, group B on device.stream; they must not touch the same memory ...
+//   device_join(device);                       // the main stream continues after everything queued on the side
+// While a stage profile is set, device_fork returns the main stream and device_join does nothing: the groups then
+// run one after the other, which keeps the stage times meaningful (and is a little slower).
+cudaStream_t device_fork(const Device &device);
+void device_join(const Device &device);
 // One line per allocation plus totals, to stdout.
 void device_print_allocations(const Device &device);
 

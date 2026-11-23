@@ -1,5 +1,5 @@
 // Device-side helpers shared by the kernel files: tensor-core (mma) and asynchronous-copy PTX wrappers, bf16 and
-// f16 conversions, and the observation accessors that implement SpcObsBlock (gpu_api.h).
+// f16 conversions, and the accessors of SpcObsBlock and SpcSlotInput (gpu_api.h).
 //
 // The PTX helpers are taken unchanged from the reference's NVRTC source
 // (PufferDrive/opengigaflow/ocean/cuda_slot_encoder.py, CUDA_MMA_HELPERS and CUDA_CP_ASYNC_HELPERS).
@@ -55,7 +55,7 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;" ::"n"(N));
 }
 
-// ---- f16 observations
+// ---- f16 observations (read once per batch, by the kernels that prepare the encoder inputs)
 
 __device__ __forceinline__ float f16_bits_to_f32(uint16_t bits) { return __half2float(__ushort_as_half(bits)); }
 
@@ -65,13 +65,11 @@ __device__ __forceinline__ const uint16_t *obs_row(const SpcObsBlock &obs, int64
     return obs.rows + physical_row * obs.row_stride;
 }
 
-// Number of valid slots of this block for logical batch row batch_row, in [0, slot_count]: from the counts array
-// when the caller extracted one, else from the row's count column, clamped like the reference's
-// count_observations[:, i].long().clamp_(0, capacity).
-__device__ __forceinline__ int obs_valid_count(const SpcObsBlock &obs, int64_t batch_row) {
-    if (obs.counts != nullptr) return obs.counts[batch_row];
+// Number of valid slots of this block in the observation row, in [0, slot_count]: the row's count column, clamped
+// like the reference's count_observations[:, i].long().clamp_(0, capacity); every slot without a count column.
+__device__ __forceinline__ int obs_valid_count(const SpcObsBlock &obs, const uint16_t *row) {
     if (obs.count_column < 0) return obs.slot_count;
-    int count = (int) f16_bits_to_f32(obs_row(obs, batch_row)[obs.count_column]);
+    int count = (int) f16_bits_to_f32(row[obs.count_column]);
     return min(max(count, 0), obs.slot_count);
 }
 
@@ -86,4 +84,11 @@ __device__ __forceinline__ float obs_feature(const SpcObsBlock &obs, const uint1
     }
     one_hot_index -= obs.one_hot_type_count;
     return (int) f16_bits_to_f32(slot_values[continuous_count + 1]) == one_hot_index ? 1.0f : 0.0f;
+}
+
+// ---- prepared encoder inputs (SpcSlotInput)
+
+// Number of valid slots of batch row batch_row, in [0, slot_count].
+__device__ __forceinline__ int input_valid_count(const SpcSlotInput &input, int64_t batch_row) {
+    return input.counts != nullptr ? input.counts[batch_row] : input.slot_count;
 }

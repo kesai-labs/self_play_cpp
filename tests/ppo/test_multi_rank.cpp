@@ -1,0 +1,155 @@
+// Two ranks of the real trainer under mpirun, sharing this machine's GPU (SPC_COMM_GPU_REDUCE=host: the GPU buffers
+// are reduced through MPI, because NCCL needs one GPU per rank). Covers what a single process cannot: the MPI
+// start-up, the reductions between ranks, and the check that ends a run whose ranks hold different parameters.
+// The NCCL path itself is exercised by the cluster runs (tools/cluster_train.sbatch).
+#include "tests/harness/test_harness.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <sys/wait.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+std::string read_file(const fs::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return buffer.str();
+}
+
+struct RunResult {
+    int exit_code;
+    std::string output;
+};
+
+// The tiny configuration of test_trainer.cpp. extra_environment: "NAME=value " pairs in front of the command;
+// extra_overrides: further "section.key=value" arguments. --oversubscribe: inside a one-task Slurm job mpirun sees a
+// single slot.
+RunResult run_two_ranks(const std::string &name, const std::string &extra_environment, int epochs,
+                        const std::string &extra_overrides = "") {
+    fs::path directory = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / name;
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    fs::path log_path = directory / "mpirun.log";
+    std::string command = std::format(
+        "{}SPC_COMM_GPU_REDUCE=host SPC_RESOURCE_ROOT='{}' SPC_MPI_INIT_TIMEOUT_SECONDS=60 '{}' -n 2 --bind-to none --oversubscribe "
+        "'{}' train vec.num_envs=2 env.num_agents=64 env.map_dir=opengigaflow/resources/carla env.num_maps=8 "
+        "env.scenario_length=40 env.init_step_min_horizon=20 train.bptt_horizon=16 train.minibatch_size=512 "
+        "train.max_minibatch_size=512 train.checkpoint_interval=2 policy.ego_input_size=64 "
+        "policy.partner_input_size=64 policy.lane_input_size=64 policy.boundary_input_size=64 "
+        "policy.traffic_control_input_size=64 policy.context_input_size=64 policy.backbone_hidden_size=64 "
+        "policy.actor_hidden_size=64 policy.critic_hidden_size=64 runtime.measure_tensor_core_peak=false "
+        "runtime.pin_workers=false train.stop_after_epochs={} train.data_dir='{}' run_name={} {} > '{}' 2>&1",
+        extra_environment, SPC_REFERENCE_ROOT, SPC_MPIEXEC, SPC_TRAIN_BINARY, epochs, (directory / "run").string(), name,
+        extra_overrides, log_path.string());
+    RunResult result{};
+    // exit code 75: Open MPI's start-up did not finish in time (src/comm/README.md); it is safe to try again
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        int status = std::system(command.c_str());
+        result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        result.output = read_file(log_path);
+        if (result.exit_code != 75) break;
+    }
+    return result;
+}
+
+}  // namespace
+
+TEST_CASE(two_ranks_train_and_stay_in_sync) {
+    RunResult result = run_two_ranks("multi_rank_ok", "", 3);
+    if (result.exit_code != 0) test::note(result.output);
+    REQUIRE(result.exit_code == 0);
+    CHECK(result.output.find("epoch      3") != std::string::npos);
+    fs::path run = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "multi_rank_ok" / "run";
+    CHECK(fs::exists(run / "final_model.safetensors"));
+    CHECK(fs::exists(run / "trainer_state.safetensors"));
+}
+
+TEST_CASE(two_ranks_train_the_second_network_design_and_stay_in_sync) {
+    // ReLU trunk and RMSNorm encoders: the ranks' parameters are compared after every epoch, so this also says that
+    // the design's products and kernels give the same bits in two processes.
+    RunResult result = run_two_ranks("multi_rank_design2", "", 3,
+                                     "policy.backbone_activation=relu extensions.encoder_norm=rms_norm");
+    if (result.exit_code != 0) test::note(result.output);
+    REQUIRE(result.exit_code == 0);
+    CHECK(result.output.find("(relu trunk, rms_norm encoders, float32 heads, a backbone each for actor and critic)") !=
+          std::string::npos);
+    CHECK(result.output.find("epoch      3") != std::string::npos);
+    CHECK(result.output.find("the ranks' parameters differ") == std::string::npos);
+    fs::path run = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "multi_rank_design2" / "run";
+    CHECK(fs::exists(run / "final_model.safetensors"));
+}
+
+TEST_CASE(two_ranks_train_the_second_design_with_bf16_heads_and_stay_in_sync) {
+    // policy.fp32_heads=false on top of it: the heads' products and their gradients in two processes
+    RunResult result =
+        run_two_ranks("multi_rank_bf16_heads", "", 3,
+                      "policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false "
+                      "train.tf32=true");
+    if (result.exit_code != 0) test::note(result.output);
+    REQUIRE(result.exit_code == 0);
+    CHECK(result.output.find("(relu trunk, rms_norm encoders, bfloat16 heads, a backbone each for actor and critic)") !=
+          std::string::npos);
+    CHECK(result.output.find("epoch      3") != std::string::npos);
+    CHECK(result.output.find("the ranks' parameters differ") == std::string::npos);
+    fs::path run = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "multi_rank_bf16_heads" / "run";
+    CHECK(fs::exists(run / "final_model.safetensors"));
+}
+
+TEST_CASE(two_ranks_train_a_shared_network_and_stay_in_sync) {
+    // extensions.shared_network=true on top of it: one backbone pass per rank for both heads, and one reduction of
+    // all gradients between the ranks after it (nothing is final earlier, so there is no overlapped reduction of the
+    // actor's part as with two networks). With and without the overlap setting the model must be the same file.
+    const std::string design = "policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false "
+                               "train.tf32=true extensions.shared_network=true";
+    RunResult result = run_two_ranks("multi_rank_shared", "", 3, design);
+    if (result.exit_code != 0) test::note(result.output);
+    REQUIRE(result.exit_code == 0);
+    CHECK(result.output.find("(relu trunk, rms_norm encoders, bfloat16 heads, one backbone shared by actor and critic)") !=
+          std::string::npos);
+    CHECK(result.output.find("epoch      3") != std::string::npos);
+    CHECK(result.output.find("the ranks' parameters differ") == std::string::npos);
+    fs::path run = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "multi_rank_shared" / "run";
+    REQUIRE(fs::exists(run / "final_model.safetensors"));
+    const std::string model = read_file(run / "final_model.safetensors");
+    CHECK(model.find("actor_backbone.") != std::string::npos);
+    CHECK(model.find("critic_backbone.") == std::string::npos);  // the file's header names every tensor
+    CHECK(model.find("\"design.shared_network\":\"true\"") != std::string::npos);
+
+    RunResult single = run_two_ranks("multi_rank_shared_single_reduce", "", 3,
+                                     design + " runtime.overlap_gradient_allreduce=false");
+    if (single.exit_code != 0) test::note(single.output);
+    REQUIRE(single.exit_code == 0);
+    fs::path single_run = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "multi_rank_shared_single_reduce" / "run";
+    CHECK(read_file(single_run / "final_model.safetensors") == model);
+}
+
+TEST_CASE(a_run_whose_ranks_hold_different_parameters_is_ended) {
+    // rank 1 changes one parameter before the check that follows the second epoch
+    RunResult result = run_two_ranks("multi_rank_desync", "SPC_TEST_DESYNC_EPOCH=2 ", 4);
+    CHECK(result.exit_code != 0);
+    if (result.output.find("the ranks' parameters differ after epoch 2") == std::string::npos) test::note(result.output);
+    CHECK(result.output.find("the ranks' parameters differ after epoch 2") != std::string::npos);
+    CHECK(result.output.find("epoch      3") == std::string::npos);
+}
+
+// Starting the all-reduce of the actor's gradients before the critic's passes (the default) reduces the same
+// values as one all-reduce of everything before the optimizer step: with the host reduction the two give the same
+// model bit for bit. (With NCCL the last bits of a sum may depend on how the buffer is split into reductions.)
+TEST_CASE(the_overlapped_gradient_reduction_gives_the_same_model_as_a_single_reduction) {
+    RunResult overlapped = run_two_ranks("multi_rank_overlap_on", "", 3, "runtime.overlap_gradient_allreduce=true");
+    RunResult single = run_two_ranks("multi_rank_overlap_off", "", 3, "runtime.overlap_gradient_allreduce=false");
+    if (overlapped.exit_code != 0) test::note(overlapped.output);
+    if (single.exit_code != 0) test::note(single.output);
+    REQUIRE(overlapped.exit_code == 0);
+    REQUIRE(single.exit_code == 0);
+    const fs::path scratch = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch";
+    const std::string overlapped_model = read_file(scratch / "multi_rank_overlap_on" / "run" / "final_model.safetensors");
+    const std::string single_model = read_file(scratch / "multi_rank_overlap_off" / "run" / "final_model.safetensors");
+    CHECK(overlapped_model.size() > 100000);
+    CHECK(overlapped_model == single_model);
+}

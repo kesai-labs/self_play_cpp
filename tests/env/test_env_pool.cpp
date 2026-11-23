@@ -1,5 +1,5 @@
 // env_pool.cpp: the batch protocol and its fixed order, reset draining (test_vector_driver.py), independence from
-// thread timing, the float16 transport (test_float16_transport_delivers_the_rounded_env_observations), pinning
+// thread timing, receiving one batch ahead, the float16 transport (test_float16_transport_delivers_the_rounded_env_observations), pinning
 // (test_pinned_workers_run_on_their_planned_cpu), the observation buffer, and fail-fast on failing workers.
 #include "env/cpu_topology.hpp"
 #include "env/env_pool.hpp"
@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdfloat>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -158,6 +159,123 @@ TEST_CASE(streams_do_not_depend_on_thread_timing) {
     CHECK(logs > 0);  // episodes finished and were logged
 }
 
+// Not in the reference: a second batch may be received while the first still waits for its actions (the trainer
+// copies the second batch's observations to the GPU while the GPU computes the first batch's actions). Each worker
+// still sees the same commands, so every recv shows the same data as with strict recv/send alternation.
+TEST_CASE(receiving_one_batch_ahead_gives_the_same_streams) {
+    SimEnvConfig env_config = small_config();
+    const int recv_count = 90;
+    spc::EnvPool *reference_pool = spc::env_pool_create(env_config, pool_config(6, 2, true));
+    spc::env_pool_async_reset(reference_pool, 9);
+    std::vector<RecvDigest> expected = run_steps(reference_pool, recv_count);
+    spc::env_pool_destroy(reference_pool);
+
+    spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(6, 2, true));
+    spc::ObservationLayout layout = spc::env_pool_observation_layout(pool);
+    CHECK(!spc::env_pool_next_batch_ready(pool));  // no reset yet
+    spc::env_pool_async_reset(pool, 9);
+    std::vector<RecvDigest> digests;
+    std::vector<float> actions;
+    int ahead_count = 0;
+    spc::EnvBatch batch = spc::env_pool_recv(pool);
+    for (int step = 0; step < recv_count; ++step) {
+        digests.push_back(digest(batch, layout));  // before the look-ahead: the views of `batch` stay valid
+        // every third step waits until the next batch is ready and takes it early; the others take it late
+        bool take_ahead = step % 3 != 2 && step + 1 < recv_count;
+        spc::EnvBatch next{};
+        if (take_ahead) {
+            while (!spc::env_pool_next_batch_ready(pool)) usleep(50);
+            next = spc::env_pool_recv(pool);
+            ++ahead_count;
+            CHECK(!spc::env_pool_next_batch_ready(pool));  // two batches are held
+            CHECK(digest(batch, layout) == digests.back());  // the first batch's rows were not touched
+        }
+        fill_actions(actions, step, batch.agent_row_count);
+        spc::env_pool_send(pool, actions.data());
+        if (step + 1 < recv_count) batch = take_ahead ? next : spc::env_pool_recv(pool);
+    }
+    CHECK(digests == expected);
+    CHECK(ahead_count > 0);
+    spc::env_pool_destroy(pool);
+}
+
+TEST_CASE(a_pool_with_one_batch_never_reports_the_next_batch_ready_while_it_is_held) {
+    SimEnvConfig env_config = small_config();
+    spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(2, 2, false));
+    spc::env_pool_async_reset(pool, 3);
+    std::vector<float> actions(48, 0.0f);
+    for (int step = 0; step < 3; ++step) {
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        CHECK_EQ(batch.first_agent_row, 0);
+        usleep(2000);  // the workers are idle now
+        CHECK(!spc::env_pool_next_batch_ready(pool));  // the next batch is the one that waits for its actions
+        spc::env_pool_send(pool, actions.data());
+    }
+    spc::env_pool_destroy(pool);
+}
+
+// Not in the reference: every batch served on its own by its own thread, at its own pace (the trainer's collector
+// threads). Each worker still sees the same commands, so every batch shows the same data as in the round-robin
+// run, step for step.
+TEST_CASE(independent_batches_served_by_their_own_threads_give_the_same_streams) {
+    SimEnvConfig env_config = small_config();
+    const int batch_count = 3, steps_per_batch = 30;
+    spc::EnvPool *reference_pool = spc::env_pool_create(env_config, pool_config(6, 2, true));
+    spc::env_pool_async_reset(reference_pool, 9);
+    std::vector<RecvDigest> expected = run_steps(reference_pool, batch_count * steps_per_batch);
+    spc::env_pool_destroy(reference_pool);
+
+    spc::EnvPool *pool = spc::env_pool_create(env_config, pool_config(6, 2, true));
+    CHECK_EQ(spc::env_pool_batch_count(pool), batch_count);
+    CHECK(!spc::env_pool_batch_ready(pool, 0));  // no reset yet
+    spc::env_pool_async_reset(pool, 9);
+    spc::ObservationLayout layout = spc::env_pool_observation_layout(pool);
+    std::vector<std::vector<RecvDigest>> digests(batch_count);
+    std::vector<int> ready_violations(batch_count, 0);
+    std::vector<std::thread> threads;
+    for (int batch_index = 0; batch_index < batch_count; ++batch_index) {
+        threads.emplace_back([&, batch_index] {
+            std::vector<float> actions;
+            for (int step = 0; step < steps_per_batch; ++step) {
+                spc::EnvBatch batch = spc::env_pool_recv_batch(pool, batch_index);
+                if (spc::env_pool_batch_ready(pool, batch_index)) ++ready_violations[static_cast<size_t>(batch_index)];
+                digests[static_cast<size_t>(batch_index)].push_back(digest(batch, layout));
+                if (batch_index == 1) usleep(300);  // one batch is slower than the others
+                // the actions the round-robin run sent at this batch's step
+                fill_actions(actions, step * batch_count + batch_index, batch.agent_row_count);
+                spc::env_pool_send_batch(pool, batch_index, actions.data());
+            }
+        });
+    }
+    for (std::thread &thread : threads) thread.join();
+    int logs = 0;
+    for (int batch_index = 0; batch_index < batch_count; ++batch_index) {
+        CHECK_EQ(ready_violations[static_cast<size_t>(batch_index)], 0);  // a received batch is not ready again
+        REQUIRE(digests[static_cast<size_t>(batch_index)].size() == static_cast<size_t>(steps_per_batch));
+        for (int step = 0; step < steps_per_batch; ++step) {
+            const RecvDigest &actual = digests[static_cast<size_t>(batch_index)][static_cast<size_t>(step)];
+            CHECK(actual == expected[static_cast<size_t>(step * batch_count + batch_index)]);
+            logs += actual.log_count;
+        }
+    }
+    CHECK(logs > 0);
+    // the logs arrive in the drained metrics, whichever interface received them
+    spc::EnvMetricSums sums;
+    spc::env_pool_drain_metrics(pool, &sums);
+    CHECK_EQ(sums.weight_sum[0] > 0.0, true);
+    spc::EnvMetricSums empty;
+    spc::env_pool_drain_metrics(pool, &empty);
+    CHECK_EQ(empty.weight_sum[0], 0.0);
+
+    // after a rollout through one interface the other can take over: every batch has a command in flight
+    spc::EnvBatch next = spc::env_pool_recv(pool);
+    CHECK_EQ(next.first_agent_row, 0);
+    std::vector<float> actions;
+    fill_actions(actions, 0, next.agent_row_count);
+    spc::env_pool_send(pool, actions.data());
+    spc::env_pool_destroy(pool);
+}
+
 TEST_CASE(float16_transport_delivers_the_rounded_float32_observations) {
     SimEnvConfig env_config = small_config();
     spc::EnvPool *exact = spc::env_pool_create(env_config, pool_config(2, 1, false));
@@ -229,6 +347,26 @@ TEST_CASE(pinned_workers_run_on_their_planned_cpu) {
     spc::env_pool_bind_driver_thread(pool);
     CHECK_EQ(spc::current_thread_affinity(), driver_cpus.empty() ? process_cpus : driver_cpus);
     for (int cpu : worker_cpus) CHECK(std::find(driver_cpus.begin(), driver_cpus.end(), cpu) == driver_cpus.end());
+    spc::env_pool_release_driver_thread(pool);
+    CHECK_EQ(spc::current_thread_affinity(), process_cpus);
+    spc::env_pool_destroy(pool);
+}
+
+TEST_CASE(without_a_reserved_driver_core_the_driver_thread_keeps_its_cpus) {
+    SimEnvConfig env_config = small_config();
+    spc::EnvPoolConfig config = pool_config(2, 2, false);
+    config.pin_workers = true;
+    config.reserve_driver_core = false;
+    std::vector<int> process_cpus = spc::current_thread_affinity();
+    spc::EnvPool *pool = spc::env_pool_create(env_config, config);
+    CHECK(spc::env_pool_driver_cpus(pool).empty());
+    const std::vector<int> &worker_cpus = spc::env_pool_worker_cpus(pool);
+    REQUIRE(worker_cpus.size() == size_t{2});
+    for (size_t worker = 0; worker < 2; ++worker) {
+        CHECK_EQ(spc::env_pool_worker_affinities(pool)[worker], std::vector<int>{worker_cpus[worker]});
+    }
+    spc::env_pool_bind_driver_thread(pool);
+    CHECK_EQ(spc::current_thread_affinity(), process_cpus);
     spc::env_pool_release_driver_thread(pool);
     CHECK_EQ(spc::current_thread_affinity(), process_cpus);
     spc::env_pool_destroy(pool);

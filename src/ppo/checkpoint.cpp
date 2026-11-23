@@ -48,6 +48,33 @@ bool parse_double(const std::string &text, double &value) {
     return parse_number(text, value);
 }
 
+void add_design_metadata(const ParamLayout &layout, std::vector<std::pair<std::string, std::string>> &metadata) {
+    metadata.emplace_back("design.trunk_activation", trunk_activation_name(layout.design.trunk_activation));
+    metadata.emplace_back("design.encoder_norm", encoder_norm_name(layout.design.encoder_norm));
+    metadata.emplace_back("design.head_precision", head_precision_name(layout.design.fp32_heads));
+    metadata.emplace_back("design.shared_network", shared_network_name(layout.design.shared_network));
+}
+
+// An error text when the file records another design than the layout's; empty when it matches or records none.
+std::string design_mismatch(const SafetensorsFile &file, const ParamLayout &layout) {
+    struct Choice {
+        const char *key, *expected, *config_key;
+    };
+    for (Choice choice :
+         {Choice{"design.trunk_activation", trunk_activation_name(layout.design.trunk_activation), "policy.backbone_activation"},
+          Choice{"design.encoder_norm", encoder_norm_name(layout.design.encoder_norm), "extensions.encoder_norm"},
+          Choice{"design.head_precision", head_precision_name(layout.design.fp32_heads), "policy.fp32_heads"},
+          Choice{"design.shared_network", shared_network_name(layout.design.shared_network),
+                 "extensions.shared_network"}}) {
+        std::string recorded = metadata_value(file, choice.key);
+        if (!recorded.empty() && recorded != choice.expected) {
+            return std::format("the file holds a network with {} {}, the configuration says {} ({})", choice.key,
+                               recorded, choice.expected, choice.config_key);
+        }
+    }
+    return {};
+}
+
 std::vector<TensorEntry> prefixed_entries(const ParamLayout &layout, const std::vector<float> &values,
                                           const std::string &prefix) {
     std::vector<TensorEntry> entries = policy_param_entries(layout, values);
@@ -69,6 +96,7 @@ std::expected<std::string, std::string> checkpoint_save_model(const std::string 
     if (!fs::exists(model_path)) {
         std::vector<TensorEntry> entries = policy_param_entries(layout, params);
         std::vector<std::pair<std::string, std::string>> metadata = {{"format", "pt"}, {"epoch", std::to_string(epoch)}};
+        add_design_metadata(layout, metadata);
         if (auto written = safetensors_write(model_path, entries, metadata); !written) {
             return std::unexpected(written.error());
         }
@@ -100,6 +128,7 @@ std::expected<void, std::string> checkpoint_save_trainer_state(const std::string
         {"ema_max", format_double(counters.ema_max)},
         {"best_score", format_double(counters.best_score)},
     };
+    add_design_metadata(layout, metadata);
     return safetensors_write(data_dir + "/" + TRAINER_STATE_FILE_NAME, entries, metadata);
 }
 
@@ -109,6 +138,9 @@ std::expected<LoadedTrainerState, std::string> checkpoint_load_trainer_state(con
     if (!file) return std::unexpected(file.error());
     if (metadata_value(*file, "state_version") != TRAINER_STATE_VERSION) {
         return std::unexpected(std::format("{} is not a state_version {} trainer state", path, TRAINER_STATE_VERSION));
+    }
+    if (std::string mismatch = design_mismatch(*file, layout); !mismatch.empty()) {
+        return std::unexpected(std::format("{}: {}", path, mismatch));
     }
     LoadedTrainerState state;
     struct Group {
@@ -121,6 +153,14 @@ std::expected<LoadedTrainerState, std::string> checkpoint_load_trainer_state(con
         auto values = policy_params_from_file(layout, *file, group.prefix);
         if (!values) return std::unexpected(std::format("{}: {}", path, values.error()));
         *group.target = std::move(*values);
+    }
+    // every tensor of the layout was found by name in each of the three groups, so an equal count means the file has
+    // no other tensor (a state written before designs were recorded, of a LayerNorm network, for an RMSNorm layout)
+    if (file->tensors.size() != 3 * layout.tensors.size()) {
+        return std::unexpected(std::format("{}: the file has {} tensors, a trainer state of the configured network has "
+                                           "{} (a LayerNorm run for a configuration with extensions.encoder_norm "
+                                           "rms_norm, or a run with two backbones for extensions.shared_network true?)",
+                                           path, file->tensors.size(), 3 * layout.tensors.size()));
     }
     TrainerCounters &counters = state.counters;
     bool parsed = parse_number(metadata_value(*file, "epoch"), counters.epoch) &&
@@ -137,11 +177,21 @@ std::expected<std::vector<float>, std::string> checkpoint_load_model(const std::
                                                                     const ParamLayout &layout) {
     auto file = safetensors_read(path);
     if (!file) return std::unexpected(file.error());
+    if (std::string mismatch = design_mismatch(*file, layout); !mismatch.empty()) {
+        return std::unexpected(std::format("{}: {}", path, mismatch));
+    }
     auto params = policy_params_from_file(layout, *file, "");
     if (!params) {
         return std::unexpected(std::format("{}: {} (is this a policy for the configured network sizes? a .pt file "
                                            "must first go through tools/convert_checkpoint.py)",
                                            path, params.error()));
+    }
+    // every tensor of the layout was found by name, so an equal count means the file has no other tensor
+    if (file->tensors.size() != layout.tensors.size()) {
+        return std::unexpected(std::format("{}: the file has {} tensors, the configured network has {} (a LayerNorm "
+                                           "model for a network with extensions.encoder_norm rms_norm, or a model "
+                                           "with two backbones for extensions.shared_network true?)",
+                                           path, file->tensors.size(), layout.tensors.size()));
     }
     return params;
 }

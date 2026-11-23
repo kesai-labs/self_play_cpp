@@ -17,7 +17,34 @@ and the final `environment/*` metrics are bit-identical to the reference (tests/
 | `cpu_topology.{hpp,cpp}` | `vector.py:163-204` `read_cpu_cores`, `plan_worker_cpus`, `cache_domain_shares`; `vector.py:355-363`; `rl.py` `parse_cpulist`, `rank_core_share` | Pinning plan, driver core, cache-domain shares, affinity syscalls. |
 | `env_metrics.{hpp,cpp}` | `utils.py` `accumulate_environment_metric` / `finalize_environment_metrics`, `rl.py:404-409` (weights) and `mean_and_log:715-731` (rank merge) | `EnvMetricSums`. |
 | `futex_sequence.{hpp,cpp}` | (none) | The pool's wake/sleep: release store + `FUTEX_WAKE`, acquire load + `FUTEX_WAIT`. |
-| `float16.{hpp,cpp}` | `vector.py:259-260` torch `copy_` float32 -> float16 | AVX-512 `VCVTPS2PH`, round to nearest even. |
+| `float16.{hpp,cpp}` | `vector.py:259-260` torch `copy_` float32 -> float16 | AVX-512 `VCVTPS2PH`, round to nearest even; a variant with non-temporal stores for the transport buffer. |
+| `simulator_peak.{hpp,cpp}` | (none) | `measure_simulator_peak`: agent steps per second of workers that never wait, the ceiling a rollout is measured against. |
+
+## What limits the simulator, and the float16 path
+
+On a node whose cores all simulate, the simulator is limited by memory traffic, not by cores (2 x EPYC 9755, seven
+instances of 34 cores, `tools/cluster_sim_bench.sbatch`, 2026-11-21): one worker alone needs 4.5 ms per step of
+1,024 agents and its float32 -> float16 pass 0.9 % of that, but with every core busy the same pass cost a third of
+the throughput (4.78 M agent steps per second and instance with it, 6.31 M without), one instance alone on the node
+was 51 % faster than with its six neighbours, and one worker per core delivered more than two workers per hardware
+thread. A worker's float32 observations are 3.4 MB per step, three times a core's L2 cache.
+
+So with float16 transport no float32 observation ever goes to main memory: the sub-environments of a worker share
+one scratch buffer (`sim_vec_env_share_observations`; it holds the largest sub-environment, at most 0.5 MB), and
+the worker converts each sub-environment's rows into the transport buffer right after that sub-environment's step
+or reset, with non-temporal stores (`drive_worker.cpp` `publish_sub_env_observations`). This is exact, because every
+`c_step` and `c_reset` of training mode rewrites all observation rows of its sub-environment and the simulator
+never reads them; the float16 trace parity tests compare the result with the Python reference bit for bit.
+
+The second lever was the observation code itself: `sim/fast_observations.h` (exact AVX-512 versions of its scans,
+see `sim/README.md`) took the simulator's ceiling from 6.55 M to 8.2 M agent steps per second and rank on the same
+node. `EnvPoolConfig::reference_observations` / `runtime.reference_observations` runs the reference's functions
+instead (same values). With it and the prepared encoder inputs on the GPU side, a rollout of run 85's shape is
+limited by the GPU on every rank of a 7-GPU node (GPU busy 98 %, 2026-11-21).
+
+Before changing how workers are scheduled, measure the ceiling: `env_throughput peak <workers> <seconds>` or
+`runtime.measure_simulator_peak_seconds` in the trainer (logs `profile/rollout_simulator_utilization`). The share
+of busy hardware threads says little: rollouts that kept 70 % of the threads busy were at 94 % of the ceiling.
 
 ## Using the pool (what the trainer needs to know)
 
@@ -38,8 +65,8 @@ spc::env_pool_drain_metrics(pool, &metric_sums);       // once per log interval 
 spc::env_pool_destroy(pool);                           // waits for in-flight commands; unregister CUDA memory first
 ```
 
-- **Ownership and lifetimes:** the pool owns every buffer: observations (float32 always, float16 when compressing),
-  actions, rewards, terminals, truncations, masks, one row per agent, worker after worker, page-aligned, allocated
+- **Ownership and lifetimes:** the pool owns every buffer: observations (float32, or float16 when compressing: one
+  of the two), actions, rewards, terminals, truncations, masks, one row per agent, worker after worker, page-aligned, allocated
   once in `env_pool_create` and first touched by the worker that owns the rows. `EnvBatch` views stay valid until
   the next `env_pool_recv`, `env_pool_async_reset` or `env_pool_destroy`; while a batch is being stepped (after
   `send`) its rows change, so copy or transfer them before sending. The observation buffer pointer is stable for
@@ -54,6 +81,19 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
   (`futex_sequence.hpp`; not `std::atomic::wait`, which loses wakeups in GCC 16.2's libstdc++), no locks and no
   allocation per step (a resample re-creates sub-environments, which allocates inside the simulator, as
   in the reference).
+- **Pinning (`pin_workers`):** `plan_worker_pinning` places worker `w` on hardware thread `w` of the list "first
+  thread of every core (cores interleaved over the L3 cache domains), then the sibling threads in the same order".
+  With `reserve_driver_core` (the reference's layout) the last core is kept for a busy-waiting driver thread and
+  surplus workers wrap around onto taken hardware threads. Without it (the trainer's default, for a driver that
+  sleeps while it waits for the GPU) every core goes to the workers, so with as many cores as workers per batch no
+  two workers of a batch share a core, and surplus workers float inside their cache domain. A batch is as slow as
+  its slowest worker, so two stepping workers on one core (or worse, on one hardware thread) set the pace of the
+  rollout: 64 workers on 64 CPUs wait 0.43 s per epoch for the simulator with the reference's layout and 0.20 s
+  with the shared one (RTX PRO 6000 node, 2026-11-20).
+- **One batch ahead (not in the reference):** a second batch may be received while the first still waits for its
+  actions; `send` then serves the batch received first. `env_pool_next_batch_ready` says whether a recv would
+  return at once. The trainer uses it to copy the next batch's observations to the GPU during the current batch's
+  forward pass. Workers see the same command sequences either way.
 - **Order and determinism:** `recv` returns batch 0, 1, ..., then 0 again; after `async_reset` the next `recv` is
   batch 0. `send` steps the batch last received. Each worker sees exactly the command sequence its Python process
   would (create, reset(seed_i), step, ...), so results never depend on thread timing; only the cache-domain shares
@@ -61,7 +101,8 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
 - **Failures:** a worker that cannot (re)create its scenarios throws `spc::EnvError` from `env_pool_create`,
   `env_pool_recv` or `env_pool_async_reset` ("env worker <i> failed: <reason>"); the pool can then only be
   destroyed. Config and map problems throw `EnvError` from `env_pool_create` before any worker starts. Protocol
-  misuse (recv without reset, two recvs without send, first actions outside [-1, 1]) fails an `SPC_CHECK`.
+  misuse (recv without reset, a third recv without send, a recv of the batch that still waits for its actions,
+  first actions outside [-1, 1]) fails an `SPC_CHECK`.
 - **Seeding:** the reference passes `env_seed` from `derive_rank_seeds(vec.seed, train.seed, world_size, rank)` as
   the pool seed, and the trainer's `train.seed` (times world size plus rank under DDP) to `async_reset`. Worker `i`
   gets `spawn_child_seeds(seed, n)[i]` at creation and `spawn_child_seeds(reset_seed, n)[i]` at every reset;
@@ -86,7 +127,7 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
 
 `tests/env/`: `test_numpy_rng` (numpy vectors), `test_float16` (torch vectors), `test_env_metrics`,
 `test_cpu_topology`, `test_env_config`, `test_drive_worker`, `test_env_pool`, `test_env_trace_parity` (8-map cases,
-labels cpu/parity) and `test_env_trace_parity_maps128` (YAML default config, labels parity/slow, about 30 s and 5 GB,
+labels cpu/parity) and `test_env_trace_parity_maps128` (YAML default config, labels parity/slow, about 45 s and 5 GB,
 release only). Each trace case runs twice: through `DriveWorker` + `sim_api.h` on one thread (emulating vector.py's
 protocol) and through the threaded `EnvPool`, and compares every recv's CRC32 of every stream plus the final metrics
 (bitwise).
@@ -94,13 +135,20 @@ protocol) and through the threaded `EnvPool`, and compares every recv's CRC32 of
 Trace cases (tools/export_sim_goldens.py `TRACE_CASES`): float32 transport with a mid-run reset to a new seed; float16
 with pinned workers and cache-domain shares (derived from the topology when the machine's CPU affinity matches the
 recording, else replayed from the golden) and a reset without seed; one worker; six workers in three batches;
-resampling every 25 ticks without preload; the YAML default (128 maps, float16, pinned).
+resampling every 25 ticks without preload; the YAML default with 96 agents and short scenarios (128 maps, float16,
+pinned); and `default_scenario_end`, one training worker exactly as the full runs have it (the YAML default with
+nothing overridden: 1,024 agents in sub-environments of up to 150, scenarios of 1,200 steps that the simulator
+restarts itself) for 1,350 steps, so that every sub-environment passes the end of its first, randomly shortened
+scenario and the early ones the end of a full-length one. It is the only case at the full runs' size and the only one
+that runs past a full-length scenario.
 
-Regenerate (reference venv, from the reference root; writes only into this repo):
+Regenerate (reference venv, from the reference root; writes only into this repo, and Python must not write
+bytecode into the reference checkout):
 
 ```
-cd /home/jaeger/ordnung/internal/PufferDrive && systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0 \
-    .venv/bin/python /home/jaeger/ordnung/internal/self_play_cpp/tools/export_sim_goldens.py all [--dump-raw]
+cd /home/jaeger/ordnung/internal/PufferDrive && PYTHONDONTWRITEBYTECODE=1 systemd-run --user --scope \
+    -p MemoryMax=24G -p MemorySwapMax=0 \
+    .venv/bin/python -B /home/jaeger/ordnung/internal/self_play_cpp/tools/export_sim_goldens.py all [--dump-raw]
 ```
 
 `--dump-raw` also writes the raw arrays to the gitignored `tests/golden_large/sim/` for debugging a mismatch;

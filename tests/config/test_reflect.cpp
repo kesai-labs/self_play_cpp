@@ -74,13 +74,42 @@ TEST_CASE(defaults_format_as_yaml_scalars) {
     CHECK_EQ(value_of(config, "inner.batch_size"), "auto");
 }
 
+// What PyYAML (YAML 1.1) takes for a float among the texts format_scalar can produce: sign, digits, a point,
+// digits, and then nothing or an exponent with its sign. "1e-08" and "1.0e8" are strings there.
+bool reads_as_a_float_in_yaml_1_1(std::string_view text) {
+    size_t at = 0;
+    auto digits = [&] {
+        size_t start = at;
+        while (at < text.size() && text[at] >= '0' && text[at] <= '9') at++;
+        return at - start;
+    };
+    if (at < text.size() && (text[at] == '-' || text[at] == '+')) at++;
+    if (digits() == 0 || at == text.size() || text[at++] != '.') return false;
+    digits();
+    if (at == text.size()) return true;
+    if (text[at++] != 'e' || at == text.size() || (text[at] != '-' && text[at] != '+')) return false;
+    at++;
+    return digits() > 0 && at == text.size();
+}
+
 TEST_CASE(doubles_keep_a_float_marker_and_round_trip) {
     CHECK_EQ(cfg::format_scalar(20.0), "20.0");
+    CHECK_EQ(cfg::format_scalar(0.0001), "0.0001");
     CHECK_EQ(cfg::format_scalar(2.5e-05), "2.5e-05");
-    CHECK_EQ(cfg::format_scalar(1.0e-08), "1e-08");
-    for (double value : {0.1, 1.0 / 3.0, 2.5e-05, 1e-8, 36.11, 123456789.125, -0.0}) {
+    CHECK_EQ(cfg::format_scalar(1.0e-08), "1.0e-08");  // train.adam_eps; "1e-08" is a string for PyYAML
+    CHECK_EQ(cfg::format_scalar(-1.0e-08), "-1.0e-08");
+    CHECK_EQ(cfg::format_scalar(1.0e16), "1.0e+16");
+    CHECK(reads_as_a_float_in_yaml_1_1("1.0e-08"));
+    CHECK(!reads_as_a_float_in_yaml_1_1("1e-08"));
+    CHECK(!reads_as_a_float_in_yaml_1_1("1.0e8"));
+    CHECK(!reads_as_a_float_in_yaml_1_1("20"));
+    for (double value : {0.1, 1.0 / 3.0, 2.5e-05, 1e-8, 36.11, 123456789.125, -0.0, 0.0, 1e16, 1e15, 9.999999999999998e15,
+                         1e-4, 9.9e-5, 3e-5, -7e22, 1e-300, 5e-324, 1.7976931348623157e308, 6.0, -128.0}) {
+        const std::string text = cfg::format_scalar(value);
+        test::note(text);
+        CHECK(reads_as_a_float_in_yaml_1_1(text));
         double parsed = 12345.0;
-        CHECK(cfg::parse_scalar(parsed, cfg::format_scalar(value)).has_value());
+        CHECK(cfg::parse_scalar(parsed, text).has_value());
         CHECK_EQ(parsed, value);
     }
 }
@@ -148,6 +177,23 @@ TEST_CASE(strings_that_would_change_type_are_quoted) {
     CHECK_EQ(cfg::format_scalar(std::string("null")), "\"null\"");
     CHECK_EQ(cfg::format_scalar(std::string("123")), "\"123\"");
     CHECK_EQ(cfg::format_scalar(std::string("a: b")), "\"a: b\"");
+    // Text that Python's YAML reader (PyYAML, YAML 1.1) would take for a boolean, null, a number or a date. The
+    // reference's tooling reads a run's config.yaml with it, and the wandb uploader types settings as it does.
+    for (const char *text : {"yes", "No", "ON", "off", "True", "FALSE", "Null", "NULL", "None", "~", "y", "N",
+                             "0085", "0x1F", "0b101", "1_000", "1e5", ".5", "-.inf", ".nan", "+1", "-relative/path",
+                             "2026-11-21", "3d_model", "./runs/a", "inf", "NaN", "=", "<<", " padded", "padded "}) {
+        std::string quoted = cfg::format_scalar(std::string(text));
+        if (quoted != std::format("\"{}\"", text)) test::note(std::format("'{}' is written as {}", text, quoted));
+        CHECK_EQ(quoted, std::format("\"{}\"", text));
+        std::string read_back;
+        CHECK(cfg::parse_scalar(read_back, quoted).has_value());
+        CHECK_EQ(read_back, text);
+    }
+    // ordinary names and paths stay as they are
+    for (const char *text : {"Drive", "runs/cpp_k_scaled_0085_1000", "k_scaled_0085_1000", "a-b.c", "/abs/path_1", "yesterday",
+                             "nonsense", "online", "truthy", "x0085", "e5"}) {
+        CHECK_EQ(cfg::format_scalar(std::string(text)), text);
+    }
     std::string round_trip;
     CHECK(cfg::parse_scalar(round_trip, cfg::format_scalar(std::string("say \"hi\" \\ there"))).has_value());
     CHECK_EQ(round_trip, "say \"hi\" \\ there");

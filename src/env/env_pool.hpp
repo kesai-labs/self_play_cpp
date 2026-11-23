@@ -16,7 +16,7 @@
 // sequence as its Python process would.
 //
 // Buffers: pool-owned, page-aligned, one row per agent (all workers' agents, worker after worker), allocated once at
-// creation; EnvBatch views stay valid until the next env_pool_recv, env_pool_async_reset or env_pool_destroy.
+// creation; how long the views of an EnvBatch stay valid is stated at the struct.
 // Nothing is allocated and no lock is taken per step besides the futex wake/sleep of futex_sequence.hpp.
 //
 // Failures: a worker that cannot create or recreate its scenarios (bad map, ...) makes env_pool_create,
@@ -40,13 +40,25 @@ struct EnvPoolConfig {
     int workers_per_batch = 0;      // vec.batch_size after "auto" (= max(worker_count / 2, 1)); divides worker_count
     std::optional<uint64_t> seed;   // vec seed after derive_rank_seeds; nullopt = OS entropy for every worker
     bool pin_workers = false;       // vector.py pin_workers: one hardware thread per worker, a core for the driver
+    // With pin_workers: true keeps the last core free of workers for a busy-waiting driver thread, as vector.py
+    // does; false gives every core to the workers, for a driver thread that sleeps while it waits (DriverCore in
+    // cpu_topology.hpp). env_pool_bind_driver_thread is then a no-op.
+    bool reserve_driver_core = true;
+    // With pin_workers: false = one hardware thread per worker (vector.py); true = a worker may run on any
+    // hardware thread of its L3 cache domain (WorkerAffinity in cpu_topology.hpp).
+    bool workers_float_in_cache_domain = false;
     bool observations_float16 = false;  // train.rollout_dtype float16: transport observations as IEEE half
+    // Workers compute observations with the reference's functions instead of the exact AVX-512 versions
+    // (drive_worker.hpp, sim/fast_observations.h): the same values, slower.
+    bool reference_observations = false;
     // Cache-domain shares that replace the ones derived from the CPU topology (vector.py passes the shares only
     // when pinning). Tests use it to replay a trace recorded on another machine; empty = derive when pinning.
     std::vector<CacheDomainShare> cache_domain_shares_override;
 };
 
-// Views into pool-owned arrays for the rows of one batch; valid until the next recv, async_reset or destroy.
+// Views into pool-owned arrays for the rows of one batch. The row arrays are valid until the batch's actions are
+// sent (its workers then write the next step into them), the logs until the recv after the next one; both end at
+// async_reset and destroy.
 struct EnvBatch {
     int first_agent_row;             // first row of the batch in the whole-pool arrays
     int agent_row_count;             // workers_per_batch * env.num_agents
@@ -74,12 +86,36 @@ struct EnvPool;
 EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &pool_config);
 // vector.py async_reset(seed): seed nullopt = reset without reseeding (the reference's seed=None).
 void env_pool_async_reset(EnvPool *pool, std::optional<uint64_t> seed);
+// Waits for the next batch's workers and returns the batch (batches come round-robin: workers 0.., then the next
+// workers_per_batch, ...). vector.py allows one received batch at a time; here a second, different batch may be
+// received while the first still waits for its actions, so that the driver can move the second batch's
+// observations to the GPU while the GPU computes the first batch's actions. A third recv, or a recv of the batch
+// that still waits (a pool with a single batch), fails a check.
 EnvBatch env_pool_recv(EnvPool *pool);
-// actions: [agent_row_count][2] float32 in [-1, 1] for the batch last received (copied before the call returns).
+// True when env_pool_recv is allowed now and would return without waiting.
+bool env_pool_next_batch_ready(const EnvPool *pool);
+// actions: [agent_row_count][2] float32 in [-1, 1] for the batch received first among those that wait for actions
+// (copied before the call returns); steps that batch's workers.
 void env_pool_send(EnvPool *pool, const float *actions);
+// ---- Independent batches (not in the reference)
+// Each batch can be received and sent on its own, in any order relative to the other batches, and different
+// threads may serve different batches at the same time (one thread per batch at a time). The trainer's collector
+// threads use this: every batch cycles between its workers and the GPU at its own pace instead of waiting for its
+// turn. A batch must not be driven through both interfaces at once; between two rollouts either may be used.
+// Workers see the same command sequences as with env_pool_recv / env_pool_send.
+int env_pool_batch_count(const EnvPool *pool);  // worker_count / workers_per_batch
+// True when env_pool_recv_batch would return without waiting.
+bool env_pool_batch_ready(const EnvPool *pool, int batch_index);
+// Waits for the batch's workers and returns the batch; its logs stay valid until the batch's next recv.
+EnvBatch env_pool_recv_batch(EnvPool *pool, int batch_index);
+// actions: [agent_row_count][2] float32 in [-1, 1] for that batch (copied before the call returns); steps it.
+void env_pool_send_batch(EnvPool *pool, int batch_index, const float *actions);
+
 // Adds every env log received since the last drain into *sums (merge), then forgets them. The reference
 // accumulates log by log into sums it clears once per log interval: drain once per interval into cleared sums to
-// get its values bit for bit.
+// get its values bit for bit. Logs received through the independent-batch interface are summed per batch and
+// merged in batch order, which is reproducible but adds in another order than the reference. Call it from the
+// driver thread while no other thread serves a batch.
 void env_pool_drain_metrics(EnvPool *pool, EnvMetricSums *sums);
 // Waits for in-flight commands, stops the workers, releases the map cache preload, frees the buffers.
 void env_pool_destroy(EnvPool *pool);

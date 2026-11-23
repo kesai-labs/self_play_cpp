@@ -15,6 +15,10 @@
  * include guards. sim/drive is a system include directory, so the reference's own warnings stay out of ours. */
 #include <drive.h>
 
+/* compute_observations and write_road_obs_kind: AVX-512 versions with the reference's as the fallback. <drive.h> is
+ * the build tree's copy of sim/drive/drive.h in which those two definitions are renamed (sim/CMakeLists.txt). */
+#include "sim/fast_observations.h"
+
 #include "sim/sim_api.h"
 
 /* ---- The config enums must keep the simulator's values (constants.h) ---- */
@@ -773,7 +777,8 @@ int sim_partition_plan(const SimEnvConfig *config, const char *const *map_paths,
 
 struct SimVecEnv {
     int env_count;
-    Drive **envs; /* [env_count], each calloc'ed, owned */
+    Drive **envs;               /* [env_count], each calloc'ed, owned */
+    int reference_observations; /* sim_vec_env_use_reference_observations */
 };
 
 /* c_close + free under the cache mutex (c_close may release shared map geometry). */
@@ -814,7 +819,10 @@ SimVecEnv *sim_vec_env_create(const SimEnvConfig *config, const char *const *map
             return NULL;
         }
         /* env_binding.h:89-94: the sub-env's slice of the worker's buffers */
-        env->observations = buffers.observations + (size_t) agent_start * (size_t) layout.row_float_count;
+        /* NULL: the caller shares a scratch (sim_vec_env_share_observations) before the first reset */
+        env->observations = buffers.observations == NULL
+                                ? NULL
+                                : buffers.observations + (size_t) agent_start * (size_t) layout.row_float_count;
         env->actions = buffers.actions + (size_t) agent_start * 2;
         env->rewards = buffers.rewards + agent_start;
         env->terminals = buffers.terminals + agent_start;
@@ -848,21 +856,81 @@ int sim_vec_env_count(const SimVecEnv *vec) {
     return vec->env_count;
 }
 
+void sim_vec_env_reseed(SimVecEnv *vec, const uint64_t *seeds) {
+    for (int i = 0; i < vec->env_count; i++) {
+        sim_reseed(vec->envs[i], seeds[i]);
+    }
+}
+
+int sim_fast_observations_available(void) {
+    return g_sim_avx512_available;
+}
+
+void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled) {
+    vec->reference_observations = enabled != 0;
+}
+
+int sim_test_select_nearest_partners(float *dist_sq, float *dz, int *index, int count, int to_write, int version) {
+    if (version == 2) {
+        return select_nearest_partners_sorted_avx512(dist_sq, dz, index, count, to_write);
+    }
+    if (version == 1) {
+        select_nearest_partners_avx512(dist_sq, dz, index, count, to_write);
+    } else {
+        select_nearest_partners_reference(dist_sq, dz, index, count, to_write);
+    }
+    return 1;
+}
+
 void sim_vec_env_reset(SimVecEnv *vec, const uint64_t *seeds) {
     if (seeds != NULL) {
-        for (int i = 0; i < vec->env_count; i++) {
-            sim_reseed(vec->envs[i], seeds[i]);
-        }
+        sim_vec_env_reseed(vec, seeds);
     }
+    t_sim_reference_observations = vec->reference_observations;
     for (int i = 0; i < vec->env_count; i++) {
         c_reset(vec->envs[i]);
     }
 }
 
 void sim_vec_env_step(SimVecEnv *vec) {
+    t_sim_reference_observations = vec->reference_observations;
     for (int i = 0; i < vec->env_count; i++) {
         c_step(vec->envs[i]);
     }
+}
+
+int sim_vec_env_share_observations(SimVecEnv *vec, float *scratch, int scratch_rows, char *error,
+                                   size_t error_capacity) {
+    for (int i = 0; i < vec->env_count; i++) {
+        const Drive *env = vec->envs[i];
+        if (env->eval_mode) {
+            return sim_fail(error, error_capacity,
+                            "sub-environment %d is in eval mode, where a finished episode keeps its last observation",
+                            i);
+        }
+        if (env->active_agent_count > scratch_rows) {
+            return sim_fail(error, error_capacity, "sub-environment %d has %d agents, the observation scratch %d rows",
+                            i, env->active_agent_count, scratch_rows);
+        }
+    }
+    for (int i = 0; i < vec->env_count; i++) {
+        vec->envs[i]->observations = scratch;
+    }
+    return 0;
+}
+
+int sim_vec_env_agent_count(const SimVecEnv *vec, int env_idx) {
+    return vec->envs[env_idx]->active_agent_count;
+}
+
+void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx) {
+    t_sim_reference_observations = vec->reference_observations;
+    c_reset(vec->envs[env_idx]);
+}
+
+void sim_vec_env_step_one(SimVecEnv *vec, int env_idx) {
+    t_sim_reference_observations = vec->reference_observations;
+    c_step(vec->envs[env_idx]);
 }
 
 void sim_vec_env_destroy(SimVecEnv *vec) {

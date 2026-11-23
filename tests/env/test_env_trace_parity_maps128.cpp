@@ -27,3 +27,17 @@ TEST_CASE(default_maps128_drive_workers) {
     hold_map_cache_for_this_process("default_maps128");
     golden::check_trace_case("default_maps128", false);
 }
+
+// One training worker exactly as the full runs have it (the YAML default config with nothing overridden: 1,024
+// agents in sub-environments of up to 150, scenarios of 1,200 steps that the simulator restarts itself), for 1,350
+// steps: every sub-environment passes the end of its first, randomly shortened scenario, the early ones also the
+// end of a full-length one. The cases above stop after 160 steps of 96 agents.
+TEST_CASE(default_scenario_end_env_pool) {
+    hold_map_cache_for_this_process("default_scenario_end");
+    golden::check_trace_case("default_scenario_end", true);
+}
+
+TEST_CASE(default_scenario_end_drive_workers) {
+    hold_map_cache_for_this_process("default_scenario_end");
+    golden::check_trace_case("default_scenario_end", false);
+}

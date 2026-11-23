@@ -24,6 +24,15 @@ enum class ActionType { discrete, continuous };
 enum class Precision { float32, bfloat16 };
 enum class RolloutDtype { float32, float16 };
 enum class PolicyName { Drive };
+enum class EncoderNormKind { layer_norm, rms_norm };
+// How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
+// in both for the same vec.batch_size.
+//   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
+//                  workers and the GPU at its own pace; the GPU overlaps the forward passes of different batches
+//   driver         one driver serves the env batches in turn, as the reference does
+// (A third mode that filled every forward pass with whichever workers were ready was measured twice at full scale,
+// with the CPUs and with the GPU as the limit, gained nothing over the collectors and was removed on 2026-11-21.)
+enum class Collection { collectors, driver };
 
 struct VecConfig {
     // Kept for file compatibility. This trainer always runs one simulator worker thread per env worker.
@@ -32,14 +41,18 @@ struct VecConfig {
     [[=cfg::positive]] int num_envs = 128;
     // The reference requires num_workers == num_envs ("auto").
     cfg::AutoOr<int> num_workers = cfg::AutoOr<int>::automatic();
-    // Workers stepped together while the GPU serves the other workers; auto = max(num_envs / 2, 1).
+    // Workers stepped together while the GPU serves the other workers. The reference's auto is
+    // max(num_envs / 2, 1); this trainer's auto is num_envs / 4 when such a batch has at least 16,384 agents or the
+    // rank has fewer cores than num_envs / 2, else the reference's value (trainer.cpp, choose_workers_per_batch).
+    // The value changes speed and rounding (as another seed would), not what is computed.
     cfg::AutoOr<int> batch_size = cfg::AutoOr<int>::automatic();
     // Seed of the env creation streams (maps, agent split). null draws a seed from the clock.
     [[=cfg::nonnegative]] std::optional<int64_t> seed = 42;
 };
 
 struct PolicyConfig {
-    // Encoder widths (each encoder is Linear -> LayerNorm -> ReLU -> Linear at this width).
+    // Encoder widths (each encoder is Linear -> norm -> ReLU -> Linear at this width; the norm is LayerNorm unless
+    // extensions.encoder_norm says otherwise).
     [[=cfg::positive]] int ego_input_size = 128;
     [[=cfg::positive]] int partner_input_size = 256;
     [[=cfg::positive]] int lane_input_size = 256;
@@ -51,6 +64,8 @@ struct PolicyConfig {
     // Backbone MLP; the actor and the critic each own one of this shape.
     [[=cfg::positive]] int backbone_hidden_size = 1024;
     [[=cfg::nonnegative]] int backbone_num_layers = 3;
+    // gelu (the reference's default) or relu. relu is the first part of the second network design: the activation
+    // then runs inside the matrix products instead of as passes over the activations (policy/policy.hpp).
     Activation backbone_activation = Activation::gelu;
     bool backbone_layer_norm = false;
     [[=cfg::positive]] int actor_hidden_size = 256;
@@ -59,7 +74,10 @@ struct PolicyConfig {
     [[=cfg::positive]] int critic_hidden_size = 256;
     [[=cfg::nonnegative]] int critic_num_layers = 1;
     bool critic_head_layer_norm = false;
-    // Heads compute in float32 while the backbones compute in bfloat16.
+    // Heads compute in float32 while the backbones compute in bfloat16. false: the heads compute in bfloat16 too
+    // (two more tensor-core products, logits and values rounded to bf16 before the float32 loss); this trainer
+    // implements that for backbone_activation relu only (policy/policy.hpp, "bf16 heads"), and the reference's rule
+    // then wants train.tf32=true.
     bool fp32_heads = true;
     // Fused CUDA kernels for the per-slot encoders and their max-pool.
     bool fused_slot_encoder = true;
@@ -135,19 +153,77 @@ struct TrainConfig {
     [[=cfg::positive]] std::optional<int> stop_after_epochs;
 };
 
+// Model options that the reference does not have. The defaults give the reference's model. Any other value trains
+// a model that the reference's Python code cannot build (the evaluation's copy in eval/ can: eval/README.md), and its
+// checkpoints load only with the same setting.
+struct ExtensionConfig {
+    // The norm between an encoder's two layers (policy.encoder_layer_norm must be true):
+    //   layer_norm  nn.LayerNorm, as in the reference
+    //   rms_norm    torch.nn.RMSNorm(width, eps=1e-5): no mean subtraction and no bias. The second part of the
+    //               second network design; the encoder kernels need two row reductions instead of four with it.
+    EncoderNormKind encoder_norm = EncoderNormKind::layer_norm;
+    // true: one backbone (the six encoders and the trunk) for actor and critic, with separate heads. The reference had
+    // it as policy.shared_network until its commit cda8d310 removed the option. One backbone pass per transition
+    // instead of two, in the rollout and in the update. Needs policy.backbone_activation=relu and
+    // policy.fp32_heads=false (policy/policy.hpp, "Shared network").
+    bool shared_network = false;
+};
+
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the
 // training semantics.
 struct RuntimeConfig {
     // Rows per forward/backward pass inside one minibatch of the PPO update. The gradient of a minibatch is the sum
-    // over its chunks, so this only trades GPU memory against launch overhead. auto sizes it from free GPU memory.
+    // over its chunks, so this only trades GPU memory against speed. auto = the whole minibatch when it fits into
+    // the free GPU memory (about 83 kB per row), else the fewest equal chunks that fit. Chunks differ in rounding
+    // (a bf16 weight gradient is rounded once per chunk), so a run that must be reproducible bit for bit on a GPU
+    // where the minibatch does not always fit should set a number here.
     cfg::AutoOr<int> update_chunk_rows = cfg::AutoOr<int>::automatic();
     // Pin simulator threads to cores as the reference pins its worker processes. auto = pin when the GPU's NUMA
     // node is known (the reference's rule).
     cfg::AutoOr<bool> pin_workers = cfg::AutoOr<bool>::automatic();
+    // How the env workers' steps reach the GPU during a rollout (see Collection). collectors is the default (user
+    // decision of 2026-11-21); with it vec.batch_size "auto" makes the env batches about 16,384 agents.
+    Collection collection = Collection::collectors;
+    // With collectors: how many env batches may have work on the GPU at the same time (the others wait their turn
+    // in the order in which their workers finished). auto = as many as make up about 32,768 agents.
+    cfg::AutoOr<int> collector_gpu_slots = cfg::AutoOr<int>::automatic();
+    // With collectors: the GPU serves the batch with the fewest rollout steps done first, and never one that is
+    // more than this many steps ahead of the slowest.
+    [[=cfg::nonnegative]] int collector_lead_steps = 1;
+    // Where the driver thread (the one that feeds the GPU) runs while simulator workers are pinned. false: every
+    // core goes to the workers and the driver sleeps while it waits for the GPU. true: the reference's layout,
+    // the last core is kept free of workers and the driver busy-waits on it; slower when a rank has fewer cores
+    // than workers per env batch plus one.
+    bool reserve_driver_core = false;
+    // With pinned workers: false = one hardware thread per worker, as the reference pins its worker processes;
+    // true = a worker may run on any hardware thread of its L3 cache domain.
+    bool workers_float_in_cache_domain = false;
+    // The simulator computes observations with the reference's own functions instead of the exact AVX-512 versions
+    // of their scans (sim/fast_observations.h). Both give the same values bit for bit; true is slower and exists
+    // to measure the difference and to rule the fast versions out when chasing a problem.
+    bool reference_observations = false;
+    // With several ranks: the all-reduce of the actor's gradients runs while the critic's forward and backward
+    // passes compute, as the reference's DistributedDataParallel overlaps its gradient buckets with backward().
+    // false: one all-reduce of all gradients before the optimizer step.
+    bool overlap_gradient_allreduce = true;
+    // The rollout's forward pass computes the first layer of the two float32 heads as three bf16 tensor-core
+    // products instead of one float32 product (policy.hpp Policy::inference_head_on_tensor_cores): the same
+    // values up to the order of float32 additions (about 1e-6 relative), 40 % less time for that layer, 4 % of the
+    // rollout when the GPU limits it. false: the float32 product of the reference, bit-identical to PyTorch.
+    bool inference_head_on_tensor_cores = true;
     // Directory that a relative env.map_dir is resolved against; empty = the current directory.
     std::string resource_root = "";
     // Measure the GPU's tensor-core peak at start-up (needed for the MFU metrics; takes about a second).
     bool measure_tensor_core_peak = true;
+    // Measure the simulator's ceiling on this rank's CPUs at start-up for this many seconds (plus a fifth of that
+    // as warm-up): the agent steps per second of workers that never wait for the policy (env/simulator_peak.hpp).
+    // Each rollout is then also logged as a share of that ceiling (profile/rollout_simulator_utilization), which
+    // says whether data collection is limited by the CPUs; the share of busy hardware threads cannot say that.
+    // The measurement uses an env pool of its own and does not change the training. 0 = do not measure.
+    [[=cfg::nonnegative]] double measure_simulator_peak_seconds = 0.0;
+    // Every this many epochs, time the GPU stages of one epoch and print the table (rank 0). The profiled epoch
+    // waits for the GPU at every stage boundary, so it runs a little slower. 0 never profiles.
+    [[=cfg::nonnegative]] int profile_interval_epochs = 0;
 };
 
 struct TrainerConfig {
@@ -167,6 +243,7 @@ struct TrainerConfig {
     SimEnvConfig env;
     PolicyConfig policy;
     TrainConfig train;
+    ExtensionConfig extensions;
     RuntimeConfig runtime;
 };
 
@@ -184,14 +261,16 @@ ConfigResult config_apply_override(TrainerConfig &config, std::string_view assig
 // this trainer. The error text lists every violation, one per line.
 ConfigResult config_validate(const TrainerConfig &config);
 
-// The whole configuration as YAML that config_load_yaml_text reads back. With include_runtime false the output has
-// only keys the reference knows, so the Python tooling can load it (config.yaml next to a checkpoint).
-std::string config_to_yaml(const TrainerConfig &config, bool include_runtime);
+// The whole configuration as YAML that config_load_yaml_text reads back. With include_own_sections false the
+// sections `extensions` and `runtime` are left out: the output then has only keys the reference knows, so the Python
+// tooling can load it (config.yaml next to a checkpoint).
+std::string config_to_yaml(const TrainerConfig &config, bool include_own_sections);
 
 // Sizes the reference derives at start-up (rl.py PPOTrainer.__init__, vector.make and train()).
 struct ResolvedSizes {
     int worker_count;                   // vec.num_envs
-    int workers_per_batch;              // vec.batch_size, auto = max(num_envs / 2, 1)
+    int workers_per_batch;              // vec.batch_size; for auto the reference's max(num_envs / 2, 1), which
+                                        // the trainer replaces by its own choice (choose_workers_per_batch)
     int agents_per_worker;              // env.num_agents
     int64_t total_agents;               // worker_count * agents_per_worker = rollout segments
     int horizon;                        // train.bptt_horizon (derived from batch_size when auto)

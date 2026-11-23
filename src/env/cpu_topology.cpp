@@ -113,9 +113,10 @@ std::vector<CacheDomainShare> cache_domain_shares(std::span<const std::string> w
     return shares;
 }
 
-WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count) {
+WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count, DriverCore driver_core,
+                                      WorkerAffinity worker_affinity) {
     WorkerPinningPlan plan;
-    if (cores.size() > 1) {
+    if (driver_core == DriverCore::reserved && cores.size() > 1) {
         // a driver thread that shares a core with a worker slows that worker's whole buffer
         plan.driver_cpus = cores.back().cpus;
         std::sort(plan.driver_cpus.begin(), plan.driver_cpus.end());
@@ -132,6 +133,24 @@ WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_cou
         }
     }
     plan.worker_shares = cache_domain_shares(worker_domains);
+
+    std::vector<int> taken_cpus;
+    for (size_t worker_idx = 0; worker_idx < plan.worker_cpus.size(); ++worker_idx) {
+        const int cpu = plan.worker_cpus[worker_idx];
+        const bool taken = std::find(taken_cpus.begin(), taken_cpus.end(), cpu) != taken_cpus.end();
+        if (worker_affinity == WorkerAffinity::cache_domain || (driver_core == DriverCore::shared && taken)) {
+            std::vector<int> domain_cpus;
+            for (const CpuCore &core : cores) {
+                if (core.cache_domain != worker_domains[worker_idx]) continue;
+                domain_cpus.insert(domain_cpus.end(), core.cpus.begin(), core.cpus.end());
+            }
+            std::sort(domain_cpus.begin(), domain_cpus.end());
+            plan.worker_affinities.push_back(std::move(domain_cpus));
+        } else {
+            plan.worker_affinities.push_back({cpu});
+            taken_cpus.push_back(cpu);
+        }
+    }
     return plan;
 }
 

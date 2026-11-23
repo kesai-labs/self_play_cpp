@@ -1,6 +1,12 @@
 // spc_bench: times the GPU side of the trainer on synthetic data, stage by stage.
 //
-//   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats]
+//   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design]
+//   spc_bench peak [seconds]       the tensor-core peak measurement repeated back to back (see run_peak)
+//
+// design (policy/policy.hpp, PolicyDesign): reference (the default: GELU trunk, LayerNorm encoders), relu (ReLU
+// trunk), rms (RMSNorm encoders), second (both: the second network design), second_bf16_heads (the second design
+// with policy.fp32_heads: false), second_bf16_heads_shared (that with one backbone for actor and critic,
+// extensions.shared_network: true).
 //
 // Prints, for the PPO update of one minibatch and for the rollout's inference pass, the wall time of every stage
 // (gpu::device_stage) and the resulting model-FLOP utilisation against the measured tensor-core peak. Stage
@@ -18,6 +24,7 @@
 #include <numeric>
 #include <print>
 #include <random>
+#include <string_view>
 
 namespace {
 
@@ -78,24 +85,62 @@ void print_profile(const gpu::StageProfile &profile, int repeats, double flops_p
 
 }  // namespace
 
+// `spc_bench peak <seconds>`: the tensor-core peak measurement of the MFU metrics (about a second of pure
+// tensor-core multiplies each) repeated back to back, to see whether the GPU holds that rate under sustained load
+// (power cap, temperature). Watch `nvidia-smi --query-gpu=power.draw,clocks_throttle_reasons.active` next to it.
+int run_peak(double seconds) {
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    const double start = now_seconds();
+    double first = 0.0;
+    while (now_seconds() - start < seconds) {
+        const double peak = gpu::measure_tensor_core_peak_flops_per_second(device);
+        if (first == 0.0) first = peak;
+        std::println("{:6.1f} s: tensor-core peak {:.1f} TFLOP/s ({:.1f} % of the first measurement)", now_seconds() - start,
+                     peak / 1e12, 100.0 * peak / first);
+    }
+    gpu::device_close(device);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "peak") return run_peak(argc > 2 ? std::atof(argv[2]) : 20.0);
     const int64_t minibatch_rows = argc > 1 ? std::atoll(argv[1]) : 65536;
     const int chunk_rows = argc > 2 ? std::atoi(argv[2]) : 65536;
     const int inference_rows = argc > 3 ? std::atoi(argv[3]) : 8192;
     const int repeats = argc > 4 ? std::atoi(argv[4]) : 5;
+    const std::string_view design_name = argc > 5 ? argv[5] : "reference";
+    PolicyDesign design;
+    const bool shared = design_name == "second_bf16_heads_shared";
+    const bool bf16_heads = design_name == "second_bf16_heads" || shared;
+    const bool second_design = design_name == "second" || bf16_heads;
+    if (design_name == "relu" || second_design) design.trunk_activation = TrunkActivation::relu;
+    if (design_name == "rms" || second_design) design.encoder_norm = EncoderNorm::rms_norm;
+    if (bf16_heads) design.fp32_heads = false;
+    design.shared_network = shared;
+    if (design_name != "reference" && design_name != "relu" && design_name != "rms" && !second_design) {
+        std::println(stderr,
+                     "unknown design '{}': reference, relu, rms, second, second_bf16_heads or second_bf16_heads_shared",
+                     design_name);
+        return 2;
+    }
     const int64_t transition_count = std::max<int64_t>(minibatch_rows * 2, inference_rows);
 
     gpu::Device device;
     gpu::device_open(device, 0);
     Comm comm;
-    PolicyShape shape = policy_shape(PolicyObservationLayout{}, PolicySizes{});
+    PolicyShape shape = policy_shape(PolicyObservationLayout{}, PolicySizes{}, design);
     Policy policy;
     policy_create(device, policy, shape);
     policy_upload_params(device, policy, policy_init_params(policy.layout, 1));
     PolicyFlops flops = policy_matmul_flops_per_transition(shape);
     double peak = gpu::measure_tensor_core_peak_flops_per_second(device);
-    std::println("{}: tensor-core peak {:.1f} TFLOP/s; {} minibatch rows in chunks of {}, {} inference rows", device.name,
-                 peak / 1e12, minibatch_rows, chunk_rows, inference_rows);
+    std::println("{}: tensor-core peak {:.1f} TFLOP/s; {} minibatch rows in chunks of {}, {} inference rows; design "
+                 "{} ({} trunk, {} encoders, {} heads, {})",
+                 device.name, peak / 1e12, minibatch_rows, chunk_rows, inference_rows, design_name,
+                 trunk_activation_name(design.trunk_activation), encoder_norm_name(design.encoder_norm),
+                 head_precision_name(design.fp32_heads),
+                 design.shared_network ? "one shared backbone" : "a backbone each for actor and critic");
 
     std::mt19937 rng(7);
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -155,16 +200,24 @@ int main(int argc, char **argv) {
     device.stage_profile = nullptr;
     print_profile(update_profile, repeats, update_flops, peak);
 
-    // ---- inference
+    // ---- inference, with the trainer's default head (first layer on the tensor cores) and with the float32 head
     const double inference_flops = (double) inference_rows * flops.forward;
     const int inference_repeats = repeats * 20;
-    start = now_seconds();
-    for (int repeat = 0; repeat < inference_repeats; ++repeat) run_inference();
-    gpu::device_synchronize(device);
-    double inference_seconds = (now_seconds() - start) / inference_repeats;
-    std::println("\ninference of {} rows: {:.3f} ms = {:.0f} rows/s, {:.1f} TFLOP/s, MFU {:.1f} %", inference_rows,
-                 1e3 * inference_seconds, inference_rows / inference_seconds, inference_flops / inference_seconds / 1e12,
-                 100.0 * inference_flops / inference_seconds / peak);
+    std::println("");
+    for (bool head_on_tensor_cores : {true, false}) {
+        if (!design.fp32_heads && !head_on_tensor_cores) break;  // bf16 heads have one inference path
+        policy.inference_head_on_tensor_cores = head_on_tensor_cores;
+        for (int repeat = 0; repeat < 3; ++repeat) run_inference();
+        gpu::device_synchronize(device);
+        start = now_seconds();
+        for (int repeat = 0; repeat < inference_repeats; ++repeat) run_inference();
+        gpu::device_synchronize(device);
+        double inference_seconds = (now_seconds() - start) / inference_repeats;
+        std::println("inference of {} rows{}: {:.3f} ms = {:.0f} rows/s, {:.1f} TFLOP/s, MFU {:.1f} %", inference_rows,
+                     head_on_tensor_cores ? "" : " with the float32 head", 1e3 * inference_seconds,
+                     inference_rows / inference_seconds, inference_flops / inference_seconds / 1e12,
+                     100.0 * inference_flops / inference_seconds / peak);
+    }
     gpu::device_close(device);
     return 0;
 }

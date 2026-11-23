@@ -1,0 +1,670 @@
+// The trainer end to end on a tiny configuration with the real simulator: the run directory it writes, bit-exact
+// reproducibility of a run (worker threads, GPU reductions and random draws included), and resuming.
+#include "comm/comm.hpp"
+#include "io/safetensors.hpp"
+#include "ppo/checkpoint.hpp"
+#include "ppo/trainer.hpp"
+#include "tests/harness/test_harness.hpp"
+#include "tests/wandb/fake_wandb_server.hpp"
+
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <sys/wait.h>
+
+namespace {
+
+using namespace spc;
+namespace fs = std::filesystem;
+
+// 2 workers x 64 agents x 16 steps = 2048 transitions per epoch, minibatches of 512, a 64-wide policy, the eight
+// evaluation maps (the 128 training maps take half a minute to load).
+constexpr const char *TINY_OVERRIDES[] = {
+    "vec.num_envs=2", "env.num_agents=64", "env.map_dir=opengigaflow/resources/carla", "env.num_maps=8",
+    "env.scenario_length=40", "env.init_step_min_horizon=20", "train.bptt_horizon=16",
+    "train.minibatch_size=512", "train.max_minibatch_size=512", "train.checkpoint_interval=2",
+    "policy.ego_input_size=64", "policy.partner_input_size=64", "policy.lane_input_size=64",
+    "policy.boundary_input_size=64", "policy.traffic_control_input_size=64", "policy.context_input_size=64",
+    "policy.backbone_hidden_size=64", "policy.actor_hidden_size=64", "policy.critic_hidden_size=64",
+    "runtime.measure_tensor_core_peak=false", "runtime.pin_workers=false", "tb=true",
+};
+
+TrainerConfig tiny_config(const std::string &data_dir) {
+    TrainerConfig config;
+    for (const char *override_text : TINY_OVERRIDES) {
+        ConfigResult result = config_apply_override(config, override_text);
+        if (!result) test::note(result.error());
+        REQUIRE(result.has_value());
+    }
+    config.train.data_dir = data_dir;
+    config.run_name = fs::path(data_dir).filename().string();
+    REQUIRE(config_validate(config).has_value());
+    return config;
+}
+
+std::string fresh_dir(const char *name) {
+    fs::path path = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / name;
+    fs::remove_all(path);
+    return path.string();
+}
+
+std::string read_file(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return buffer.str();
+}
+
+int line_count(const std::string &text) { return (int) std::count(text.begin(), text.end(), '\n'); }
+
+void run(TrainerConfig config, int epochs) {
+    // maps are addressed relative to the reference checkout
+    setenv("SPC_RESOURCE_ROOT", SPC_REFERENCE_ROOT, 1);
+    config.train.stop_after_epochs = epochs;
+    Comm comm;
+    CHECK_EQ(trainer_run(config, comm), 0);
+}
+
+#ifdef SPC_TRAIN_BINARY
+struct BinaryRun {
+    int exit_code;
+    std::string output;
+};
+
+// Starts the trainer binary on the tiny configuration for one epoch: for runs that must end with an error, which
+// ends the process. extra_overrides: further "section.key=value" arguments.
+BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &extra_overrides) {
+    std::string command = std::format("SPC_RESOURCE_ROOT='{}' '{}' train", SPC_REFERENCE_ROOT, SPC_TRAIN_BINARY);
+    for (const char *override_text : TINY_OVERRIDES) command += std::format(" {}", override_text);
+    const std::string log_path = data_dir + "_binary.log";
+    command += std::format(" train.data_dir='{}' run_name={} train.stop_after_epochs=1 {} > '{}' 2>&1", data_dir,
+                           fs::path(data_dir).filename().string(), extra_overrides, log_path);
+    const int status = std::system(command.c_str());
+    return BinaryRun{WIFEXITED(status) ? WEXITSTATUS(status) : -1, read_file(log_path)};
+}
+#endif
+
+std::string metadata_value(const SafetensorsFile &file, std::string_view key) {
+    for (const auto &[metadata_key, value] : file.metadata) {
+        if (metadata_key == key) return value;
+    }
+    return {};
+}
+
+}  // namespace
+
+// tests/unit_tests/test_model_flop_utilization.py: test_flop_windows_pool_over_ranks_by_peak_rate and
+// test_no_flop_window_without_a_gpu_peak_or_new_agent_steps, with the reference's numbers.
+TEST_CASE(flop_windows_pool_over_ranks_by_peak_rate) {
+    const PolicyFlops flops{.forward = 2.0, .forward_and_backward = 6.0};
+    // 20 new agent steps, 5 trained transitions, peak 100 FLOP/s; 1.0 s of rollout and 0.5 s of update in 2 s
+    FlopWindow window = trainer_flop_window(20, 5, flops, 100.0, 2.0, 1.0, 0.5);
+    CHECK_EQ(window.model, 70.0);
+    CHECK_EQ(window.peak, 200.0);
+    CHECK_EQ(window.rollout_model, 40.0);
+    CHECK_EQ(window.rollout_peak, 100.0);
+    CHECK_EQ(window.train_model, 30.0);
+    CHECK_EQ(window.train_peak, 50.0);
+    // a second rank that did the same work on a GPU that spent longer in its rollout
+    FlopWindow slower_rank = trainer_flop_window(20, 5, flops, 100.0, 2.0, 1.5, 0.5);
+    CHECK_EQ(100.0 * (window.model + slower_rank.model) / (window.peak + slower_rank.peak), 35.0);
+    CHECK_EQ(100.0 * (window.rollout_model + slower_rank.rollout_model) / (window.rollout_peak + slower_rank.rollout_peak), 32.0);
+    CHECK_EQ(100.0 * (window.train_model + slower_rank.train_model) / (window.train_peak + slower_rank.train_peak), 60.0);
+
+    // no window without a measured peak or without new agent steps
+    for (FlopWindow empty : {trainer_flop_window(20, 5, flops, 0.0, 2.0, 1.0, 0.5),
+                             trainer_flop_window(0, 5, flops, 100.0, 2.0, 1.0, 0.5)}) {
+        CHECK_EQ(empty.model, 0.0);
+        CHECK_EQ(empty.peak, 0.0);
+        CHECK_EQ(empty.rollout_peak, 0.0);
+        CHECK_EQ(empty.train_peak, 0.0);
+    }
+}
+
+TEST_CASE(the_automatic_env_batch_of_the_collectors_is_about_16384_agents_and_at_least_two_batches) {
+    auto batch_of = [](const char *workers, const char *agents, const char *batch) {
+        TrainerConfig config;
+        CHECK(config.runtime.collection == Collection::collectors);  // the default
+        for (std::string text : {std::string("vec.num_envs=") + workers, std::string("env.num_agents=") + agents,
+                                 std::string("vec.batch_size=") + batch}) {
+            REQUIRE(config_apply_override(config, text).has_value());
+        }
+        // cores and pinning do not enter the collectors' rule
+        CHECK_EQ(trainer_workers_per_batch(config, true, 1), trainer_workers_per_batch(config, false, 0));
+        return trainer_workers_per_batch(config, false, 0);
+    };
+    CHECK_EQ(batch_of("128", "1024", "auto"), 16);  // run 85: 8 batches of 16,384 agents
+    CHECK_EQ(batch_of("64", "1024", "auto"), 16);   // production: 4 batches
+    CHECK_EQ(batch_of("16", "1024", "auto"), 8);    // the dev PC: two batches, not one of 16
+    CHECK_EQ(batch_of("128", "512", "auto"), 32);
+    CHECK_EQ(batch_of("128", "4096", "auto"), 4);
+    CHECK_EQ(batch_of("128", "65536", "auto"), 1);  // one worker is already more than the target
+    CHECK_EQ(batch_of("6", "1024", "auto"), 3);
+    CHECK_EQ(batch_of("10", "2048", "auto"), 5);    // 8 does not divide 10: the next smaller divisor of the workers
+    CHECK_EQ(batch_of("1", "1024", "auto"), 1);
+    CHECK_EQ(batch_of("2", "12", "auto"), 1);
+    CHECK_EQ(batch_of("64", "1024", "32"), 32);     // an explicit value is taken as it is
+}
+
+TEST_CASE(the_automatic_env_batch_of_the_driver_is_a_quarter_of_the_workers_for_large_batches_or_few_cores) {
+    auto batch_of = [](const char *workers, const char *agents, const char *batch, bool pinned, int cores) {
+        TrainerConfig config;
+        config.runtime.collection = Collection::driver;
+        for (std::string text : {std::string("vec.num_envs=") + workers, std::string("env.num_agents=") + agents,
+                                 std::string("vec.batch_size=") + batch}) {
+            REQUIRE(config_apply_override(config, text).has_value());
+        }
+        return trainer_workers_per_batch(config, pinned, cores);
+    };
+    // production: 64 workers of 1,024 agents; a quarter is 16,384 agents
+    CHECK_EQ(batch_of("64", "1024", "auto", true, 32), 16);
+    CHECK_EQ(batch_of("64", "1024", "auto", false, 0), 16);
+    // the dev PC's 16 workers: a quarter would be 4,096 agents, so half unless cores are short
+    CHECK_EQ(batch_of("16", "1024", "auto", false, 0), 8);
+    CHECK_EQ(batch_of("16", "1024", "auto", true, 8), 8);
+    CHECK_EQ(batch_of("16", "1024", "auto", true, 7), 4);
+    // worker counts that four does not divide keep the reference's half; one worker is its own batch
+    CHECK_EQ(batch_of("6", "1024", "auto", true, 1), 3);
+    CHECK_EQ(batch_of("1", "1024", "auto", false, 0), 1);
+    // an explicit value is taken as it is
+    CHECK_EQ(batch_of("64", "1024", "32", true, 2), 32);
+}
+
+TEST_CASE(a_run_writes_its_directory_and_is_reproducible_bit_for_bit) {
+    std::string first_dir = fresh_dir("trainer_first"), second_dir = fresh_dir("trainer_second");
+    run(tiny_config(first_dir), 3);
+    run(tiny_config(second_dir), 3);
+
+    for (const char *name : {"config.yaml", "config_full.yaml", "metrics.jsonl", "trainer_state.safetensors",
+                             "final_model.safetensors", "models/model_opengigaflow_000003.safetensors"}) {
+        if (!fs::exists(first_dir + "/" + name)) test::note(std::format("missing {}", name));
+        CHECK(fs::exists(first_dir + "/" + name));
+    }
+    // the epoch-2 checkpoint was replaced by the final one
+    CHECK(!fs::exists(first_dir + "/models/model_opengigaflow_000002.safetensors"));
+    bool has_event_file = false;
+    for (const fs::directory_entry &entry : fs::directory_iterator(first_dir)) {
+        has_event_file |= entry.path().filename().string().starts_with("events.out.tfevents.");
+    }
+    CHECK(has_event_file);
+
+    // one metrics line per epoch, with the reference's metric names
+    std::string metrics = read_file(first_dir + "/metrics.jsonl");
+    CHECK_EQ(line_count(metrics), 3);
+    for (const char *key : {"\"SPS\"", "\"learning_rate\"", "\"losses/policy_loss\"", "\"losses/value_loss\"",
+                            "\"losses/entropy\"", "\"losses/approx_kl\"", "\"losses/clipfrac\"",
+                            "\"losses/explained_variance\"", "\"losses/masked_fraction\"", "\"losses/ema_max\"",
+                            "\"losses/kept_fraction\"", "\"losses/actor_grad_norm\"", "\"losses/critic_grad_norm\""}) {
+        if (metrics.find(key) == std::string::npos) test::note(std::format("metrics.jsonl has no {}", key));
+        CHECK(metrics.find(key) != std::string::npos);
+    }
+
+    // the saved config is one the reference can read (no runtime section) and loads back unchanged
+    std::string saved_yaml = read_file(first_dir + "/config.yaml");
+    CHECK(saved_yaml.find("runtime:") == std::string::npos);
+    TrainerConfig reloaded;
+    REQUIRE(config_load_yaml_file(reloaded, first_dir + "/config.yaml").has_value());
+    CHECK_EQ(reloaded.vec.num_envs, 2);
+    CHECK_EQ(reloaded.policy.backbone_hidden_size, 64);
+    CHECK_EQ(config_to_yaml(reloaded, false), saved_yaml);
+
+    // counters of the trainer state
+    auto state = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "3");
+    CHECK_EQ(metadata_value(*state, "global_step"), std::to_string(3 * 2 * 64 * 16));
+    CHECK_EQ(metadata_value(*state, "state_version"), TRAINER_STATE_VERSION);
+
+    // same seed, same machine: the second run's final model has identical bytes
+    std::string first_model = read_file(first_dir + "/final_model.safetensors");
+    std::string second_model = read_file(second_dir + "/final_model.safetensors");
+    CHECK(first_model.size() > 100000);
+    CHECK(first_model == second_model);
+    // and training changed the model: it is not the initial one of another seed's run
+    TrainerConfig other_seed = tiny_config(fresh_dir("trainer_other_seed"));
+    other_seed.train.seed = 43;
+    run(other_seed, 1);
+    CHECK(read_file(other_seed.train.data_dir + "/final_model.safetensors") != first_model);
+}
+
+// Both collection modes collect the same data: collectors (every env batch on its own thread and CUDA streams)
+// and the driver that serves the batches in turn. With the same batch size the forward passes have the same
+// shape and the draws are keyed by agent and step: the trained models are identical byte for byte, however the
+// threads were scheduled.
+TEST_CASE(every_collection_mode_trains_the_same_model) {
+    struct Variant {
+        const char *name;
+        Collection collection;
+        std::vector<const char *> overrides;
+    };
+    const std::vector<Variant> variants = {
+        {"trainer_driver", Collection::driver, {}},
+        {"trainer_collectors", Collection::collectors, {}},
+        // another schedule of the GPU: one batch at a time, no batch ahead of the others
+        {"trainer_collectors_strict", Collection::collectors, {"runtime.collector_gpu_slots=1", "runtime.collector_lead_steps=0"}},
+        // batches that may run far ahead of each other
+        {"trainer_collectors_free", Collection::collectors, {"runtime.collector_gpu_slots=4", "runtime.collector_lead_steps=8"}},
+        // a profiled epoch serves the batches one after the other
+        {"trainer_collectors_profiled", Collection::collectors, {"runtime.profile_interval_epochs=1"}},
+    };
+    for (const char *workers_per_batch : {"1", "2"}) {
+        std::vector<std::string> models;
+        for (const Variant &variant : variants) {
+            TrainerConfig config = tiny_config(fresh_dir(variant.name));
+            REQUIRE(config_apply_override(config, "vec.num_envs=4").has_value());
+            REQUIRE(config_apply_override(config, std::string("vec.batch_size=") + workers_per_batch).has_value());
+            config.runtime.collection = variant.collection;
+            for (const char *text : variant.overrides) REQUIRE(config_apply_override(config, text).has_value());
+            REQUIRE(config_validate(config).has_value());
+            run(config, 3);
+            models.push_back(read_file(config.train.data_dir + "/final_model.safetensors"));
+            CHECK(models.back().size() > 100000);
+            // the utilisation metrics of the rollout are logged in every mode
+            std::string metrics = read_file(config.train.data_dir + "/metrics.jsonl");
+            CHECK(metrics.find("\"profile/rollout_cpu_utilization\"") != std::string::npos);
+            CHECK(metrics.find("\"profile/rollout_gpu_busy_fraction\"") != std::string::npos);
+        }
+        for (size_t variant_idx = 1; variant_idx < variants.size(); ++variant_idx) {
+            if (models[variant_idx] != models[0]) {
+                test::note(std::format("batch size {}: {} differs from the driver", workers_per_batch, variants[variant_idx].name));
+            }
+            CHECK(models[variant_idx] == models[0]);
+        }
+    }
+}
+
+// The simulator peak is measured with an env pool of its own before the trainer creates its pool: the training
+// must not notice it.
+TEST_CASE(measuring_the_simulator_peak_logs_the_utilisation_and_leaves_the_model_unchanged) {
+    std::string models[2];
+    const char *names[2] = {"trainer_without_peak", "trainer_with_peak"};
+    for (int variant = 0; variant < 2; ++variant) {
+        TrainerConfig config = tiny_config(fresh_dir(names[variant]));
+        if (variant == 1) REQUIRE(config_apply_override(config, "runtime.measure_simulator_peak_seconds=0.2").has_value());
+        REQUIRE(config_validate(config).has_value());
+        run(config, 2);
+        models[variant] = read_file(config.train.data_dir + "/final_model.safetensors");
+        CHECK(models[variant].size() > 100000);
+        const std::string metrics = read_file(config.train.data_dir + "/metrics.jsonl");
+        const size_t at = metrics.find("\"profile/rollout_simulator_utilization\":");
+        CHECK_EQ(at != std::string::npos, variant == 1);
+        if (at != std::string::npos) {
+            // a rollout cannot deliver much more than the free-running simulator (the two are short measurements
+            // on a shared machine, so the bound is loose), and it delivers something
+            const double utilization = std::stod(metrics.substr(at + std::strlen("\"profile/rollout_simulator_utilization\":")));
+            CHECK(utilization > 0.0);
+            CHECK(utilization < 3.0);
+        }
+    }
+    CHECK(models[1] == models[0]);
+    TrainerConfig config = tiny_config(fresh_dir("trainer_negative_peak_seconds"));
+    CHECK(!config_apply_override(config, "runtime.measure_simulator_peak_seconds=-1").has_value()
+          || !config_validate(config).has_value());
+}
+
+TEST_CASE(a_relaunched_run_resumes_from_its_trainer_state) {
+    std::string dir = fresh_dir("trainer_resume");
+    run(tiny_config(dir), 2);
+    auto before = safetensors_read(dir + "/trainer_state.safetensors");
+    REQUIRE(before.has_value());
+    CHECK_EQ(metadata_value(*before, "epoch"), "2");
+    std::string optimizer_steps_before = metadata_value(*before, "optimizer_step_count");
+    std::string model_before = read_file(dir + "/final_model.safetensors");
+
+    run(tiny_config(dir), 1);  // same directory: continues at epoch 2 and stops after one more epoch
+    auto after = safetensors_read(dir + "/trainer_state.safetensors");
+    REQUIRE(after.has_value());
+    CHECK_EQ(metadata_value(*after, "epoch"), "3");
+    CHECK_EQ(metadata_value(*after, "global_step"), std::to_string(3 * 2 * 64 * 16));
+    CHECK(std::stoll(metadata_value(*after, "optimizer_step_count")) > std::stoll(optimizer_steps_before));
+    CHECK(fs::exists(dir + "/models/model_opengigaflow_000003.safetensors"));
+    CHECK(!fs::exists(dir + "/models/model_opengigaflow_000002.safetensors"));
+    CHECK_EQ(line_count(read_file(dir + "/metrics.jsonl")), 3);  // appended to, not overwritten
+    CHECK(read_file(dir + "/final_model.safetensors") != model_before);
+}
+
+// The second network design (ReLU trunk, RMSNorm encoders) through the whole trainer: it trains, is reproducible
+// bit for bit, resumes, and its files cannot be continued with another design.
+TEST_CASE(the_second_network_design_trains_reproducibly_and_keeps_its_design) {
+    auto second_design = [](const std::string &dir) {
+        TrainerConfig config = tiny_config(dir);
+        REQUIRE(config_apply_override(config, "policy.backbone_activation=relu").has_value());
+        REQUIRE(config_apply_override(config, "extensions.encoder_norm=rms_norm").has_value());
+        REQUIRE(config_validate(config).has_value());
+        return config;
+    };
+    std::string first_dir = fresh_dir("trainer_design2_first"), second_dir = fresh_dir("trainer_design2_second");
+    run(second_design(first_dir), 3);
+    run(second_design(second_dir), 3);
+    const std::string first_model = read_file(first_dir + "/final_model.safetensors");
+    CHECK(first_model.size() > 100000);
+    CHECK(first_model == read_file(second_dir + "/final_model.safetensors"));
+
+    // the losses are finite and the model moved away from its initial weights
+    const std::string metrics = read_file(first_dir + "/metrics.jsonl");
+    CHECK_EQ(line_count(metrics), 3);
+    for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
+        if (metrics.find(not_a_number) != std::string::npos) test::note(std::format("metrics.jsonl has a '{}'", not_a_number));
+        CHECK(metrics.find(not_a_number) == std::string::npos);
+    }
+    CHECK(metrics.find("\"losses/policy_loss\":") != std::string::npos);
+    TrainerConfig one_epoch = second_design(fresh_dir("trainer_design2_one_epoch"));
+    run(one_epoch, 1);
+    CHECK(read_file(one_epoch.train.data_dir + "/final_model.safetensors") != first_model);
+
+    // the model file: no norm biases, and the design in the metadata; the full config names both keys, the
+    // reference's config only its own
+    auto model = safetensors_read(first_dir + "/final_model.safetensors");
+    REQUIRE(model.has_value());
+    CHECK_EQ(metadata_value(*model, "design.trunk_activation"), "relu");
+    CHECK_EQ(metadata_value(*model, "design.encoder_norm"), "rms_norm");
+    CHECK(model->find("actor_backbone.lane_encoder.1.weight") != nullptr);
+    CHECK(model->find("actor_backbone.lane_encoder.1.bias") == nullptr);
+    CHECK(read_file(first_dir + "/config_full.yaml").find("encoder_norm: rms_norm") != std::string::npos);
+    const std::string reference_yaml = read_file(first_dir + "/config.yaml");
+    CHECK(reference_yaml.find("backbone_activation: relu") != std::string::npos);
+    CHECK(reference_yaml.find("extensions:") == std::string::npos);
+
+    // a relaunch with the same design continues the run
+    run(second_design(first_dir), 1);
+    auto state = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "4");
+
+#ifdef SPC_TRAIN_BINARY
+    // Refused, each with a message that names the design: a relaunch with the reference design in the same
+    // directory; the reference design started from this design's model; and a GELU trunk started from a ReLU
+    // trunk's model, whose tensors are the same.
+    auto refused = [](const BinaryRun &binary_run, std::string_view design_key) {
+        const bool names_the_design = binary_run.output.find(design_key) != std::string::npos;
+        if (binary_run.exit_code == 0 || !names_the_design) test::note(binary_run.output);
+        return binary_run.exit_code != 0 && names_the_design;
+    };
+    CHECK(refused(run_trainer_binary(first_dir, ""), "design."));
+    CHECK(refused(run_trainer_binary(fresh_dir("trainer_design2_wrong_start"),
+                                     std::format("load_model_path='{}/final_model.safetensors'", first_dir)),
+                  "design."));
+    TrainerConfig relu_only = tiny_config(fresh_dir("trainer_relu_only"));
+    REQUIRE(config_apply_override(relu_only, "policy.backbone_activation=relu").has_value());
+    run(relu_only, 1);
+    CHECK(refused(run_trainer_binary(fresh_dir("trainer_gelu_from_relu"),
+                                     std::format("load_model_path='{}/final_model.safetensors'", relu_only.train.data_dir)),
+                  "design.trunk_activation"));
+    // and the directory of the refused relaunch still holds the run of the second design
+    auto untouched = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(untouched.has_value());
+    CHECK_EQ(metadata_value(*untouched, "epoch"), "4");
+    CHECK_EQ(metadata_value(*untouched, "design.encoder_norm"), "rms_norm");
+#endif
+}
+
+// bf16 heads (policy.fp32_heads=false) on top of the second design through the whole trainer: it trains, is
+// reproducible bit for bit, differs from the float32 heads, resumes, and cannot be continued with float32 heads.
+TEST_CASE(bf16_heads_train_reproducibly_and_keep_their_precision) {
+    auto bf16_heads = [](const std::string &dir, bool fp32_heads = false) {
+        TrainerConfig config = tiny_config(dir);
+        REQUIRE(config_apply_override(config, "policy.backbone_activation=relu").has_value());
+        REQUIRE(config_apply_override(config, "extensions.encoder_norm=rms_norm").has_value());
+        REQUIRE(config_apply_override(config, fp32_heads ? "policy.fp32_heads=true" : "policy.fp32_heads=false").has_value());
+        // the reference's rule: bf16 heads go with train.tf32=true (config_validate)
+        REQUIRE(config_apply_override(config, fp32_heads ? "train.tf32=false" : "train.tf32=true").has_value());
+        REQUIRE(config_validate(config).has_value());
+        return config;
+    };
+    std::string first_dir = fresh_dir("trainer_bf16_heads_first"), second_dir = fresh_dir("trainer_bf16_heads_second");
+    run(bf16_heads(first_dir), 3);
+    run(bf16_heads(second_dir), 3);
+    const std::string first_model = read_file(first_dir + "/final_model.safetensors");
+    CHECK(first_model.size() > 100000);
+    CHECK(first_model == read_file(second_dir + "/final_model.safetensors"));
+
+    const std::string metrics = read_file(first_dir + "/metrics.jsonl");
+    CHECK_EQ(line_count(metrics), 3);
+    for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
+        if (metrics.find(not_a_number) != std::string::npos) test::note(std::format("metrics.jsonl has a '{}'", not_a_number));
+        CHECK(metrics.find(not_a_number) == std::string::npos);
+    }
+    CHECK(metrics.find("\"losses/policy_loss\":") != std::string::npos);
+
+    // the same run with float32 heads gives another model (the heads' rounding is part of every step), with the
+    // same tensors
+    std::string float32_dir = fresh_dir("trainer_bf16_heads_float32");
+    run(bf16_heads(float32_dir, true), 3);
+    auto model = safetensors_read(first_dir + "/final_model.safetensors");
+    auto float32_model = safetensors_read(float32_dir + "/final_model.safetensors");
+    REQUIRE(model.has_value() && float32_model.has_value());
+    CHECK(first_model != read_file(float32_dir + "/final_model.safetensors"));
+    CHECK_EQ(model->tensors.size(), float32_model->tensors.size());
+    CHECK_EQ(metadata_value(*model, "design.head_precision"), "bfloat16");
+    CHECK_EQ(metadata_value(*float32_model, "design.head_precision"), "float32");
+    // the reference's own key: it is in the config.yaml an evaluation reads
+    CHECK(read_file(first_dir + "/config.yaml").find("fp32_heads: false") != std::string::npos);
+
+    // a relaunch with the same setting continues the run
+    run(bf16_heads(first_dir), 1);
+    auto state = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "4");
+    CHECK_EQ(metadata_value(*state, "design.head_precision"), "bfloat16");
+
+#ifdef SPC_TRAIN_BINARY
+    // refused with a message that names the setting: a relaunch of that directory with float32 heads
+    const BinaryRun relaunch = run_trainer_binary(
+        first_dir, "policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=true");
+    const bool refused = relaunch.exit_code != 0 && relaunch.output.find("design.head_precision") != std::string::npos;
+    if (!refused) test::note(relaunch.output);
+    CHECK(refused);
+#endif
+}
+
+// One backbone for actor and critic (extensions.shared_network=true) on top of the second design with bf16 heads,
+// through the whole trainer: it trains, is reproducible bit for bit, writes its one backbone once, resumes, starts a
+// new run from its model file, and is not exchanged with a run of two backbones.
+TEST_CASE(a_shared_network_trains_reproducibly_and_keeps_its_one_backbone) {
+    auto bf16_heads = [](const std::string &dir, bool shared_network = true) {
+        TrainerConfig config = tiny_config(dir);
+        REQUIRE(config_apply_override(config, "policy.backbone_activation=relu").has_value());
+        REQUIRE(config_apply_override(config, "extensions.encoder_norm=rms_norm").has_value());
+        REQUIRE(config_apply_override(config, "policy.fp32_heads=false").has_value());
+        REQUIRE(config_apply_override(config, "train.tf32=true").has_value());
+        if (shared_network) REQUIRE(config_apply_override(config, "extensions.shared_network=true").has_value());
+        REQUIRE(config_validate(config).has_value());
+        return config;
+    };
+    std::string first_dir = fresh_dir("trainer_shared_first"), second_dir = fresh_dir("trainer_shared_second");
+    run(bf16_heads(first_dir), 3);
+    run(bf16_heads(second_dir), 3);
+    const std::string first_model = read_file(first_dir + "/final_model.safetensors");
+    CHECK(first_model.size() > 100000);
+    CHECK(first_model == read_file(second_dir + "/final_model.safetensors"));
+
+    const std::string metrics = read_file(first_dir + "/metrics.jsonl");
+    CHECK_EQ(line_count(metrics), 3);
+    for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
+        if (metrics.find(not_a_number) != std::string::npos) test::note(std::format("metrics.jsonl has a '{}'", not_a_number));
+        CHECK(metrics.find(not_a_number) == std::string::npos);
+    }
+    CHECK(metrics.find("\"losses/policy_loss\":") != std::string::npos);
+    CHECK(metrics.find("\"losses/value_loss\":") != std::string::npos);
+
+    // the same run with two networks: another model, and the critic's backbone on top of the shared run's tensors
+    std::string two_dir = fresh_dir("trainer_shared_two_networks");
+    run(bf16_heads(two_dir, false), 3);
+    auto model = safetensors_read(first_dir + "/final_model.safetensors");
+    auto two_model = safetensors_read(two_dir + "/final_model.safetensors");
+    REQUIRE(model.has_value() && two_model.has_value());
+    CHECK(first_model != read_file(two_dir + "/final_model.safetensors"));
+    size_t critic_backbone_tensors = 0;
+    for (const TensorEntry &entry : two_model->tensors) critic_backbone_tensors += entry.name.starts_with("critic_backbone.");
+    CHECK(critic_backbone_tensors > 0);
+    CHECK_EQ(model->tensors.size() + critic_backbone_tensors, two_model->tensors.size());
+    for (const TensorEntry &entry : model->tensors) {
+        CHECK(!entry.name.starts_with("critic_backbone."));
+        CHECK(two_model->find(entry.name) != nullptr);
+    }
+    CHECK_EQ(metadata_value(*model, "design.shared_network"), "true");
+    CHECK_EQ(metadata_value(*two_model, "design.shared_network"), "false");
+    // the setting is this trainer's own: config_full.yaml has it, config.yaml (the reference's keys) does not
+    CHECK(read_file(first_dir + "/config_full.yaml").find("  shared_network: true\n") != std::string::npos);
+    CHECK(read_file(two_dir + "/config_full.yaml").find("  shared_network: false\n") != std::string::npos);
+    CHECK(read_file(first_dir + "/config.yaml").find("shared_network") == std::string::npos);
+
+    // a relaunch with the same setting continues the run
+    run(bf16_heads(first_dir), 1);
+    auto state = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "4");
+    CHECK_EQ(metadata_value(*state, "design.shared_network"), "true");
+    for (const TensorEntry &entry : state->tensors) CHECK(entry.name.find("critic_backbone.") == std::string::npos);
+    CHECK(read_file(first_dir + "/final_model.safetensors") != first_model);
+
+    // its model file starts a new shared run, with the optimiser state next to it
+    std::string from_model_dir = fresh_dir("trainer_shared_from_model");
+    TrainerConfig from_model = bf16_heads(from_model_dir);
+    from_model.load_model_path = first_dir + "/models/model_opengigaflow_000004.safetensors";
+    run(from_model, 1);
+    auto from_model_state = safetensors_read(from_model_dir + "/trainer_state.safetensors");
+    REQUIRE(from_model_state.has_value());
+    CHECK_EQ(metadata_value(*from_model_state, "epoch"), "5");
+
+#ifdef SPC_TRAIN_BINARY
+    const std::string design = "policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false "
+                               "train.tf32=true";
+    // refused with a message that names the setting: a relaunch of the shared run's directory with two networks,
+    auto refused = [](const BinaryRun &binary_run) {
+        const bool refused = binary_run.exit_code != 0 && binary_run.output.find("design.shared_network") != std::string::npos
+                             && binary_run.output.find("extensions.shared_network") != std::string::npos;
+        if (!refused) test::note(binary_run.output);
+        return refused;
+    };
+    CHECK(refused(run_trainer_binary(first_dir, design)));
+    // ... a relaunch of the two-network run's directory as a shared network,
+    CHECK(refused(run_trainer_binary(two_dir, design + " extensions.shared_network=true")));
+    // ... and a new shared run from the model file of the run with two networks
+    std::string mixed_dir = fresh_dir("trainer_shared_from_two_networks");
+    CHECK(refused(run_trainer_binary(
+        mixed_dir, std::format("{} extensions.shared_network=true load_model_path='{}/models/model_opengigaflow_000003.safetensors'",
+                               design, two_dir))));
+    // the refused relaunches left the run directories as they were
+    auto untouched = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(untouched.has_value());
+    CHECK_EQ(metadata_value(*untouched, "epoch"), "4");
+    CHECK_EQ(metadata_value(*untouched, "design.shared_network"), "true");
+#endif
+}
+
+TEST_CASE(a_model_file_starts_a_new_run_from_its_weights) {
+    std::string source_dir = fresh_dir("trainer_source");
+    run(tiny_config(source_dir), 1);
+    std::string target_dir = fresh_dir("trainer_from_model");
+    TrainerConfig config = tiny_config(target_dir);
+    config.load_model_path = source_dir + "/models/model_opengigaflow_000001.safetensors";
+    run(config, 1);
+    // the optimiser state next to the model was picked up: the new run continues at epoch 1
+    auto state = safetensors_read(target_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "2");
+}
+
+#ifdef SPC_WANDB_PROGRAM_FOR_TESTS
+namespace {
+
+// Points the uploader the trainer starts at the in-memory wandb server of the test.
+void point_wandb_at(wandb_test::FakeWandb &fake, const char *entity) {
+    setenv("WANDB_BASE_URL", fake.server.base_url().c_str(), 1);
+    setenv("WANDB_ENTITY", entity, 1);
+    setenv("WANDB_API_KEY", fake.valid_key.c_str(), 1);
+    for (const char *name : {"WANDB_API_KEY_FILE", "WANDB_PROJECT", "NETRC"}) unsetenv(name);
+}
+
+int64_t step_of(const std::string &history_line) {
+    return json_find(json_parse(history_line).value(), "_step")->integer_value;
+}
+
+}  // namespace
+
+// wandb=true: the trainer starts spc_wandb, which sends the lines of metrics.jsonl while the trainer runs and is
+// told at the end how the run ended (src/wandb/follower.hpp). The training itself must not change by a bit.
+TEST_CASE(a_run_with_wandb_reaches_the_server_and_a_relaunch_continues_it) {
+    wandb_test::FakeWandb fake;
+    point_wandb_at(fake, "team");
+    setenv("SPC_WANDB_PROGRAM", SPC_WANDB_PROGRAM_FOR_TESTS, 1);
+    std::string dir = fresh_dir("trainer_wandb"), plain_dir = fresh_dir("trainer_without_wandb");
+    TrainerConfig config = tiny_config(dir);
+    config.wandb = true;
+    config.wandb_project = "proj";
+    config.wandb_group = "grp";
+    config.tag = "tiny";
+    run(config, 2);
+    run(tiny_config(plain_dir), 2);
+    CHECK(read_file(dir + "/final_model.safetensors") == read_file(plain_dir + "/final_model.safetensors"));
+
+    wandb_test::FakeRun stored = fake.run("team/proj/trainer_wandb");
+    REQUIRE(stored.history.size() == 2u);
+    CHECK_EQ(step_of(stored.history[0]), 2 * 64 * 16);
+    CHECK_EQ(step_of(stored.history[1]), 2 * 2 * 64 * 16);
+    // every metric of the file's line is in the history line
+    JsonValue file_line = json_parse(read_file(dir + "/metrics.jsonl").substr(0, read_file(dir + "/metrics.jsonl").find('\n'))).value();
+    JsonValue history_line = json_parse(stored.history[0]).value();
+    int compared = 0;
+    for (const JsonMember &member : file_line.object_members) {
+        if (member.key == "step" || member.key == "wall_time" || member.value.kind == JsonKind::null) continue;
+        const JsonValue *sent = json_find(history_line, member.key);
+        REQUIRE(sent != nullptr);
+        CHECK(json_equal(*sent, member.value));
+        ++compared;
+    }
+    CHECK(compared > 20);
+    CHECK(json_equal(*json_find(history_line, "_timestamp"), *json_find(file_line, "wall_time")));
+    // stopped by train.stop_after_epochs, far from train.total_timesteps: the run can go on
+    CHECK_EQ(stored.state, "preempting");
+    CHECK_EQ(stored.display_name, "trainer_wandb");
+    CHECK_EQ(stored.group, "grp");
+    CHECK_EQ(stored.tags, (std::vector<std::string>{"tiny"}));
+    CHECK(stored.config_json.find("\"wandb\":{\"value\":true}") != std::string::npos);
+    CHECK(stored.config_json.find("\"run_name\":{\"value\":\"trainer_wandb\"}") != std::string::npos);
+    CHECK(stored.config_json.find("\"train\":{\"value\":{") != std::string::npos);
+    CHECK_EQ(stored.upserts, 1);
+
+    // the same folder again: the trainer resumes, and so does the run on the server
+    run(config, 1);
+    stored = fake.run("team/proj/trainer_wandb");
+    REQUIRE(stored.history.size() == 3u);
+    CHECK_EQ(step_of(stored.history[2]), 3 * 2 * 64 * 16);
+    CHECK_EQ(stored.upserts, 2);
+    CHECK_EQ(stored.state, "preempting");
+    unsetenv("SPC_WANDB_PROGRAM");
+}
+
+#ifdef SPC_TRAIN_BINARY
+// A run that cannot log in or reach its project stops before it trains, with the server's reason (the reference
+// stops in wandb.init). Also: without SPC_WANDB_PROGRAM the trainer finds spc_wandb next to itself.
+TEST_CASE(a_run_whose_wandb_upload_cannot_start_ends_before_it_trains) {
+    wandb_test::FakeWandb fake;
+    point_wandb_at(fake, "emerge");  // a team the key cannot write to
+    unsetenv("SPC_WANDB_PROGRAM");
+    std::string dir = fresh_dir("trainer_wandb_refused");
+    BinaryRun refused = run_trainer_binary(dir, "wandb=true wandb_project=proj");
+    CHECK(refused.exit_code != 0);
+    if (refused.output.find("starting the wandb upload: wandb emerge/proj/trainer_wandb_refused: UpsertBucket: HTTP 403") ==
+        std::string::npos) {
+        test::note(refused.output.substr(refused.output.size() > 1500 ? refused.output.size() - 1500 : 0));
+    }
+    CHECK(refused.output.find("starting the wandb upload: wandb emerge/proj/trainer_wandb_refused: UpsertBucket: HTTP 403") !=
+          std::string::npos);
+    CHECK(!fs::exists(dir + "/final_model.safetensors"));
+    CHECK_EQ(line_count(read_file(dir + "/metrics.jsonl")), 0);
+    CHECK_EQ(fake.run("emerge/proj/trainer_wandb_refused").state, "absent");
+
+    // with a team it can write to, the same command trains and uploads
+    point_wandb_at(fake, "team");
+    BinaryRun accepted = run_trainer_binary(dir, "wandb=true wandb_project=proj");
+    if (accepted.exit_code != 0) test::note(accepted.output.substr(accepted.output.size() > 1500 ? accepted.output.size() - 1500 : 0));
+    CHECK_EQ(accepted.exit_code, 0);
+    CHECK(accepted.output.find("wandb: the run is on the server, reported as stopped") != std::string::npos);
+    CHECK_EQ(fake.run("team/proj/trainer_wandb_refused").history.size(), 1u);
+}
+#endif
+#endif

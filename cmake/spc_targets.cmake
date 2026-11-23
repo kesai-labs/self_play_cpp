@@ -44,4 +44,9 @@ function(spc_add_test name)
         LABELS "${ARG_LABELS}"
         TIMEOUT ${ARG_TIMEOUT}
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    # GPU tests take turns under `ctest -j`: some measure speed (the tensor-core peak test failed on the cluster
+    # when another test shared the GPU), and one needs most of the GPU's memory (test_chunking).
+    if("gpu" IN_LIST ARG_LABELS)
+        set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
+    endif()
 endfunction()

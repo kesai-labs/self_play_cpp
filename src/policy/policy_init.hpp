@@ -1,6 +1,6 @@
 // Initial parameters of a new policy, as the reference initialises them (pytorch.py layer_init, torch.py
 // build_mlp_head): every Linear weight orthogonal with gain sqrt(2), except the last layer of the actor head
-// (gain 0.01) and of the critic head (gain 1); biases 0; LayerNorm weight 1 and bias 0.
+// (gain 0.01) and of the critic head (gain 1); biases 0; LayerNorm weight 1 and bias 0 (RMSNorm: weight 1).
 //
 // The random numbers come from Philox keyed by the seed, so a seed gives the same parameters on every machine.
 // They are not the numbers torch.manual_seed(seed) would give: only the distribution matches the reference.

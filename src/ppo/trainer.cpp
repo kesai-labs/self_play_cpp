@@ -3,6 +3,7 @@
 #include "env/cpu_topology.hpp"
 #include "env/env_pool.hpp"
 #include "env/seed_chain.hpp"
+#include "env/simulator_peak.hpp"
 #include "gpu/tensor_core_peak.hpp"
 #include "io/file_util.hpp"
 #include "io/jsonl_writer.hpp"
@@ -11,16 +12,20 @@
 #include "ppo/checkpoint.hpp"
 #include "ppo/ppo_epoch.hpp"
 #include "ppo/rollout.hpp"
+#include "wandb/follower.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <print>
+#include <unistd.h>
 
 namespace spc {
 
@@ -142,8 +147,19 @@ struct RankLogPayload {
     double env_value_sum[SIM_LOG_KEY_CAPACITY] = {};
     double env_weight_sum[SIM_LOG_KEY_CAPACITY] = {};
     double env_present[SIM_LOG_KEY_CAPACITY] = {};
-    double profile[4] = {};  // rollout, update, env wait, rollout gpu seconds
+    // rollout, update, env wait, rollout gpu seconds; resident host memory in bytes; env batch steps received
+    // ahead, env batch steps that could be; CPU seconds used during rollouts, CPU seconds available during them;
+    // the rollouts' agent steps per second as a share of the rank's simulator peak, 1 when that peak was measured
+    double profile[11] = {};
 };
+
+// Resident set size of this process in bytes (0 when /proc is not readable).
+double resident_host_bytes() {
+    std::ifstream statm("/proc/self/statm");
+    int64_t total_pages = 0, resident_pages = 0;
+    if (!(statm >> total_pages >> resident_pages)) return 0.0;
+    return (double) resident_pages * (double) sysconf(_SC_PAGESIZE);
+}
 
 std::string abbreviate(double value) {
     if (value < 1e3) return std::format("{:.0f}", value);
@@ -164,9 +180,14 @@ struct Trainer {
     Policy policy;
     InferenceWorkspace inference;
     RolloutBuffer rollout;
+    RolloutCollectors collectors;      // runtime.collection collectors: one per env batch, else empty
+    int usable_cpu_count = 1;          // hardware threads this rank's process may run on (after the NUMA binding)
+    // the simulator's ceiling on this rank's CPUs in agent steps per second; 0 = not measured
+    double simulator_peak_agent_steps_per_second = 0.0;
     UpdateWorkspace update;
     EpochSelection selection;
 
+    double *param_checksum = nullptr;  // device f64 [1], scratch of check_ranks_in_sync
     uint64_t sampling_seed = 0;        // the rank's torch seed in the reference
     TrainerCounters counters;          // epoch, global_step, ... (optimizer_step_count lives in `update`)
     double peak_flops_per_second = 0.0;
@@ -184,8 +205,13 @@ struct Trainer {
     // rank 0 only
     std::optional<JsonlWriter> jsonl;
     std::optional<TensorboardWriter> tensorboard;
+    std::optional<WandbFollower> wandb_follower;  // the process that uploads metrics.jsonl when `wandb` is set
     Clock::time_point start_time;
 };
+
+// How long the end of a run waits for the wandb upload to send its last lines. What is not sent by then is sent by
+// `spc_wandb upload <run folder>` at any later time.
+constexpr double wandb_finish_timeout_seconds = 90.0;
 
 [[noreturn]] void fail(Trainer &trainer, const std::string &message) { comm_abort(*trainer.comm, message); }
 
@@ -230,11 +256,47 @@ PolicyShape shape_from_config(const TrainerConfig &config, const ObservationLayo
         .critic_head_width = policy.critic_hidden_size,
         .action_count = sim_discrete_action_count(),
     };
-    return policy_shape(observation, sizes);
+    PolicyDesign design{
+        .trunk_activation = policy.backbone_activation == Activation::relu ? TrunkActivation::relu : TrunkActivation::gelu,
+        .encoder_norm = config.extensions.encoder_norm == EncoderNormKind::rms_norm ? EncoderNorm::rms_norm
+                                                                                    : EncoderNorm::layer_norm,
+        .fp32_heads = policy.fp32_heads,
+        .shared_network = config.extensions.shared_network,
+    };
+    return policy_shape(observation, sizes, design);
 }
 
-// Rows per forward/backward chunk of the update: what fits into the device memory that is still free, at most one
-// minibatch.
+// Workers per env batch (vec.batch_size) when the config says "auto". The reference steps half of the workers
+// while the GPU serves the other half. This trainer prefers a quarter:
+//   - With four batches the next batch has usually finished while the GPU still works on the current one, so its
+//     observations (27 MB per 16 workers) travel to the GPU during that forward pass instead of after it
+//     (rollout_collect). With two batches the other half finishes too late for that.
+//   - A batch is as slow as its slowest worker, and each batch has three GPU slots of time for its step instead of
+//     one, which matters when workers share cores.
+// Measured on 2 x RTX PRO 6000 with 64 workers and 64 CPUs per rank: rollout 0.97 s per epoch with two batches,
+// 0.82 s with four. A quarter is only taken while a batch still fills the GPU: below about 16,000 rows the
+// encoder kernels of both networks no longer fill their waves of blocks and the forward pass costs more per row
+// (16 workers on the 5090 dev PC stay at two batches of 8,192 rows). Fewer cores than half of the workers also
+// selects a quarter, whatever the batch size. The batch size does not change what is computed: sampling is keyed
+// by agent and step, not by batch. It can change the last bits of a logit (cuBLAS chooses its kernels by batch
+// shape), and a last bit can flip a sampled action, so two batch sizes give two samples of the same training
+// process, like two seeds. With the production shape the choice does not depend on the machine.
+constexpr int MIN_ROWS_OF_A_QUARTER_BATCH = 16384;
+constexpr int64_t COLLECTOR_BATCH_ROWS = 16384;  // with runtime.collection collectors, see trainer_workers_per_batch
+
+int choose_workers_per_batch(const TrainerConfig &config, bool pin_workers) {
+    int worker_core_count = 0;
+    if (pin_workers) {
+        const size_t core_count = read_cpu_cores(current_thread_affinity()).size();
+        worker_core_count = (int) core_count - (config.runtime.reserve_driver_core && core_count > 1 ? 1 : 0);
+    }
+    return trainer_workers_per_batch(config, pin_workers, worker_core_count);
+}
+
+// Rows per forward/backward chunk of the update. One chunk per minibatch is the fastest (RTX PRO 6000, 393,216-row
+// minibatch: one chunk runs 9 % faster than six, because per-call costs such as the per-block partial sums and
+// partly filled waves of blocks are paid once), so a minibatch is split only when it does not fit into the free
+// device memory, and then into the fewest equal chunks that fit.
 int choose_chunk_rows(const Trainer &trainer) {
     const RuntimeConfig &runtime = trainer.config->runtime;
     const int64_t minibatch = trainer.sizes.minibatch_size;
@@ -248,14 +310,48 @@ int choose_chunk_rows(const Trainer &trainer) {
     const int64_t fixed = transitions * (24 + 20);
     const int64_t budget = (int64_t) free_bytes - reserve - fixed;
     const int64_t per_row = train_workspace_bytes_per_row(trainer.policy.shape);
-    int64_t rows = budget / per_row;
-    rows = std::min<int64_t>({rows, minibatch, 65536});
-    rows = rows / 1024 * 1024;
-    SPC_CHECK(rows >= 1024,
+    const int64_t affordable_rows = budget / per_row;
+    SPC_CHECK(affordable_rows >= std::min<int64_t>(minibatch, 1024),
               "not enough GPU memory for the update: {:.2f} GiB free, {} bytes per row; lower vec.num_envs or "
               "train.bptt_horizon, or set runtime.update_chunk_rows",
               (double) free_bytes / (1 << 30), per_row);
+    if (affordable_rows >= minibatch) return (int) minibatch;
+    const int64_t chunk_count = (minibatch + affordable_rows - 1) / affordable_rows;
+    int64_t rows = (minibatch + chunk_count - 1) / chunk_count;
+    // whole blocks of the fused kernels where the memory allows it
+    const int64_t rounded_rows = (rows + 1023) / 1024 * 1024;
+    if (rounded_rows <= affordable_rows) rows = rounded_rows;
     return (int) rows;
+}
+
+// Every rank applies the same averaged gradient to the same parameters, so the parameters of all ranks must stay
+// equal bit for bit. This compares a checksum (the float64 sum of squares, taken in a fixed order) across the ranks
+// and ends the run when they differ: ranks that drift apart train different policies while every log line still
+// looks healthy. One reduction over the parameters and two tiny host reductions per call.
+// SPC_TEST_DESYNC_EPOCH=<n> (tests only) makes rank 1 change one parameter before the check of epoch n.
+void check_ranks_in_sync(Trainer &trainer) {
+    Comm &comm = *trainer.comm;
+    if (comm.world_size == 1) return;
+    const gpu::Device &device = trainer.device;
+    const char *desync_epoch = std::getenv("SPC_TEST_DESYNC_EPOCH");
+    if (desync_epoch != nullptr && comm.rank == 1 && trainer.counters.epoch == std::atoll(desync_epoch)) {
+        std::vector<float> first_value = gpu::device_download(device, trainer.policy.params, 1);
+        first_value[0] += 1.0f;
+        gpu::device_upload(device, trainer.policy.params, first_value);
+    }
+    SPC_CUDA(spc_sum_squares(device.stream, trainer.policy.params, trainer.policy.layout.total_count,
+                             trainer.update.partial_scratch, trainer.param_checksum));
+    const double checksum = gpu::device_download(device, trainer.param_checksum, 1)[0];
+    int64_t checksum_bits = 0;
+    std::memcpy(&checksum_bits, &checksum, sizeof checksum_bits);
+    // a sum of squares is not negative, so its bit pattern orders like the value
+    const int64_t lowest = comm_allreduce_min_i64(comm, checksum_bits);
+    const int64_t highest = -comm_allreduce_min_i64(comm, -checksum_bits);
+    if (lowest != highest) {
+        fail(trainer, std::format("the ranks' parameters differ after epoch {}: rank {} has the checksum {:.17g}, "
+                                  "the lowest and highest bit patterns over all ranks are {:#x} and {:#x}",
+                                  trainer.counters.epoch, comm.rank, checksum, lowest, highest));
+    }
 }
 
 void save_checkpoint(Trainer &trainer) {
@@ -364,17 +460,16 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     RankLogPayload payload;
     payload.sps = window_steps > 0 && window_seconds > 0.0 ? (double) window_steps / window_seconds : 0.0;
     payload.agent_steps = (double) trainer.counters.global_step;
-    if (trainer.peak_flops_per_second > 0.0 && window_steps > 0) {
-        // rl.py flop_window: model FLOPs and what the GPU does at its measured peak rate in the same time
-        double rollout_flops = (double) window_steps * trainer.flops.forward;
-        double update_flops = (double) trainer.window_trained_transitions * trainer.flops.forward_and_backward;
-        payload.flops[0] = rollout_flops + update_flops;
-        payload.flops[1] = trainer.peak_flops_per_second * window_seconds;
-        payload.flops[2] = rollout_flops;
-        payload.flops[3] = trainer.peak_flops_per_second * trainer.window_rollout_seconds;
-        payload.flops[4] = update_flops;
-        payload.flops[5] = trainer.peak_flops_per_second * trainer.window_update_seconds;
-    }
+    const FlopWindow flop_window =
+        trainer_flop_window(window_steps, trainer.window_trained_transitions, trainer.flops,
+                            trainer.peak_flops_per_second, window_seconds, trainer.window_rollout_seconds,
+                            trainer.window_update_seconds);
+    payload.flops[0] = flop_window.model;
+    payload.flops[1] = flop_window.peak;
+    payload.flops[2] = flop_window.rollout_model;
+    payload.flops[3] = flop_window.rollout_peak;
+    payload.flops[4] = flop_window.train_model;
+    payload.flops[5] = flop_window.train_peak;
     std::vector<LossEntry> entries = loss_entries(losses, config.train.separate_grad_clip);
     SPC_CHECK(entries.size() <= MAX_LOSS_ENTRIES);
     for (size_t entry_idx = 0; entry_idx < entries.size(); ++entry_idx) {
@@ -393,8 +488,22 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     payload.profile[1] = trainer.window_update_seconds;
     payload.profile[2] = trainer.window_rollout_timings.env_wait;
     payload.profile[3] = trainer.window_rollout_timings.gpu;
+    payload.profile[4] = resident_host_bytes();
+    payload.profile[5] = (double) trainer.window_rollout_timings.batch_steps_received_ahead;
+    payload.profile[6] = (double) trainer.window_rollout_timings.batch_steps_after_the_first;
+    payload.profile[7] = trainer.window_rollout_timings.cpu;
+    payload.profile[8] = trainer.window_rollout_seconds * (double) trainer.usable_cpu_count;
+    if (trainer.simulator_peak_agent_steps_per_second > 0.0 && trainer.window_rollout_seconds > 0.0) {
+        payload.profile[9] = (double) window_steps / trainer.window_rollout_seconds /
+                             trainer.simulator_peak_agent_steps_per_second;
+        payload.profile[10] = 1.0;
+    }
     static_assert(sizeof(RankLogPayload) % sizeof(double) == 0);
     comm_allreduce_sum_f64(comm, reinterpret_cast<double *>(&payload), (int) (sizeof(RankLogPayload) / sizeof(double)));
+    // The slowest rank's rollout sets the pace of all ranks (the others wait for it at the first all-reduce of the
+    // update), so it is logged next to the mean. Maximum = -min(-x), in microseconds.
+    const double slowest_rollout_seconds =
+        -1e-6 * (double) comm_allreduce_min_i64(comm, -(int64_t) std::llround(1e6 * trainer.window_rollout_seconds));
 
     // start the next window on every rank
     trainer.last_log_time = now;
@@ -436,9 +545,28 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     }
     const double ranks = (double) comm.world_size;
     metrics.push_back({"profile/rollout_seconds", payload.profile[0] / ranks});
+    metrics.push_back({"profile/rollout_seconds_slowest_rank", slowest_rollout_seconds});
     metrics.push_back({"profile/update_seconds", payload.profile[1] / ranks});
     metrics.push_back({"profile/rollout_env_wait_seconds", payload.profile[2] / ranks});
     metrics.push_back({"profile/rollout_gpu_seconds", payload.profile[3] / ranks});
+    // Data collection only, pooled over the ranks: the share of the usable hardware threads' time that the
+    // process used, and the share of the wall time in which at least one env batch had work on the GPU.
+    if (payload.profile[8] > 0.0) {
+        metrics.push_back({"profile/rollout_cpu_utilization", payload.profile[7] / payload.profile[8]});
+    }
+    if (payload.profile[0] > 0.0) {
+        metrics.push_back({"profile/rollout_gpu_busy_fraction", payload.profile[3] / payload.profile[0]});
+    }
+    // Mean over the ranks of: agent steps per second of the rank's rollouts / the rank's simulator peak. Close to
+    // 1 = the CPUs deliver what this simulator can deliver on them, whatever the share of busy threads says.
+    if (payload.profile[10] > 0.0) {
+        metrics.push_back({"profile/rollout_simulator_utilization", payload.profile[9] / payload.profile[10]});
+    }
+    // share of the env batch steps whose observation copy overlapped with the forward pass of the step before (a
+    // profiled epoch does not receive ahead and counts as 0)
+    metrics.push_back({"profile/rollout_received_ahead_fraction", payload.profile[5] / std::max(payload.profile[6], 1.0)});
+    // all ranks together: a steady rise over a long run would be a leak
+    metrics.push_back({"profile/host_memory_gib", payload.profile[4] / (double) (int64_t{1} << 30)});
 
     const int64_t agent_steps = (int64_t) payload.agent_steps;
     const double wall_time = unix_wall_time_seconds();
@@ -477,6 +605,42 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
 
 void trainer_request_stop() { stop_requested.store(true); }
 
+FlopWindow trainer_flop_window(int64_t window_agent_steps, int64_t window_trained_transitions, const PolicyFlops &flops,
+                               double peak_flops_per_second, double window_seconds, double rollout_seconds,
+                               double update_seconds) {
+    FlopWindow window;
+    if (peak_flops_per_second <= 0.0 || window_agent_steps <= 0) return window;
+    window.rollout_model = (double) window_agent_steps * flops.forward;
+    window.train_model = (double) window_trained_transitions * flops.forward_and_backward;
+    window.model = window.rollout_model + window.train_model;
+    window.peak = peak_flops_per_second * window_seconds;
+    window.rollout_peak = peak_flops_per_second * rollout_seconds;
+    window.train_peak = peak_flops_per_second * update_seconds;
+    return window;
+}
+
+int trainer_workers_per_batch(const TrainerConfig &config, bool pin_workers, int worker_core_count) {
+    const int worker_count = config.vec.num_envs;
+    const int half = std::max(worker_count / 2, 1);
+    if (!config.vec.batch_size.is_auto) return config.vec.batch_size.value;
+    if (config.runtime.collection == Collection::collectors) {
+        // Collectors run the forward passes of several batches at the same time (runtime.collector_gpu_slots), so
+        // a batch may be half of what one pass needs to fill the GPU, and smaller batches make the workers wait
+        // less for each other: batches of about COLLECTOR_BATCH_ROWS agents, at least two batches, a whole number
+        // of batches. Measured on 7 RTX PRO 6000 with 128 workers of 1,024 agents (PLAN.md section 10, sweeps 6
+        // and 7): batches of 16 workers with 2 on the GPU, rollout 3.07 to 3.11 s; batches of 8: 3.16 s; batches
+        // of 32 with 1 or 2 on the GPU: 3.25 s and 3.46 s; the driver with batches of 32: 3.25 s.
+        int per_batch = (int) std::clamp<int64_t>(COLLECTOR_BATCH_ROWS / std::max(config.env.num_agents, 1), 1, half);
+        while (worker_count % per_batch != 0) --per_batch;
+        return per_batch;
+    }
+    if (worker_count % 4 != 0) return half;
+    const int quarter = worker_count / 4;
+    if ((int64_t) quarter * config.env.num_agents >= MIN_ROWS_OF_A_QUARTER_BATCH) return quarter;
+    if (!pin_workers) return half;
+    return worker_core_count >= half ? half : quarter;
+}
+
 int trainer_run(const TrainerConfig &config, Comm &comm) {
     Trainer trainer;
     trainer.config = &config;
@@ -500,10 +664,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         }
         device_index = comm.local_rank % visible_device_count;
     }
-    gpu::device_open(trainer.device, device_index);
+    // Without a core of its own the driver thread must not spin while it waits for the GPU.
+    gpu::device_open(trainer.device, device_index, {.blocking_sync = !config.runtime.reserve_driver_core});
     comm_attach_device(comm, trainer.device);
     bool cpus_bound = bind_process_to_gpu_numa_node(device_index, std::min(comm.local_size, visible_device_count));
     bool pin_workers = config.runtime.pin_workers.is_auto ? cpus_bound : config.runtime.pin_workers.value;
+    trainer.sizes.workers_per_batch = choose_workers_per_batch(config, pin_workers);
 
     int64_t train_seed = train.seed ? *train.seed
                                     : (int64_t) (std::chrono::system_clock::now().time_since_epoch().count() & 0xFFFFFFFF);
@@ -519,7 +685,29 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     pool_config.workers_per_batch = trainer.sizes.workers_per_batch;
     pool_config.seed = rank_seeds.env_seed;
     pool_config.pin_workers = pin_workers;
+    pool_config.reserve_driver_core = config.runtime.reserve_driver_core;
+    pool_config.workers_float_in_cache_domain = config.runtime.workers_float_in_cache_domain;
+    pool_config.reference_observations = config.runtime.reference_observations;
     pool_config.observations_float16 = true;
+    if (config.runtime.measure_simulator_peak_seconds > 0.0) {
+        // Before the trainer's own pool exists, so that only the measured workers run. All ranks measure at the
+        // same time, as all ranks collect at the same time: the gate is a barrier.
+        const double seconds = config.runtime.measure_simulator_peak_seconds;
+        try {
+            const SimulatorPeak peak = measure_simulator_peak(config.env, pool_config, 0.2 * seconds, seconds,
+                                                              [&] { (void) comm_allreduce_sum_i64(comm, 1); });
+            trainer.simulator_peak_agent_steps_per_second = peak.agent_steps_per_second;
+            const double rollout_agent_steps = (double) trainer.sizes.batch_size;
+            std::println("rank {}: simulator peak {:.2f} M agent steps/s on {} CPUs (CPU utilisation {:.1f} %, {:.2f} ms "
+                         "per worker step): a rollout takes at least {:.2f} s",
+                         comm.rank, peak.agent_steps_per_second / 1e6, peak.usable_cpu_count,
+                         100.0 * peak.cpu_utilization,
+                         1000.0 * peak.measured_seconds * pool_config.worker_count / (double) std::max<int64_t>(peak.worker_steps, 1),
+                         peak.agent_steps_per_second > 0.0 ? rollout_agent_steps / peak.agent_steps_per_second : 0.0);
+        } catch (const EnvError &error) {
+            fail(trainer, std::format("measuring the simulator peak: {}", error.what()));
+        }
+    }
     try {
         trainer.pool = env_pool_create(config.env, pool_config);
     } catch (const EnvError &error) {
@@ -530,23 +718,49 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     const ObservationLayout layout = env_pool_observation_layout(trainer.pool);
     PolicyShape shape = shape_from_config(config, layout);
     policy_create(trainer.device, trainer.policy, shape);
+    trainer.policy.inference_head_on_tensor_cores = config.runtime.inference_head_on_tensor_cores;
     trainer.flops = policy_matmul_flops_per_transition(shape);
     inference_workspace_create(trainer.device, trainer.inference, shape, env_pool_batch_agent_count(trainer.pool));
     rollout_buffer_create(trainer.device, trainer.rollout, trainer.pool, trainer.sizes.horizon, shape.sizes.action_count);
+    if (config.runtime.collection == Collection::collectors) {
+        // auto: together the batches in GPU service are about as large as the batch the forward kernels run best at
+        const int batch_agents = trainer.rollout.batch_agent_count;
+        const int gpu_slot_count = config.runtime.collector_gpu_slots.is_auto
+                                       ? std::max(1, 32768 / std::max(batch_agents, 1))
+                                       : config.runtime.collector_gpu_slots.value;
+        rollout_collectors_create(trainer.collectors, trainer.device, shape, trainer.rollout, trainer.pool,
+                                  !config.runtime.reserve_driver_core, gpu_slot_count,
+                                  config.runtime.collector_lead_steps);
+        if (is_root) {
+            std::println("collection: {} collectors of {} agents, {} of them on the GPU at a time, at most {} "
+                         "step(s) ahead of the slowest",
+                         trainer.collectors.collectors.size(), batch_agents, gpu_slot_count,
+                         config.runtime.collector_lead_steps);
+        }
+    }
+    trainer.usable_cpu_count = (int) current_thread_affinity().size();
     epoch_selection_create(trainer.device, trainer.selection, trainer.sizes.batch_size);
     int chunk_rows = choose_chunk_rows(trainer);
     update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size);
+    trainer.param_checksum = gpu::device_alloc<double>(trainer.device, 1, "trainer.param_checksum");
     trainer.counters.best_score = -std::numeric_limits<double>::infinity();
     initialise_parameters(trainer, train_seed);
+    check_ranks_in_sync(trainer);
     if (is_root) {
-        std::println("policy: {} parameters, {:.2f} M FLOPs per transition forward, {:.2f} M forward + backward",
-                     trainer.policy.layout.total_count, trainer.flops.forward / 1e6,
-                     trainer.flops.forward_and_backward / 1e6);
-        std::println("rollout: {} workers x {} agents x {} steps = {} transitions per epoch and rank; minibatch {} x {}"
-                     " accumulated, update chunks of {} rows",
+        std::println("policy: {} parameters ({} trunk, {} encoders, {} heads, {}), {:.2f} M FLOPs per transition "
+                     "forward, {:.2f} M forward + backward",
+                     trainer.policy.layout.total_count,
+                     trunk_activation_name(trainer.policy.shape.design.trunk_activation),
+                     encoder_norm_name(trainer.policy.shape.design.encoder_norm),
+                     head_precision_name(trainer.policy.shape.design.fp32_heads),
+                     trainer.policy.shape.design.shared_network ? "one backbone shared by actor and critic"
+                                                                : "a backbone each for actor and critic",
+                     trainer.flops.forward / 1e6, trainer.flops.forward_and_backward / 1e6);
+        std::println("rollout: {} workers x {} agents x {} steps = {} transitions per epoch and rank, env batches of {}"
+                     " workers; minibatch {} x {} accumulated, update chunks of {} rows",
                      trainer.sizes.worker_count, trainer.sizes.agents_per_worker, trainer.sizes.horizon,
-                     trainer.sizes.batch_size, trainer.sizes.minibatch_size, trainer.sizes.accumulate_minibatches,
-                     chunk_rows);
+                     trainer.sizes.batch_size, trainer.sizes.workers_per_batch, trainer.sizes.minibatch_size,
+                     trainer.sizes.accumulate_minibatches, chunk_rows);
         gpu::device_print_allocations(trainer.device);
     }
     if (config.runtime.measure_tensor_core_peak) {
@@ -558,8 +772,8 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     // ---- run directory and loggers (rank 0)
     if (is_root) {
         expect(trainer, create_directories(train.data_dir), "creating train.data_dir");
-        for (auto [file_name, include_runtime] : {std::pair{"config.yaml", false}, std::pair{"config_full.yaml", true}}) {
-            std::string yaml = config_to_yaml(config, include_runtime);
+        for (auto [file_name, include_own_sections] : {std::pair{"config.yaml", false}, std::pair{"config_full.yaml", true}}) {
+            std::string yaml = config_to_yaml(config, include_own_sections);
             auto writer = expect(trainer, atomic_file_begin(train.data_dir + "/" + file_name), "writing the config");
             expect(trainer, write_all(writer.file_descriptor, yaml.data(), yaml.size(), file_name), "writing the config");
             expect(trainer, atomic_file_commit(writer), "writing the config");
@@ -569,6 +783,21 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             trainer.tensorboard =
                 expect(trainer, tensorboard_open(train.data_dir, unix_wall_time_seconds()), "opening TensorBoard");
             std::println("[TensorBoardLogger] Logging locally to: {}", train.data_dir);
+        }
+        if (config.wandb) {
+            // The upload is a process of its own that reads metrics.jsonl (src/wandb/follower.hpp): the trainer
+            // never touches the network, so the server can neither slow a run down nor stop it. It is started
+            // here, after the run folder has its config files and metrics.jsonl exists, and before any training:
+            // a run that cannot log in or reach its project stops now, as the reference's does in wandb.init.
+            WandbFollowerSettings follower;
+            follower.program = wandb_follower_default_program();
+            follower.run_dir = train.data_dir;
+            follower.project = config.wandb_project;
+            follower.run_id = config.run_name;  // the run id is the run name, so a resumed run continues its wandb run
+            follower.group = config.wandb_group;
+            follower.tag = config.tag;
+            std::fflush(stdout);  // the follower writes to the same output
+            trainer.wandb_follower = expect(trainer, wandb_follower_start(follower), "starting the wandb upload");
         }
     }
 
@@ -593,6 +822,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         .adam_beta2 = train.adam_beta2,
         .adam_eps = train.adam_eps,
         .adam_weight_decay = train.adam_weight_decay,
+        .overlap_gradient_allreduce = config.runtime.overlap_gradient_allreduce,
     };
     auto learning_rate_at = [&](int64_t epoch) {
         return train.anneal_lr ? cosine_annealing_learning_rate(train.learning_rate, epoch, trainer.sizes.schedule_epochs)
@@ -614,11 +844,19 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     const int64_t stop_epoch = train.stop_after_epochs ? trainer.counters.epoch + *train.stop_after_epochs
                                                        : std::numeric_limits<int64_t>::max();
     while (trainer.counters.global_step < trainer.sizes.rank_total_timesteps && trainer.counters.epoch < stop_epoch) {
-        // a stop request reaches every rank at the same epoch boundary
-        if (comm_broadcast_i64(comm, stop_requested.load() ? 1 : 0) != 0) {
+        // A stop request that reached any rank (the launcher may signal only some of them) ends the run on every
+        // rank at the same epoch boundary.
+        if (comm_allreduce_sum_i64(comm, stop_requested.load() ? 1 : 0) != 0) {
             if (is_root) std::println("stop requested: ending the run after epoch {}", trainer.counters.epoch);
             break;
         }
+        // ---- optional stage profile of this epoch (runtime.profile_interval_epochs)
+        gpu::StageProfile stage_profile;
+        const int profile_interval = config.runtime.profile_interval_epochs;
+        const bool profile_this_epoch =
+            is_root && profile_interval > 0 && (trainer.counters.epoch + 1) % profile_interval == 0;
+        if (profile_this_epoch) trainer.device.stage_profile = &stage_profile;
+
         // ---- rollout (PPOTrainer.evaluate)
         RolloutSettings rollout_settings{
             .gamma = (float) train.gamma,
@@ -629,14 +867,24 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         };
         RolloutTimings timings;
         try {
-            trainer.counters.global_step += rollout_collect(trainer.device, trainer.policy, trainer.inference,
-                                                            trainer.pool, trainer.rollout, rollout_settings, timings);
+            // A profiled epoch serves the batches one after the other, so that its stage times add up.
+            if (config.runtime.collection == Collection::collectors && !profile_this_epoch) {
+                trainer.counters.global_step += rollout_collect_concurrent(trainer.device, trainer.policy,
+                                                                           trainer.collectors, trainer.pool,
+                                                                           trainer.rollout, rollout_settings, timings);
+            } else {
+                trainer.counters.global_step += rollout_collect(trainer.device, trainer.policy, trainer.inference,
+                                                                trainer.pool, trainer.rollout, rollout_settings, timings);
+            }
         } catch (const EnvError &error) {
             fail(trainer, std::format("stepping the environments: {}", error.what()));
         }
         trainer.window_rollout_seconds += timings.total;
         trainer.window_rollout_timings.env_wait += timings.env_wait;
         trainer.window_rollout_timings.gpu += timings.gpu;
+        trainer.window_rollout_timings.cpu += timings.cpu;
+        trainer.window_rollout_timings.batch_steps_received_ahead += timings.batch_steps_received_ahead;
+        trainer.window_rollout_timings.batch_steps_after_the_first += timings.batch_steps_after_the_first;
 
         // ---- update (PPOTrainer.train)
         const Clock::time_point update_start = Clock::now();
@@ -661,9 +909,25 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             ppo_update_epoch(trainer.device, comm, trainer.policy, trainer.update, trainer.selection, trainer.rollout,
                              epoch_settings, trainer.counters.epoch, trainer.counters.ema_max,
                              trainer.counters.permutation_counter);
+        if (profile_this_epoch) {
+            gpu::device_stage_end(trainer.device);
+            trainer.device.stage_profile = nullptr;
+            double total_seconds = 0.0;
+            for (const gpu::StageProfile::Entry &entry : stage_profile.entries) total_seconds += entry.seconds;
+            std::sort(stage_profile.entries.begin(), stage_profile.entries.end(),
+                      [](const auto &left, const auto &right) { return left.seconds > right.seconds; });
+            std::println("GPU stages of epoch {} ({:.3f} s between stage marks; time in \"other\" includes waiting "
+                         "for the simulator):",
+                         trainer.counters.epoch + 1, total_seconds);
+            for (const gpu::StageProfile::Entry &entry : stage_profile.entries) {
+                std::println("  {:<34} {:9.1f} ms {:5.1f} %  {:>7} calls", entry.name, 1e3 * entry.seconds,
+                             100.0 * entry.seconds / total_seconds, entry.call_count);
+            }
+        }
         trainer.window_update_seconds += seconds_between(update_start, Clock::now());
         trainer.window_trained_transitions += result.trained_transition_count;
         trainer.counters.epoch += 1;
+        check_ranks_in_sync(trainer);
 
         // ---- metrics and checkpoints
         const bool done_training = trainer.counters.global_step >= trainer.sizes.rank_total_timesteps;
@@ -673,6 +937,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     }
 
     // ---- end of the run (PPOTrainer.close)
+    rollout_collectors_destroy(trainer.collectors);
     rollout_buffer_release_host(trainer.device, trainer.rollout);
     env_pool_destroy(trainer.pool);
     trainer.pool = nullptr;
@@ -686,6 +951,15 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         std::println("final model: {}/{}", train.data_dir, final_name);
         if (trainer.jsonl) expect(trainer, jsonl_close(*trainer.jsonl), "closing metrics.jsonl");
         if (trainer.tensorboard) expect(trainer, tensorboard_close(*trainer.tensorboard), "closing TensorBoard");
+        if (trainer.wandb_follower) {
+            // metrics.jsonl is closed: the follower reads its last line, sends it and reports how the run ended.
+            // A run that stopped before its last step (a stop request, train.stop_after_epochs) can go on later.
+            bool reached_the_end = trainer.counters.global_step >= trainer.sizes.rank_total_timesteps;
+            std::fflush(stdout);
+            std::println("{}", wandb_follower_finish(*trainer.wandb_follower,
+                                                     reached_the_end ? WandbRunEnd::finished : WandbRunEnd::stopped, 0,
+                                                     wandb_finish_timeout_seconds));
+        }
     }
     gpu::device_close(trainer.device);
     return 0;

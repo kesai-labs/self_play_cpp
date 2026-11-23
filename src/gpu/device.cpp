@@ -15,9 +15,14 @@ void fail_cublas(int status, const char *call_text, std::source_location where) 
                  std::format("status {}: {}", status, cublasGetStatusString((cublasStatus_t) status)));
 }
 
-void device_open(Device &device, int device_index) {
+void device_open(Device &device, int device_index, DeviceOptions options) {
     SPC_CHECK(device.stream == nullptr, "device is already open");
+    // The flags are given both ways: cudaInitDevice applies them when it creates the context, cudaSetDeviceFlags
+    // overwrites the flags of a context that exists already.
+    const unsigned int schedule_flags = options.blocking_sync ? cudaDeviceScheduleBlockingSync : cudaDeviceScheduleAuto;
+    SPC_CUDA(cudaInitDevice(device_index, schedule_flags, cudaInitDeviceFlagsAreValid));
     SPC_CUDA(cudaSetDevice(device_index));
+    SPC_CUDA(cudaSetDeviceFlags(schedule_flags));
     cudaDeviceProp properties;
     SPC_CUDA(cudaGetDeviceProperties(&properties, device_index));
     device.index = device_index;
@@ -25,25 +30,54 @@ void device_open(Device &device, int device_index) {
     device.sm_count = properties.multiProcessorCount;
     device.total_memory_bytes = properties.totalGlobalMem;
     SPC_CUDA(cudaStreamCreate(&device.stream));
-    SPC_CUBLAS(cublasCreate(&device.cublas));
-    SPC_CUBLAS(cublasSetStream(device.cublas, device.stream));
-    // Scalars such as alpha and beta are passed from host memory.
-    SPC_CUBLAS(cublasSetPointerMode(device.cublas, CUBLAS_POINTER_MODE_HOST));
+    SPC_CUDA(cudaStreamCreate(&device.side_stream));
+    SPC_CUDA(cudaEventCreateWithFlags(&device.fork_event, cudaEventDisableTiming));
+    SPC_CUDA(cudaEventCreateWithFlags(&device.join_event, cudaEventDisableTiming));
+    device.lt_workspace_bytes = options.lt_workspace_bytes;
+    if (options.with_cublas) {
+        SPC_CUBLAS(cublasCreate(&device.cublas));
+        SPC_CUBLAS(cublasSetStream(device.cublas, device.stream));
+        // Scalars such as alpha and beta are passed from host memory.
+        SPC_CUBLAS(cublasSetPointerMode(device.cublas, CUBLAS_POINTER_MODE_HOST));
+    }
 }
 
 void device_close(Device &device) {
     if (device.stream == nullptr) return;
-    SPC_CUDA(cudaStreamSynchronize(device.stream));
+    device_synchronize(device);
+    lt_state_destroy(device);
     for (DeviceAllocation &allocation : device.allocations) SPC_CUDA(cudaFree(allocation.pointer));
     device.allocations.clear();
     device.allocated_byte_count = 0;
-    SPC_CUBLAS(cublasDestroy(device.cublas));
+    if (device.cublas != nullptr) SPC_CUBLAS(cublasDestroy(device.cublas));
+    SPC_CUDA(cudaEventDestroy(device.fork_event));
+    SPC_CUDA(cudaEventDestroy(device.join_event));
+    SPC_CUDA(cudaStreamDestroy(device.side_stream));
     SPC_CUDA(cudaStreamDestroy(device.stream));
     device.cublas = nullptr;
+    device.fork_event = nullptr;
+    device.join_event = nullptr;
+    device.side_stream = nullptr;
     device.stream = nullptr;
 }
 
-void device_synchronize(const Device &device) { SPC_CUDA(cudaStreamSynchronize(device.stream)); }
+void device_synchronize(const Device &device) {
+    SPC_CUDA(cudaStreamSynchronize(device.side_stream));
+    SPC_CUDA(cudaStreamSynchronize(device.stream));
+}
+
+cudaStream_t device_fork(const Device &device) {
+    if (device.stage_profile != nullptr) return device.stream;
+    SPC_CUDA(cudaEventRecord(device.fork_event, device.stream));
+    SPC_CUDA(cudaStreamWaitEvent(device.side_stream, device.fork_event, 0));
+    return device.side_stream;
+}
+
+void device_join(const Device &device) {
+    if (device.stage_profile != nullptr) return;
+    SPC_CUDA(cudaEventRecord(device.join_event, device.side_stream));
+    SPC_CUDA(cudaStreamWaitEvent(device.stream, device.join_event, 0));
+}
 
 namespace {
 

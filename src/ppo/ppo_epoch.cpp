@@ -28,6 +28,7 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
     EpochLosses &losses = result.losses;
 
     // ---- advantages; returns are advantages + values (rl.py:551-557)
+    gpu::device_stage(device, "advantages");
     SPC_CUDA(spc_compute_advantages(stream, rollout.values, rollout.rewards, rollout.terminals, rollout.masks,
                                     rollout.advantages, rollout.horizon, rollout.agent_count, settings.gamma,
                                     settings.gae_lambda));
@@ -37,6 +38,7 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
     // ---- which transitions train (rl.py:574-623). index_a holds the valid transitions, largest |advantage|
     // first when the filter is on, so every variant of the filter keeps a prefix of that list.
     int64_t valid_count = 0;
+    gpu::device_stage(device, "select transitions");
     SPC_CUDA(spc_select_valid(stream, rollout.advantages, rollout.masks, total_transitions,
                               settings.adv_filter_enabled ? 1 : 0, selection.index_a, selection.abs_advantage,
                               &valid_count));
@@ -97,6 +99,7 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
         .advantages = rollout.advantages,
     };
     for (int update_epoch = 0; update_epoch < settings.update_epochs && retained_count > 0; ++update_epoch) {
+        gpu::device_stage(device, "permutation");
         SPC_CUDA(spc_random_permutation(stream, kept_index, kept_count, settings.permutation_seed,
                                         permutation_counter++, selection.permutation_keys, other_index));
         const int32_t *permutation = other_index;
@@ -110,17 +113,20 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
             if (settings.accumulate_minibatches > 1) {
                 grad_weight = (float) ((double) row_count / (double) (accumulation_end - accumulation_start));
             }
+            // the optimizer step follows this minibatch unless more minibatches accumulate into the same step
+            // (flush at the end of each PPO epoch so updates never span two permutations)
+            const bool completes_optimizer_step = start + settings.minibatch_size >= accumulation_end;
             ppo_accumulate_minibatch(device, comm, policy, workspace, view, permutation + start, row_count,
-                                     settings.ppo, settings.ent_coef, grad_weight);
+                                     settings.ppo, settings.ent_coef, grad_weight, completes_optimizer_step);
             result.minibatch_count += 1;
-            // flush at the end of each PPO epoch so updates never span two permutations
-            if (start + settings.minibatch_size < accumulation_end) continue;
+            if (!completes_optimizer_step) continue;
             ppo_optimizer_step(device, comm, policy, workspace, settings.ppo, settings.learning_rate);
             result.optimizer_step_count += 1;
         }
     }
 
     // ---- statistics (one wait for everything queued above)
+    gpu::device_stage(device, "epoch statistics");
     std::vector<double> stat_sums = gpu::device_download(device, workspace.loss_stat_sums, LOSS_STAT_COUNT);
     std::vector<double> valid_sums = gpu::device_download(device, selection.valid_sums, 5);
     if (result.minibatch_count > 0) {
@@ -147,6 +153,7 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
         if (return_variance > 0.0) losses.explained_variance = 1.0 - residual_variance / return_variance;
     }
     result.trained_transition_count = (int64_t) settings.update_epochs * retained_count;
+    gpu::device_stage(device, "other");
     return result;
 }
 

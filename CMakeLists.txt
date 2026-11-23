@@ -36,6 +36,11 @@ target_compile_definitions(spc_options INTERFACE
     SPC_REPO_ROOT="${CMAKE_SOURCE_DIR}"
     SPC_REFERENCE_ROOT="${SPC_REFERENCE_ROOT}")
 
+# The C compiler is GCC 15 (the simulator). Its library directories must not reach the link line of g++ 16
+# targets, or the linker takes GCC 15's libstdc++.a (undefined std::__cow_string and friends). CMake would add
+# them for any target that contains a C object.
+set(CMAKE_C_IMPLICIT_LINK_DIRECTORIES "")
+
 find_package(Threads REQUIRED)
 target_link_libraries(spc_options INTERFACE Threads::Threads)
 
@@ -85,6 +90,7 @@ set(SPC_MODULE_DIRS
     src/config          # reflection-driven configuration
     src/env             # numpy-compatible seeding, simulator worker threads
     src/io              # safetensors, TensorBoard event files, JSONL
+    src/wandb           # uploads a run's metrics and settings to a wandb server (through the curl program)
     src/gpu             # device memory, CUDA kernels and their CPU references
     src/policy          # parameter layout, forward and backward passes
     src/ppo             # rollout buffer, advantages, loss, optimiser, training loop
@@ -97,11 +103,13 @@ set(SPC_MODULE_DIRS
     tests/config
     tests/env
     tests/io
+    tests/wandb
     tests/gpu
     tests/policy
     tests/ppo
     tests/comm
-    tests/app)
+    tests/app
+    tests/eval)         # the evaluation copy in eval/: inventory check and its pytest suite
 # A build tree can leave modules out, for example while another agent's module is mid-change:
 #   cmake --preset release -B build/mine -DSPC_SKIP_MODULES="src/io;tests/io"
 set(SPC_SKIP_MODULES "" CACHE STRING "Module directories to leave out of this build tree")

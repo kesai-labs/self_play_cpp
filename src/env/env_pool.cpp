@@ -3,10 +3,10 @@
 #include "base/check.hpp"
 #include "env/cpu_topology.hpp"
 #include "env/drive_worker.hpp"
-#include "env/float16.hpp"
 #include "env/futex_sequence.hpp"
 #include "env/seed_chain.hpp"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -50,7 +50,7 @@ void page_buffer_free(PageBuffer &buffer) {
 struct alignas(64) WorkerSlot {
     // fixed before the thread starts
     int worker_idx = 0;
-    int cpu = -1;  // pinned hardware thread, -1 = not pinned
+    std::vector<int> allowed_cpus;  // the CPUs the thread is restricted to (WorkerPinningPlan); empty = not pinned
     std::optional<uint64_t> creation_seed;
     std::optional<CacheDomainShare> share;
     // driver -> worker
@@ -74,6 +74,16 @@ struct alignas(64) WorkerSlot {
 
 }  // namespace
 
+// State of one batch for the independent-batch interface (env_pool_recv_batch / env_pool_send_batch). Everything a
+// call for one batch writes lives here or in the batch's worker slots, so different threads can serve different
+// batches at the same time; the alignment keeps two batches' flags off one cache line.
+struct alignas(64) BatchState {
+    bool received = false;           // received through the batch interface and waiting for its actions
+    bool actions_checked = false;    // the first actions sent to this batch were checked against the action space
+    std::vector<SimLogValues> logs;  // [workers_per_batch], filled by env_pool_recv_batch
+    EnvMetricSums metric_sums;       // logs received through the batch interface since the last drain
+};
+
 struct EnvPool {
     SimEnvConfig env_config{};
     EnvPoolConfig pool_config;
@@ -84,7 +94,9 @@ struct EnvPool {
     int agent_count = 0;
     int batch_agent_count = 0;
     // Whole-pool arrays, one row per agent, worker after worker.
-    PageBuffer observations_float32;  // [agent_count][row_float_count] float, written by the simulator
+    // The observations in the transport dtype: one of the two is allocated. With float16 the workers write the
+    // halves themselves and no float32 copy of the observations exists (drive_worker.hpp).
+    PageBuffer observations_float32;  // [agent_count][row_float_count] float; only without observations_float16
     PageBuffer observations_float16;  // [agent_count][row_float_count] IEEE half; only with observations_float16
     PageBuffer actions;               // [agent_count][2] float
     PageBuffer rewards;               // [agent_count] float
@@ -95,13 +107,17 @@ struct EnvPool {
     WorkerPinningPlan pinning;
     std::vector<CacheDomainShare> worker_shares;
     std::vector<std::vector<int>> worker_affinities;
-    // protocol state, driver thread only (vector.py flag / next_batch_start / initialized)
-    enum class Flag { reset, recv, send } flag = Flag::reset;
-    int next_batch_start = 0;
-    int batch_start = 0;
+    // Protocol state, driver thread only (vector.py flag / next_batch_start / initialized). vector.py holds one
+    // received batch at a time; here a second one may be received while the first still waits for its actions.
+    bool reset_done = false;                 // env_pool_async_reset has run
+    int next_batch_start = 0;                // first worker of the batch the next recv returns
+    std::array<int, 2> held_batch_start{};   // first worker of each received batch that waits for actions, oldest first
+    int held_batch_count = 0;
     bool actions_checked = false;
-    std::vector<SimLogValues> batch_logs;  // [workers_per_batch], filled by recv
-    EnvMetricSums metric_sums;             // logs received since the last drain
+    int next_log_array = 0;                  // 0 or 1: the log array the next recv fills
+    std::array<std::vector<SimLogValues>, 2> batch_logs;  // each [workers_per_batch], filled by alternate recvs
+    EnvMetricSums metric_sums;             // logs received by env_pool_recv since the last drain
+    std::vector<BatchState> batch_states;  // [worker_count / workers_per_batch]
     std::vector<int> released_driver_cpus;
     bool driver_bound = false;
 };
@@ -117,10 +133,19 @@ Element *rows_of(const PageBuffer &buffer, size_t first_row, size_t values_per_r
     return static_cast<Element *>(buffer.data) + first_row * values_per_row;
 }
 
+// The worker's rows of the float16 transport buffer; null without float16 transport.
+uint16_t *worker_float16_observations(const EnvPool &pool, int worker_idx) {
+    if (!pool.pool_config.observations_float16) return nullptr;
+    size_t first_row = static_cast<size_t>(worker_idx) * static_cast<size_t>(pool.agents_per_worker);
+    return rows_of<uint16_t>(pool.observations_float16, first_row, row_float_count(pool));
+}
+
 SimAgentBuffers worker_buffers(const EnvPool &pool, int worker_idx) {
     size_t first_row = static_cast<size_t>(worker_idx) * static_cast<size_t>(pool.agents_per_worker);
     return SimAgentBuffers{
-        rows_of<float>(pool.observations_float32, first_row, row_float_count(pool)),
+        pool.pool_config.observations_float16
+            ? nullptr
+            : rows_of<float>(pool.observations_float32, first_row, row_float_count(pool)),
         rows_of<float>(pool.actions, first_row, 2),
         rows_of<float>(pool.rewards, first_row, 1),
         rows_of<unsigned char>(pool.terminals, first_row, 1),
@@ -134,10 +159,11 @@ void initialize_worker_rows(const EnvPool &pool, int worker_idx) {
     const size_t rows = static_cast<size_t>(pool.agents_per_worker);
     const size_t first_row = static_cast<size_t>(worker_idx) * rows;
     SimAgentBuffers buffers = worker_buffers(pool, worker_idx);
-    std::memset(buffers.observations, 0, rows * row_float_count(pool) * sizeof(float));
     if (pool.pool_config.observations_float16) {
         std::memset(rows_of<uint16_t>(pool.observations_float16, first_row, row_float_count(pool)), 0,
                     rows * row_float_count(pool) * sizeof(uint16_t));
+    } else {
+        std::memset(buffers.observations, 0, rows * row_float_count(pool) * sizeof(float));
     }
     std::memset(buffers.actions, 0, rows * 2 * sizeof(float));
     std::memset(buffers.rewards, 0, rows * sizeof(float));
@@ -146,34 +172,30 @@ void initialize_worker_rows(const EnvPool &pool, int worker_idx) {
     std::memset(buffers.masks, 1, rows);
 }
 
-// vector.py:259-260: the worker casts its float32 observations into the transport buffer after every command.
-void publish_float16_observations(const EnvPool &pool, int worker_idx) {
-    const size_t first_row = static_cast<size_t>(worker_idx) * static_cast<size_t>(pool.agents_per_worker);
-    const size_t count = static_cast<size_t>(pool.agents_per_worker) * row_float_count(pool);
-    convert_float32_to_float16(rows_of<float>(pool.observations_float32, first_row, row_float_count(pool)),
-                               rows_of<uint16_t>(pool.observations_float16, first_row, row_float_count(pool)), count);
-}
-
+// vector.py:259-260 casts the worker's float32 observations into the float16 transport buffer after every command.
+// Here the DriveWorker writes the halves itself while it resets or steps (drive_worker.hpp): the same values
+// without a float32 copy of the observations in main memory.
 void run_worker_command(const EnvPool &pool, WorkerSlot &slot, WorkerCommand command) {
     switch (command) {
     case WorkerCommand::create:
         slot.drive_worker = drive_worker_create(pool.env_config, pool.map_files, slot.creation_seed, slot.share,
-                                                worker_buffers(pool, slot.worker_idx));
+                                                worker_buffers(pool, slot.worker_idx),
+                                                worker_float16_observations(pool, slot.worker_idx),
+                                                pool.pool_config.reference_observations);
         return;  // vector.py sends no observations before the first reset
     case WorkerCommand::reset:
         drive_worker_reset(*slot.drive_worker, slot.reset_seed);
-        break;
+        return;
     case WorkerCommand::step:
         slot.log_emitted = drive_worker_step(*slot.drive_worker, &slot.log);
-        break;
+        return;
     case WorkerCommand::exit:
         return;
     }
-    if (pool.pool_config.observations_float16) publish_float16_observations(pool, slot.worker_idx);
 }
 
 void worker_main(const EnvPool *pool, WorkerSlot *slot) {
-    if (slot->cpu >= 0) set_current_thread_affinity(std::span<const int>(&slot->cpu, 1));
+    if (!slot->allowed_cpus.empty()) set_current_thread_affinity(slot->allowed_cpus);
     slot->affinity = current_thread_affinity();
     initialize_worker_rows(*pool, slot->worker_idx);
     uint32_t seen_sequence = 0;
@@ -256,7 +278,9 @@ void start_workers(EnvPool *pool) {
         auto slot = std::make_unique<WorkerSlot>();
         slot->worker_idx = worker_idx;
         slot->creation_seed = worker_seeds[static_cast<size_t>(worker_idx)];
-        if (!pool->pinning.worker_cpus.empty()) slot->cpu = pool->pinning.worker_cpus[static_cast<size_t>(worker_idx)];
+        if (!pool->pinning.worker_affinities.empty()) {
+            slot->allowed_cpus = pool->pinning.worker_affinities[static_cast<size_t>(worker_idx)];
+        }
         if (!pool->worker_shares.empty()) slot->share = pool->worker_shares[static_cast<size_t>(worker_idx)];
         pool->slots.push_back(std::move(slot));
     }
@@ -296,18 +320,30 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
         pool->batch_agent_count = pool_config.workers_per_batch * env_config.num_agents;
         const size_t agents = static_cast<size_t>(pool->agent_count);
         const size_t observation_values = agents * row_float_count(*pool);
-        pool->observations_float32 = page_buffer_allocate(observation_values * sizeof(float));
         if (pool_config.observations_float16) {
             pool->observations_float16 = page_buffer_allocate(observation_values * sizeof(uint16_t));
+        } else {
+            pool->observations_float32 = page_buffer_allocate(observation_values * sizeof(float));
         }
         pool->actions = page_buffer_allocate(agents * 2 * sizeof(float));
         pool->rewards = page_buffer_allocate(agents * sizeof(float));
         pool->terminals = page_buffer_allocate(agents);
         pool->truncations = page_buffer_allocate(agents);
         pool->masks = page_buffer_allocate(agents);
-        pool->batch_logs.resize(static_cast<size_t>(pool_config.workers_per_batch));
+        for (std::vector<SimLogValues> &logs : pool->batch_logs) {
+            logs.resize(static_cast<size_t>(pool_config.workers_per_batch));
+        }
+        pool->batch_states = std::vector<BatchState>(
+            static_cast<size_t>(pool_config.worker_count / pool_config.workers_per_batch));
+        for (BatchState &state : pool->batch_states) {
+            state.logs.resize(static_cast<size_t>(pool_config.workers_per_batch));
+        }
         if (pool_config.pin_workers) {
-            pool->pinning = plan_worker_pinning(read_cpu_cores(current_thread_affinity()), pool_config.worker_count);
+            pool->pinning =
+                plan_worker_pinning(read_cpu_cores(current_thread_affinity()), pool_config.worker_count,
+                                    pool_config.reserve_driver_core ? DriverCore::reserved : DriverCore::shared,
+                                    pool_config.workers_float_in_cache_domain ? WorkerAffinity::cache_domain
+                                                                              : WorkerAffinity::hardware_thread);
             pool->worker_shares = pool->pinning.worker_shares;
         }
         if (!pool_config.cache_domain_shares_override.empty()) {
@@ -322,78 +358,183 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
         teardown(pool);
         throw;
     }
-    pool->flag = EnvPool::Flag::reset;
     return pool;
 }
 
 void env_pool_async_reset(EnvPool *pool, std::optional<uint64_t> seed) {
     // Commands in flight finish first; their logs are dropped, as vector.py drops self.infos here.
     for (std::unique_ptr<WorkerSlot> &slot : pool->slots) wait_or_throw(*slot);
-    pool->flag = EnvPool::Flag::recv;
+    pool->reset_done = true;
     pool->next_batch_start = 0;
+    pool->held_batch_count = 0;
+    for (BatchState &state : pool->batch_states) state.received = false;
     std::vector<std::optional<uint64_t>> reset_seeds = spawn_child_seeds(seed, pool->pool_config.worker_count);
     for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
         post_command(*slot, WorkerCommand::reset, reset_seeds[static_cast<size_t>(slot->worker_idx)]);
     }
 }
 
-EnvBatch env_pool_recv(EnvPool *pool) {
-    SPC_CHECK(pool->flag == EnvPool::Flag::recv,
-              "env_pool_recv needs env_pool_async_reset first and an env_pool_send after every recv");
-    pool->flag = EnvPool::Flag::send;
-    const int workers_per_batch = pool->pool_config.workers_per_batch;
-    pool->batch_start = pool->next_batch_start;
-    pool->next_batch_start = (pool->batch_start + workers_per_batch) % pool->pool_config.worker_count;
-    int log_count = 0;
-    for (int worker_idx = pool->batch_start; worker_idx < pool->batch_start + workers_per_batch; ++worker_idx) {
-        WorkerSlot &slot = *pool->slots[static_cast<size_t>(worker_idx)];
-        wait_or_throw(slot);
-        if (slot.log_emitted) {
-            pool->batch_logs[static_cast<size_t>(log_count++)] = slot.log;
-            env_metric_sums_accumulate(pool->metric_sums, slot.log);
-        }
-    }
-    const size_t first_row = static_cast<size_t>(pool->batch_start) * static_cast<size_t>(pool->agents_per_worker);
-    const bool float16 = pool->pool_config.observations_float16;
+namespace {
+
+// Whether the protocol allows a recv now: after a reset, with at most one batch waiting for its actions, and that
+// batch must not be the one the recv would return (its workers have not been stepped since).
+bool recv_allowed(const EnvPool &pool) {
+    if (!pool.reset_done || pool.held_batch_count >= 2) return false;
+    const size_t next_batch = static_cast<size_t>(pool.next_batch_start / pool.pool_config.workers_per_batch);
+    if (pool.batch_states[next_batch].received) return false;  // held through the independent-batch interface
+    return pool.held_batch_count == 0 || pool.held_batch_start[0] != pool.next_batch_start;
+}
+
+// The views of the batch that starts at worker batch_start, with `logs` as its log array.
+EnvBatch batch_views(const EnvPool &pool, int batch_start, const SimLogValues *logs, int log_count) {
+    const size_t first_row = static_cast<size_t>(batch_start) * static_cast<size_t>(pool.agents_per_worker);
+    const bool float16 = pool.pool_config.observations_float16;
     return EnvBatch{
         .first_agent_row = static_cast<int>(first_row),
-        .agent_row_count = pool->batch_agent_count,
-        .observations_float16 = float16 ? rows_of<uint16_t>(pool->observations_float16, first_row, row_float_count(*pool))
+        .agent_row_count = pool.batch_agent_count,
+        .observations_float16 = float16 ? rows_of<uint16_t>(pool.observations_float16, first_row, row_float_count(pool))
                                         : nullptr,
-        .observations_float32 = float16 ? nullptr : rows_of<float>(pool->observations_float32, first_row, row_float_count(*pool)),
-        .rewards = rows_of<float>(pool->rewards, first_row, 1),
-        .terminals = rows_of<uint8_t>(pool->terminals, first_row, 1),
-        .truncations = rows_of<uint8_t>(pool->truncations, first_row, 1),
-        .masks = rows_of<uint8_t>(pool->masks, first_row, 1),
-        .logs = pool->batch_logs.data(),
+        .observations_float32 = float16 ? nullptr : rows_of<float>(pool.observations_float32, first_row, row_float_count(pool)),
+        .rewards = rows_of<float>(pool.rewards, first_row, 1),
+        .terminals = rows_of<uint8_t>(pool.terminals, first_row, 1),
+        .truncations = rows_of<uint8_t>(pool.truncations, first_row, 1),
+        .masks = rows_of<uint8_t>(pool.masks, first_row, 1),
+        .logs = logs,
         .log_count = log_count,
     };
 }
 
-void env_pool_send(EnvPool *pool, const float *actions) {
-    SPC_CHECK(pool->flag == EnvPool::Flag::send, "env_pool_send needs an env_pool_recv first");
-    const size_t action_count = static_cast<size_t>(pool->batch_agent_count) * 2;
-    if (!pool->actions_checked) {
-        // vector.py send_precheck: the first actions must lie in the Box(-1, 1) action space
-        pool->actions_checked = true;
-        for (size_t action_idx = 0; action_idx < action_count; ++action_idx) {
-            SPC_CHECK(actions[action_idx] >= -1.0f && actions[action_idx] <= 1.0f,
-                      "actions do not match the action space [-1, 1]: actions[{}] = {}", action_idx,
-                      actions[action_idx]);
+// vector.py send_precheck: the first actions must lie in the Box(-1, 1) action space.
+void check_first_actions(const float *actions, size_t action_count) {
+    for (size_t action_idx = 0; action_idx < action_count; ++action_idx) {
+        SPC_CHECK(actions[action_idx] >= -1.0f && actions[action_idx] <= 1.0f,
+                  "actions do not match the action space [-1, 1]: actions[{}] = {}", action_idx, actions[action_idx]);
+    }
+}
+
+// Copies the actions into the rows of the batch that starts at worker batch_start and steps its workers.
+void step_batch(EnvPool &pool, int batch_start, const float *actions) {
+    const size_t action_count = static_cast<size_t>(pool.batch_agent_count) * 2;
+    const size_t first_row = static_cast<size_t>(batch_start) * static_cast<size_t>(pool.agents_per_worker);
+    std::memcpy(rows_of<float>(pool.actions, first_row, 2), actions, action_count * sizeof(float));
+    const int workers_per_batch = pool.pool_config.workers_per_batch;
+    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
+        post_command(*pool.slots[static_cast<size_t>(worker_idx)], WorkerCommand::step, std::nullopt);
+    }
+}
+
+bool workers_done(const EnvPool &pool, int batch_start) {
+    const int workers_per_batch = pool.pool_config.workers_per_batch;
+    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
+        const WorkerSlot &slot = *pool.slots[static_cast<size_t>(worker_idx)];
+        if (slot.pending && slot.done_sequence.load(std::memory_order_acquire) != slot.posted_sequence) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool env_pool_next_batch_ready(const EnvPool *pool) {
+    return recv_allowed(*pool) && workers_done(*pool, pool->next_batch_start);
+}
+
+EnvBatch env_pool_recv(EnvPool *pool) {
+    SPC_CHECK(pool->reset_done, "env_pool_recv needs env_pool_async_reset first");
+    SPC_CHECK(recv_allowed(*pool),
+              "env_pool_recv: the batch of workers {}.. still waits for its actions (env_pool_send); at most two "
+              "different batches can be held",
+              pool->held_batch_start[0]);
+    const int workers_per_batch = pool->pool_config.workers_per_batch;
+    const int batch_start = pool->next_batch_start;
+    pool->held_batch_start[static_cast<size_t>(pool->held_batch_count++)] = batch_start;
+    pool->next_batch_start = (batch_start + workers_per_batch) % pool->pool_config.worker_count;
+    std::vector<SimLogValues> &batch_logs = pool->batch_logs[static_cast<size_t>(pool->next_log_array)];
+    pool->next_log_array = 1 - pool->next_log_array;
+    int log_count = 0;
+    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
+        WorkerSlot &slot = *pool->slots[static_cast<size_t>(worker_idx)];
+        wait_or_throw(slot);
+        if (slot.log_emitted) {
+            batch_logs[static_cast<size_t>(log_count++)] = slot.log;
+            env_metric_sums_accumulate(pool->metric_sums, slot.log);
         }
     }
-    pool->flag = EnvPool::Flag::recv;
-    const size_t first_row = static_cast<size_t>(pool->batch_start) * static_cast<size_t>(pool->agents_per_worker);
-    std::memcpy(rows_of<float>(pool->actions, first_row, 2), actions, action_count * sizeof(float));
-    const int workers_per_batch = pool->pool_config.workers_per_batch;
-    for (int worker_idx = pool->batch_start; worker_idx < pool->batch_start + workers_per_batch; ++worker_idx) {
-        post_command(*pool->slots[static_cast<size_t>(worker_idx)], WorkerCommand::step, std::nullopt);
+    return batch_views(*pool, batch_start, batch_logs.data(), log_count);
+}
+
+void env_pool_send(EnvPool *pool, const float *actions) {
+    SPC_CHECK(pool->held_batch_count >= 1, "env_pool_send needs an env_pool_recv first");
+    if (!pool->actions_checked) {
+        pool->actions_checked = true;
+        check_first_actions(actions, static_cast<size_t>(pool->batch_agent_count) * 2);
     }
+    // the actions belong to the batch received first
+    const int batch_start = pool->held_batch_start[0];
+    pool->held_batch_start[0] = pool->held_batch_start[1];
+    pool->held_batch_count -= 1;
+    step_batch(*pool, batch_start, actions);
+}
+
+// ---- independent batches
+
+int env_pool_batch_count(const EnvPool *pool) {
+    return static_cast<int>(pool->batch_states.size());
+}
+
+bool env_pool_batch_ready(const EnvPool *pool, int batch_index) {
+    SPC_CHECK(batch_index >= 0 && batch_index < env_pool_batch_count(pool), "batch {} of {}", batch_index,
+              env_pool_batch_count(pool));
+    const BatchState &state = pool->batch_states[static_cast<size_t>(batch_index)];
+    return pool->reset_done && !state.received && workers_done(*pool, batch_index * pool->pool_config.workers_per_batch);
+}
+
+EnvBatch env_pool_recv_batch(EnvPool *pool, int batch_index) {
+    SPC_CHECK(pool->reset_done, "env_pool_recv_batch needs env_pool_async_reset first");
+    SPC_CHECK(batch_index >= 0 && batch_index < env_pool_batch_count(pool), "batch {} of {}", batch_index,
+              env_pool_batch_count(pool));
+    BatchState &state = pool->batch_states[static_cast<size_t>(batch_index)];
+    const int workers_per_batch = pool->pool_config.workers_per_batch;
+    const int batch_start = batch_index * workers_per_batch;
+    SPC_CHECK(!state.received, "env_pool_recv_batch: batch {} still waits for its actions", batch_index);
+    for (int held = 0; held < pool->held_batch_count; ++held) {
+        SPC_CHECK(pool->held_batch_start[static_cast<size_t>(held)] != batch_start,
+                  "env_pool_recv_batch: batch {} is held through env_pool_recv", batch_index);
+    }
+    int log_count = 0;
+    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
+        WorkerSlot &slot = *pool->slots[static_cast<size_t>(worker_idx)];
+        wait_or_throw(slot);
+        if (slot.log_emitted) {
+            state.logs[static_cast<size_t>(log_count++)] = slot.log;
+            env_metric_sums_accumulate(state.metric_sums, slot.log);
+        }
+    }
+    state.received = true;
+    return batch_views(*pool, batch_start, state.logs.data(), log_count);
+}
+
+void env_pool_send_batch(EnvPool *pool, int batch_index, const float *actions) {
+    SPC_CHECK(batch_index >= 0 && batch_index < env_pool_batch_count(pool), "batch {} of {}", batch_index,
+              env_pool_batch_count(pool));
+    BatchState &state = pool->batch_states[static_cast<size_t>(batch_index)];
+    SPC_CHECK(state.received, "env_pool_send_batch: batch {} was not received", batch_index);
+    if (!state.actions_checked) {
+        state.actions_checked = true;
+        check_first_actions(actions, static_cast<size_t>(pool->batch_agent_count) * 2);
+    }
+    state.received = false;
+    step_batch(*pool, batch_index * pool->pool_config.workers_per_batch, actions);
 }
 
 void env_pool_drain_metrics(EnvPool *pool, EnvMetricSums *sums) {
     env_metric_sums_merge(*sums, pool->metric_sums);
     env_metric_sums_clear(pool->metric_sums);
+    // logs received through the independent-batch interface: batch after batch, so the sums do not depend on the
+    // order in which the batches happened to be served
+    for (BatchState &state : pool->batch_states) {
+        env_metric_sums_merge(*sums, state.metric_sums);
+        env_metric_sums_clear(state.metric_sums);
+    }
 }
 
 void env_pool_destroy(EnvPool *pool) {

@@ -39,10 +39,13 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
     RowDistribution distribution;
     row_distribution(logits, step.action_count, distribution);
 
+    const uint32_t agent_row = (uint32_t) (step.first_agent_row + row);
+    const uint64_t rollout_step = step.rollout_step;
+
     // inverse-CDF sampling; a NaN probability counts as 1e-8, as torch.nan_to_num does in sample_logits
-    PhiloxOutput random = philox4x32((uint32_t) step.seed, (uint32_t) (step.seed >> 32),
-                                     (uint32_t) (step.first_agent_row + row), (uint32_t) step.rollout_step,
-                                     (uint32_t) (step.rollout_step >> 32), PHILOX_STREAM_ACTION_SAMPLING);
+    PhiloxOutput random = philox4x32((uint32_t) step.seed, (uint32_t) (step.seed >> 32), agent_row,
+                                     (uint32_t) rollout_step, (uint32_t) (rollout_step >> 32),
+                                     PHILOX_STREAM_ACTION_SAMPLING);
     float total = 0.0f;
     for (int action = 0; action < step.action_count; action++) {
         float probability = distribution.probabilities[action];
@@ -233,7 +236,7 @@ __global__ void value_loss_kernel(SpcValueLoss loss) {
 
 extern "C" {
 
-int64_t spc_reduce_partial_count(int64_t n) { return (n + THREADS - 1) / THREADS; }
+int64_t spc_reduce_partial_count(int64_t n) { return reduce_partial_entry_count(n); }
 
 int spc_rollout_step(spc_stream_t stream, const SpcRolloutStep *step) {
     if (step->row_count <= 0 || step->action_count < 1 || step->action_count > MAX_ACTION_COUNT) {
@@ -258,7 +261,7 @@ int spc_valid_statistics(spc_stream_t stream, const float *advantages, const flo
     valid_statistics_kernel<<<grid_for(n), THREADS, 0, stream>>>(advantages, values, masks, n, partial_scratch);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
-    return (int) launch_reduce_partials(stream, partial_scratch, spc_reduce_partial_count(n), 5, sums_out, false);
+    return (int) launch_reduce_partials(stream, partial_scratch, grid_for(n), 5, sums_out, false);
 }
 
 int spc_indexed_sum(spc_stream_t stream, const float *values, const int32_t *row_index, int64_t row_count,
@@ -267,7 +270,7 @@ int spc_indexed_sum(spc_stream_t stream, const float *values, const int32_t *row
     indexed_sum_kernel<<<grid_for(row_count), THREADS, 0, stream>>>(values, row_index, row_count, partial_scratch);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
-    return (int) launch_reduce_partials(stream, partial_scratch, spc_reduce_partial_count(row_count), 1, sum_out, false);
+    return (int) launch_reduce_partials(stream, partial_scratch, grid_for(row_count), 1, sum_out, false);
 }
 
 int spc_indexed_squared_deviation(spc_stream_t stream, const float *values, const int32_t *row_index,
@@ -278,7 +281,7 @@ int spc_indexed_squared_deviation(spc_stream_t stream, const float *values, cons
                                                                                   total_count, partial_scratch);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
-    return (int) launch_reduce_partials(stream, partial_scratch, spc_reduce_partial_count(row_count), 1, sum_out, false);
+    return (int) launch_reduce_partials(stream, partial_scratch, grid_for(row_count), 1, sum_out, false);
 }
 
 int spc_finish_advantage_stats(spc_stream_t stream, const double *sum_in, const double *squared_deviation_in,
@@ -294,7 +297,7 @@ int spc_ppo_policy_loss(spc_stream_t stream, const SpcPolicyLoss *loss) {
     policy_loss_kernel<<<grid_for(loss->row_count), THREADS, 0, stream>>>(*loss);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
-    return (int) launch_reduce_partials(stream, loss->partial_scratch, spc_reduce_partial_count(loss->row_count), 4,
+    return (int) launch_reduce_partials(stream, loss->partial_scratch, grid_for(loss->row_count), 4,
                                loss->stat_sums, true);
 }
 
@@ -303,7 +306,7 @@ int spc_ppo_value_loss(spc_stream_t stream, const SpcValueLoss *loss) {
     value_loss_kernel<<<grid_for(loss->row_count), THREADS, 0, stream>>>(*loss);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
-    return (int) launch_reduce_partials(stream, loss->partial_scratch, spc_reduce_partial_count(loss->row_count), 1,
+    return (int) launch_reduce_partials(stream, loss->partial_scratch, grid_for(loss->row_count), 1,
                                loss->stat_sums, true);
 }
 

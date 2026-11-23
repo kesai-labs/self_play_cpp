@@ -32,6 +32,11 @@ struct PpoSettings {
     double adam_beta2 = 0.999;
     double adam_eps = 1e-8;
     double adam_weight_decay = 0.01;
+    // Several ranks: start the all-reduce of the actor's gradients as soon as they are complete, so that it runs
+    // while the critic's passes compute (runtime.overlap_gradient_allreduce). Off: one all-reduce of all
+    // gradients in the optimizer step. The sums are the same; with NCCL their last bits may depend on how the
+    // buffer is split into reductions.
+    bool overlap_gradient_allreduce = true;
 };
 
 // The rollout arrays the update reads, on the device, indexed by transition (time-major, see gpu_api.h).
@@ -58,6 +63,9 @@ struct UpdateWorkspace {
     float *first_moment = nullptr;        // device f32 [param count]: AdamW state
     float *second_moment = nullptr;
     int64_t optimizer_step_count = 0;     // AdamW's t
+    // Leading elements of policy.grads whose all-reduce over the ranks has been started for the pending optimizer
+    // step (comm_allreduce_sum_device_f32_start): 0, or the end of the actor's parameters.
+    int64_t grads_reduce_started_count = 0;
 };
 
 // largest_reduction_count: the largest element count a reduction over this workspace's scratch will see (the
@@ -70,9 +78,12 @@ void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, co
 //   row_index     device [row_count]: the minibatch's transition indices
 //   ent_coef      entropy coefficient in effect (the caller applies the annealing)
 //   grad_weight   weight of this minibatch inside its gradient-accumulation group: rows / group rows (1 if alone)
+//   completes_optimizer_step   this is the last minibatch before ppo_optimizer_step: the actor's gradients are
+//                 final after its last backward pass, and with several ranks their all-reduce may start there
 void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, UpdateWorkspace &workspace,
                               const RolloutView &rollout, const int32_t *row_index, int64_t row_count,
-                              const PpoSettings &settings, float ent_coef, float grad_weight);
+                              const PpoSettings &settings, float ent_coef, float grad_weight,
+                              bool completes_optimizer_step = false);
 
 // Averages the gradients over the ranks, clips them (actor and critic separately, or together), applies one AdamW
 // step with the given learning rate, refreshes the policy's working weights and zeroes policy.grads.

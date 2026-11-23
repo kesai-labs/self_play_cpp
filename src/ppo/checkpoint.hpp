@@ -10,6 +10,14 @@
 // Port of PPOTrainer.save_checkpoint / load_training_state / close (PufferDrive/opengigaflow/rl.py:310-324,
 // 750-811). Random number state needs no saving: every draw is a function of (seed, epoch, step, row).
 // All files are written atomically (temporary file, then rename).
+//
+// Both file kinds record the network design in their metadata (design.trunk_activation, design.encoder_norm:
+// ParamLayout::design), and loading refuses a file whose recorded design differs from the layout's: a ReLU trunk
+// and a GELU trunk have the same tensors, so nothing else would notice. Files without these keys (older runs, the
+// reference's converted checkpoints) load as before. A model file and a trainer state must also hold exactly the
+// layout's tensors (a trainer state three times: parameters and both moments), which catches a LayerNorm file
+// without a recorded design given to an RMSNorm layout (its norm biases would otherwise be ignored). What cannot be
+// caught is a file without a recorded design whose trunk activation differs from the configuration's.
 #pragma once
 
 #include "policy/policy.hpp"

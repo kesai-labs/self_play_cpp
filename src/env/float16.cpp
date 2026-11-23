@@ -1,5 +1,6 @@
 #include "env/float16.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <immintrin.h>
 
@@ -17,6 +18,30 @@ void convert_float32_to_float16(const float *source, uint16_t *destination, size
         __m512 values = _mm512_maskz_loadu_ps(mask, source + index);
         _mm256_mask_storeu_epi16(destination + index, mask, _mm512_cvtps_ph(values, kRounding));
     }
+}
+
+void convert_float32_to_float16_streaming(const float *source, uint16_t *destination, size_t count) {
+    constexpr int kRounding = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+    // values up to the first 32-byte boundary of the destination: ordinary masked store
+    const size_t misaligned_bytes = reinterpret_cast<uintptr_t>(destination) & 31u;
+    size_t index = 0;
+    if (misaligned_bytes != 0) {
+        const size_t head = std::min(count, (32 - misaligned_bytes) / sizeof(uint16_t));
+        __mmask16 mask = static_cast<__mmask16>((1u << head) - 1u);
+        __m512 values = _mm512_maskz_loadu_ps(mask, source);
+        _mm256_mask_storeu_epi16(destination, mask, _mm512_cvtps_ph(values, kRounding));
+        index = head;
+    }
+    for (; index + 16 <= count; index += 16) {
+        __m512 values = _mm512_loadu_ps(source + index);
+        _mm256_stream_si256(reinterpret_cast<__m256i *>(destination + index), _mm512_cvtps_ph(values, kRounding));
+    }
+    if (index < count) {
+        __mmask16 mask = static_cast<__mmask16>((1u << (count - index)) - 1u);
+        __m512 values = _mm512_maskz_loadu_ps(mask, source + index);
+        _mm256_mask_storeu_epi16(destination + index, mask, _mm512_cvtps_ph(values, kRounding));
+    }
+    _mm_sfence();
 }
 
 uint16_t float16_bits_reference(float value) {

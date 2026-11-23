@@ -13,8 +13,12 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_DIR
 readonly TOOLCHAIN_DIR="$REPO_DIR/toolchain"
 readonly DOWNLOAD_DIR="$TOOLCHAIN_DIR/downloads"
-# /tmp is a RAM-backed tmpfs on the dev PC: installers must unpack onto disk, or they eat memory.
-readonly SCRATCH_DIR="$TOOLCHAIN_DIR/tmp"
+# Where the installers unpack and build (the CUDA payload, the GCC source and build trees: about 20 GB at the
+# peak, deleted afterwards). Default: inside toolchain/, because /tmp is a RAM-backed tmpfs on the dev PC and
+# unpacking there eats memory. On a machine with plenty of RAM and a slow shared file system (the cluster: 1 TB RAM,
+# CephFS), SPC_TOOLCHAIN_WORK_DIR=/tmp/<name> makes the GCC build several times faster.
+readonly WORK_DIR="${SPC_TOOLCHAIN_WORK_DIR:-$TOOLCHAIN_DIR}"
+readonly SCRATCH_DIR="$WORK_DIR/tmp"
 readonly PATCH_DIR="$REPO_DIR/tools/patches"
 readonly INSTALL_MARKER=".installed-by-setup_toolchain"
 
@@ -160,10 +164,10 @@ install_cuda() {
 install_gcc() {
     is_installed "$GCC_DIR" && return 0
     fetch "$GCC_URL" "$GCC_ARCHIVE" sha512 "$GCC_SHA512"
-    local source_dir="$TOOLCHAIN_DIR/src/gcc-$GCC_VERSION"
-    local build_dir="$TOOLCHAIN_DIR/build/gcc-$GCC_VERSION"
+    local source_dir="$WORK_DIR/src/gcc-$GCC_VERSION"
+    local build_dir="$WORK_DIR/build/gcc-$GCC_VERSION"
     if [[ ! -d "$source_dir" ]]; then
-        local unpack_dir="$TOOLCHAIN_DIR/src/unpack-gcc-$GCC_VERSION"
+        local unpack_dir="$WORK_DIR/src/unpack-gcc-$GCC_VERSION"
         rm -rf -- "$unpack_dir"
         mkdir -p "$unpack_dir"
         tar -xJf "$DOWNLOAD_DIR/$GCC_ARCHIVE" -C "$unpack_dir"

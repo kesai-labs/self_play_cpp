@@ -1,18 +1,23 @@
 # The MPI + NCCL backend of comm.hpp (included from CMakeLists.txt when SPC_ENABLE_MPI is on).
 #
 # MPI is used through its C API only (the system OpenMPI is built with GCC 15; no C++ type crosses that boundary).
-# NCCL is searched in this order: SPC_NCCL_INCLUDE_DIR / SPC_NCCL_LIBRARY when set, the system paths (the cluster
-# has /usr/include/nccl.h and libnccl.so), then the copy inside the reference checkout's Python venv (the dev PC).
+# NCCL is searched in this order: SPC_NCCL_INCLUDE_DIR / SPC_NCCL_LIBRARY when both are set, the system paths (the
+# cluster has /usr/include/nccl.h and libnccl.so), then the copy inside the reference checkout's Python venv (the
+# dev PC).
 find_package(MPI COMPONENTS C)
 set(SPC_NCCL_INCLUDE_DIR "" CACHE PATH "Directory that contains nccl.h")
 set(SPC_NCCL_LIBRARY "" CACHE FILEPATH "Path of libnccl.so")
-file(GLOB spc_reference_nccl_dirs "${SPC_REFERENCE_ROOT}/.venv/lib/python*/site-packages/nvidia/nccl")
-if(NOT SPC_NCCL_INCLUDE_DIR)
-    find_path(spc_nccl_include nccl.h HINTS ${spc_reference_nccl_dirs} PATH_SUFFIXES include)
+if(NOT SPC_NCCL_INCLUDE_DIR OR NOT SPC_NCCL_LIBRARY)
+    # the system installation first; the reference venv's copy only when the system has none
+    find_path(spc_nccl_include nccl.h)
+    find_library(spc_nccl_library NAMES nccl)
+    if(NOT spc_nccl_include OR NOT spc_nccl_library)
+        file(GLOB spc_reference_nccl_dirs "${SPC_REFERENCE_ROOT}/.venv/lib/python*/site-packages/nvidia/nccl")
+        find_path(spc_nccl_include nccl.h HINTS ${spc_reference_nccl_dirs} PATH_SUFFIXES include NO_DEFAULT_PATH)
+        find_library(spc_nccl_library NAMES nccl libnccl.so.2 HINTS ${spc_reference_nccl_dirs} PATH_SUFFIXES lib
+                     NO_DEFAULT_PATH)
+    endif()
     set(SPC_NCCL_INCLUDE_DIR "${spc_nccl_include}" CACHE PATH "Directory that contains nccl.h" FORCE)
-endif()
-if(NOT SPC_NCCL_LIBRARY)
-    find_library(spc_nccl_library NAMES nccl libnccl.so.2 HINTS ${spc_reference_nccl_dirs} PATH_SUFFIXES lib)
     set(SPC_NCCL_LIBRARY "${spc_nccl_library}" CACHE FILEPATH "Path of libnccl.so" FORCE)
 endif()
 

@@ -1,0 +1,399 @@
+"""scripts/kesai: what the site scripts of this project enforce before a generic job (scripts/slurm) starts.
+
+The rule they serve (CLAUDE.md, eval/README.md "On the cluster"): everything an evaluation writes stays in the
+project folder, and what it uses outside of that folder is only read. The tests run the real site scripts in a
+stand-in checkout whose generic jobs only report the settings that reached them.
+
+On the cluster the project folder is fixed by scripts/kesai/cluster_env.sh and cannot be set, so the stand-in
+checkout is made inside it there (under the repository's build folder) and "outside" is the test's temporary
+folder; elsewhere both are in the temporary folder and PROJECT_ROOT names the stand-in project.
+"""
+
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+
+EVAL_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = EVAL_ROOT.parent
+REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # as cluster_env.sh decides it
+REPORTED_SETTINGS = (
+    "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES "
+    "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME"
+)
+GENERIC_JOB_STAND_IN = f"""#!/bin/bash
+echo "REACHED $(basename "$0")"
+for name in {REPORTED_SETTINGS}; do echo "SETTING $name=${{!name-<unset>}}"; done
+"""
+# settings of the shell that runs the tests must not reach the scripts
+NOT_INHERITED = set(REPORTED_SETTINGS.split()) | {"PD", "VENV", "SLURM_SUBMIT_DIR", "COMPLETE_RUN", "CKPT", "SBATCH"}
+NOT_INHERITED |= {"CARLA_CACHE_SOURCE", "AFTER_JOB", "EVALUATIONS"}
+NOT_INHERITED -= {"HOME", "PYTHONDONTWRITEBYTECODE"}
+SITE_SCRIPTS_WITH_A_RUN = (
+    "2_eval_selfplay.sh",
+    "3_eval_nuplan_reactive.sh",
+    "4_eval_nuplan_nonreactive.sh",
+    "5_eval_longest6_v1.sh",
+    "6_eval_longest6_v2.sh",
+)
+
+
+@pytest.fixture
+def site(tmp_path):
+    """root: the stand-in checkout; inside: a folder of the project folder for runs; outside: a folder that is not
+    in the project folder; project_root_setting: PROJECT_ROOT for the scripts, or None where it is fixed."""
+    tmp_path = tmp_path.resolve()
+    if ON_KESAI:
+        base = REPO_ROOT / "build" / "eval_tests_cache"
+        base.mkdir(parents=True, exist_ok=True)
+        project_part = Path(tempfile.mkdtemp(prefix="site_scripts_", dir=base)).resolve()
+        project_root_setting = None
+    else:
+        project_part = tmp_path / "project"
+        project_root_setting = project_part
+    root = project_part / "checkout" / "eval"
+    shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
+    (root / "setup.py").write_text("")
+    for generic_job in (root / "scripts" / "slurm").glob("eval_*.sh"):
+        generic_job.write_text(GENERIC_JOB_STAND_IN)
+    inside = project_part / "runs"
+    inside.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    yield {"root": root, "inside": inside, "outside": outside, "project_root_setting": project_root_setting}
+    if ON_KESAI:
+        shutil.rmtree(project_part)
+
+
+def site_environment(site, settings):
+    environment = {key: value for key, value in os.environ.items() if key not in NOT_INHERITED}
+    environment["VENV"] = sys.prefix
+    # no CARLA cache to copy unless a test names one (the real home may hold one of 31 MB)
+    environment["CARLA_CACHE_SOURCE"] = str(site["outside"] / "no_carla_cache")
+    if site["project_root_setting"] is not None:
+        environment["PROJECT_ROOT"] = str(site["project_root_setting"])
+    environment.update({name: str(value) for name, value in settings.items()})
+    return environment
+
+
+def run_site_script(site, script, **settings):
+    return subprocess.run(
+        ["bash", f"scripts/kesai/{script}"],
+        cwd=site["root"],
+        env=site_environment(site, settings),
+        capture_output=True,
+        text=True,
+    )
+
+
+def reported(result):
+    """The settings that reached the generic job."""
+    assert result.returncode == 0 and "REACHED" in result.stdout, result.stdout + result.stderr
+    lines = [line[len("SETTING ") :] for line in result.stdout.splitlines() if line.startswith("SETTING ")]
+    return dict(line.split("=", 1) for line in lines)
+
+
+def make_run(parent, name="a_run"):
+    run_dir = parent / name
+    run_dir.mkdir(parents=True)
+    return run_dir
+
+
+def own_city_bins(site):
+    """City bins that lie in the project folder already, so that a nuPlan script has nothing to copy (without this
+    setting it would look for the cluster's shared bins)."""
+    bins = site["inside"] / "own_bins"
+    bins.mkdir(exist_ok=True)
+    (bins / "nuplan__a.bin").write_bytes(b"A")
+    return {"CITY_BIN_DIR": bins}
+
+
+def assert_refused(result, message):
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert message in result.stderr, result.stdout + result.stderr
+    assert "REACHED" not in result.stdout
+
+
+@pytest.mark.parametrize("script", SITE_SCRIPTS_WITH_A_RUN)
+def test_a_run_inside_the_project_folder_reaches_the_job(site, script):
+    run_dir = make_run(site["inside"])
+    # what the submitting shell could carry: none of it may decide where the job's home and the project folder are
+    carried = {"EXTERNAL_HOME": site["outside"], "HOME": site["outside"]}
+    settings = reported(run_site_script(site, script, RUN_DIR=run_dir, **carried, **own_city_bins(site)))
+    assert settings["RUN_DIR"] == str(run_dir)
+    assert settings["EXTERNAL_HOME"] == REAL_HOME
+    assert settings["HOME"] == str(site["root"] / "experiments" / "home")
+    assert Path(settings["HOME"]).is_dir()
+    assert settings["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert settings["GIT_CEILING_DIRECTORIES"] == REAL_HOME
+    if ON_KESAI:
+        assert settings["PROJECT_ROOT"] == f"{REAL_HOME}/self_play_cpp"
+    assert not any(site["outside"].iterdir())
+
+
+@pytest.mark.parametrize("script", SITE_SCRIPTS_WITH_A_RUN)
+def test_a_run_outside_the_project_folder_is_refused(site, script):
+    result = run_site_script(site, script, RUN_DIR=make_run(site["outside"]), **own_city_bins(site))
+    assert_refused(result, "is outside the project folder")
+
+
+def test_a_link_that_leads_out_of_the_project_folder_is_refused(site):
+    link = site["inside"] / "linked_run"
+    link.symlink_to(make_run(site["outside"]))
+    assert_refused(run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=link), "is outside the project folder")
+    # the same folder, named by a path that starts in the project folder
+    dotted = site["inside"] / os.path.relpath(site["outside"] / "a_run", site["inside"])
+    assert str(dotted).startswith(str(site["inside"])) and dotted.is_dir()
+    assert_refused(run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=dotted), "is outside the project folder")
+
+
+def test_a_run_must_be_named(site):
+    result = run_site_script(site, "2_eval_selfplay.sh")
+    assert result.returncode != 0 and "set RUN_DIR" in result.stderr
+
+
+@pytest.mark.skipif(ON_KESAI, reason="the project folder is fixed there")
+def test_a_checkout_outside_the_project_folder_is_refused(site):
+    result = run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=make_run(site["inside"]), PROJECT_ROOT=site["inside"])
+    assert_refused(result, "this checkout")
+
+
+@pytest.mark.parametrize("folder_name", ["../elsewhere", "eval/again", "/absolute", ".."])
+def test_the_results_folder_of_selfplay_is_a_plain_name(site, folder_name):
+    result = run_site_script(
+        site, "2_eval_selfplay.sh", RUN_DIR=make_run(site["inside"]), EVAL_OUTPUT_DIR_NAME=folder_name
+    )
+    assert_refused(result, "must be a folder name without a slash")
+
+
+def test_a_named_results_folder_of_selfplay_reaches_the_job(site):
+    result = run_site_script(
+        site, "2_eval_selfplay.sh", RUN_DIR=make_run(site["inside"]), EVAL_OUTPUT_DIR_NAME="eval_again"
+    )
+    assert reported(result)["EVAL_OUTPUT_DIR_NAME"] == "eval_again"
+
+
+@pytest.mark.parametrize("setting", ["COMPLETE_RUN", "CKPT"])
+def test_longest6_v1_checks_every_place_it_is_told_to_write_to(site, setting):
+    """COMPLETE_RUN is a results folder the job completes in place; next to CKPT it writes the .pt file."""
+    run_dir = make_run(site["inside"])
+    outside_path = site["outside"] / "elsewhere" / "final_model.pt"
+    result = run_site_script(site, "5_eval_longest6_v1.sh", RUN_DIR=run_dir, **{setting: outside_path})
+    assert_refused(result, f"{setting} {outside_path} is outside the project folder")
+    inside_path = run_dir / "models" / "model_000100.pt"
+    reported(run_site_script(site, "5_eval_longest6_v1.sh", RUN_DIR=run_dir, **{setting: inside_path}))
+
+
+@pytest.mark.parametrize(
+    "script, environment_name",
+    [("3_eval_nuplan_reactive.sh", "carl_nuplan"), ("4_eval_nuplan_nonreactive.sh", "carl_nuplan"), ("6_eval_longest6_v2.sh", "carl")],
+)
+def test_the_python_of_the_submitting_shell_is_not_used(site, script, environment_name):
+    settings = {"RUN_DIR": make_run(site["inside"]), "PY": "/somewhere/else/bin/python", **own_city_bins(site)}
+    result = run_site_script(site, script, **settings)
+    assert reported(result)["PY"] == f"{REAL_HOME}/miniconda3/envs/{environment_name}/bin/python"
+
+
+def test_the_nonreactive_script_is_the_reactive_one_with_the_other_challenge(site):
+    run_dir = make_run(site["inside"])
+    bins = own_city_bins(site)
+    reactive = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", RUN_DIR=run_dir, **bins))
+    nonreactive = reported(run_site_script(site, "4_eval_nuplan_nonreactive.sh", RUN_DIR=run_dir, **bins))
+    assert reactive.pop("CHALLENGES") == "<unset>"  # the generic job's default: the reactive challenge
+    assert nonreactive.pop("CHALLENGES") == "closed_loop_nonreactive_agents_opengigaflow"
+    assert reactive == nonreactive
+    assert reactive["CITY_BIN_DIR"] == str(bins["CITY_BIN_DIR"])  # bins of the project folder are used where they are
+    assert reactive["NUPLAN_EXP_ROOT"] == str(site["root"] / "experiments" / "nuplan_exp")
+
+
+def test_the_job_home_starts_with_the_carla_map_cache(site):
+    """CARLA's clients write the cache's files in place: the workers of a first job must not fill it side by side."""
+    run_dir = make_run(site["inside"])
+    source = site["outside"] / "carlaCache"
+    (source / "0.9.15" / "Carla" / "Maps" / "Nav").mkdir(parents=True)
+    (source / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town01.bin").write_bytes(b"navigation mesh")
+    source_time = 1_700_000_000_000_000_000
+    os.utime(source / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town01.bin", ns=(source_time, source_time))
+
+    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
+    job_home = Path(reported(result)["HOME"])
+    copied = job_home / "carlaCache" / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town01.bin"
+    assert copied.read_bytes() == b"navigation mesh" and copied.stat().st_mtime_ns == source_time
+    assert "CARLA map cache copied" in result.stdout
+    assert sorted(path.name for path in job_home.iterdir() if "carlaCache" in path.name) == ["carlaCache"]
+
+    # the job home's cache is the jobs' own from then on: a later job neither copies again nor overwrites it
+    copied.write_bytes(b"written by a client")
+    (source / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town02.bin").write_bytes(b"newer")
+    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
+    reported(result)
+    assert "CARLA map cache copied" not in result.stdout
+    assert copied.read_bytes() == b"written by a client" and not (copied.parent / "Town02.bin").exists()
+
+
+def test_a_job_home_without_a_carla_cache_to_copy_stays_as_it_is(site):
+    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=make_run(site["inside"]))
+    assert not (Path(reported(result)["HOME"]) / "carlaCache").exists()
+
+
+def test_alpasim_does_not_run(site):
+    result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=make_run(site["inside"]))
+    assert result.returncode == 1 and "not cleared" in result.stderr
+    assert result.stdout == ""
+    assert not (site["root"] / "experiments").exists()  # refused before anything was set up
+
+
+def test_nuplan_reads_the_city_bins_from_a_copy_inside_the_project(site):
+    """The planner writes a file next to a bin whose origin is not cached; the bins lie in shared data."""
+    run_dir = make_run(site["inside"])
+    source = site["outside"] / "city_bins"
+    source.mkdir()
+    (source / "nuplan__a.bin").write_bytes(b"A" * 100)
+    (source / "nuplan__a.origin.json").write_text('{"origin": [1.0, 2.0]}')
+    (source / "nuplan__b.bin").write_bytes(b"B" * 50)
+    (source / "failures.jsonl").write_text("")
+    bin_time = 1_700_000_000_123_456_789
+    os.utime(source / "nuplan__a.bin", ns=(bin_time, bin_time))
+    source_names = sorted(path.name for path in source.iterdir())
+
+    settings = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", RUN_DIR=run_dir, CITY_BIN_DIR=source))
+    copy = site["root"] / "experiments" / "nuplan_city_bins" / "city_bins"
+    assert settings["CITY_BIN_DIR"] == str(copy)
+    assert settings["EVAL_TAG"] == "_binscity_bins"  # named after the folder that was given, as before
+    assert sorted(path.name for path in copy.iterdir()) == ["nuplan__a.bin", "nuplan__a.origin.json", "nuplan__b.bin"]
+    for name in ("nuplan__a.bin", "nuplan__a.origin.json", "nuplan__b.bin"):
+        assert (copy / name).read_bytes() == (source / name).read_bytes()
+    # size and time are what the planner tells a regenerated bin by
+    assert (copy / "nuplan__a.bin").stat().st_mtime_ns == bin_time
+    assert sorted(path.name for path in source.iterdir()) == source_names  # nothing was written next to the bins
+
+    # the planner caches an origin in the copy; it stays while its bin stays
+    planner_origin = copy / "nuplan__b.origin.json"
+    planner_origin.write_text('{"origin": [3.0, 4.0], "source": "32-0"}')
+    unchanged_bin_inode = (copy / "nuplan__a.bin").stat().st_ino
+    reported(run_site_script(site, "3_eval_nuplan_reactive.sh", RUN_DIR=run_dir, CITY_BIN_DIR=source))
+    assert planner_origin.exists()
+    assert (copy / "nuplan__a.bin").stat().st_ino == unchanged_bin_inode  # not copied again
+
+    # a regenerated bin replaces its copy and the origin of the old one; a bin that is gone leaves the copy
+    (source / "nuplan__b.bin").write_bytes(b"C" * 50)
+    (source / "nuplan__a.bin").unlink()
+    (source / "nuplan__a.origin.json").unlink()
+    reported(run_site_script(site, "3_eval_nuplan_reactive.sh", RUN_DIR=run_dir, CITY_BIN_DIR=source))
+    assert sorted(path.name for path in copy.iterdir()) == ["nuplan__b.bin"]
+    assert (copy / "nuplan__b.bin").read_bytes() == b"C" * 50
+
+
+def test_a_bin_folder_without_bins_is_refused(site):
+    empty = site["outside"] / "no_bins"
+    empty.mkdir()
+    result = run_site_script(site, "3_eval_nuplan_reactive.sh", RUN_DIR=make_run(site["inside"]), CITY_BIN_DIR=empty)
+    assert_refused(result, "no city bins")
+
+
+# ---- scripts/kesai/submit_eval.sh
+
+
+def run_submit(site, working_directory, arguments, **settings):
+    """With a stand-in for sbatch that reports where and how it was called (never the real one: SBATCH names it)."""
+    stand_in = site["outside"] / "sbatch_stand_in.sh"
+    stand_in.write_text('#!/bin/bash\necho "SUBMITTED in $PWD: $*"\n')
+    stand_in.chmod(0o755)
+    environment = site_environment(site, {"SBATCH": stand_in, **settings})
+    command = ["bash", str(site["root"] / "scripts" / "kesai" / "submit_eval.sh"), *arguments]
+    return subprocess.run(command, cwd=working_directory, env=environment, capture_output=True, text=True)
+
+
+def test_the_submit_script_submits_from_the_checkout_root(site):
+    run_dir = make_run(site["inside"])
+    result = run_submit(site, site["outside"], ["2_eval_selfplay.sh", "-w", "some-node", "-p", "low"], RUN_DIR=run_dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == f"SUBMITTED in {site['root']}: -w some-node -p low scripts/kesai/2_eval_selfplay.sh"
+    assert (site["root"] / "experiments" / "logs").is_dir()  # the job's #SBATCH --output folder
+    assert [path.name for path in site["outside"].iterdir()] == ["sbatch_stand_in.sh"]  # nothing where it was called
+
+
+def test_the_submit_script_refuses_what_the_job_would_refuse_later(site):
+    run_dir = make_run(site["inside"])
+    relative = run_submit(site, site["inside"], ["2_eval_selfplay.sh"], RUN_DIR="a_run")
+    assert relative.returncode != 0 and "absolute path" in relative.stderr and "SUBMITTED" not in relative.stdout
+    missing = run_submit(site, site["outside"], ["2_eval_selfplay.sh"], RUN_DIR=site["inside"] / "no_such_run")
+    assert missing.returncode != 0 and "is not a directory" in missing.stderr and "SUBMITTED" not in missing.stdout
+    unknown = run_submit(site, site["outside"], ["9_eval_something.sh"], RUN_DIR=run_dir)
+    assert unknown.returncode != 0 and "no scripts/kesai/9_eval_something.sh" in unknown.stderr
+    assert "SUBMITTED" not in unknown.stdout
+    without_script = run_submit(site, site["outside"], [], RUN_DIR=run_dir)
+    assert without_script.returncode != 0 and "usage" in without_script.stderr
+
+
+# ---- scripts/kesai/submit_run_evals.sh
+
+
+def run_submit_run_evals(site, arguments, failing_call=0, **settings):
+    """With a stand-in for sbatch that hands out job ids 101, 102, ... like `sbatch --parsable` and records its
+    calls; its call number failing_call fails. -> (result, the calls' arguments)."""
+    stand_in = site["outside"] / "sbatch_stand_in.sh"
+    calls_path = site["outside"] / "sbatch_calls.txt"
+    calls_path.write_text("")
+    stand_in.write_text(
+        "#!/bin/bash\n"
+        f'echo "$*" >> "{calls_path}"\n'
+        f'call=$(wc -l < "{calls_path}")\n'
+        f'[ "$call" = "{failing_call}" ] && {{ echo "sbatch: error: stand-in failure" >&2; exit 1; }}\n'
+        'echo "$((100 + call));cluster"\n'
+    )
+    stand_in.chmod(0o755)
+    environment = site_environment(site, {"SBATCH": stand_in, **settings})
+    command = ["bash", str(site["root"] / "scripts" / "kesai" / "submit_run_evals.sh"), *arguments]
+    result = subprocess.run(command, cwd=site["outside"], env=environment, capture_output=True, text=True)
+    return result, calls_path.read_text().splitlines()
+
+
+def test_the_evaluations_of_a_run_are_queued_one_after_the_other(site):
+    run_dir = make_run(site["inside"])
+    result, calls = run_submit_run_evals(site, ["-w", "some-node"], RUN_DIR=run_dir, AFTER_JOB="77")
+    assert result.returncode == 0, result.stdout + result.stderr
+    # shortest first; no AlpaSim; the first one waits for the training, each further one for the one before it
+    assert calls == [
+        "--parsable --dependency=afterok:77 -w some-node scripts/kesai/3_eval_nuplan_reactive.sh",
+        "--parsable --dependency=afterany:101 -w some-node scripts/kesai/4_eval_nuplan_nonreactive.sh",
+        "--parsable --dependency=afterany:102 -w some-node scripts/kesai/6_eval_longest6_v2.sh",
+        "--parsable --dependency=afterany:103 -w some-node scripts/kesai/5_eval_longest6_v1.sh",
+        "--parsable --dependency=afterany:104 -w some-node scripts/kesai/2_eval_selfplay.sh",
+    ]
+    assert result.stdout.splitlines() == [
+        "3_eval_nuplan_reactive.sh: job 101, starts afterok:77",
+        "4_eval_nuplan_nonreactive.sh: job 102, starts afterany:101",
+        "6_eval_longest6_v2.sh: job 103, starts afterany:102",
+        "5_eval_longest6_v1.sh: job 104, starts afterany:103",
+        "2_eval_selfplay.sh: job 105, starts afterany:104",
+    ]
+
+
+def test_the_evaluations_of_a_finished_run_start_at_once(site):
+    run_dir = make_run(site["inside"])
+    chosen = "2_eval_selfplay.sh 3_eval_nuplan_reactive.sh"
+    result, calls = run_submit_run_evals(site, ["-w", "some-node", "-p", "low"], RUN_DIR=run_dir, EVALUATIONS=chosen)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [
+        "--parsable -w some-node -p low scripts/kesai/2_eval_selfplay.sh",
+        "--parsable --dependency=afterany:101 -w some-node -p low scripts/kesai/3_eval_nuplan_reactive.sh",
+    ]
+    assert result.stdout.splitlines()[0] == "2_eval_selfplay.sh: job 101"
+
+
+def test_a_failed_submission_ends_the_queueing(site):
+    run_dir = make_run(site["inside"])
+    result, calls = run_submit_run_evals(site, ["-w", "some-node"], failing_call=2, RUN_DIR=run_dir)
+    assert result.returncode != 0 and "submitting 4_eval_nuplan_nonreactive.sh failed" in result.stderr
+    assert len(calls) == 2  # nothing was submitted after the failure
+    assert result.stdout.splitlines() == ["3_eval_nuplan_reactive.sh: job 101"]
+    without_run, calls = run_submit_run_evals(site, ["-w", "some-node"])
+    assert without_run.returncode != 0 and calls == []

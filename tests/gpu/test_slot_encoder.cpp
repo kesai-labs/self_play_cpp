@@ -3,7 +3,8 @@
 //
 // The kernels accumulate on tensor cores, the reference sequentially in float32, so values are compared with a
 // tolerance (in bfloat16 steps for rounded outputs); the two kernel paths (with and without stored activations)
-// must agree bit for bit.
+// must agree bit for bit. The options of the second network design (RMSNorm, ReLU on the pooled output) run the
+// same problems; the pooled ReLU must change nothing but the sign-negative pooled values.
 #include "base/float_formats.hpp"
 #include "gpu/device.hpp"
 #include "gpu/reference/slot_encoder_reference.hpp"
@@ -11,7 +12,9 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <random>
+#include <string_view>
 
 namespace {
 
@@ -27,6 +30,13 @@ struct Problem {
     bool has_count_column;   // false: every slot is valid (ego / context style)
     bool gather;             // batch rows are a permuted subset of more physical rows
     uint32_t seed;
+    bool rms_norm = false;     // SPC_ENCODER_NORM_RMS
+    bool relu_pooled = false;  // SpcSlotEncoderWeights::relu_pooled
+    // Second-layer weights and pooled gradients with a mean of their own. The gradient that reaches the norm then
+    // has a large mean over a row's features instead of one that cancels to a few percent, and that mean is what
+    // the two norms treat differently: LayerNorm's backward formula subtracts it, RMSNorm's does not. A kernel with
+    // the other norm's formula is off by the size of the gradient itself on such a problem.
+    bool gradient_with_mean = false;
 };
 
 struct ProblemData {
@@ -120,6 +130,8 @@ ProblemData make_problem(const Problem &problem) {
     reference::SlotEncoderParams &params = data.params;
     params.width = width;
     params.feature_count = features;
+    params.rms_norm = problem.rms_norm;
+    params.relu_pooled = problem.relu_pooled;
     auto fill = [&](std::vector<float> &values, size_t count, float scale, float offset) {
         values.resize(count);
         for (float &value : values) value = offset + scale * normal(rng);
@@ -128,16 +140,17 @@ ProblemData make_problem(const Problem &problem) {
     fill(params.b1, width, 0.1f, 0.0f);
     fill(params.gamma, width, 0.2f, 1.0f);
     fill(params.beta, width, 0.2f, 0.0f);
-    fill(params.w2, (size_t) width * width, std::sqrt(2.0f / (float) width), 0.0f);
+    const float w2_scale = std::sqrt(2.0f / (float) width);
+    fill(params.w2, (size_t) width * width, w2_scale, problem.gradient_with_mean ? 0.5f * w2_scale : 0.0f);
     fill(params.b2, width, 0.1f, 0.0f);
 
     data.grad_pooled.resize((size_t) problem.row_count * width);
-    for (float &value : data.grad_pooled) value = round_to_bf16(0.01f * normal(rng));
+    const float grad_mean = problem.gradient_with_mean ? 1.0f : 0.0f;
+    for (float &value : data.grad_pooled) value = round_to_bf16(0.01f * (grad_mean + normal(rng)));
 
     data.obs_block = SpcObsBlock{
         .rows = nullptr,
         .row_index = nullptr,
-        .counts = nullptr,
         .row_stride = data.row_stride,
         .column_offset = COLUMNS_BEFORE_BLOCK,
         .slot_count = slots,
@@ -153,7 +166,11 @@ ProblemData make_problem(const Problem &problem) {
 // Everything one problem needs on the device.
 struct DeviceProblem {
     SpcSlotEncoderWeights weights{};
-    SpcObsBlock obs{};
+    SpcObsBlock obs{};       // where the block lies in the uploaded observation rows
+    SpcSlotInput input{};    // the block as spc_slot_encoder_prepare_input decoded it
+    uint16_t *x_by_block = nullptr;
+    uint16_t *x_by_row = nullptr;
+    int32_t *input_counts = nullptr;
     SpcSlotEncoderScratch scratch{};
     SpcSlotEncoderGrads grads{};
     uint16_t *pooled = nullptr;           // bf16 [rows][pooled_row_stride]
@@ -186,10 +203,12 @@ DeviceProblem upload_problem(gpu::Device &device, const ProblemData &data) {
     on_device.weights = SpcSlotEncoderWeights{
         .width = width,
         .feature_pad = layout.feature_pad,
+        .norm = params.rms_norm ? SPC_ENCODER_NORM_RMS : SPC_ENCODER_NORM_LAYER,
+        .relu_pooled = params.relu_pooled ? 1 : 0,
         .w1_padded = upload(layout.w1_padded, "w1_padded"),
         .b1 = upload(layout.b1, "b1"),
         .gamma = upload(params.gamma, "gamma"),
-        .beta = upload(params.beta, "beta"),
+        .beta = params.rms_norm ? nullptr : upload(params.beta, "beta"),  // an RMSNorm has no beta to read
         .w2 = upload(layout.w2, "w2"),
         .w2_chunked = upload(layout.w2_chunked, "w2_chunked"),
         .b2 = upload(layout.b2, "b2"),
@@ -197,6 +216,20 @@ DeviceProblem upload_problem(gpu::Device &device, const ProblemData &data) {
     on_device.obs = data.obs_block;
     on_device.obs.rows = upload(data.observations, "observations");
     on_device.obs.row_index = data.problem.gather ? upload(data.row_index, "row_index") : nullptr;
+    on_device.x_by_block = gpu::device_alloc<uint16_t>(
+        device, (size_t) spc_slot_input_block_rows(rows) * slots * layout.feature_pad, "x_by_block");
+    on_device.x_by_row = gpu::device_alloc<uint16_t>(device, (size_t) rows * slots * layout.feature_pad, "x_by_row");
+    if (data.obs_block.count_column >= 0) on_device.input_counts = gpu::device_alloc<int32_t>(device, rows, "input_counts");
+    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &on_device.obs, rows, layout.feature_pad,
+                                            on_device.x_by_block, on_device.x_by_row, on_device.input_counts));
+    on_device.input = SpcSlotInput{
+        .x_by_block = on_device.x_by_block,
+        .x_by_row = on_device.x_by_row,
+        .counts = on_device.input_counts,
+        .slot_count = slots,
+        .feature_count = params.feature_count,
+        .feature_pad = layout.feature_pad,
+    };
 
     on_device.pooled_row_stride = POOLED_COLUMNS_BEFORE + width + POOLED_COLUMNS_AFTER;
     on_device.pooled_column_offset = POOLED_COLUMNS_BEFORE;
@@ -206,14 +239,8 @@ DeviceProblem upload_problem(gpu::Device &device, const ProblemData &data) {
     on_device.normed = gpu::device_alloc<uint16_t>(device, (size_t) rows * slots * width, "normed");
     on_device.argmax = gpu::device_alloc<uint8_t>(device, (size_t) rows * width, "argmax");
 
-    std::vector<uint16_t> grad_pooled_wide(pooled_count, f32_to_bf16_bits(123.0f));  // poison outside the block
-    for (int row = 0; row < rows; ++row) {
-        for (int out = 0; out < width; ++out) {
-            grad_pooled_wide[(size_t) row * on_device.pooled_row_stride + POOLED_COLUMNS_BEFORE + out] =
-                f32_to_bf16_bits(data.grad_pooled[(size_t) row * width + out]);
-        }
-    }
-    on_device.grad_pooled = upload(grad_pooled_wide, "grad_pooled");
+    // the gradient is uploaded by run_problem, which masks it first when the pooled output goes through a ReLU
+    on_device.grad_pooled = gpu::device_alloc<uint16_t>(device, pooled_count, "grad_pooled");
 
     SpcSlotEncoderScratchSizes sizes = spc_slot_encoder_backward_scratch_sizes(rows, slots, device.sm_count);
     on_device.scratch = SpcSlotEncoderScratch{
@@ -273,9 +300,9 @@ void run_problem(const Problem &problem, const char *label) {
     DeviceProblem on_device = upload_problem(device, data);
     uint16_t *pooled_out = on_device.pooled + on_device.pooled_column_offset;
     uint16_t *pooled_no_store_out = on_device.pooled_no_store + on_device.pooled_column_offset;
-    SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &on_device.obs, rows, pooled_out,
+    SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &on_device.input, rows, pooled_out,
                                       on_device.pooled_row_stride, on_device.normed, on_device.argmax));
-    SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &on_device.obs, rows, pooled_no_store_out,
+    SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &on_device.input, rows, pooled_no_store_out,
                                       on_device.pooled_row_stride, nullptr, nullptr));
     size_t pooled_count = (size_t) rows * on_device.pooled_row_stride;
     std::vector<uint16_t> pooled_wide = gpu::device_download(device, on_device.pooled, pooled_count);
@@ -286,33 +313,130 @@ void run_problem(const Problem &problem, const char *label) {
     // the two kernel paths agree bit for bit, and neither writes outside its column block
     CHECK_ARRAY_EQ(pooled_wide, pooled_no_store_wide);
 
-    // The update's path: rows gathered into contiguous memory and counts taken from an extracted array give the
-    // same bits as following row_index and reading the count column inside the kernel.
+    // The ReLU on the pooled output changes only that output: every value that is negative without it is +0 with
+    // it, all others and the stored activations keep their bits.
+    if (problem.relu_pooled) {
+        SpcSlotEncoderWeights without_relu = on_device.weights;
+        without_relu.relu_pooled = 0;
+        uint16_t *pooled_plain = gpu::device_alloc<uint16_t>(device, pooled_count, "pooled_plain");
+        uint16_t *normed_plain = gpu::device_alloc<uint16_t>(device, (size_t) rows * slots * width, "normed_plain");
+        uint8_t *argmax_plain = gpu::device_alloc<uint8_t>(device, (size_t) rows * width, "argmax_plain");
+        SPC_CUDA(spc_slot_encoder_forward(device.stream, &without_relu, &on_device.input, rows,
+                                          pooled_plain + on_device.pooled_column_offset, on_device.pooled_row_stride,
+                                          normed_plain, argmax_plain));
+        std::vector<uint16_t> expected_relu = gpu::device_download(device, pooled_plain, pooled_count);
+        size_t negative = 0;
+        for (uint16_t &bits : expected_relu) {
+            if (bf16_bits_to_f32(bits) < 0.0f) {
+                bits = 0;
+                ++negative;
+            }
+        }
+        CHECK(negative > 0);  // the problem has something to cut
+        CHECK_ARRAY_EQ(pooled_wide, expected_relu);
+        CHECK_ARRAY_EQ(gpu::device_download(device, normed_plain, normed.size()), normed);
+        CHECK_ARRAY_EQ(gpu::device_download(device, argmax_plain, argmax.size()), argmax);
+
+        // The kernel can also write the ReLU mask of its output: the bytes of its own columns in a mask of the
+        // whole (wider) matrix, in the layout and by the rule of spc_relu_mask_bf16, and nothing else. Both kernel
+        // variants (with and without stored activations), which must still give the same pooled output.
+        const size_t mask_row_bytes = (size_t) spc_relu_mask_row_bits(on_device.pooled_row_stride) / 8;
+        const size_t mask_bytes = (size_t) rows * mask_row_bytes;
+        const size_t first_byte = (size_t) on_device.pooled_column_offset / 8, byte_count = (size_t) width / 8;
+        std::vector<uint8_t> expected_mask(mask_bytes, 0xA5);  // stale bytes: only the encoder's columns may change
+        for (int row = 0; row < rows; ++row) {
+            for (size_t byte = 0; byte < byte_count; ++byte) {
+                uint8_t bits = 0;
+                for (int bit = 0; bit < 8; ++bit) {
+                    const uint16_t value = pooled_wide[(size_t) row * on_device.pooled_row_stride +
+                                                       (size_t) on_device.pooled_column_offset + byte * 8 + (size_t) bit];
+                    if (!(bf16_bits_to_f32(value) <= 0.0f)) bits |= (uint8_t) (1u << bit);
+                }
+                expected_mask[(size_t) row * mask_row_bytes + first_byte + byte] = bits;
+            }
+        }
+        uint8_t *mask = gpu::device_alloc<uint8_t>(device, mask_bytes, "pooled_mask");
+        uint16_t *pooled_with_mask = gpu::device_alloc<uint16_t>(device, pooled_count, "pooled_with_mask");
+        for (bool store : {true, false}) {
+            gpu::device_upload(device, mask, std::vector<uint8_t>(mask_bytes, 0xA5));
+            SPC_CUDA(spc_zero_f32(device.stream, (float *) pooled_with_mask, (int64_t) (pooled_count / 2)));
+            SPC_CUDA(spc_slot_encoder_forward_with_mask(
+                device.stream, &on_device.weights, &on_device.input, rows,
+                pooled_with_mask + on_device.pooled_column_offset, on_device.pooled_row_stride,
+                store ? normed_plain : nullptr, store ? argmax_plain : nullptr, mask + first_byte,
+                (int64_t) mask_row_bytes));
+            CHECK_ARRAY_EQ(gpu::device_download(device, mask, mask_bytes), expected_mask);
+            CHECK_ARRAY_EQ(gpu::device_download(device, pooled_with_mask, pooled_count), pooled_wide);
+        }
+        // the same mask from the pass over the stored matrix
+        uint8_t *mask_from_pass = gpu::device_alloc<uint8_t>(device, mask_bytes, "pooled_mask_from_pass");
+        SPC_CUDA(spc_relu_mask_bf16(device.stream, on_device.pooled, rows, (int32_t) on_device.pooled_row_stride,
+                                    mask_from_pass));
+        const std::vector<uint8_t> from_pass = gpu::device_download(device, mask_from_pass, mask_bytes);
+        size_t differing_mask_bytes = 0;
+        for (int row = 0; row < rows; ++row) {
+            for (size_t byte = 0; byte < byte_count; ++byte) {
+                const size_t at = (size_t) row * mask_row_bytes + first_byte + byte;
+                differing_mask_bytes += from_pass[at] != expected_mask[at];
+            }
+        }
+        CHECK_EQ(differing_mask_bytes, (size_t) 0);
+        // refused: a mask for an encoder without the pooled ReLU, and mask rows shorter than the encoder is wide
+        CHECK(spc_slot_encoder_forward_with_mask(device.stream, &without_relu, &on_device.input, rows,
+                                                 pooled_with_mask + on_device.pooled_column_offset,
+                                                 on_device.pooled_row_stride, nullptr, nullptr, mask,
+                                                 (int64_t) mask_row_bytes) != 0);
+        CHECK(spc_slot_encoder_forward_with_mask(device.stream, &on_device.weights, &on_device.input, rows,
+                                                 pooled_with_mask + on_device.pooled_column_offset,
+                                                 on_device.pooled_row_stride, nullptr, nullptr, mask,
+                                                 (int64_t) byte_count - 1) != 0);
+    }
+
+    // The prepared input is the block as the reference's encoder sees it: the expanded features of every slot,
+    // rounded to bf16 and zero in the padding columns, in the backward kernel's order (row by row) and in the
+    // forward kernel's (blocks of 64 rows, slot by slot, zero rows behind the last row); and the clamped
+    // valid-slot counts. All of it also through row_index.
     {
-        uint16_t *gathered = gpu::device_alloc<uint16_t>(device, (size_t) rows * data.row_stride, "gathered");
-        if (problem.gather) {
-            SPC_CUDA(spc_gather_observation_rows(device.stream, on_device.obs.rows, on_device.obs.row_index, rows,
-                                                 data.row_stride, gathered));
-        } else {
-            SPC_CUDA(cudaMemcpyAsync(gathered, on_device.obs.rows, (size_t) rows * data.row_stride * sizeof(uint16_t),
-                                     cudaMemcpyDeviceToDevice, device.stream));
+        const int feature_pad = on_device.weights.feature_pad;
+        const int features = data.feature_count;
+        const size_t block_rows = SPC_SLOT_INPUT_BLOCK_ROWS;
+        const size_t padded_rows = (size_t) spc_slot_input_block_rows(rows);
+        std::vector<uint16_t> by_row = gpu::device_download(device, on_device.x_by_row, (size_t) rows * slots * feature_pad);
+        std::vector<uint16_t> by_block =
+            gpu::device_download(device, on_device.x_by_block, padded_rows * slots * feature_pad);
+        std::vector<uint16_t> expected_by_row(by_row.size(), 0), expected_by_block(by_block.size(), 0);
+        for (size_t row = 0; row < (size_t) rows; ++row) {
+            for (size_t slot = 0; slot < (size_t) slots; ++slot) {
+                const size_t by_row_at = (row * slots + slot) * feature_pad;
+                const size_t by_block_at = (((row / block_rows) * slots + slot) * block_rows + row % block_rows) * feature_pad;
+                for (int feature = 0; feature < features; ++feature) {
+                    const uint16_t bits = f32_to_bf16_bits(data.inputs[(row * slots + slot) * features + feature]);
+                    expected_by_row[by_row_at + feature] = bits;
+                    expected_by_block[by_block_at + feature] = bits;
+                }
+            }
         }
-        SpcObsBlock contiguous = on_device.obs;
-        contiguous.rows = gathered;
-        contiguous.row_index = nullptr;
+        CHECK_ARRAY_EQ(by_row, expected_by_row);
+        CHECK_ARRAY_EQ(by_block, expected_by_block);
         if (problem.has_count_column) {
-            int32_t *counts = gpu::device_alloc<int32_t>(device, rows, "counts");
-            SPC_CUDA(spc_extract_slot_counts(device.stream, gathered, rows, data.row_stride, contiguous.count_column,
-                                             slots, counts));
-            contiguous.counts = counts;
-            CHECK_ARRAY_EQ(gpu::device_download(device, counts, rows),
+            CHECK_ARRAY_EQ(gpu::device_download(device, on_device.input_counts, rows),
                            std::vector<int32_t>(data.valid_counts.begin(), data.valid_counts.end()));
+        } else {
+            CHECK(on_device.input_counts == nullptr);
         }
-        uint16_t *pooled_contiguous = gpu::device_alloc<uint16_t>(device, pooled_count, "pooled_contiguous");
-        SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &contiguous, rows,
-                                          pooled_contiguous + on_device.pooled_column_offset,
+        // without the backward order (inference) the forward kernel gets the same input and gives the same bits
+        uint16_t *block_only = gpu::device_alloc<uint16_t>(device, by_block.size(), "x_by_block_only");
+        SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &on_device.obs, rows, feature_pad, block_only, nullptr,
+                                                on_device.input_counts));
+        CHECK_ARRAY_EQ(gpu::device_download(device, block_only, by_block.size()), by_block);
+        SpcSlotInput forward_only = on_device.input;
+        forward_only.x_by_block = block_only;
+        forward_only.x_by_row = nullptr;
+        uint16_t *pooled_forward_only = gpu::device_alloc<uint16_t>(device, pooled_count, "pooled_forward_only");
+        SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &forward_only, rows,
+                                          pooled_forward_only + on_device.pooled_column_offset,
                                           on_device.pooled_row_stride, nullptr, nullptr));
-        CHECK_ARRAY_EQ(gpu::device_download(device, pooled_contiguous, pooled_count), pooled_wide);
+        CHECK_ARRAY_EQ(gpu::device_download(device, pooled_forward_only, pooled_count), pooled_wide);
     }
     bool outside_untouched = true;
     for (int row = 0; row < rows; ++row) {
@@ -353,10 +477,26 @@ void run_problem(const Problem &problem, const char *label) {
     kernel_state.argmax = argmax;
     kernel_state.normed.resize(normed.size());
     for (size_t index = 0; index < normed.size(); ++index) kernel_state.normed[index] = bf16_bits_to_f32(normed[index]);
+    // With the pooled ReLU the backward pass gets the gradient of the value in front of it: the caller's part is
+    // the mask (the trainer's first trunk product applies it), here on the host with the kernel's own output.
+    std::vector<float> grad_pooled = data.grad_pooled;
+    if (problem.relu_pooled) {
+        for (size_t index = 0; index < grad_pooled.size(); ++index) {
+            if (!(pooled_values[index] > 0.0f)) grad_pooled[index] = 0.0f;
+        }
+    }
+    std::vector<uint16_t> grad_pooled_wide(pooled_count, f32_to_bf16_bits(123.0f));  // poison outside the block
+    for (int row = 0; row < rows; ++row) {
+        for (int out = 0; out < width; ++out) {
+            grad_pooled_wide[(size_t) row * on_device.pooled_row_stride + POOLED_COLUMNS_BEFORE + out] =
+                f32_to_bf16_bits(grad_pooled[(size_t) row * width + out]);
+        }
+    }
+    gpu::device_upload(device, on_device.grad_pooled, grad_pooled_wide);
     reference::slot_encoder_backward(data.params, data.inputs, data.valid_counts, rows, slots, kernel_state,
-                                     data.grad_pooled, expected_grads);
+                                     grad_pooled, expected_grads);
 
-    SPC_CUDA(spc_slot_encoder_backward(device.stream, &on_device.weights, &on_device.obs, rows,
+    SPC_CUDA(spc_slot_encoder_backward(device.stream, &on_device.weights, &on_device.input, rows,
                                        on_device.grad_pooled + on_device.pooled_column_offset,
                                        on_device.pooled_row_stride, on_device.normed, on_device.argmax,
                                        &on_device.scratch, device.sm_count, &on_device.grads));
@@ -372,7 +512,12 @@ void run_problem(const Problem &problem, const char *label) {
         {"w2", on_device.grads.w2, &expected_grads.w2, 0.02},     {"b2", on_device.grads.b2, &expected_grads.b2, 0.02},
     };
     for (const GradCheck &check : grad_checks) {
+        // an RMSNorm has no beta: the kernels leave that buffer alone (zero from the allocation), as the reference
+        // leaves its sum
         std::vector<float> actual = gpu::device_download(device, check.device_pointer, check.expected->size());
+        if (problem.rms_norm && std::string_view(check.name) == "beta") {
+            CHECK(std::all_of(actual.begin(), actual.end(), [](float value) { return value == 0.0f; }));
+        }
         double error = max_error_relative_to_peak(actual, *check.expected);
         if (error > check.tolerance) {
             test::note(std::format("{}: grad {} differs by {:.4f} of its peak", label, check.name, error));
@@ -380,7 +525,7 @@ void run_problem(const Problem &problem, const char *label) {
         CHECK(error <= check.tolerance);
     }
     // a second backward call adds to the buffers instead of overwriting them
-    SPC_CUDA(spc_slot_encoder_backward(device.stream, &on_device.weights, &on_device.obs, rows,
+    SPC_CUDA(spc_slot_encoder_backward(device.stream, &on_device.weights, &on_device.input, rows,
                                        on_device.grad_pooled + on_device.pooled_column_offset,
                                        on_device.pooled_row_stride, on_device.normed, on_device.argmax,
                                        &on_device.scratch, device.sm_count, &on_device.grads));
@@ -442,23 +587,199 @@ TEST_CASE(narrow_encoders_and_both_feature_tiles) {
                  .has_count_column = true, .gather = false, .seed = 22}, "128 wide, 16 features");
 }
 
+TEST_CASE(rms_norm_blocks_match_the_reference) {
+    // every kernel shape (width / feature tile) and block kind once more with RMSNorm
+    run_problem({.width = 256, .raw_feature_count = 10, .slot_count = 35, .row_count = 200, .one_hot = false,
+                 .has_count_column = true, .gather = false, .seed = 31, .rms_norm = true}, "lane, RMSNorm");
+    run_problem({.width = 256, .raw_feature_count = 11, .slot_count = 20, .row_count = 65, .one_hot = false,
+                 .has_count_column = true, .gather = true, .seed = 32, .rms_norm = true}, "partner, RMSNorm");
+    run_problem({.width = 128, .raw_feature_count = 8, .slot_count = 4, .row_count = 150, .one_hot = true,
+                 .has_count_column = true, .gather = false, .seed = 33, .rms_norm = true}, "traffic control, RMSNorm");
+    run_problem({.width = 128, .raw_feature_count = 11, .slot_count = 1, .row_count = 100, .one_hot = false,
+                 .has_count_column = false, .gather = false, .seed = 34, .rms_norm = true}, "ego, RMSNorm");
+    run_problem({.width = 128, .raw_feature_count = 27, .slot_count = 1, .row_count = 100, .one_hot = false,
+                 .has_count_column = false, .gather = false, .seed = 35, .rms_norm = true}, "context, RMSNorm");
+    run_problem({.width = 64, .raw_feature_count = 9, .slot_count = 7, .row_count = 90, .one_hot = false,
+                 .has_count_column = true, .gather = false, .seed = 36, .rms_norm = true}, "64 wide, 16 tile, RMSNorm");
+    run_problem({.width = 64, .raw_feature_count = 30, .slot_count = 3, .row_count = 90, .one_hot = false,
+                 .has_count_column = true, .gather = true, .seed = 37, .rms_norm = true}, "64 wide, 32 tile, RMSNorm");
+    for (int row_count : {1, 63, 64, 65, 1000}) {
+        run_problem({.width = 256, .raw_feature_count = 6, .slot_count = 30, .row_count = row_count, .one_hot = false,
+                     .has_count_column = true, .gather = false, .seed = 300u + (uint32_t) row_count, .rms_norm = true},
+                    "tile boundary, RMSNorm");
+    }
+}
+
+TEST_CASE(gradients_with_a_mean_separate_the_two_norms_backward_formulas) {
+    // see Problem::gradient_with_mean; both norms, the widths with the most and the fewest threads per row
+    for (bool rms_norm : {false, true}) {
+        run_problem({.width = 256, .raw_feature_count = 10, .slot_count = 35, .row_count = 130, .one_hot = false,
+                     .has_count_column = true, .gather = false, .seed = 61, .rms_norm = rms_norm,
+                     .gradient_with_mean = true}, rms_norm ? "lane, RMSNorm, gradient with a mean" : "lane, gradient with a mean");
+        run_problem({.width = 128, .raw_feature_count = 27, .slot_count = 1, .row_count = 100, .one_hot = false,
+                     .has_count_column = false, .gather = false, .seed = 62, .rms_norm = rms_norm,
+                     .gradient_with_mean = true}, rms_norm ? "context, RMSNorm, gradient with a mean" : "context, gradient with a mean");
+        run_problem({.width = 64, .raw_feature_count = 9, .slot_count = 7, .row_count = 90, .one_hot = false,
+                     .has_count_column = true, .gather = false, .seed = 63, .rms_norm = rms_norm,
+                     .gradient_with_mean = true}, rms_norm ? "64 wide, RMSNorm, gradient with a mean" : "64 wide, gradient with a mean");
+    }
+}
+
+TEST_CASE(a_relu_on_the_pooled_output_cuts_the_negative_values_and_nothing_else) {
+    run_problem({.width = 256, .raw_feature_count = 10, .slot_count = 35, .row_count = 200, .one_hot = false,
+                 .has_count_column = true, .gather = false, .seed = 41, .relu_pooled = true}, "lane, pooled ReLU");
+    run_problem({.width = 128, .raw_feature_count = 27, .slot_count = 1, .row_count = 100, .one_hot = false,
+                 .has_count_column = false, .gather = false, .seed = 42, .relu_pooled = true}, "context, pooled ReLU");
+    // the second network design: both options
+    run_problem({.width = 256, .raw_feature_count = 11, .slot_count = 20, .row_count = 129, .one_hot = false,
+                 .has_count_column = true, .gather = true, .seed = 43, .rms_norm = true, .relu_pooled = true},
+                "partner, RMSNorm and pooled ReLU");
+    run_problem({.width = 64, .raw_feature_count = 30, .slot_count = 3, .row_count = 90, .one_hot = false,
+                 .has_count_column = true, .gather = false, .seed = 44, .rms_norm = true, .relu_pooled = true},
+                "64 wide, RMSNorm and pooled ReLU");
+}
+
+TEST_CASE(the_rms_norm_backward_formula_is_the_derivative_of_its_forward_formula) {
+    // The kernels and the plain reference compute the same two formulas (in float32, with bf16 roundings):
+    //   forward   y_i = relu(n_i * gamma_i),  n_i = x_i * r,  r = rsqrt(mean(x^2) + eps)
+    //   backward  with g_i = dL/dy_i where y_i > 0, else 0:   dL/dgamma_i = g_i * n_i
+    //             dL/dx_i = r * (gs_i - n_i * mean(gs * n)),   gs_i = g_i * gamma_i
+    // Here they are written once more in float64 without roundings and the backward one is compared with central
+    // differences of the forward one, for the kernels' widths. (For LayerNorm the reference's kernels and PyTorch
+    // played that role; an RMSNorm exists in neither.)
+    constexpr double eps = 1e-5;
+    std::mt19937 rng(99);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    for (int width : {64, 128, 256}) {
+        std::vector<double> x(width), gamma(width), weight(width);
+        for (int i = 0; i < width; ++i) {
+            x[i] = 0.7 * normal(rng);
+            gamma[i] = 1.0 + 0.3 * normal(rng);
+            weight[i] = normal(rng);  // L = sum of weight_i * y_i, so dL/dy_i = weight_i
+        }
+        auto loss = [&](const std::vector<double> &inputs, const std::vector<double> &gammas) {
+            double mean_square = 0.0;
+            for (double value : inputs) mean_square += value * value;
+            const double r = 1.0 / std::sqrt(mean_square / width + eps);
+            double total = 0.0;
+            for (int i = 0; i < width; ++i) total += weight[i] * std::max(inputs[i] * r * gammas[i], 0.0);
+            return total;
+        };
+        double mean_square = 0.0;
+        for (double value : x) mean_square += value * value;
+        const double r = 1.0 / std::sqrt(mean_square / width + eps);
+        std::vector<double> normalized(width), grad_scaled(width), grad_gamma(width), grad_x(width);
+        double mean_grad_normalized = 0.0;
+        for (int i = 0; i < width; ++i) {
+            normalized[i] = x[i] * r;
+            const double g = normalized[i] * gamma[i] > 0.0 ? weight[i] : 0.0;
+            grad_gamma[i] = g * normalized[i];
+            grad_scaled[i] = g * gamma[i];
+            mean_grad_normalized += grad_scaled[i] * normalized[i];
+        }
+        mean_grad_normalized /= width;
+        for (int i = 0; i < width; ++i) grad_x[i] = r * (grad_scaled[i] - normalized[i] * mean_grad_normalized);
+
+        const double step = 1e-6;
+        double worst_x = 0.0, worst_gamma = 0.0, peak_x = 0.0, peak_gamma = 0.0;
+        for (int i = 0; i < width; ++i) {
+            // an input whose output sits at the ReLU's kink has no derivative; none of these random ones does
+            REQUIRE(std::abs(normalized[i] * gamma[i]) > 1e-4);
+            std::vector<double> plus = x, minus = x;
+            plus[i] += step;
+            minus[i] -= step;
+            const double numeric_x = (loss(plus, gamma) - loss(minus, gamma)) / (2.0 * step);
+            plus = gamma;
+            minus = gamma;
+            plus[i] += step;
+            minus[i] -= step;
+            const double numeric_gamma = (loss(x, plus) - loss(x, minus)) / (2.0 * step);
+            worst_x = std::max(worst_x, std::abs(numeric_x - grad_x[i]));
+            worst_gamma = std::max(worst_gamma, std::abs(numeric_gamma - grad_gamma[i]));
+            peak_x = std::max(peak_x, std::abs(grad_x[i]));
+            peak_gamma = std::max(peak_gamma, std::abs(grad_gamma[i]));
+        }
+        CHECK(worst_x <= 1e-7 * peak_x);
+        CHECK(worst_gamma <= 1e-7 * peak_gamma);
+        // the term a LayerNorm formula would have on top (the mean of gs) is not small: leaving it in would show
+        double mean_grad = 0.0;
+        for (double value : grad_scaled) mean_grad += value;
+        mean_grad /= width;
+        CHECK(std::abs(r * mean_grad) > 1e-3 * peak_x);
+    }
+}
+
+TEST_CASE(the_norms_differ_and_an_unknown_norm_is_rejected) {
+    // the same weights and inputs give other outputs with the other norm (a kernel that ignored the option would
+    // pass every comparison with its own reference)
+    ProblemData data = make_problem({.width = 128, .raw_feature_count = 11, .slot_count = 5, .row_count = 70,
+                                     .one_hot = false, .has_count_column = true, .gather = false, .seed = 51});
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    DeviceProblem on_device = upload_problem(device, data);
+    const size_t pooled_count = (size_t) data.problem.row_count * on_device.pooled_row_stride;
+    std::vector<uint16_t> pooled[2];
+    for (int norm : {SPC_ENCODER_NORM_LAYER, SPC_ENCODER_NORM_RMS}) {
+        on_device.weights.norm = norm;
+        SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &on_device.input, data.problem.row_count,
+                                          on_device.pooled + on_device.pooled_column_offset,
+                                          on_device.pooled_row_stride, nullptr, nullptr));
+        pooled[norm] = gpu::device_download(device, on_device.pooled, pooled_count);
+    }
+    size_t differing = 0;
+    for (size_t index = 0; index < pooled_count; ++index) differing += pooled[0][index] != pooled[1][index];
+    CHECK(differing * 2 > (size_t) data.problem.row_count * 128);  // most of the block's values
+
+    on_device.weights.norm = 2;
+    int32_t blocks = 0;
+    CHECK(spc_slot_encoder_forward(device.stream, &on_device.weights, &on_device.input, data.problem.row_count,
+                                   on_device.pooled + on_device.pooled_column_offset, on_device.pooled_row_stride,
+                                   nullptr, nullptr) != 0);
+    CHECK(spc_slot_encoder_backward_main(device.stream, &on_device.weights, &on_device.input, data.problem.row_count,
+                                         on_device.grad_pooled + on_device.pooled_column_offset,
+                                         on_device.pooled_row_stride, on_device.argmax, &on_device.scratch,
+                                         device.sm_count, &blocks) != 0);
+    gpu::device_close(device);
+}
+
 TEST_CASE(invalid_shapes_are_rejected_before_launch) {
     gpu::Device device;
     gpu::device_open(device, 0);
     SpcSlotEncoderWeights weights{};
     weights.width = 512;
     weights.feature_pad = 16;
+    uint16_t dummy = 0;
+    alignas(16) uint16_t x[64 * 4 * 16] = {};
+    SpcSlotInput input{.x_by_block = x, .x_by_row = x, .counts = nullptr, .slot_count = 4, .feature_count = 8,
+                       .feature_pad = 16};
+    CHECK(spc_slot_encoder_forward(device.stream, &weights, &input, 16, &dummy, 512, nullptr, nullptr) != 0);
+    weights.width = 256;
+    input.feature_count = 20;  // wider than the feature tile
+    CHECK(spc_slot_encoder_forward(device.stream, &weights, &input, 16, &dummy, 256, nullptr, nullptr) != 0);
+    input.feature_count = 8;
+    input.slot_count = 300;    // the arg-max slot is stored in one byte
+    CHECK(spc_slot_encoder_forward(device.stream, &weights, &input, 16, &dummy, 256, nullptr, nullptr) != 0);
+    input.slot_count = 4;
+    input.feature_pad = 32;      // prepared for another tile width than the encoder's
+    CHECK(spc_slot_encoder_forward(device.stream, &weights, &input, 16, &dummy, 256, nullptr, nullptr) != 0);
+    input.feature_pad = 16;
+    input.x_by_block = nullptr;  // no prepared input
+    CHECK(spc_slot_encoder_forward(device.stream, &weights, &input, 16, &dummy, 256, nullptr, nullptr) != 0);
+
+    // the preparation rejects what it cannot decode: an unsupported tile width, a block wider than the tile, a
+    // missing counts array for a block with a count column, and an output that is not 16-byte aligned
     SpcObsBlock obs{};
     obs.slot_count = 4;
+    obs.raw_feature_count = obs.feature_count = 8;
+    obs.count_column = -1;
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 24, x, nullptr, nullptr) != 0);
+    obs.feature_count = 20;
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x, nullptr, nullptr) != 0);
     obs.feature_count = 8;
-    uint16_t dummy = 0;
-    CHECK(spc_slot_encoder_forward(device.stream, &weights, &obs, 16, &dummy, 512, nullptr, nullptr) != 0);
-    weights.width = 256;
-    obs.feature_count = 20;  // wider than the feature tile
-    CHECK(spc_slot_encoder_forward(device.stream, &weights, &obs, 16, &dummy, 256, nullptr, nullptr) != 0);
-    obs.feature_count = 8;
-    obs.slot_count = 300;    // the arg-max slot is stored in one byte
-    CHECK(spc_slot_encoder_forward(device.stream, &weights, &obs, 16, &dummy, 256, nullptr, nullptr) != 0);
+    obs.count_column = 3;
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x, nullptr, nullptr) != 0);
+    obs.count_column = -1;
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x + 1, nullptr, nullptr) != 0);
     CHECK(!gpu::slot_encoder_shape_supported(256, 17));
     CHECK(gpu::slot_encoder_shape_supported(128, 27));
     gpu::device_close(device);

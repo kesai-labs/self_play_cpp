@@ -5,6 +5,7 @@ endif()
 spc_add_library(spc_gpu
     SOURCES
         device.cpp
+        linear.cpp
         tensor_core_peak.cpp
         kernels/dense.cu
         kernels/optimizer.cu
@@ -13,6 +14,6 @@ spc_add_library(spc_gpu
         kernels/slot_encoder.cu
         kernels/tensor_core_peak.cu
         reference/slot_encoder_reference.cpp
-    LIBS spc_base CUDA::cudart_static CUDA::cublas)
+    LIBS spc_base CUDA::cudart_static CUDA::cublas CUDA::cublasLt)
 # Same code generation options as the reference's NVRTC build of these kernels.
 set_source_files_properties(kernels/slot_encoder.cu PROPERTIES COMPILE_OPTIONS "--extra-device-vectorization")

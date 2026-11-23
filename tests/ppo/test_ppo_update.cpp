@@ -4,6 +4,7 @@
 #include "policy/policy_io.hpp"
 #include "ppo/ppo_update.hpp"
 #include "tests/policy/golden_file.hpp"
+#include "tests/policy/shared_network_twin.hpp"
 
 #include <cmath>
 #include <numeric>
@@ -299,6 +300,135 @@ void check_optimizer(const char *golden_path) {
     gpu::device_close(device);
 }
 
+// ---- shared network (PolicyDesign::shared_network)
+
+// The update of a shared network against the update of its twin, two networks with one backbone's weights in both
+// (tests/policy/shared_network_twin.hpp; tests/policy/test_policy_parity.cpp checks the passes themselves). This
+// checks ppo_accumulate_minibatch around them and the optimizer step's groups:
+//   - the loss statistics are the twin's, bit for bit (same logits and values into the same loss kernels);
+//   - the heads' gradients too, and the backbone's is the sum of the twin's two backbone gradients up to rounding;
+//   - chunks give the gradient of one chunk up to the per-chunk rounding, and a weight scales it;
+//   - the optimizer step forms its two gradient norms over the backbone with the actor head and over the critic head
+//     alone, moves parameters of every tensor and clears the gradients.
+// Uses the parameters and the minibatch of a golden file of the two-network design.
+void check_shared_update_against_two_networks(const char *golden_path) {
+    Fixture two;
+    open_fixture(two, golden_path);
+    gpu::Device &device = two.device;
+    const int rows = two.row_count;
+    const ParamLayout &two_layout = two.policy.layout;
+    REQUIRE(!two_layout.design.shared_network);
+    const std::vector<float> two_params = shared_twin::twin_params(two_layout, flat_tensors(two, "param/"));
+    policy_upload_params(device, two.policy, two_params);
+    Policy shared;
+    policy_create(device, shared, shared_twin::shared_shape(two.policy.shape));
+    const ParamLayout &layout = shared.layout;
+    const std::vector<float> initial_params = shared_twin::shared_params(layout, two_layout, two_params);
+    policy_upload_params(device, shared, initial_params);
+
+    UpdateWorkspace two_workspace, workspace;
+    update_workspace_create(device, two_workspace, two.policy, rows, rows);
+    update_workspace_create(device, workspace, shared, rows, rows);
+    ppo_accumulate_minibatch(device, two.comm, two.policy, two_workspace, two.rollout, two.row_index, rows, two.settings,
+                             two.ent_coef, 1.0f);
+    ppo_accumulate_minibatch(device, two.comm, shared, workspace, two.rollout, two.row_index, rows, two.settings,
+                             two.ent_coef, 1.0f);
+    const std::vector<double> stats = gpu::device_download(device, workspace.loss_stat_sums, LOSS_STAT_COUNT);
+    CHECK_ARRAY_EQ(stats, gpu::device_download(device, two_workspace.loss_stat_sums, LOSS_STAT_COUNT));
+    CHECK(stats[LOSS_STAT_ENTROPY] > 0.0 && stats[LOSS_STAT_VALUE] > 0.0);
+
+    const std::vector<float> two_grads = gpu::device_download(device, two.policy.grads, two_layout.total_count);
+    const std::vector<float> grads = gpu::device_download(device, shared.grads, layout.total_count);
+    double peak = 0.0, worst = 0.0;
+    for (float value : grads) peak = std::max(peak, (double) std::abs(value));
+    for (const ParamTensor &tensor : layout.tensors) {
+        const std::vector<float> actual = shared_twin::tensor_values(grads, tensor);
+        const std::vector<float> expected = shared_twin::expected_gradient(tensor, two_layout, two_grads);
+        if (tensor.name.contains("_head.")) {
+            CHECK_ARRAY_EQ(actual, expected);
+        } else {
+            double tensor_peak = 0.0;
+            for (float value : expected) tensor_peak = std::max(tensor_peak, (double) std::abs(value));
+            const double error = mismatch(actual, expected, 0.0).max_abs / tensor_peak;
+            CHECK(tensor_peak > 0.0);
+            CHECK(error <= 2e-2);  // measured on an RTX 5090 (2026-11-22): at most 5.9e-3 of a tensor's peak
+            worst = std::max(worst, error);
+        }
+    }
+    test::note(std::format("{}: shared backbone gradient of the minibatch against the sum of two networks': worst "
+                           "error {:.2e} of a tensor's peak",
+                           golden_path, worst));
+
+    // chunks (the last one partial), and a gradient-accumulation weight
+    UpdateWorkspace chunked;
+    update_workspace_create(device, chunked, shared, rows / 3 + 5, rows);
+    SPC_CUDA(spc_zero_f32(device.stream, shared.grads, layout.total_count));
+    ppo_accumulate_minibatch(device, two.comm, shared, chunked, two.rollout, two.row_index, rows, two.settings,
+                             two.ent_coef, 1.0f);
+    const std::vector<float> grads_chunked = gpu::device_download(device, shared.grads, layout.total_count);
+    CHECK(mismatch(grads_chunked, grads, 0.0).max_abs <= 1e-2 * peak);
+    const std::vector<double> stats_chunked = gpu::device_download(device, chunked.loss_stat_sums, LOSS_STAT_COUNT);
+    for (int stat = 0; stat < LOSS_STAT_COUNT; ++stat) {
+        CHECK_NEAR(stats_chunked[stat], stats[stat], 1e-6 * (1.0 + std::abs(stats[stat])));
+    }
+    SPC_CUDA(spc_zero_f32(device.stream, shared.grads, layout.total_count));
+    ppo_accumulate_minibatch(device, two.comm, shared, chunked, two.rollout, two.row_index, rows, two.settings,
+                             two.ent_coef, 0.25f);
+    std::vector<float> grads_quarter = gpu::device_download(device, shared.grads, layout.total_count);
+    for (float &value : grads_quarter) value *= 4.0f;
+    CHECK(mismatch(grads_quarter, grads_chunked, 0.0).max_abs <= 1e-2 * peak);
+
+    // ---- the optimizer step: its two groups are the backbone with the actor head, and the critic head
+    gpu::device_upload(device, shared.grads, grads);
+    const NetworkParamOffsets &actor = layout.networks[(int) Network::actor];
+    const NetworkParamOffsets &critic = layout.networks[(int) Network::critic];
+    double actor_sum_squares = 0.0, critic_sum_squares = 0.0;
+    for (int64_t index = actor.begin; index < actor.end; ++index) actor_sum_squares += (double) grads[index] * grads[index];
+    for (int64_t index = critic.begin; index < critic.end; ++index) critic_sum_squares += (double) grads[index] * grads[index];
+    CHECK_EQ(actor.end - actor.begin + critic.end - critic.begin, layout.total_count);
+    ppo_optimizer_step(device, two.comm, shared, workspace, two.settings, two.base_learning_rate);
+    const std::vector<double> sum_squares = gpu::device_download(device, workspace.grad_sum_squares, 2);
+    CHECK_NEAR(sum_squares[0], actor_sum_squares, 1e-10 * actor_sum_squares);
+    CHECK_NEAR(sum_squares[1], critic_sum_squares, 1e-10 * critic_sum_squares);
+    CHECK(critic_sum_squares > 0.0 && actor_sum_squares > critic_sum_squares * 1e-6);
+    const std::vector<float> stepped = gpu::device_download(device, shared.params, layout.total_count);
+    for (const ParamTensor &tensor : layout.tensors) {
+        // Adam's first step moves a parameter by about the learning rate wherever its gradient is not zero
+        int64_t moved = 0, with_gradient = 0;
+        for (int64_t index = tensor.offset; index < tensor.offset + tensor.element_count; ++index) {
+            with_gradient += grads[index] != 0.0f;
+            moved += stepped[index] != initial_params[index];
+        }
+        CHECK(with_gradient > 0);
+        CHECK(moved >= with_gradient * 9 / 10);
+    }
+    const std::vector<float> grads_after = gpu::device_download(device, shared.grads, layout.total_count);
+    CHECK(std::all_of(grads_after.begin(), grads_after.end(), [](float value) { return value == 0.0f; }));
+    gpu::device_close(device);
+}
+
+// The minibatch gradient of a shared network against PyTorch (the exporter's shared modes; _ppo_loss on the
+// reference's policy with one backbone for both heads), and the optimizer step's two gradient norms against the norms
+// of the groups PyTorch's trainer clips (the backbone with the actor head, the critic head).
+void check_shared_gradient_groups(const char *golden_path) {
+    Fixture fixture;
+    open_fixture(fixture, golden_path);
+    gpu::Device &device = fixture.device;
+    REQUIRE(fixture.policy.layout.design.shared_network);
+    const std::vector<float> expected_norms = golden::f32(fixture.golden_file, "ppo/grad_group_norms");
+    REQUIRE(expected_norms.size() == 2);
+    UpdateWorkspace workspace;
+    update_workspace_create(device, workspace, fixture.policy, fixture.row_count, fixture.row_count);
+    // from PyTorch's own gradients: isolates the grouping from the gradient computation
+    gpu::device_upload(device, fixture.policy.grads, flat_tensors(fixture, "grad/"));
+    ppo_optimizer_step(device, fixture.comm, fixture.policy, workspace, fixture.settings, fixture.base_learning_rate);
+    const std::vector<double> sum_squares = gpu::device_download(device, workspace.grad_sum_squares, 2);
+    CHECK_NEAR(std::sqrt(sum_squares[0]), expected_norms[0], 1e-5 * expected_norms[0]);
+    CHECK_NEAR(std::sqrt(sum_squares[1]), expected_norms[1], 1e-5 * expected_norms[1]);
+    CHECK(expected_norms[0] > 0.0f && expected_norms[1] > 0.0f && expected_norms[0] != expected_norms[1]);
+    gpu::device_close(device);
+}
+
 }  // namespace
 
 TEST_CASE(loss_gradients_match_autograd_small_network) { check_loss_kernels(golden::SMALL_PATH); }
@@ -307,6 +437,24 @@ TEST_CASE(minibatch_gradient_matches_pytorch_small_network) { check_minibatch_gr
 TEST_CASE(minibatch_gradient_matches_pytorch_released_checkpoint) { check_minibatch_gradient(golden::FULL_PATH); }
 TEST_CASE(optimizer_steps_match_pytorch_small_network) { check_optimizer(golden::SMALL_PATH); }
 TEST_CASE(optimizer_steps_match_pytorch_released_checkpoint) { check_optimizer(golden::FULL_PATH); }
+
+TEST_CASE(minibatch_gradient_of_a_shared_network_matches_the_reference) {
+    check_minibatch_gradient(golden::SMALL_RELU_BF16_HEADS_SHARED_PATH);
+    check_shared_gradient_groups(golden::SMALL_RELU_BF16_HEADS_SHARED_PATH);
+}
+TEST_CASE(gradient_groups_of_a_shared_network_match_pytorch_small_network) {
+    check_shared_gradient_groups(golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH);
+}
+TEST_CASE(gradient_groups_of_a_shared_network_match_pytorch_at_the_production_sizes) {
+    check_shared_gradient_groups(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
+}
+
+TEST_CASE(the_update_of_a_shared_network_is_the_update_of_two_networks_with_one_backbone) {
+    check_shared_update_against_two_networks(golden::SMALL_RELU_BF16_HEADS_PATH);
+}
+TEST_CASE(the_update_of_a_shared_network_with_rms_norm_encoders) {
+    check_shared_update_against_two_networks(golden::SMALL_DESIGN2_BF16_HEADS_PATH);
+}
 
 TEST_CASE(cosine_schedule_matches_the_closed_form) {
     CHECK_EQ(cosine_annealing_learning_rate(5e-4, 0, 100), 5e-4);

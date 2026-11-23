@@ -7,6 +7,7 @@ json + struct, so the `safetensors` package is not required (it is not installed
 Run with the reference venv from the repo root:
     PY=/home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python
     $PY tools/convert_checkpoint.py to-safetensors model.pt model.safetensors
+    $PY tools/convert_checkpoint.py to-safetensors --shared-network model.pt model.safetensors
     $PY tools/convert_checkpoint.py to-pt model.safetensors model.pt
     $PY tools/convert_checkpoint.py compare a.pt b.safetensors     # any mix of .pt and .safetensors
 
@@ -17,6 +18,12 @@ What the conversion keeps and changes:
 - The state_dict's `_metadata` attribute (per-module version numbers, all 1 for this policy) is not stored;
   load_state_dict works without it for the modules the policy uses.
 - `compare` strips the same prefixes on both sides, then checks key sets, key order, dtypes, shapes and bytes.
+- A shared network (the C++ trainer's extensions.shared_network: one backbone for actor and critic) is stored once
+  in safetensors, as actor_backbone.*, with the metadata design.shared_network = "true" (a file without the key
+  holds two backbones). The state_dict of such a PyTorch policy holds the backbone twice, also as
+  critic_backbone.*. to-pt writes those copies (right after the last actor_backbone.* entry, where the policy's
+  state_dict has them); to-safetensors --shared-network checks that they equal actor_backbone.* and leaves them
+  out; compare reads a shared safetensors file with the copies, as the .pt file it converts to.
 
 Format (https://github.com/huggingface/safetensors, README "Format"); the rules match src/io/safetensors.hpp:
     u64 little-endian header length N | N bytes of UTF-8 JSON, space-padded | data section
@@ -231,27 +238,128 @@ def load_safetensors_state_dict(path):
 
 
 def load_any_state_dict(path):
+    """The state_dict a policy holds: a shared safetensors file comes with its critic_backbone.* copies."""
     if path.endswith(".safetensors"):
-        return clean_policy_state_dict(load_safetensors_state_dict(path))
+        tensors, metadata = read_safetensors(path)
+        state_dict = clean_policy_state_dict(collections.OrderedDict(
+            (name, tensor_from_bytes(dtype, shape, raw)) for name, dtype, shape, raw in tensors))
+        if is_shared_network(metadata, path):
+            state_dict = expand_shared_backbone(state_dict, path)
+        return state_dict
     return load_pt_state_dict(path)
+
+
+# ---- the shared network (one backbone for actor and critic)
+
+SHARED_NETWORK_KEY = "design.shared_network"
+ACTOR_BACKBONE_PREFIX = "actor_backbone."
+CRITIC_BACKBONE_PREFIX = "critic_backbone."
+
+
+def is_shared_network(metadata, path):
+    """design.shared_network of a safetensors file: "true" or "false", absent = "false" (src/ppo/checkpoint.hpp)."""
+    value = metadata.get(SHARED_NETWORK_KEY, "false")
+    if value not in ("true", "false"):
+        raise FormatError(f"{path}: {SHARED_NETWORK_KEY} is {value!r}, expected \"true\" or \"false\"")
+    return value == "true"
+
+
+def expand_shared_backbone(state_dict, path):
+    """The state_dict of a shared policy: critic_backbone.<name> for every actor_backbone.<name>, the same tensor,
+    inserted after the last actor_backbone.* entry (in PyTorch's order, the critic backbone's place)."""
+    actor_keys = [key for key in state_dict if key.startswith(ACTOR_BACKBONE_PREFIX)]
+    if not actor_keys:
+        raise FormatError(f"{path}: {SHARED_NETWORK_KEY} is true, but there is no {ACTOR_BACKBONE_PREFIX}* tensor")
+    if any(key.startswith(CRITIC_BACKBONE_PREFIX) for key in state_dict):
+        raise FormatError(f"{path}: {SHARED_NETWORK_KEY} is true, but the file holds {CRITIC_BACKBONE_PREFIX}* tensors")
+    expanded = collections.OrderedDict()
+    for key, tensor in state_dict.items():
+        expanded[key] = tensor
+        if key == actor_keys[-1]:
+            for actor_key in actor_keys:
+                expanded[CRITIC_BACKBONE_PREFIX + actor_key[len(ACTOR_BACKBONE_PREFIX):]] = state_dict[actor_key]
+    return expanded
+
+
+def shared_backbone_problems(state_dict):
+    """Why critic_backbone.* is not a copy of actor_backbone.* (an empty list when it is)."""
+    actor_names = [key[len(ACTOR_BACKBONE_PREFIX):] for key in state_dict if key.startswith(ACTOR_BACKBONE_PREFIX)]
+    critic_names = [key[len(CRITIC_BACKBONE_PREFIX):] for key in state_dict if key.startswith(CRITIC_BACKBONE_PREFIX)]
+    if not actor_names:
+        return [f"no {ACTOR_BACKBONE_PREFIX}* tensor"]
+    actor_backbone = collections.OrderedDict(
+        (name, state_dict[ACTOR_BACKBONE_PREFIX + name]) for name in actor_names)
+    critic_backbone = collections.OrderedDict(
+        (name, state_dict[CRITIC_BACKBONE_PREFIX + name]) for name in critic_names)
+    return compare_state_dicts(
+        actor_backbone, critic_backbone, ACTOR_BACKBONE_PREFIX + "*", CRITIC_BACKBONE_PREFIX + "*")
+
+
+def collapse_shared_backbone(state_dict, path):
+    """The state_dict without its critic_backbone.* copies, after checking that they are copies."""
+    problems = shared_backbone_problems(state_dict)
+    if problems:
+        raise FormatError(f"{path} is not a shared network (--shared-network): " + "; ".join(problems[:5]))
+    return collections.OrderedDict(
+        (key, tensor) for key, tensor in state_dict.items() if not key.startswith(CRITIC_BACKBONE_PREFIX))
 
 
 # ---- commands
 
 def command_to_safetensors(arguments):
     state_dict = load_pt_state_dict(arguments.input)
-    write_safetensors(arguments.output, list(state_dict.items()), {"format": "pt"})
+    metadata = {"format": "pt"}
+    if arguments.shared_network:
+        state_dict = collapse_shared_backbone(state_dict, arguments.input)
+        metadata[SHARED_NETWORK_KEY] = "true"
+    write_safetensors(arguments.output, list(state_dict.items()), metadata)
     total_bytes = sum(t.numel() * t.element_size() for t in state_dict.values())
     print(f"wrote {arguments.output}: {len(state_dict)} tensors, {total_bytes} data bytes")
+    if arguments.shared_network:
+        print(f"note: one backbone for actor and critic ({SHARED_NETWORK_KEY}=true); its {CRITIC_BACKBONE_PREFIX}* "
+              f"copies were checked and left out")
+    elif any(key.startswith(CRITIC_BACKBONE_PREFIX) for key in state_dict) and not shared_backbone_problems(state_dict):
+        print(f"note: {CRITIC_BACKBONE_PREFIX}* equals {ACTOR_BACKBONE_PREFIX}*: if this is a shared network, "
+              f"convert it with --shared-network")
     return 0
 
 
+def design_requirements(metadata):
+    """What a reference policy needs before it can load a model of another network design than the default.
+
+    The C++ trainer records the design in the metadata of its model files (src/ppo/checkpoint.hpp). A state_dict
+    carries no such information, so the .pt file alone would load into a policy with the wrong activation.
+    """
+    requirements = []
+    if metadata.get("design.trunk_activation") == "relu":
+        requirements.append("policy.backbone_activation=relu")
+    if metadata.get("design.encoder_norm") == "rms_norm":
+        requirements.append(
+            "RMSNorm encoders (extensions.encoder_norm=rms_norm), which the reference cannot build. The evaluation "
+            "code in eval/ of this repository builds them when the run's config_full.yaml lies next to its "
+            "config.yaml (eval/opengigaflow/ocean/cosim/arch.py, apply_trainer_extensions)")
+    return requirements
+
+
 def command_to_pt(arguments):
-    state_dict = load_safetensors_state_dict(arguments.input)
+    tensors, metadata = read_safetensors(arguments.input)
+    state_dict = collections.OrderedDict(
+        (name, tensor_from_bytes(dtype, shape, raw)) for name, dtype, shape, raw in tensors)
+    shared_network = is_shared_network(metadata, arguments.input)
+    if shared_network:
+        state_dict = expand_shared_backbone(state_dict, arguments.input)
     temporary_path = f"{arguments.output}.tmp.{os.getpid()}"
     torch.save(state_dict, temporary_path)
     os.replace(temporary_path, arguments.output)
     print(f"wrote {arguments.output}: {len(state_dict)} tensors")
+    for requirement in design_requirements(metadata):
+        print(f"note: this model is not of the reference's default design; a policy that loads it needs {requirement}")
+    if shared_network:
+        print(f"note: one backbone for actor and critic ({SHARED_NETWORK_KEY}=true), written twice as the state_dict "
+              f"of such a policy holds it ({ACTOR_BACKBONE_PREFIX}* and {CRITIC_BACKBONE_PREFIX}*). A policy of the "
+              "reference loads it as two equal backbones with the same outputs; the evaluation code in eval/ of this "
+              "repository builds the shared policy when the run's config_full.yaml lies next to its config.yaml "
+              "(extensions.shared_network)")
     return 0
 
 
@@ -301,6 +409,10 @@ def main():
     to_safetensors = commands.add_parser("to-safetensors", help=".pt state_dict -> .safetensors")
     to_safetensors.add_argument("input")
     to_safetensors.add_argument("output")
+    to_safetensors.add_argument(
+        "--shared-network", action="store_true",
+        help="the model has one backbone for actor and critic (extensions.shared_network): check that "
+             "critic_backbone.* equals actor_backbone.*, store it once and record design.shared_network=true")
     to_safetensors.set_defaults(run=command_to_safetensors)
     to_pt = commands.add_parser("to-pt", help=".safetensors -> .pt state_dict")
     to_pt.add_argument("input")

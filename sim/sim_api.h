@@ -110,7 +110,8 @@ int sim_partition_plan(const SimEnvConfig *config, const char *const *map_paths,
  * Must outlive the SimVecEnv. The simulator writes observations, rewards, terminals, truncations and masks of the
  * rows its sub-environments cover, and reads actions. */
 typedef struct SimAgentBuffers {
-    float *observations;       /* [rows][layout.row_float_count] */
+    float *observations;       /* [rows][layout.row_float_count]; NULL only when sim_vec_env_share_observations
+                                * is called before the first reset or step */
     float *actions;            /* [rows][2], each in [-1, 1] */
     float *rewards;            /* [rows] */
     unsigned char *terminals;  /* [rows], 0 or 1 */
@@ -132,6 +133,51 @@ int sim_vec_env_count(const SimVecEnv *vec);
 void sim_vec_env_reset(SimVecEnv *vec, const uint64_t *seeds);
 /* vec_step: c_step on every sub-env (actions are read from the buffers). */
 void sim_vec_env_step(SimVecEnv *vec);
+
+/* ---- One sub-environment at a time (not in the reference)
+ *
+ * A worker's float32 observations are 3.4 MB per step at 1024 agents, far more than a core's cache holds, so
+ * writing them to the per-row buffer and reading them back for the float16 transport moves every value through
+ * main memory twice. On a node whose cores all simulate, memory traffic is what limits the simulator (measured on
+ * a 2 x EPYC 9755 node: dropping the float16 pass alone gave 32 % more steps).
+ *
+ * sim_vec_env_share_observations makes every sub-environment write its observations to one scratch buffer, which
+ * holds the rows of the largest sub-environment and so stays in the core's cache. This is exact because c_step
+ * and c_reset rewrite all observation rows of their sub-environment (compute_observations clears and fills every
+ * active agent's row) and the simulator never reads observations. The caller steps or resets one sub-environment
+ * with the functions below and consumes its observations from the scratch before the next one runs:
+ *     sim_vec_env_reseed(vec, seeds) + sim_vec_env_reset_one for every i   ==   sim_vec_env_reset(vec, seeds)
+ *     sim_vec_env_step_one for every i, in order                           ==   sim_vec_env_step(vec)
+ * Not available in eval mode, where a finished sub-environment keeps its last observation instead of rewriting it
+ * (this build always simulates in training mode; the function checks it). Returns 0, or -1 with a message. */
+int sim_vec_env_share_observations(SimVecEnv *vec, float *scratch, int scratch_rows, char *error,
+                                   size_t error_capacity);
+/* Rows that sub-environment env_idx writes: its active agents. */
+int sim_vec_env_agent_count(const SimVecEnv *vec, int env_idx);
+/* my_reseed on every sub-env: seeds[i] < 2^63. */
+void sim_vec_env_reseed(SimVecEnv *vec, const uint64_t *seeds);
+void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx);
+void sim_vec_env_step_one(SimVecEnv *vec, int env_idx);
+
+/* ---- Observation functions (not in the reference)
+ *
+ * sim/fast_observations.h replaces the scans of the reference's partner and road observation code by exact
+ * AVX-512 versions: the same values bit for bit, about a third of the simulator's time less on a loaded node. They
+ * run on every CPU with AVX-512 F, BW, DQ, VL and BMI1/2; other CPUs run the reference's functions. */
+/* 1 when this CPU runs the AVX-512 versions. */
+int sim_fast_observations_available(void);
+/* enabled != 0: this SimVecEnv computes its observations with the reference's functions from its next reset or
+ * step on (creation computes none). For the test that compares the two and for measuring. */
+void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled);
+/* Test hook: the selection of the nearest partners on caller data, as write_partner_obs runs it on the candidates
+ * in range: the to_write (<= count) smallest of dist_sq[0, count) come to the front in ascending order, dz and
+ * index move with them. version 0: the reference's selection sort. version 1: the same with vector minimum scans
+ * (leaves the same arrays). version 2: the one-pass sorted buffer; returns 1 when it wrote the first to_write
+ * entries (the entries behind them are then not the reference's), 0 when it found equal distances or to_write
+ * above 32 and left the arrays untouched. Versions 1 and 2 need sim_fast_observations_available(), no NaN and no
+ * -0 in dist_sq, and arrays of at least count + 16 entries (version 1 writes infinity behind the list). Returns 1
+ * for versions 0 and 1. */
+int sim_test_select_nearest_partners(float *dist_sq, float *dz, int *index, int count, int to_write, int version);
 
 /* Log keys of my_log, in its insertion order; the eval-only keys come last and are present only when
  * compute_eval_metrics is set. */

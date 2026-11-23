@@ -2,7 +2,10 @@
 //
 //   MPI (C API)  rank numbering, the node-local rank that selects the GPU, the broadcast of the NCCL id, and
 //                reductions of small host values
-//   NCCL         in-place all-reduce of GPU buffers, enqueued on the trainer's stream like any kernel
+//   NCCL         in-place all-reduce of GPU buffers. Every NCCL call of the communicator is enqueued on one
+//                stream of the backend's own; events order it against the trainer's stream: behind the work queued
+//                there so far (start), and in front of what is queued there after the join. A caller that does
+//                not join at once gets the reduction overlapped with whatever its stream runs meanwhile.
 //
 // Every rank runs the same sequence of calls, so the collective operations pair up by program order.
 //
@@ -14,9 +17,13 @@
 #include <mpi.h>
 #include <nccl.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <print>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace spc {
@@ -25,6 +32,9 @@ struct CommBackend {
     bool mpi_initialized_here = false;
     bool reduce_on_host = false;    // SPC_COMM_GPU_REDUCE=host
     ncclComm_t nccl = nullptr;      // null until comm_attach_device, and always null with reduce_on_host
+    cudaStream_t stream = nullptr;  // every NCCL call of this communicator goes here
+    cudaEvent_t start_event = nullptr;  // on the trainer's stream: where a reduction may begin
+    cudaEvent_t done_event = nullptr;   // on `stream`: behind every started reduction
     std::vector<float> host_f32;    // scratch of the host reductions
     std::vector<double> host_f64;
 };
@@ -50,10 +60,44 @@ void comm_init(Comm &comm, int *argc, char ***argv) {
     comm = Comm{};
     static CommBackend backend;  // one per process; lives until exit
     comm.backend = &backend;
+    // Started without a launcher: stay a single rank and do not touch MPI, which a lone process does not need.
+    // (On 2026-11-20 MPI_Init of a lone process hung in two of two attempts with Open MPI 5.0.10 on the development
+    // machine, while the same program under `mpirun -n 1` started at once.) mpirun and srun --mpi=pmix both export
+    // PMIx variables to the processes they start.
+    bool started_by_launcher = false;
+    for (const char *variable : {"PMIX_RANK", "PMIX_NAMESPACE", "OMPI_COMM_WORLD_SIZE", "PMI_RANK"}) {
+        if (std::getenv(variable) != nullptr) started_by_launcher = true;
+    }
+    if (!started_by_launcher) return;
     int already_initialized = 0;
     MPI_Initialized(&already_initialized);
     if (!already_initialized) {
-        if (MPI_Init(argc, argv) != MPI_SUCCESS) {
+        // Open MPI's start-up can hang indefinitely when its ports collide (user, 2026-11-20). A watchdog turns
+        // such a hang into a prompt, visible failure that a job script can retry: exit code 75 (EX_TEMPFAIL).
+        double timeout_seconds = 120.0;
+        if (const char *text = std::getenv("SPC_MPI_INIT_TIMEOUT_SECONDS")) timeout_seconds = std::atof(text);
+        std::mutex mutex;
+        std::condition_variable init_done;
+        bool done = false;
+        std::thread watchdog([&] {
+            std::unique_lock lock(mutex);
+            if (init_done.wait_for(lock, std::chrono::duration<double>(timeout_seconds), [&] { return done; })) return;
+            std::println(stderr,
+                         "fatal: MPI_Init has not returned after {:.0f} s. Open MPI start-up can hang when its ports "
+                         "collide; start the job again (exit code 75 marks this case; the limit is "
+                         "SPC_MPI_INIT_TIMEOUT_SECONDS).",
+                         timeout_seconds);
+            std::fflush(stderr);
+            std::_Exit(75);
+        });
+        int init_result = MPI_Init(argc, argv);
+        {
+            std::lock_guard lock(mutex);
+            done = true;
+        }
+        init_done.notify_one();
+        watchdog.join();
+        if (init_result != MPI_SUCCESS) {
             std::println(stderr, "fatal: MPI_Init failed");
             std::abort();
         }
@@ -79,12 +123,22 @@ void comm_attach_device(Comm &comm, gpu::Device &device) {
     if (comm.rank == 0) check_nccl(comm, ncclGetUniqueId(&id), "ncclGetUniqueId");
     check_mpi(comm, MPI_Bcast(&id, sizeof id, MPI_BYTE, 0, MPI_COMM_WORLD), "MPI_Bcast (NCCL id)");
     check_nccl(comm, ncclCommInitRank(&comm.backend->nccl, comm.world_size, id, comm.rank), "ncclCommInitRank");
+    SPC_CUDA(cudaStreamCreate(&comm.backend->stream));
+    SPC_CUDA(cudaEventCreateWithFlags(&comm.backend->start_event, cudaEventDisableTiming));
+    SPC_CUDA(cudaEventCreateWithFlags(&comm.backend->done_event, cudaEventDisableTiming));
 }
 
 void comm_finalize(Comm &comm) {
     CommBackend *backend = comm.backend;
     if (backend == nullptr) return;
     if (backend->nccl != nullptr) {
+        if (backend->stream != nullptr) {
+            cudaStreamSynchronize(backend->stream);
+            cudaEventDestroy(backend->start_event);
+            cudaEventDestroy(backend->done_event);
+            cudaStreamDestroy(backend->stream);
+            backend->stream = nullptr;
+        }
         ncclCommDestroy(backend->nccl);
         backend->nccl = nullptr;
     }
@@ -99,40 +153,67 @@ void comm_finalize(Comm &comm) {
 void comm_abort(Comm &comm, const std::string &message) {
     std::println(stderr, "fatal (rank {}): {}", comm.rank, message);
     std::fflush(stderr);
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized) MPI_Abort(MPI_COMM_WORLD, 1);
+    // whoever initialised MPI: the other ranks must not be left waiting in a reduction
+    int mpi_initialized = 0, mpi_finalized = 0;
+    MPI_Initialized(&mpi_initialized);
+    MPI_Finalized(&mpi_finalized);
+    if (mpi_initialized && !mpi_finalized) MPI_Abort(MPI_COMM_WORLD, 1);
     std::abort();
 }
 
-void comm_allreduce_sum_device_f32(Comm &comm, gpu::Device &device, float *values, int64_t count) {
+namespace {
+
+// Enqueues the NCCL reduction on the backend's stream, behind everything queued on the device's stream so far.
+void nccl_start(Comm &comm, gpu::Device &device, void *values, int64_t count, ncclDataType_t type, const char *what) {
+    CommBackend &backend = *comm.backend;
+    SPC_CUDA(cudaEventRecord(backend.start_event, device.stream));
+    SPC_CUDA(cudaStreamWaitEvent(backend.stream, backend.start_event, 0));
+    check_nccl(comm, ncclAllReduce(values, values, (size_t) count, type, ncclSum, backend.nccl, backend.stream), what);
+}
+
+// Host reduction of a device buffer through MPI: waits for the stream. For runs whose ranks share one GPU.
+template <class Element>
+void host_reduce(Comm &comm, gpu::Device &device, Element *values, int64_t count, std::vector<Element> &scratch,
+                 MPI_Datatype type, const char *what) {
+    scratch.resize((size_t) count);
+    gpu::device_download_bytes(device, scratch.data(), values, (size_t) count * sizeof(Element));
+    check_mpi(comm, MPI_Allreduce(MPI_IN_PLACE, scratch.data(), (int) count, type, MPI_SUM, MPI_COMM_WORLD), what);
+    gpu::device_upload_bytes(device, values, scratch.data(), (size_t) count * sizeof(Element));
+}
+
+}  // namespace
+
+void comm_allreduce_sum_device_f32_start(Comm &comm, gpu::Device &device, float *values, int64_t count) {
     if (comm.world_size == 1) return;
     CommBackend &backend = *comm.backend;
-    if (!backend.reduce_on_host) {
-        check_nccl(comm, ncclAllReduce(values, values, (size_t) count, ncclFloat32, ncclSum, backend.nccl, device.stream),
-                   "ncclAllReduce (float32)");
+    if (backend.reduce_on_host) {
+        host_reduce(comm, device, values, count, backend.host_f32, MPI_FLOAT, "MPI_Allreduce (float32 buffer)");
         return;
     }
-    backend.host_f32.resize((size_t) count);
-    gpu::device_download_bytes(device, backend.host_f32.data(), values, (size_t) count * sizeof(float));
-    check_mpi(comm, MPI_Allreduce(MPI_IN_PLACE, backend.host_f32.data(), (int) count, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD),
-              "MPI_Allreduce (float32 buffer)");
-    gpu::device_upload_bytes(device, values, backend.host_f32.data(), (size_t) count * sizeof(float));
+    nccl_start(comm, device, values, count, ncclFloat32, "ncclAllReduce (float32)");
+}
+
+void comm_allreduce_join(Comm &comm, gpu::Device &device) {
+    if (comm.world_size == 1 || comm.backend->reduce_on_host) return;
+    CommBackend &backend = *comm.backend;
+    SPC_CUDA(cudaEventRecord(backend.done_event, backend.stream));
+    SPC_CUDA(cudaStreamWaitEvent(device.stream, backend.done_event, 0));
+}
+
+void comm_allreduce_sum_device_f32(Comm &comm, gpu::Device &device, float *values, int64_t count) {
+    comm_allreduce_sum_device_f32_start(comm, device, values, count);
+    comm_allreduce_join(comm, device);
 }
 
 void comm_allreduce_sum_device_f64(Comm &comm, gpu::Device &device, double *values, int64_t count) {
     if (comm.world_size == 1) return;
     CommBackend &backend = *comm.backend;
-    if (!backend.reduce_on_host) {
-        check_nccl(comm, ncclAllReduce(values, values, (size_t) count, ncclFloat64, ncclSum, backend.nccl, device.stream),
-                   "ncclAllReduce (float64)");
+    if (backend.reduce_on_host) {
+        host_reduce(comm, device, values, count, backend.host_f64, MPI_DOUBLE, "MPI_Allreduce (float64 buffer)");
         return;
     }
-    backend.host_f64.resize((size_t) count);
-    gpu::device_download_bytes(device, backend.host_f64.data(), values, (size_t) count * sizeof(double));
-    check_mpi(comm, MPI_Allreduce(MPI_IN_PLACE, backend.host_f64.data(), (int) count, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD),
-              "MPI_Allreduce (float64 buffer)");
-    gpu::device_upload_bytes(device, values, backend.host_f64.data(), (size_t) count * sizeof(double));
+    nccl_start(comm, device, values, count, ncclFloat64, "ncclAllReduce (float64)");
+    comm_allreduce_join(comm, device);
 }
 
 int64_t comm_allreduce_min_i64(Comm &comm, int64_t value) {

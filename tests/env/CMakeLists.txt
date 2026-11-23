@@ -17,7 +17,10 @@ spc_add_env_test(test_futex_sequence LABELS cpu TIMEOUT 120)
 spc_add_env_test(test_cpu_topology LABELS cpu)
 spc_add_env_test(test_env_config LABELS cpu)
 spc_add_env_test(test_drive_worker LABELS cpu)
+# sim/fast_observations.h against the reference's observation functions, bit for bit
+spc_add_env_test(test_fast_observations LABELS cpu parity)
 spc_add_env_test(test_env_pool LABELS cpu)
+spc_add_env_test(test_simulator_peak LABELS cpu TIMEOUT 120)
 spc_add_env_test(test_env_trace_parity LABELS cpu parity TIMEOUT 1800)
 # YAML default config with 128 preloaded maps: about 30 s and 5 GB, so release only (no cpu label: the sanitizer
 # presets skip it).

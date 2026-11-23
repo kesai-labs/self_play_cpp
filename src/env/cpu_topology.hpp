@@ -33,13 +33,43 @@ std::vector<int> plan_worker_cpus(std::span<const CpuCore> cores, int worker_cou
 // Per worker, the [start, end) fraction of a resource its cache domain owns, in proportion to the domain's workers.
 std::vector<CacheDomainShare> cache_domain_shares(std::span<const std::string> worker_cache_domains);
 
+// Where the driver thread runs relative to the pinned workers.
+enum class DriverCore {
+    // vector.py:355-363: the last core is kept free of workers when there is more than one. Right for a driver that
+    // busy-waits (the reference's Python process; CUDA's spinning wait): on a worker's core it would slow that
+    // worker, and a batch is as slow as its slowest worker.
+    reserved,
+    // Every core goes to the workers. Right for a driver that sleeps while it waits (CUDA's blocking wait): it
+    // needs a CPU only for moments and finds an idle hardware thread among the workers that wait for the GPU.
+    // With 64 workers on 64 hardware threads this is the difference between one worker per core and batch, and
+    // two workers of the same batch on one core.
+    shared,
+};
+
+// Which CPUs a worker thread may run on.
+enum class WorkerAffinity {
+    // One hardware thread per worker (vector.py). With more workers than hardware threads the surplus workers
+    // share threads (DriverCore::reserved) or float in their cache domain (DriverCore::shared).
+    hardware_thread,
+    // Every worker may run on any hardware thread of its L3 cache domain. With more workers than hardware threads
+    // the kernel can then always put a runnable worker on an idle thread of the domain, where a worker pinned to
+    // one thread would wait for exactly that thread; the worker's maps stay in the domain's cache either way.
+    cache_domain,
+};
+
 struct WorkerPinningPlan {
-    std::vector<int> worker_cpus;                 // [worker_count]
-    std::vector<int> driver_cpus;                 // the core kept free for the driver thread; empty with one core
+    std::vector<int> worker_cpus;                 // [worker_count]: the hardware thread of the worker's place
+    // [worker_count]: the CPUs the worker's thread is restricted to. Its hardware thread alone, except with
+    // DriverCore::shared for a worker whose hardware thread already belongs to an earlier worker (more workers
+    // than hardware threads): that one may use every CPU of its cache domain and so runs on whichever hardware
+    // thread is idle there, instead of halving the earlier worker's.
+    std::vector<std::vector<int>> worker_affinities;
+    std::vector<int> driver_cpus;                 // the core kept free for the driver thread; empty when none is
     std::vector<CacheDomainShare> worker_shares;  // [worker_count], from the workers' cache domains
 };
-// vector.py:355-363: the last core goes to the driver when there is more than one, the rest to the workers.
-WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count);
+WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count,
+                                      DriverCore driver_core = DriverCore::reserved,
+                                      WorkerAffinity worker_affinity = WorkerAffinity::hardware_thread);
 
 // sysfs cpulist ("0-119,256-375") to sorted, distinct CPU ids. Malformed text fails a check.
 std::vector<int> parse_cpulist(std::string_view cpulist);

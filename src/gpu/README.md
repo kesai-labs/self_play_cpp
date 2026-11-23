@@ -1,0 +1,129 @@
+# gpu: CUDA kernels and device utilities
+
+Everything that runs on the GPU sits behind the C-style interface `gpu_api.h`. The `.cu` files are compiled by nvcc
+with GCC 15 (C++20); host code is GCC 16 (C++26); only plain structs, raw pointers and fixed-width integers cross
+between them (PLAN.md section 6).
+
+| File | What it is | Reference |
+|---|---|---|
+| `gpu_api.h` | Declarations and contracts of every kernel-launching function. Read this first. | |
+| `device.{hpp,cpp}` | One device with its main stream, a side stream (`device_fork` / `device_join`: two independent groups of kernels share the GPU) and one cuBLAS handle; tracked allocations (`device_alloc`), error macros `SPC_CUDA` / `SPC_CUBLAS`, optional stage profiler (`device_stage`), optional blocking waits (`device_open(..., blocking_sync)`). | |
+| `linear.{hpp,cpp}` | Matrix products of the dense layers: cuBLASLt matmul with BIAS epilogue for forward layers, `cublasGemmEx` / `cublasSgemm` for the backward products; for a ReLU trunk the products that contain the activation (cuBLASLt epilogues RELU_BIAS, DRELU, BGRADB) and for the rollout head the three-product float32 layer. | what `torch.addmm` and `torch.mm` call |
+| `tensor_core_peak.{hpp,cpp}` | Measures the bf16 tensor-core peak (denominator of MFU). | `opengigaflow/tensor_core_peak.py` |
+| `slot_encoder_layout.hpp` | Host-side conversion of an encoder's float32 weights into the kernel layouts (tests, loading). | `fused_slot_encoder.py` `pad_weight`, `_feature_pad` |
+| `kernels/kernel_common.cuh` | PTX wrappers (`mma.sync`, `ldmatrix`, `cp.async`), bf16/f16 conversions, the accessors of `SpcObsBlock` (raw observation rows) and `SpcSlotInput` (prepared encoder input). | `cuda_slot_encoder.py` helper strings |
+| `kernels/slot_encoder.cu` | Fused slot encoder: input preparation (one decode of the observation block per batch), forward, backward, second-layer weight gradient, reduction of partial sums. | `cuda_slot_encoder.py` `CUDA_SRC_FWD`, `CUDA_SRC_BWD`, `CUDA_SRC_W2` |
+| `kernels/dense.cu` | bf16 GELU forward and backward (also fused with the cast at the head border and with the bias gradient's column sum), ReLU backward, the ReLU trunk's bit masks and casts, column sums, weight refresh. | PyTorch's element-wise CUDA kernels |
+| `kernels/ppo.cu` | Rollout step (action sampling, bookkeeping), GAE, advantage statistics, loss gradients. | `rl.py` `evaluate`, `_ppo_loss`, `_compute_advantages`; `pytorch.py` `sample_logits`; `custom_gae.cu` |
+| `kernels/optimizer.cu` | Sum of squares, clipped AdamW step. | `clip_grad_norm_`, `torch.optim.AdamW` (foreach) |
+| `kernels/select.cu` | Thrust: valid transitions sorted by absolute advantage, random permutations. | `rl.py` 574-642 |
+| `kernels/reduce.cuh` | Deterministic reductions: float64 scalar statistics (fixed tree per block, then level by level) and float32 column sums of partial rows (`launch_column_reduce`: groups of 32 rows per thread, coalesced, level by level). | |
+| `kernels/tensor_core_peak.cu` | The spin kernel. | `tensor_core_peak.py` `SPIN_SOURCE` |
+| `reference/slot_encoder_reference.*` | Plain C++ forward and backward of the slot encoder with the same rounding points, for tests. | |
+
+## Invariants
+- Launch functions enqueue on the given stream and return without waiting; they return 0 or the `cudaError_t`.
+  Only the Thrust-based functions in `select.cu` that return a count wait for the stream.
+- No device memory is allocated after start-up except inside Thrust's sorts and cuBLAS's internal workspaces.
+- Rounding points mirror PyTorch's bf16 autocast (list in `policy/policy.hpp`). The slot encoder arithmetic is the
+  reference's; changing it breaks bit-level parity tests. nvcc's default FMA contraction is on for device code, as
+  it is in the reference's NVRTC build; `optimizer.cu` spells out where FMAs belong.
+- Every reduction has a fixed order of additions, so results are reproducible run to run.
+- 16-byte loads: buffers passed to the slot encoder (pooled rows, gradient rows) and to the vectorised element-wise
+  kernels must be 16-byte aligned; `device_alloc` returns 256-byte aligned memory.
+
+- Sizes: row counts are 32-bit, element counts and offsets 64-bit. A chunk of 393,216 rows has more than 2^31
+  stored lane activations; index arithmetic on such buffers must be `int64_t`.
+
+## The encoders' input
+
+The encoder kernels do not read the observation rows. `spc_slot_encoder_prepare_input` decodes an encoder's block
+once per batch (row gather through `row_index`, f16 to bf16, one-hot expansion of the traffic-control columns,
+padding to the tile width, valid-slot counts) into a `SpcSlotInput`, and the forward, backward and weight-gradient
+kernels of both networks copy their x tiles from it in 16-byte pieces. The same values are stored in two orders,
+because a tile of 64 rows must be contiguous memory to load fast and the two kernels cut their tiles differently:
+`x_by_block` (blocks of 64 batch rows, slot after slot) for the forward kernel, `x_by_row` (row after row, all
+slots of a row together) for the backward kernel. Measured on the PRO 6000: reading the f16 rows value by value
+inside the kernels cost 23 ms of a 239 ms minibatch (with the loads stubbed out: 215.5 ms); the prepared input
+brings it to 218.5 ms, of which the preparation is 2.3 ms. With one order only, the kernel with strided tiles got
+half of its share back.
+
+## Measured (2026-11-21)
+`build/<preset>/src/app/spc_bench <minibatch rows> <chunk rows> <inference rows> <repeats>` prints the stage table
+and times inference with both heads. Its synthetic observation rows have half-empty slot blocks; real rows are
+almost full (lanes 34.8 of 35), and a minibatch step of a real run takes about 4 % longer than the benchmark says.
+
+| GPU | Update | Inference (rollout head on the tensor cores / float32 head) |
+|---|---|---|
+| RTX 5090 (peak 246 TFLOP/s) | 65,536 rows: 49.2 ms, MFU 61 % (PyTorch, uncompiled policy: 54.2 ms) | 16,384 rows: 3.74 / 3.78 ms |
+| RTX PRO 6000 Blackwell (peak 467 TFLOP/s) | 393,216 rows in one chunk: 213.9 ms, MFU 44.2 % | 16,384 rows: 2.52 / 2.72 ms (MFU 52.5 / 48.6 %); 32,768 rows: 4.99 / 5.36 ms |
+| the same, second network design (`spc_bench ... second`) | 187.9 ms, MFU 50.5 % (ReLU trunk alone 202.9 ms, RMSNorm encoders alone 199.5 ms) | 16,384 rows: 2.30 ms (MFU 57.4 %); 32,768 rows: 4.53 ms |
+
+**The two GPUs do not rank changes the same way.** On the 5090 the tensor cores are the limit almost everywhere
+(MFU above 60 %); on the PRO 6000 they are 1.9 times faster and everything else is not, so the fused encoder
+kernels are bound by what happens between the products. Measure kernel changes on the PRO 6000
+(`tools/cluster_bench.sbatch`, or two binaries side by side with `tools/cluster_run.sbatch`).
+
+Per 393,216-row minibatch on the PRO 6000 (both networks): encoder backward main kernels 58 ms, encoder forward
+39.6 ms, second-layer weight-gradient kernels 26 ms, trunk products 42 ms (cuBLAS bf16, 80 % of the peak), GELU
+passes 26 ms (at the memory bandwidth), float32 heads 22 ms, input preparation 2.3 ms.
+
+**The second network design** (`policy/README.md`) removes work of exactly those kinds. Per minibatch on the PRO
+6000: the GELU passes (24.9 ms) become mask passes for the hidden layers (2.4 ms; the encoder kernels write the
+first mask in their last store), the cast in front of the float32 head (3.4 ms) and the cast back with the mask
+(3.3 ms), and the masked input-gradient products take 3 ms more than the plain ones (17.0 against 14.1 ms); the
+weight-gradient products, which now also give the bias gradients, take 13.4 against 12.9 ms. RMSNorm
+brings the backward kernels of the lane, boundary and partner encoders from 58 to
+46 ms (lane 23.6 -> 18.8) and the forward kernels from 39.6 to 38.1 ms. What cuBLASLt's epilogues can and cannot be trusted with is in the header of
+`linear.hpp` and pinned by `tests/gpu/test_dense.cpp`: the ReLU forward epilogue (RELU_BIAS) and the masked gradient
+(DRELU) are bit-identical to the plain product plus the element-wise step at every trunk shape tried (the one
+exception found is the input gradient of a bf16 head's 256 <- 12 layer: 3 values per million one bf16 step from
+`cublasGemmEx`, both within the rounding of the exact sum), the weight gradient
+with the bias gradient (BGRADB) is at least as exact as `cublasGemmEx`; its mask-writing epilogue (RELU_AUX_BIAS) is
+wrong by several bf16 steps below about 500 rows whichever algorithm is picked, and the bias gradient of
+DRELU_BGRAD is one bf16 step off in half of the sums. So the masks come from this module's own kernels
+(`spc_relu_mask_bf16` and the encoder kernels, in the bit layout DRELU reads) and the bias gradient from BGRADB.
+One more thing to know about cuBLASLt: for a product over many rows it splits the rows into groups, and two of
+its three ways to add the groups' results do so in the output type, bf16. `linear.cpp` allows only the float32
+one for the ReLU trunk's backward products and gives the weight-gradient product 128 MiB of scratch memory of its
+own, so that cuBLASLt can use the 13 to 20 groups it prefers for 393,216 rows (with the 32 MiB of the other
+products: 6 or 7 groups and 5 ms more per step; unrestricted and with 32 MiB: the bf16 reduction).
+
+What Nsight Compute shows for the 256-wide encoder kernels (`ncu --set full`, then `ncu --import <report> --page
+source --print-source sass --csv` for stall samples per instruction; recipe in `tools/cluster_run.sbatch`):
+- Forward (inference variant): tensor pipe 54 % busy. One block of 512 threads per SM: 94 kB of shared memory and
+  128 registers per thread are both the SM's limit, so no second block fits. By phase: second-layer product 66 %
+  of the time with the tensor pipe about 82 % busy, LayerNorm 20 %, epilogues 14 %. All 16 warps of an SM do
+  LayerNorm at the same time, and the tensor cores idle meanwhile.
+- Backward: tensor pipe 36 % busy, 8 warps per SM at 255 registers per thread (again the SM's limit). Pool
+  backward 19 %, the two products about 45 %, LayerNorm backward 23 %, first-layer weight gradient 10 %. With 8
+  warps an SM is limited by instruction latency.
+- Second-layer weight gradient: 61 % of the warp time waits for global memory, DRAM at 76 % of its bandwidth: it
+  reads the stored activations of the winning slots, about 4 GB per lane launch.
+
+Tried on the PRO 6000, in order of what they taught:
+- kept: the next slot's x tile by `cp.async` right after the first product instead of load-to-register and store
+  (the old form made every slot wait for global memory at the barrier in front of LayerNorm): forward encoders
+  44.7 -> 39.6 ms, inference 5.42 -> 5.35 ms. The backward kernel's x tile the same way and its pool-backward loads
+  one pass ahead: 0.3 %.
+- lost, reverted: all pool-backward loads of a tile at once (256-wide backward kernels 12 % slower); LayerNorm
+  with one 8-column piece of four rows per thread and gamma/beta in registers (bit-identical, inference 3.6 %
+  slower: the partial sums then pass from lane to lane in four stages); pool backward by bit masks (no change);
+  skipping the stream of second-layer weights (2 %, so the stream is not the limit); in the weight-gradient
+  kernel, touching the next row's activations one row early with discarded volatile loads (three times slower).
+- Thread block clusters (distributed shared memory) cannot hold the second-layer weights for the product:
+  `ldmatrix` does not read a peer block's shared memory, and plain loads from it feed a tensor-core loop at 7 %
+  of the local rate (RTX 5090). So a 256-wide block cannot get a second activation buffer (99 kB of shared
+  memory per SM), which is what overlapping LayerNorm with the product would need.
+- The stall reasons say where warps wait, not what a change gains. A faster kernel needs the tensor cores busy
+  while LayerNorm and the epilogues run, which within the register and shared-memory limits means another kernel
+  design, not a tuning step.
+
+## Tests
+`tests/gpu/test_slot_encoder.cpp` (the prepared input value by value in both orders; kernels against the C++
+reference: shapes, tile boundaries, gather, one-hot, counts; the same with RMSNorm and with the ReLU on the pooled
+output; the RMSNorm backward formula as a derivative), `tests/gpu/test_dense.cpp` (element-wise kernels against
+host formulas, fused kernels against the separate steps, column sums, the ReLU masks and casts on both paths, the
+ReLU trunk's three products against the plain products from 7 to 40,000 rows and at 393,216, the same for the two
+layer shapes of a bf16 head, the cast of a float32 gradient to bf16, the side stream, blocking waits),
+`tests/gpu/test_tensor_core_peak.cpp`, and the PyTorch parity tests in `tests/policy/` and `tests/ppo/`.

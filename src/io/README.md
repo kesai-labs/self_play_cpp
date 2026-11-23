@@ -11,14 +11,14 @@ Error handling follows the repo rule: problems with external files come back as 
 | `crc32c.{hpp,cpp}` | Table-driven CRC-32C, plus TFRecord's masked form (`crc32c_mask`). |
 | `file_util.{hpp,cpp}` | `write_all` (handles partial writes and EINTR), `create_directories`, and `AtomicFileWriter` (temporary file in the same directory, fsync, rename, directory fsync). |
 | `safetensors.{hpp,cpp}` | Checkpoint container: `safetensors_write` (atomic) and `safetensors_read` (mmap + full validation), `safetensors_parse` (in-memory, owns its bytes), `tensor_entry_as_span<T>`. |
-| `tensorboard_writer.{hpp,cpp}` | Scalar event files for TensorBoard and wandb: TFRecord framing with hand-encoded `Event` and `Summary` protobufs. |
-| `jsonl_writer.{hpp,cpp}` | Appends one JSON object per log step to a `.jsonl` file and resumes by appending. |
+| `tensorboard_writer.{hpp,cpp}` | Scalar event files for TensorBoard: TFRecord framing with hand-encoded `Event` and `Summary` protobufs. |
+| `jsonl_writer.{hpp,cpp}` | Appends one JSON object per log step to a `.jsonl` file and resumes by appending. The wandb uploader (`src/wandb/`) reads this file: one line becomes one history line of the run. |
 
 Tools that go with the module (Python runs only in `tools/`, with the reference venv `/home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python`):
 
 | Tool | Purpose |
 |---|---|
-| `tools/convert_checkpoint.py` | `.pt` state_dict to safetensors and back, and `compare` (bit-exact). Needs only torch, numpy and the standard library. |
+| `tools/convert_checkpoint.py` | `.pt` state_dict to safetensors and back, and `compare` (bit-exact). Needs only torch, numpy and the standard library. A shared network (`design.shared_network: "true"`, one backbone stored once) becomes a `.pt` file with `critic_backbone.*` copies, as PyTorch's state_dict of such a policy has them; `to-safetensors --shared-network` checks the copies and leaves them out. |
 | `tools/make_io_golden.py` | Regenerates `tests/golden/io/*` (see below). |
 | `tools/verify_checkpoint_roundtrip.sh` | Manual check: released checkpoint to safetensors, C++ read and write, back to `.pt`, then a bit-exact compare. |
 | `tools/check_io_with_python.py` | Manual check: Python's tensorboard reader, numpy and `json` read files written by C++. |

@@ -9,10 +9,14 @@
 
 namespace spc::reference {
 
-// One encoder's parameters in PyTorch layouts and float32 (the master weights; the reference rounds them itself).
+// One encoder's parameters in PyTorch layouts and float32 (the master weights; the reference rounds them itself),
+// and the two options of the second network design (gpu_api.h, SpcSlotEncoderWeights).
 struct SlotEncoderParams {
     int width = 0;          // D
     int feature_count = 0;  // F
+    bool rms_norm = false;     // RMSNorm instead of LayerNorm: beta is not used
+    bool relu_pooled = false;  // the pooled output goes through a ReLU; the backward pass then expects the gradient
+                               // of the value in front of that ReLU (grad_pooled already masked)
     std::vector<float> w1;     // [D][F]
     std::vector<float> b1;     // [D]
     std::vector<float> gamma;  // [D]
@@ -34,6 +38,7 @@ void slot_encoder_forward(const SlotEncoderParams &params, const std::vector<flo
 
 // Adds the parameter gradients for grad_pooled ([rows][D], bf16-representable values) to grads (same shapes as
 // SlotEncoderParams). The sums over rows are rounded to bfloat16 for w1, b1, w2 and b2 before they are added.
+// With rms_norm, grads.beta is left alone.
 void slot_encoder_backward(const SlotEncoderParams &params, const std::vector<float> &inputs,
                            const std::vector<int> &valid_counts, int row_count, int slot_count,
                            const SlotEncoderActivations &activations, const std::vector<float> &grad_pooled,

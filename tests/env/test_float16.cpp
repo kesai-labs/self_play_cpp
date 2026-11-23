@@ -51,3 +51,23 @@ TEST_CASE(every_tail_length_converts_exactly_its_elements) {
         }
     }
 }
+
+// The streaming variant writes the same bits for every alignment of the destination (it stores up to a 32-byte
+// boundary with a masked store, then whole 32-byte blocks without reading them first) and nothing outside.
+TEST_CASE(the_streaming_conversion_writes_the_same_values_at_every_alignment) {
+    std::vector<float> source(203);
+    for (size_t idx = 0; idx < source.size(); ++idx) source[idx] = static_cast<float>(idx) * 0.0731f - 7.0f;
+    alignas(64) uint16_t storage[300];
+    for (size_t destination_offset = 0; destination_offset < 40; ++destination_offset) {
+        for (size_t count : {size_t{0}, size_t{1}, size_t{5}, size_t{15}, size_t{16}, size_t{17}, size_t{47}, size_t{203}}) {
+            std::fill(std::begin(storage), std::end(storage), uint16_t{0xBEEF});
+            uint16_t *destination = storage + 1 + destination_offset;
+            spc::convert_float32_to_float16_streaming(source.data(), destination, count);
+            std::vector<uint16_t> expected(count);
+            spc::convert_float32_to_float16(source.data(), expected.data(), count);
+            CHECK_ARRAY_EQ(std::vector<uint16_t>(destination, destination + count), expected);
+            CHECK_EQ(destination[-1], uint16_t{0xBEEF});
+            CHECK_EQ(destination[count], uint16_t{0xBEEF});
+        }
+    }
+}

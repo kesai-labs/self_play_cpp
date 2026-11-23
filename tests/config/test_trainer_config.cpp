@@ -4,6 +4,8 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <array>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -66,14 +68,15 @@ TEST_CASE(defaults_equal_the_reference_yaml) {
         CHECK(loaded_values[path] == default_text);
     }
 
-    // every parameter of ours outside `runtime` is present in the YAML (so a renamed or removed key is noticed)
+    // every parameter of ours outside this trainer's own sections (`extensions`, `runtime`) is present in the YAML
+    // (so a renamed or removed key is noticed)
     constexpr std::array<std::string_view, 3> ignored = {"eval", "git", "no_model_upload"};
     auto entries = cfg::parse_yaml_subset(yaml_text, ignored);
     REQUIRE(entries.has_value());
     std::map<std::string, int> yaml_paths;
     for (const cfg::YamlEntry &entry : *entries) yaml_paths[entry.path] = entry.line_number;
     for (const auto &[path, default_text] : default_values) {
-        if (path.starts_with("runtime.")) continue;
+        if (path.starts_with("runtime.") || path.starts_with("extensions.")) continue;
         if (!yaml_paths.contains(path)) test::note(std::format("{} is not in the reference YAML", path));
         CHECK(yaml_paths.contains(path));
     }
@@ -88,7 +91,7 @@ TEST_CASE(defaults_keep_the_declaration_order_of_the_reference_yaml) {
     cfg::collect_key_values(TrainerConfig{}, "", key_values);
     size_t entry_idx = 0;
     for (const cfg::KeyValue &key_value : key_values) {
-        if (key_value.path.starts_with("runtime.")) continue;
+        if (key_value.path.starts_with("runtime.") || key_value.path.starts_with("extensions.")) continue;
         REQUIRE(entry_idx < entries->size());
         CHECK_EQ(key_value.path, (*entries)[entry_idx].path);
         ++entry_idx;
@@ -160,6 +163,8 @@ TEST_CASE(yaml_output_reads_back_to_the_same_configuration) {
     config.train.vf_clip_coef = 0.2;
     config.train.stop_after_epochs = 3;
     config.runtime.update_chunk_rows = cfg::AutoOr<int>::of(32768);
+    config.policy.backbone_activation = Activation::relu;
+    config.extensions.encoder_norm = EncoderNormKind::rms_norm;
 
     TrainerConfig reloaded;
     ConfigResult result = config_load_yaml_text(reloaded, config_to_yaml(config, true), "round trip");
@@ -167,10 +172,57 @@ TEST_CASE(yaml_output_reads_back_to_the_same_configuration) {
     REQUIRE(result.has_value());
     CHECK(key_values_of(reloaded) == key_values_of(config));
 
-    // without the runtime section the text has only keys the reference knows
+    CHECK(reloaded.extensions.encoder_norm == EncoderNormKind::rms_norm);
+    CHECK(config_to_yaml(config, true).find("extensions:\n  encoder_norm: rms_norm\n") != std::string::npos);
+
+    // without this trainer's own sections the text has only keys the reference knows
     std::string reference_yaml = config_to_yaml(config, false);
     CHECK(reference_yaml.find("runtime:") == std::string::npos);
+    CHECK(reference_yaml.find("extensions:") == std::string::npos);
+    CHECK(reference_yaml.find("backbone_activation: relu") != std::string::npos);
     CHECK(reference_yaml.find("train:") != std::string::npos);
+}
+
+// The two files a run directory gets (config.yaml: only keys the reference knows; config_full.yaml: everything),
+// for the four network designs, as files in tests/golden/config/<design>/. The evaluation's Python tests read the
+// same files with the reference's own loaders (eval/tests/spc/test_trainer_run_dirs.py): the files are the contract
+// between this writer and that tooling, and neither side imitates the other. After a deliberate change of the
+// writer or of a default, write them anew with SPC_WRITE_GOLDEN_CONFIGS=1 <this test binary> and run the eval tests.
+TEST_CASE(the_config_files_of_a_run_are_the_golden_files) {
+    struct Design {
+        const char *name;
+        std::vector<const char *> overrides;
+    };
+    const std::vector<Design> designs = {
+        {"reference_design", {}},
+        {"second_design", {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm"}},
+        {"second_design_bf16_heads",
+         {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm", "policy.fp32_heads=false", "train.tf32=true"}},
+        {"second_design_bf16_heads_shared",
+         {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm", "policy.fp32_heads=false", "train.tf32=true",
+          "extensions.shared_network=true"}},
+    };
+    const bool write_goldens = std::getenv("SPC_WRITE_GOLDEN_CONFIGS") != nullptr;
+    for (const Design &design : designs) {
+        TrainerConfig config;
+        for (const char *assignment : design.overrides) REQUIRE(config_apply_override(config, assignment).has_value());
+        ConfigResult valid = config_validate(config);
+        if (!valid) test::note(valid.error());
+        REQUIRE(valid.has_value());
+        const std::string directory = std::string(SPC_REPO_ROOT) + "/tests/golden/config/" + design.name;
+        for (auto [file_name, include_own_sections] : {std::pair{"config.yaml", false}, std::pair{"config_full.yaml", true}}) {
+            const std::string path = directory + "/" + file_name;
+            const std::string yaml = config_to_yaml(config, include_own_sections);
+            if (write_goldens) {
+                std::filesystem::create_directories(directory);
+                std::ofstream(path, std::ios::binary) << yaml;
+                test::note("wrote " + path);
+                continue;
+            }
+            test::note(path);
+            CHECK(read_file(path.c_str()) == yaml);
+        }
+    }
 }
 
 TEST_CASE(loading_reports_unknown_keys_and_bad_values_with_the_line) {
@@ -230,6 +282,98 @@ TEST_CASE(validation_ports_the_reference_cross_field_rules) {
     }
 }
 
+TEST_CASE(the_second_network_design_is_selected_by_two_keys) {
+    TrainerConfig config = small_valid_config();
+    CHECK(config.policy.backbone_activation == Activation::gelu);            // the defaults are the reference's
+    CHECK(config.extensions.encoder_norm == EncoderNormKind::layer_norm);
+    REQUIRE(config_apply_override(config, "policy.backbone_activation=relu").has_value());
+    REQUIRE(config_apply_override(config, "extensions.encoder_norm=rms_norm").has_value());
+    CHECK(config.policy.backbone_activation == Activation::relu);
+    CHECK(config.extensions.encoder_norm == EncoderNormKind::rms_norm);
+    ConfigResult result = config_validate(config);
+    if (!result) test::note(result.error());
+    CHECK(result.has_value());
+    // each part alone is valid too
+    TrainerConfig relu_only = small_valid_config();
+    relu_only.policy.backbone_activation = Activation::relu;
+    CHECK(config_validate(relu_only).has_value());
+    TrainerConfig rms_only = small_valid_config();
+    rms_only.extensions.encoder_norm = EncoderNormKind::rms_norm;
+    CHECK(config_validate(rms_only).has_value());
+    CHECK(!config_apply_override(config, "extensions.encoder_norm=batch_norm").has_value());
+    CHECK(config_load_yaml_text(config, "extensions:\n  encoder_norm: layer_norm\n", "f.yaml").has_value());
+    CHECK(config.extensions.encoder_norm == EncoderNormKind::layer_norm);
+}
+
+TEST_CASE(bf16_heads_are_selected_by_the_reference_key_and_need_the_relu_trunk) {
+    TrainerConfig config = small_valid_config();
+    CHECK(config.policy.fp32_heads);  // the reference's default
+    REQUIRE(config_apply_override(config, "policy.fp32_heads=false").has_value());
+    ConfigResult with_gelu = config_validate(config);
+    CHECK(error_mentions(with_gelu, "policy.fp32_heads: false (bf16 heads) is implemented for policy.backbone_activation=relu only"));
+    REQUIRE(config_apply_override(config, "policy.backbone_activation=relu").has_value());
+    // the reference's rule: tf32=false (pure float32 products) with bf16 precision requires float32 heads
+    ConfigResult without_tf32 = config_validate(config);
+    CHECK(error_mentions(without_tf32, "train.tf32: false with train.precision=bfloat16 requires policy.fp32_heads=true"));
+    REQUIRE(config_apply_override(config, "train.tf32=true").has_value());
+    ConfigResult with_relu = config_validate(config);
+    if (!with_relu) test::note(with_relu.error());
+    CHECK(with_relu.has_value());
+    REQUIRE(config_apply_override(config, "extensions.encoder_norm=rms_norm").has_value());
+    CHECK(config_validate(config).has_value());
+    // reference keys: both are in the config.yaml the evaluation reads
+    const std::string reference_yaml = config_to_yaml(config, false);
+    CHECK(reference_yaml.find("fp32_heads: false") != std::string::npos);
+    CHECK(reference_yaml.find("tf32: true") != std::string::npos);
+    // with float32 heads TensorFloat-32 products would be needed, which this trainer does not have
+    TrainerConfig float32_heads = small_valid_config();
+    float32_heads.train.tf32 = true;
+    CHECK(error_mentions(config_validate(float32_heads), "train.tf32"));
+}
+
+// extensions.shared_network: one backbone for actor and critic. The reference removed the option (as
+// policy.shared_network) with its commit cda8d310, so here it is a key of this trainer's own section: config.yaml,
+// which holds only keys the reference knows, does not carry it, and config_full.yaml does.
+TEST_CASE(a_shared_network_is_selected_by_one_key_and_needs_the_relu_trunk_and_bf16_heads) {
+    const char *requirement = "extensions.shared_network: true (one backbone for actor and critic) is implemented for "
+                              "policy.backbone_activation=relu with policy.fp32_heads=false only";
+    TrainerConfig config = small_valid_config();
+    CHECK(!config.extensions.shared_network);  // the default: two networks, as in the reference
+    CHECK(!config_apply_override(config, "policy.shared_network=true").has_value());  // not a key of the reference
+    REQUIRE(config_apply_override(config, "extensions.shared_network=true").has_value());
+    CHECK(config.extensions.shared_network);
+    CHECK(error_mentions(config_validate(config), requirement));  // GELU trunk, float32 heads
+    REQUIRE(config_apply_override(config, "policy.backbone_activation=relu").has_value());
+    CHECK(error_mentions(config_validate(config), requirement));  // float32 heads
+    REQUIRE(config_apply_override(config, "policy.fp32_heads=false").has_value());
+    REQUIRE(config_apply_override(config, "train.tf32=true").has_value());
+    ConfigResult with_layer_norm = config_validate(config);
+    if (!with_layer_norm) test::note(with_layer_norm.error());
+    CHECK(with_layer_norm.has_value());  // either encoder norm
+    REQUIRE(config_apply_override(config, "extensions.encoder_norm=rms_norm").has_value());
+    ConfigResult fastest = config_validate(config);
+    if (!fastest) test::note(fastest.error());
+    CHECK(fastest.has_value());
+    {
+        TrainerConfig with_gelu = config;
+        with_gelu.policy.backbone_activation = Activation::gelu;
+        CHECK(error_mentions(config_validate(with_gelu), requirement));
+    }
+
+    const std::string full_yaml = config_to_yaml(config, true);
+    CHECK(full_yaml.find("extensions:\n  encoder_norm: rms_norm\n  shared_network: true\n") != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("shared_network") == std::string::npos);
+    TrainerConfig reloaded;
+    REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
+    CHECK(reloaded.extensions.shared_network);
+    CHECK(key_values_of(reloaded) == key_values_of(config));
+    // a config_full.yaml written before the option existed has no such key and means two networks
+    TrainerConfig older;
+    REQUIRE(config_load_yaml_text(older, "extensions:\n  encoder_norm: rms_norm\n", "f.yaml").has_value());
+    CHECK(!older.extensions.shared_network);
+    CHECK(error_mentions(config_load_yaml_text(older, "extensions:\n  shared_network: both\n", "f.yaml"), "f.yaml: line 2"));
+}
+
 TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     auto rejects = [](auto &&change, std::string_view key) {
         TrainerConfig config = small_valid_config();
@@ -240,6 +384,8 @@ TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
         return rejected;
     };
     CHECK(rejects([](TrainerConfig &config) { config.policy.encoder_activation = Activation::tanh; }, "policy.encoder_activation"));
+    CHECK(rejects([](TrainerConfig &config) { config.policy.backbone_activation = Activation::tanh; }, "policy.backbone_activation"));
+    CHECK(rejects([](TrainerConfig &config) { config.policy.encoder_layer_norm = false; }, "policy.encoder_layer_norm"));
     CHECK(rejects([](TrainerConfig &config) { config.policy.backbone_layer_norm = true; }, "policy.backbone_layer_norm"));
     CHECK(rejects([](TrainerConfig &config) { config.policy.action_type = ActionType::continuous; }, "policy.action_type"));
     CHECK(rejects([](TrainerConfig &config) { config.policy.lane_input_size = 512; }, "policy.lane_input_size"));
@@ -248,5 +394,8 @@ TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     CHECK(rejects([](TrainerConfig &config) { config.train.rollout_dtype = RolloutDtype::float32; }, "train.rollout_dtype"));
     CHECK(rejects([](TrainerConfig &config) { config.train.device = "cpu"; }, "train.device"));
     CHECK(rejects([](TrainerConfig &config) { config.train.batch_size = cfg::AutoOr<int64_t>::of(2 * 4 * 256 * 64); }, "train.batch_size"));
-    CHECK(rejects([](TrainerConfig &config) { config.wandb = true; }, "wandb"));
+    // wandb is supported: the trainer starts an uploader process for it (src/wandb)
+    TrainerConfig with_wandb;
+    with_wandb.wandb = true;
+    CHECK(config_validate(with_wandb).has_value());
 }

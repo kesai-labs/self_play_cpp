@@ -15,6 +15,36 @@ namespace golden {
 
 inline const char *SMALL_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small.safetensors";
 inline const char *FULL_PATH = SPC_REPO_ROOT "/tests/golden_large/policy_full.safetensors";
+// The design modes of the exporter (its file comment): the small network with a ReLU trunk, with the reference's
+// encoders as PyTorch modules, with RMSNorm encoders, with both (the second design); at the production sizes the
+// released checkpoint through the PyTorch modules and the second design.
+inline const char *SMALL_RELU_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu.safetensors";
+inline const char *SMALL_DENSE_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_dense.safetensors";
+inline const char *SMALL_RMS_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_rms.safetensors";
+inline const char *SMALL_DESIGN2_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_design2.safetensors";
+inline const char *FULL_DENSE_PATH = SPC_REPO_ROOT "/tests/golden_large/policy_full_dense.safetensors";
+inline const char *FULL_DESIGN2_PATH = SPC_REPO_ROOT "/tests/golden_large/policy_full_design2.safetensors";
+// the reference's ReLU trunk and fused encoders with its policy.fp32_heads: false (bf16 heads): bit-level checks
+inline const char *SMALL_RELU_BF16_HEADS_PATH =
+    SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu_bf16_heads.safetensors";
+// the same with an actor head of 512 units and a critic head of 32
+inline const char *SMALL_RELU_BF16_HEADS_UNEQUAL_PATH =
+    SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu_bf16_heads_unequal.safetensors";
+// the second design with the reference's policy.fp32_heads: false (bf16 heads)
+inline const char *SMALL_DESIGN2_BF16_HEADS_PATH =
+    SPC_REPO_ROOT "/tests/golden/policy/policy_small_design2_bf16_heads.safetensors";
+inline const char *FULL_DESIGN2_BF16_HEADS_PATH =
+    SPC_REPO_ROOT "/tests/golden_large/policy_full_design2_bf16_heads.safetensors";
+// The exporter's shared modes (extensions.shared_network: one backbone for actor and critic; the reference's policy
+// with critic_backbone = actor_backbone and one backbone pass, as its code had the option before commit cda8d310):
+// the reference's own fused encoders with a ReLU trunk and bf16 heads, and the second design with bf16 heads at the
+// small and at the production sizes.
+inline const char *SMALL_RELU_BF16_HEADS_SHARED_PATH =
+    SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu_bf16_heads_shared.safetensors";
+inline const char *SMALL_DESIGN2_BF16_HEADS_SHARED_PATH =
+    SPC_REPO_ROOT "/tests/golden/policy/policy_small_design2_bf16_heads_shared.safetensors";
+inline const char *FULL_DESIGN2_BF16_HEADS_SHARED_PATH =
+    SPC_REPO_ROOT "/tests/golden_large/policy_full_design2_bf16_heads_shared.safetensors";
 
 struct GoldenFile {
     spc::SafetensorsFile file;
@@ -26,7 +56,7 @@ inline GoldenFile open(const char *path) {
     auto file = spc::safetensors_read(path);
     if (!file) {
         test::note(std::format("{}\n    regenerate with: cd <reference checkout> && .venv/bin/python "
-                               "{}/tools/export_policy_goldens.py small|full",
+                               "{}/tools/export_policy_goldens.py <mode>   (modes: the script's file comment)",
                                file.error(), SPC_REPO_ROOT));
     }
     REQUIRE(file.has_value());
@@ -53,6 +83,15 @@ inline std::string metadata(const GoldenFile &golden, const std::string &key) {
     test::note(std::format("golden metadata '{}' is missing in {}", key, golden.path));
     REQUIRE(false);
     return {};
+}
+
+// The GPU model the golden values were computed on. Files exported before the exporter recorded it came from the
+// development machine's RTX 5090.
+inline std::string gpu_name(const GoldenFile &golden) {
+    for (const auto &[metadata_key, value] : golden.file.metadata) {
+        if (metadata_key == "gpu_name") return value;
+    }
+    return "NVIDIA GeForce RTX 5090";
 }
 
 inline int metadata_int(const GoldenFile &golden, const std::string &key) {
@@ -96,7 +135,17 @@ inline spc::PolicyShape policy_shape(const GoldenFile &golden) {
     sizes.backbone_layer_count = metadata_int(golden, "policy.backbone_num_layers");
     sizes.actor_head_width = metadata_int(golden, "policy.actor_hidden_size");
     sizes.critic_head_width = metadata_int(golden, "policy.critic_hidden_size");
-    return spc::policy_shape(observation, sizes);
+    // The design: the reference's own keys for the trunk activation and the heads' precision, and for the norm a key
+    // that only the exporter's RMSNorm modes write.
+    spc::PolicyDesign design;
+    if (metadata(golden, "policy.backbone_activation") == "relu") design.trunk_activation = spc::TrunkActivation::relu;
+    design.fp32_heads = metadata(golden, "policy.fp32_heads") == "True";
+    for (const auto &[metadata_key, value] : golden.file.metadata) {
+        if (metadata_key == "extensions.encoder_norm" && value == "rms_norm") design.encoder_norm = spc::EncoderNorm::rms_norm;
+        // written by the exporter's shared modes ("true") and, since they exist, by all others ("false")
+        if (metadata_key == "extensions.shared_network" && value == "true") design.shared_network = true;
+    }
+    return spc::policy_shape(observation, sizes, design);
 }
 
 }  // namespace golden

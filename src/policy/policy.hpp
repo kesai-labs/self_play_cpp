@@ -16,6 +16,44 @@
 // The ego and the context encoder run through the same fused kernels as the slot encoders, as one always-valid
 // slot. The reference runs these two as dense PyTorch layers; the math is the same, the accumulation order of the
 // two small matrix products differs.
+//
+// The second network design (PolicyDesign; the user's ablation of 2026-11-21, built because it is faster on the
+// GPU: on an RTX PRO 6000 an update step takes 187.9 ms instead of 214.0 ms and a rollout's forward pass 4.53 ms
+// instead of 5.03 ms; the ReLU trunk alone gives 202.9 ms, RMSNorm alone 199.5 ms). Whether it trains as well is
+// what its ablation run is for. Its two parts can be chosen separately:
+//   trunk_activation relu   ReLU instead of GELU in the trunk (the reference's policy.backbone_activation: relu).
+//                           The activation then costs no pass over the activations: the first ReLU is the last
+//                           store of the encoder kernels, the others are epilogues of the matrix products, and the
+//                           backward pass masks inside the input-gradient products, which read ReLU bit masks
+//                           (one bit per value). The encoder kernels write the first mask, the cast in front of
+//                           the float32 head the last; a hidden layer's takes one pass over its activation.
+//   encoder_norm rms_norm   torch.nn.RMSNorm(width, eps 1e-5) instead of nn.LayerNorm in the encoders: no mean,
+//                           no bias (the parameter "<encoder>.1.bias" does not exist). Not in the reference.
+//
+// bf16 heads (PolicyDesign::fp32_heads == false, the reference's policy.fp32_heads: false; the user's ablation of
+// 2026-11-21 for the highest SPS and MFU, on top of the second design). The head is then two more bf16 products
+// behind the trunk, as PyTorch computes it under autocast:
+//   -> Linear -> ReLU -> Linear in bfloat16 -> cast to f32       logits or the value, rounded to bf16
+// and the loss gradient of the head's output is rounded to bf16 on its way back. No float32 product and no cast of
+// the trunk's output is left. Implemented for the ReLU trunk only: the head's ReLU and the trunk's last ReLU run
+// inside the products like the trunk's other ReLUs (policy_forward_train, policy_backward). On an RTX PRO 6000 an
+// update step of the second design then takes 169.8 ms instead of 188.3 ms (MFU 55.6 %) and a rollout's forward
+// pass of 32,768 rows 4.22 ms instead of 4.54 ms.
+//
+// Shared network (PolicyDesign::shared_network, extensions.shared_network; the user's ablation of 2026-11-22). The
+// reference had it as policy.shared_network until its commit cda8d310 removed the option (read
+// pufferlib/ocean/torch.py at 73ffdcbb): the critic has no backbone of its own, both heads read the output of the
+// actor's backbone:
+//   observation row -> six encoders -> trunk (one copy)  -> actor head  -> action logits
+//                                                        -> critic head -> the value
+// One backbone pass per transition instead of two, in the rollout and in the update: 51.4 % of the matmul FLOPs
+// with the default sizes. The parameters are the tensors "actor_backbone.*", "actor_head.*" and "critic_head.*";
+// there is no "critic_backbone.*" (in PyTorch's state_dict those keys exist and hold the same tensors). In the
+// backward pass each head gives a bf16 gradient of the trunk's output; the two are added in bf16, as autograd adds
+// the gradients of a tensor with two consumers, and one backward pass runs through the backbone. The gradient
+// clipping groups are the backbone with the actor head, and the critic head alone, as the reference's trainer
+// formed them by name ("critic" in the parameter's name). Implemented for the ReLU trunk with bf16 heads only
+// (policy_shape checks it), with either encoder norm.
 #pragma once
 
 #include "gpu/device.hpp"
@@ -52,22 +90,40 @@ struct PolicySizes {
     int action_count = 12;
 };
 
+// The choices that make a network design (see the file comment). The default is the reference's released design.
+enum class TrunkActivation { gelu, relu };
+enum class EncoderNorm { layer_norm, rms_norm };
+struct PolicyDesign {
+    TrunkActivation trunk_activation = TrunkActivation::gelu;
+    EncoderNorm encoder_norm = EncoderNorm::layer_norm;
+    // false: the heads compute in bfloat16 like the trunk (file comment, "bf16 heads"). The parameters are the same
+    // tensors either way. Needs trunk_activation relu (policy_shape checks it).
+    bool fp32_heads = true;
+    // true: one backbone for actor and critic (file comment, "Shared network"). Needs trunk_activation relu and
+    // fp32_heads false (policy_shape checks it).
+    bool shared_network = false;
+};
+
 struct EncoderShape {
     std::string name;     // state_dict module name: "ego_encoder", "lane_encoder", ...
     int width = 0;        // D
     int feature_pad = 0;  // padded input features of the fused kernels
     int concat_offset = 0;  // first column of this encoder's output in the concatenated features
-    std::string forward_stage_name, backward_stage_name;  // labels for gpu::device_stage profiling
+    // labels for gpu::device_stage profiling; the backward pass has three phases (main kernel, second-layer weight
+    // gradient kernel, reduction of the per-block partial sums)
+    std::string forward_stage_name, backward_stage_name, backward_w2_stage_name, backward_reduce_stage_name;
     SpcObsBlock obs{};    // columns of this encoder's input; rows, row_index and row_stride are set per call
 };
 
 struct PolicyShape {
     PolicyObservationLayout observation;
     PolicySizes sizes;
+    PolicyDesign design;
     std::vector<EncoderShape> encoders;  // concatenation order
     int concat_width = 0;                // 1152 with the default config
 };
-PolicyShape policy_shape(const PolicyObservationLayout &observation, const PolicySizes &sizes);
+PolicyShape policy_shape(const PolicyObservationLayout &observation, const PolicySizes &sizes,
+                         const PolicyDesign &design = {});
 
 enum class Network { actor = 0, critic = 1 };
 
@@ -82,7 +138,8 @@ struct ParamTensor {
 };
 
 struct EncoderParamOffsets {
-    int64_t w1 = 0, b1 = 0, gamma = 0, beta = 0, w2 = 0, b2 = 0;
+    int64_t w1 = 0, b1 = 0, gamma = 0, w2 = 0, b2 = 0;
+    int64_t beta = -1;  // -1 with EncoderNorm::rms_norm, which has no bias
 };
 
 struct NetworkParamOffsets {
@@ -90,19 +147,32 @@ struct NetworkParamOffsets {
     std::vector<int64_t> trunk_weight;          // [backbone_layer_count], each [hidden][in]
     std::vector<int64_t> trunk_bias;
     int64_t head_w1 = 0, head_b1 = 0, head_w2 = 0, head_b2 = 0;
-    int64_t begin = 0, end = 0;                 // this network's contiguous range (gradient clipping group)
+    // This network's contiguous range, its gradient clipping group. With a shared network the critic's encoder and
+    // trunk offsets are the actor's (the same tensors), the actor's range is the backbone and the actor head, and
+    // the critic's range is the critic head.
+    int64_t begin = 0, end = 0;
 };
 
 struct ParamLayout {
-    std::vector<ParamTensor> tensors;   // flat-buffer order: all actor tensors, then all critic tensors
+    // flat-buffer order: all actor tensors, then all critic tensors (with a shared network: the backbone, the actor
+    // head, the critic head)
+    std::vector<ParamTensor> tensors;
     std::array<NetworkParamOffsets, 2> networks;  // indexed by Network
     int64_t total_count = 0;
+    PolicyDesign design;  // the design these parameters belong to (checkpoints record it and check it on loading)
 };
 ParamLayout param_layout(const PolicyShape &shape);
 
+// Names of the design choices as checkpoints and golden files store them: "gelu" / "relu", "layer_norm" / "rms_norm",
+// "float32" / "bfloat16", "true" / "false".
+const char *trunk_activation_name(TrunkActivation activation);
+const char *encoder_norm_name(EncoderNorm norm);
+const char *head_precision_name(bool fp32_heads);
+const char *shared_network_name(bool shared_network);  // "true" / "false"
+
 // Matmul FLOPs of one observation row through actor and critic: forward, and forward + backward. Same counting
 // rule as Drive.matmul_flops_per_transition in the reference (2 FLOPs per weight per slot row; an encoder's first
-// layer has no input gradient), so MFU values are comparable.
+// layer has no input gradient), so MFU values are comparable. A shared network counts its backbone once.
 struct PolicyFlops {
     double forward = 0.0;
     double forward_and_backward = 0.0;
@@ -111,11 +181,19 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape);
 
 // ---- device state
 
-// Working copies of one network's weights in the formats the kernels and cuBLAS read.
+// Working copies of one network's weights in the formats the kernels and cuBLAS read. With a shared network the
+// critic's entry holds its head only (encoders and trunk stay empty: both heads read the actor's backbone).
 struct NetworkWeights {
     std::vector<SpcSlotEncoderWeights> encoders;
     std::vector<uint16_t *> trunk_weight;  // bf16 [hidden][in], PyTorch (out, in) layout
     std::vector<uint16_t *> trunk_bias;    // bf16 [hidden]
+    // The head's first weight as three bf16 pieces whose sum is the float32 weight (high, middle, low; each
+    // [head width][hidden]), for Policy::inference_head_on_tensor_cores. Null with bf16 heads.
+    std::array<uint16_t *, 3> head_w1_pieces = {nullptr, nullptr, nullptr};
+    // bf16 copies of the head's weights and biases, PyTorch (out, in) layout, for PolicyDesign::fp32_heads == false
+    // (null otherwise): head_w1 [head width][hidden], head_b1 [head width], head_w2 [outputs][head width],
+    // head_b2 [outputs]
+    uint16_t *head_w1 = nullptr, *head_b1 = nullptr, *head_w2 = nullptr, *head_b2 = nullptr;
     // slot encoder buffers that are written by policy_refresh_weights (the pointers above are const views)
     struct EncoderBuffers {
         uint16_t *w1_padded, *w2, *w2_chunked;
@@ -130,6 +208,14 @@ struct Policy {
     float *params = nullptr;  // device f32 [layout.total_count], the master weights
     float *grads = nullptr;   // device f32 [layout.total_count], accumulated by policy_backward
     std::array<NetworkWeights, 2> weights;  // indexed by Network
+    // policy_forward_inference computes the first layer of the float32 heads as three bf16 tensor-core products
+    // (gpu/linear.hpp linear_forward_relu_bf16x3) instead of one float32 product. The trunk's output is bf16 and
+    // the float32 weight is split exactly, so logits and values are the same up to the order of float32
+    // additions (about 1e-6 relative), no longer bit-identical to PyTorch's. false (the default of this struct,
+    // which the PyTorch parity tests use): the float32 product, as in the reference and in policy_forward_train.
+    // The trainer sets it from runtime.inference_head_on_tensor_cores. Without effect with bf16 heads, which are
+    // tensor-core products anyway.
+    bool inference_head_on_tensor_cores = false;
 };
 
 // Allocates the parameter buffers (zero-filled) and the working copies.
@@ -141,19 +227,32 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy);
 
 // ---- inference (rollouts): no stored activations
 
+// The encoders' inputs for one batch of rows, decoded from the observation rows once and read by the encoder
+// kernels of both networks (SpcSlotInput in gpu_api.h).
+struct EncoderInputs {
+    std::vector<uint16_t *> x_by_block;  // per encoder: bf16 [rows / 64][slots][64][feature_pad] (forward kernels)
+    std::vector<uint16_t *> x_by_row;    // per encoder: bf16 [rows][slots][feature_pad] (backward kernels); null in
+                                         // an inference workspace
+    std::vector<int32_t *> counts;       // per encoder: [rows] valid-slot counts; null for the always-valid encoders
+};
+
 struct InferenceWorkspace {
     int row_capacity = 0;
-    uint16_t *features_a = nullptr;  // bf16 [rows][max(concat, hidden)]
+    EncoderInputs inputs;
+    uint16_t *features_a = nullptr;  // bf16 [rows][max(concat, hidden)]; with bf16 heads also the heads' activations
     uint16_t *features_b = nullptr;
-    float *head_in = nullptr;        // f32 [rows][hidden]
-    float *head_hidden = nullptr;    // f32 [rows][head width]
+    // the same shape: the critic's encoder outputs, written while the actor runs; with a shared network the heads'
+    // bf16 outputs (the trunk's output must outlive the first head)
+    uint16_t *features_critic = nullptr;
+    float *head_in = nullptr;        // f32 [rows][hidden]; null with bf16 heads
+    float *head_hidden = nullptr;    // f32 [rows][head width]; null with bf16 heads
     float *logits = nullptr;         // f32 [rows][action_count]  (output of the actor)
     float *values = nullptr;         // f32 [rows]                (output of the critic)
 };
 void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspace, const PolicyShape &shape,
                                 int row_capacity);
 // Runs both networks on row_count observation rows (row b is observation_rows[row_index ? row_index[b] : b]) and
-// leaves the logits and values in the workspace.
+// leaves the logits and values in the workspace. A shared network runs its backbone once and both heads on it.
 void policy_forward_inference(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,
                               const uint16_t *observation_rows, const int32_t *row_index, int row_count);
 
@@ -161,34 +260,61 @@ void policy_forward_inference(gpu::Device &device, const Policy &policy, Inferen
 
 struct TrainWorkspace {
     int row_capacity = 0;
-    uint16_t *observations = nullptr;  // f16 [rows][row_float_count]: this chunk's observation rows, contiguous
-    std::vector<int32_t *> counts;     // per encoder: [rows] valid-slot counts; null for the always-valid encoders
+    EncoderInputs inputs;            // this chunk's encoder inputs
     std::vector<uint16_t *> normed;  // per encoder: bf16 [rows * slots][D]
     std::vector<uint8_t *> argmax;   // per encoder: [rows][D]
-    uint16_t *concat = nullptr;             // bf16 [rows][concat], the encoder outputs before the first GELU
-    std::vector<uint16_t *> trunk_in;       // per layer: bf16 [rows][in], the layer's input (after GELU)
-    std::vector<uint16_t *> trunk_pre;      // per layer: bf16 [rows][hidden], before GELU
-    uint16_t *trunk_out = nullptr;          // bf16 [rows][hidden], after the last GELU
-    float *head_in = nullptr;               // f32 [rows][hidden]
-    float *head_hidden = nullptr;           // f32 [rows][head width], after ReLU
+    // The trunk's stored activations. With a GELU trunk the backward pass needs every value in front of a GELU:
+    //   concat [rows][concat], trunk_in[layer] [rows][in] (the layer's input, after GELU), trunk_pre[layer]
+    //   [rows][hidden] (its output before GELU)
+    // With a ReLU trunk it needs only which values were positive:
+    //   trunk_in[layer] for layer 0 .. layer count (the last one is the trunk's output; entry 0 is the encoders'
+    //   output after the fused ReLU), trunk_mask[layer] = the ReLU mask of trunk_in[layer] (gpu_api.h,
+    //   spc_relu_mask_bytes); concat and trunk_pre stay empty.
+    uint16_t *concat = nullptr;
+    std::vector<uint16_t *> trunk_in;
+    std::vector<uint16_t *> trunk_pre;
+    std::vector<uint8_t *> trunk_mask;
+    // The head. What the caller reads and writes is float32 in both precisions: head_out and grad_head_out.
     float *head_out = nullptr;              // f32 [rows][action_count] (actor) or [rows][1] (critic)
     float *grad_head_out = nullptr;         // f32, same shape as head_out: the loss gradient, set by the caller
+    // float32 heads (PolicyDesign::fp32_heads; null otherwise):
+    float *head_in = nullptr;               // f32 [rows][hidden]: the trunk's output (bf16 values)
+    float *head_hidden = nullptr;           // f32 [rows][head width], after ReLU
     float *grad_head_hidden = nullptr;      // f32 [rows][head width]
     float *grad_head_in = nullptr;          // f32 [rows][hidden]
-    uint16_t *grad_a = nullptr;             // bf16 [rows][max(concat, hidden)]
-    uint16_t *grad_b = nullptr;
-    uint16_t *grad_weight = nullptr;        // bf16 [hidden][max(concat, hidden)]: one layer's weight gradient
+    // bf16 heads (null otherwise). The head reads trunk_in[layer count], the trunk's output, directly.
+    uint16_t *head_hidden_bf16 = nullptr;   // bf16 [rows][head width], after ReLU
+    uint8_t *head_hidden_mask = nullptr;    // its ReLU mask (spc_relu_mask_bytes(rows, head width))
+    uint16_t *head_out_bf16 = nullptr;      // bf16 [rows][outputs]; head_out is its cast
+    uint16_t *grad_head_out_bf16 = nullptr; // bf16 [rows][outputs]: grad_head_out rounded to bf16
+    // Shared network (PolicyDesign::shared_network; null otherwise): the critic head's buffers. The fields above are
+    // then the actor head's, and both heads read trunk_in[layer count].
+    float *critic_head_out = nullptr;              // f32 [rows][1]: the values
+    float *critic_grad_head_out = nullptr;         // f32 [rows][1]: the value loss gradient, set by the caller
+    uint16_t *critic_head_hidden_bf16 = nullptr;   // bf16 [rows][critic head width], after ReLU
+    uint8_t *critic_head_hidden_mask = nullptr;    // its ReLU mask
+    uint16_t *critic_head_out_bf16 = nullptr;      // bf16 [rows][1]
+    uint16_t *critic_grad_head_out_bf16 = nullptr; // bf16 [rows][1]
+    uint16_t *grad_c = nullptr;                    // bf16, like grad_a: the critic head's gradient of the trunk's output
+    uint16_t *grad_a = nullptr;             // bf16 [rows][widest bf16 activation row]: max(concat, hidden), with bf16
+    uint16_t *grad_b = nullptr;             // heads also the head widths
+    uint16_t *grad_weight = nullptr;        // bf16: one weight gradient at a time, a trunk or head layer's [out][in]
+                                            // or an encoder's second layer [D][D]
+    uint16_t *grad_bias = nullptr;          // bf16 [max(hidden, head width, outputs)]: one bias gradient at a time
+                                            // (ReLU trunk)
     float *column_sum_scratch = nullptr;    // f32 scratch of the bias gradients
     SpcSlotEncoderScratch encoder_scratch{};
 };
 void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, const PolicyShape &shape,
                             int row_capacity);
-// Bytes of device memory a TrainWorkspace needs per row (to size row_capacity from free memory).
+// Bytes of device memory a TrainWorkspace needs per row (to size row_capacity from free memory), including the
+// scratch that grows with the rows. Not included: the second-layer weight-gradient partials and the floors of the
+// block counts, which depend on the GPU's SM count and not on the rows (about 0.1 GB on a 188-SM GPU).
 int64_t train_workspace_bytes_per_row(const PolicyShape &shape);
 
-// Copies the chunk's observation rows (row b is observation_rows[row_index ? row_index[b] : b]) into the workspace
-// and extracts their valid-slot counts. The forward and backward passes of both networks then read sequential
-// memory; following row_index inside the kernels costs the backward pass about a third of its speed.
+// Decodes the chunk's observation rows (row b is observation_rows[row_index ? row_index[b] : b]) into the encoder
+// inputs of the workspace. The forward and backward passes of both networks then read those: sequential memory in
+// 16-byte pieces instead of single values behind row_index.
 void policy_prepare_chunk(gpu::Device &device, const Policy &policy, TrainWorkspace &workspace,
                           const uint16_t *observation_rows, const int32_t *row_index, int row_count);
 // Forward pass of one network on the prepared chunk; leaves the head output in workspace.head_out.
@@ -197,5 +323,13 @@ void policy_forward_train(gpu::Device &device, const Policy &policy, Network net
 // Backward pass for the preceding policy_forward_train call of the same network. Reads workspace.grad_head_out
 // and adds this network's parameter gradients to policy.grads.
 void policy_backward(gpu::Device &device, Policy &policy, Network network, TrainWorkspace &workspace, int row_count);
+
+// The two passes of a shared network (PolicyDesign::shared_network; the two functions above refuse one, these refuse
+// a policy without it). Forward: the backbone once on the prepared chunk, then both heads; leaves the logits in
+// workspace.head_out and the values in workspace.critic_head_out. Backward: reads workspace.grad_head_out (the
+// logits' gradient) and workspace.critic_grad_head_out (the values' gradient), adds both heads' parameter gradients
+// and, from the bf16 sum of the heads' gradients of the trunk's output, the backbone's to policy.grads.
+void policy_forward_train_shared(gpu::Device &device, const Policy &policy, TrainWorkspace &workspace, int row_count);
+void policy_backward_shared(gpu::Device &device, Policy &policy, TrainWorkspace &workspace, int row_count);
 
 }  // namespace spc

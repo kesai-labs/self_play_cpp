@@ -24,18 +24,17 @@ typedef struct CUstream_st *spc_stream_t;  // the same type as cudaStream_t
 // Observation access. One encoder's input inside the flat observation rows.
 //
 // Logical row b of a batch is the physical row row_index[b] (or b when row_index is NULL), so a minibatch reads its
-// permuted transitions straight from the rollout buffer without a gather pass.
+// permuted transitions straight from the rollout buffer.
 // A block has slot_count slots of raw_feature_count columns each. For traffic controls the last two raw columns are
 // a type index and a state index that expand to one-hot features (one_hot_type_count, one_hot_state_count > 0):
 // feature_count = raw_feature_count - 2 + one_hot_type_count + one_hot_state_count. Otherwise the counts are 0 and
 // feature_count == raw_feature_count.
-// The number of valid slots of batch row b is counts[b] when counts is given (already clamped to [0, slot_count]);
-// otherwise it is read from count_column of the row as a float and clamped; count_column -1 without counts means
-// every slot is valid (ego and context blocks, which are encoded as one slot).
+// The number of valid slots of batch row b is the float in count_column of the row, truncated and clamped to
+// [0, slot_count]; count_column -1 means every slot is valid (ego and context blocks, which are encoded as one
+// slot).
 typedef struct SpcObsBlock {
     const uint16_t *rows;      // f16 [physical rows][row_stride]
     const int32_t *row_index;  // [batch rows] or NULL
-    const int32_t *counts;     // [batch rows] or NULL
     int64_t row_stride;        // values per physical row
     int32_t column_offset;     // column of slot 0, feature 0
     int32_t slot_count;
@@ -46,14 +45,36 @@ typedef struct SpcObsBlock {
     int32_t count_column;
 } SpcObsBlock;
 
-// Copies the rows a batch reads into contiguous memory: rows_out[b] = rows[row_index[b]], row_stride values each.
-// The update does this once per chunk, so that its kernels read sequential memory instead of following row_index.
-int spc_gather_observation_rows(spc_stream_t stream, const uint16_t *rows, const int32_t *row_index,
-                                int32_t row_count, int32_t row_stride, uint16_t *rows_out);
-// counts_out[b] = the valid-slot count of row b: the float in count_column of rows[b] (contiguous rows of
-// row_stride values), truncated and clamped to [0, slot_count].
-int spc_extract_slot_counts(spc_stream_t stream, const uint16_t *rows, int32_t row_count, int32_t row_stride,
-                            int32_t count_column, int32_t slot_count, int32_t *counts_out);
+// One encoder's input for a batch of rows, decoded once per batch by spc_slot_encoder_prepare_input into the
+// layouts the encoder kernels' first matrix product reads; the kernels of both networks then read the same
+// prepared input. There are two orders of the same bf16 values, because the forward kernel walks a block of 64
+// rows slot by slot and the backward kernel walks the (row, slot) pairs row by row, and each is fast only when
+// its tiles of 64 rows are contiguous memory:
+//   x_by_block  [ceil(row_count / 64)][slot_count][64][feature_pad]   forward kernel; rows past row_count are zero
+//   x_by_row    [row_count][slot_count][feature_pad]                  backward kernel; NULL when only the forward
+//                                                                     kernel runs (inference)
+// The columns from feature_count to feature_pad are zero. Both arrays are 16-byte aligned.
+#define SPC_SLOT_INPUT_BLOCK_ROWS 64
+typedef struct SpcSlotInput {
+    const uint16_t *x_by_block;
+    const uint16_t *x_by_row;
+    const int32_t *counts;   // [row_count] valid slots per row, in [0, slot_count]; NULL: every slot is valid
+    int32_t slot_count;
+    int32_t feature_count;
+    int32_t feature_pad;     // the tile width the input was prepared with; must equal the encoder's feature_pad
+} SpcSlotInput;
+
+// Decodes the block of every batch row: bf16(feature f of slot s) with the traffic-control columns expanded to
+// one-hot features, in the two orders of SpcSlotInput (x_by_row_out may be NULL), and counts_out[b] = the row's
+// valid-slot count. counts_out is required exactly when obs->count_column >= 0. feature_pad is 16 or 32.
+// x_by_block_out holds spc_slot_input_block_rows(row_count) * slot_count * feature_pad values.
+int spc_slot_encoder_prepare_input(spc_stream_t stream, const SpcObsBlock *obs, int32_t row_count,
+                                   int32_t feature_pad, uint16_t *x_by_block_out, uint16_t *x_by_row_out,
+                                   int32_t *counts_out);
+// row_count rounded up to whole blocks of the forward kernel.
+static inline int64_t spc_slot_input_block_rows(int64_t row_count) {
+    return (row_count + SPC_SLOT_INPUT_BLOCK_ROWS - 1) / SPC_SLOT_INPUT_BLOCK_ROWS * SPC_SLOT_INPUT_BLOCK_ROWS;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Fused slot encoder: per slot Linear(F -> D) -> LayerNorm(D, eps 1e-5) -> ReLU -> Linear(D -> D), then the maximum
@@ -63,15 +84,30 @@ int spc_extract_slot_counts(spc_stream_t stream, const uint16_t *rows, int32_t r
 //   normed   = bf16(relu(layer_norm_f32(pre_norm) * gamma + beta))
 //   encoded  = bf16(normed @ W2^T + b2)
 // width D is 64, 128 or 256; features are zero-padded to feature_pad = 16 (F <= 16) or 32; D = 256 needs F <= 16.
+//
+// Two options of this trainer's second network design (the reference's kernels have neither):
+//   SPC_ENCODER_NORM_RMS  torch.nn.RMSNorm(D, eps 1e-5) in place of the LayerNorm:
+//                         normed = bf16(relu(pre_norm * rsqrt(mean(pre_norm^2) + eps) * gamma)), no beta.
+//                         On an RTX PRO 6000 the backward kernel is 20 % faster with it (two row reductions
+//                         instead of four) and the forward kernel 3 %.
+//   relu_pooled           the pooled output goes through a ReLU, the first activation of a ReLU trunk, for free
+//                         in the kernel's last store: a negative maximum is stored as +0 (a maximum of -0 or NaN
+//                         as it is). The backward pass then expects the gradient of the value in front of that
+//                         ReLU: the caller masks grad_pooled with the ReLU mask of the pooled output.
+
+enum { SPC_ENCODER_NORM_LAYER = 0, SPC_ENCODER_NORM_RMS = 1 };
 
 // Weights of one encoder in the layouts the kernels read. All device pointers.
 typedef struct SpcSlotEncoderWeights {
     int32_t width;               // D
     int32_t feature_pad;         // 16 or 32
+    int32_t norm;                // SPC_ENCODER_NORM_LAYER or SPC_ENCODER_NORM_RMS
+    int32_t relu_pooled;         // 1: pooled_out = relu(max over the valid slots)
     const uint16_t *w1_padded;   // bf16 [D][feature_pad], columns >= F are zero
     const float *b1;             // f32 [D], bf16-rounded values
-    const float *gamma;          // f32 [D] LayerNorm weight
-    const float *beta;           // f32 [D] LayerNorm bias
+    const float *gamma;          // f32 [D] norm weight
+    const float *beta;           // f32 [D] LayerNorm bias (required then); not read with SPC_ENCODER_NORM_RMS
+                                 // (may be NULL)
     const uint16_t *w2;          // bf16 [D][D] row-major (out, in), read by the backward kernel
     const uint16_t *w2_chunked;  // bf16 [D/32][D][32]: w2 with the input dimension split into chunks of 32, read
                                  // by the forward kernel
@@ -82,18 +118,28 @@ typedef struct SpcSlotEncoderWeights {
 //             range of the concatenated feature matrix; must be 4-byte aligned)
 // normed_out: bf16 [row_count * slot_count][D] post-ReLU activations for the backward pass, or NULL (inference)
 // argmax_out: uint8 [row_count][D] winning slot per pooled feature, or NULL; required exactly when normed_out is
-int spc_slot_encoder_forward(spc_stream_t stream, const SpcSlotEncoderWeights *weights, const SpcObsBlock *obs,
+int spc_slot_encoder_forward(spc_stream_t stream, const SpcSlotEncoderWeights *weights, const SpcSlotInput *input,
                              int32_t row_count, uint16_t *pooled_out, int64_t pooled_row_stride,
                              uint16_t *normed_out, uint8_t *argmax_out);
+// The same for an encoder with relu_pooled, which also writes the ReLU mask of its pooled output (the layout of
+// spc_relu_mask_bf16, below) in its last store, so the caller needs no pass over the pooled matrix for it:
+// pooled_mask_out: the encoder's D / 8 mask bytes of row b at pooled_mask_out + b * pooled_mask_row_bytes. A caller
+//             whose encoders write column ranges of one matrix passes the matrix's mask plus the range's first
+//             column / 8 (a multiple of 8 columns) and the mask's bytes per row. Bytes outside are not touched.
+//             NULL: no mask (then the call is spc_slot_encoder_forward).
+int spc_slot_encoder_forward_with_mask(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                       const SpcSlotInput *input, int32_t row_count, uint16_t *pooled_out,
+                                       int64_t pooled_row_stride, uint16_t *normed_out, uint8_t *argmax_out,
+                                       uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes);
 
 // Scratch memory of one backward call. Sizes come from spc_slot_encoder_backward_scratch_sizes for the largest
 // row_count the caller will use.
 typedef struct SpcSlotEncoderScratch {
     float *w1_partial;     // f32 [block_capacity][D][feature_pad]
-    float *vec_partial;    // f32 [4][block_capacity][D]: b2, gamma, beta, b1
+    float *vec_partial;    // f32 [4][block_capacity][D]: b2, gamma, beta (unused with RMSNorm), b1
     float *w2_partial;     // f32 [w2_block_capacity][D][D]
-    int32_t block_capacity;
-    int32_t w2_block_capacity;
+    int32_t block_capacity;     // rows for the main kernel's blocks plus the upper levels of their reduction
+    int32_t w2_block_capacity;  // the same for the W2 kernel's row blocks
 } SpcSlotEncoderScratch;
 
 typedef struct SpcSlotEncoderScratchSizes {
@@ -108,7 +154,7 @@ typedef struct SpcSlotEncoderGrads {
     float *w1;     // [D][F]
     float *b1;     // [D]
     float *gamma;  // [D]
-    float *beta;   // [D]
+    float *beta;   // [D] (required with LayerNorm); not written with SPC_ENCODER_NORM_RMS (may be NULL)
     float *w2;     // [D][D]
     float *b2;     // [D]
 } SpcSlotEncoderGrads;
@@ -117,10 +163,28 @@ typedef struct SpcSlotEncoderGrads {
 // normed, argmax: what the forward call stored for the same rows
 // The gradients are summed over the rows, rounded to bf16 where PyTorch's autocast would produce bf16 gradients
 // (w1, b1, w2, b2) and added to grads.
-int spc_slot_encoder_backward(spc_stream_t stream, const SpcSlotEncoderWeights *weights, const SpcObsBlock *obs,
+int spc_slot_encoder_backward(spc_stream_t stream, const SpcSlotEncoderWeights *weights, const SpcSlotInput *input,
                               int32_t row_count, const uint16_t *grad_pooled, int64_t grad_row_stride,
                               const uint16_t *normed, const uint8_t *argmax, const SpcSlotEncoderScratch *scratch,
                               int32_t sm_count, const SpcSlotEncoderGrads *grads);
+
+// The three phases of spc_slot_encoder_backward, for callers that time them separately. They must run in this
+// order on the same scratch: the main kernel (everything but the second layer's weight gradient) fills
+// scratch.w1_partial and scratch.vec_partial, the W2 kernel fills scratch.w2_partial, and the reduction adds the
+// sums over the blocks to grads. block_count_out and row_block_count_out are handed on to the reduction.
+// A caller that computes the second layer's weight gradient itself skips the W2 kernel and passes
+// row_block_count 0; the reduction then leaves grads->w2 alone.
+int spc_slot_encoder_backward_main(spc_stream_t stream, const SpcSlotEncoderWeights *weights, const SpcSlotInput *input,
+                                   int32_t row_count, const uint16_t *grad_pooled, int64_t grad_row_stride,
+                                   const uint8_t *argmax, const SpcSlotEncoderScratch *scratch, int32_t sm_count,
+                                   int32_t *block_count_out);
+int spc_slot_encoder_backward_w2(spc_stream_t stream, const SpcSlotEncoderWeights *weights, const SpcSlotInput *input,
+                                 int32_t row_count, const uint16_t *grad_pooled, int64_t grad_row_stride,
+                                 const uint16_t *normed, const uint8_t *argmax, const SpcSlotEncoderScratch *scratch,
+                                 int32_t sm_count, int32_t *row_block_count_out);
+int spc_slot_encoder_backward_reduce(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                     const SpcSlotInput *input, const SpcSlotEncoderScratch *scratch,
+                                     int32_t block_count, int32_t row_block_count, const SpcSlotEncoderGrads *grads);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Dense layers: element-wise kernels around the cuBLAS matrix products (the products themselves are called from
@@ -132,34 +196,98 @@ int spc_gelu_bf16(spc_stream_t stream, const uint16_t *in, uint16_t *out, int64_
 // grad_in = bf16(grad_out * gelu'(pre_activation)); grad_in may alias grad_out.
 int spc_gelu_backward_bf16(spc_stream_t stream, const uint16_t *grad_out, const uint16_t *pre_activation,
                            uint16_t *grad_in, int64_t n);
-// out[r][c] = row_values[c]: the bias a following gemm with beta = 1 adds to.
-int spc_fill_rows_bf16(spc_stream_t stream, const uint16_t *row_values, int32_t column_count, uint16_t *out,
-                       int64_t row_count);
-int spc_fill_rows_f32(spc_stream_t stream, const float *row_values, int32_t column_count, float *out,
-                      int64_t row_count);
-int spc_cast_bf16_to_f32(spc_stream_t stream, const uint16_t *in, float *out, int64_t n);
-int spc_cast_f32_to_bf16(spc_stream_t stream, const float *in, uint16_t *out, int64_t n);
-// out = the nearest bfloat16 value of in, kept as f32 (the bias format of the slot encoder kernels).
-int spc_round_f32_to_bf16_values(spc_stream_t stream, const float *in, float *out, int64_t n);
-// values = max(values, 0) in place.
-int spc_relu_f32(spc_stream_t stream, float *values, int64_t n);
+// Fused pairs at the border between the bf16 trunk and the float32 head (same roundings as the separate steps):
+//   out_f32 = float(bf16(gelu(in)))                              last GELU + cast to float32
+//   grad_in = bf16(bf16(grad_out_f32) * gelu'(pre_activation))   cast of the head gradient + GELU backward
+int spc_gelu_bf16_to_f32(spc_stream_t stream, const uint16_t *in, float *out, int64_t n);
+int spc_gelu_backward_from_f32(spc_stream_t stream, const float *grad_out, const uint16_t *pre_activation,
+                               uint16_t *grad_in, int64_t n);
 // grad = activation > 0 ? grad : 0 in place (activation is the ReLU output).
 int spc_relu_backward_f32(spc_stream_t stream, float *grad, const float *activation, int64_t n);
+
+// ---- ReLU trunk (the second network design): the ReLU itself runs inside the matrix products (cuBLASLt's
+// RELU_BIAS epilogue forward, DRELU backward, see gpu/linear.hpp), and DRELU reads which activations were positive
+// from a bit mask. cuBLASLt can write that mask itself (RELU_AUX_BIAS), but below about 500 rows that epilogue
+// selects an algorithm that is wrong by several bf16 steps in a fifth of the values (measured 2026-11-21, CUDA
+// 13.0.2), so the masks are written by the kernels here, from the activations.
+//
+// A ReLU mask of a row-major [row_count][column_count] activation matrix: one bit per value, 0 where the
+// activation is <= 0 and 1 elsewhere. That is PyTorch's rule for the ReLU's gradient (threshold_backward: no
+// gradient where the output is <= 0), so a NaN activation passes its gradient on, as there. Row r takes
+// spc_relu_mask_row_bits(column_count) bits, bit c of the row is bit (c % 8) of byte c / 8, and the bits past
+// column_count are 0. This is the layout cuBLASLt's DRELU epilogue reads with
+// CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD = spc_relu_mask_row_bits(column_count).
+static inline int64_t spc_relu_mask_row_bits(int64_t column_count) { return (column_count + 127) / 128 * 128; }
+static inline int64_t spc_relu_mask_bytes(int64_t row_count, int64_t column_count) {
+    return row_count * (spc_relu_mask_row_bits(column_count) / 8);
+}
+// mask_out = the ReLU mask of activation (bf16).
+int spc_relu_mask_bf16(spc_stream_t stream, const uint16_t *activation, int64_t row_count, int32_t column_count,
+                       uint8_t *mask_out);
+// out_f32 = float(activation): the cast in front of the float32 head. With mask_out != NULL the same pass also
+// writes the activation's ReLU mask.
+int spc_bf16_to_f32(spc_stream_t stream, const uint16_t *activation, int64_t row_count, int32_t column_count,
+                    float *out, uint8_t *mask_out);
+// grad_in = mask bit ? bf16(grad_out_f32) : 0: the cast of the head's float32 gradient back to bf16 and the ReLU
+// backward of the last trunk layer in one pass.
+int spc_relu_backward_from_f32(spc_stream_t stream, const float *grad_out, const uint8_t *mask, int64_t row_count,
+                               int32_t column_count, uint16_t *grad_in);
+// out[i] = bf16(in[i]), round to nearest even: the gradient of a bf16 tensor that was cast to float32 (bf16 heads:
+// the loss gradient of the logits or values on its way back into the head).
+int spc_f32_to_bf16(spc_stream_t stream, const float *in, uint16_t *out, int64_t n);
 // out[i] += (float) in[i]
 int spc_accumulate_bf16(spc_stream_t stream, const uint16_t *in, float *out, int64_t n);
-// out[c] += sum over rows of in[r][c], summed in f32 in row order; the bf16 variant rounds the sum to bfloat16
-// first when round_to_bf16 is set (a bias gradient under autocast).
+// out[i] = bf16((float) a[i] + (float) b[i]), round to nearest even: torch.add on two bf16 tensors, the way autograd
+// adds the gradients of a bf16 tensor that has two consumers (the shared backbone's output under the two heads,
+// policy_backward_shared). out may be a or b.
+int spc_add_bf16(spc_stream_t stream, const uint16_t *a, const uint16_t *b, uint16_t *out, int64_t n);
+// out[c] += sum over rows of in[r][c], summed in f32 by a fixed tree (chunks of rows in row order, then the levels
+// of kernels/reduce.cuh), so the result is reproducible; the bf16 variant rounds the sum to bfloat16 first when
+// round_to_bf16 is set (a bias gradient under autocast).
 // partial_scratch: f32 [spc_column_sum_partial_rows(row_count)][column_count]
 int64_t spc_column_sum_partial_rows(int64_t row_count);
 int spc_column_sum_bf16(spc_stream_t stream, const uint16_t *in, int64_t row_count, int32_t column_count,
                         float *partial_scratch, float *out, int32_t round_to_bf16);
 int spc_column_sum_f32(spc_stream_t stream, const float *in, int64_t row_count, int32_t column_count,
                        float *partial_scratch, float *out);
-// Slot encoder weight layouts from the f32 master weights (see SpcSlotEncoderWeights).
-int spc_pad_w1_bf16(spc_stream_t stream, const float *w1, int32_t width, int32_t feature_count, int32_t feature_pad,
-                    uint16_t *w1_padded_out);
-int spc_layout_w2_bf16(spc_stream_t stream, const float *w2, int32_t width, uint16_t *w2_out,
-                       uint16_t *w2_chunked_out);
+// Weight gradient of a layer with few outputs (a bf16 head's output layer: 12 logits or 1 value), where the matrix
+// products are the wrong tool: cuBLASLt's product with the bias gradient takes 5.5 ms for 196,608 x 256 -> 12 on an
+// RTX 5090, and cublasGemmEx adds its partial sums in bf16 (errors of several bf16 steps on small entries).
+//   grad_weight[o][i] += bf16(sum over rows of grad_out[r][o] * in[r][i]),  o < out_width <= 16, i < in_width
+// in: bf16 [row_count][in_width], grad_out: bf16 [row_count][out_width], grad_weight: f32 [out_width][in_width]
+// (PyTorch's layout). The sum is taken in float32 by the fixed tree of the column sums (reproducible), and rounded
+// once. partial_scratch: f32 [spc_column_sum_partial_rows(row_count)][out_width * in_width]
+int spc_narrow_weight_gradient_bf16(spc_stream_t stream, const uint16_t *in, const uint16_t *grad_out,
+                                    int64_t row_count, int32_t in_width, int32_t out_width, float *partial_scratch,
+                                    float *grad_weight);
+// GELU backward of a row-major [row_count][column_count] layer fused with the bias gradient of the layer in front
+// of the GELU: grad_in as spc_gelu_backward_bf16 / spc_gelu_backward_from_f32 compute it, and in the same pass
+// column_sum_out[c] += bf16(sum over rows of grad_in[r][c]), the result of spc_column_sum_bf16(grad_in, ...,
+// round_to_bf16 = 1). grad_in may alias a bf16 grad_out. column_count must be a multiple of 8 and all buffers
+// 16-byte aligned (every device_alloc buffer is); other shapes take the two separate calls.
+// partial_scratch: f32 [spc_column_sum_partial_rows(row_count)][column_count]
+int spc_gelu_backward_bias_bf16(spc_stream_t stream, const uint16_t *grad_out, const uint16_t *pre_activation,
+                                uint16_t *grad_in, int64_t row_count, int32_t column_count, float *partial_scratch,
+                                float *column_sum_out);
+int spc_gelu_backward_bias_from_f32(spc_stream_t stream, const float *grad_out, const uint16_t *pre_activation,
+                                    uint16_t *grad_in, int64_t row_count, int32_t column_count,
+                                    float *partial_scratch, float *column_sum_out);
+// The working copies of the weights after an optimiser step, one launch per encoder and per trunk layer:
+//   slot encoder (see SpcSlotEncoderWeights): padded bf16 w1, bf16 w2 in both layouts, bf16-rounded biases
+//   trunk layer: bf16 weight and bias
+int spc_refresh_slot_encoder_weights(spc_stream_t stream, const float *w1, const float *b1, const float *w2,
+                                     const float *b2, int32_t width, int32_t feature_count, int32_t feature_pad,
+                                     uint16_t *w1_padded_out, float *b1_out, uint16_t *w2_out,
+                                     uint16_t *w2_chunked_out, float *b2_out);
+int spc_cast_linear_bf16(spc_stream_t stream, const float *weight, const float *bias, int64_t weight_count,
+                         int32_t bias_count, uint16_t *weight_out, uint16_t *bias_out);
+// Every float32 value as three bf16 values whose sum is the value exactly (for finite values of magnitude at
+// least 1e-31; a value that is not finite goes to the high piece): high = bf16(value), or the largest bf16 value
+// where that would round to infinity, middle = bf16(value - high), low = value - high - middle. A product with a
+// bf16 operand can then run on the tensor cores as three bf16 products without losing a bit of the float32
+// weight (gpu/linear.hpp linear_forward_relu_bf16x3).
+int spc_split_f32_bf16x3(spc_stream_t stream, const float *values, uint16_t *high_out, uint16_t *middle_out,
+                         uint16_t *low_out, int64_t n);
 
 // ---------------------------------------------------------------------------------------------------------------
 // PPO: rollout step, advantages, loss gradients. Port of PufferDrive/opengigaflow/rl.py (evaluate, _ppo_loss,
@@ -167,8 +295,8 @@ int spc_layout_w2_bf16(spc_stream_t stream, const float *w2, int32_t width, uint
 // step * agent_count + agent, and that position is the "transition index" used by row_index arrays.
 
 // One batch of agents at one rollout step: samples an action per row from softmax(logits) and stores the step.
-// Random draws come from Philox with key = seed and counter (first_agent_row + row, rollout_step, stream), so they
-// do not depend on how agents are batched.
+// Random draws come from Philox with key = seed and counter (agent row, rollout_step, stream), so they
+// do not depend on how agents are batched. Row r is agent first_agent_row + r at rollout_step.
 typedef struct SpcRolloutStep {
     const float *logits;             // f32 [rows][action_count], actor output
     const float *values;             // f32 [rows], critic output

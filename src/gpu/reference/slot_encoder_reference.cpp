@@ -9,14 +9,14 @@ namespace spc::reference {
 
 namespace {
 
-constexpr float LAYER_NORM_EPS = 1e-5f;
+constexpr float NORM_EPS = 1e-5f;  // of the LayerNorm and of the RMSNorm
 
 // Per (row, slot) values both passes need.
 struct SlotState {
     std::vector<float> input_bf16;  // [F]
-    std::vector<float> normalized;  // [D] (pre_norm - mean) * rstd
-    std::vector<float> normed;      // [D] normalized * gamma + beta, before ReLU and rounding
-    float rstd = 0.0f;
+    std::vector<float> normalized;  // [D] (pre_norm - mean) * rstd; with RMSNorm pre_norm * rstd
+    std::vector<float> normed;      // [D] normalized * gamma + beta (RMSNorm: no beta), before ReLU and rounding
+    float rstd = 0.0f;              // rsqrt(mean of the squares of (pre_norm - mean), or of pre_norm, + eps)
 };
 
 std::vector<float> rounded(const std::vector<float> &values) {
@@ -44,16 +44,17 @@ void compute_slot_state(const SlotEncoderParams &params, const std::vector<float
         pre_norm[out] = round_to_bf16(accumulator + b1_bf16[out]);
         sum += pre_norm[out];
     }
-    float mean = sum / (float) width;
+    // LayerNorm centers the values first; RMSNorm (torch.nn.RMSNorm) does not and has no beta
+    float mean = params.rms_norm ? 0.0f : sum / (float) width;
     float sum_squares = 0.0f;
     for (int out = 0; out < width; ++out) {
         float centered = pre_norm[out] - mean;
         sum_squares += centered * centered;
     }
-    state.rstd = 1.0f / std::sqrt(sum_squares / (float) width + LAYER_NORM_EPS);
+    state.rstd = 1.0f / std::sqrt(sum_squares / (float) width + NORM_EPS);
     for (int out = 0; out < width; ++out) {
         state.normalized[out] = (pre_norm[out] - mean) * state.rstd;
-        state.normed[out] = state.normalized[out] * params.gamma[out] + params.beta[out];
+        state.normed[out] = state.normalized[out] * params.gamma[out] + (params.rms_norm ? 0.0f : params.beta[out]);
     }
 }
 
@@ -93,7 +94,11 @@ void slot_encoder_forward(const SlotEncoderParams &params, const std::vector<flo
             }
         }
         if (valid_counts[row] > 0) {
-            for (int out = 0; out < width; ++out) activations.pooled[(size_t) row * width + out] = running_max[out];
+            for (int out = 0; out < width; ++out) {
+                float pooled = running_max[out];
+                if (params.relu_pooled && pooled < 0.0f) pooled = 0.0f;
+                activations.pooled[(size_t) row * width + out] = pooled;
+            }
         }
     }
 }
@@ -140,7 +145,8 @@ void slot_encoder_backward(const SlotEncoderParams &params, const std::vector<fl
                 mean_grad += grad_scaled[in];
                 mean_grad_normalized += grad_scaled[in] * state.normalized[in];
             }
-            mean_grad /= (float) width;
+            // LayerNorm: grad_pre = rstd * (gs - <gs> - n * <gs * n>); RMSNorm has no centering, so no <gs> term
+            mean_grad = params.rms_norm ? 0.0f : mean_grad / (float) width;
             mean_grad_normalized /= (float) width;
             for (int in = 0; in < width; ++in) {
                 float grad_pre_norm = round_to_bf16(
@@ -159,7 +165,7 @@ void slot_encoder_backward(const SlotEncoderParams &params, const std::vector<fl
     add(grads.w1, sum_w1, true);
     add(grads.b1, sum_b1, true);
     add(grads.gamma, sum_gamma, false);
-    add(grads.beta, sum_beta, false);
+    if (!params.rms_norm) add(grads.beta, sum_beta, false);
     add(grads.w2, sum_w2, true);
     add(grads.b2, sum_b2, true);
 }

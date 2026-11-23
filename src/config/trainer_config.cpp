@@ -41,6 +41,10 @@ void collect_cross_field_violations(const TrainerConfig &config, std::vector<std
             "vec.num_workers: must be a positive integer");
     require(violations, vec.batch_size.is_auto || vec.batch_size.value > 0,
             "vec.batch_size: must be a positive integer");
+    require(violations, config.runtime.update_chunk_rows.is_auto || config.runtime.update_chunk_rows.value > 0,
+            "runtime.update_chunk_rows: must be a positive integer");
+    require(violations, config.runtime.collector_gpu_slots.is_auto || config.runtime.collector_gpu_slots.value > 0,
+            "runtime.collector_gpu_slots: must be a positive integer");
     constexpr int64_t MAX_C_SEED = 0x7FFFFFFF;
     require(violations, !vec.seed || *vec.seed <= MAX_C_SEED,
             std::format("vec.seed: must not exceed the C RNG maximum {}", MAX_C_SEED));
@@ -113,14 +117,27 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
     };
     supported(policy.encoder_activation == Activation::relu, "policy.encoder_activation", "relu");
     supported(policy.encoder_layer_norm, "policy.encoder_layer_norm", "true");
-    supported(policy.backbone_activation == Activation::gelu, "policy.backbone_activation", "gelu");
+    supported(policy.backbone_activation == Activation::gelu || policy.backbone_activation == Activation::relu,
+              "policy.backbone_activation", "gelu or relu");
     supported(!policy.backbone_layer_norm, "policy.backbone_layer_norm", "false");
     supported(policy.backbone_num_layers >= 1, "policy.backbone_num_layers", "at least 1");
     supported(policy.actor_num_layers == 1, "policy.actor_num_layers", "1");
     supported(policy.critic_num_layers == 1, "policy.critic_num_layers", "1");
     supported(!policy.actor_head_layer_norm, "policy.actor_head_layer_norm", "false");
     supported(!policy.critic_head_layer_norm, "policy.critic_head_layer_norm", "false");
-    supported(policy.fp32_heads, "policy.fp32_heads", "true");
+    require(violations, policy.fp32_heads || policy.backbone_activation == Activation::relu,
+            "policy.fp32_heads: false (bf16 heads) is implemented for policy.backbone_activation=relu only");
+    // The reference's own rule (rl.py, PPOTrainer.__init__ and the evaluation): tf32 false promises pure float32
+    // matrix products, and under bf16 precision that needs float32 heads. So bf16 heads go with train.tf32=true, as
+    // there. In this trainer the value changes nothing then: with bf16 heads no float32 matrix product is left.
+    require(violations, train.tf32 || policy.fp32_heads || train.precision != Precision::bfloat16,
+            "train.tf32: false with train.precision=bfloat16 requires policy.fp32_heads=true (the reference's rule); "
+            "set train.tf32=true for bf16 heads");
+    require(violations,
+            !config.extensions.shared_network
+                || (policy.backbone_activation == Activation::relu && !policy.fp32_heads),
+            "extensions.shared_network: true (one backbone for actor and critic) is implemented for "
+            "policy.backbone_activation=relu with policy.fp32_heads=false only");
     supported(policy.fused_slot_encoder, "policy.fused_slot_encoder", "true");
     supported(policy.action_type == ActionType::discrete, "policy.action_type", "discrete");
     for (auto [key, width] : {std::pair{"policy.partner_input_size", policy.partner_input_size},
@@ -131,7 +148,8 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
                 std::format("{}: the fused slot encoder supports the widths 64, 128 and 256, got {}", key, width));
     }
     supported(train.precision == Precision::bfloat16, "train.precision", "bfloat16");
-    supported(!train.tf32, "train.tf32", "false");
+    // TensorFloat-32 for float32 matrix products is not implemented; only bf16 heads have none (see above)
+    supported(!train.tf32 || !policy.fp32_heads, "train.tf32", "false while policy.fp32_heads is true");
     supported(train.rollout_dtype == RolloutDtype::float16, "train.rollout_dtype", "float16");
     supported(train.device == "cuda", "train.device", "cuda");
     supported(!train.min_batch_size, "train.min_batch_size", "null");
@@ -146,7 +164,6 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
         supported(train.batch_size.value == one_pass, "train.batch_size",
                   "auto or vec.num_envs * env.num_agents * train.bptt_horizon");
     }
-    supported(!config.wandb, "wandb", "false; upload the TensorBoard files with `wandb sync` instead");
 }
 
 }  // namespace
@@ -202,7 +219,7 @@ ConfigResult config_validate(const TrainerConfig &config) {
     return std::unexpected("invalid configuration:\n  " + join_lines(violations, "\n  "));
 }
 
-std::string config_to_yaml(const TrainerConfig &config, bool include_runtime) {
+std::string config_to_yaml(const TrainerConfig &config, bool include_own_sections) {
     std::vector<cfg::KeyValue> key_values;
     cfg::collect_key_values(config, "", key_values);
     std::string yaml;
@@ -215,7 +232,7 @@ std::string config_to_yaml(const TrainerConfig &config, bool include_runtime) {
             continue;
         }
         std::string section = key_value.path.substr(0, dot);
-        if (section == "runtime" && !include_runtime) continue;
+        if ((section == "runtime" || section == "extensions") && !include_own_sections) continue;
         if (section != open_section) {
             yaml += std::format("{}:\n", section);
             open_section = section;

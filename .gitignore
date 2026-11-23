@@ -2,4 +2,14 @@
 /build/
 /runs/
 /tests/golden_large/
+# a wandb API key never belongs in the repository (the cluster checkout keeps one in a file of this name)
+.wandb_key
 __pycache__/
+# eval/: build products of the simulator binding and what evaluation runs leave behind
+/eval/build/
+/eval/experiments/
+/eval/.cache/
+/eval/.venv
+/eval/**/*.so
+*.egg-info/
+.pytest_cache/

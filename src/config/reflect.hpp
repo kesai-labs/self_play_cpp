@@ -23,6 +23,7 @@
 //   any other struct                                 a section; its members are addressed as "section.member"
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -333,10 +334,27 @@ ParseResult parse_scalar(AutoOr<Value> &field, std::string_view text) {
     return result;
 }
 
-// A YAML plain scalar would be read back as something else (number, bool, null) or break the line structure.
+// A YAML plain scalar would be read back as something else (number, bool, null, date) or break the line structure.
+// The readers that count are this file's own and PyYAML (YAML 1.1), which the reference's tooling reads a run's
+// config.yaml with and whose reading the wandb uploader follows (src/wandb/run_data.hpp). Quoting more than needed
+// costs nothing: quoted text is text for every reader.
 inline bool string_needs_quotes(std::string_view text) {
-    if (text.empty() || is_null_text(text) || text == "true" || text == "false" || text == "auto") return true;
+    if (text.empty() || text == "auto" || text == "=" || text == "<<") return true;
     if (text.front() == ' ' || text.back() == ' ') return true;
+    // null and the booleans of YAML 1.1 in any capitalisation (PyYAML: yes, No, ON, True, NULL, ~, ...), and the
+    // words this file's own reader takes for null
+    std::string lower(text);
+    for (char &character : lower) {
+        if (character >= 'A' && character <= 'Z') character = (char) (character - 'A' + 'a');
+    }
+    for (std::string_view word : {"null", "~", "none", "true", "false", "yes", "no", "on", "off", "y", "n"}) {
+        if (lower == word) return true;
+    }
+    // What starts like a number is one for some reader: decimal and scientific numbers, octal (017), hexadecimal
+    // (0x1f), digit groups (1_000), base 60 (1:30), .inf and .nan, and dates (2026-11-21).
+    char first = text.front();
+    if ((first >= '0' && first <= '9') || first == '+' || first == '-' || first == '.') return true;
+    // inf, nan and infinity as words
     double ignored = 0.0;
     auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), ignored);
     if (error == std::errc{} && end == text.data() + text.size()) return true;
@@ -351,8 +369,10 @@ std::string format_scalar(Integer field) {
     return std::format("{}", field);
 }
 
-// Shortest text that parses back to the same double, always recognisable as a float. Like Python's repr it uses
-// plain notation for moderate magnitudes (0.0005, 20.0) and scientific notation otherwise (2.5e-05, 1e+16).
+// Shortest text that parses back to the same double and that every YAML reader takes for a float. Like Python's
+// repr it uses plain notation for moderate magnitudes (0.0005, 20.0) and scientific notation otherwise (2.5e-05,
+// 1.0e+16). The mantissa always has a point: PyYAML, which the reference's tooling reads a run's config.yaml with,
+// follows YAML 1.1, where "1e-08" is a string and "1.0e-08" a float (yaml.dump writes the latter too).
 inline std::string format_scalar(double field) {
     if (std::isnan(field)) return ".nan";
     if (std::isinf(field)) return field > 0 ? ".inf" : "-.inf";
@@ -362,7 +382,7 @@ inline std::string format_scalar(double field) {
     auto [end, error] = std::to_chars(buffer, buffer + sizeof buffer, field,
                                       plain ? std::chars_format::fixed : std::chars_format::scientific);
     std::string text(buffer, end);
-    if (text.find_first_of(".e") == std::string::npos) text += ".0";
+    if (text.find('.') == std::string::npos) text.insert(std::min(text.find('e'), text.size()), ".0");
     return text;
 }
 

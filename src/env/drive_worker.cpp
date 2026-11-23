@@ -1,7 +1,9 @@
 #include "env/drive_worker.hpp"
 
 #include "base/check.hpp"
+#include "env/float16.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <format>
 
@@ -35,17 +37,61 @@ void create_env_batch(DriveWorker &worker) {
                                             worker.agent_offsets.data(), worker.map_ids.data(),
                                             worker.env_seeds.data(), worker.buffers, error, sizeof error);
     if (vec_env == nullptr) throw EnvError(std::format("worker sub-environment creation failed: {}", error));
+    if (worker.observations_float16 != nullptr
+        && sim_vec_env_share_observations(vec_env, worker.observation_scratch, worker.env_config.num_agents, error,
+                                          sizeof error) != 0) {
+        sim_vec_env_destroy(vec_env);  // the worker does not own it yet
+        throw EnvError(std::format("worker observation scratch: {}", error));
+    }
+    sim_vec_env_use_reference_observations(vec_env, worker.reference_observations ? 1 : 0);
     worker.vec_env = vec_env;
     worker.env_count = env_count;
+}
+
+// Float16 transport: the observations sub-environment env_idx has just written to the scratch, as IEEE half into
+// its rows of the transport buffer. Rows of the sub-environment beyond its active agents are never written by the
+// simulator and keep the zeros the caller put there, as they do in the float32 buffer.
+void publish_sub_env_observations(DriveWorker &worker, int env_idx) {
+    const size_t row_floats = static_cast<size_t>(worker.row_float_count);
+    const size_t first_row = static_cast<size_t>(worker.agent_offsets[static_cast<size_t>(env_idx)]);
+    const size_t rows = static_cast<size_t>(sim_vec_env_agent_count(worker.vec_env, env_idx));
+    convert_float32_to_float16_streaming(worker.observation_scratch,
+                                         worker.observations_float16 + first_row * row_floats, rows * row_floats);
+}
+
+// sim_vec_env_reset, publishing each sub-environment's observations with float16 transport.
+void reset_sub_envs(DriveWorker &worker, const uint64_t *seeds) {
+    if (worker.observations_float16 == nullptr) {
+        sim_vec_env_reset(worker.vec_env, seeds);
+        return;
+    }
+    if (seeds != nullptr) sim_vec_env_reseed(worker.vec_env, seeds);
+    for (int env_idx = 0; env_idx < worker.env_count; ++env_idx) {
+        sim_vec_env_reset_one(worker.vec_env, env_idx);
+        publish_sub_env_observations(worker, env_idx);
+    }
+}
+
+// sim_vec_env_step, publishing each sub-environment's observations with float16 transport.
+void step_sub_envs(DriveWorker &worker) {
+    if (worker.observations_float16 == nullptr) {
+        sim_vec_env_step(worker.vec_env);
+        return;
+    }
+    for (int env_idx = 0; env_idx < worker.env_count; ++env_idx) {
+        sim_vec_env_step_one(worker.vec_env, env_idx);
+        publish_sub_env_observations(worker, env_idx);
+    }
 }
 
 }  // namespace
 
 DriveWorker *drive_worker_create(const SimEnvConfig &env_config, std::span<const std::string> map_files,
                                  std::optional<uint64_t> seed, std::optional<CacheDomainShare> share,
-                                 SimAgentBuffers buffers) {
-    SPC_CHECK(buffers.observations && buffers.actions && buffers.rewards && buffers.terminals && buffers.truncations
-                  && buffers.masks,
+                                 SimAgentBuffers buffers, uint16_t *observations_float16,
+                                 bool reference_observations) {
+    SPC_CHECK((buffers.observations || observations_float16) && buffers.actions && buffers.rewards && buffers.terminals
+                  && buffers.truncations && buffers.masks,
               "every agent buffer is required");
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&env_config, error, sizeof error) != 0) throw EnvError(error);
@@ -66,6 +112,20 @@ DriveWorker *drive_worker_create(const SimEnvConfig &env_config, std::span<const
     }
     for (const std::string &path : worker->map_files) worker->map_file_pointers.push_back(path.c_str());
     worker->buffers = buffers;
+    worker->observations_float16 = observations_float16;
+    worker->observation_scratch = nullptr;
+    worker->row_float_count = observation_layout(env_config).row_float_count;
+    worker->reference_observations = reference_observations;
+    if (observations_float16 != nullptr) {
+        // 64-byte aligned and a multiple of 64 bytes long; pages are only touched where a sub-environment writes
+        const size_t bytes =
+            (row_count(*worker) * static_cast<size_t>(worker->row_float_count) * sizeof(float) + 63) / 64 * 64;
+        worker->observation_scratch = static_cast<float *>(std::aligned_alloc(64, bytes));
+        if (worker->observation_scratch == nullptr) {
+            delete worker;
+            throw EnvError("out of memory allocating a worker's observation scratch");
+        }
+    }
     worker->vec_env = nullptr;
     worker->env_count = 0;
     worker->tick = 0;
@@ -76,6 +136,7 @@ DriveWorker *drive_worker_create(const SimEnvConfig &env_config, std::span<const
     try {
         create_env_batch(*worker);
     } catch (...) {
+        std::free(worker->observation_scratch);
         delete worker;
         throw;
     }
@@ -88,9 +149,9 @@ void drive_worker_reset(DriveWorker &worker, std::optional<uint64_t> seed) {
         for (int env_idx = 0; env_idx < worker.env_count; ++env_idx) {
             worker.env_seeds[static_cast<size_t>(env_idx)] = numpy_random_seed_63(worker.rng);
         }
-        sim_vec_env_reset(worker.vec_env, worker.env_seeds.data());
+        reset_sub_envs(worker, worker.env_seeds.data());
     } else {
-        sim_vec_env_reset(worker.vec_env, nullptr);
+        reset_sub_envs(worker, nullptr);
     }
     worker.tick = 0;
     worker.resample_pending = false;
@@ -99,7 +160,7 @@ void drive_worker_reset(DriveWorker &worker, std::optional<uint64_t> seed) {
 
 bool drive_worker_step(DriveWorker &worker, SimLogValues *log) {
     if (!worker.resample_pending) {
-        sim_vec_env_step(worker.vec_env);
+        step_sub_envs(worker);
         worker.tick += 1;
     }
     bool emitted_log = false;
@@ -121,7 +182,7 @@ bool drive_worker_step(DriveWorker &worker, SimLogValues *log) {
     worker.vec_env = nullptr;
     worker.env_count = 0;
     create_env_batch(worker);
-    sim_vec_env_reset(worker.vec_env, nullptr);
+    reset_sub_envs(worker, nullptr);
     std::memset(worker.buffers.truncations, 0, row_count(worker));
     std::memset(worker.buffers.rewards, 0, row_count(worker) * sizeof(float));
     std::memset(worker.buffers.terminals, 0, row_count(worker));
@@ -131,6 +192,7 @@ bool drive_worker_step(DriveWorker &worker, SimLogValues *log) {
 void drive_worker_destroy(DriveWorker *worker) {
     if (worker == nullptr) return;
     sim_vec_env_destroy(worker->vec_env);
+    std::free(worker->observation_scratch);
     delete worker;
 }
 

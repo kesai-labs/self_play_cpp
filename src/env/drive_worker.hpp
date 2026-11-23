@@ -9,6 +9,12 @@
 //
 // Not thread-safe: one thread at a time per worker (different workers may run concurrently). Creation, resampling
 // and destruction touch the simulator's map cache, which sim.c serialises internally.
+//
+// Float16 transport: a worker created with a float16 destination writes its observations there itself, one
+// sub-environment at a time, straight from a scratch that the sub-environments share (sim_api.h
+// sim_vec_env_share_observations). The values are the ones vector.py's worker casts from the float32 buffer after
+// a command, but the float32 rows never leave the core's cache, which is what limits the simulator when every
+// core of a node simulates.
 #pragma once
 
 #include "env/env_config.hpp"
@@ -30,6 +36,12 @@ struct DriveWorker {
     int num_maps;                                  // drive.py self.num_maps: maps sampled from map_files[0, num_maps)
     Pcg64 rng;                                     // drive.py self.rng = np.random.default_rng(seed)
     SimAgentBuffers buffers;                       // caller-owned rows [num_agents]; see SimAgentBuffers
+    // Float16 transport (see the file comment); null = the sub-environments write float32 rows to buffers.observations.
+    uint16_t *observations_float16;                // caller-owned [num_agents][row_float_count] IEEE half
+    float *observation_scratch;                    // owned, [num_agents][row_float_count]; only the rows of the
+                                                   // largest sub-environment are ever touched
+    int row_float_count;                           // observation values per agent
+    bool reference_observations;                   // sim_vec_env_use_reference_observations for every vec_env
     SimVecEnv *vec_env;                            // drive.py self.c_envs; owned
     int env_count;                                 // drive.py self.num_envs: sub-environments
     int tick;                                      // drive.py self.tick: steps since the last (re)sample or reset
@@ -43,9 +55,14 @@ struct DriveWorker {
 // map_files: list_map_files(env_config). seed: nullopt = numpy's OS entropy (default_rng(None)). share: the worker's
 // cache-domain share (vector.py passes it when pinning), which restricts it to cache_domain_map_files of the first
 // num_maps maps. Validates the config like the Drive constructor (sim_validate_env_config). Throws EnvError.
+// observations_float16: when given, the worker writes its observations there as IEEE half after every reset and
+// step and buffers.observations is not used (it may be null).
+// reference_observations: compute observations with the reference's functions instead of the exact AVX-512
+// versions of sim/fast_observations.h (same values; for the test that compares them and for measuring).
 DriveWorker *drive_worker_create(const SimEnvConfig &env_config, std::span<const std::string> map_files,
                                  std::optional<uint64_t> seed, std::optional<CacheDomainShare> share,
-                                 SimAgentBuffers buffers);
+                                 SimAgentBuffers buffers, uint16_t *observations_float16 = nullptr,
+                                 bool reference_observations = false);
 
 // With a seed: rng = default_rng(seed) and every sub-env is reseeded with a fresh random_seed draw; without: the
 // sub-envs reset on their own seed streams. Clears the truncations and the resample state; rewards and terminals

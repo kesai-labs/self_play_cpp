@@ -88,3 +88,211 @@ TEST_CASE(policy_init_follows_the_reference_layer_init) {
     CHECK(policy_init_params(layout, 42) == params);
     CHECK(policy_init_params(layout, 43) != params);
 }
+
+// The counting rule of the reference's test_policy_flops_count_every_slot_and_skip_observation_gradients
+// (tests/unit_tests/test_model_flop_utilization.py), written out again here: 2 FLOPs per weight and row; an
+// encoder layer runs once per slot; actor and critic each own a backbone; in the backward pass every layer pays
+// for its weight gradient, and every layer behind an encoder's first one also for an input gradient. MFU values
+// are only comparable with the reference's while this rule holds.
+TEST_CASE(a_seed_gives_every_network_design_the_same_matrices) {
+    // An RMSNorm has no bias tensor, which shifts the later tensors' positions in the layout. The matrices are drawn
+    // from the stream of their position in the reference design's layout, so an ablation of the designs starts from
+    // the same weights.
+    PolicySizes sizes;
+    sizes.ego_width = sizes.partner_width = sizes.lane_width = sizes.boundary_width = 64;
+    sizes.traffic_control_width = sizes.context_width = 64;
+    sizes.hidden_width = sizes.actor_head_width = sizes.critic_head_width = 64;
+    const ParamLayout reference = param_layout(policy_shape(PolicyObservationLayout{}, sizes));
+    const std::vector<float> reference_params = policy_init_params(reference, 42);
+    for (PolicyDesign design : {PolicyDesign{TrunkActivation::relu, EncoderNorm::layer_norm},
+                                PolicyDesign{TrunkActivation::gelu, EncoderNorm::rms_norm},
+                                PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm}}) {
+        const ParamLayout layout = param_layout(policy_shape(PolicyObservationLayout{}, sizes, design));
+        const std::vector<float> params = policy_init_params(layout, 42);
+        size_t compared = 0;
+        for (const ParamTensor &tensor : layout.tensors) {
+            const ParamTensor *same = nullptr;
+            for (const ParamTensor &candidate : reference.tensors) {
+                if (candidate.name == tensor.name) same = &candidate;
+            }
+            REQUIRE(same != nullptr);  // every tensor of a design exists in the reference design
+            REQUIRE(same->element_count == tensor.element_count);
+            std::vector<float> ours(params.begin() + tensor.offset, params.begin() + tensor.offset + tensor.element_count);
+            std::vector<float> theirs(reference_params.begin() + same->offset,
+                                      reference_params.begin() + same->offset + same->element_count);
+            CHECK(ours == theirs);
+            ++compared;
+        }
+        CHECK_EQ(compared, layout.tensors.size());
+        const bool rms = design.encoder_norm == EncoderNorm::rms_norm;
+        CHECK_EQ(layout.tensors.size(), reference.tensors.size() - (rms ? 12 : 0));
+    }
+}
+
+// A shared network (PolicyDesign::shared_network): the layout holds the backbone once and no "critic_backbone.*"
+// tensor, the critic's backbone offsets are the actor's, the two gradient clipping groups are the backbone with the
+// actor head and the critic head alone, a seed gives every tensor the values it has in the design with two
+// backbones, and the FLOP count has the backbone once.
+TEST_CASE(a_shared_network_has_one_backbone) {
+    PolicySizes sizes;
+    sizes.ego_width = sizes.partner_width = sizes.lane_width = sizes.boundary_width = 64;
+    sizes.traffic_control_width = sizes.context_width = 64;
+    sizes.hidden_width = 128;
+    sizes.actor_head_width = 64;
+    sizes.critic_head_width = 32;
+    for (EncoderNorm norm : {EncoderNorm::layer_norm, EncoderNorm::rms_norm}) {
+        const PolicyDesign two_design{TrunkActivation::relu, norm, false, false};
+        const PolicyDesign shared_design{TrunkActivation::relu, norm, false, true};
+        const PolicyShape two_shape = policy_shape(PolicyObservationLayout{}, sizes, two_design);
+        const PolicyShape shared_shape = policy_shape(PolicyObservationLayout{}, sizes, shared_design);
+        const ParamLayout two = param_layout(two_shape);
+        const ParamLayout layout = param_layout(shared_shape);
+        CHECK(layout.design.shared_network);
+
+        // the tensors of the design with two backbones without the critic's backbone, in the same order
+        std::vector<std::string> expected_names, names;
+        int64_t backbone_count = 0, critic_head_count = 0;
+        for (const ParamTensor &tensor : two.tensors) {
+            if (tensor.name.starts_with("critic_backbone.")) {
+                backbone_count += tensor.element_count;
+            } else {
+                expected_names.push_back(tensor.name);
+            }
+            if (tensor.name.starts_with("critic_head.")) critic_head_count += tensor.element_count;
+        }
+        for (const ParamTensor &tensor : layout.tensors) names.push_back(tensor.name);
+        CHECK(names == expected_names);
+        CHECK_EQ(layout.total_count, two.total_count - backbone_count);
+        int64_t next_offset = 0;
+        for (const ParamTensor &tensor : layout.tensors) {
+            CHECK_EQ(tensor.offset, next_offset);  // contiguous, no gap where the critic's backbone would be
+            next_offset += tensor.element_count;
+        }
+
+        // the critic's backbone is the actor's; its own range is its head, right behind the actor's range
+        const NetworkParamOffsets &actor = layout.networks[(int) Network::actor];
+        const NetworkParamOffsets &critic = layout.networks[(int) Network::critic];
+        CHECK(critic.trunk_weight == actor.trunk_weight);
+        CHECK(critic.trunk_bias == actor.trunk_bias);
+        REQUIRE(critic.encoders.size() == actor.encoders.size());
+        for (size_t encoder = 0; encoder < actor.encoders.size(); ++encoder) {
+            CHECK_EQ(critic.encoders[encoder].w1, actor.encoders[encoder].w1);
+            CHECK_EQ(critic.encoders[encoder].b1, actor.encoders[encoder].b1);
+            CHECK_EQ(critic.encoders[encoder].gamma, actor.encoders[encoder].gamma);
+            CHECK_EQ(critic.encoders[encoder].beta, actor.encoders[encoder].beta);
+            CHECK_EQ(critic.encoders[encoder].w2, actor.encoders[encoder].w2);
+            CHECK_EQ(critic.encoders[encoder].b2, actor.encoders[encoder].b2);
+        }
+        CHECK_EQ(actor.begin, 0);
+        CHECK_EQ(actor.end, layout.total_count - critic_head_count);
+        CHECK_EQ(critic.begin, actor.end);
+        CHECK_EQ(critic.end, layout.total_count);
+        CHECK_EQ(critic.head_w1, critic.begin);
+        CHECK(critic.head_w1 != actor.head_w1);
+
+        // the same seed, the same values in every tensor
+        const std::vector<float> two_params = policy_init_params(two, 42);
+        const std::vector<float> params = policy_init_params(layout, 42);
+        for (const ParamTensor &tensor : layout.tensors) {
+            const ParamTensor *same = nullptr;
+            for (const ParamTensor &candidate : two.tensors) {
+                if (candidate.name == tensor.name) same = &candidate;
+            }
+            REQUIRE(same != nullptr);
+            REQUIRE(same->element_count == tensor.element_count);
+            std::vector<float> ours(params.begin() + tensor.offset, params.begin() + tensor.offset + tensor.element_count);
+            std::vector<float> theirs(two_params.begin() + same->offset,
+                                      two_params.begin() + same->offset + same->element_count);
+            CHECK(ours == theirs);
+        }
+
+        // FLOPs: two networks are 2 backbones + heads, a shared one is 1 backbone + heads (a head layer counts 2
+        // FLOPs per weight forward and three times that with its two gradients)
+        const double heads_forward =
+            2.0 * (sizes.hidden_width * sizes.actor_head_width + sizes.actor_head_width * sizes.action_count +
+                   sizes.hidden_width * sizes.critic_head_width + sizes.critic_head_width * 1);
+        const PolicyFlops two_flops = policy_matmul_flops_per_transition(two_shape);
+        const PolicyFlops flops = policy_matmul_flops_per_transition(shared_shape);
+        CHECK_EQ(flops.forward, (two_flops.forward + heads_forward) / 2.0);
+        CHECK_EQ(flops.forward_and_backward, (two_flops.forward_and_backward + 3.0 * heads_forward) / 2.0);
+    }
+    // the sizes of the full runs: the numbers of PLAN.md's entry of 2026-11-22 23:36
+    const PolicyShape full = policy_shape(PolicyObservationLayout{}, PolicySizes{},
+                                          PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm, false, true});
+    CHECK_EQ(param_layout(full).total_count, 4070925);
+    CHECK_EQ(policy_matmul_flops_per_transition(full).forward, 19355648.0);
+    CHECK_EQ(policy_matmul_flops_per_transition(full).forward_and_backward, 57657856.0);
+}
+
+TEST_CASE(flop_count_follows_the_reference_rule) {
+    auto matmul_flops = [](double in_features, double out_features) { return 2.0 * in_features * out_features; };
+    auto expected_flops = [&](const PolicyObservationLayout &observation, const PolicySizes &sizes) {
+        const double traffic_control_features = observation.traffic_control_feature_count - 2 +
+                                                observation.traffic_control_type_count +
+                                                observation.traffic_control_state_count;
+        struct Encoder {
+            double slots, features, width;
+        };
+        const Encoder encoders[] = {
+            {1.0, (double) observation.ego_feature_count, (double) sizes.ego_width},
+            {(double) observation.lane_slot_count, (double) observation.lane_feature_count, (double) sizes.lane_width},
+            {(double) observation.boundary_slot_count, (double) observation.boundary_feature_count, (double) sizes.boundary_width},
+            {(double) observation.partner_slot_count, (double) observation.partner_feature_count, (double) sizes.partner_width},
+            {(double) observation.traffic_control_slot_count, traffic_control_features, (double) sizes.traffic_control_width},
+            {1.0, (double) observation.context_feature_count, (double) sizes.context_width},
+        };
+        double first_encoder_layers = 0.0, second_encoder_layers = 0.0, concat_width = 0.0;
+        for (const Encoder &encoder : encoders) {
+            first_encoder_layers += encoder.slots * matmul_flops(encoder.features, encoder.width);
+            second_encoder_layers += encoder.slots * matmul_flops(encoder.width, encoder.width);
+            concat_width += encoder.width;
+        }
+        double backbone_layers = 0.0;
+        for (int layer = 0; layer < sizes.backbone_layer_count; ++layer) {
+            backbone_layers += matmul_flops(layer == 0 ? concat_width : sizes.hidden_width, sizes.hidden_width);
+        }
+        const double heads = matmul_flops(sizes.hidden_width, sizes.actor_head_width) +
+                             matmul_flops(sizes.actor_head_width, sizes.action_count) +
+                             matmul_flops(sizes.hidden_width, sizes.critic_head_width) +
+                             matmul_flops(sizes.critic_head_width, 1);
+        const double forward = 2.0 * (first_encoder_layers + second_encoder_layers + backbone_layers) + heads;
+        const double backward = 2.0 * (first_encoder_layers + 2.0 * (second_encoder_layers + backbone_layers)) + 2.0 * heads;
+        return PolicyFlops{.forward = forward, .forward_and_backward = forward + backward};
+    };
+
+    // the production policy
+    PolicyFlops production = policy_matmul_flops_per_transition(policy_shape(PolicyObservationLayout{}, PolicySizes{}));
+    PolicyFlops expected = expected_flops(PolicyObservationLayout{}, PolicySizes{});
+    CHECK_EQ(production.forward, expected.forward);
+    CHECK_EQ(production.forward_and_backward, expected.forward_and_backward);
+    CHECK_EQ(production.forward, 37656064.0);
+    CHECK_EQ(production.forward_and_backward, 112150016.0);
+
+    // another shape: fewer slots, mixed widths, one backbone layer
+    PolicyObservationLayout observation;
+    observation.partner_slot_count = 2;
+    observation.lane_slot_count = 3;
+    observation.boundary_slot_count = 5;
+    observation.traffic_control_slot_count = 1;
+    observation.row_float_count = observation.ego_feature_count + observation.context_feature_count +
+                                  observation.partner_slot_count * observation.partner_feature_count +
+                                  observation.lane_slot_count * observation.lane_feature_count +
+                                  observation.boundary_slot_count * observation.boundary_feature_count +
+                                  observation.traffic_control_slot_count * observation.traffic_control_feature_count +
+                                  observation.valid_count_feature_count;
+    PolicySizes sizes;
+    sizes.ego_width = 64;
+    sizes.partner_width = 128;
+    sizes.lane_width = 256;
+    sizes.boundary_width = 64;
+    sizes.traffic_control_width = 64;
+    sizes.context_width = 128;
+    sizes.hidden_width = 96;
+    sizes.backbone_layer_count = 1;
+    sizes.actor_head_width = 40;
+    sizes.critic_head_width = 24;
+    PolicyFlops small = policy_matmul_flops_per_transition(policy_shape(observation, sizes));
+    PolicyFlops small_expected = expected_flops(observation, sizes);
+    CHECK_EQ(small.forward, small_expected.forward);
+    CHECK_EQ(small.forward_and_backward, small_expected.forward_and_backward);
+}

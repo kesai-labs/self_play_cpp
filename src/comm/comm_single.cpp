@@ -18,6 +18,8 @@ void comm_abort(Comm &, const std::string &message) {
 
 void comm_allreduce_sum_device_f32(Comm &, gpu::Device &, float *, int64_t) {}
 void comm_allreduce_sum_device_f64(Comm &, gpu::Device &, double *, int64_t) {}
+void comm_allreduce_sum_device_f32_start(Comm &, gpu::Device &, float *, int64_t) {}
+void comm_allreduce_join(Comm &, gpu::Device &) {}
 int64_t comm_allreduce_min_i64(Comm &, int64_t value) { return value; }
 int64_t comm_allreduce_sum_i64(Comm &, int64_t value) { return value; }
 void comm_allreduce_sum_f64(Comm &, double *, int) {}

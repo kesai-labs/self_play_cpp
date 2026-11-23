@@ -109,6 +109,76 @@ TEST_CASE(the_last_core_is_kept_for_the_driver) {
     CHECK_EQ(single_core.worker_cpus, (std::vector<int>{0, 1, 0}));
 }
 
+// ---- DriverCore::shared (this trainer's layout; not in the reference)
+
+TEST_CASE(a_shared_driver_core_gives_every_core_to_the_workers) {
+    std::vector<spc::CpuCore> cores = {{"L3a", {0, 4}}, {"L3a", {1, 5}}, {"L3b", {2, 6}}, {"L3b", {3, 7}}};
+    spc::WorkerPinningPlan plan = spc::plan_worker_pinning(cores, 8, spc::DriverCore::shared);
+    CHECK(plan.driver_cpus.empty());
+    // cores interleaved over the cache domains, first threads, then the siblings in the same order
+    CHECK_EQ(plan.worker_cpus, (std::vector<int>{0, 2, 1, 3, 4, 6, 5, 7}));
+    REQUIRE(plan.worker_affinities.size() == size_t{8});
+    for (size_t worker = 0; worker < 8; ++worker) {
+        CHECK_EQ(plan.worker_affinities[worker], std::vector<int>{plan.worker_cpus[worker]});
+    }
+    REQUIRE(plan.worker_shares.size() == size_t{8});
+    CHECK(plan.worker_shares[0].start == 0.0 && plan.worker_shares[0].end == 0.5);
+    CHECK(plan.worker_shares[1].start == 0.5 && plan.worker_shares[1].end == 1.0);
+}
+
+TEST_CASE(with_a_shared_driver_core_64_workers_on_32_cores_never_share_a_core_within_a_batch) {
+    spc::WorkerPinningPlan plan = spc::plan_worker_pinning(synthetic_cores(32), 64, spc::DriverCore::shared);
+    CHECK_EQ(std::set<int>(plan.worker_cpus.begin(), plan.worker_cpus.end()).size(), size_t{64});
+    // two batches of 32 and four batches of 16: a batch has at most one worker per core
+    for (size_t batch_size : {size_t{32}, size_t{16}}) {
+        for (size_t batch_start = 0; batch_start < 64; batch_start += batch_size) {
+            CHECK_EQ(core_set(std::span<const int>(plan.worker_cpus).subspan(batch_start, batch_size)).size(), batch_size);
+        }
+    }
+    // the reference's layout loses a core to the driver: the first batch of 32 then has two workers on one core
+    spc::WorkerPinningPlan reserved = spc::plan_worker_pinning(synthetic_cores(32), 64);
+    CHECK_EQ(core_set(std::span<const int>(reserved.worker_cpus).subspan(0, 32)).size(), size_t{31});
+}
+
+TEST_CASE(workers_beyond_the_hardware_threads_float_in_their_cache_domain_when_the_driver_core_is_shared) {
+    std::vector<spc::CpuCore> cores = {{"L3a", {0, 4}}, {"L3a", {1, 5}}, {"L3b", {2, 6}}, {"L3b", {3, 7}}};
+    spc::WorkerPinningPlan plan = spc::plan_worker_pinning(cores, 10, spc::DriverCore::shared);
+    CHECK_EQ(plan.worker_cpus, (std::vector<int>{0, 2, 1, 3, 4, 6, 5, 7, 0, 2}));
+    REQUIRE(plan.worker_affinities.size() == size_t{10});
+    for (size_t worker = 0; worker < 8; ++worker) {
+        CHECK_EQ(plan.worker_affinities[worker], std::vector<int>{plan.worker_cpus[worker]});
+    }
+    CHECK_EQ(plan.worker_affinities[8], (std::vector<int>{0, 1, 4, 5}));  // the whole domain of CPU 0
+    CHECK_EQ(plan.worker_affinities[9], (std::vector<int>{2, 3, 6, 7}));  // the whole domain of CPU 2
+    // their map shares still follow the cache domain of their place: 5 of 10 workers per domain
+    CHECK(plan.worker_shares[8].start == 0.0 && plan.worker_shares[8].end == 0.5);
+    CHECK(plan.worker_shares[9].start == 0.5 && plan.worker_shares[9].end == 1.0);
+
+    // the reference's layout pins the surplus workers onto hardware threads that are taken
+    spc::WorkerPinningPlan reserved = spc::plan_worker_pinning(cores, 10);
+    REQUIRE(reserved.worker_affinities.size() == size_t{10});
+    for (size_t worker = 0; worker < 10; ++worker) {
+        CHECK_EQ(reserved.worker_affinities[worker], std::vector<int>{reserved.worker_cpus[worker]});
+    }
+}
+
+TEST_CASE(with_cache_domain_affinity_every_worker_may_use_its_whole_domain) {
+    std::vector<spc::CpuCore> cores = {{"L3a", {0, 4}}, {"L3a", {1, 5}}, {"L3b", {2, 6}}, {"L3b", {3, 7}}};
+    spc::WorkerPinningPlan plan =
+        spc::plan_worker_pinning(cores, 10, spc::DriverCore::shared, spc::WorkerAffinity::cache_domain);
+    // the places, and with them the map shares, are those of the one-thread-per-worker plan
+    CHECK_EQ(plan.worker_cpus, (std::vector<int>{0, 2, 1, 3, 4, 6, 5, 7, 0, 2}));
+    REQUIRE(plan.worker_affinities.size() == size_t{10});
+    for (size_t worker = 0; worker < 10; ++worker) {
+        const bool first_domain = plan.worker_cpus[worker] == 0 || plan.worker_cpus[worker] == 1 ||
+                                  plan.worker_cpus[worker] == 4 || plan.worker_cpus[worker] == 5;
+        const std::vector<int> expected = first_domain ? std::vector<int>{0, 1, 4, 5} : std::vector<int>{2, 3, 6, 7};
+        CHECK_EQ(plan.worker_affinities[worker], expected);
+    }
+    CHECK(plan.worker_shares[0].start == 0.0 && plan.worker_shares[0].end == 0.5);
+    CHECK(plan.worker_shares[1].start == 0.5 && plan.worker_shares[1].end == 1.0);
+}
+
 TEST_CASE(read_cpu_cores_groups_siblings_and_cache_domains) {
     std::filesystem::path root = std::filesystem::path(SPC_TEST_OUTPUT_DIR) / "sysfs_cpu";
     std::filesystem::remove_all(root);

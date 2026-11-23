@@ -1,0 +1,137 @@
+"""Replay-mode goals: each reached-goal fire consumes exactly one waypoint, and the alias never moves without one."""
+
+import os
+
+import numpy as np
+
+from opengigaflow.ocean.drive.drive import Drive
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+MAP_DIR = os.path.join(REPO_ROOT, "opengigaflow", "resources", "sdc_replay_test")
+
+SCENARIO_LENGTH = 400
+NUM_GOALS = 3
+GOAL_RADIUS = 2.0
+
+REACHED_GOAL_METRIC_IDX = 4  # REACHED_GOAL_IDX of the C metrics_array
+# the alias is a bit-exact copy of a trajectory sample; the fixture's waypoints differ at the ~1e-5 m scale
+WAYPOINT_MATCH_TOLERANCE = 1e-9
+
+
+def _make_sdc_replay_env():
+    """Single-agent replay/SDC env on the fixture map (init_step=0)."""
+    return Drive(
+        num_agents=1,
+        min_agents_per_env=1,
+        max_agents_per_env=1,
+        num_maps=1,
+        map_dir=MAP_DIR,
+        simulation_mode="replay",
+        goal_source="gt",
+        control_mode="control_sdc_only",
+        sdc_controller="replay",
+        non_sdc_controller="replay",
+        scenario_length=SCENARIO_LENGTH,
+        resample_frequency=1_000_000,
+        termination_mode=False,
+        num_goals=NUM_GOALS,
+        goal_radius=GOAL_RADIUS,
+    )
+
+
+def _sdc_state(env):
+    """Per-agent state dict of the single active (SDC) agent."""
+    env_state = env.get_state()[0]
+    sdc_idx = env_state["active_agent_indices"][0]
+    return env_state["agents"][sdc_idx]
+
+
+def _expected_waypoints(agent_state):
+    """The replay goal waypoints as c_reset samples them from the logged trajectory (init_step=0)."""
+    trajectory_size = agent_state["trajectory_size"]
+    remaining = max(trajectory_size - 1, 1)
+    waypoints = []
+    for g in range(NUM_GOALS):
+        t = min((g + 1) * remaining // NUM_GOALS, trajectory_size - 1)
+        waypoints.append((agent_state["log_trajectory_x"][t], agent_state["log_trajectory_y"][t]))
+    return waypoints
+
+
+def _alias_waypoint_index(agent_state, waypoints):
+    """The index of the one expected waypoint the current goal alias matches."""
+    alias = (agent_state["current_goal_x"], agent_state["current_goal_y"])
+    matches = [
+        k
+        for k, (wp_x, wp_y) in enumerate(waypoints)
+        if abs(alias[0] - wp_x) < WAYPOINT_MATCH_TOLERANCE and abs(alias[1] - wp_y) < WAYPOINT_MATCH_TOLERANCE
+    ]
+    assert len(matches) == 1, (
+        f"Goal alias {alias} should match exactly one expected waypoint, matched {matches} of {waypoints}."
+    )
+    return matches[0]
+
+
+def test_each_goal_fire_burns_exactly_one_waypoint():
+    """Every fire advances the alias by one waypoint, none moves it without a fire, none follows the final one."""
+    env = _make_sdc_replay_env()
+    try:
+        env.reset(seed=0)
+        state = _sdc_state(env)
+        waypoints = _expected_waypoints(state)
+        current_wp_idx = _alias_waypoint_index(state, waypoints)
+        # env construction and reset each consume a waypoint on this fixture: count from the aliased index
+        consumed_count = current_wp_idx
+        saturated = False
+
+        zero_action = np.zeros_like(env.actions)
+        truncated_at = None
+        for step in range(1, SCENARIO_LENGTH + 1):
+            _, _, _, truncations, _ = env.step(zero_action)
+            if truncations[0]:
+                truncated_at = step
+                break  # env auto-reset: state now belongs to the next episode
+
+            state = _sdc_state(env)
+            fired = state["metrics_array"][REACHED_GOAL_METRIC_IDX] > 0.0
+            new_wp_idx = _alias_waypoint_index(state, waypoints)
+
+            if not fired:
+                assert new_wp_idx == current_wp_idx, (
+                    f"Step {step}: goal alias moved wp{current_wp_idx}->wp{new_wp_idx} without a reached-goal fire."
+                )
+                continue
+
+            assert not saturated, (
+                f"Step {step}: reached-goal fired again after the final waypoint "
+                f"was already consumed (current_goal_idx should be saturated)."
+            )
+            consumed_count += 1
+            if current_wp_idx < NUM_GOALS - 1:
+                assert new_wp_idx == current_wp_idx + 1, (
+                    f"Step {step}: fire on wp{current_wp_idx} must advance the alias "
+                    f"by exactly one waypoint, but it moved to wp{new_wp_idx} "
+                    f"(burn-through / stale alias)."
+                )
+                current_wp_idx = new_wp_idx
+            else:
+                # Final waypoint: alias stays put, index saturates.
+                assert new_wp_idx == current_wp_idx, (
+                    f"Step {step}: alias moved off the final waypoint wp{current_wp_idx} to wp{new_wp_idx}."
+                )
+                saturated = True
+    finally:
+        env.close()
+
+    assert truncated_at == SCENARIO_LENGTH, (
+        f"The episode must run to scenario_length={SCENARIO_LENGTH}, but truncated at {truncated_at}."
+    )
+    assert consumed_count == NUM_GOALS, (
+        f"Episode should consume all {NUM_GOALS} waypoints exactly "
+        f"once each, but accounting shows {consumed_count} consumptions."
+    )
+
+
+if __name__ == "__main__":
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-v"]))

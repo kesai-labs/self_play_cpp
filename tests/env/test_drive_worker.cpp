@@ -1,6 +1,7 @@
 // drive_worker.cpp (the Drive object of drive.py): first-episode staggering (test_stagger_first_episode.py), map-load
 // failures (test_map_load_failure.py), the resample truncation protocol, and reset semantics.
 #include "env/drive_worker.hpp"
+#include "env/float16.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <cstring>
@@ -181,6 +182,73 @@ TEST_CASE(resampling_is_announced_by_a_truncation_step) {
 
 // drive.py reset: a seed reseeds every sub-env from default_rng(seed); truncations are cleared, rewards and terminals
 // keep their values; without a seed the sub-envs continue their own seed streams.
+// A worker with a float16 destination writes there, one sub-environment at a time from a scratch they share,
+// exactly the halves of the float32 observations a worker without one leaves in its buffer: after seeded and
+// unseeded resets, after steps with early terminations, in the step that only announces a resample (nothing is
+// rewritten) and after the resample, which creates new sub-environments with other row ranges.
+TEST_CASE(a_float16_destination_receives_the_halves_of_the_float32_observations) {
+    SimEnvConfig config{};
+    std::snprintf(config.map_dir, sizeof config.map_dir, "%s", carla_dir().c_str());
+    config.num_maps = 8;
+    config.num_agents = 40;
+    config.min_agents_per_env = 1;
+    config.max_agents_per_env = 7;   // several sub-environments of different sizes
+    config.scenario_length = 30;
+    config.init_step_min_horizon = 10;
+    config.resample_frequency = 9;
+    config.preload_map_cache = false;
+    const size_t values = static_cast<size_t>(config.num_agents) * static_cast<size_t>(spc::observation_layout(config).row_float_count);
+
+    Buffers exact(config), half(config);
+    std::vector<uint16_t> halves(values + 2, 0);
+    halves.front() = halves.back() = 0xBEEF;  // guards around the destination
+    spc::DriveWorker *exact_worker = spc::drive_worker_create(config, carla_maps(), 5, std::nullopt, exact.view());
+    SimAgentBuffers half_view = half.view();
+    half_view.observations = nullptr;  // not used with a float16 destination
+    spc::DriveWorker *half_worker =
+        spc::drive_worker_create(config, carla_maps(), 5, std::nullopt, half_view, halves.data() + 1);
+    CHECK(half_worker->observation_scratch != nullptr);
+    CHECK(exact_worker->observation_scratch == nullptr);
+
+    std::vector<uint16_t> expected(values);
+    int compared = 0, resample_steps = 0;
+    auto compare = [&] {
+        spc::convert_float32_to_float16(exact.observations.data(), expected.data(), values);
+        CHECK_ARRAY_EQ(std::vector<uint16_t>(halves.begin() + 1, halves.end() - 1), expected);
+        CHECK_ARRAY_EQ(half.rewards, exact.rewards);
+        CHECK_ARRAY_EQ(half.terminals, exact.terminals);
+        CHECK_ARRAY_EQ(half.truncations, exact.truncations);
+        CHECK_ARRAY_EQ(half.masks, exact.masks);
+        ++compared;
+    };
+    SimLogValues exact_log, half_log;
+    auto step = [&](int tick) {
+        for (size_t idx = 0; idx < exact.actions.size(); ++idx) {
+            exact.actions[idx] = half.actions[idx] = static_cast<float>(static_cast<int>((idx * 7 + static_cast<size_t>(tick) * 13) % 21) - 10) / 10.0f;
+        }
+        const bool exact_emitted = spc::drive_worker_step(*exact_worker, &exact_log);
+        const bool half_emitted = spc::drive_worker_step(*half_worker, &half_log);
+        CHECK_EQ(half_emitted, exact_emitted);
+        CHECK_EQ(half_worker->resample_pending, exact_worker->resample_pending);
+        if (exact_worker->resample_pending) ++resample_steps;
+        compare();
+    };
+    spc::drive_worker_reset(*exact_worker, 11);
+    spc::drive_worker_reset(*half_worker, 11);
+    compare();
+    for (int tick = 1; tick <= 40; ++tick) step(tick);
+    spc::drive_worker_reset(*exact_worker, std::nullopt);  // without a seed
+    spc::drive_worker_reset(*half_worker, std::nullopt);
+    compare();
+    for (int tick = 41; tick <= 60; ++tick) step(tick);
+    CHECK(resample_steps >= 4);
+    CHECK_EQ(compared, 62);
+    CHECK_EQ(halves.front(), uint16_t{0xBEEF});
+    CHECK_EQ(halves.back(), uint16_t{0xBEEF});
+    spc::drive_worker_destroy(exact_worker);
+    spc::drive_worker_destroy(half_worker);
+}
+
 TEST_CASE(reset_reseeds_only_with_a_seed_and_clears_only_truncations) {
     SimEnvConfig config = stagger_config(true);
     config.num_maps = 8;

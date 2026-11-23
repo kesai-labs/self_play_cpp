@@ -1,0 +1,32 @@
+[project]
+name = "opengigaflow"
+version = "1.0.0"
+requires-python = ">=3.9"
+readme = {file = "README.md", content-type = "text/markdown"}
+license = "MIT"
+classifiers=[
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+test = [
+    'pytest',
+]
+
+[project.scripts]
+opengigaflow = "opengigaflow.rl:main"
+
+[build-system]
+requires = ["setuptools", "wheel", "numpy<2.0", "torch"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+no-build-isolation-package = ["torch"]

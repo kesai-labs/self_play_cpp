@@ -219,6 +219,16 @@ TRACE_CASES = {
         events=[("reset", 42), ("steps", 120), ("reset", 43), ("steps", 40)],
         labels="slow",
     ),
+    # The YAML default config untouched, so a training worker as the full runs have it: 1,024 agents in
+    # sub-environments of up to 150, scenarios of 1,200 steps that the simulator restarts itself (the first one of
+    # every sub-environment is cut to a random length, env.init_step_min_horizon). 1,350 steps take every
+    # sub-environment through the end of its first scenario and the early ones through the end of a full one.
+    "default_scenario_end": dict(
+        env={},
+        vec=dict(num_envs=1, batch_size=1, seed=42, transport="float16", pin_workers=False),
+        events=[("reset", 42), ("steps", 1350)],
+        labels="slow",
+    ),
 }
 
 

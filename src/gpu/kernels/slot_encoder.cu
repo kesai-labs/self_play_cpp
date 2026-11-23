@@ -3,9 +3,12 @@
 // Ported from the reference's NVRTC sources (PufferDrive/opengigaflow/ocean/cuda_slot_encoder.py: CUDA_SRC_FWD,
 // CUDA_SRC_BWD, CUDA_SRC_W2 and their launch code). The tensor-core math, tiling, rounding points and reduction
 // layout are unchanged. What differs from the reference:
-//   - the input is read through SpcObsBlock: f16 observation rows, optional row gather, one-hot expansion of the
-//     traffic-control columns and the valid-slot count all happen in the kernel's load step (the reference gets a
-//     float32 tensor that PyTorch gathered, widened and expanded beforehand)
+//   - the input is a SpcSlotInput: the padded bf16 features of every (row, slot), written once per batch by the
+//     preparation kernel below from the f16 observation rows (row gather, one-hot expansion of the
+//     traffic-control columns, valid-slot counts; the reference gets a float32 tensor that PyTorch gathered,
+//     widened and expanded), in the forward kernel's order and in the backward kernel's order. The encoder
+//     kernels copy their x tiles from it in 16-byte pieces, each tile one contiguous run. Reading the observation
+//     rows value by value inside the encoder kernels instead cost 10 % of the whole update on an RTX PRO 6000.
 //   - the pooled output has a row stride, so it lands directly in the concatenated feature matrix
 //   - the partial sums are reduced, rounded and accumulated into the gradient buffers by a kernel here (the
 //     reference does that with torch ops)
@@ -13,26 +16,77 @@
 // Do not change the arithmetic in these kernels without re-running tests/gpu/test_slot_encoder.cpp and the PyTorch
 // parity tests: they compare bit patterns.
 #include "gpu/kernels/kernel_common.cuh"
+#include "gpu/kernels/reduce.cuh"
+
+// ================================================================================================================
+// Input preparation
+// ================================================================================================================
+namespace prep {
+
+constexpr int THREADS = 256;
+
+// One thread decodes one 16-byte piece: 8 consecutive (padded) features of one slot of one row, and stores it in
+// both orders. A piece index counts row-major over [row][slot][piece of the slot], over the rows rounded up to
+// whole forward blocks (the rows past row_count are zero in x_by_block); piece_shift is log2 of the pieces per slot.
+__global__ void prepare_x_kernel(SpcObsBlock obs, int row_count, int piece_shift, uint16_t *__restrict__ x_by_block,
+                                 uint16_t *__restrict__ x_by_row) {
+    const uint32_t piece = blockIdx.x * (uint32_t) THREADS + threadIdx.x;
+    const uint32_t flat_slot = piece >> piece_shift;
+    const uint32_t q = piece - (flat_slot << piece_shift);
+    const uint32_t slot_count = (uint32_t) obs.slot_count;
+    const uint32_t b = flat_slot / slot_count;
+    const uint32_t block_rows = (uint32_t) SPC_SLOT_INPUT_BLOCK_ROWS;
+    if (b >= ((uint32_t) row_count + block_rows - 1) / block_rows * block_rows) return;
+    const uint32_t slot = flat_slot - b * slot_count;
+    uint4 values = make_uint4(0u, 0u, 0u, 0u);
+    if (b < (uint32_t) row_count) {
+        const uint16_t *row = obs_row(obs, b);
+        uint32_t words[4];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const int feature = (int) q * 8 + t * 2;
+            float low = feature < obs.feature_count ? obs_feature(obs, row, (int) slot, feature) : 0.0f;
+            float high = feature + 1 < obs.feature_count ? obs_feature(obs, row, (int) slot, feature + 1) : 0.0f;
+            words[t] = pack_bf16x2(low, high);
+        }
+        values = make_uint4(words[0], words[1], words[2], words[3]);
+        if (x_by_row != nullptr) *(uint4 *) (x_by_row + ((((int64_t) flat_slot) << piece_shift) + q) * 8) = values;
+    }
+    // [block][slot][row in block][piece]
+    const int64_t block_slot_row = ((int64_t) (b / block_rows) * slot_count + slot) * block_rows + b % block_rows;
+    *(uint4 *) (x_by_block + ((block_slot_row << piece_shift) + q) * 8) = values;
+}
+
+__global__ void prepare_counts_kernel(SpcObsBlock obs, int row_count, int32_t *__restrict__ counts_out) {
+    const int b = blockIdx.x * THREADS + threadIdx.x;
+    if (b < row_count) counts_out[b] = obs_valid_count(obs, obs_row(obs, b));
+}
+
+}  // namespace prep
 
 // ================================================================================================================
 // Forward
 // ================================================================================================================
 namespace fwd {
 
-constexpr int BLOCK_B = 64;   // batch rows per block
+constexpr int BLOCK_B = SPC_SLOT_INPUT_BLOCK_ROWS;  // batch rows per block: the block of SpcSlotInput.x_by_block
 constexpr int WARP_M = 16;
 constexpr int WARP_N = 64;
 constexpr int NWARPS_M = 4;
 constexpr int MT = WARP_M / 16;
 
-// D: encoder width (64/128/256), F_PAD: padded input features (16/32), STORE: write per-slot activations
-template <int D, int F_PAD, bool STORE>
+// D: encoder width (64/128/256), F_PAD: padded input features (16/32), STORE: write per-slot activations,
+// RMS: RMSNorm between the two layers instead of LayerNorm (no mean, no beta; beta is not read).
+// relu_pooled: the pooled output is relu(max over the slots). pooled_mask_out (or NULL): the ReLU mask of the pooled
+// output, the D / 8 bytes of row b at pooled_mask_out + b * pooled_mask_row_bytes (gpu_api.h, spc_relu_mask_bf16).
+template <int D, int F_PAD, bool STORE, bool RMS>
 __global__ void __launch_bounds__(32 * NWARPS_M * (D / WARP_N), 1)
-slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, const float *__restrict__ b1,
+slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float *__restrict__ b1,
                             const float *__restrict__ gamma, const float *__restrict__ beta,
                             const uint16_t *__restrict__ w2, const float *__restrict__ b2,
                             uint16_t *__restrict__ normed_out, uint16_t *__restrict__ pooled_out,
-                            int64_t pooled_row_stride, uint8_t *__restrict__ argmax_out, int B) {
+                            int64_t pooled_row_stride, uint8_t *__restrict__ argmax_out, int B, int relu_pooled,
+                            uint8_t *__restrict__ pooled_mask_out, int64_t pooled_mask_row_bytes) {
     constexpr int NWARPS_N = D / WARP_N;
     constexpr int THREADS = 32 * NWARPS_M * NWARPS_N;
     constexpr int LDX = F_PAD + 8;   // bf16 elements per sX / sW1 row
@@ -42,16 +96,17 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
     constexpr int LDA = D + 8;       // bf16 per sAct row
     constexpr int TPR = D / 32;      // LayerNorm threads per row (32 columns each)
     constexpr int ROWS_PER_PASS = THREADS / TPR;
-    constexpr int X_ELEMS = BLOCK_B * F_PAD / THREADS;
-    const int S = obs.slot_count;
-    const int F = obs.feature_count;
+    constexpr int X_PIECES = BLOCK_B * (F_PAD / 8);  // 16-byte pieces of one slot's x tile
+    constexpr int X_PIECES_PER_THREAD = (X_PIECES + THREADS - 1) / THREADS;
+    static_assert(LDX % 8 == 0, "sX rows start on 16-byte boundaries (cp.async)");
+    const int S = input.slot_count;
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
     uint16_t *sX = (uint16_t *) smem_raw;              // [BLOCK_B][LDX]
     uint16_t *sW1 = sX + BLOCK_B * LDX;                // [D][LDX]
     uint16_t *sW2 = sW1 + D * LDX;                     // [2][D][LDW2]
     uint16_t *sAct = sW2 + 2 * D * LDW2;               // [BLOCK_B][LDA]
-    float *sGamma = (float *) (sAct + BLOCK_B * LDA);  // [D] each of gamma, beta, b1, b2
+    float *sGamma = (float *) (sAct + BLOCK_B * LDA);  // [D] each of gamma, beta (unused with RMS), b1, b2
     float *sBeta = sGamma + D;
     float *sB1 = sBeta + D;
     float *sB2 = sB1 + D;
@@ -70,7 +125,7 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
     }
     for (int i = tid; i < D; i += THREADS) {
         sGamma[i] = gamma[i];
-        sBeta[i] = beta[i];
+        if (!RMS) sBeta[i] = beta[i];
         sB1[i] = b1[i];
         sB2[i] = b2[i];
     }
@@ -82,7 +137,7 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
         for (int h = 0; h < 2; h++) {
             int row = wm * WARP_M + i * 16 + (lane >> 2) + h * 8;
             int b = b0 + row;
-            my_counts[i * 2 + h] = (b < B) ? obs_valid_count(obs, b) : 0;
+            my_counts[i * 2 + h] = (b < B) ? input_valid_count(input, b) : 0;
         }
     }
     // w2 is chunk-major [NCHUNK][D][KCHUNK]: one chunk is a run of full cache lines for the L1 path
@@ -99,33 +154,25 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
     };
     issue_w2_chunk(0, 0);
 
-    // the observation rows behind the X_ELEMS input elements this thread loads per slot (NULL past the batch end)
-    const uint16_t *xrow[X_ELEMS];
-    #pragma unroll
-    for (int q = 0; q < X_ELEMS; q++) {
-        int e = tid + q * THREADS;
-        int b = b0 + e / F_PAD;
-        xrow[q] = (b < B) ? obs_row(obs, b) : nullptr;
-    }
-    float xreg[X_ELEMS];
-    auto load_x = [&](int slot) {
+    // The x tile of a slot is BLOCK_B rows of F_PAD bf16 values: in input.x_by_block one contiguous run, the tiles
+    // of this block's slots one after the other (rows past the batch end are zero there). It is copied to sX in
+    // 16-byte pieces by cp.async, as its own group; piece e is piece e % (F_PAD / 8) of block row e / (F_PAD / 8).
+    // The copy is asynchronous on purpose: the tile of the next slot is requested as soon as GEMM1 is done with
+    // the current one and has the whole LayerNorm phase to arrive from global memory. Loading it into registers
+    // and storing it right after GEMM1 instead (as this kernel once did) made every slot wait for that load at
+    // the barrier in front of LayerNorm: 9 % of the kernel's time on an RTX PRO 6000 (Nsight Compute, 2026-11-21).
+    const uint16_t *x_block = input.x_by_block + (int64_t) blockIdx.x * S * (BLOCK_B * F_PAD);
+    auto issue_x = [&](int slot) {
         #pragma unroll
-        for (int q = 0; q < X_ELEMS; q++) {
-            int e = tid + q * THREADS;
-            int f = e % F_PAD;
-            xreg[q] = (xrow[q] != nullptr && f < F) ? obs_feature(obs, xrow[q], slot, f) : 0.0f;
+        for (int p = 0; p < X_PIECES_PER_THREAD; p++) {
+            int e = tid + p * THREADS;
+            if (e >= X_PIECES) continue;
+            int row = e / (F_PAD / 8), q = e % (F_PAD / 8);
+            cp_async16(smem_u32(&sX[row * LDX + q * 8]), x_block + (int64_t) slot * (BLOCK_B * F_PAD) + e * 8);
         }
+        cp_async_commit();
     };
-    auto store_x = [&]() {
-        #pragma unroll
-        for (int q = 0; q < X_ELEMS; q++) {
-            int e = tid + q * THREADS;
-            int row = e / F_PAD, f = e % F_PAD;
-            sX[row * LDX + f] = (uint16_t) f32_to_bf16_bits(xreg[q]);
-        }
-    };
-    load_x(0);
-    store_x();
+    issue_x(0);
 
     float rmax[MT][8][4];
     uint32_t amax[MT][8];
@@ -142,10 +189,10 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
     const uint32_t sX_base = smem_u32(sX);
     const uint32_t sW1_base = smem_u32(sW1);
     const uint32_t sW2_base = smem_u32(sW2);
+    cp_async_wait<0>();  // the first x tile (and the first W2 chunk) landed
     __syncthreads();
 
     for (int slot = 0; slot < S; slot++) {
-        if (slot + 1 < S) load_x(slot + 1);
         // ---- GEMM1: pre_norm = bf16(x @ W1^T + b1) -> sAct (bf16)
         {
             float acc[MT][8][4];
@@ -193,9 +240,14 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
                     }
                 }
         }
-        if (slot + 1 < S) store_x();
+        // every warp read this slot's x before the barrier above; the next slot's tile lands before the barrier
+        // of the first W2 chunk below (cp_async_wait<0> there covers this group too)
+        if (slot + 1 < S) issue_x(slot + 1);
         __syncthreads();
-        // ---- LayerNorm + ReLU in place (bf16), optional global store of normed_relu
+        // ---- LayerNorm or RMSNorm, then ReLU, in place (bf16), optional global store of normed_relu
+        //   LayerNorm  relu((v - mean(v)) * rsqrt(mean((v - mean(v))^2) + eps) * gamma + beta)
+        //   RMSNorm    relu(v * rsqrt(mean(v^2) + eps) * gamma)      (torch.nn.RMSNorm with eps = 1e-5)
+        // computed in float32 and rounded once to bf16, as PyTorch's autocast does for both modules
         #pragma unroll
         for (int pass = 0; pass < BLOCK_B / ROWS_PER_PASS; pass++) {
             int row = pass * ROWS_PER_PASS + tid / TPR;
@@ -211,18 +263,19 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
                     v[j * 8 + t * 2 + 1] = bf16_bits_to_f32(w[t] >> 16);
                 }
             }
-            float s = 0.0f;
-            #pragma unroll
-            for (int t = 0; t < 32; t++) s += v[t];
-            #pragma unroll
-            for (int off = TPR / 2; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-            float mean = s / (float) D;
+            if (!RMS) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int t = 0; t < 32; t++) s += v[t];
+                #pragma unroll
+                for (int off = TPR / 2; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                float mean = s / (float) D;
+                #pragma unroll
+                for (int t = 0; t < 32; t++) v[t] -= mean;
+            }
             float ss = 0.0f;
             #pragma unroll
-            for (int t = 0; t < 32; t++) {
-                v[t] -= mean;
-                ss += v[t] * v[t];
-            }
+            for (int t = 0; t < 32; t++) ss += v[t] * v[t];
             #pragma unroll
             for (int off = TPR / 2; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
             float rstd = rsqrtf(ss / (float) D + 1e-5f);
@@ -234,11 +287,19 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
                 #pragma unroll
                 for (int half = 0; half < 2; half++) {
                     float4 g4 = *(const float4 *) &sGamma[col + half * 4];
-                    float4 be4 = *(const float4 *) &sBeta[col + half * 4];
-                    float n0 = fmaxf(v[j * 8 + half * 4] * rstd * g4.x + be4.x, 0.0f);
-                    float n1 = fmaxf(v[j * 8 + half * 4 + 1] * rstd * g4.y + be4.y, 0.0f);
-                    float n2 = fmaxf(v[j * 8 + half * 4 + 2] * rstd * g4.z + be4.z, 0.0f);
-                    float n3 = fmaxf(v[j * 8 + half * 4 + 3] * rstd * g4.w + be4.w, 0.0f);
+                    float n0, n1, n2, n3;
+                    if (RMS) {
+                        n0 = fmaxf(v[j * 8 + half * 4] * rstd * g4.x, 0.0f);
+                        n1 = fmaxf(v[j * 8 + half * 4 + 1] * rstd * g4.y, 0.0f);
+                        n2 = fmaxf(v[j * 8 + half * 4 + 2] * rstd * g4.z, 0.0f);
+                        n3 = fmaxf(v[j * 8 + half * 4 + 3] * rstd * g4.w, 0.0f);
+                    } else {
+                        float4 be4 = *(const float4 *) &sBeta[col + half * 4];
+                        n0 = fmaxf(v[j * 8 + half * 4] * rstd * g4.x + be4.x, 0.0f);
+                        n1 = fmaxf(v[j * 8 + half * 4 + 1] * rstd * g4.y + be4.y, 0.0f);
+                        n2 = fmaxf(v[j * 8 + half * 4 + 2] * rstd * g4.z + be4.z, 0.0f);
+                        n3 = fmaxf(v[j * 8 + half * 4 + 3] * rstd * g4.w + be4.w, 0.0f);
+                    }
                     w[half * 2] = pack_bf16x2(n0, n1);
                     w[half * 2 + 1] = pack_bf16x2(n2, n3);
                 }
@@ -317,7 +378,8 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
                 amax[i][j] = a4;
             }
     }
-    // ---- pooled = counts > 0 ? running max : 0 ; arg-max slots
+    // ---- pooled = counts > 0 ? running max : 0, through a ReLU when relu_pooled is set (a negative maximum
+    // becomes +0; the comparison leaves -0 and NaN as they are); arg-max slots
     #pragma unroll
     for (int i = 0; i < MT; i++)
         #pragma unroll
@@ -327,11 +389,31 @@ slot_encoder_forward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, co
             for (int h = 0; h < 2; h++) {
                 int row = wm * WARP_M + i * 16 + (lane >> 2) + h * 8;
                 int b = b0 + row;
-                if (b >= B) continue;
-                bool any = my_counts[i * 2 + h] > 0;
+                bool any = my_counts[i * 2 + h] > 0;  // false for the rows past the batch end
                 float p0 = any ? rmax[i][j][h * 2] : 0.0f;
                 float p1 = any ? rmax[i][j][h * 2 + 1] : 0.0f;
-                *(uint32_t *) &pooled_out[(int64_t) b * pooled_row_stride + col] = pack_bf16x2(p0, p1);
+                if (relu_pooled) {
+                    p0 = p0 < 0.0f ? 0.0f : p0;
+                    p1 = p1 < 0.0f ? 0.0f : p1;
+                }
+                const uint32_t packed = pack_bf16x2(p0, p1);
+                // The ReLU mask byte of this row's columns [j * 8, j * 8 + 8) of the warp's 64: this lane holds two
+                // of the eight values (bits (lane & 3) * 2 and + 1), the four lanes with the same row hold the
+                // rest. The bits are those of the stored bf16 values, by the rule of spc_relu_mask_bf16. Every
+                // lane of the warp takes part in the shuffles, the rows past the batch end too.
+                uint32_t mask_byte = 0u;
+                if (pooled_mask_out != nullptr) {
+                    mask_byte = ((bf16_bits_to_f32(packed & 0xFFFFu) <= 0.0f ? 0u : 1u) |
+                                 (bf16_bits_to_f32(packed >> 16) <= 0.0f ? 0u : 2u))
+                                << ((lane & 3) * 2);
+                    mask_byte |= __shfl_xor_sync(0xffffffffu, mask_byte, 1);
+                    mask_byte |= __shfl_xor_sync(0xffffffffu, mask_byte, 2);
+                }
+                if (b >= B) continue;
+                *(uint32_t *) &pooled_out[(int64_t) b * pooled_row_stride + col] = packed;
+                if (pooled_mask_out != nullptr && (lane & 3) == 0) {
+                    pooled_mask_out[(int64_t) b * pooled_mask_row_bytes + wn * (WARP_N / 8) + j] = (uint8_t) mask_byte;
+                }
                 if (STORE) {
                     uint32_t a4 = amax[i][j];
                     uint16_t ap = (uint16_t) (((a4 >> (h * 16)) & 0xFFu) | (((a4 >> (h * 16 + 8)) & 0xFFu) << 8));
@@ -356,18 +438,39 @@ cudaError_t allow_shared_memory(Kernel kernel, int smem_bytes, bool &done_flag) 
     return error;
 }
 
-template <int D, int F_PAD, bool STORE>
-cudaError_t launch(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcObsBlock &obs, int row_count,
-                   uint16_t *pooled_out, int64_t pooled_row_stride, uint16_t *normed_out, uint8_t *argmax_out) {
+template <int D, int F_PAD, bool STORE, bool RMS>
+cudaError_t launch(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input, int row_count,
+                   uint16_t *pooled_out, int64_t pooled_row_stride, uint16_t *normed_out, uint8_t *argmax_out,
+                   uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes) {
     static bool shared_memory_allowed = false;
-    auto kernel = slot_encoder_forward_kernel<D, F_PAD, STORE>;
+    auto kernel = slot_encoder_forward_kernel<D, F_PAD, STORE, RMS>;
     cudaError_t error = allow_shared_memory(kernel, SMEM_BYTES<D, F_PAD>, shared_memory_allowed);
     if (error != cudaSuccess) return error;
     int grid = (row_count + BLOCK_B - 1) / BLOCK_B;
     kernel<<<grid, THREADS<D, F_PAD>, SMEM_BYTES<D, F_PAD>, stream>>>(
-        obs, weights.w1_padded, weights.b1, weights.gamma, weights.beta, weights.w2_chunked, weights.b2, normed_out,
-        pooled_out, pooled_row_stride, argmax_out, row_count);
+        input, weights.w1_padded, weights.b1, weights.gamma, weights.beta, weights.w2_chunked, weights.b2, normed_out,
+        pooled_out, pooled_row_stride, argmax_out, row_count, weights.relu_pooled, pooled_mask_out,
+        pooled_mask_row_bytes);
     return cudaGetLastError();
+}
+
+// The four kernel variants of one shape.
+template <int D, int F_PAD>
+cudaError_t launch_variant(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input,
+                           int row_count, uint16_t *pooled_out, int64_t pooled_row_stride, uint16_t *normed_out,
+                           uint8_t *argmax_out, uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes) {
+    const bool store = normed_out != nullptr;
+    const bool rms = weights.norm == SPC_ENCODER_NORM_RMS;
+    if (store) {
+        return rms ? launch<D, F_PAD, true, true>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
+                                                  normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes)
+                   : launch<D, F_PAD, true, false>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
+                                                   normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes);
+    }
+    return rms ? launch<D, F_PAD, false, true>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
+                                               normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes)
+               : launch<D, F_PAD, false, false>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
+                                                normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes);
 }
 
 }  // namespace fwd
@@ -417,9 +520,10 @@ __device__ __forceinline__ void row_reduce_c_layout(const float vals[2][8][4], f
     __syncthreads();
 }
 
-template <int D, int F_PAD>
+// RMS: RMSNorm instead of LayerNorm (beta and grad_beta_partial are not touched).
+template <int D, int F_PAD, bool RMS>
 __global__ void __launch_bounds__(32 * NWARPS_M * (D / WARP_N), 1)
-slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, const float *__restrict__ b1,
+slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float *__restrict__ b1,
                              const float *__restrict__ gamma, const float *__restrict__ beta,
                              const uint16_t *__restrict__ w2, const uint8_t *__restrict__ argmax,
                              const uint16_t *__restrict__ grad_pooled, float *__restrict__ grad_w1_partial,
@@ -435,9 +539,11 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
     constexpr int LDA = D + 8;
     constexpr int PIECES_PER_ROW = D / 8;
     constexpr int ROWS_PER_PASS = THREADS / PIECES_PER_ROW;
-    constexpr int X_ELEMS = TILE_ROWS * F_PAD / THREADS;
-    const int S = obs.slot_count;
-    const int F = obs.feature_count;
+    constexpr int X_PIECES = TILE_ROWS * (F_PAD / 8);  // 16-byte pieces of one x tile
+    constexpr int X_PIECES_PER_THREAD = (X_PIECES + THREADS - 1) / THREADS;
+    constexpr int POOL_PASSES = TILE_ROWS / ROWS_PER_PASS;
+    static_assert(LDX % 8 == 0, "sX rows start on 16-byte boundaries (cp.async)");
+    const int S = input.slot_count;
     const int64_t total_rows = (int64_t) B * S;
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -463,7 +569,7 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
     }
     for (int i = tid; i < D; i += THREADS) {
         sGamma[i] = gamma[i];
-        sBeta[i] = beta[i];
+        if (!RMS) sBeta[i] = beta[i];
         sB1[i] = b1[i];
     }
     float *sAccW1 = sCol;  // [D][F_PAD] W1 weight gradient of this block
@@ -513,35 +619,57 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
     for (int tile = 0; tile < rows_per_block / TILE_ROWS; tile++) {
         const int64_t row0 = block_row0 + (int64_t) tile * TILE_ROWS;
         if (row0 >= total_rows) break;
-        // ---- x tile -> sX (bf16), pool backward -> grad_encoded (sA)
+        // ---- x tile -> sX (bf16): the prepared input holds the (row, slot) pairs in this kernel's row order, so
+        // a tile is one contiguous run of it, copied in 16-byte pieces (zero past the last row). The copy is a
+        // cp.async group of its own that lands while the pool backward below computes; cp_async_wait<0> in front
+        // of the barrier after it covers this group and the two W2 chunks in flight.
         #pragma unroll
-        for (int q = 0; q < X_ELEMS; q++) {
-            int e = tid + q * THREADS;
-            int r = e / F_PAD, f = e % F_PAD;
+        for (int p = 0; p < X_PIECES_PER_THREAD; p++) {
+            int e = tid + p * THREADS;
+            if (e >= X_PIECES) continue;
+            int r = e / (F_PAD / 8), q = e % (F_PAD / 8);
             int64_t row = row0 + r;
-            float v = 0.0f;
-            if (row < total_rows && f < F) {
+            if (row < total_rows) {
+                cp_async16(smem_u32(&sX[r * LDX + q * 8]), input.x_by_row + row * F_PAD + q * 8);
+            } else {
+                *(uint4 *) &sX[r * LDX + q * 8] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        cp_async_commit();
+        // ---- pool backward -> grad_encoded (sA). A thread serves one 16-byte piece of POOL_PASSES tile rows, one
+        // row per pass. The global loads of a pass are issued one pass ahead of their use (0.3 % of the update on
+        // an RTX PRO 6000; issuing the loads of all passes first was 12 % slower for the 256-wide encoders).
+        int next_valid_count = 0;
+        uint2 next_argmax = make_uint2(0u, 0u);
+        uint4 next_grad = make_uint4(0u, 0u, 0u, 0u);
+        auto load_pool_pass = [&](int pass) {
+            int r = pass * ROWS_PER_PASS + tid / PIECES_PER_ROW;
+            int p = tid % PIECES_PER_ROW;
+            if (row0 + r < total_rows) {
                 uint32_t lane_s = tile_s + (uint32_t) r;
                 uint32_t wraps = (uint32_t) ((float) lane_s * inv_s + half_inv_s);
                 int64_t b = tile_b + wraps;
-                int s = (int) (lane_s - wraps * (uint32_t) S);
-                v = obs_feature(obs, obs_row(obs, b), s, f);
+                next_valid_count = input_valid_count(input, b);
+                next_argmax = *(const uint2 *) &argmax[b * D + p * 8];
+                next_grad = *(const uint4 *) &grad_pooled[b * stride_grad_row + p * 8];
             }
-            sX[r * LDX + f] = (uint16_t) f32_to_bf16_bits(v);
-        }
+        };
+        load_pool_pass(0);
         #pragma unroll
-        for (int pass = 0; pass < TILE_ROWS / ROWS_PER_PASS; pass++) {
+        for (int pass = 0; pass < POOL_PASSES; pass++) {
             int r = pass * ROWS_PER_PASS + tid / PIECES_PER_ROW;
             int p = tid % PIECES_PER_ROW;
             int64_t row = row0 + r;
             uint32_t packed[4] = {0u, 0u, 0u, 0u};
+            const int valid_count = next_valid_count;
+            const uint2 am = next_argmax;
+            const uint4 gpl = next_grad;
+            if (pass + 1 < POOL_PASSES) load_pool_pass(pass + 1);
             if (row < total_rows) {
                 uint32_t lane_s = tile_s + (uint32_t) r;
                 uint32_t wraps = (uint32_t) ((float) lane_s * inv_s + half_inv_s);
-                int64_t b = tile_b + wraps, s = lane_s - wraps * (uint32_t) S;
-                bool valid = s < obs_valid_count(obs, b);
-                uint2 am = *(const uint2 *) &argmax[b * D + p * 8];
-                uint4 gpl = *(const uint4 *) &grad_pooled[b * stride_grad_row + p * 8];
+                int64_t s = lane_s - wraps * (uint32_t) S;
+                bool valid = s < valid_count;
                 uint32_t aw[2] = {am.x, am.y};
                 uint32_t gw[4] = {gpl.x, gpl.y, gpl.z, gpl.w};
                 #pragma unroll
@@ -559,6 +687,7 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
             }
             *(uint4 *) &sA[r * LDA + p * 8] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
         }
+        cp_async_wait<0>();  // the x tile landed (and both W2 chunks in flight, which the chunk loop needs first)
         __syncthreads();
         // ---- GEMM1 recompute: pre_norm = bf16(x @ W1^T + b1), kept in registers (C layout)
         float pre[2][8][4];
@@ -643,14 +772,22 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
             int next = chunk + 2;
             issue_w2_chunk(next < NCHUNK ? next : next - NCHUNK, chunk & 1);
         }
-        // ---- LayerNorm forward stats + ReLU/LayerNorm backward in the C layout
+        // ---- norm forward stats + ReLU/norm backward in the C layout. With n = normalized value, g = gamma,
+        // gs = grad_normed * g and <.> the mean over the row:
+        //   LayerNorm  n = (pre - <pre>) * rstd, rstd = rsqrt(<(pre - <pre>)^2> + eps)
+        //              grad_pre = rstd * (gs - <gs> - n * <gs * n>)
+        //   RMSNorm    n = pre * rstd, rstd = rsqrt(<pre^2> + eps)
+        //              grad_pre = rstd * (gs - n * <gs * n>)
+        // RMSNorm needs two row reductions instead of four, and each costs two block-wide barriers.
         float row_sum[2][2];
-        row_reduce_c_layout<NWARPS_N>(pre, row_sum, sRed, wm, wn, lane);
-        float mean[2][2];
-        #pragma unroll
-        for (int i = 0; i < 2; i++)
+        float mean[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+        if (!RMS) {
+            row_reduce_c_layout<NWARPS_N>(pre, row_sum, sRed, wm, wn, lane);
             #pragma unroll
-            for (int h = 0; h < 2; h++) mean[i][h] = row_sum[i][h] / (float) D;
+            for (int i = 0; i < 2; i++)
+                #pragma unroll
+                for (int h = 0; h < 2; h++) mean[i][h] = row_sum[i][h] / (float) D;
+        }
         float sq[2][8][4];
         #pragma unroll
         for (int i = 0; i < 2; i++)
@@ -658,8 +795,8 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
             for (int j = 0; j < 8; j++)
                 #pragma unroll
                 for (int e = 0; e < 4; e++) {
-                    float c = pre[i][j][e] - mean[i][e >> 1];
-                    pre[i][j][e] = c;  // centered
+                    float c = RMS ? pre[i][j][e] : pre[i][j][e] - mean[i][e >> 1];
+                    pre[i][j][e] = c;  // centered (LayerNorm) or as it is (RMSNorm)
                     sq[i][j][e] = c * c;
                 }
         row_reduce_c_layout<NWARPS_N>(sq, row_sum, sRed, wm, wn, lane);
@@ -675,28 +812,31 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
             for (int j = 0; j < 8; j++) {
                 int col = wn * WARP_N + j * 8 + (lane & 3) * 2;
                 float2 g2 = *(const float2 *) &sGamma[col];
-                float2 be2 = *(const float2 *) &sBeta[col];
+                float2 be2 = make_float2(0.0f, 0.0f);
+                if (!RMS) be2 = *(const float2 *) &sBeta[col];
                 float g[2] = {g2.x, g2.y};
                 float be[2] = {be2.x, be2.y};
                 #pragma unroll
                 for (int e = 0; e < 4; e++) {
                     float normalized = pre[i][j][e] * rstd[i][e >> 1];
-                    float normed = normalized * g[e & 1] + be[e & 1];
+                    float normed = RMS ? normalized * g[e & 1] : normalized * g[e & 1] + be[e & 1];
                     float grad_normed = normed > 0.0f ? bf16_round(gnr[i][j][e]) : 0.0f;
                     acc_gamma[i][j][e & 1] += grad_normed * normalized;
-                    acc_beta[i][j][e & 1] += grad_normed;
+                    if (!RMS) acc_beta[i][j][e & 1] += grad_normed;
                     float grad_scaled = grad_normed * g[e & 1];
                     pre[i][j][e] = normalized;
                     gnr[i][j][e] = grad_scaled;
                     sq[i][j][e] = grad_scaled * normalized;
                 }
             }
-        float mean_grad[2][2], mean_grad_normalized[2][2];
-        row_reduce_c_layout<NWARPS_N>(gnr, row_sum, sRed, wm, wn, lane);
-        #pragma unroll
-        for (int i = 0; i < 2; i++)
+        float mean_grad[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}}, mean_grad_normalized[2][2];
+        if (!RMS) {
+            row_reduce_c_layout<NWARPS_N>(gnr, row_sum, sRed, wm, wn, lane);
             #pragma unroll
-            for (int h = 0; h < 2; h++) mean_grad[i][h] = row_sum[i][h] / (float) D;
+            for (int i = 0; i < 2; i++)
+                #pragma unroll
+                for (int h = 0; h < 2; h++) mean_grad[i][h] = row_sum[i][h] / (float) D;
+        }
         row_reduce_c_layout<NWARPS_N>(sq, row_sum, sRed, wm, wn, lane);
         #pragma unroll
         for (int i = 0; i < 2; i++)
@@ -714,8 +854,9 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
                     #pragma unroll
                     for (int e = 0; e < 2; e++) {
                         int idx = h * 2 + e;
-                        v[e] = bf16_round(rstd[i][h] * (gnr[i][j][idx] - mean_grad[i][h] -
-                                                        pre[i][j][idx] * mean_grad_normalized[i][h]));
+                        v[e] = RMS ? bf16_round(rstd[i][h] * (gnr[i][j][idx] - pre[i][j][idx] * mean_grad_normalized[i][h]))
+                                   : bf16_round(rstd[i][h] * (gnr[i][j][idx] - mean_grad[i][h] -
+                                                              pre[i][j][idx] * mean_grad_normalized[i][h]));
                         acc_b1[i][j][e] += v[e];
                     }
                     int row = wm * WARP_M + i * 16 + (lane >> 2) + h * 8;
@@ -802,7 +943,7 @@ slot_encoder_backward_kernel(SpcObsBlock obs, const uint16_t *__restrict__ w1, c
         __syncthreads();
     };
     store_c_layout_partial(acc_gamma, grad_gamma_partial);
-    store_c_layout_partial(acc_beta, grad_beta_partial);
+    if (!RMS) store_c_layout_partial(acc_beta, grad_beta_partial);
     store_c_layout_partial(acc_b1, grad_b1_partial);
     // grad_b2: thread owns cols [8*(tid % PIECES_PER_ROW), +8); reduce over the ROWS_PER_PASS row groups
     #pragma unroll
@@ -855,12 +996,12 @@ constexpr int MIN_ROWS_PER_BLOCK = 16;
 // grad_w2[n][k] = sum_b grad_pooled[b][n] * normed[b, argmax[b][n]][k]; a thread owns 8 features n x 8 inputs k
 template <int D>
 __global__ void __launch_bounds__(D, 2)
-slot_encoder_w2_kernel(SpcObsBlock obs, const uint16_t *__restrict__ normed, const uint8_t *__restrict__ argmax,
+slot_encoder_w2_kernel(SpcSlotInput input, const uint16_t *__restrict__ normed, const uint8_t *__restrict__ argmax,
                        const uint16_t *__restrict__ grad_pooled, float *__restrict__ grad_w2_partial, int B,
                        int64_t stride_grad_row, int rows_per_block) {
     constexpr int INPUT_GROUPS = D / INPUTS_PER_THREAD;
     constexpr int FEATURE_RANGES = D / FEATURES_PER_BLOCK;
-    const int S = obs.slot_count;
+    const int S = input.slot_count;
     const int tid = threadIdx.x;
     const int row_block = blockIdx.x / FEATURE_RANGES;
     const int n0 = (blockIdx.x % FEATURE_RANGES) * FEATURES_PER_BLOCK + (tid / INPUT_GROUPS) * FEATURES_PER_THREAD;
@@ -876,7 +1017,7 @@ slot_encoder_w2_kernel(SpcObsBlock obs, const uint16_t *__restrict__ normed, con
 
     uint2 winners_next = *(const uint2 *) &argmax[(int64_t) b_start * D + n0];
     uint4 grads_next = *(const uint4 *) &grad_pooled[(int64_t) b_start * stride_grad_row + n0];
-    int valid_next = obs_valid_count(obs, b_start);
+    int valid_next = input_valid_count(input, b_start);
     for (int b = b_start; b < b_end; b++) {
         const uint32_t winners[2] = {winners_next.x, winners_next.y};
         const uint32_t grads[4] = {grads_next.x, grads_next.y, grads_next.z, grads_next.w};
@@ -891,7 +1032,7 @@ slot_encoder_w2_kernel(SpcObsBlock obs, const uint16_t *__restrict__ normed, con
         if (b + 1 < b_end) {
             winners_next = *(const uint2 *) &argmax[(int64_t) (b + 1) * D + n0];
             grads_next = *(const uint4 *) &grad_pooled[(int64_t) (b + 1) * stride_grad_row + n0];
-            valid_next = obs_valid_count(obs, b + 1);
+            valid_next = input_valid_count(input, b + 1);
         }
         #pragma unroll
         for (int i = 0; i < FEATURES_PER_THREAD; i++) {
@@ -923,60 +1064,23 @@ int rows_per_block(int row_count, int sm_count) {
 
 }  // namespace w2grad
 
-// ================================================================================================================
-// Reduction of the per-block partial sums into the gradient buffers
-// ================================================================================================================
-
-// out[r][c] += (round_to_bf16 ? bf16(sum) : sum), sum over blocks of partial[block][r][c], for c < out_cols.
-// partial: f32 [block_count][row_count][partial_cols]; out: f32 [row_count][out_cols].
-// One warp per output element: lane l adds the blocks l, l + 32, l + 64, ... in f32, then the 32 lane sums are
-// combined by a fixed shuffle tree. The order of additions is fixed, so the result is reproducible; the rounding
-// mirrors the reference's partial.sum(0).to(bf16).float(). (A single thread per element walking all blocks is
-// several times slower: the partials of one element lie far apart, and a thread waits for each load.)
-constexpr int REDUCE_WARPS_PER_BLOCK = 8;
-
-__global__ void reduce_partials_kernel(const float *__restrict__ partial, int block_count, int row_count,
-                                       int partial_cols, int out_cols, float *__restrict__ out, bool round_to_bf16) {
-    const int lane = threadIdx.x & 31;
-    const int element = blockIdx.x * REDUCE_WARPS_PER_BLOCK + (threadIdx.x >> 5);
-    if (element >= row_count * out_cols) return;
-    int row = element / out_cols, col = element % out_cols;
-    int64_t block_stride = (int64_t) row_count * partial_cols;
-    const float *source = partial + (int64_t) row * partial_cols + col;
-    float sum = 0.0f;
-    for (int block = lane; block < block_count; block += 32) sum += source[block * block_stride];
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-    if (lane == 0) out[element] += round_to_bf16 ? bf16_round(sum) : sum;
-}
-
-static cudaError_t launch_reduce(cudaStream_t stream, const float *partial, int block_count, int row_count,
-                                 int partial_cols, int out_cols, float *out, bool round_to_bf16) {
-    int element_count = row_count * out_cols;
-    int grid = (element_count + REDUCE_WARPS_PER_BLOCK - 1) / REDUCE_WARPS_PER_BLOCK;
-    reduce_partials_kernel<<<grid, 32 * REDUCE_WARPS_PER_BLOCK, 0, stream>>>(partial, block_count, row_count,
-                                                                             partial_cols, out_cols, out,
-                                                                             round_to_bf16);
-    return cudaGetLastError();
-}
-
-template <int D, int F_PAD>
-static cudaError_t launch_backward(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcObsBlock &obs,
+template <int D, int F_PAD, bool RMS>
+static cudaError_t launch_backward(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input,
                                    int row_count, const uint16_t *grad_pooled, int64_t grad_row_stride,
                                    const uint8_t *argmax, const SpcSlotEncoderScratch &scratch, int sm_count,
                                    int *block_count_out) {
     static bool shared_memory_allowed = false;
-    auto kernel = bwd::slot_encoder_backward_kernel<D, F_PAD>;
+    auto kernel = bwd::slot_encoder_backward_kernel<D, F_PAD, RMS>;
     cudaError_t error = fwd::allow_shared_memory(kernel, bwd::SMEM_BYTES<D, F_PAD>, shared_memory_allowed);
     if (error != cudaSuccess) return error;
-    int64_t rows = (int64_t) row_count * obs.slot_count;
+    int64_t rows = (int64_t) row_count * input.slot_count;
     int rows_per_block = bwd::rows_per_block(rows, sm_count);
     int blocks = (int) ((rows + rows_per_block - 1) / rows_per_block);
-    if (blocks > scratch.block_capacity) return cudaErrorInvalidValue;
+    if (blocks + column_reduce_scratch_rows(blocks) > scratch.block_capacity) return cudaErrorInvalidValue;
     float *vec = scratch.vec_partial;
     int64_t vec_stride = (int64_t) scratch.block_capacity * D;
     kernel<<<blocks, bwd::THREADS<D, F_PAD>, bwd::SMEM_BYTES<D, F_PAD>, stream>>>(
-        obs, weights.w1_padded, weights.b1, weights.gamma, weights.beta, weights.w2, argmax, grad_pooled,
+        input, weights.w1_padded, weights.b1, weights.gamma, weights.beta, weights.w2, argmax, grad_pooled,
         scratch.w1_partial, vec, vec + vec_stride, vec + 2 * vec_stride, vec + 3 * vec_stride, row_count,
         grad_row_stride, rows_per_block);
     *block_count_out = blocks;
@@ -984,14 +1088,14 @@ static cudaError_t launch_backward(cudaStream_t stream, const SpcSlotEncoderWeig
 }
 
 template <int D>
-static cudaError_t launch_w2(cudaStream_t stream, const SpcObsBlock &obs, int row_count, const uint16_t *normed,
+static cudaError_t launch_w2(cudaStream_t stream, const SpcSlotInput &input, int row_count, const uint16_t *normed,
                              const uint8_t *argmax, const uint16_t *grad_pooled, int64_t grad_row_stride,
                              const SpcSlotEncoderScratch &scratch, int sm_count, int *row_block_count_out) {
     int rows_per_block = w2grad::rows_per_block(row_count, sm_count);
     int row_blocks = (row_count + rows_per_block - 1) / rows_per_block;
-    if (row_blocks > scratch.w2_block_capacity) return cudaErrorInvalidValue;
+    if (row_blocks + column_reduce_scratch_rows(row_blocks) > scratch.w2_block_capacity) return cudaErrorInvalidValue;
     int grid = row_blocks * (D / w2grad::FEATURES_PER_BLOCK);
-    w2grad::slot_encoder_w2_kernel<D><<<grid, D, 0, stream>>>(obs, normed, argmax, grad_pooled, scratch.w2_partial,
+    w2grad::slot_encoder_w2_kernel<D><<<grid, D, 0, stream>>>(input, normed, argmax, grad_pooled, scratch.w2_partial,
                                                               row_count, grad_row_stride, rows_per_block);
     *row_block_count_out = row_blocks;
     return cudaGetLastError();
@@ -1004,86 +1108,187 @@ static cudaError_t launch_w2(cudaStream_t stream, const SpcObsBlock &obs, int ro
 // Supported (width, feature_pad) pairs: 64/16, 64/32, 128/16, 128/32, 256/16.
 #define SPC_FOR_EACH_SLOT_ENCODER_SHAPE(X) X(64, 16) X(64, 32) X(128, 16) X(128, 32) X(256, 16)
 
-extern "C" int spc_slot_encoder_forward(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
-                                        const SpcObsBlock *obs, int32_t row_count, uint16_t *pooled_out,
-                                        int64_t pooled_row_stride, uint16_t *normed_out, uint8_t *argmax_out) {
-    if (row_count <= 0 || obs->slot_count < 1 || obs->slot_count > 255 || obs->feature_count > weights->feature_pad ||
-        (normed_out == nullptr) != (argmax_out == nullptr)) {
+// A known norm with the parameters it reads: a LayerNorm needs its beta, an RMSNorm has none.
+static bool norm_supported(const SpcSlotEncoderWeights *weights) {
+    if (weights->gamma == nullptr) return false;
+    if (weights->norm == SPC_ENCODER_NORM_LAYER) return weights->beta != nullptr;
+    return weights->norm == SPC_ENCODER_NORM_RMS;
+}
+
+extern "C" int spc_slot_encoder_prepare_input(spc_stream_t stream, const SpcObsBlock *obs, int32_t row_count,
+                                              int32_t feature_pad, uint16_t *x_by_block_out, uint16_t *x_by_row_out,
+                                              int32_t *counts_out) {
+    if (row_count <= 0 || obs->slot_count < 1 || obs->slot_count > 255 || (feature_pad != 16 && feature_pad != 32) ||
+        obs->feature_count > feature_pad || x_by_block_out == nullptr || ((uintptr_t) x_by_block_out & 15u) != 0 ||
+        ((uintptr_t) x_by_row_out & 15u) != 0 || (counts_out != nullptr) != (obs->count_column >= 0)) {
         return cudaErrorInvalidValue;
     }
-    bool store = normed_out != nullptr;
-#define SPC_DISPATCH(D, F_PAD)                                                                                      \
-    if (weights->width == D && weights->feature_pad == F_PAD) {                                                     \
-        return store ? fwd::launch<D, F_PAD, true>(stream, *weights, *obs, row_count, pooled_out, pooled_row_stride, \
-                                                    normed_out, argmax_out)                                         \
-                     : fwd::launch<D, F_PAD, false>(stream, *weights, *obs, row_count, pooled_out,                  \
-                                                     pooled_row_stride, normed_out, argmax_out);                    \
+    const int piece_shift = feature_pad == 32 ? 2 : 1;
+    const int64_t pieces = (spc_slot_input_block_rows(row_count) * obs->slot_count) << piece_shift;
+    if (pieces > INT32_MAX) return cudaErrorInvalidValue;  // the kernel indexes pieces with 32 bits
+    const unsigned x_grid = (unsigned) ((pieces + prep::THREADS - 1) / prep::THREADS);
+    prep::prepare_x_kernel<<<x_grid, prep::THREADS, 0, stream>>>(*obs, row_count, piece_shift, x_by_block_out,
+                                                                 x_by_row_out);
+    cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess || counts_out == nullptr) return error;
+    const unsigned counts_grid = (unsigned) ((row_count + prep::THREADS - 1) / prep::THREADS);
+    prep::prepare_counts_kernel<<<counts_grid, prep::THREADS, 0, stream>>>(*obs, row_count, counts_out);
+    return cudaGetLastError();
+}
+
+extern "C" int spc_slot_encoder_forward_with_mask(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                                  const SpcSlotInput *input, int32_t row_count, uint16_t *pooled_out,
+                                                  int64_t pooled_row_stride, uint16_t *normed_out,
+                                                  uint8_t *argmax_out, uint8_t *pooled_mask_out,
+                                                  int64_t pooled_mask_row_bytes) {
+    if (row_count <= 0 || input->x_by_block == nullptr || input->slot_count < 1 || input->slot_count > 255 ||
+        input->feature_pad != weights->feature_pad || input->feature_count > weights->feature_pad ||
+        (normed_out == nullptr) != (argmax_out == nullptr) || !norm_supported(weights)) {
+        return cudaErrorInvalidValue;
+    }
+    // a mask is the mask of the pooled ReLU, and a mask row must hold the encoder's D / 8 bytes
+    if (pooled_mask_out != nullptr && (!weights->relu_pooled || pooled_mask_row_bytes < weights->width / 8)) {
+        return cudaErrorInvalidValue;
+    }
+#define SPC_DISPATCH(D, F_PAD)                                                                                     \
+    if (weights->width == D && weights->feature_pad == F_PAD) {                                                    \
+        return fwd::launch_variant<D, F_PAD>(stream, *weights, *input, row_count, pooled_out, pooled_row_stride,     \
+                                             normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes);      \
     }
     SPC_FOR_EACH_SLOT_ENCODER_SHAPE(SPC_DISPATCH)
 #undef SPC_DISPATCH
     return cudaErrorInvalidValue;
 }
 
+extern "C" int spc_slot_encoder_forward(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                        const SpcSlotInput *input, int32_t row_count, uint16_t *pooled_out,
+                                        int64_t pooled_row_stride, uint16_t *normed_out, uint8_t *argmax_out) {
+    return spc_slot_encoder_forward_with_mask(stream, weights, input, row_count, pooled_out, pooled_row_stride,
+                                              normed_out, argmax_out, nullptr, 0);
+}
+
 extern "C" SpcSlotEncoderScratchSizes spc_slot_encoder_backward_scratch_sizes(int32_t max_row_count,
                                                                               int32_t slot_count, int32_t sm_count) {
     // Upper bounds of the block counts for any row_count <= max_row_count (see bwd::rows_per_block and
     // w2grad::rows_per_block): the backward kernel uses at most max(rows / 1024, 8 * sm_count) + 1 blocks, the
-    // W2 kernel at most 2 * sm_count + 1 row blocks.
+    // W2 kernel at most 2 * sm_count + 1 row blocks. The reduction of the partial sums needs a few more rows behind
+    // them for its upper levels.
     int64_t max_rows = (int64_t) max_row_count * slot_count;
     int64_t capped_blocks = (max_rows + bwd::MAX_ROWS_PER_BLOCK - 1) / bwd::MAX_ROWS_PER_BLOCK;
     int64_t small_blocks = (int64_t) 2 * bwd::BLOCKS_PER_SM_TARGET * sm_count;
+    int64_t max_blocks = (capped_blocks > small_blocks ? capped_blocks : small_blocks) + 1;
+    int64_t max_row_blocks = w2grad::ROW_BLOCKS_PER_SM * sm_count + 1;
     SpcSlotEncoderScratchSizes sizes;
-    sizes.block_capacity = (int32_t) ((capped_blocks > small_blocks ? capped_blocks : small_blocks) + 1);
-    sizes.w2_block_capacity = w2grad::ROW_BLOCKS_PER_SM * sm_count + 1;
+    sizes.block_capacity = (int32_t) (max_blocks + column_reduce_scratch_rows(max_blocks));
+    sizes.w2_block_capacity = (int32_t) (max_row_blocks + column_reduce_scratch_rows(max_row_blocks));
     return sizes;
 }
 
-extern "C" int spc_slot_encoder_backward(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
-                                         const SpcObsBlock *obs, int32_t row_count, const uint16_t *grad_pooled,
-                                         int64_t grad_row_stride, const uint16_t *normed, const uint8_t *argmax,
-                                         const SpcSlotEncoderScratch *scratch, int32_t sm_count,
-                                         const SpcSlotEncoderGrads *grads) {
-    if (row_count <= 0 || obs->slot_count < 1 || obs->slot_count > 255 || obs->feature_count > weights->feature_pad) {
-        return cudaErrorInvalidValue;
-    }
-    const int D = weights->width;
-    const int F_PAD = weights->feature_pad;
+static bool backward_shape_supported(const SpcSlotEncoderWeights *weights, const SpcSlotInput *input, int32_t row_count) {
+    return row_count > 0 && input->x_by_row != nullptr && input->slot_count >= 1 && input->slot_count <= 255 &&
+           input->feature_pad == weights->feature_pad && input->feature_count <= weights->feature_pad &&
+           norm_supported(weights);
+}
+
+extern "C" int spc_slot_encoder_backward_main(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                              const SpcSlotInput *input, int32_t row_count,
+                                              const uint16_t *grad_pooled, int64_t grad_row_stride,
+                                              const uint8_t *argmax, const SpcSlotEncoderScratch *scratch,
+                                              int32_t sm_count, int32_t *block_count_out) {
+    if (!backward_shape_supported(weights, input, row_count)) return cudaErrorInvalidValue;
     int blocks = 0;
-    int row_blocks = 0;
     cudaError_t error = cudaErrorInvalidValue;
+    const bool rms = weights->norm == SPC_ENCODER_NORM_RMS;
 #define SPC_DISPATCH(D_VALUE, F_PAD_VALUE)                                                                         \
-    if (D == D_VALUE && F_PAD == F_PAD_VALUE) {                                                                    \
-        error = launch_backward<D_VALUE, F_PAD_VALUE>(stream, *weights, *obs, row_count, grad_pooled,              \
-                                                      grad_row_stride, argmax, *scratch, sm_count, &blocks);       \
-        if (error == cudaSuccess) {                                                                                \
-            error = launch_w2<D_VALUE>(stream, *obs, row_count, normed, argmax, grad_pooled, grad_row_stride,      \
-                                       *scratch, sm_count, &row_blocks);                                           \
-        }                                                                                                          \
+    if (weights->width == D_VALUE && weights->feature_pad == F_PAD_VALUE) {                                        \
+        error = rms ? launch_backward<D_VALUE, F_PAD_VALUE, true>(stream, *weights, *input, row_count, grad_pooled, \
+                                                                  grad_row_stride, argmax, *scratch, sm_count,     \
+                                                                  &blocks)                                         \
+                    : launch_backward<D_VALUE, F_PAD_VALUE, false>(stream, *weights, *input, row_count,              \
+                                                                   grad_pooled, grad_row_stride, argmax, *scratch, \
+                                                                   sm_count, &blocks);                             \
     }
     SPC_FOR_EACH_SLOT_ENCODER_SHAPE(SPC_DISPATCH)
 #undef SPC_DISPATCH
-    if (error != cudaSuccess) return error;
+    *block_count_out = blocks;
+    return error;
+}
 
-    const float *vec = scratch->vec_partial;
+extern "C" int spc_slot_encoder_backward_w2(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                            const SpcSlotInput *input, int32_t row_count, const uint16_t *grad_pooled,
+                                            int64_t grad_row_stride, const uint16_t *normed, const uint8_t *argmax,
+                                            const SpcSlotEncoderScratch *scratch, int32_t sm_count,
+                                            int32_t *row_block_count_out) {
+    if (!backward_shape_supported(weights, input, row_count)) return cudaErrorInvalidValue;
+    int row_blocks = 0;
+    cudaError_t error = cudaErrorInvalidValue;
+#define SPC_DISPATCH(D_VALUE, F_PAD_VALUE)                                                                         \
+    if (weights->width == D_VALUE && weights->feature_pad == F_PAD_VALUE) {                                        \
+        error = launch_w2<D_VALUE>(stream, *input, row_count, normed, argmax, grad_pooled, grad_row_stride,          \
+                                   *scratch, sm_count, &row_blocks);                                               \
+    }
+    SPC_FOR_EACH_SLOT_ENCODER_SHAPE(SPC_DISPATCH)
+#undef SPC_DISPATCH
+    *row_block_count_out = row_blocks;
+    return error;
+}
+
+extern "C" int spc_slot_encoder_backward_reduce(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                                const SpcSlotInput *input, const SpcSlotEncoderScratch *scratch,
+                                                int32_t block_count, int32_t row_block_count,
+                                                const SpcSlotEncoderGrads *grads) {
+    const int D = weights->width;
+    const int F_PAD = weights->feature_pad;
+    if (block_count <= 0 || block_count + column_reduce_scratch_rows(block_count) > scratch->block_capacity ||
+        row_block_count < 0 ||
+        row_block_count + column_reduce_scratch_rows(row_block_count) > scratch->w2_block_capacity ||
+        input->feature_count > F_PAD || !norm_supported(weights) ||
+        (weights->norm == SPC_ENCODER_NORM_LAYER && grads->beta == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+    // RMSNorm has no beta: the main kernel left that partial alone
+    const int beta_block_count = weights->norm == SPC_ENCODER_NORM_RMS ? 0 : block_count;
+    float *vec = scratch->vec_partial;
     int64_t vec_stride = (int64_t) scratch->block_capacity * D;
+    // out[r][c] += sum over the blocks of partial[block][r][c] for c < out_cols, rounded to bf16 where the
+    // reference's partial.sum(0).to(bf16).float() rounds. partial: f32 [block_count][row_count][partial_cols].
     struct Reduction {
-        const float *partial;
+        float *partial;
         int block_count, row_count, partial_cols, out_cols;
         float *out;
         bool round_to_bf16;
     };
     const Reduction reductions[] = {
-        {scratch->w1_partial, blocks, D, F_PAD, obs->feature_count, grads->w1, true},
-        {vec, blocks, 1, D, D, grads->b2, true},
-        {vec + vec_stride, blocks, 1, D, D, grads->gamma, false},
-        {vec + 2 * vec_stride, blocks, 1, D, D, grads->beta, false},
-        {vec + 3 * vec_stride, blocks, 1, D, D, grads->b1, true},
-        {scratch->w2_partial, row_blocks, D, D, D, grads->w2, true},
+        {scratch->w1_partial, block_count, D, F_PAD, input->feature_count, grads->w1, true},
+        {vec, block_count, 1, D, D, grads->b2, true},
+        {vec + vec_stride, block_count, 1, D, D, grads->gamma, false},
+        {vec + 2 * vec_stride, beta_block_count, 1, D, D, grads->beta, false},
+        {vec + 3 * vec_stride, block_count, 1, D, D, grads->b1, true},
+        {scratch->w2_partial, row_block_count, D, D, D, grads->w2, true},
     };
     for (const Reduction &reduction : reductions) {
-        error = launch_reduce(stream, reduction.partial, reduction.block_count, reduction.row_count,
-                              reduction.partial_cols, reduction.out_cols, reduction.out, reduction.round_to_bf16);
+        // skipped: the second layer's weight gradient when the caller computed it itself, beta with RMSNorm
+        if (reduction.block_count == 0) continue;
+        cudaError_t error = launch_column_reduce(stream, reduction.partial, reduction.block_count,
+                                                 reduction.row_count * reduction.partial_cols, reduction.partial_cols,
+                                                 reduction.out_cols, reduction.row_count * reduction.out_cols,
+                                                 reduction.out, reduction.round_to_bf16);
         if (error != cudaSuccess) return error;
     }
     return cudaSuccess;
+}
+
+extern "C" int spc_slot_encoder_backward(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
+                                         const SpcSlotInput *input, int32_t row_count, const uint16_t *grad_pooled,
+                                         int64_t grad_row_stride, const uint16_t *normed, const uint8_t *argmax,
+                                         const SpcSlotEncoderScratch *scratch, int32_t sm_count,
+                                         const SpcSlotEncoderGrads *grads) {
+    int32_t block_count = 0, row_block_count = 0;
+    int error = spc_slot_encoder_backward_main(stream, weights, input, row_count, grad_pooled, grad_row_stride, argmax,
+                                               scratch, sm_count, &block_count);
+    if (error != cudaSuccess) return error;
+    error = spc_slot_encoder_backward_w2(stream, weights, input, row_count, grad_pooled, grad_row_stride, normed,
+                                         argmax, scratch, sm_count, &row_block_count);
+    if (error != cudaSuccess) return error;
+    return spc_slot_encoder_backward_reduce(stream, weights, input, scratch, block_count, row_block_count, grads);
 }
