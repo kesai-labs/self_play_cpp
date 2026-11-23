@@ -73,7 +73,7 @@ SpcEvalActionTable eval_action_table() {
 
 void eval_load_policy(gpu::Device &device, Policy &policy, const EvalSetup &setup) {
     const PolicyShape shape = trainer_policy_shape(setup.run_config, observation_layout(setup.env));
-    policy_create(device, policy, shape);
+    policy_create(device, policy, shape);  // without the training's FP8 emulation (src/ppo/policy_config.hpp)
     std::expected<std::vector<float>, std::string> params = checkpoint_load_model(setup.model_path, policy.layout);
     if (!params) throw EvalError(std::format("model {}: {}", setup.model_path, params.error()));
     policy_upload_params(device, policy, *params);

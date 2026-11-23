@@ -90,10 +90,8 @@ file scripts/eval/render_obs_html.py
 file scripts/eval/tidy_alpasim_run.py
 file scripts/eval/tidy_carla_run.py
 file scripts/eval/tidy_nuplan_run.py
-file scripts/eval/tidy_selfplay_eval.py
 file scripts/kesai/4_eval_nuplan_nonreactive.sh
 file scripts/kesai/docker_archive_to_sqsh.py
-file scripts/parallel_eval.py
 file scripts/slurm/build_ext_if_changed.sh
 file setup.cfg
 file tests/__init__.py
@@ -145,7 +143,6 @@ file tests/unit_tests/test_stagger_first_episode.py
 file tests/unit_tests/test_tidy_alpasim_run.py
 file tests/unit_tests/test_tidy_carla_run.py
 file tests/unit_tests/test_tidy_nuplan_run.py
-file tests/unit_tests/test_tidy_selfplay_eval.py
 file tests/unit_tests/test_traffic_light_yellow_remaining.py
 file tests/unit_tests/test_vector_driver.py
 file tests/unit_tests/test_waypoint_burn_through.py
@@ -164,7 +161,6 @@ adapted scripts/kesai/cluster_env.sh
 adapted scripts/slurm/eval_longest6_v1.sh
 adapted scripts/slurm/eval_longest6_v2.sh
 adapted scripts/slurm/eval_nuplan.sh
-adapted scripts/slurm/eval_selfplay.sh
 adapted scripts/slurm/job_env.sh
 adapted setup.py
 replaced README.md

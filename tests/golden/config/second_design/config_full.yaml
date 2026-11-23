@@ -199,6 +199,8 @@ train:
 extensions:
   encoder_norm: rms_norm
   shared_network: false
+  fp8_emulation: disabled
+  fp8_gradient_format: e5m2
 runtime:
   update_chunk_rows: auto
   pin_workers: auto

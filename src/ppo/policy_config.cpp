@@ -43,4 +43,14 @@ PolicyShape trainer_policy_shape(const TrainerConfig &config, const ObservationL
     return policy_shape(observation, sizes, design);
 }
 
+Fp8Options trainer_fp8_options(const TrainerConfig &config) {
+    const ExtensionConfig &extensions = config.extensions;
+    return Fp8Options{
+        .emulation = extensions.fp8_emulation == Fp8EmulationKind::all       ? Fp8Emulation::all
+                     : extensions.fp8_emulation == Fp8EmulationKind::forward ? Fp8Emulation::forward
+                                                                             : Fp8Emulation::disabled,
+        .gradient_format = extensions.fp8_gradient_format == Fp8GradientFormat::e4m3 ? SPC_FP8_E4M3 : SPC_FP8_E5M2,
+    };
+}
+
 }  // namespace spc

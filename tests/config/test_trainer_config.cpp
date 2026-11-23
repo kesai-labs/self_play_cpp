@@ -374,6 +374,58 @@ TEST_CASE(a_shared_network_is_selected_by_one_key_and_needs_the_relu_trunk_and_b
     CHECK(error_mentions(config_load_yaml_text(older, "extensions:\n  shared_network: both\n", "f.yaml"), "f.yaml: line 2"));
 }
 
+// extensions.fp8_emulation and extensions.fp8_gradient_format: the FP8 emulation of the backbone's matrix products
+// (policy/policy.hpp). Keys of this trainer's own section, like the shared network: config.yaml does not carry them.
+// The value for "no emulation" is "disabled": PyYAML, which the evaluation and the wandb uploader's golden files read
+// a run's settings with, takes "off" for a boolean, and this module's own reader takes "none" for null.
+TEST_CASE(the_fp8_emulation_is_selected_by_two_keys_and_needs_the_relu_trunk_and_bf16_heads) {
+    const char *requirement = "extensions.fp8_emulation: forward and all are implemented for "
+                              "policy.backbone_activation=relu with policy.fp32_heads=false only";
+    TrainerConfig config = small_valid_config();
+    CHECK(config.extensions.fp8_emulation == Fp8EmulationKind::disabled);  // the default: bf16 products
+    CHECK(config.extensions.fp8_gradient_format == Fp8GradientFormat::e5m2);
+    // the gradient format alone changes nothing and is valid with every design
+    REQUIRE(config_apply_override(config, "extensions.fp8_gradient_format=e4m3").has_value());
+    CHECK(config_validate(config).has_value());
+    for (const char *mode : {"forward", "all"}) {
+        TrainerConfig with_mode = config;
+        REQUIRE(config_apply_override(with_mode, std::format("extensions.fp8_emulation={}", mode)).has_value());
+        CHECK(error_mentions(config_validate(with_mode), requirement));  // GELU trunk, float32 heads
+        REQUIRE(config_apply_override(with_mode, "policy.backbone_activation=relu").has_value());
+        CHECK(error_mentions(config_validate(with_mode), requirement));  // float32 heads
+        REQUIRE(config_apply_override(with_mode, "policy.fp32_heads=false").has_value());
+        REQUIRE(config_apply_override(with_mode, "train.tf32=true").has_value());
+        ConfigResult two_networks = config_validate(with_mode);
+        if (!two_networks) test::note(two_networks.error());
+        CHECK(two_networks.has_value());  // shared or not, either encoder norm
+        REQUIRE(config_apply_override(with_mode, "extensions.encoder_norm=rms_norm").has_value());
+        REQUIRE(config_apply_override(with_mode, "extensions.shared_network=true").has_value());
+        ConfigResult fastest = config_validate(with_mode);
+        if (!fastest) test::note(fastest.error());
+        CHECK(fastest.has_value());
+
+        const std::string full_yaml = config_to_yaml(with_mode, true);
+        CHECK(full_yaml.find(std::format("  shared_network: true\n  fp8_emulation: {}\n  fp8_gradient_format: e4m3\n", mode))
+              != std::string::npos);
+        CHECK(config_to_yaml(with_mode, false).find("fp8") == std::string::npos);
+        TrainerConfig reloaded;
+        REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
+        CHECK(reloaded.extensions.fp8_emulation == with_mode.extensions.fp8_emulation);
+        CHECK(reloaded.extensions.fp8_gradient_format == Fp8GradientFormat::e4m3);
+        CHECK(key_values_of(reloaded) == key_values_of(with_mode));
+    }
+    CHECK(!config_apply_override(config, "extensions.fp8_emulation=off").has_value());
+    CHECK(!config_apply_override(config, "extensions.fp8_emulation=true").has_value());
+    CHECK(!config_apply_override(config, "extensions.fp8_gradient_format=bf16").has_value());
+    // a config_full.yaml written before the options existed has no such keys and means bf16 products
+    TrainerConfig older;
+    REQUIRE(config_load_yaml_text(older, "extensions:\n  encoder_norm: rms_norm\n  shared_network: true\n", "f.yaml").has_value());
+    CHECK(older.extensions.fp8_emulation == Fp8EmulationKind::disabled);
+    // the default is written as a word no YAML reader takes for a boolean
+    CHECK(config_to_yaml(TrainerConfig{}, true).find("  fp8_emulation: disabled\n  fp8_gradient_format: e5m2\n")
+          != std::string::npos);
+}
+
 TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     auto rejects = [](auto &&change, std::string_view key) {
         TrainerConfig config = small_valid_config();

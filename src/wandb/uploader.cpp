@@ -37,6 +37,9 @@ TimePoint after(TimePoint from, double seconds) {
 
 double seconds_between(TimePoint from, TimePoint to) { return std::chrono::duration<double>(to - from).count(); }
 
+// What the trainer has said on the status pipe: nothing yet, how the run ended, or that it is gone without a word.
+enum class TrainerWord { none, end_reported, gone };
+
 // Everything one call of wandb_upload_run keeps track of.
 struct Session {
     const WandbServer &server;
@@ -64,6 +67,9 @@ struct Session {
     // ---- the pipes of a follower that the trainer started
     std::string status_text;            // what was read from status_fd so far
     bool ready_line_owed = false;       // ready_fd is open and has not got its line yet
+    TrainerWord trainer_word = TrainerWord::none;  // read once, kept: it may come while the start still waits
+    WandbRunEnd trainer_end = WandbRunEnd::open;   // with TrainerWord::end_reported: how the run ended
+    int trainer_exit_code = 0;
 
     bool server_unreachable = false;    // an outage was logged and no request has succeeded since
 
@@ -279,9 +285,8 @@ void send_ready_line(Session &session, std::string_view line) {
     ::close(session.options.ready_fd);
 }
 
-enum class TrainerWord { none, end_reported, gone };
-
-// What the trainer has said on the status pipe: nothing yet, how the run ended, or that it is gone without a word.
+// Reads the status pipe: what the trainer has said so far (TrainerWord). Called until it is not none; the caller
+// keeps the answer (Session::trainer_word).
 TrainerWord read_trainer_word(Session &session, WandbRunEnd &end, int &exit_code) {
     char buffer[256];
     for (;;) {
@@ -304,6 +309,70 @@ TrainerWord read_trainer_word(Session &session, WandbRunEnd &end, int &exit_code
         exit_code = 1;
         return TrainerWord::end_reported;
     }
+}
+
+// The trainer's word, read once and kept: none while the trainer still trains.
+TrainerWord trainer_word(Session &session) {
+    if (session.trainer_word == TrainerWord::none) {
+        session.trainer_word = read_trainer_word(session, session.trainer_end, session.trainer_exit_code);
+    }
+    return session.trainer_word;
+}
+
+// Follow mode, for a start that still waits for the server: whether the run is over (the trainer has said how it
+// ended or is gone, or a stop is requested). Without a trainer only a stop request ends a run here.
+bool run_is_over(Session &session) {
+    if (stop_requested(session)) return true;
+    return session.options.status_fd >= 0 && trainer_word(session) != TrainerWord::none;
+}
+
+// Sleeps for up to `seconds`, less when the run is over before that.
+void pause_while_the_run_goes_on(Session &session, double seconds) {
+    TimePoint end = after(SteadyClock::now(), seconds);
+    while (!run_is_over(session)) {
+        double left = seconds_between(SteadyClock::now(), end);
+        if (left <= 0.0) return;
+        std::this_thread::sleep_for(std::chrono::duration<double>(std::min(left, 0.1)));
+    }
+}
+
+// The first requests of a follower (the run's status, creating the run). wandb never stops a training (user,
+// 2026-11-23), and a run that starts while the server is away arrives once it is back: a server that does not
+// answer is asked again for as long as the run goes on, and after its end for end_patience seconds more. A refusal
+// ends it at once.
+template <class Request>
+auto with_patience_while_the_run_goes_on(Session &session, Request request) -> decltype(request()) {
+    const WandbUploadTiming &timing = session.options.timing;
+    double wait = timing.first_retry;
+    std::optional<TimePoint> give_up;
+    for (;;) {
+        auto result = request();
+        if (result) {
+            note_answer(session);
+            return result;
+        }
+        if (result.error().kind != WandbErrorKind::transient) return result;
+        note_outage(session, result.error().message);
+        if (!give_up && run_is_over(session)) {
+            give_up = after(SteadyClock::now(), timing.end_patience);
+            wait = timing.first_retry;  // quick tries again: the end_patience is short
+        }
+        if (give_up) {
+            if (seconds_between(SteadyClock::now(), *give_up) < wait) return result;
+            sleep_for(session, wait, false);
+        } else {
+            pause_while_the_run_goes_on(session, wait);
+        }
+        wait = std::min(wait * 2.0, timing.longest_retry);
+    }
+}
+
+// The first requests of an upload: upload mode tries them for start_patience seconds, follow mode for as long as
+// the run goes on.
+template <class Request>
+auto start_request(Session &session, Request request) -> decltype(request()) {
+    if (session.options.mode == WandbUploadMode::follow) return with_patience_while_the_run_goes_on(session, request);
+    return with_patience(session, session.options.timing.start_patience, true, request);
 }
 
 // Waits up to `seconds` for the trainer to say something (or just waits when no trainer is attached).
@@ -370,10 +439,14 @@ std::expected<void, std::string> follow(Session &session) {
         }
         now = SteadyClock::now();
 
-        // is the run over?
+        // is the run over? (the trainer's word may have come while the start waited for the server)
         if (trainer_attached) {
-            TrainerWord word = read_trainer_word(session, end, exit_code);
-            if (word == TrainerWord::end_reported) break;
+            TrainerWord word = trainer_word(session);
+            if (word == TrainerWord::end_reported) {
+                end = session.trainer_end;
+                exit_code = session.trainer_exit_code;
+                break;
+            }
             if (word == TrainerWord::gone) {
                 // no word: after a stop request the job was taken away before the trainer could report; without
                 // one the trainer died
@@ -446,6 +519,24 @@ std::expected<void, std::string> follow(Session &session) {
     return finish(session, end, exit_code, timing.end_patience);
 }
 
+// A start whose request failed. A refusal, and anything in upload mode, is an error. A follower gives up on a
+// server that does not answer only once the run is over (with_patience_while_the_run_goes_on): then nothing of the
+// run is on the server, which ends the program as lines it could not send do ("upload the folder again", exit
+// code 3), not as an error.
+std::expected<void, std::string> start_failed(Session &session, const WandbError &error) {
+    std::string message = std::format("wandb {}: {}", session.run_text, error.message);
+    if (session.options.mode != WandbUploadMode::follow || error.kind != WandbErrorKind::transient) {
+        return std::unexpected(message);
+    }
+    std::expected<int64_t, std::string> lines = read_new_lines(session);
+    if (!lines) return std::unexpected(lines.error());
+    session.report.unsent_lines = (int64_t) session.pending.size();
+    log(session, std::format("{}; the run is over, and {} of its lines are not on the server. Upload the folder later.",
+                             message, session.report.unsent_lines));
+    send_ready_line(session, "error " + message);
+    return {};
+}
+
 std::expected<void, std::string> run_session(Session &session) {
     const WandbUploadTiming &timing = session.options.timing;
     const WandbRunAddress &address = session.target.address;
@@ -476,8 +567,8 @@ std::expected<void, std::string> run_session(Session &session) {
 
     // ---- what the server has of the run, then create it or attach to it
     std::expected<WandbRunStatus, WandbError> status =
-        with_patience(session, timing.start_patience, true, [&] { return wandb_run_status(session.server, address); });
-    if (!status) return std::unexpected(std::format("wandb {}: {}", session.run_text, status.error().message));
+        start_request(session, [&] { return wandb_run_status(session.server, address); });
+    if (!status) return start_failed(session, status.error());
     WandbRunSettings settings;
     settings.display_name = session.target.display_name.empty() ? address.run_id : session.target.display_name;
     settings.group = session.target.group;
@@ -490,8 +581,8 @@ std::expected<void, std::string> run_session(Session &session) {
     char host_name[256] = {};
     if (::gethostname(host_name, sizeof host_name - 1) == 0) settings.host = host_name;
     std::expected<WandbUpsertResult, WandbError> upsert =
-        with_patience(session, timing.start_patience, true, [&] { return wandb_upsert_run(session.server, address, settings); });
-    if (!upsert) return std::unexpected(std::format("wandb {}: {}", session.run_text, upsert.error().message));
+        start_request(session, [&] { return wandb_upsert_run(session.server, address, settings); });
+    if (!upsert) return start_failed(session, upsert.error());
     session.report.created = upsert->inserted;
     session.report.server_lines = status->run_exists ? status->history_line_count : 0;
     if (upsert->history_line_count != session.report.server_lines) {
@@ -531,8 +622,8 @@ std::expected<void, std::string> run_session(Session &session) {
             if (!sleep_for(session, std::min(5.0, std::max(0.05, timing.tail_patience / 10.0)), true)) {
                 return std::unexpected(std::format("wandb {}: stopped while checking the run on the server", session.run_text));
             }
-            status = with_patience(session, timing.start_patience, true, [&] { return wandb_run_status(session.server, address); });
-            if (!status) return std::unexpected(std::format("wandb {}: {}", session.run_text, status.error().message));
+            status = start_request(session, [&] { return wandb_run_status(session.server, address); });
+            if (!status) return start_failed(session, status.error());
             if (status->history_line_count != session.report.server_lines) {
                 return std::unexpected(std::format("wandb {}: the run's history changed while this upload started: another program is writing to it",
                                                    session.run_text));

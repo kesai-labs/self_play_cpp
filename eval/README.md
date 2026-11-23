@@ -1,7 +1,8 @@
 # eval: the reference's evaluation code, adapted for this trainer's models
 
 Training in this repository is C, C++ and CUDA, and so is the self-play evaluation (`spc_eval`, `src/eval/README.md`,
-the default of `scripts/kesai/2_eval_selfplay.sh`). The other evaluations are not ported: this folder holds the evaluation parts of
+run by `scripts/kesai/2_eval_selfplay.sh`; the reference's Python self-play job was removed once the C++ one matched it
+on two full runs, 2026-11-23). The other evaluations are not ported: this folder holds the evaluation parts of
 the reference repository (PufferDrive, Python package `opengigaflow`, MIT licence in `LICENSE`), copied at the
 commit in `REFERENCE_COMMIT` and changed only where this trainer's models need it (user's decision of 2026-11-21:
 "move the necessary eval code into our directory", "keeping the envs or docker for the eval part of the code is
@@ -9,7 +10,7 @@ fine"). The four evaluations:
 
 | Evaluation | Site script (`scripts/kesai/`) | Generic job | What runs the policy |
 |---|---|---|---|
-| Self-play (80,000 scenarios of 9,000 steps on the 8 CARLA towns) | `2_eval_selfplay.sh` | `scripts/slurm/eval_selfplay_cpp.sh` (default) or, with `SELFPLAY_IMPLEMENTATION=python`, `scripts/slurm/eval_selfplay.sh` -> `scripts/parallel_eval.py` | this repository's C++ evaluation `spc_eval` (`src/eval/README.md`: no Python, same scenarios and reports), one MPI rank per GPU; or `python -m opengigaflow.rl eval selfplay`, one shard per GPU |
+| Self-play (80,000 scenarios of 9,000 steps on the 8 CARLA towns) | `2_eval_selfplay.sh` | `scripts/slurm/eval_selfplay_cpp.sh` | this repository's C++ evaluation `spc_eval` (`src/eval/README.md`: no Python, the reference's scenarios, reports and replay pages), one MPI rank per GPU |
 | nuPlan Val14, reactive and non-reactive | `3_eval_nuplan_reactive.sh`, `4_eval_nuplan_nonreactive.sh` | `scripts/slurm/eval_nuplan.sh` | `opengigaflow/ocean/cosim/nuplan/planner.py` inside nuplan-devkit's simulation |
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_eval_longest6_v1.sh`, `6_eval_longest6_v2.sh` | `scripts/slurm/eval_longest6_v{1,2}.sh` | `opengigaflow/ocean/cosim/carla/` (v1: a policy server per route) |
 | AlpaSim (NuRec scenes) | `7_eval_alpasim.sh` | (itself) | the teacher of the external `alpasim-training` checkout, which imports this package |
@@ -21,8 +22,8 @@ fine"). The four evaluations:
 The layout is the reference's, so its scripts, docs and tests work unchanged: `opengigaflow/` (the package without
 the training extension `extensions/` and `tensor_core_peak.py`; with the evaluation maps `resources/carla`,
 `resources/nuplan`, `resources/sdc_replay_test`), `data_utils/` (the reference's second top-level package: the
-map-file helpers the co-simulations import), `scripts/` (`parallel_eval.py`, `eval/` result tools, `slurm/`
-generic jobs, `kesai/` this cluster's values), `docs/evaluation.md`, `tests/` (the reference's tests of the copied
+map-file helpers the co-simulations import), `scripts/` (`eval/` result tools, `slurm/` generic jobs, `kesai/`
+this cluster's values), `docs/evaluation.md`, `tests/` (the reference's tests of the copied
 modules; `tests/spc/` are this repository's tests of what it changed), `setup.py` (builds the simulator binding).
 Not copied: training maps, training scripts and configs, released weights, the simulator's C tests (`tests/sim`
 compiles them from the reference checkout).
@@ -43,18 +44,18 @@ Each change is marked by a comment at its place ("Not in the reference", "Evalua
 | `data_utils/__init__.py` (added) | makes `data_utils` a regular package | in the reference it is a namespace package, which spans every folder of that name Python finds: with the editable install that includes the reference checkout's |
 | `opengigaflow/ocean/torch.py` | policy setting `encoder_norm`: `layer_norm` (default) or `rms_norm` = `torch.nn.RMSNorm(width, eps=1e-5)`; with `rms_norm` the fused NVRTC kernels are not used. Policy setting `shared_network` (default `false`): `critic_backbone` is the `actor_backbone` module, `forward` (and `forward_eval`, which calls it) computes it once for both heads, and `load_state_dict` refuses a state_dict whose `critic_backbone.*` differ from `actor_backbone.*` | the trainer's `extensions.encoder_norm` (`src/policy/README.md`). The reference's fused kernels compute a LayerNorm, and the trainer writes `fused_slot_encoder: true` for every design. `shared_network` is the trainer's `extensions.shared_network`, the reference's own setting of that name as it was up to its commit `73ffdcbb` (removed since). Loading writes `critic_backbone.*` over `actor_backbone.*` in the shared module, so a run of two backbones would otherwise run its critic's backbone as the actor's |
 | `opengigaflow/config_schema.py` | `policy.encoder_norm` with default `layer_norm`, `policy.shared_network` with default `false` | `rl.py` validates the policy settings against this schema |
-| `opengigaflow/ocean/cosim/arch.py` | `apply_trainer_extensions`: merges `extensions.*` of the run's `config_full.yaml` (`encoder_norm`, `shared_network`) into the policy settings; refuses an extension it does not know and config files of two runs. Called by `load_checkpoint_config`, after `drop_retired_settings` | the trainer writes `config.yaml` with the reference's settings only. `load_checkpoint_config` is what the co-simulations and the external AlpaSim teacher read a checkpoint's config with. The order: `policy.shared_network` is a removed setting of the reference (`RETIRED_SETTINGS`: a `config.yaml` that sets it true is still refused) and an extension of the trainer |
+| `opengigaflow/ocean/cosim/arch.py` | `apply_trainer_extensions`: merges `extensions.*` of the run's `config_full.yaml` (`encoder_norm`, `shared_network`) into the policy settings; knows `fp8_emulation` and `fp8_gradient_format` and leaves them out (they say how the trainer computed; an evaluation runs the model with bf16 products); refuses an extension it does not know and config files of two runs. Called by `load_checkpoint_config`, after `drop_retired_settings` | the trainer writes `config.yaml` with the reference's settings only. `load_checkpoint_config` is what the co-simulations and the external AlpaSim teacher read a checkpoint's config with. The order: `policy.shared_network` is a removed setting of the reference (`RETIRED_SETTINGS`: a `config.yaml` that sets it true is still refused) and an extension of the trainer |
 | `opengigaflow/ocean/evaluation_utils/evaluation_utils.py` | `load_checkpoint_architecture` calls `apply_trainer_extensions`, after `drop_retired_settings` | the same for `rl.py eval` |
 | `setup.py` | builds the simulator binding only | no training extension |
 | `scripts/slurm/job_env.sh` | `VENV`: the environment that runs `opengigaflow` (the reference: `.venv` in the checkout) | this copy has no environment of its own |
-| `scripts/slurm/eval_*.sh` | call `scripts/ensure_pt_checkpoint.sh`; `$VENV` instead of `.venv`; call `scripts/check_import_origin.py` with the interpreter that then runs the policy; `eval_selfplay.sh` takes `BENCHMARK` and passes `train.tf32=True` for a run with bf16 heads; `eval_nuplan.sh` puts `NUPLAN_EXP_ROOT` into this folder | see below |
+| `scripts/slurm/eval_*.sh` | call `scripts/ensure_pt_checkpoint.sh`; `$VENV` instead of `.venv`; call `scripts/check_import_origin.py` with the interpreter that then runs the policy; `eval_nuplan.sh` puts `NUPLAN_EXP_ROOT` into this folder | see below |
 | `scripts/check_import_origin.py` (added) | fails unless every loaded module of `opengigaflow` and `data_utils`, the compiled binding included, comes from this folder | the first row: an editable install of the reference serves what this copy lacks. The reference's launchers check one module each, and not the binding |
 | `scripts/kesai/cluster_env.sh` | `EXTERNAL_HOME` (the real home, from the user database), `VENV`, `PROJECT_ROOT` (fixed on kesai) with `require_inside_project`, a job home inside this folder, no bytecode, git never looks above the home | the rules of this project on the cluster, see "On the cluster". None of it is taken from the submitting shell's environment |
 | `scripts/kesai/2_` to `7_*.sh` | `RUN_DIR` must be given, and it and every other place a script is told to write to (`COMPLETE_RUN`, `CKPT`, the self-play results folder name) must lie in the project folder; external paths from `EXTERNAL_HOME`; `PY` is never the submitting shell's; `WANDB_REPORT=0`, and the generic job is started through `eval_then_report.sh`, which reports the result to wandb at the end of the job when `REPORT_TO_WANDB=1`; `2_`: one run per job on one node (the reference: an array over its three seeds on four nodes); `3_`: the city bins are read from a copy inside this folder; `7_`: refuses to run (see "On the cluster"), and has the changes it will need besides (`config_full.yaml` copied next to the evaluated checkpoint copy, a clean-up that ends only this job's enroot containers) | results must stay in the project folder; the report is part of the evaluation job, never a job of its own, and the key is not in the environment of the evaluation itself |
 | `scripts/kesai/submit_eval.sh`, `submit_run_evals.sh` (added) | the first calls `sbatch` for a site script from this folder, wherever it is called from; the second submits the five evaluations of a run with it, all at once, each behind the training job when that is still running, and switches each job's report to wandb on | the jobs' log paths are relative to the directory `sbatch` is called in; a run's evaluations start without anyone waiting for its training to end and run side by side on the free nodes (user, 2026-11-23) |
 | `opengigaflow/ocean/evaluation_utils/eval_wandb_report.py` | the environment variable `WANDB_PROJECT`, when set, names the run's project instead of `wandb_project` of the run's `config.yaml`; after a report it waits up to 12 rounds (0, 3, ... 33 s) instead of 3 (0, 2, 4 s) for the server to show the new values | a run of the C++ trainer can reach wandb after its training (`spc_wandb upload`, `src/wandb/README.md`) in a project its config does not name: a run trained without `wandb=true` carries only the default. The wait: the server showed three reports only after the reference's 6 seconds, and all three were called failed although they had arrived (2026-11-22) |
 | `scripts/kesai/eval_then_report.sh`, `report_run_evals.sh` (added) | the first is the last step of every site script: it runs the generic job and then, with `REPORT_TO_WANDB=1`, the second for this job's evaluation. The second brings the run up to date on wandb with the repository's `spc_wandb upload` (when the run has a `metrics.jsonl` and a program is found) and reports the named evaluations (none named: all) with the reference's report script: the newest result folder of each that has its result file; a reported result gets `.reported_to_wandb` next to it and is not reported twice. The whole step holds a lock in the run directory; the key is read from `.wandb_key` of the project folder by the uploader itself and into the environment of the report's Python process only | wandb work is never a Slurm job of its own (user, 2026-11-23: a small extra job takes CPUs of a node and keeps whole-node jobs off it). The generic jobs' own report (`WANDB_REPORT=1`) is not used: it wants the key in the environment of the whole evaluation, and a run may have to be completed on wandb first |
-| `scripts/slurm/eval_selfplay_cpp.sh` (added) | the self-play benchmark by `spc_eval` (`src/eval/README.md`) with one MPI rank per GPU: the settings of `eval_selfplay.sh` (`RUN_DIR`, `GPUS_PER_NODE`, `WORKERS_PER_GPU`, `BENCHMARK`, `MAP_DIR`, `TOTAL_SCENARIOS`, `SCENARIO_LENGTH`, `EVAL_OUTPUT_DIR_NAME`), plus `WORKERS_PER_BATCH` and `SPC_EVAL`; builds `spc_eval` in the checkout's repository when `SPC_EVAL` is not set; retries an MPI start-up that timed out. `2_eval_selfplay.sh` runs it unless `SELFPLAY_IMPLEMENTATION=python`. The replay pages of the failed episodes as the Python job (`RENDER_FILTER` all_infractions, `CAPTURE_OBSERVATIONS` true by default); no `WANDB_REPORT` (refused: `2_eval_selfplay.sh` reports at the end of the job) | the self-play evaluation without Python (user, 2026-11-23); the results land where the wandb report reads them |
+| `scripts/slurm/eval_selfplay_cpp.sh` (added) | the self-play benchmark by `spc_eval` (`src/eval/README.md`) with one MPI rank per GPU, in place of the reference's Python job `scripts/slurm/eval_selfplay.sh` (with `scripts/parallel_eval.py` and `scripts/eval/tidy_selfplay_eval.py`, removed here on 2026-11-23 after the C++ job matched it on two full runs; git history, commit a898fc9): that job's settings (`RUN_DIR`, `GPUS_PER_NODE`, `WORKERS_PER_GPU`, `BENCHMARK`, `MAP_DIR`, `TOTAL_SCENARIOS`, `SCENARIO_LENGTH`, `EVAL_OUTPUT_DIR_NAME`, `RENDER_FILTER` all_infractions, `CAPTURE_OBSERVATIONS` true), plus `WORKERS_PER_BATCH` and `SPC_EVAL`; builds `spc_eval` in the checkout's repository when `SPC_EVAL` is not set; retries an MPI start-up that timed out. No `WANDB_REPORT` (refused: `2_eval_selfplay.sh` reports at the end of the job); `2_eval_selfplay.sh` refuses `SELFPLAY_IMPLEMENTATION=python` with that history | the self-play evaluation without Python, twice as fast (user, 2026-11-23); the results land where the wandb report reads them |
 | `scripts/ensure_pt_checkpoint.sh` (added) | compares `<checkpoint>.pt` with `<checkpoint>.safetensors` bit for bit and writes it (`tools/convert_checkpoint.py to-pt`) when it is missing or holds other tensors | every evaluation loads a PyTorch state_dict file; the trainer writes safetensors. The files' times decide nothing: a checkpoint copied over another one can be older than the `.pt` file of the one it replaced |
 
 **How a run of this trainer reaches the policy class.** The run directory holds `final_model.safetensors`,
@@ -63,6 +64,10 @@ Each change is marked by a comment at its place ("Not in the reference", "Evalua
 `encoder_norm` and `shared_network` from `config_full.yaml`; `backbone_activation` and `fp32_heads` are reference
 settings and are in `config.yaml` already. The weights are loaded strictly, so a run directory that lost its
 `config_full.yaml` fails with missing `<encoder>.1.bias` keys instead of evaluating another network.
+`fp8_emulation` and `fp8_gradient_format` in `config_full.yaml` (the trainer's FP8 emulation, `src/policy/README.md`)
+are known and not applied: they say how the training computed, the model file holds the float32 weights either
+way, and every evaluation here runs them with bf16 products, without the rounding the training and its rollouts
+had.
 
 **Shared network (`extensions.shared_network: true`).** The trainer's model file holds the one backbone once, as
 `actor_backbone.*`, with the metadata `design.shared_network: "true"`; `tools/convert_checkpoint.py to-pt` writes it
@@ -72,17 +77,18 @@ directory that lost its `config_full.yaml` then loads into a policy of two equal
 outputs.
 
 **bf16 heads (`policy.fp32_heads: false`)** are a setting of the reference, so the policy class needs no change.
-The self-play evaluation needs `train.tf32=True` for such a run: `rl.py` refuses a policy with bf16 heads on a GPU
-under `train.tf32=false` (its rule: tf32 off means pure float32 products, which needs float32 heads), and an
-evaluation takes `train.tf32` from its own defaults, not from the run. `scripts/slurm/eval_selfplay.sh` reads
-`policy.fp32_heads` from the run's `config.yaml` and passes the override; it changes no number, because under the
-bf16 autocast such a policy has no float32 matrix product left. The co-simulations run the policy on the CPU in
-float32 in any case.
+A Python self-play evaluation (`rl.py eval`) needs `train.tf32=True` for such a run: `rl.py` refuses a policy with
+bf16 heads on a GPU under `train.tf32=false` (its rule: tf32 off means pure float32 products, which needs float32
+heads), and an evaluation takes `train.tf32` from its own defaults, not from the run. The removed Python job passed
+the override (`tests/spc/test_trainer_run_dirs.py` checks the hand-over); it changes no number, because under the
+bf16 autocast such a policy has no float32 matrix product left. `spc_eval` reads the heads' design from the run. The
+co-simulations run the policy on the CPU in float32 in any case.
 
 ## Checked
 
-- The self-play benchmark `selfplay_fast` of one model gives byte-identical `episode_metrics.csv` and
-  `evaluation_summary.json` from this copy and from the reference checkout (2026-11-21, run 1's model of epoch 4,950).
+- The self-play benchmark `selfplay_fast` of one model gave byte-identical `episode_metrics.csv` and
+  `evaluation_summary.json` from this copy and from the reference checkout (2026-11-21, run 1's model of epoch 4,950;
+  with the Python job that was removed on 2026-11-23).
 - **nuPlan Val14 of the reference's own run 85 (seed 1000), evaluated on the cluster with this folder's launchers
   from a copy of its checkpoint (`reference_runs/k_scaled_0085_1000` in the project folder): `overview.csv` is
   byte for byte the one of the reference's evaluation of 2026-11-19, and all 1,118 rows of `scenarios.csv` are
@@ -174,8 +180,8 @@ training once it has finished.
   CARLA evaluations on one node at the same time without giving the second one its own `PORT_BASE` (22000): each
   looks for a free port range before its servers listen, so both take 12000, and the servers that come second
   die with "bind: Address already in use" (seen in the first try-outs; the whole-node jobs cannot meet).
-- **What the jobs use and do not change** (`EXTERNAL_HOME`, the user's home): `PufferDrive/.venv` (self-play, policy
-  servers, conversion), the conda environments `carl_nuplan`, `carl`, `garage`, the checkouts `nuplan-devkit`,
+- **What the jobs use and do not change** (`EXTERNAL_HOME`, the user's home): `PufferDrive/.venv` (policy servers,
+  conversion, the wandb report), the conda environments `carl_nuplan`, `carl`, `garage`, the checkouts `nuplan-devkit`,
   `CaRL`, `carla_garage_1`, `CARLA_0.9.10`, `CARLA_0.9.15`, `alpasim-training`, `alpasim`, and the data under
   `/cephfs/data` (nuPlan, NuRec).
 - **The job home.** The tools the evaluations start write under `$HOME` (CARLA: `~/carlaCache`, `~/.config/Epic`;

@@ -724,6 +724,75 @@ TEST_CASE(a_follower_that_cannot_reach_the_server_at_the_end_says_what_is_missin
     CHECK_EQ(fake.run("team/proj/run_a").state, "finished");
 }
 
+// wandb never stops a training (user, 2026-11-23): a follower whose server is away at the start asks again for as
+// long as the run goes on, far beyond start_patience (which only an upload uses), and the run arrives complete.
+TEST_CASE(a_follower_waits_out_an_outage_at_its_start) {
+    wandb_test::FakeWandb fake;
+    std::string folder = wandb_test::new_run_folder("outage_at_start");
+    wandb_test::write_epochs(folder, 1, 3);
+    fake.arrange([](wandb_test::FakeWandb &server) { server.busy_graphql_answers = 40; });  // about 2 s of retries
+    Follower follower(fake, folder, true, [](spc::WandbUploadOptions &options) { options.timing.start_patience = 0.05; });
+    wandb_test::write_epochs(folder, 4, 12);  // the trainer trains meanwhile
+    CHECK_EQ(follower.ready_line(), "ready");
+    wandb_test::write_epochs(folder, 13, 25);
+    follower.say("finished\n");
+    follower.join();
+    REQUIRE(follower.outcome.result.has_value());
+    CHECK_EQ(follower.outcome.result->unsent_lines, 0);
+    CHECK(follower.outcome.result->created);
+    wandb_test::FakeRun run = fake.run("team/proj/run_a");
+    CHECK(run.history == history_of(folder));
+    CHECK_EQ(run.state, "finished");
+    CHECK_EQ(count_of(fake.log(), "busy graphql"), 40);
+    CHECK_EQ(count_of(follower.outcome.log, "no answer from the server"), 1);
+    CHECK_EQ(count_of(follower.outcome.log, "the server answers again"), 1);
+}
+
+// A server that never answers: the follower asks until the run is over (the trainer's word, a stop request), then
+// for end_patience more, and ends as for lines it could not send: what is missing is named, and the trainer's
+// ready pipe gets the reason. An upload of the folder later brings everything.
+TEST_CASE(a_follower_whose_server_never_answers_ends_with_the_run) {
+    // with a trainer: its word ends the waiting
+    {
+        wandb_test::FakeWandb fake;
+        std::string folder = wandb_test::new_run_folder("never_answers");
+        wandb_test::write_epochs(folder, 1, 3);
+        fake.arrange([](wandb_test::FakeWandb &server) { server.busy_graphql_answers = 1000000; });
+        Follower follower(fake, folder, true, [](spc::WandbUploadOptions &options) { options.timing.end_patience = 0.2; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fake.run("team/proj/run_a").state, "absent");
+        wandb_test::write_epochs(folder, 4, 5);
+        auto begin = std::chrono::steady_clock::now();
+        follower.say("finished\n");
+        CHECK(follower.ready_line().starts_with("error wandb team/proj/run_a: RunResumeStatus: HTTP 503"));
+        follower.join();
+        double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        CHECK(seconds < 2.0);
+        REQUIRE(follower.outcome.result.has_value());
+        CHECK_EQ(follower.outcome.result->unsent_lines, 5);
+        CHECK(follower.outcome.result->reported_end == spc::WandbRunEnd::open);
+        REQUIRE(!follower.outcome.log.empty());
+        CHECK(contains(follower.outcome.log.back(), "the run is over, and 5 of its lines are not on the server. Upload the folder later."));
+        fake.arrange([](wandb_test::FakeWandb &server) { server.busy_graphql_answers = 0; });
+        REQUIRE(upload(fake, folder).result.has_value());
+        CHECK(fake.run("team/proj/run_a").history == history_of(folder));
+    }
+    // without a trainer: a stop request ends the waiting
+    {
+        wandb_test::FakeWandb fake;
+        std::string folder = wandb_test::new_run_folder("never_answers_alone");
+        wandb_test::write_epochs(folder, 1, 3);
+        fake.arrange([](wandb_test::FakeWandb &server) { server.busy_graphql_answers = 1000000; });
+        Follower follower(fake, folder, false, [](spc::WandbUploadOptions &options) { options.timing.end_patience = 0.2; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        follower.request_stop();
+        follower.join();
+        REQUIRE(follower.outcome.result.has_value());
+        CHECK_EQ(follower.outcome.result->unsent_lines, 3);
+        CHECK_EQ(fake.run("team/proj/run_a").state, "absent");
+    }
+}
+
 TEST_CASE(a_stop_request_ends_a_follower_after_it_sent_what_it_read) {
     // without a trainer: at once
     {

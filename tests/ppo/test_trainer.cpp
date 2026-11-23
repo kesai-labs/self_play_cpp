@@ -555,6 +555,77 @@ TEST_CASE(a_shared_network_trains_reproducibly_and_keeps_its_one_backbone) {
 #endif
 }
 
+// The FP8 emulation (extensions.fp8_emulation) through the whole trainer, on the shared second design with bf16
+// heads: every mode trains, is reproducible bit for bit, and gives another model than the others; the setting is in
+// config_full.yaml only; and because it changes how the passes compute and not which tensors there are, a run
+// resumes with another mode and a model file loads into a run without the emulation.
+TEST_CASE(the_fp8_emulation_trains_reproducibly_in_every_mode_and_keeps_the_model_format) {
+    auto fastest_design = [](const std::string &dir, const char *emulation, const char *gradient_format = "e5m2") {
+        TrainerConfig config = tiny_config(dir);
+        for (const char *assignment : {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm",
+                                       "policy.fp32_heads=false", "train.tf32=true", "extensions.shared_network=true"}) {
+            REQUIRE(config_apply_override(config, assignment).has_value());
+        }
+        REQUIRE(config_apply_override(config, std::format("extensions.fp8_emulation={}", emulation)).has_value());
+        REQUIRE(config_apply_override(config, std::format("extensions.fp8_gradient_format={}", gradient_format)).has_value());
+        REQUIRE(config_validate(config).has_value());
+        return config;
+    };
+    struct Mode {
+        const char *emulation, *gradient_format;
+    };
+    std::vector<std::string> models;
+    std::string all_dir;
+    for (const Mode &mode : {Mode{"disabled", "e5m2"}, Mode{"forward", "e5m2"}, Mode{"all", "e5m2"}, Mode{"all", "e4m3"}}) {
+        const std::string name = std::format("trainer_fp8emu_{}_{}", mode.emulation, mode.gradient_format);
+        const std::string first_dir = fresh_dir((name + "_first").c_str()), second_dir = fresh_dir((name + "_second").c_str());
+        run(fastest_design(first_dir, mode.emulation, mode.gradient_format), 3);
+        run(fastest_design(second_dir, mode.emulation, mode.gradient_format), 3);
+        const std::string model = read_file(first_dir + "/final_model.safetensors");
+        CHECK(model.size() > 100000);
+        CHECK(model == read_file(second_dir + "/final_model.safetensors"));
+        const std::string metrics = read_file(first_dir + "/metrics.jsonl");
+        CHECK_EQ(line_count(metrics), 3);
+        for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
+            if (metrics.find(not_a_number) != std::string::npos) test::note(std::format("{}: metrics.jsonl has a '{}'", name, not_a_number));
+            CHECK(metrics.find(not_a_number) == std::string::npos);
+        }
+        // this trainer's own setting: config_full.yaml has it, config.yaml (the reference's keys) does not
+        CHECK(read_file(first_dir + "/config_full.yaml")
+                  .find(std::format("  fp8_emulation: {}\n  fp8_gradient_format: {}\n", mode.emulation, mode.gradient_format))
+              != std::string::npos);
+        CHECK(read_file(first_dir + "/config.yaml").find("fp8_emulation") == std::string::npos);
+        CHECK(read_file(first_dir + "/config.yaml").find("fp8_gradient_format") == std::string::npos);
+        for (const std::string &other : models) CHECK(model != other);  // every mode trains another model
+        models.push_back(model);
+        if (std::string_view(mode.emulation) == "all" && std::string_view(mode.gradient_format) == "e5m2") all_dir = first_dir;
+    }
+    // the gradient format without the emulation changes nothing
+    {
+        const std::string dir = fresh_dir("trainer_fp8emu_disabled_e4m3");
+        run(fastest_design(dir, "disabled", "e4m3"), 3);
+        CHECK(read_file(dir + "/final_model.safetensors") == models[0]);
+    }
+    // The model file holds the float32 master weights and the design, nothing of the emulation: the tensors of the
+    // run without it, and it starts a run without the emulation.
+    auto model = safetensors_read(all_dir + "/final_model.safetensors");
+    REQUIRE(model.has_value());
+    for (const auto &[key, value] : model->metadata) CHECK(key.find("fp8") == std::string::npos);
+    CHECK_EQ(metadata_value(*model, "design.shared_network"), "true");
+    const std::string from_model_dir = fresh_dir("trainer_fp8emu_from_model");
+    TrainerConfig from_model = fastest_design(from_model_dir, "disabled");
+    from_model.load_model_path = all_dir + "/models/model_opengigaflow_000003.safetensors";
+    run(from_model, 1);
+    auto from_model_state = safetensors_read(from_model_dir + "/trainer_state.safetensors");
+    REQUIRE(from_model_state.has_value());
+    CHECK_EQ(metadata_value(*from_model_state, "epoch"), "4");
+    // a relaunch of the run's directory with another mode continues it
+    run(fastest_design(all_dir, "forward"), 1);
+    auto state = safetensors_read(all_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "4");
+}
+
 TEST_CASE(a_model_file_starts_a_new_run_from_its_weights) {
     std::string source_dir = fresh_dir("trainer_source");
     run(tiny_config(source_dir), 1);
@@ -639,32 +710,36 @@ TEST_CASE(a_run_with_wandb_reaches_the_server_and_a_relaunch_continues_it) {
 }
 
 #ifdef SPC_TRAIN_BINARY
-// A run that cannot log in or reach its project stops before it trains, with the server's reason (the reference
-// stops in wandb.init). Also: without SPC_WANDB_PROGRAM the trainer finds spc_wandb next to itself.
-TEST_CASE(a_run_whose_wandb_upload_cannot_start_ends_before_it_trains) {
+// wandb never stops a training (user, 2026-11-23; the reference stops in wandb.init): a run whose upload cannot
+// start (here: a team the key cannot write to) trains without it and says so with the server's reason, and its
+// lines go up with a later upload of the folder (here: the next launch's follower, which sends the file from its
+// start). Also: without SPC_WANDB_PROGRAM the trainer finds spc_wandb next to itself.
+TEST_CASE(a_run_whose_wandb_upload_cannot_start_trains_without_it) {
     wandb_test::FakeWandb fake;
     point_wandb_at(fake, "emerge");  // a team the key cannot write to
     unsetenv("SPC_WANDB_PROGRAM");
     std::string dir = fresh_dir("trainer_wandb_refused");
     BinaryRun refused = run_trainer_binary(dir, "wandb=true wandb_project=proj");
-    CHECK(refused.exit_code != 0);
-    if (refused.output.find("starting the wandb upload: wandb emerge/proj/trainer_wandb_refused: UpsertBucket: HTTP 403") ==
-        std::string::npos) {
+    const std::string warning = "wandb: wandb emerge/proj/trainer_wandb_refused: UpsertBucket: HTTP 403";
+    if (refused.exit_code != 0 || refused.output.find(warning) == std::string::npos) {
         test::note(refused.output.substr(refused.output.size() > 1500 ? refused.output.size() - 1500 : 0));
     }
-    CHECK(refused.output.find("starting the wandb upload: wandb emerge/proj/trainer_wandb_refused: UpsertBucket: HTTP 403") !=
+    CHECK_EQ(refused.exit_code, 0);
+    CHECK(refused.output.find(warning) != std::string::npos);
+    CHECK(refused.output.find("the run trains without the upload (send it later with: spc_wandb upload " + dir + ")") !=
           std::string::npos);
-    CHECK(!fs::exists(dir + "/final_model.safetensors"));
-    CHECK_EQ(line_count(read_file(dir + "/metrics.jsonl")), 0);
+    CHECK(fs::exists(dir + "/final_model.safetensors"));
+    CHECK_EQ(line_count(read_file(dir + "/metrics.jsonl")), 1);
     CHECK_EQ(fake.run("emerge/proj/trainer_wandb_refused").state, "absent");
 
-    // with a team it can write to, the same command trains and uploads
+    // with a team it can write to, the same command resumes, trains one more epoch and uploads both lines
     point_wandb_at(fake, "team");
     BinaryRun accepted = run_trainer_binary(dir, "wandb=true wandb_project=proj");
     if (accepted.exit_code != 0) test::note(accepted.output.substr(accepted.output.size() > 1500 ? accepted.output.size() - 1500 : 0));
     CHECK_EQ(accepted.exit_code, 0);
     CHECK(accepted.output.find("wandb: the run is on the server, reported as stopped") != std::string::npos);
-    CHECK_EQ(fake.run("team/proj/trainer_wandb_refused").history.size(), 1u);
+    CHECK_EQ(line_count(read_file(dir + "/metrics.jsonl")), 2);
+    CHECK_EQ(fake.run("team/proj/trainer_wandb_refused").history.size(), 2u);
 }
 #endif
 #endif

@@ -347,3 +347,34 @@ TEST_CASE(failure_reruns_repeat_their_episodes_and_write_pages) {
     gpu::device_close(device);
 }
 
+// A run trained with the FP8 emulation (extensions.fp8_emulation) is evaluated without it: its settings load, and
+// the policy computes with bf16 products, as the Python evaluations do (src/ppo/policy_config.hpp).
+TEST_CASE(a_run_trained_with_the_fp8_emulation_is_evaluated_without_it) {
+    const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/run_fp8";
+    std::filesystem::create_directories(run_dir);
+    TrainerConfig config;
+    config.policy.backbone_activation = Activation::relu;
+    config.policy.fp32_heads = false;
+    config.train.tf32 = true;
+    config.extensions.fp8_emulation = Fp8EmulationKind::all;
+    std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(config, true);
+    std::ofstream(run_dir + "/config.yaml") << config_to_yaml(config, false);
+    const ParamLayout layout = param_layout(trainer_policy_shape(config, observation_layout(config.env)));
+    auto model = checkpoint_save_model(run_dir, layout, policy_init_params(layout, 7), 0);
+    REQUIRE(model.has_value());
+    REQUIRE(checkpoint_copy_file(*model, run_dir + "/final_model.safetensors").has_value());
+
+    const EvalSetup setup = trace_setup(golden::load_eval_trace_case("selfplay_small"), run_dir);
+    CHECK(setup.run_config.extensions.fp8_emulation == Fp8EmulationKind::all);
+    CHECK(trainer_fp8_options(setup.run_config).emulation == Fp8Emulation::all);  // what the trainer would apply
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    Policy policy;
+    eval_load_policy(device, policy, setup);
+    CHECK(policy.fp8.emulation == Fp8Emulation::disabled);
+    for (const NetworkWeights &weights : policy.weights) {
+        for (const SpcSlotEncoderWeights &encoder : weights.encoders) CHECK_EQ(encoder.fp8_normed, 0);
+    }
+    gpu::device_close(device);
+}
+

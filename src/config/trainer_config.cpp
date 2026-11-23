@@ -138,6 +138,11 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
                 || (policy.backbone_activation == Activation::relu && !policy.fp32_heads),
             "extensions.shared_network: true (one backbone for actor and critic) is implemented for "
             "policy.backbone_activation=relu with policy.fp32_heads=false only");
+    require(violations,
+            config.extensions.fp8_emulation == Fp8EmulationKind::disabled
+                || (policy.backbone_activation == Activation::relu && !policy.fp32_heads),
+            "extensions.fp8_emulation: forward and all are implemented for policy.backbone_activation=relu with "
+            "policy.fp32_heads=false only");
     supported(policy.fused_slot_encoder, "policy.fused_slot_encoder", "true");
     supported(policy.action_type == ActionType::discrete, "policy.action_type", "discrete");
     for (auto [key, width] : {std::pair{"policy.partner_input_size", policy.partner_input_size},

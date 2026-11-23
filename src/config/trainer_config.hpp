@@ -25,6 +25,8 @@ enum class Precision { float32, bfloat16 };
 enum class RolloutDtype { float32, float16 };
 enum class PolicyName { Drive };
 enum class EncoderNormKind { layer_norm, rms_norm };
+enum class Fp8EmulationKind { disabled, forward, all };
+enum class Fp8GradientFormat { e5m2, e4m3 };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -167,6 +169,21 @@ struct ExtensionConfig {
     // instead of two, in the rollout and in the update. Needs policy.backbone_activation=relu and
     // policy.fp32_heads=false (policy/policy.hpp, "Shared network").
     bool shared_network = false;
+    // FP8 emulation (policy/policy.hpp, "FP8 emulation"; the user's experiment of 2026-11-23): the inputs of the
+    // backbone's matrix products are rounded to 8-bit float values at power-of-two scales, so the training computes
+    // what FP8 tensor-core products would compute, at the speed of the bf16 products plus the rounding passes.
+    //   disabled  bf16 products, as in the reference (not "off" or "none": YAML readers take those for a
+    //             boolean or for null)
+    //   forward   weights and activations are rounded (e4m3), gradients are not
+    //   all       gradients too, in fp8_gradient_format
+    // Needs policy.backbone_activation=relu and policy.fp32_heads=false. Unlike the two settings above it changes
+    // neither the parameters nor the files: a model trained with it loads without it, and the evaluations in eval/
+    // run it with bf16 products.
+    Fp8EmulationKind fp8_emulation = Fp8EmulationKind::disabled;
+    // The format of the gradients with fp8_emulation=all:
+    //   e5m2  2 mantissa bits, 30 binades of normal values (the usual choice for gradients, which spread widely)
+    //   e4m3  3 mantissa bits, 15 binades
+    Fp8GradientFormat fp8_gradient_format = Fp8GradientFormat::e5m2;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the

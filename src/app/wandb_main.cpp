@@ -38,7 +38,7 @@ namespace {
 constexpr int exit_ok = 0;
 constexpr int exit_failed = 1;
 constexpr int exit_usage = 2;
-constexpr int exit_unsent = 3;  // the run is on the server only in part: upload the folder again later
+constexpr int exit_unsent = 3;  // the run is on the server only in part, or not at all: upload the folder again later
 
 volatile std::sig_atomic_t stop_requested = 0;
 

@@ -118,12 +118,19 @@ def drop_retired_settings(config):
 # policy class (ocean/torch.py) with the same name and values.
 TRAINER_FULL_CONFIG_NAME = "config_full.yaml"
 TRAINER_POLICY_EXTENSIONS = ("encoder_norm", "shared_network")
+# Extensions that say how the trainer computed, not which network it trained: an evaluation knows them and does not
+# apply them. fp8_emulation ("disabled", "forward", "all") and fp8_gradient_format: the trainer's FP8 emulation rounds
+# the operands of the backbone's matrix products to 8-bit float values (src/policy/policy.hpp of the trainer). The
+# model's tensors are the float32 master weights either way, and an evaluation runs them with bf16 products: a model
+# trained with the emulation is evaluated as a network that computes more exactly than it was trained to.
+TRAINER_NUMERICS_EXTENSIONS = ("fp8_emulation", "fp8_gradient_format")
 
 
 def apply_trainer_extensions(config, config_path):
     """Merge the C++ trainer's model extensions (config_full.yaml next to config_path) into config["policy"], in
     place. A run of the reference has no such file and stays as it is. Raises on an extension this code does not
-    implement: evaluating without it would run another network than the one that was trained.
+    implement: evaluating without it would run another network than the one that was trained. The extensions of
+    TRAINER_NUMERICS_EXTENSIONS are known and left out: they are no settings of the policy.
     Apply it after drop_retired_settings: policy.shared_network is both a removed setting of the reference (refused
     in config.yaml unless false) and an extension of the trainer (config_full.yaml)."""
     full_config_path = Path(config_path).with_name(TRAINER_FULL_CONFIG_NAME)
@@ -138,13 +145,15 @@ def apply_trainer_extensions(config, config_path):
     if full_policy != config.get("policy"):
         raise ValueError(f"{full_config_path} and {config_path} name different policies: they are not of one run")
     extensions = full_config.get("extensions") or {}
-    unknown_extensions = sorted(set(extensions) - set(TRAINER_POLICY_EXTENSIONS))
+    known_extensions = TRAINER_POLICY_EXTENSIONS + TRAINER_NUMERICS_EXTENSIONS
+    unknown_extensions = sorted(set(extensions) - set(known_extensions))
     if unknown_extensions:
         raise ValueError(
             f"{full_config_path} sets the trainer extension(s) {', '.join(unknown_extensions)}, which this "
-            f"evaluation code does not implement (known: {', '.join(TRAINER_POLICY_EXTENSIONS)})"
+            f"evaluation code does not implement (known: {', '.join(known_extensions)})"
         )
-    config["policy"] = {**config["policy"], **extensions}
+    policy_extensions = {name: value for name, value in extensions.items() if name in TRAINER_POLICY_EXTENSIONS}
+    config["policy"] = {**config["policy"], **policy_extensions}
     return config
 
 

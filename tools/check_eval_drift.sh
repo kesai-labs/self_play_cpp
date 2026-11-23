@@ -16,6 +16,8 @@
 # Steps 1 and 2 need no reference checkout. Without one (or without the commit in it) the script stops after
 # step 2 with exit code 2, like tools/check_sim_drift.sh.
 set -euo pipefail
+# git only reads the reference checkout (cat-file, show); no optional lock either (CLAUDE.md: every git call there)
+export GIT_OPTIONAL_LOCKS=0
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 reference_root="${1:-${repo_root}/../PufferDrive}"

@@ -6,7 +6,7 @@ The self-play benchmark of a trained run without Python: the port of the referen
 the benchmarks whose code path is self-play in gigaflow simulation (`selfplay`, `selfplay_fast` of
 `eval/opengigaflow/config/evaluation/benchmark.yaml`). It reads the run directory as the trainer wrote it
 (`config.yaml`, `config_full.yaml`, `final_model.safetensors`) and writes the results in the layout of the Python
-path's tidied output (`scripts/eval/tidy_selfplay_eval.py`), which the wandb report reads, with the replay pages of the
+path's tidied output (the reference's `scripts/eval/tidy_selfplay_eval.py`), which the wandb report reads, with the replay pages of the
 failed episodes (`rl.py _render_eval_failures`, `eval_replay.py`, `viz.py`). The nuPlan, CARLA and AlpaSim evaluations
 stay in Python (`eval/`).
 
@@ -53,8 +53,10 @@ spc_eval selfplay load_model_path=<run>/final_model.safetensors vec.num_envs=60 
 srun --mpi=pmix --cpu-bind=none -n 8 --cpus-per-task=60 --gres=gpu:8 spc_eval selfplay ...   # 8 shards
 ```
 
-On the cluster `eval/scripts/kesai/2_eval_selfplay.sh` runs it (`scripts/slurm/eval_selfplay_cpp.sh`, the default;
-`SELFPLAY_IMPLEMENTATION=python` runs the reference's Python evaluation instead). Settings are the reference's
+On the cluster `eval/scripts/kesai/2_eval_selfplay.sh` runs it (`scripts/slurm/eval_selfplay_cpp.sh`). The reference's
+Python job (`eval_selfplay.sh`, `parallel_eval.py`, `tidy_selfplay_eval.py`) was removed from `eval/` on 2026-11-23,
+after `spc_eval` matched it on the full benchmark of two runs (PLAN.md section 10; git history, commit a898fc9).
+Settings are the reference's
 (`eval.*`, `env.*`, `num_scenarios`, `vec.num_envs`, ...), plus two of this program: `vec.batch_size` (auto: all of a
 rank's workers step together, the reference's loop; a divisor lets the GPU serve one batch while the others simulate)
 and `runtime.pin_workers` (auto: pin when the rank was bound to its GPU's socket, as the trainer does).

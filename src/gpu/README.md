@@ -14,6 +14,7 @@ between them (PLAN.md section 6).
 | `kernels/kernel_common.cuh` | PTX wrappers (`mma.sync`, `ldmatrix`, `cp.async`), bf16/f16 conversions, the accessors of `SpcObsBlock` (raw observation rows) and `SpcSlotInput` (prepared encoder input). | `cuda_slot_encoder.py` helper strings |
 | `kernels/slot_encoder.cu` | Fused slot encoder: input preparation (one decode of the observation block per batch, from f16 rows or, for the evaluation, from float32 rows: `SpcObsBlock::rows_f32`), forward, backward, second-layer weight gradient, reduction of partial sums. | `cuda_slot_encoder.py` `CUDA_SRC_FWD`, `CUDA_SRC_BWD`, `CUDA_SRC_W2` |
 | `kernels/dense.cu` | bf16 GELU forward and backward (also fused with the cast at the head border and with the bias gradient's column sum), ReLU backward, the ReLU trunk's bit masks and casts, column sums, weight refresh. | PyTorch's element-wise CUDA kernels |
+| `kernels/fp8.cu`, `kernels/fp8_common.cuh` | FP8 emulation (`gpu_api.h`, "FP8 emulation"): rounds a bf16 tensor in place to e4m3 or e5m2 values at the tensor's own power-of-two scale (largest magnitude, then the rounding); the device helpers also serve the forward encoder kernel's `FP8` variant. | none (the reference has no FP8 path) |
 | `kernels/ppo.cu` | Rollout step (action sampling, bookkeeping), GAE, advantage statistics, loss gradients. | `rl.py` `evaluate`, `_ppo_loss`, `_compute_advantages`; `pytorch.py` `sample_logits`; `custom_gae.cu` |
 | `kernels/optimizer.cu` | Sum of squares, clipped AdamW step. | `clip_grad_norm_`, `torch.optim.AdamW` (foreach) |
 | `kernels/select.cu` | Thrust: valid transitions sorted by absolute advantage, random permutations. | `rl.py` 574-642 |
@@ -21,6 +22,7 @@ between them (PLAN.md section 6).
 | `kernels/tensor_core_peak.cu` | The spin kernel. | `tensor_core_peak.py` `SPIN_SOURCE` |
 | `kernels/eval_actions.cu` | The evaluation's continuous actions from the logits: mean (PyTorch's warp softmax, then the 12-class dot product as one bf16 `mma.sync` m16n8k16, as cuBLAS computes it; a float32 sum is not the same) and mode. Bit-identical to PyTorch (`tests/gpu/test_eval_actions.cpp`). For the replay pages: the class probabilities, the argmax class and the entropy (`spc_eval_policy_outputs`; probabilities and class bit-identical to PyTorch's), and the pool winners of a slot encoder in float32 (`spc_eval_slot_features_f32`, `spc_eval_norm_relu_f32`, `spc_eval_pool_winner_counts`, with `gpu::linear_forward_f32` between them; `src/eval/eval_runner.hpp` `eval_pool_winner_counts`). | `pytorch.py` `sample_logits` (mean, mode), `ocean/torch.py` `discrete_probs_to_continuous_mean`, `pool_slot_counts`; `eval_replay.py` `capture_frame` |
 | `reference/eval_actions_reference.*` | Plain C++ model of the evaluation's action selection, for tests. | |
+| `reference/fp8_reference.*` | Plain C++ of the FP8 rounding rules (nearest value, ties to even, saturating, the scale of a tensor), for tests. | |
 | `reference/slot_encoder_reference.*` | Plain C++ forward and backward of the slot encoder with the same rounding points, for tests. | |
 
 ## Invariants
@@ -128,4 +130,6 @@ output; the RMSNorm backward formula as a derivative), `tests/gpu/test_dense.cpp
 host formulas, fused kernels against the separate steps, column sums, the ReLU masks and casts on both paths, the
 ReLU trunk's three products against the plain products from 7 to 40,000 rows and at 393,216, the same for the two
 layer shapes of a bf16 head, the cast of a float32 gradient to bf16, the side stream, blocking waits),
-`tests/gpu/test_tensor_core_peak.cpp`, and the PyTorch parity tests in `tests/policy/` and `tests/ppo/`.
+`tests/gpu/test_tensor_core_peak.cpp`, `tests/gpu/test_fp8.cpp` (the FP8 rounding against the host reference bit for
+bit, and the forward encoder kernel with `fp8_normed`), and the PyTorch parity tests in `tests/policy/` and
+`tests/ppo/`.

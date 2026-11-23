@@ -54,6 +54,25 @@
 // clipping groups are the backbone with the actor head, and the critic head alone, as the reference's trainer
 // formed them by name ("critic" in the parameter's name). Implemented for the ReLU trunk with bf16 heads only
 // (policy_shape checks it), with either encoder norm.
+//
+// FP8 emulation (Policy::fp8, extensions.fp8_emulation; the user's experiment of 2026-11-23, PLAN.md section 10):
+// what the passes would compute if the backbone's matrix products read 8-bit float operands, on the bf16 products
+// that exist (gpu_api.h, "FP8 emulation", says why that gives the same bits). The operands of these products are
+// rounded to FP8 values at power-of-two scales; everything else is as without it:
+//   weights      the trunk's weights and the encoders' second-layer weights, e4m3, when the working copies are
+//                refreshed (the master weights stay float32); scale from the tensor's largest magnitude
+//   activations  every trunk layer's input (the first is the encoders' pooled output), e4m3, in place once its
+//                ReLU mask is written; scale from the largest magnitude of the rows of the pass. The encoders'
+//                second-layer input inside the forward kernel, e4m3 at a fixed scale
+//                (SpcSlotEncoderWeights::fp8_normed)
+//   gradients    with Fp8Emulation::all: every trunk layer's output gradient and the gradient of the encoders'
+//                pooled values, in place in front of the products that read them, in Fp8Options::gradient_format
+// Not rounded: the encoders' first layer (its inputs are raw observations), the norms, the two heads (the trunk's
+// output, which they read, stays bf16), biases, weight gradients, the optimizer. The backward pass treats a rounding
+// as the identity. The rollout's forward pass rounds like the training pass, so the policy that collected the data
+// and the policy of the update are one function; a row's result depends on the other rows of its pass only
+// through the scale, which moves where small values lose bits, not how the others are rounded.
+// Implemented for the ReLU trunk with bf16 heads (policy_set_fp8 checks it), shared or not, either encoder norm.
 #pragma once
 
 #include "gpu/device.hpp"
@@ -103,6 +122,20 @@ struct PolicyDesign {
     // fp32_heads false (policy_shape checks it).
     bool shared_network = false;
 };
+
+// FP8 emulation (file comment). Not part of PolicyDesign: it changes what the passes compute, not which tensors the
+// policy has, and a model trained with it loads without it.
+enum class Fp8Emulation {
+    disabled,  // bf16 products, as in the reference
+    forward,   // weights and activations are rounded to e4m3; gradients stay bf16
+    all,       // gradients too
+};
+struct Fp8Options {
+    Fp8Emulation emulation = Fp8Emulation::disabled;
+    int gradient_format = SPC_FP8_E5M2;  // SPC_FP8_E4M3 or SPC_FP8_E5M2 (gpu_api.h); read with Fp8Emulation::all
+};
+const char *fp8_emulation_name(Fp8Emulation emulation);  // "disabled" / "forward" / "all"
+const char *fp8_format_name(int format);                 // "e4m3" / "e5m2"
 
 struct EncoderShape {
     std::string name;     // state_dict module name: "ego_encoder", "lane_encoder", ...
@@ -216,6 +249,10 @@ struct Policy {
     // The trainer sets it from runtime.inference_head_on_tensor_cores. Without effect with bf16 heads, which are
     // tensor-core products anyway.
     bool inference_head_on_tensor_cores = false;
+    // FP8 emulation (file comment); set by policy_set_fp8 only, which also tells the encoder kernels and rounds the
+    // working copies.
+    Fp8Options fp8;
+    uint32_t *fp8_amax = nullptr;  // device u32 [1]: scratch of spc_fp8_round_bf16 for the weights
 };
 
 // Allocates the parameter buffers (zero-filled) and the working copies.
@@ -224,6 +261,9 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
 void policy_upload_params(gpu::Device &device, Policy &policy, const std::vector<float> &host_params);
 // Recomputes the working copies from the master weights; call after every change of policy.params.
 void policy_refresh_weights(gpu::Device &device, Policy &policy);
+// Switches the FP8 emulation of a created policy (file comment, "FP8 emulation") and refreshes the working copies.
+// Anything but Fp8Emulation::disabled needs the ReLU trunk and bf16 heads.
+void policy_set_fp8(gpu::Device &device, Policy &policy, const Fp8Options &options);
 
 // ---- inference (rollouts): no stored activations
 
@@ -248,6 +288,7 @@ struct InferenceWorkspace {
     float *head_hidden = nullptr;    // f32 [rows][head width]; null with bf16 heads
     float *logits = nullptr;         // f32 [rows][action_count]  (output of the actor)
     float *values = nullptr;         // f32 [rows]                (output of the critic)
+    uint32_t *fp8_amax = nullptr;    // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
 };
 void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspace, const PolicyShape &shape,
                                 int row_capacity);
@@ -309,6 +350,7 @@ struct TrainWorkspace {
                                             // (ReLU trunk)
     float *column_sum_scratch = nullptr;    // f32 scratch of the bias gradients
     SpcSlotEncoderScratch encoder_scratch{};
+    uint32_t *fp8_amax = nullptr;           // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
 };
 void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, const PolicyShape &shape,
                             int row_capacity);

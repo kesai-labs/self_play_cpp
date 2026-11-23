@@ -213,6 +213,7 @@ DeviceProblem upload_problem(gpu::Device &device, const ProblemData &data) {
         .w2 = upload(layout.w2, "w2"),
         .w2_chunked = upload(layout.w2_chunked, "w2_chunked"),
         .b2 = upload(layout.b2, "b2"),
+        .fp8_normed = 0,  // tests/gpu/test_fp8.cpp tests the option
     };
     on_device.obs = data.obs_block;
     on_device.obs.rows = upload(data.observations, "observations");

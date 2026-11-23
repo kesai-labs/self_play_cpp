@@ -25,6 +25,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   runs the same sequence of calls. The all-reduce of the actor's gradients is started as soon as they are final
   and runs while the critic's passes compute (`runtime.overlap_gradient_allreduce`, `ppo_accumulate_minibatch`). After every epoch `check_ranks_in_sync` (trainer.cpp) compares a parameter
   checksum across the ranks and ends the run when they differ.
+- The FP8 emulation (`extensions.fp8_emulation`, `src/policy/README.md`) lives in the policy's passes; the trainer
+  only switches it on (`policy_set_fp8` after `policy_create`) and says so in its start-up lines.
 - A shared network (`extensions.shared_network`, `src/policy/README.md`) has one forward pass, both losses and one
   backward pass per chunk (`ppo_accumulate_minibatch`). The loss is the reference's single sum
   `policy_loss + vf_coef * value_loss - ent_coef * entropy`, which with one backbone means that `train.vf_coef`

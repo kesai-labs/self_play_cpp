@@ -159,16 +159,82 @@ TEST_CASE(programs_that_cannot_be_the_follower) {
     REQUIRE(!died.has_value());
     CHECK_EQ(died.error(), "the wandb upload program " + dies.program + " ended before it was ready (exit code 7)");
 
-    // a program that never answers is ended after the timeout
-    spc::WandbFollowerSettings silent = settings_for(folder);
-    silent.program = script(folder, "silent", "exec sleep 600\n");
-    silent.ready_timeout_seconds = 0.3;
+    // half a line and then silence: not a follower the trainer can talk to; it is ended after the timeout
+    spc::WandbFollowerSettings mumbles = settings_for(folder);
+    mumbles.program = script(folder, "mumbles", "printf rea >&4\nexec sleep 600\n");
+    mumbles.ready_timeout_seconds = 0.3;
+    std::expected<spc::WandbFollower, std::string> mumbled = spc::wandb_follower_start(mumbles);
+    REQUIRE(!mumbled.has_value());
+    CHECK_EQ(mumbled.error(), "the wandb upload program " + mumbles.program + " wrote no complete line within 0 seconds: rea");
+    CHECK(no_child_is_left());
+}
+
+// wandb never stops a training (user, 2026-11-23): a follower that has not answered when the trainer stops waiting
+// is still waiting for the server. The trainer trains, the follower goes on next to it, and the end works as for any
+// follower: the trainer's word reaches it, and its exit code says what is on the server.
+TEST_CASE(a_follower_that_does_not_answer_in_time_goes_on_next_to_the_training) {
+    wandb_test::FakeWandb fake;
+    point_environment_at(fake);
+    std::string folder = wandb_test::new_run_folder("no_answer_in_time");
+
+    // it never gets through: exit code 3, nothing or not everything on the server
+    spc::WandbFollowerSettings never = settings_for(folder);
+    never.program = script(folder, "never", "read word <&3\necho \"$word\" > \"$2/word.txt\"\nexit 3\n");
+    never.ready_timeout_seconds = 0.3;
     auto begin = std::chrono::steady_clock::now();
-    std::expected<spc::WandbFollower, std::string> never = spc::wandb_follower_start(silent);
+    std::expected<spc::WandbFollower, std::string> follower = spc::wandb_follower_start(never);
     double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-    REQUIRE(!never.has_value());
-    CHECK(never.error().starts_with("the wandb upload did not get ready within 0 seconds"));
+    REQUIRE(follower.has_value());
+    CHECK(!follower->answered);
     CHECK(seconds < 5.0);
+    std::string line = spc::wandb_follower_finish(*follower, spc::WandbRunEnd::finished, 0, 10.0);
+    CHECK_EQ(line, "wandb: the server could not be reached, the run is not completely on it; send the rest later "
+                   "with: spc_wandb upload " + folder);
+    CHECK_EQ(wandb_test::read_file(folder + "/word.txt"), "finished\n");
+    CHECK(no_child_is_left());
+
+    // it gets through after the trainer stopped waiting: its late "ready" still finds a reader (a closed pipe would
+    // end the shell with SIGPIPE)
+    spc::WandbFollowerSettings late = settings_for(folder);
+    late.program = script(folder, "late", "sleep 0.6\necho ready >&4\nread word <&3\nexit 0\n");
+    late.ready_timeout_seconds = 0.2;
+    std::expected<spc::WandbFollower, std::string> late_follower = spc::wandb_follower_start(late);
+    REQUIRE(late_follower.has_value());
+    CHECK(!late_follower->answered);
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));  // the late answer is written meanwhile
+    CHECK_EQ(spc::wandb_follower_finish(*late_follower, spc::WandbRunEnd::stopped, 0, 10.0),
+             "wandb: the run is on the server, reported as stopped");
+    CHECK(no_child_is_left());
+}
+
+// The real follower, with a server that is away when the run starts (two busy answers: it answers after about six
+// seconds of the follower's own retries). The trainer stops waiting after its timeout, and the run arrives
+// complete once the server answers.
+TEST_CASE(a_run_that_starts_during_an_outage_arrives_when_the_server_answers) {
+    wandb_test::FakeWandb fake;
+    point_environment_at(fake);
+    fake.arrange([](wandb_test::FakeWandb &server) { server.busy_graphql_answers = 2; });
+    std::string folder = wandb_test::new_run_folder("outage_at_start");
+    wandb_test::write_epochs(folder, 1, 3);
+    spc::WandbFollowerSettings settings = settings_for(folder);
+    settings.ready_timeout_seconds = 0.5;
+    std::expected<spc::WandbFollower, std::string> follower = spc::wandb_follower_start(settings);
+    REQUIRE(follower.has_value());
+    CHECK(!follower->answered);
+    CHECK_EQ(fake.run("team/proj/run_a").state, "absent");
+    wandb_test::write_epochs(folder, 4, 10);  // the trainer trains meanwhile
+    auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (fake.run("team/proj/run_a").history.size() < 10u && std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    CHECK_EQ(fake.run("team/proj/run_a").history.size(), 10u);
+    wandb_test::write_epochs(folder, 11, 25);
+    CHECK_EQ(spc::wandb_follower_finish(*follower, spc::WandbRunEnd::finished, 0, 60.0),
+             "wandb: the run is on the server, reported as finished");
+    wandb_test::FakeRun run = fake.run("team/proj/run_a");
+    CHECK_EQ(run.history.size(), 25u);
+    CHECK_EQ(run.state, "finished");
+    CHECK_EQ(run.group, "grp");
     CHECK(no_child_is_left());
 }
 

@@ -625,6 +625,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     const ObservationLayout layout = env_pool_observation_layout(trainer.pool);
     PolicyShape shape = trainer_policy_shape(config, layout);
     policy_create(trainer.device, trainer.policy, shape);
+    policy_set_fp8(trainer.device, trainer.policy, trainer_fp8_options(config));
     trainer.policy.inference_head_on_tensor_cores = config.runtime.inference_head_on_tensor_cores;
     trainer.flops = policy_matmul_flops_per_transition(shape);
     inference_workspace_create(trainer.device, trainer.inference, shape, env_pool_batch_agent_count(trainer.pool));
@@ -663,6 +664,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                      trainer.policy.shape.design.shared_network ? "one backbone shared by actor and critic"
                                                                 : "a backbone each for actor and critic",
                      trainer.flops.forward / 1e6, trainer.flops.forward_and_backward / 1e6);
+        if (trainer.policy.fp8.emulation != Fp8Emulation::disabled) {
+            std::println("FP8 emulation: the backbone's weights and activations are rounded to e4m3, its gradients {}",
+                         trainer.policy.fp8.emulation == Fp8Emulation::all
+                             ? std::format("to {}", fp8_format_name(trainer.policy.fp8.gradient_format))
+                             : std::string("are not rounded"));
+        }
         std::println("rollout: {} workers x {} agents x {} steps = {} transitions per epoch and rank, env batches of {}"
                      " workers; minibatch {} x {} accumulated, update chunks of {} rows",
                      trainer.sizes.worker_count, trainer.sizes.agents_per_worker, trainer.sizes.horizon,
@@ -694,8 +701,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         if (config.wandb) {
             // The upload is a process of its own that reads metrics.jsonl (src/wandb/follower.hpp): the trainer
             // never touches the network, so the server can neither slow a run down nor stop it. It is started
-            // here, after the run folder has its config files and metrics.jsonl exists, and before any training:
-            // a run that cannot log in or reach its project stops now, as the reference's does in wandb.init.
+            // here, after the run folder has its config files and metrics.jsonl exists, and before any training.
+            // wandb never stops a training (user, 2026-11-23; the reference's stops in wandb.init): metrics.jsonl
+            // and TensorBoard hold the run, and what the follower does not send goes up later.
             WandbFollowerSettings follower;
             follower.program = wandb_follower_default_program();
             follower.run_dir = train.data_dir;
@@ -704,7 +712,18 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             follower.group = config.wandb_group;
             follower.tag = config.tag;
             std::fflush(stdout);  // the follower writes to the same output
-            trainer.wandb_follower = expect(trainer, wandb_follower_start(follower), "starting the wandb upload");
+            std::expected<WandbFollower, std::string> started = wandb_follower_start(follower);
+            if (!started) {
+                std::println("wandb: {}; the run trains without the upload (send it later with: spc_wandb upload {})",
+                             started.error(), train.data_dir);
+            } else {
+                if (!started->answered) {
+                    std::println("wandb: no answer from the server within {:.0f} s; the run trains, and the upload "
+                                 "keeps trying and sends every line once the server answers",
+                                 follower.ready_timeout_seconds);
+                }
+                trainer.wandb_follower = std::move(*started);
+            }
         }
     }
 

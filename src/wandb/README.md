@@ -14,7 +14,9 @@ spc_train ... wandb=true wandb_project=self_play_cpp wandb_group=<group> run_nam
 ```
 
 - The run id on the server is `run_name`. A job that is requeued or started again with the same `run_name` and `train.data_dir` continues the same wandb run.
-- The run stops before it trains when the upload cannot start (no key, no access to the team, server away for a minute), as the reference's does in `wandb.init`.
+- **wandb never stops a training** (user, 2026-11-23: "Wouldn't it be better if wandb does not crash the job as it still writes to the disc via tensorboard and wandb can upload later if theres a longer outage"; the reference's stops in `wandb.init`). `metrics.jsonl` and TensorBoard hold the run; what does not reach the server goes up later, exactly once per line (see "How an upload finds its place").
+  - An upload that cannot start (no key, no access to the team, the program missing) is a warning with the reason, and the run trains without it. Send it later with `spc_wandb upload <run folder>`; an evaluation job of the run does that at its end anyway.
+  - A server that does not answer at the start: the trainer waits 30 s for the follower's first word, then trains. The follower asks again for as long as the run goes on and sends every line once the server answers; if it never does, it gives up 60 s after the run's end (exit code 3).
 - At the end the trainer waits up to 90 s for the last lines to be sent and prints whether the run is on the server completely.
 
 **A run folder, outside of the trainer:**
@@ -27,9 +29,9 @@ spc_wandb config runs/<name>                                 # prints the settin
 ```
 
 - `upload` reports the run as finished when its last step reached `train.total_timesteps`, else as stopped; `--mark finished|stopped|failed|open` overrides that.
-- `follow` without a trainer ends when the run is complete. A trainer that writes nothing for 15 minutes (`--idle-seconds`) shows as stopped until lines come again.
+- `follow` without a trainer ends when the run is complete. A trainer that writes nothing for 15 minutes (`--idle-seconds`) shows as stopped until lines come again. A server that does not answer at its start is asked again until it answers or the follower is stopped (SIGTERM, Ctrl-C; then 60 s more); `upload` gives it 60 s.
 - **None of this is ever a Slurm job of its own** (user, 2026-11-23: a small extra job takes a few CPUs of a node and keeps whole-node jobs off it). A training uploads itself (`wandb=true`); an evaluation job brings its run up to date (`upload`) and reports its result as its last step (`eval/scripts/kesai/eval_then_report.sh`, `eval/README.md`). Anything by hand (an upload of an old run, a look at what the server holds) runs at the end of, or as a step inside (`srun --jobid=<job> --overlap ...`), a job that runs anyway.
-- Exit codes: 0 done, 1 error, 2 wrong arguments, 3 the server could not be reached at the end and part of the run is not on it (upload the folder again).
+- Exit codes: 0 done, 1 error, 2 wrong arguments, 3 the server could not be reached (at the end, or by a follower at all while its run went on) and part of the run or all of it is not on it (upload the folder again).
 
 **Where things go is never guessed.** The server (`--base-url` or `WANDB_BASE_URL`) and the entity (`--entity` or `WANDB_ENTITY`) must be given: the default entity of a key can be a team the runs do not belong in. The project comes from `--project`, `WANDB_PROJECT`, or the run's `wandb_project` when the run was trained with `wandb=true` (a run trained without it carries only the default of the settings file). After creating a run the answer is checked: a run that the server put anywhere but where it was sent is never written to.
 
@@ -104,10 +106,10 @@ If wandb changes these requests, the uploads fail with the server's answer in th
 | `test_wandb_http` | what reaches a server and comes back (large bodies both ways), every failure of `curl` and of the network, SIGPIPE |
 | `test_wandb_run_data` | settings typed as PyYAML types them (golden files `tests/golden/wandb/`, made by `tools/make_wandb_golden.py`), metrics lines, the run-time clock, summary |
 | `test_wandb_api` | the requests' bodies and the reading of the answers the real server gives; error sorting |
-| `test_wandb_uploader` | every line exactly once and in place through partial uploads, outages, lost answers, unusable lines; wrong folder refused; followers with and without a trainer |
-| `test_wandb_follower` | the trainer's side with the real `spc_wandb` as the follower; starts that fail leave no process behind |
+| `test_wandb_uploader` | every line exactly once and in place through partial uploads, outages, lost answers, unusable lines; wrong folder refused; followers with and without a trainer; a follower waits out an outage at its start and ends with the run when the server never answers |
+| `test_wandb_follower` | the trainer's side with the real `spc_wandb` as the follower; starts that fail leave no process behind; a follower that has not answered in time goes on next to the training (its late answer finds a reader), and a run that starts during an outage arrives complete |
 | `eval/tests/spc/test_wandb_report.py`, `test_site_scripts.py` (Python, CTest `eval_python_tests`) | the report at the end of an evaluation job: only when asked for and only after an evaluation that went through, for the job's own evaluation; the run's upload first, with the key file and never the key in the uploader's environment; nothing reported after a failed upload; one upload or report of a run at a time |
-| `tests/ppo/test_trainer` (gpu) | a tiny training with `wandb=true`: same model bit for bit as without, lines on the server, a relaunch continues the run; a refused start ends before training |
+| `tests/ppo/test_trainer` (gpu) | a tiny training with `wandb=true`: same model bit for bit as without, lines on the server, a relaunch continues the run; a refused start is a warning and the run trains, its lines go up with the next launch |
 
 `stand_in_server.hpp` is a small HTTP server on 127.0.0.1; `fake_wandb_server.hpp` puts a wandb server on it that answers as the real one was seen to answer, with failures that can be ordered in advance.
 

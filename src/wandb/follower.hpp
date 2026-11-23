@@ -4,10 +4,19 @@
 // away can therefore neither slow a run down nor stop it, and whatever was not sent can be sent later with
 // `spc_wandb upload <run folder>`.
 //
+// wandb never stops a training (user, 2026-11-23): metrics.jsonl and TensorBoard hold the run, and what does not
+// reach the server goes up later. A follower that cannot start (no key, no access, the program is missing) is a
+// warning, and the run trains without it. A server that does not answer is waited for in the background: the
+// trainer waits ready_timeout_seconds for the first word and then trains, while the follower keeps trying for as
+// long as the run goes on and sends every line once the server answers.
+//
 //   trainer (rank 0)                              spc_wandb follow <run folder> --status-fd 3 --ready-fd 4
 //   ----------------                              ----------------------------------------------------------
 //   wandb_follower_start      -- starts -->       logs in, creates the run or attaches to it
-//                             <-- "ready" --      (or "error <reason>", and the trainer stops before it trains)
+//   (waits up to ready_timeout_seconds)
+//                             <-- "ready" --      (or "error <reason>": the trainer trains without the upload; no
+//                                                  word in time: the server does not answer, and the follower
+//                                                  goes on trying while the trainer trains)
 //   ... trains, appends to metrics.jsonl ...      sends the new lines every few seconds
 //   wandb_follower_finish     -- "finished" -->   sends the rest and the end of the run, exits
 //   (waits for it, bounded)   <-- exit code --
@@ -37,17 +46,23 @@ struct WandbFollowerSettings {
     std::string run_id;              // run_name
     std::string group;               // wandb_group; empty: none
     std::optional<std::string> tag;  // tag
-    double ready_timeout_seconds = 120.0;  // how long the follower may take to reach the server and create the run
+    double ready_timeout_seconds = 30.0;  // how long the trainer waits for the follower's first word (a few seconds
+                                          // when the server answers)
 };
 
 struct WandbFollower {
     pid_t process_id = -1;  // the follower, or -1 when there is none (never started, or already waited for)
     int status_fd = -1;     // write end of the pipe the trainer reports the run's end on
+    int ready_fd = -1;      // read end of the ready pipe, kept open until the end when the follower had not answered
+                            // in time, so that its late "ready" finds a reader
+    bool answered = false;  // the follower said "ready" within ready_timeout_seconds
     std::string run_dir;
 };
 
-// Starts the follower and waits until it reports that the run exists on the server. On any failure (the program
-// cannot be started, no login, the server refuses, no answer in time) nothing is left running.
+// Starts the follower and waits up to settings.ready_timeout_seconds for its first word. "ready": the run exists on
+// the server (answered). No word by then: the server does not answer; the follower is returned all the same
+// (answered false) and goes on trying in the background. An error (the program cannot be started, no key, no
+// access, the server refuses, the follower ended) leaves nothing running; the trainer then trains without it.
 [[nodiscard]] std::expected<WandbFollower, std::string> wandb_follower_start(const WandbFollowerSettings &settings);
 
 // Tells the follower how the run ended (never WandbRunEnd::open) and waits up to `timeout_seconds` for it to send

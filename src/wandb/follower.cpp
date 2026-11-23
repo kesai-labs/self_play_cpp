@@ -154,21 +154,26 @@ std::expected<WandbFollower, std::string> wandb_follower_start(const WandbFollow
             line_complete = true;
         }
     }
-    close_if_open(ready_read);
-    if (line_complete && line == "ready") {
+    if ((line_complete && line == "ready") || (timed_out && line.empty())) {
+        // under way, or still waiting for the server: either way the follower goes on next to the training
         WandbFollower follower;
         follower.process_id = child;
         follower.status_fd = status_write;
+        follower.answered = !timed_out;
+        if (timed_out) follower.ready_fd = ready_read;  // its late line must find a reader
+        else close_if_open(ready_read);
         follower.run_dir = settings.run_dir;
         return follower;
     }
+    close_if_open(ready_read);
 
     // no upload: leave nothing behind
     close_if_open(status_write);
     if (timed_out) {
+        // half a line within the time, and nothing more: not the follower this trainer can talk to
         kill_and_reap(child);
-        return std::unexpected(std::format("the wandb upload did not get ready within {:.0f} seconds (no answer from {})",
-                                           settings.ready_timeout_seconds, settings.program));
+        return std::unexpected(std::format("the wandb upload program {} wrote no complete line within {:.0f} seconds: {}",
+                                           settings.program, settings.ready_timeout_seconds, line));
     }
     std::optional<int> wait_status = wait_for_exit(child, 10.0);
     if (!wait_status) kill_and_reap(child);
@@ -190,6 +195,7 @@ std::string wandb_follower_finish(WandbFollower &follower, WandbRunEnd end, int 
     }
     close_if_open(follower.status_fd);
     std::optional<int> wait_status = wait_for_exit(follower.process_id, timeout_seconds);
+    close_if_open(follower.ready_fd);  // after the wait: a follower that answers late still finds a reader
     pid_t process_id = std::exchange(follower.process_id, -1);
     if (!wait_status) {
         return std::format("wandb: the upload (process {}) is still sending after {:.0f} seconds and is left to finish; if "
@@ -199,7 +205,7 @@ std::string wandb_follower_finish(WandbFollower &follower, WandbRunEnd end, int 
         return std::format("wandb: the run is on the server, reported as {}", wandb_run_end_name(end));
     }
     if (WIFEXITED(*wait_status) && WEXITSTATUS(*wait_status) == 3) {
-        return std::format("wandb: the server could not be reached at the end, part of the run is not on it; {}", later);
+        return std::format("wandb: the server could not be reached, the run is not completely on it; {}", later);
     }
     return std::format("wandb: the upload ended with {}{}; {}", ending_text(*wait_status),
                        told ? "" : " before the run did", later);

@@ -69,7 +69,8 @@ struct WandbUploadTiming {
                                        // answers faster ones with HTTP 429, seen on 2026-11-22 after about ten
     double first_retry = 2.0;          // wait after the first failed request; doubles up to longest_retry
     double longest_retry = 60.0;
-    double start_patience = 60.0;      // how long the first requests (run status, creating the run) are retried
+    double start_patience = 60.0;      // upload: how long the first requests (run status, creating the run) are retried.
+                                       // A follower retries them for as long as the run goes on, then for end_patience
     double tail_patience = 120.0;      // how long the server may take to show the last line that it holds
     double end_patience = 60.0;        // follow: how long sending the rest and the end state may take once the run is over
     double upload_patience = 600.0;    // upload: how long a server that is not reachable is retried
@@ -93,7 +94,9 @@ struct WandbUploadOptions {
     //              "failed <exit code>", and closes the pipe. A pipe that closes without a line means the trainer
     //              died: the run is reported as failed.
     //   ready_fd   write end of a pipe. One line is written when the run exists on the server and the upload is
-    //              under way ("ready"), or when that is not possible ("error <reason>"); then it is closed.
+    //              under way ("ready"), or when that is not possible ("error <reason>"); then it is closed. While
+    //              the server does not answer there is no line yet: the follower keeps trying for as long as the
+    //              run goes on (the trainer does not wait for it, src/wandb/follower.hpp).
     int status_fd = -1;
     int ready_fd = -1;
 
@@ -115,9 +118,9 @@ struct WandbUploadReport {
     WandbRunEnd reported_end = WandbRunEnd::open;
 };
 
-// Runs the upload. An error is returned when the run cannot be created or attached to, when the server refuses a
-// request, or when the folder does not fit the run on the server; a follower that merely could not reach the
-// server at the very end returns its report with unsent_lines > 0.
+// Runs the upload. An error is returned when the server refuses a request, when the folder does not fit the run on
+// the server, and in upload mode when the run cannot be created or attached to; a follower that merely could not
+// reach the server (at the very end, or at all while the run went on) returns its report with unsent_lines > 0.
 [[nodiscard]] std::expected<WandbUploadReport, std::string> wandb_upload_run(const WandbServer &server,
                                                                              const WandbRunTarget &target,
                                                                              const WandbUploadOptions &options);

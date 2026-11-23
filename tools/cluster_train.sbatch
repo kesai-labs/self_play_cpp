@@ -34,6 +34,8 @@
 #          policy.fp32_heads=false train.tf32=true
 # and one backbone for actor and critic on top of that (fourth ablation run, user 2026-11-22) with also
 #          extensions.shared_network=true
+# and the FP8 emulation of the backbone's matrix products on top of that (user 2026-11-23) with also
+#          extensions.fp8_emulation=all        (extensions.fp8_gradient_format=e5m2 is the default)
 # The build is brought up to date first (on the first node; the folder is shared). With more than one rank the
 # trainer is started through `srun --mpi=pmix --cpu-bind=none`: every rank sees all GPUs of its node and binds
 # itself to the CPUs of its GPU's NUMA node, as the reference does under torchrun. Exit code 75 (MPI start-up

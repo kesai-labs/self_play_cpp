@@ -134,9 +134,24 @@ def test_the_reference_s_own_shared_network_setting_stays_retired(tmp_path, shar
 def test_an_extension_the_evaluation_does_not_implement_is_refused(tmp_path):
     extensions = {"encoder_norm": "rms_norm", "shared_network": True, "trunk_width": 2048}
     config_path = write_run_configs(tmp_path, POLICY_SECTION, extensions)
-    expected_message = r"trainer extension.*trunk_width.*does not implement.*known: encoder_norm, shared_network"
+    expected_message = (
+        r"trainer extension.*trunk_width.*does not implement.*"
+        r"known: encoder_norm, shared_network, fp8_emulation, fp8_gradient_format"
+    )
     with pytest.raises(ValueError, match=expected_message):
         arch.load_checkpoint_config(config_path)
+
+
+@pytest.mark.parametrize("fp8_emulation", ["disabled", "forward", "all"])
+def test_the_fp8_emulation_is_known_and_is_no_policy_setting(tmp_path, fp8_emulation):
+    """The trainer's FP8 emulation says how the training computed. An evaluation computes the same network with bf16
+    products, so the two keys must be accepted (every run of the trainer writes them) and must not reach the policy,
+    whose class has no such keywords."""
+    policy_extensions = {"encoder_norm": "rms_norm", "shared_network": True}
+    extensions = {**policy_extensions, "fp8_emulation": fp8_emulation, "fp8_gradient_format": "e5m2"}
+    config_path = write_run_configs(tmp_path, POLICY_SECTION, extensions)
+    assert arch.load_checkpoint_config(config_path)["policy"] == {**POLICY_SECTION, **policy_extensions}
+    assert not set(arch.TRAINER_NUMERICS_EXTENSIONS) & set(arch.TRAINER_POLICY_EXTENSIONS)
 
 
 def test_config_files_of_two_runs_are_refused(tmp_path):
@@ -200,8 +215,18 @@ def test_the_trainers_own_config_files_read_as_the_reference_reads_its_own(desig
     assert {name: config["policy"][name] for name in policy_settings} == policy_settings
     full_config = yaml.safe_load((GOLDEN_CONFIG_ROOT / design / "config_full.yaml").read_text())
     assert set(full_config) - set(config) == {"extensions", "runtime"}
-    # the trainer writes every extension, each a policy setting of the same name and value
-    assert full_config["extensions"] == {name: policy_settings[name] for name in arch.TRAINER_POLICY_EXTENSIONS}
+    # the trainer writes every extension: the model's, each a policy setting of the same name and value, and those
+    # that say how it computed, which no golden design changes (PyYAML must read "disabled" as that word: "off"
+    # would be a boolean)
+    extensions = full_config["extensions"]
+    assert set(extensions) == set(arch.TRAINER_POLICY_EXTENSIONS) | set(arch.TRAINER_NUMERICS_EXTENSIONS)
+    assert {name: extensions[name] for name in arch.TRAINER_POLICY_EXTENSIONS} == {
+        name: policy_settings[name] for name in arch.TRAINER_POLICY_EXTENSIONS
+    }
+    assert {name: extensions[name] for name in arch.TRAINER_NUMERICS_EXTENSIONS} == {
+        "fp8_emulation": "disabled",
+        "fp8_gradient_format": "e5m2",
+    }
     assert config["policy"]["shared_network"] is policy_settings["shared_network"]
     merged = copy.deepcopy(reference_config)
     merged["policy"].update(config["policy"])
@@ -373,8 +398,8 @@ def test_an_evaluation_without_config_full_refuses_the_rms_norm_checkpoint(secon
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the reference checks its tf32 rule for bf16 runs on a GPU")
 def test_a_run_with_bf16_heads_is_evaluated_with_tf32(tmp_path, monkeypatch):
     """rl.py refuses a policy with bf16 heads under train.tf32=false ("pure float32 products" need float32 heads),
-    and an evaluation takes train.tf32 from its own defaults, not from the run. scripts/slurm/eval_selfplay.sh
-    therefore passes train.tf32=True for such a run; this is that hand-over: refused without, evaluated with."""
+    and an evaluation takes train.tf32 from its own defaults, not from the run. The reference's Python self-play job
+    therefore passed train.tf32=True for such a run; this is that hand-over: refused without, evaluated with."""
     monkeypatch.setenv("OPENGIGAFLOW_NUMA_BIND", "0")  # leave this process's CPU affinity alone
     run = write_second_design_run(tmp_path, fp32_heads=False)
     assert yaml.safe_load((run["run_dir"] / "config.yaml").read_text())["policy"]["fp32_heads"] is False

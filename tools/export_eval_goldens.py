@@ -23,7 +23,8 @@ Writes only into tests/golden/eval/ of this repository. Subcommands:
               replay_page_tiny.html: viz.render_interactive_replay_zlib of a 4-byte payload (the page template);
               replay_gallery/index.html: viz.build_gallery_index over three pages with failure metrics
     tidy      tidy_selected_failures.csv, tidy_failure_episodes.csv, tidy_gallery/index.html: the failure tables and
-              the gallery of the reference's tidied self-play evaluation (scripts/eval/tidy_selfplay_eval.py) over two
+              the gallery of the reference's tidied self-play evaluation (scripts/eval/tidy_selfplay_eval.py, read
+              from the reference commit: it is no longer in eval/) over two
               shards made of the trace goldens' episodes (shard00: selfplay_small, shard01: selfplay_offset_capped),
               each laid out as rl.py lays out a shard with eval.render_filter all_infractions: its episode_metrics.csv,
               failures/selected_failures.csv (select_render_rows) and, for the re-runs, failures/episode_metrics.csv
@@ -41,6 +42,8 @@ import zlib
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EVAL_ROOT = os.path.join(REPO_ROOT, "eval")
+# The reference checkout (CMake's SPC_REFERENCE_ROOT): only its git objects are read, never its working tree.
+REFERENCE_ROOT = os.environ.get("SPC_REFERENCE_ROOT", os.path.join(os.path.dirname(REPO_ROOT), "PufferDrive"))
 GOLDEN_DIR = os.path.join(REPO_ROOT, "tests", "golden", "eval")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from export_sim_goldens import crc, hex_double, trace_actions, yaml_value_text  # noqa: E402
@@ -451,6 +454,17 @@ def trace_summaries(name):
     return summaries
 
 
+def reference_file(path):
+    """<path> at the commit of eval/REFERENCE_COMMIT, from the reference checkout's git objects (read-only:
+    GIT_OPTIONAL_LOCKS=0, as for every git call there)."""
+    import subprocess
+
+    with open(os.path.join(EVAL_ROOT, "REFERENCE_COMMIT")) as inventory:
+        commit = next(line.split()[1] for line in inventory if line.startswith("commit "))
+    return subprocess.run(["git", "-C", REFERENCE_ROOT, "show", f"{commit}:{path}"], check=True, capture_output=True,
+                          env=dict(os.environ, GIT_OPTIONAL_LOCKS="0")).stdout
+
+
 def export_tidy():
     import shutil
     import tempfile
@@ -459,10 +473,17 @@ def export_tidy():
 
     from opengigaflow.ocean.evaluation_utils import evaluation_utils
 
+    work = tempfile.mkdtemp(prefix="spc_tidy_")
+    # the reference's tidy step was removed from eval/ with the Python self-play job (2026-11-23): its file of the
+    # reference commit, next to nothing else; tidy_alpasim_run, which it imports, is still in eval/scripts/eval
+    tidy_dir = os.path.join(work, "reference", "scripts", "eval")
+    os.makedirs(tidy_dir)
+    with open(os.path.join(tidy_dir, "tidy_selfplay_eval.py"), "wb") as out:
+        out.write(reference_file("scripts/eval/tidy_selfplay_eval.py"))
     sys.path.insert(0, os.path.join(EVAL_ROOT, "scripts", "eval"))
+    sys.path.insert(0, tidy_dir)
     import tidy_selfplay_eval
 
-    work = tempfile.mkdtemp(prefix="spc_tidy_")
     stamp = "20261123-000000"
     aggregate = os.path.join(work, stamp)
     all_summaries = []

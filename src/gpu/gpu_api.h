@@ -116,6 +116,9 @@ typedef struct SpcSlotEncoderWeights {
     const uint16_t *w2_chunked;  // bf16 [D/32][D][32]: w2 with the input dimension split into chunks of 32, read
                                  // by the forward kernel
     const float *b2;             // f32 [D], bf16-rounded values
+    int32_t fp8_normed;          // 1: FP8 emulation of the second layer's input (see "FP8 emulation" at the end of
+                                 // this file): normed is rounded to e4m3 at the scale 2^SPC_FP8_NORMED_SHIFT, in
+                                 // the forward kernel, which stores those values. 0: bf16, as in the reference.
 } SpcSlotEncoderWeights;
 
 // pooled_out: bf16, row b at pooled_out + b * pooled_row_stride, D values (lets the caller write into a column
@@ -510,6 +513,34 @@ int64_t spc_tensor_core_spin_sink_count(int32_t sm_count);
 int spc_tensor_core_spin(spc_stream_t stream, int32_t sm_count, float *sink, int32_t launch_count);
 // Model FLOPs of one launch (2 FLOPs per multiply-add of every mma the launch executes).
 double spc_tensor_core_spin_flops_per_launch(int32_t sm_count);
+
+// ---------------------------------------------------------------------------------------------------------------
+// FP8 emulation (extensions.fp8_emulation; the user's experiment of 2026-11-23, PLAN.md section 10): what a trainer
+// whose matrix products read 8-bit float operands would compute, on the bf16 products that exist.
+//
+// Why bf16 products can stand in: an FP8 value (e4m3: 3 mantissa bits, largest finite value 448; e5m2: 2 mantissa
+// bits, 57344) times a power of two is a bf16 value, and the tensor cores add the products of FP8 operands exactly
+// as they add those of bf16 operands (float32 accumulator; measured on an RTX 5090 and an RTX PRO 6000, PLAN.md
+// entry of 2026-11-23 15:18). So a product whose operands were rounded to FP8 values at power-of-two scales gives
+// the bits an FP8 product with those scales would give.
+//
+// With a power-of-two scale the rounding itself does not depend on the scale: every value is rounded to 4
+// significant bits (e4m3) or 3 (e5m2), ties to even. The scale 2^shift only sets where the format ends: magnitudes
+// above 448 * 2^shift (e4m3) or 57344 * 2^shift (e5m2) saturate there, magnitudes below 2^-6 * 2^shift or
+// 2^-14 * 2^shift keep fewer bits (the format's subnormals, multiples of 2^-9 * 2^shift or 2^-16 * 2^shift), and
+// half of that last step or less becomes 0.
+enum { SPC_FP8_E4M3 = 0, SPC_FP8_E5M2 = 1 };
+
+// Rounds a bf16 tensor in place to the format's values at the tensor's own scale: shift is the smallest integer
+// with (largest magnitude of the tensor) <= (largest finite value of the format) * 2^shift, so nothing saturates.
+// A tensor that is all zero, or that holds an infinity or a NaN, is left as it is. A signed zero keeps its sign.
+// values: bf16 [n], 16-byte aligned. amax_scratch: u32 [1], overwritten (the largest magnitude as bf16 bits).
+int spc_fp8_round_bf16(spc_stream_t stream, uint16_t *values, int64_t n, int32_t format, uint32_t *amax_scratch);
+
+// The fixed scale of SpcSlotEncoderWeights::fp8_normed. normed = relu(norm(pre_norm) * gamma [+ beta]) is bounded
+// by sqrt(D) * |gamma| [+ |beta|] (16 |gamma| for D = 256), so with shift -3 the e4m3 range is [2^-12, 56]: no
+// value of a network whose norm weights stay below 3.5 can saturate, and values under 0.002 keep fewer bits.
+#define SPC_FP8_NORMED_SHIFT (-3)
 
 #ifdef __cplusplus
 }  // extern "C"

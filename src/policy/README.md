@@ -36,6 +36,35 @@ second one, which exists because it is faster on the GPU (user's ablation of 202
   second design reached a tenth of the reference design's score with the same seed. Runs of each part alone and
   of a second seed, and the full ablation run, are what decides whether it is usable.
 
+## FP8 emulation
+`extensions.fp8_emulation` (`Policy::fp8`, set by `policy_set_fp8`; the user's experiment of 2026-11-23) makes the
+passes compute what FP8 tensor-core products would, on the bf16 products that exist: the operands of the backbone's
+products are rounded to 8-bit float values at power-of-two scales, which are bf16 values, and the tensor cores add
+FP8 products as they add bf16 products (`gpu/gpu_api.h`, "FP8 emulation"; measured in PLAN.md, 2026-11-23). It costs
+time (two passes over every rounded tensor) and is there to answer whether training survives FP8, before any FP8
+kernel is written.
+
+| What | Format | Scale | Where |
+|---|---|---|---|
+| trunk weights, encoders' second-layer weights (both layouts) | e4m3 | the tensor's largest magnitude | `policy_refresh_weights`, after every optimizer step; the master weights stay float32 |
+| every trunk layer's input (`trunk_in[0 .. layers - 1]`) | e4m3 | the largest magnitude of the pass's rows | in place, after the layer's ReLU mask is written (`backbone_forward_train`; the same in `policy_forward_inference`) |
+| the encoders' second-layer input `normed` | e4m3 | fixed, 2^-3 (`SPC_FP8_NORMED_SHIFT`) | inside the forward kernel, which stores the rounded values (`SpcSlotEncoderWeights::fp8_normed`) |
+| every trunk layer's output gradient, the gradient of the pooled values (`fp8_emulation=all` only) | `fp8_gradient_format`: e5m2 or e4m3 | the largest magnitude of the pass's rows | in place, in front of the products that read it (`trunk_backward_relu`) |
+
+- Not rounded: the encoders' first layer (its inputs are raw observations), the norms, both heads (the trunk's
+  output stays bf16), biases, weight gradients, the optimizer. A rounding is the identity for the backward pass.
+- A scale is a power of two, so the rounding is the same at every scale (4 significant bits for e4m3, 3 for e5m2)
+  and the scale only sets where the format ends. On the golden files a rounding moves a tensor by 2.6 % of its norm
+  (e4m3) or 5.3 % (e5m2), and 0.01 % of the activations and 0.15 % of the gradients (as e4m3) lie below the
+  format's normal values.
+- The rollout's pass rounds like the training pass: with the same rows the two give the same bits. With other rows
+  in the pass a tensor's scale can differ, which moves a few small values, and since a rounding is a step function a
+  last-bit change can move a later activation by a whole e4m3 step: at the production sizes 68 % of the logits were
+  bit-identical between a pass of 259 rows and the same rows in a pass of 512, the largest difference 0.6 % of the
+  peak. So the policy that collected a transition and the policy of the update differ by that much at equal weights.
+- It changes no tensor and no file: a model trained with it loads without it, a run resumes in another mode
+  (`tests/ppo/test_trainer.cpp`), and the Python evaluations run the model with bf16 products (`eval/README.md`).
+
 ## Things to know
 - The parameter buffer holds all actor tensors, then all critic tensors, so the two gradient-clipping groups are
   contiguous ranges. Checkpoint files use state_dict order (both backbones, then both heads).
@@ -91,6 +120,15 @@ second one, which exists because it is faster on the GPU (user's ablation of 202
   `test_ppo_update` checks the minibatch gradient and the two clipping groups' norms against PyTorch's
   (`ppo/grad_group_norms`, from `PPOTrainer._clip_gradients`), `test_policy_init`, `test_checkpoint`,
   `test_trainer` and `test_multi_rank` the rest (layout and FLOPs, files, a run end to end, two ranks).
+- The FP8 emulation has no PyTorch counterpart. `tests/gpu/test_fp8.cpp` checks the rounding kernel against a host
+  reference bit for bit (every bf16 value of a format's range at one scale; sizes and ranges at random; the scale
+  rule; special tensors) and that the encoder kernel stores e4m3 values and multiplies exactly those.
+  `tests/policy/test_fp8_emulation.cpp` checks on the golden files of the shared second design (small and production
+  sizes) and of the second design with two networks that the rounded tensors are FP8 values and the others are not
+  (the trunk's output, the first-layer weights, the gradients without `all`, the gradient format), that weights are
+  the host's rounding of the bf16 working copies, that the rollout's pass equals the training pass, that the modes
+  differ where they should and `disabled` restores the plain pass, and that outputs and gradients stay near the bf16
+  ones (logits cosine 0.996; the least gradient cosine over the backbone's tensors 0.92 at the production sizes).
 - The weight gradient of a bf16 head's output layer (12 or 1 columns) is not a matrix product: cuBLASLt's
   product with the bias gradient takes 23 ms of a 192 ms step for it, and `cublasGemmEx`, which PyTorch calls,
   adds partial sums in bf16 there (up to fifteen bf16 steps off on small entries). The kernel

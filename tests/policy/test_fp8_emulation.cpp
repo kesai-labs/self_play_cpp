@@ -1,0 +1,453 @@
+// The FP8 emulation of the policy's passes (policy/policy.hpp, "FP8 emulation") on the parameters, observation rows
+// and loss gradients of the parity tests' golden files: the shared second design with bf16 heads at the small and at
+// the production sizes, and the second design with two networks.
+//
+// There is no PyTorch counterpart to compare with (the reference has no FP8 path), so the tests pin what the
+// emulation is defined to be:
+//   - the operands of the backbone's products are FP8 values where the file comment says so, and only there: the
+//     weights' working copies, every trunk layer's input and the encoders' stored second-layer input are, the trunk's
+//     output and the first-layer weights are not;
+//   - the kernels' own rounding is tested bit for bit in tests/gpu/test_fp8.cpp; here the trunk inputs are checked
+//     against the host's rounding of the values of the pass without the emulation, layer by layer as far as the
+//     inputs of a layer are still the same;
+//   - the rollout's pass and the training pass give the same outputs bit for bit;
+//   - "forward" and "all" differ in the gradients only, and "disabled" after "all" is the pass without it, bit
+//     for bit;
+//   - outputs and gradients stay near the bf16 ones. The bounds are loose on purpose: they say that a rounding went
+//     to the right tensor at the right scale (a wrong scale, a rounded head input or a gradient rounded twice is far
+//     outside), not how well a network trains with it. Measured values are in the notes.
+#include "base/float_formats.hpp"
+#include "gpu/reference/fp8_reference.hpp"
+#include "policy/policy_io.hpp"
+#include "tests/policy/golden_file.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+namespace {
+
+using namespace spc;
+
+struct Fixture {
+    golden::GoldenFile golden_file;
+    gpu::Device device;
+    Policy policy;
+    int row_count = 0;
+    uint16_t *observations = nullptr;  // device f16 [rows][row_float_count]
+};
+
+void open_fixture(Fixture &fixture, const char *golden_path) {
+    fixture.golden_file = golden::open(golden_path);
+    gpu::device_open(fixture.device, 0);
+    policy_create(fixture.device, fixture.policy, golden::policy_shape(fixture.golden_file));
+    auto params = policy_params_from_file(fixture.policy.layout, fixture.golden_file.file, "param/");
+    if (!params) test::note(params.error());
+    REQUIRE(params.has_value());
+    policy_upload_params(fixture.device, fixture.policy, *params);
+    std::vector<uint16_t> observations = golden::tensor<uint16_t>(fixture.golden_file, "obs", "F16");
+    fixture.row_count = golden::metadata_int(fixture.golden_file, "row_count");
+    REQUIRE(observations.size() == (size_t) fixture.row_count * fixture.policy.shape.observation.row_float_count);
+    fixture.observations = gpu::device_alloc<uint16_t>(fixture.device, observations.size(), "observations");
+    gpu::device_upload(fixture.device, fixture.observations, observations);
+}
+
+// What both passes of a policy leave behind, with one setting of the emulation.
+struct Passes {
+    std::vector<float> logits, values;                      // the training pass
+    std::vector<float> inference_logits, inference_values;  // the rollout's pass
+    std::vector<float> grads;                               // [layout.total_count]
+    // of the network with the actor's backbone (the shared one): the trunk's stored activations
+    // [layers + 1][rows * width], the encoders' stored second-layer inputs, and the weights' working copies
+    std::vector<std::vector<uint16_t>> trunk_in, normed, trunk_weight, encoder_w2, encoder_w2_chunked, encoder_w1;
+    // what the backward pass leaves in its two gradient buffers (three trunk layers): the gradient of the first
+    // layer's output [rows][hidden] and the gradient of the encoders' pooled values [rows][concat]
+    std::vector<uint16_t> grad_first_layer_output, grad_pooled;
+};
+
+Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count) {
+    gpu::Device &device = fixture.device;
+    Policy &policy = fixture.policy;
+    const PolicyShape &shape = policy.shape;
+    const int layer_count = shape.sizes.backbone_layer_count;
+    const size_t rows = (size_t) row_count;
+    policy_set_fp8(device, policy, options);
+    SPC_CUDA(spc_zero_f32(device.stream, policy.grads, policy.layout.total_count));
+    Passes passes;
+
+    InferenceWorkspace inference;
+    inference_workspace_create(device, inference, shape, row_count);
+    policy_forward_inference(device, policy, inference, fixture.observations, nullptr, row_count);
+    passes.inference_logits = gpu::device_download(device, inference.logits, rows * shape.sizes.action_count);
+    passes.inference_values = gpu::device_download(device, inference.values, rows);
+
+    TrainWorkspace train;
+    train_workspace_create(device, train, shape, row_count);
+    policy_prepare_chunk(device, policy, train, fixture.observations, nullptr, row_count);
+    // the golden loss gradients are for all rows of the file: the first row_count of them
+    const auto loss_gradient = [&](const char *name, size_t columns) {
+        std::vector<float> gradient = golden::f32(fixture.golden_file, name);
+        gradient.resize(rows * columns);
+        return gradient;
+    };
+    const auto download_actor_backbone = [&]() {
+        for (int layer = 0; layer <= layer_count; ++layer) {
+            const size_t width = layer == 0 ? shape.concat_width : shape.sizes.hidden_width;
+            passes.trunk_in.push_back(gpu::device_download(device, train.trunk_in[layer], rows * width));
+        }
+        for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
+            const EncoderShape &encoder = shape.encoders[encoder_idx];
+            passes.normed.push_back(gpu::device_download(device, train.normed[encoder_idx],
+                                                         rows * encoder.obs.slot_count * encoder.width));
+        }
+    };
+    if (shape.design.shared_network) {
+        policy_forward_train_shared(device, policy, train, row_count);
+        passes.logits = gpu::device_download(device, train.head_out, rows * shape.sizes.action_count);
+        passes.values = gpu::device_download(device, train.critic_head_out, rows);
+        download_actor_backbone();
+        gpu::device_upload(device, train.grad_head_out, loss_gradient("ppo/grad_logits", shape.sizes.action_count));
+        gpu::device_upload(device, train.critic_grad_head_out, loss_gradient("ppo/grad_values", 1));
+        policy_backward_shared(device, policy, train, row_count);
+    } else {
+        for (Network network : {Network::actor, Network::critic}) {
+            const bool actor = network == Network::actor;
+            const size_t columns = actor ? shape.sizes.action_count : 1;
+            policy_forward_train(device, policy, network, train, row_count);
+            (actor ? passes.logits : passes.values) = gpu::device_download(device, train.head_out, rows * columns);
+            if (actor) download_actor_backbone();
+            gpu::device_upload(device, train.grad_head_out,
+                               loss_gradient(actor ? "ppo/grad_logits" : "ppo/grad_values", columns));
+            policy_backward(device, policy, network, train, row_count);
+        }
+    }
+    passes.grads = gpu::device_download(device, policy.grads, policy.layout.total_count);
+    if (layer_count == 3) {
+        // trunk_backward_relu swaps its two buffers once per layer (the last network's pass, when there are two)
+        passes.grad_first_layer_output = gpu::device_download(device, train.grad_a, rows * shape.sizes.hidden_width);
+        passes.grad_pooled = gpu::device_download(device, train.grad_b, rows * shape.concat_width);
+    }
+
+    const NetworkWeights &weights = policy.weights[(int) Network::actor];
+    for (int layer = 0; layer < layer_count; ++layer) {
+        const size_t in_width = layer == 0 ? shape.concat_width : shape.sizes.hidden_width;
+        passes.trunk_weight.push_back(
+            gpu::device_download(device, weights.trunk_weight[layer], (size_t) shape.sizes.hidden_width * in_width));
+    }
+    for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
+        const size_t width = shape.encoders[encoder_idx].width;
+        const NetworkWeights::EncoderBuffers &buffers = weights.encoder_buffers[encoder_idx];
+        passes.encoder_w2.push_back(gpu::device_download(device, buffers.w2, width * width));
+        passes.encoder_w2_chunked.push_back(gpu::device_download(device, buffers.w2_chunked, width * width));
+        passes.encoder_w1.push_back(
+            gpu::device_download(device, buffers.w1_padded, width * shape.encoders[encoder_idx].feature_pad));
+    }
+    return passes;
+}
+
+std::vector<float> as_f32(const std::vector<uint16_t> &bits) {
+    std::vector<float> values(bits.size());
+    for (size_t index = 0; index < bits.size(); ++index) values[index] = bf16_bits_to_f32(bits[index]);
+    return values;
+}
+
+// The share of a bf16 tensor's values that are values of the format at the scale of the tensor's largest magnitude
+// (1 for a tensor that spc_fp8_round_bf16 rounded: its largest value may have moved to the scale below, where every
+// value of the scale above still is one).
+double fp8_share(const std::vector<uint16_t> &bits, int format) {
+    const std::vector<float> values = as_f32(bits);
+    float amax = 0.0f;
+    for (float value : values) amax = std::max(amax, std::fabs(value));
+    if (amax == 0.0f) return 1.0;
+    const int shift = reference::fp8_shift_of_amax(amax, format);
+    size_t count = 0;
+    for (float value : values) count += reference::fp8_representable(value, format, shift);
+    return (double) count / (double) values.size();
+}
+
+double fp8_share_at(const std::vector<uint16_t> &bits, int shift) {
+    size_t count = 0;
+    for (uint16_t value : bits) count += reference::fp8_representable(bf16_bits_to_f32(value), SPC_FP8_E4M3, shift);
+    return (double) count / (double) bits.size();
+}
+
+std::vector<uint16_t> host_rounded(const std::vector<uint16_t> &bits, int format) {
+    std::vector<float> values = as_f32(bits);
+    reference::fp8_round_tensor(values, format);
+    std::vector<uint16_t> rounded(bits.size());
+    for (size_t index = 0; index < bits.size(); ++index) rounded[index] = f32_to_bf16_bits(values[index]);
+    return rounded;
+}
+
+// What rounding a tensor of the pass without the emulation would do to it: how much of it lies where the format
+// has run out of bits. For the notes; the tests do not depend on it.
+std::string rounding_statistics(const std::vector<uint16_t> &bits, int format) {
+    const std::vector<float> values = as_f32(bits);
+    float amax = 0.0f;
+    for (float value : values) amax = std::max(amax, std::fabs(value));
+    if (amax == 0.0f) return "all zero";
+    const int shift = reference::fp8_shift_of_amax(amax, format);
+    const double smallest_normal = std::ldexp(1.0, shift + (format == SPC_FP8_E4M3 ? -6 : -14));
+    size_t nonzero = 0, below_normal = 0, to_zero = 0;
+    double error_squares = 0.0, squares = 0.0, below_normal_squares = 0.0;
+    std::vector<float> magnitudes;
+    for (float value : values) {
+        if (value == 0.0f) continue;
+        ++nonzero;
+        magnitudes.push_back(std::fabs(value));
+        const float rounded = reference::fp8_round(value, format, shift);
+        const bool small = std::fabs(value) < smallest_normal;
+        below_normal += small;
+        to_zero += rounded == 0.0f;
+        error_squares += ((double) rounded - value) * ((double) rounded - value);
+        squares += (double) value * value;
+        if (small) below_normal_squares += (double) value * value;
+    }
+    std::nth_element(magnitudes.begin(), magnitudes.begin() + magnitudes.size() / 2, magnitudes.end());
+    return std::format("largest {:.3g}, median of the non-zero {:.3g} (2^{:.1f} of the largest), {:.1f} % non-zero; of "
+                       "those {:.2f} % below the smallest normal value {:.3g} (they hold {:.2e} of the squared norm), "
+                       "{:.2f} % become zero; rounding error {:.2f} % of the norm",
+                       amax, magnitudes[magnitudes.size() / 2], std::log2(magnitudes[magnitudes.size() / 2] / amax),
+                       100.0 * (double) nonzero / (double) values.size(), 100.0 * (double) below_normal / (double) nonzero,
+                       smallest_normal, below_normal_squares / squares, 100.0 * (double) to_zero / (double) nonzero,
+                       100.0 * std::sqrt(error_squares / squares));
+}
+
+struct Closeness {
+    double cosine = 1.0;
+    double relative_to_peak = 0.0;  // largest |a - b| over the largest |b|
+};
+
+Closeness closeness(const float *actual, const float *expected, size_t count) {
+    double dot = 0.0, actual_norm = 0.0, expected_norm = 0.0, max_abs = 0.0, peak = 0.0;
+    for (size_t index = 0; index < count; ++index) {
+        dot += (double) actual[index] * expected[index];
+        actual_norm += (double) actual[index] * actual[index];
+        expected_norm += (double) expected[index] * expected[index];
+        max_abs = std::max(max_abs, (double) std::fabs(actual[index] - expected[index]));
+        peak = std::max(peak, (double) std::fabs(expected[index]));
+    }
+    Closeness result;
+    if (actual_norm > 0.0 && expected_norm > 0.0) result.cosine = dot / std::sqrt(actual_norm * expected_norm);
+    result.relative_to_peak = peak > 0.0 ? max_abs / peak : max_abs;
+    return result;
+}
+
+Closeness closeness(const std::vector<float> &actual, const std::vector<float> &expected) {
+    REQUIRE(actual.size() == expected.size());
+    return closeness(actual.data(), expected.data(), expected.size());
+}
+
+// The least cosine between two gradients over the parameter tensors whose name passes the filter, with its tensor.
+struct LeastCosine {
+    double cosine = 1.0;
+    std::string name;
+};
+
+template <class Filter>
+LeastCosine least_gradient_cosine(const ParamLayout &layout, const std::vector<float> &actual,
+                                  const std::vector<float> &expected, Filter &&filter) {
+    LeastCosine least;
+    for (const ParamTensor &tensor : layout.tensors) {
+        if (!filter(tensor.name)) continue;
+        const Closeness one = closeness(actual.data() + tensor.offset, expected.data() + tensor.offset, tensor.element_count);
+        if (one.cosine < least.cosine) least = LeastCosine{one.cosine, tensor.name};
+    }
+    return least;
+}
+
+struct Bounds {
+    double output_cosine;            // logits and values of a pass with the emulation against bf16
+    double backbone_gradient_cosine; // least over the backbone's tensors, "forward" and "all" with e4m3 gradients
+    double e5m2_gradient_cosine;     // the same with e5m2 gradients (2 mantissa bits)
+};
+
+void check_emulation(const char *golden_path, const Bounds &bounds) {
+    Fixture fixture;
+    open_fixture(fixture, golden_path);
+    const PolicyShape &shape = fixture.policy.shape;
+    const ParamLayout &layout = fixture.policy.layout;
+    const int rows = fixture.row_count;
+    const int layer_count = shape.sizes.backbone_layer_count;
+    CHECK(fixture.policy.fp8.emulation == Fp8Emulation::disabled);  // a created policy computes as before the option
+
+    const Passes plain = run_passes(fixture, Fp8Options{}, rows);
+    const Passes forward = run_passes(fixture, Fp8Options{.emulation = Fp8Emulation::forward}, rows);
+    const Passes all_e4m3 =
+        run_passes(fixture, Fp8Options{.emulation = Fp8Emulation::all, .gradient_format = SPC_FP8_E4M3}, rows);
+    const Passes all_e5m2 =
+        run_passes(fixture, Fp8Options{.emulation = Fp8Emulation::all, .gradient_format = SPC_FP8_E5M2}, rows);
+    const Passes all_again =
+        run_passes(fixture, Fp8Options{.emulation = Fp8Emulation::all, .gradient_format = SPC_FP8_E5M2}, rows);
+    const Passes plain_again = run_passes(fixture, Fp8Options{}, rows);
+
+    // ---- switching it off restores the pass without it, and a pass is reproducible
+    CHECK_ARRAY_EQ(plain_again.logits, plain.logits);
+    CHECK_ARRAY_EQ(plain_again.values, plain.values);
+    CHECK_ARRAY_EQ(plain_again.grads, plain.grads);
+    CHECK_ARRAY_EQ(plain_again.trunk_weight[0], plain.trunk_weight[0]);
+    CHECK_ARRAY_EQ(all_again.logits, all_e5m2.logits);
+    CHECK_ARRAY_EQ(all_again.grads, all_e5m2.grads);
+
+    // ---- the rollout's pass and the training pass are one function
+    for (const Passes *passes : {&plain, &forward, &all_e4m3, &all_e5m2}) {
+        CHECK_ARRAY_EQ(passes->inference_logits, passes->logits);
+        CHECK_ARRAY_EQ(passes->inference_values, passes->values);
+    }
+
+    // ---- "forward" and "all" share the forward pass and differ in the gradients; so do the two gradient formats
+    CHECK_ARRAY_EQ(all_e4m3.logits, forward.logits);
+    CHECK_ARRAY_EQ(all_e5m2.logits, forward.logits);
+    CHECK_ARRAY_EQ(all_e5m2.values, forward.values);
+    CHECK(forward.logits != plain.logits);
+    CHECK(forward.grads != plain.grads);
+    CHECK(all_e4m3.grads != forward.grads);
+    CHECK(all_e5m2.grads != all_e4m3.grads);
+
+    // ---- what is an FP8 value and what is not
+    for (int layer = 0; layer < layer_count; ++layer) {
+        CHECK_EQ(fp8_share(forward.trunk_in[layer], SPC_FP8_E4M3), 1.0);
+        CHECK_EQ(fp8_share(forward.trunk_weight[layer], SPC_FP8_E4M3), 1.0);
+        CHECK(fp8_share(plain.trunk_weight[layer], SPC_FP8_E4M3) < 0.2);  // bf16 has 16 times the values
+        // the weights are the host's rounding of the bf16 working copies
+        CHECK_ARRAY_EQ(forward.trunk_weight[layer], host_rounded(plain.trunk_weight[layer], SPC_FP8_E4M3));
+    }
+    // The first layer's input is the encoders' output, which the emulation changes (their second layer reads rounded
+    // weights and activations), so it is not the rounding of the plain pass's. It is a rounding of something: every
+    // value an e4m3 value, and about as sparse as the plain one (the ReLU's zeros stay zeros).
+    CHECK(fp8_share(plain.trunk_in[0], SPC_FP8_E4M3) < 0.7);
+    // the trunk's output is no product's operand in the backbone: the heads read it as bf16
+    CHECK(fp8_share(forward.trunk_in[layer_count], SPC_FP8_E4M3) < 0.7);
+    for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
+        CHECK_EQ(fp8_share_at(forward.normed[encoder_idx], SPC_FP8_NORMED_SHIFT), 1.0);
+        CHECK(fp8_share_at(plain.normed[encoder_idx], SPC_FP8_NORMED_SHIFT) < 0.8);  // half are the ReLU's zeros
+        CHECK_EQ(fp8_share(forward.encoder_w2[encoder_idx], SPC_FP8_E4M3), 1.0);
+        CHECK_ARRAY_EQ(forward.encoder_w2[encoder_idx], host_rounded(plain.encoder_w2[encoder_idx], SPC_FP8_E4M3));
+        CHECK_ARRAY_EQ(forward.encoder_w2_chunked[encoder_idx],
+                       host_rounded(plain.encoder_w2_chunked[encoder_idx], SPC_FP8_E4M3));
+        CHECK_ARRAY_EQ(forward.encoder_w1[encoder_idx], plain.encoder_w1[encoder_idx]);  // the first layer stays bf16
+    }
+
+    // the gradients the trunk hands on: rounded with "all" only, and in the format that was asked for (an e4m3 value
+    // with an odd third mantissa bit is no e5m2 value, so about half of the e4m3 gradients are none)
+    if (layer_count == 3) {
+        for (const std::vector<uint16_t> Passes::*gradient : {&Passes::grad_first_layer_output, &Passes::grad_pooled}) {
+            CHECK_EQ(fp8_share(all_e4m3.*gradient, SPC_FP8_E4M3), 1.0);
+            CHECK_EQ(fp8_share(all_e5m2.*gradient, SPC_FP8_E5M2), 1.0);
+            CHECK(fp8_share(all_e4m3.*gradient, SPC_FP8_E5M2) < 0.9);
+            CHECK(fp8_share(forward.*gradient, SPC_FP8_E4M3) < 0.9);
+            CHECK(fp8_share(plain.*gradient, SPC_FP8_E4M3) < 0.9);
+        }
+    }
+
+    // ---- outputs and gradients against bf16
+    const Closeness logits = closeness(forward.logits, plain.logits);
+    const Closeness values = closeness(forward.values, plain.values);
+    CHECK(logits.cosine >= bounds.output_cosine);
+    CHECK(values.cosine >= bounds.output_cosine);
+    const auto backbone = [](const std::string &name) { return !name.contains("_head."); };
+    const auto heads = [](const std::string &name) { return name.contains("_head."); };
+    const LeastCosine forward_backbone = least_gradient_cosine(layout, forward.grads, plain.grads, backbone);
+    const LeastCosine e4m3_backbone = least_gradient_cosine(layout, all_e4m3.grads, plain.grads, backbone);
+    const LeastCosine e5m2_backbone = least_gradient_cosine(layout, all_e5m2.grads, plain.grads, backbone);
+    const LeastCosine forward_heads = least_gradient_cosine(layout, forward.grads, plain.grads, heads);
+    const LeastCosine e5m2_heads = least_gradient_cosine(layout, all_e5m2.grads, plain.grads, heads);
+    CHECK(forward_backbone.cosine >= bounds.backbone_gradient_cosine);
+    CHECK(e4m3_backbone.cosine >= bounds.backbone_gradient_cosine);
+    CHECK(e5m2_backbone.cosine >= bounds.e5m2_gradient_cosine);
+    // The heads compute in bf16 in every mode and their loss gradients are the same in all runs: their gradients
+    // differ from the plain ones only through the trunk's output, and not at all between "forward" and "all".
+    CHECK(forward_heads.cosine >= bounds.backbone_gradient_cosine);
+    for (const ParamTensor &tensor : layout.tensors) {
+        if (!heads(tensor.name)) continue;
+        const auto slice = [&](const std::vector<float> &grads) {
+            return std::vector<float>(grads.begin() + tensor.offset, grads.begin() + tensor.offset + tensor.element_count);
+        };
+        CHECK_ARRAY_EQ(slice(all_e5m2.grads), slice(forward.grads));
+    }
+    test::note(std::format(
+        "{} ({} rows): logits cosine {:.5f} (largest difference {:.3f} of the peak), values {:.5f} ({:.3f}); least "
+        "gradient cosine against bf16 over the backbone's tensors: forward {:.4f} ({}), all with e4m3 gradients {:.4f} "
+        "({}), with e5m2 gradients {:.4f} ({}); over the heads' tensors: forward {:.4f} ({}), all {:.4f}",
+        golden_path, rows, logits.cosine, logits.relative_to_peak, values.cosine, values.relative_to_peak,
+        forward_backbone.cosine, forward_backbone.name, e4m3_backbone.cosine, e4m3_backbone.name, e5m2_backbone.cosine,
+        e5m2_backbone.name, forward_heads.cosine, forward_heads.name, e5m2_heads.cosine));
+
+    if (getenv("SPC_TEST_VERBOSE") != nullptr) {
+        for (int layer = 0; layer < layer_count; ++layer) {
+            test::note(std::format("input of trunk layer {} as e4m3: {}", layer,
+                                   rounding_statistics(plain.trunk_in[layer], SPC_FP8_E4M3)));
+            test::note(std::format("weights of trunk layer {} as e4m3: {}", layer,
+                                   rounding_statistics(plain.trunk_weight[layer], SPC_FP8_E4M3)));
+        }
+        for (int format : {SPC_FP8_E4M3, SPC_FP8_E5M2}) {
+            test::note(std::format("gradient of the first trunk layer's output as {}: {}", fp8_format_name(format),
+                                   rounding_statistics(plain.grad_first_layer_output, format)));
+            test::note(std::format("gradient of the pooled values as {}: {}", fp8_format_name(format),
+                                   rounding_statistics(plain.grad_pooled, format)));
+        }
+    }
+
+    // ---- a row's result in a pass of fewer rows: the scale of a tensor follows the rows of the pass, which moves
+    // where small values lose bits and nothing else. Few values are that small, but a rounding is a step function:
+    // a last-bit change of an activation that sits at the middle of two e4m3 values moves it by a whole e4m3 step
+    // in the next layer, so the outputs agree closely and not bit for bit (measured at the production sizes: 68 %
+    // of the logits bit-identical, the largest difference 0.6 % of the peak; the small networks: all identical).
+    const int fewer_rows = rows / 2 + 3;
+    const Passes fewer = run_passes(fixture, Fp8Options{.emulation = Fp8Emulation::all}, fewer_rows);
+    std::vector<float> logits_of_those_rows(all_e5m2.logits.begin(),
+                                            all_e5m2.logits.begin() + (size_t) fewer_rows * shape.sizes.action_count);
+    const Closeness row_dependence = closeness(fewer.logits, logits_of_those_rows);
+    size_t same_bits = 0;
+    for (size_t index = 0; index < fewer.logits.size(); ++index) same_bits += fewer.logits[index] == logits_of_those_rows[index];
+    CHECK(row_dependence.relative_to_peak <= 0.02);
+    test::note(std::format("{}: logits of the first {} rows alone against the same rows in the pass of {}: {:.1f} % "
+                           "bit-identical, largest difference {:.2e} of the peak",
+                           golden_path, fewer_rows, rows, 100.0 * (double) same_bits / (double) fewer.logits.size(),
+                           row_dependence.relative_to_peak));
+    gpu::device_close(fixture.device);
+}
+
+// Measured on an RTX 5090 (2026-11-23), cosines against the pass without the emulation; "gradient" is the least over
+// the backbone's parameter tensors with forward | all and e4m3 gradients | all and e5m2 gradients:
+//   small shared network (96 rows)        logits 0.9963, values 0.9981, gradient 0.845 | 0.832 | 0.843 (the norm weight
+//                                         of the 64-wide traffic control encoder), heads 0.970
+//   production sizes, shared (512 rows)   logits 0.9958, values 0.9857, gradient 0.921 | 0.920 | 0.916, heads 0.982
+//   small network, two backbones          logits 0.9973, values 0.9947, gradient 0.864 | 0.865 | 0.857, heads 0.975
+// A rounding to e4m3 moves a tensor by 2.6 % of its norm and one to e5m2 by 5.3 % (SPC_TEST_VERBOSE=1 prints it per
+// tensor with the share of values below the formats' range, which is 0.01 % for the activations and 0.15 % for the
+// gradients as e4m3 on these files); the gradients of small tensors are the noisiest.
+TEST_CASE(fp8_emulation_of_the_shared_second_design_small_network) {
+    check_emulation(golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH,
+                    Bounds{.output_cosine = 0.98, .backbone_gradient_cosine = 0.75, .e5m2_gradient_cosine = 0.75});
+}
+
+TEST_CASE(fp8_emulation_of_the_shared_second_design_at_the_production_sizes) {
+    check_emulation(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH,
+                    Bounds{.output_cosine = 0.97, .backbone_gradient_cosine = 0.85, .e5m2_gradient_cosine = 0.85});
+}
+
+TEST_CASE(fp8_emulation_of_the_second_design_with_two_networks) {
+    check_emulation(golden::SMALL_DESIGN2_BF16_HEADS_PATH,
+                    Bounds{.output_cosine = 0.98, .backbone_gradient_cosine = 0.75, .e5m2_gradient_cosine = 0.75});
+}
+
+TEST_CASE(the_emulation_refuses_designs_it_is_not_implemented_for_only_when_switched_on) {
+    // the reference's design (GELU trunk, float32 heads): disabled is fine, anything else is refused by the config
+    // (tests/config) before a policy is built; policy_set_fp8 itself aborts, which a test cannot catch, so this
+    // checks the one thing it can: disabled on such a policy is accepted and leaves the encoders' flags clear
+    Fixture fixture;
+    open_fixture(fixture, golden::SMALL_PATH);
+    policy_set_fp8(fixture.device, fixture.policy, Fp8Options{});
+    for (const NetworkWeights &weights : fixture.policy.weights) {
+        for (const SpcSlotEncoderWeights &encoder : weights.encoders) CHECK_EQ(encoder.fp8_normed, 0);
+    }
+    CHECK_EQ(std::string(fp8_emulation_name(Fp8Emulation::disabled)), "disabled");
+    CHECK_EQ(std::string(fp8_emulation_name(Fp8Emulation::forward)), "forward");
+    CHECK_EQ(std::string(fp8_emulation_name(Fp8Emulation::all)), "all");
+    CHECK_EQ(std::string(fp8_format_name(SPC_FP8_E4M3)), "e4m3");
+    CHECK_EQ(std::string(fp8_format_name(SPC_FP8_E5M2)), "e5m2");
+    gpu::device_close(fixture.device);
+}
+
+}  // namespace

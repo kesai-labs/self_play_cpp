@@ -15,6 +15,7 @@
 //
 // Do not change the arithmetic in these kernels without re-running tests/gpu/test_slot_encoder.cpp and the PyTorch
 // parity tests: they compare bit patterns.
+#include "gpu/kernels/fp8_common.cuh"
 #include "gpu/kernels/kernel_common.cuh"
 #include "gpu/kernels/reduce.cuh"
 
@@ -93,9 +94,12 @@ constexpr int MT = WARP_M / 16;
 
 // D: encoder width (64/128/256), F_PAD: padded input features (16/32), STORE: write per-slot activations,
 // RMS: RMSNorm between the two layers instead of LayerNorm (no mean, no beta; beta is not read).
+// FP8: FP8 emulation of the second layer's input (SpcSlotEncoderWeights::fp8_normed): normed is rounded to e4m3 at
+// the scale 2^SPC_FP8_NORMED_SHIFT instead of to bf16, for GEMM2 and for the stored activations. The kernels
+// without it are the same code as before the option existed.
 // relu_pooled: the pooled output is relu(max over the slots). pooled_mask_out (or NULL): the ReLU mask of the pooled
 // output, the D / 8 bytes of row b at pooled_mask_out + b * pooled_mask_row_bytes (gpu_api.h, spc_relu_mask_bf16).
-template <int D, int F_PAD, bool STORE, bool RMS>
+template <int D, int F_PAD, bool STORE, bool RMS, bool FP8>
 __global__ void __launch_bounds__(32 * NWARPS_M * (D / WARP_N), 1)
 slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float *__restrict__ b1,
                             const float *__restrict__ gamma, const float *__restrict__ beta,
@@ -263,7 +267,8 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
         // ---- LayerNorm or RMSNorm, then ReLU, in place (bf16), optional global store of normed_relu
         //   LayerNorm  relu((v - mean(v)) * rsqrt(mean((v - mean(v))^2) + eps) * gamma + beta)
         //   RMSNorm    relu(v * rsqrt(mean(v^2) + eps) * gamma)      (torch.nn.RMSNorm with eps = 1e-5)
-        // computed in float32 and rounded once to bf16, as PyTorch's autocast does for both modules
+        // computed in float32 and rounded once to bf16, as PyTorch's autocast does for both modules (FP8: rounded
+        // once to e4m3 at the fixed scale, which is a bf16 value too)
         #pragma unroll
         for (int pass = 0; pass < BLOCK_B / ROWS_PER_PASS; pass++) {
             int row = pass * ROWS_PER_PASS + tid / TPR;
@@ -316,8 +321,14 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
                         n2 = fmaxf(v[j * 8 + half * 4 + 2] * rstd * g4.z + be4.z, 0.0f);
                         n3 = fmaxf(v[j * 8 + half * 4 + 3] * rstd * g4.w + be4.w, 0.0f);
                     }
-                    w[half * 2] = pack_bf16x2(n0, n1);
-                    w[half * 2 + 1] = pack_bf16x2(n2, n3);
+                    if (FP8) {
+                        const Fp8Scale scale = fp8_scale(SPC_FP8_NORMED_SHIFT);
+                        w[half * 2] = fp8_round_pack_bf16x2(n0, n1, scale, SPC_FP8_E4M3);
+                        w[half * 2 + 1] = fp8_round_pack_bf16x2(n2, n3, scale, SPC_FP8_E4M3);
+                    } else {
+                        w[half * 2] = pack_bf16x2(n0, n1);
+                        w[half * 2 + 1] = pack_bf16x2(n2, n3);
+                    }
                 }
                 uint4 packed = make_uint4(w[0], w[1], w[2], w[3]);
                 *(uint4 *) &sAct[row * LDA + col] = packed;
@@ -454,12 +465,12 @@ cudaError_t allow_shared_memory(Kernel kernel, int smem_bytes, bool &done_flag) 
     return error;
 }
 
-template <int D, int F_PAD, bool STORE, bool RMS>
+template <int D, int F_PAD, bool STORE, bool RMS, bool FP8>
 cudaError_t launch(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input, int row_count,
                    uint16_t *pooled_out, int64_t pooled_row_stride, uint16_t *normed_out, uint8_t *argmax_out,
                    uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes) {
     static bool shared_memory_allowed = false;
-    auto kernel = slot_encoder_forward_kernel<D, F_PAD, STORE, RMS>;
+    auto kernel = slot_encoder_forward_kernel<D, F_PAD, STORE, RMS, FP8>;
     cudaError_t error = allow_shared_memory(kernel, SMEM_BYTES<D, F_PAD>, shared_memory_allowed);
     if (error != cudaSuccess) return error;
     int grid = (row_count + BLOCK_B - 1) / BLOCK_B;
@@ -470,23 +481,25 @@ cudaError_t launch(cudaStream_t stream, const SpcSlotEncoderWeights &weights, co
     return cudaGetLastError();
 }
 
-// The four kernel variants of one shape.
+// The eight kernel variants of one shape: with or without stored activations, LayerNorm or RMSNorm, bf16 or FP8
+// emulation of the second layer's input.
 template <int D, int F_PAD>
 cudaError_t launch_variant(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input,
                            int row_count, uint16_t *pooled_out, int64_t pooled_row_stride, uint16_t *normed_out,
                            uint8_t *argmax_out, uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes) {
     const bool store = normed_out != nullptr;
     const bool rms = weights.norm == SPC_ENCODER_NORM_RMS;
-    if (store) {
-        return rms ? launch<D, F_PAD, true, true>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
-                                                  normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes)
-                   : launch<D, F_PAD, true, false>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
-                                                   normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes);
+    const bool fp8 = weights.fp8_normed != 0;
+#define SPC_LAUNCH_FORWARD(STORE, RMS, FP8)                                                                       \
+    launch<D, F_PAD, STORE, RMS, FP8>(stream, weights, input, row_count, pooled_out, pooled_row_stride, normed_out, \
+                                      argmax_out, pooled_mask_out, pooled_mask_row_bytes)
+    if (fp8) {
+        if (store) return rms ? SPC_LAUNCH_FORWARD(true, true, true) : SPC_LAUNCH_FORWARD(true, false, true);
+        return rms ? SPC_LAUNCH_FORWARD(false, true, true) : SPC_LAUNCH_FORWARD(false, false, true);
     }
-    return rms ? launch<D, F_PAD, false, true>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
-                                               normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes)
-               : launch<D, F_PAD, false, false>(stream, weights, input, row_count, pooled_out, pooled_row_stride,
-                                                normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes);
+    if (store) return rms ? SPC_LAUNCH_FORWARD(true, true, false) : SPC_LAUNCH_FORWARD(true, false, false);
+    return rms ? SPC_LAUNCH_FORWARD(false, true, false) : SPC_LAUNCH_FORWARD(false, false, false);
+#undef SPC_LAUNCH_FORWARD
 }
 
 }  // namespace fwd

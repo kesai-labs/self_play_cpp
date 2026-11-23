@@ -196,14 +196,15 @@ def test_a_named_results_folder_of_selfplay_reaches_the_job(site):
     assert reported(result)["EVAL_OUTPUT_DIR_NAME"] == "eval_again"
 
 
-def test_selfplay_runs_the_cpp_evaluation_unless_told_otherwise(site):
+def test_selfplay_runs_the_cpp_evaluation_and_refuses_the_removed_python_one(site):
     run_dir = make_run(site["inside"])
     default = run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir)
     assert "REACHED eval_selfplay_cpp.sh" in default.stdout, default.stdout + default.stderr
-    python = run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir, SELFPLAY_IMPLEMENTATION="python")
-    assert "REACHED eval_selfplay.sh" in python.stdout, python.stdout + python.stderr
+    explicit = run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir, SELFPLAY_IMPLEMENTATION="cpp")
+    assert "REACHED eval_selfplay_cpp.sh" in explicit.stdout, explicit.stdout + explicit.stderr
     assert_refused(
-        run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir, SELFPLAY_IMPLEMENTATION="rust"), "cpp or python"
+        run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir, SELFPLAY_IMPLEMENTATION="python"),
+        "the Python self-play evaluation was removed",
     )
 
 
@@ -395,7 +396,7 @@ def test_the_step_refuses_to_report_an_evaluation_without_a_name(site):
     """A site script that forgot REPORT_KIND would report nothing; it is told before the evaluation starts."""
     record = put_report_stand_in(site)
     environment = site_environment(site, {"REPORT_TO_WANDB": 1, "REPORT_RECORD": record})
-    command = ["bash", "scripts/kesai/eval_then_report.sh", "scripts/slurm/eval_selfplay.sh"]
+    command = ["bash", "scripts/kesai/eval_then_report.sh", "scripts/slurm/eval_selfplay_cpp.sh"]
     result = subprocess.run(command, cwd=site["root"], env=environment, capture_output=True, text=True)
     assert result.returncode != 0 and "REPORT_KIND must name the evaluation" in result.stderr
     assert "REACHED" not in result.stdout and report_calls(record) == []

@@ -10,9 +10,10 @@
 #SBATCH --error experiments/logs/eval_selfplay_cpp_%j.err
 ##SBATCH --partition <partition>         # site-specific options: uncomment and set, or pass them to sbatch
 # Not in the reference: the self-play benchmark of a run by this repository's C++ evaluation (spc_eval,
-# src/eval/README.md), in place of scripts/slurm/eval_selfplay.sh's Python one. The same scenarios as that job for
-# the same settings (8 shards of 60 workers on a whole node), the same settings and defaults, and the results in the
-# layout of its tidied output, which the wandb report reads: $RUN_DIR/eval/<benchmark>_<run name>/<stamp>/
+# src/eval/README.md), in place of the reference's Python job scripts/slurm/eval_selfplay.sh (removed here after this
+# one matched it on two full runs; git history, commit a898fc9). The same scenarios as that job for the same settings
+# (8 shards of 60 workers on a whole node), the same settings and defaults, and the results in the layout of its
+# tidied output, which the wandb report reads: $RUN_DIR/eval/<benchmark>_<run name>/<stamp>/
 # evaluation_summary.json, details/ (episode_metrics.csv, resolved_benchmark.yaml, and with the render filter
 # selected_failures.csv and failure_episodes.csv) and obs_html/ (the replay pages of the failed episodes, about
 # 600 MB each with the observations, and their index.html). No Python, no .pt conversion.
