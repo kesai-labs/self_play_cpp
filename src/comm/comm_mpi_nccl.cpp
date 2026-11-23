@@ -243,4 +243,30 @@ int64_t comm_broadcast_i64(Comm &comm, int64_t root_value) {
     return value;
 }
 
+std::vector<std::vector<uint8_t>> comm_gather_bytes(Comm &comm, std::span<const uint8_t> bytes) {
+    if (comm.world_size == 1) return {std::vector<uint8_t>(bytes.begin(), bytes.end())};
+    // MPI counts are ints: a rank's share must stay below 2 GB (the evaluation sends about 200 bytes per episode)
+    SPC_CHECK(bytes.size() <= (size_t) INT32_MAX, "comm_gather_bytes: {} bytes from one rank", bytes.size());
+    const int count = (int) bytes.size();
+    std::vector<int> counts(comm_is_root(comm) ? (size_t) comm.world_size : 0);
+    check_mpi(comm, MPI_Gather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD), "MPI_Gather");
+    std::vector<int> displacements(counts.size());
+    int64_t total = 0;
+    for (size_t rank = 0; rank < counts.size(); ++rank) {
+        SPC_CHECK(total <= INT32_MAX, "comm_gather_bytes: more than 2 GB in all");
+        displacements[rank] = (int) total;
+        total += counts[rank];
+    }
+    std::vector<uint8_t> gathered((size_t) total);
+    check_mpi(comm, MPI_Gatherv(bytes.data(), count, MPI_BYTE, gathered.data(), counts.data(), displacements.data(),
+                                MPI_BYTE, 0, MPI_COMM_WORLD),
+              "MPI_Gatherv");
+    std::vector<std::vector<uint8_t>> per_rank;
+    for (size_t rank = 0; rank < counts.size(); ++rank) {
+        per_rank.emplace_back(gathered.begin() + displacements[rank],
+                              gathered.begin() + displacements[rank] + counts[rank]);
+    }
+    return per_rank;
+}
+
 }  // namespace spc

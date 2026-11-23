@@ -19,6 +19,8 @@ and the final `environment/*` metrics are bit-identical to the reference (tests/
 | `futex_sequence.{hpp,cpp}` | (none) | The pool's wake/sleep: release store + `FUTEX_WAKE`, acquire load + `FUTEX_WAIT`. |
 | `float16.{hpp,cpp}` | `vector.py:259-260` torch `copy_` float32 -> float16 | AVX-512 `VCVTPS2PH`, round to nearest even; a variant with non-temporal stores for the transport buffer. |
 | `simulator_peak.{hpp,cpp}` | (none) | `measure_simulator_peak`: agent steps per second of workers that never wait, the ceiling a rollout is measured against. |
+| `eval_worker.{hpp,cpp}` | `drive.py` class `Drive` in eval mode (the benchmark path of `rl.py _run_eval_rollout`, and its failure re-runs with `eval_map_indices` / `eval_scenario_seeds` and `capture_replay`) | One eval worker: its scenario window in batches, per-episode logs, exhaustion; for a re-run the (map, seed) pairs and the replay capture of every episode's frames (`EvalReplayCapture`, `drive.py` `_initialize_replay_captures`, `_capture_replay_step`, `_build_replay_environment_bundle`). |
+| `eval_pool.{hpp,cpp}` | `vector.py` `Multiprocessing` as `_run_eval_rollout` uses it | The eval workers' threads, in batches; float32 observations; the finished episodes per batch (with their captures when `capture_replay`). |
 
 ## What limits the simulator, and the float16 path
 
@@ -158,7 +160,13 @@ sources give identical traces); `--output-dir` writes elsewhere. `tests/env/env_
 
 ## Known limitations
 
-- Training mode only: eval mode, eval batching, replay capture and co-simulation are not ported.
+- The training pool is training mode only. The self-play evaluation has its own worker and pool (`eval_worker.hpp`,
+  `eval_pool.hpp`, gigaflow benchmarks only), bit-identical to the reference's eval loop for equal actions
+  (`tests/env/test_eval_trace_parity.cpp`, goldens `tests/golden/eval/trace_*.txt` from
+  `tools/export_eval_goldens.py trace`: every stream at every step and every episode summary, through the workers
+  directly and through the pool with one batch and with a batch per worker). The replay capture of the failure
+  re-runs is checked against the reference's capture in `tests/eval/test_eval_replay.cpp`. Co-simulation is not
+  ported.
 - Hangs inside the simulator are not detected (the reference only detects dead processes); a crash in a worker
   thread ends the whole process.
 - `numpy_integers_int64_closed` ports only numpy's 64-bit path (ranges wider than 2^32), the only one the env uses.

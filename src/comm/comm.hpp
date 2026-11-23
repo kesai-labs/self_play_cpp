@@ -13,6 +13,7 @@
 #include "gpu/device.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -64,5 +65,8 @@ int64_t comm_allreduce_sum_i64(Comm &comm, int64_t value);
 void comm_allreduce_sum_f64(Comm &comm, double *values, int count);
 // The root's value on every rank.
 int64_t comm_broadcast_i64(Comm &comm, int64_t root_value);
+// Every rank's bytes on the root, in rank order (the evaluation's episodes); the other ranks get an empty list.
+// Collective: every rank calls it once at the same point.
+std::vector<std::vector<uint8_t>> comm_gather_bytes(Comm &comm, std::span<const uint8_t> bytes);
 
 }  // namespace spc

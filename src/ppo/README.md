@@ -8,7 +8,9 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
 | `ppo_update.{hpp,cpp}` | Gradient of one minibatch in chunks (`ppo_accumulate_minibatch`), clipped AdamW step (`ppo_optimizer_step`), cosine schedule. | 485-549, 241-282 |
 | `ppo_epoch.{hpp,cpp}` | One update over a rollout: GAE, advantage filter, permutations, minibatch loop, loss statistics. | 551-693 |
 | `checkpoint.{hpp,cpp}` | Model files, trainer state, final model. | 310-324, 750-811 |
-| `trainer.{hpp,cpp}` | Set-up, the epoch loop, metrics, logging, resume, NUMA binding. | 144-308, 695-748, 1244-1445 |
+| `trainer.{hpp,cpp}` | Set-up, the epoch loop, metrics, logging, resume. | 144-308, 695-748, 1300-1445 |
+| `policy_config.{hpp,cpp}` | `trainer_policy_shape`: the policy a configuration describes, for an observation layout (the trainer's, and the evaluation's with more slots per row). | `load_policy` |
+| `numa_binding.{hpp,cpp}` | A rank's process bound to its GPU's socket (the trainer and `spc_eval`). | 1244-1290 |
 
 ## Things to know
 - A flat transition index is `step * agent_count + agent` (time-major). The reference uses agent-major; this only

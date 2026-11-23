@@ -6,6 +6,8 @@ spc_add_library(spc_env
         env_config.cpp
         env_metrics.cpp
         env_pool.cpp
+        eval_pool.cpp
+        eval_worker.cpp
         float16.cpp
         futex_sequence.cpp
         numpy_rng.cpp

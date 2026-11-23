@@ -5,7 +5,7 @@ One process per GPU ("rank"), started by `mpirun -n <gpus>` or `srun --mpi=pmix`
 | File | Backend |
 |---|---|
 | `comm_single.cpp` | One rank; every reduction is the identity. Target `spc_comm_single` (tests link it). |
-| `comm_mpi_nccl.cpp` | MPI (C API) for rank numbering, the NCCL id broadcast and small host reductions; NCCL all-reduce for GPU buffers. Target `spc_comm` when MPI and NCCL are found (`mpi_nccl.cmake`), else `spc_comm` is the single-rank backend. |
+| `comm_mpi_nccl.cpp` | MPI (C API) for rank numbering, the NCCL id broadcast and small host reductions; NCCL all-reduce for GPU buffers. Target `spc_comm` when MPI and NCCL are found (`mpi_nccl.cmake`), else `spc_comm` is the single-rank backend. `comm_gather_bytes` (MPI_Gatherv) collects the evaluation's episodes on rank 0. |
 
 ## Things to know
 - A process started without a launcher never touches MPI and is a single rank. With a launcher, a watchdog ends the

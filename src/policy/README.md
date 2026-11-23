@@ -54,6 +54,10 @@ second one, which exists because it is faster on the GPU (user's ablation of 202
 - Inference runs the critic's encoder kernels on the device's side stream while the main stream runs the actor's
   (`gpu::device_fork` / `device_join`); they write different buffers. Everything else is on the main stream. A
   shared network has one set of encoders and one trunk, all on the main stream, and then the two heads.
+- Observation rows reach the encoders as IEEE half (the rollouts' f16 transport, `policy_forward_inference`) or as
+  float32 (`policy_forward_inference_f32`, the self-play evaluation, which feeds float32 rows as the reference's
+  evaluation does): each value is rounded to bf16 once either way, so both give the same bits for f16-representable
+  values (`tests/gpu/test_slot_encoder.cpp`, `float32_rows_decode_each_value_to_bf16_once`).
 - The encoders' inputs are decoded from the observation rows once per batch (`EncoderInputs`: inference before the
   two networks' encoders, training in `policy_prepare_chunk`, which reads the minibatch's rows through its row
   index), in the forward kernel's order and, for training, also in the backward kernel's (`SpcSlotInput` in

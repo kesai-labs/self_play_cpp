@@ -1,0 +1,157 @@
+# reference failure re-run with replay capture: tools/export_eval_goldens.py replay (selfplay_small)
+trace selfplay_small
+workers 2
+total_steps 40
+train_seed 42
+vec_seed 42
+pair 0 2395910830582153215
+pair 1 2697707746544725425
+episode step -1 index 0
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.4000000000000p+5
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.bcf1ac0000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.978d520000000p-4
+  velocity_progress_sum float 0x1.c82edc0000000p-7
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.1e9ec00000000p-1
+  avg_distance_per_infraction float 0x1.2ab6440000000p+6
+  total_distance_travelled_sum float 0x1.2ab6440000000p+6
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.b81fe40000000p-7
+  reward_components/lane_center float 0x1.68c3580000000p-11
+  reward_components/comfort float -0x1.978d520000000p-3
+  reward_components/velocity float 0x1.8578880000000p-14
+  reward_components/timestep float -0x1.0e635a0000000p-14
+  reward_components/reverse float -0x1.6b40420000000p-8
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.ca97a40000000p-5
+  comfort_score float 0x1.eb851e0000000p-5
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.4000000000000p+5
+  seed int 2395910830582153215
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town01.bin
+  scenario_id str Town01
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  has_replay int 1
+  agents_per_batch int 100
+replay_file opendrive__Town01__seed_2395910830582153215__episode_000000.replay.zlib
+replay_data 6902344
+replay_header {"map_name":"${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town01.bin","scenario_id":"Town01","expert_indices":[],"total_agents":50,"frames":40,"agent_cap":50,"agent_goal_radius_field":12,"default_goal_radius_meters":10.0,"traffic_cap":36,"active_count":50,"obs_dim":1514,"obs_layout":"agent_dim_frame_delta","obs_agents":null,"action_type":"continuous","num_goals":3,"reward_conditioning":true,"obs_slots_partners_n":40,"ego_dim":11,"reward_coef_count":18,"partner_features":11,"lane_features":10,"lane_speed_limit_idx":9,"boundary_features":6,"traffic_features":8,"lane_count":70,"boundary_count":50,"traffic_obs_count":4,"goal_features":3,"scales":{"meters_to_position":0.005,"veh_width_to_position":0.025,"veh_len_to_position":0.05,"goal_to_position":3.0,"road_length_to_position":0.05,"road_width_to_position":0.025,"speed_to_mps":60.0},"road_polyline_count":269,"traffic_static_count":36,"chunks":{"road_points":{"dtype":"float32","shape":[2335,3],"offset":0,"nbytes":28020},"road_lengths":{"dtype":"int32","shape":[269],"offset":28020,"nbytes":1076},"road_types":{"dtype":"int16","shape":[269],"offset":29096,"nbytes":538},"road_ids":{"dtype":"int32","shape":[269],"offset":29636,"nbytes":1076},"traffic_stop_lines":{"dtype":"float32","shape":[36,6],"offset":30712,"nbytes":864},"traffic_types":{"dtype":"int16","shape":[36],"offset":31576,"nbytes":72},"agent_f32":{"dtype":"float32","shape":[40,50,13],"offset":31648,"nbytes":104000},"agent_i32":{"dtype":"int32","shape":[40,50,10],"offset":135648,"nbytes":80000},"metrics_f32":{"dtype":"float32","shape":[40,50,18],"offset":215648,"nbytes":144000},"traffic_i16":{"dtype":"int16","shape":[40,36,3],"offset":359648,"nbytes":8640},"raw_action":{"dtype":"float32","shape":[40,50],"offset":368288,"nbytes":8000},"clipped_action":{"dtype":"float32","shape":[40,50,2],"offset":376288,"nbytes":16000},"value":{"dtype":"float32","shape":[40,50],"offset":392288,"nbytes":8000},"entropy":{"dtype":"float32","shape":[40,50],"offset":400288,"nbytes":8000},"goals_f32":{"dtype":"float32","shape":[40,50,6],"offset":408288,"nbytes":48000},"rewards_f32":{"dtype":"float32","shape":[40,50,13],"offset":456288,"nbytes":104000},"coefs_f32":{"dtype":"float32","shape":[40,50,18],"offset":560288,"nbytes":144000},"obs":{"dtype":"int16","shape":[50,1514,40],"offset":704288,"nbytes":6056000},"obs_scale":{"dtype":"float32","shape":[1514],"offset":6760288,"nbytes":6056},"policy_probs":{"dtype":"float32","shape":[40,50,12],"offset":6766344,"nbytes":96000},"ghost_f32":{"dtype":"float32","shape":[40,50,5],"offset":6862344,"nbytes":40000}}}
+replay_chunk road_points 28020 09b05bf6
+replay_chunk road_lengths 1076 cda2e935
+replay_chunk road_types 538 6775814e
+replay_chunk road_ids 1076 89f8de6e
+replay_chunk traffic_stop_lines 864 1be237cc
+replay_chunk traffic_types 72 10a034f0
+replay_chunk agent_f32 104000 7416a854
+replay_chunk agent_i32 80000 90017b77
+replay_chunk metrics_f32 144000 7e071d63
+replay_chunk traffic_i16 8640 1045bdea
+replay_chunk raw_action 8000 ddf16557
+replay_chunk clipped_action 16000 b62447bd
+replay_chunk value 8000 72e2c035
+replay_chunk entropy 8000 f89953fc
+replay_chunk goals_f32 48000 e043c64e
+replay_chunk rewards_f32 104000 b620b437
+replay_chunk coefs_f32 144000 2ebbe338
+replay_chunk obs 6056000 84a9af5f
+replay_chunk obs_scale 6056 76937619
+replay_chunk policy_probs 96000 1dc961ab
+replay_chunk ghost_f32 40000 e6a94479
+episode step -1 index 1
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.4000000000000p+5
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.a8116c0000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.7ef9dc0000000p-4
+  velocity_progress_sum float 0x1.7661ee0000000p-6
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.fdb22c0000000p-1
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.34c5d40000000p-1
+  avg_distance_per_infraction float 0x1.41cc960000000p+6
+  total_distance_travelled_sum float 0x1.41cc960000000p+6
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.0718a60000000p-6
+  reward_components/lane_center float 0x1.1819f80000000p-11
+  reward_components/comfort float -0x1.7ef9dc0000000p-3
+  reward_components/velocity float 0x1.3fa1fe0000000p-13
+  reward_components/timestep float -0x1.0c91d40000000p-14
+  reward_components/reverse float -0x1.2f5d680000000p-8
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.ee09580000000p-5
+  comfort_score float 0x1.47ae140000000p-5
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.4000000000000p+5
+  seed int 2697707746544725425
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town02.bin
+  scenario_id str Town02
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  has_replay int 1
+  agents_per_batch int 100
+replay_file opendrive__Town02__seed_2697707746544725425__episode_000001.replay.zlib
+replay_data 6885752
+replay_header {"map_name":"${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town02.bin","scenario_id":"Town02","expert_indices":[],"total_agents":50,"frames":40,"agent_cap":50,"agent_goal_radius_field":12,"default_goal_radius_meters":10.0,"traffic_cap":24,"active_count":50,"obs_dim":1514,"obs_layout":"agent_dim_frame_delta","obs_agents":null,"action_type":"continuous","num_goals":3,"reward_conditioning":true,"obs_slots_partners_n":40,"ego_dim":11,"reward_coef_count":18,"partner_features":11,"lane_features":10,"lane_speed_limit_idx":9,"boundary_features":6,"traffic_features":8,"lane_count":70,"boundary_count":50,"traffic_obs_count":4,"goal_features":3,"scales":{"meters_to_position":0.005,"veh_width_to_position":0.025,"veh_len_to_position":0.05,"goal_to_position":3.0,"road_length_to_position":0.05,"road_width_to_position":0.025,"speed_to_mps":60.0},"road_polyline_count":188,"traffic_static_count":24,"chunks":{"road_points":{"dtype":"float32","shape":[1286,3],"offset":0,"nbytes":15432},"road_lengths":{"dtype":"int32","shape":[188],"offset":15432,"nbytes":752},"road_types":{"dtype":"int16","shape":[188],"offset":16184,"nbytes":376},"road_ids":{"dtype":"int32","shape":[188],"offset":16560,"nbytes":752},"traffic_stop_lines":{"dtype":"float32","shape":[24,6],"offset":17312,"nbytes":576},"traffic_types":{"dtype":"int16","shape":[24],"offset":17888,"nbytes":48},"agent_f32":{"dtype":"float32","shape":[40,50,13],"offset":17936,"nbytes":104000},"agent_i32":{"dtype":"int32","shape":[40,50,10],"offset":121936,"nbytes":80000},"metrics_f32":{"dtype":"float32","shape":[40,50,18],"offset":201936,"nbytes":144000},"traffic_i16":{"dtype":"int16","shape":[40,24,3],"offset":345936,"nbytes":5760},"raw_action":{"dtype":"float32","shape":[40,50],"offset":351696,"nbytes":8000},"clipped_action":{"dtype":"float32","shape":[40,50,2],"offset":359696,"nbytes":16000},"value":{"dtype":"float32","shape":[40,50],"offset":375696,"nbytes":8000},"entropy":{"dtype":"float32","shape":[40,50],"offset":383696,"nbytes":8000},"goals_f32":{"dtype":"float32","shape":[40,50,6],"offset":391696,"nbytes":48000},"rewards_f32":{"dtype":"float32","shape":[40,50,13],"offset":439696,"nbytes":104000},"coefs_f32":{"dtype":"float32","shape":[40,50,18],"offset":543696,"nbytes":144000},"obs":{"dtype":"int16","shape":[50,1514,40],"offset":687696,"nbytes":6056000},"obs_scale":{"dtype":"float32","shape":[1514],"offset":6743696,"nbytes":6056},"policy_probs":{"dtype":"float32","shape":[40,50,12],"offset":6749752,"nbytes":96000},"ghost_f32":{"dtype":"float32","shape":[40,50,5],"offset":6845752,"nbytes":40000}}}
+replay_chunk road_points 15432 adb79d82
+replay_chunk road_lengths 752 686c24f3
+replay_chunk road_types 376 bc08674c
+replay_chunk road_ids 752 befc5743
+replay_chunk traffic_stop_lines 576 50bd8f0f
+replay_chunk traffic_types 48 7ea47191
+replay_chunk agent_f32 104000 5c12fcf4
+replay_chunk agent_i32 80000 2489634c
+replay_chunk metrics_f32 144000 a701b28f
+replay_chunk traffic_i16 5760 a5bbc84c
+replay_chunk raw_action 8000 07e6ec88
+replay_chunk clipped_action 16000 3fcbe9cc
+replay_chunk value 8000 bd3282d6
+replay_chunk entropy 8000 312e3d60
+replay_chunk goals_f32 48000 e912f945
+replay_chunk rewards_f32 104000 39b71762
+replay_chunk coefs_f32 144000 2ebbe338
+replay_chunk obs 6056000 bb438c8b
+replay_chunk obs_scale 6056 5530af48
+replay_chunk policy_probs 96000 1dc961ab
+replay_chunk ghost_f32 40000 e6a94479
+end

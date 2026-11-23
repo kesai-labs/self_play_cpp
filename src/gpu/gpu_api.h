@@ -33,7 +33,10 @@ typedef struct CUstream_st *spc_stream_t;  // the same type as cudaStream_t
 // [0, slot_count]; count_column -1 means every slot is valid (ego and context blocks, which are encoded as one
 // slot).
 typedef struct SpcObsBlock {
-    const uint16_t *rows;      // f16 [physical rows][row_stride]
+    const uint16_t *rows;      // f16 [physical rows][row_stride] (rollouts: the f16 transport)
+    // f32 [physical rows][row_stride], read instead of rows when not NULL: the evaluation feeds float32 rows, as the
+    // reference's eval does, and each value is then rounded to bf16 once (from f16 it is the f16 value's bf16)
+    const float *rows_f32;
     const int32_t *row_index;  // [batch rows] or NULL
     int64_t row_stride;        // values per physical row
     int32_t column_offset;     // column of slot 0, feature 0
@@ -64,7 +67,8 @@ typedef struct SpcSlotInput {
     int32_t feature_pad;     // the tile width the input was prepared with; must equal the encoder's feature_pad
 } SpcSlotInput;
 
-// Decodes the block of every batch row: bf16(feature f of slot s) with the traffic-control columns expanded to
+// Decodes the block of every batch row (from obs->rows_f32 when set, else from obs->rows): bf16(feature f of slot s)
+// with the traffic-control columns expanded to
 // one-hot features, in the two orders of SpcSlotInput (x_by_row_out may be NULL), and counts_out[b] = the row's
 // valid-slot count. counts_out is required exactly when obs->count_column >= 0. feature_pad is 16 or 32.
 // x_by_block_out holds spc_slot_input_block_rows(row_count) * slot_count * feature_pad values.
@@ -442,6 +446,59 @@ int spc_count_at_least(spc_stream_t stream, const float *sorted_descending, int6
 // key_scratch: u64 [n]. permutation_out must not alias index.
 int spc_random_permutation(spc_stream_t stream, const int32_t *index, int64_t n, uint64_t seed,
                            uint64_t permutation_number, uint64_t *key_scratch, int32_t *permutation_out);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Evaluation actions: the continuous action the reference's evaluation gives a discrete policy
+// (PufferDrive opengigaflow/pytorch.py sample_logits with action_selection "mean" or "mode", env_continuous, as
+// rl.py _run_eval_rollout calls it under bf16 autocast; ocean/torch.py discrete_probs_to_continuous_mean and
+// action_table). Bit for bit as PyTorch 2.12 computes it on the GPU (tests/gpu/test_eval_actions.cpp):
+//   probabilities  softmax of the row's logits in float32, by the arithmetic of PyTorch's warp softmax for 12
+//                  classes: the maximum, expf(logit - maximum), their sum added in the butterfly order of a warp of
+//                  16 lanes (the classes beyond 12 add zero), each exponential divided by the sum
+//   mean           physical = bf16(bf16(probabilities) . bf16(physical table)), the dot product of all 12 classes
+//                  in one bf16 tensor-core instruction with float32 accumulation (m16n8k16, the classes zero-padded
+//                  to 16), as the reference's bf16 cuBLAS product computes it: a tensor core adds its 16 products
+//                  in a way a sequence of float32 additions does not reproduce; then longitudinal =
+//                  bf16(physical_long * (1 / long scale)), the negative or the positive scale by the sign,
+//                  lateral = bf16(physical_lat * (1 / lateral scale)) (PyTorch divides by a scalar as a product with
+//                  its float32 reciprocal), both clamped to [-1, 1]
+//   mode           the normalised table's row of the most probable class, the first of equal ones (torch.argmax)
+// The reference then widens the bf16 values to float32, as the output here holds them.
+#define SPC_EVAL_ACTION_CLASSES 12
+enum { SPC_EVAL_ACTION_MEAN = 0, SPC_EVAL_ACTION_MODE = 1 };
+typedef struct SpcEvalActionTable {
+    float physical[SPC_EVAL_ACTION_CLASSES][2];    // class k: (longitudinal, lateral) jerk in m/s^3
+    float normalized[SPC_EVAL_ACTION_CLASSES][2];  // class k: the policy's action table, each in [-1, 1]
+    float long_negative_scale;                     // -JERK_LONG[0]: divides a negative longitudinal mean
+    float long_positive_scale;                     // JERK_LONG[last]: divides any other longitudinal mean
+    float lateral_scale;                           // JERK_LAT[last]
+} SpcEvalActionTable;
+// logits: f32 [rows][SPC_EVAL_ACTION_CLASSES]; actions_out: f32 [rows][2]. selection: SPC_EVAL_ACTION_MEAN or
+// SPC_EVAL_ACTION_MODE.
+int spc_eval_select_actions(spc_stream_t stream, const float *logits, int32_t rows, int32_t selection,
+                            SpcEvalActionTable table, float *actions_out);
+
+// The rest of what the reference's replay capture records per step (eval_replay.py capture_frame, outside the
+// autocast): the softmax probabilities (rounded to bf16 when round_probs_to_bf16: a bf16 head's softmax returns bf16),
+// the entropy of the distribution, and the most probable class (the first of equal ones) as a float. The
+// probabilities are spc_eval_select_actions' bit for bit; the entropy is -sum(p * (logit - logsumexp)) in float32
+// (the reference computes the same terms, its sum order may differ in the last bit: a displayed value).
+// logits: f32 [rows][SPC_EVAL_ACTION_CLASSES]; probs_out [rows][classes], entropy_out [rows], class_out [rows].
+int spc_eval_policy_outputs(spc_stream_t stream, const float *logits, int32_t rows, int32_t round_probs_to_bf16,
+                            float *probs_out, float *entropy_out, float *class_out);
+// The "pool winners" of the replay pages (ocean/torch.py pool_slot_counts): a slot encoder run in float32 on every
+// slot of a row, valid or not, and per slot the number of the encoder's D features whose maximum over the slots it
+// holds (the first of equal ones). Three steps around two float32 products (gpu/linear.hpp linear_forward_f32):
+//   spc_eval_slot_features_f32  x [rows][slot_count][feature_count]: the block's features as float32 (from
+//                               obs->rows_f32; traffic-control indices expanded to one-hot)
+//   spc_eval_norm_relu_f32      in place on [n][width]: LayerNorm (beta given) or RMSNorm (beta NULL) with eps 1e-5,
+//                               times gamma (plus beta), then ReLU
+//   spc_eval_pool_winner_counts encoded [rows][slot_count][width] -> counts_out int16 [rows][slot_count]
+int spc_eval_slot_features_f32(spc_stream_t stream, const SpcObsBlock *obs, int32_t rows, float *x_out);
+int spc_eval_norm_relu_f32(spc_stream_t stream, float *values, int64_t n, int32_t width, const float *gamma,
+                           const float *beta);
+int spc_eval_pool_winner_counts(spc_stream_t stream, const float *encoded, int32_t rows, int32_t slot_count,
+                                int32_t width, int16_t *counts_out);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Tensor-core peak: the denominator of the MFU metrics. The same spin kernel as the reference's

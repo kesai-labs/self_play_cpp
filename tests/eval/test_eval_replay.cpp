@@ -1,0 +1,254 @@
+// The replay pages of failed episodes (src/eval/eval_replay.hpp, the re-run mode and capture of
+// src/env/eval_worker.hpp) against the reference (tests/golden/eval/, tools/export_eval_goldens.py replay):
+//   - a failure re-run of two episodes of the selfplay_small trace, by map and episode seed with one scenario of
+//     max_agents_per_env agents per worker, with replay capture and the golden's scripted policy outputs: the episode
+//     summaries equal the reference's, and every replay is the reference's (its JSON header, every chunk's bytes);
+//   - the page around a payload is the reference's page byte for byte (the viewer's template from viz.py);
+//   - the gallery index over three pages with failure metrics is the reference's byte for byte.
+#include "base/float_formats.hpp"
+#include "env/eval_pool.hpp"
+#include "eval/eval_replay.hpp"
+#include "tests/env/crc32.hpp"
+#include "tests/env/eval_trace_golden.hpp"
+#include "tests/harness/test_harness.hpp"
+
+#include <bit>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <print>
+#include <sstream>
+#include <zlib.h>
+
+namespace {
+
+using namespace spc;
+
+std::string read_file(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    SPC_CHECK(file.good(), "cannot open {}", path);
+    std::ostringstream text;
+    text << file.rdbuf();
+    return text.str();
+}
+
+struct ReplayGolden {
+    int worker_count = 0, total_steps = 0;
+    uint64_t train_seed = 0, vec_seed = 0;
+    std::vector<std::pair<int, uint64_t>> pairs;
+    struct Episode {
+        std::vector<golden::EvalTraceField> fields;
+        std::string replay_file;
+        size_t data_bytes = 0;  // after the header and its padding
+        std::string header;
+        std::vector<std::tuple<std::string, size_t, uint32_t>> chunks;  // name, bytes, CRC32
+    };
+    std::vector<Episode> episodes;
+};
+
+ReplayGolden load_replay_golden() {
+    ReplayGolden golden_case;
+    std::ifstream file(golden::eval_golden_path("replay_rerun.txt"));
+    SPC_CHECK(file.good(), "regenerate tests/golden/eval/replay_rerun.txt with tools/export_eval_goldens.py replay");
+    std::string line;
+    ReplayGolden::Episode *episode = nullptr;
+    while (std::getline(file, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream tokens(line);
+        std::string tag;
+        tokens >> tag;
+        if (line.starts_with("  ")) {
+            golden::EvalTraceField field;
+            tokens.clear();
+            tokens.str(line);
+            tokens >> field.key >> field.type >> field.value;
+            field.value = golden::eval_portable_text(field.value);
+            episode->fields.push_back(field);
+        } else if (tag == "workers") {
+            tokens >> golden_case.worker_count;
+        } else if (tag == "total_steps") {
+            tokens >> golden_case.total_steps;
+        } else if (tag == "train_seed") {
+            tokens >> golden_case.train_seed;
+        } else if (tag == "vec_seed") {
+            tokens >> golden_case.vec_seed;
+        } else if (tag == "pair") {
+            std::pair<int, uint64_t> pair;
+            tokens >> pair.first >> pair.second;
+            golden_case.pairs.push_back(pair);
+        } else if (tag == "episode") {
+            golden_case.episodes.emplace_back();
+            episode = &golden_case.episodes.back();
+        } else if (tag == "replay_file") {
+            tokens >> episode->replay_file;
+        } else if (tag == "replay_data") {
+            tokens >> episode->data_bytes;
+        } else if (tag == "replay_header") {
+            episode->header = line.substr(std::string("replay_header ").size());
+        } else if (tag == "replay_chunk") {
+            std::string name, crc;
+            size_t bytes = 0;
+            tokens >> name >> bytes >> crc;
+            episode->chunks.emplace_back(name, bytes, golden::parse_integer<uint32_t>(crc, 16));
+        }
+    }
+    return golden_case;
+}
+
+// export_eval_goldens.py replay_policy_values: class, value, entropy of (step, batch row)
+std::tuple<float, float, float> replay_policy_values(uint64_t step, uint64_t row) {
+    const uint64_t bits = golden::splitmix64((step << 20) ^ row ^ 0x5EEDu);
+    return {static_cast<float>((bits >> 32) % 12), static_cast<float>(static_cast<double>((bits >> 11) & 0xFFFF) / 65536.0 - 0.5),
+            static_cast<float>(static_cast<double>((bits >> 40) & 0xFFF) / 1024.0)};
+}
+
+// The header with the map's path cut to its file name: the reference wrote its checkout's absolute path.
+std::string normalized_header(std::string header) {
+    const size_t start = header.find("\"map_name\":\"") + 12;
+    const size_t end = header.find('"', start);
+    const size_t slash = header.rfind('/', end);
+    if (slash != std::string::npos && slash > start) header.erase(start, slash + 1 - start);
+    return header;
+}
+
+std::vector<uint8_t> inflate(std::span<const uint8_t> compressed, size_t expected_bytes) {
+    std::vector<uint8_t> raw(expected_bytes + 16);
+    uLongf length = raw.size();
+    SPC_CHECK(uncompress(raw.data(), &length, compressed.data(), compressed.size()) == Z_OK, "inflate failed");
+    raw.resize(length);
+    return raw;
+}
+
+}  // namespace
+
+TEST_CASE(failure_rerun_replays_are_the_references) {
+    const ReplayGolden golden_case = load_replay_golden();
+    const golden::EvalTraceCase trace = golden::load_eval_trace_case("selfplay_small");
+    golden::use_eval_resources();
+    SimEnvConfig env_config = trace.env_config;
+    env_config.num_agents = env_config.max_agents_per_env;  // rl.py _render_eval_failures with capture_observations
+    // evaluation_utils._plan_failure_replay_workers: the pairs split over the workers, contiguous
+    REQUIRE(golden_case.pairs.size() == 2 && golden_case.worker_count == 2);
+    std::vector<EvalWindow> windows;
+    for (const auto &[map_index, seed] : golden_case.pairs) {
+        EvalWindow window = eval_window(0, 1);
+        window.map_indices = {map_index};
+        window.episode_seeds = {seed};
+        windows.push_back(window);
+    }
+    EvalPool *pool = eval_pool_create(env_config, {.windows = windows,
+                                                   .max_scenarios_per_batch = std::nullopt,
+                                                   .seed = golden_case.vec_seed,
+                                                   .workers_per_batch = 2,
+                                                   .pin_workers = false,
+                                                   .capture_replay = true});
+    const int rows = eval_pool_batch_agent_count(pool);
+    const size_t row_floats = static_cast<size_t>(eval_pool_observation_layout(pool).row_float_count);
+    eval_pool_reset(pool, golden_case.train_seed);
+    std::vector<uint16_t> observations;     // [step][row][row_floats] float16, as capture_frame keeps them
+    std::vector<float> actions(static_cast<size_t>(rows) * 2), all_actions;
+    std::vector<EvalEpisode> episodes;
+    EvalBatch batch = eval_pool_recv(pool, 0);
+    int step = 0;
+    for (; step < golden_case.total_steps && episodes.size() < golden_case.pairs.size(); ++step) {
+        for (size_t value = 0; value < static_cast<size_t>(rows) * row_floats; ++value) {
+            observations.push_back(f32_to_f16_bits(batch.observations[value]));
+        }
+        // export_eval_goldens.py: trace_actions(zlib.crc32(b"replay"), step, 0, rows)
+        const uint64_t action_seed = golden::crc32_zlib("replay", 6);
+        for (int row = 0; row < rows; ++row) {
+            for (int component = 0; component < 2; ++component) {
+                actions[static_cast<size_t>(row) * 2 + component] =
+                    golden::trace_action(action_seed, static_cast<uint64_t>(step), static_cast<uint64_t>(row), component);
+            }
+        }
+        all_actions.insert(all_actions.end(), actions.begin(), actions.end());
+        eval_pool_send(pool, 0, actions.data());
+        batch = eval_pool_recv(pool, 0);
+        episodes.insert(episodes.end(), batch.episodes.begin(), batch.episodes.end());
+    }
+    REQUIRE(episodes.size() == golden_case.episodes.size());
+    for (size_t episode_idx = 0; episode_idx < episodes.size(); ++episode_idx) {
+        const EvalEpisode &episode = episodes[episode_idx];
+        const ReplayGolden::Episode &expected = golden_case.episodes[episode_idx];
+        REQUIRE(episode.replay != nullptr);
+        const EvalReplayCapture &capture = *episode.replay;
+        // the summary: my_log's values bit for bit, then the reference's own keys
+        for (int key = 0; key < episode.values.count; ++key) {
+            REQUIRE(static_cast<size_t>(key) < expected.fields.size());
+            CHECK_EQ(expected.fields[static_cast<size_t>(key)].key, std::string(sim_log_key_name(key)));
+            CHECK_EQ(std::bit_cast<uint64_t>(static_cast<double>(episode.values.values[key])),
+                     std::bit_cast<uint64_t>(golden::parse_hex_double(expected.fields[static_cast<size_t>(key)].value)));
+        }
+        // the policy's frames for the scenario's agents (its worker's rows from the scenario's offset on)
+        const int worker = static_cast<int>(episode_idx);  // one scenario per worker, in worker order
+        const int first_row = worker * env_config.num_agents + capture.active_agent_offset;
+        EvalReplayPolicy policy;
+        policy.frame_count = capture.frame_count;
+        policy.agent_count = static_cast<int>(capture.scenario.active_agent_indices.size());
+        policy.class_count = 12;
+        policy.obs_dim = static_cast<int>(row_floats);
+        for (int frame = 0; frame < policy.frame_count; ++frame) {
+            for (int agent = 0; agent < policy.agent_count; ++agent) {
+                const size_t row = static_cast<size_t>(first_row + agent);
+                const auto [action_class, value, entropy] = replay_policy_values(frame, row);
+                policy.raw_action.push_back(action_class);
+                policy.value.push_back(value);
+                policy.entropy.push_back(entropy);
+                for (int component = 0; component < 2; ++component) {
+                    policy.clipped_action.push_back(all_actions[(static_cast<size_t>(frame) * rows + row) * 2 + component]);
+                }
+                for (int k = 0; k < 12; ++k) policy.policy_probs.push_back(1.0f / 12.0f);  // softmax of zero logits
+                const uint16_t *obs = observations.data() + (static_cast<size_t>(frame) * rows + row) * row_floats;
+                policy.observations.insert(policy.observations.end(), obs, obs + row_floats);
+            }
+        }
+        const std::vector<uint8_t> raw = eval_replay_raw(capture, policy, env_config);
+        const std::vector<uint8_t> compressed = eval_replay_compressed(capture, policy, env_config);
+        CHECK(inflate(compressed, raw.size()) == raw);
+        uint32_t header_length = 0;
+        std::memcpy(&header_length, raw.data(), 4);
+        const std::string header(reinterpret_cast<const char *>(raw.data() + 4), header_length);
+        CHECK_EQ(normalized_header(header), normalized_header(expected.header));
+        size_t data_start = 4 + header_length;
+        data_start += (4 - data_start % 4) % 4;
+        CHECK_EQ(raw.size() - data_start, expected.data_bytes);
+        size_t offset = 0;
+        for (const auto &[name, bytes, crc] : expected.chunks) {
+            const uint32_t actual = golden::crc32_zlib(raw.data() + data_start + offset, bytes);
+            CHECK_EQ(actual, crc);
+            if (actual != crc) std::print(stderr, "  episode {}: chunk {} differs\n", episode_idx, name);
+            offset += bytes + (4 - bytes % 4) % 4;
+        }
+        CHECK_EQ(eval_replay_stem(*capture.scenario.map_name, episode.seed, static_cast<int>(episode_idx)) + ".replay.zlib",
+                 expected.replay_file);
+    }
+    eval_pool_destroy(pool);
+}
+
+TEST_CASE(the_page_is_the_references) {
+    const std::string path = std::string(SPC_TEST_OUTPUT_DIR) + "/replay_page_tiny.html";
+    std::filesystem::create_directories(SPC_TEST_OUTPUT_DIR);
+    const uint8_t payload[] = {1, 2, 3, 4};
+    REQUIRE(eval_write_replay_page(path, payload).has_value());
+    CHECK(read_file(path) == read_file(golden::eval_golden_path("replay_page_tiny.html")));
+}
+
+TEST_CASE(the_gallery_index_is_the_references) {
+    const std::string folder = std::string(SPC_TEST_OUTPUT_DIR) + "/replay_gallery";
+    std::filesystem::create_directories(folder);
+    std::vector<EvalGalleryPage> pages = {
+        {"opendrive__Town03__seed_9__episode_000002.html",
+         {{"red_light_violation_rate", 0.1}, {"collision_rate", 0.02}, {"at_fault_collision_rate", 0.02}}},
+        {"opendrive__Town01__seed_7__episode_000000.html",
+         {{"collision_rate", 0.02}, {"offroad_rate", 0.0}, {"score", 0.5}}},
+        {"opendrive__Town02__seed_8__episode_000001.html", {{"offroad_rate", 0.04}, {"at_fault_collision_rate", 0.0}}},
+    };
+    REQUIRE(eval_write_gallery_index(folder, pages).has_value());
+    CHECK(read_file(folder + "/index.html") == read_file(golden::eval_golden_path("replay_gallery/index.html")));
+}
+
+TEST_CASE(page_names_are_the_references) {
+    CHECK_EQ(eval_replay_stem("/a/b/opendrive__Town01.bin", 17, 3), std::string("opendrive__Town01__seed_17__episode_000003"));
+    CHECK_EQ(eval_replay_stem("x.y.bin", 1, 123456), std::string("x.y__seed_1__episode_123456"));
+}

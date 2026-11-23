@@ -255,6 +255,11 @@ void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspa
 // leaves the logits and values in the workspace. A shared network runs its backbone once and both heads on it.
 void policy_forward_inference(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,
                               const uint16_t *observation_rows, const int32_t *row_index, int row_count);
+// The same on float32 observation rows (device, [rows][row_float_count]), as the reference's evaluation feeds its
+// policy: every value is rounded to bf16 once, where the f16 path rounds the f16 value (the rollouts' transport).
+// For values that f16 represents exactly both give the same bits.
+void policy_forward_inference_f32(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,
+                                  const float *observation_rows, const int32_t *row_index, int row_count);
 
 // ---- training: one network at a time, activations kept for the backward pass
 

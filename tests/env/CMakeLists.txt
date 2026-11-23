@@ -28,3 +28,6 @@ spc_add_env_test(test_env_trace_parity_maps128 LABELS parity slow TIMEOUT 900)
 
 # Throughput measurement on the default config (not a test): see env_throughput.cpp.
 spc_add_executable(env_throughput SOURCES env_throughput.cpp LIBS spc_env)
+# The eval workers (eval_worker.hpp, eval_pool.hpp) against the reference's eval loop: tests/golden/eval/, written by
+# tools/export_eval_goldens.py.
+spc_add_env_test(test_eval_trace_parity LABELS cpu parity TIMEOUT 900)

@@ -12,6 +12,11 @@
   table runs the stages one by one; the `inference of ... rows` line below it is the real, overlapped inference
   pass.
 
+- `spc_eval` (`eval_main.cpp`): the self-play evaluation of a trained run, without Python:
+  `spc_eval <benchmark> load_model_path=<run>/final_model.safetensors [section.key=value]...`, run from `eval/` (or
+  with `runtime.resource_root`). One MPI rank per GPU (`srun --mpi=pmix`), each a shard of the benchmark as the
+  reference's `parallel_eval.py` plans it; with `eval.render_filter` each rank then writes the replay pages of its
+  shard's failed episodes; rank 0 writes the results into the run. `src/eval/README.md`.
 - `spc_wandb` (`wandb_main.cpp`): uploads a run folder to a Weights & Biases server: `spc_wandb check`,
   `spc_wandb upload <run folder>`, `spc_wandb follow <run folder>`, `spc_wandb config <run folder>`. The trainer
   starts `spc_wandb follow` itself when `wandb=true` (it looks for the program next to `spc_train`, or at

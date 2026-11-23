@@ -28,8 +28,9 @@ constexpr int THREADS = 256;
 // One thread decodes one 16-byte piece: 8 consecutive (padded) features of one slot of one row, and stores it in
 // both orders. A piece index counts row-major over [row][slot][piece of the slot], over the rows rounded up to
 // whole forward blocks (the rows past row_count are zero in x_by_block); piece_shift is log2 of the pieces per slot.
-__global__ void prepare_x_kernel(SpcObsBlock obs, int row_count, int piece_shift, uint16_t *__restrict__ x_by_block,
-                                 uint16_t *__restrict__ x_by_row) {
+template <class Value>
+__global__ void prepare_x_kernel(SpcObsBlock obs, const Value *__restrict__ rows, int row_count, int piece_shift,
+                                 uint16_t *__restrict__ x_by_block, uint16_t *__restrict__ x_by_row) {
     const uint32_t piece = blockIdx.x * (uint32_t) THREADS + threadIdx.x;
     const uint32_t flat_slot = piece >> piece_shift;
     const uint32_t q = piece - (flat_slot << piece_shift);
@@ -40,7 +41,7 @@ __global__ void prepare_x_kernel(SpcObsBlock obs, int row_count, int piece_shift
     const uint32_t slot = flat_slot - b * slot_count;
     uint4 values = make_uint4(0u, 0u, 0u, 0u);
     if (b < (uint32_t) row_count) {
-        const uint16_t *row = obs_row(obs, b);
+        const Value *row = obs_row(obs, rows, b);
         uint32_t words[4];
         #pragma unroll
         for (int t = 0; t < 4; t++) {
@@ -57,9 +58,24 @@ __global__ void prepare_x_kernel(SpcObsBlock obs, int row_count, int piece_shift
     *(uint4 *) (x_by_block + ((block_slot_row << piece_shift) + q) * 8) = values;
 }
 
-__global__ void prepare_counts_kernel(SpcObsBlock obs, int row_count, int32_t *__restrict__ counts_out) {
+template <class Value>
+__global__ void prepare_counts_kernel(SpcObsBlock obs, const Value *__restrict__ rows, int row_count,
+                                      int32_t *__restrict__ counts_out) {
     const int b = blockIdx.x * THREADS + threadIdx.x;
-    if (b < row_count) counts_out[b] = obs_valid_count(obs, obs_row(obs, b));
+    if (b < row_count) counts_out[b] = obs_valid_count(obs, obs_row(obs, rows, b));
+}
+
+template <class Value>
+cudaError_t launch_prepare(cudaStream_t stream, const SpcObsBlock &obs, const Value *rows, int32_t row_count,
+                           int piece_shift, unsigned x_grid, uint16_t *x_by_block_out, uint16_t *x_by_row_out,
+                           int32_t *counts_out) {
+    prepare_x_kernel<Value><<<x_grid, THREADS, 0, stream>>>(obs, rows, row_count, piece_shift, x_by_block_out,
+                                                            x_by_row_out);
+    cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess || counts_out == nullptr) return error;
+    const unsigned counts_grid = (unsigned) ((row_count + THREADS - 1) / THREADS);
+    prepare_counts_kernel<Value><<<counts_grid, THREADS, 0, stream>>>(obs, rows, row_count, counts_out);
+    return cudaGetLastError();
 }
 
 }  // namespace prep
@@ -1127,13 +1143,13 @@ extern "C" int spc_slot_encoder_prepare_input(spc_stream_t stream, const SpcObsB
     const int64_t pieces = (spc_slot_input_block_rows(row_count) * obs->slot_count) << piece_shift;
     if (pieces > INT32_MAX) return cudaErrorInvalidValue;  // the kernel indexes pieces with 32 bits
     const unsigned x_grid = (unsigned) ((pieces + prep::THREADS - 1) / prep::THREADS);
-    prep::prepare_x_kernel<<<x_grid, prep::THREADS, 0, stream>>>(*obs, row_count, piece_shift, x_by_block_out,
-                                                                 x_by_row_out);
-    cudaError_t error = cudaGetLastError();
-    if (error != cudaSuccess || counts_out == nullptr) return error;
-    const unsigned counts_grid = (unsigned) ((row_count + prep::THREADS - 1) / prep::THREADS);
-    prep::prepare_counts_kernel<<<counts_grid, prep::THREADS, 0, stream>>>(*obs, row_count, counts_out);
-    return cudaGetLastError();
+    if (obs->rows_f32 != nullptr) {
+        return prep::launch_prepare(stream, *obs, obs->rows_f32, row_count, piece_shift, x_grid, x_by_block_out,
+                                    x_by_row_out, counts_out);
+    }
+    if (obs->rows == nullptr) return cudaErrorInvalidValue;
+    return prep::launch_prepare(stream, *obs, obs->rows, row_count, piece_shift, x_grid, x_by_block_out, x_by_row_out,
+                                counts_out);
 }
 
 extern "C" int spc_slot_encoder_forward_with_mask(spc_stream_t stream, const SpcSlotEncoderWeights *weights,

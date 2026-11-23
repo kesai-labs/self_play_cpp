@@ -55,35 +55,41 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;" ::"n"(N));
 }
 
-// ---- f16 observations (read once per batch, by the kernels that prepare the encoder inputs)
+// ---- observations (read once per batch, by the kernels that prepare the encoder inputs): f16 rows (rollouts) or
+// f32 rows (the evaluation); Value is the row element type, uint16_t for f16 bits or float
 
 __device__ __forceinline__ float f16_bits_to_f32(uint16_t bits) { return __half2float(__ushort_as_half(bits)); }
+__device__ __forceinline__ float obs_value_to_f32(uint16_t f16_bits) { return f16_bits_to_f32(f16_bits); }
+__device__ __forceinline__ float obs_value_to_f32(float value) { return value; }
 
-// First value of the physical observation row behind logical batch row batch_row.
-__device__ __forceinline__ const uint16_t *obs_row(const SpcObsBlock &obs, int64_t batch_row) {
+// First value of the physical observation row behind logical batch row batch_row; rows is obs.rows or obs.rows_f32.
+template <class Value>
+__device__ __forceinline__ const Value *obs_row(const SpcObsBlock &obs, const Value *rows, int64_t batch_row) {
     int64_t physical_row = obs.row_index ? (int64_t) obs.row_index[batch_row] : batch_row;
-    return obs.rows + physical_row * obs.row_stride;
+    return rows + physical_row * obs.row_stride;
 }
 
 // Number of valid slots of this block in the observation row, in [0, slot_count]: the row's count column, clamped
 // like the reference's count_observations[:, i].long().clamp_(0, capacity); every slot without a count column.
-__device__ __forceinline__ int obs_valid_count(const SpcObsBlock &obs, const uint16_t *row) {
+template <class Value>
+__device__ __forceinline__ int obs_valid_count(const SpcObsBlock &obs, const Value *row) {
     if (obs.count_column < 0) return obs.slot_count;
-    int count = (int) f16_bits_to_f32(row[obs.count_column]);
+    int count = (int) obs_value_to_f32(row[obs.count_column]);
     return min(max(count, 0), obs.slot_count);
 }
 
 // Feature `feature` of slot `slot`, after the one-hot expansion of traffic-control type and state.
-__device__ __forceinline__ float obs_feature(const SpcObsBlock &obs, const uint16_t *row, int slot, int feature) {
-    const uint16_t *slot_values = row + obs.column_offset + slot * obs.raw_feature_count;
+template <class Value>
+__device__ __forceinline__ float obs_feature(const SpcObsBlock &obs, const Value *row, int slot, int feature) {
+    const Value *slot_values = row + obs.column_offset + slot * obs.raw_feature_count;
     int continuous_count = obs.one_hot_type_count > 0 ? obs.raw_feature_count - 2 : obs.raw_feature_count;
-    if (feature < continuous_count) return f16_bits_to_f32(slot_values[feature]);
+    if (feature < continuous_count) return obs_value_to_f32(slot_values[feature]);
     int one_hot_index = feature - continuous_count;
     if (one_hot_index < obs.one_hot_type_count) {
-        return (int) f16_bits_to_f32(slot_values[continuous_count]) == one_hot_index ? 1.0f : 0.0f;
+        return (int) obs_value_to_f32(slot_values[continuous_count]) == one_hot_index ? 1.0f : 0.0f;
     }
     one_hot_index -= obs.one_hot_type_count;
-    return (int) f16_bits_to_f32(slot_values[continuous_count + 1]) == one_hot_index ? 1.0f : 0.0f;
+    return (int) obs_value_to_f32(slot_values[continuous_count + 1]) == one_hot_index ? 1.0f : 0.0f;
 }
 
 // ---- prepared encoder inputs (SpcSlotInput)

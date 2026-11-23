@@ -150,6 +150,7 @@ ProblemData make_problem(const Problem &problem) {
 
     data.obs_block = SpcObsBlock{
         .rows = nullptr,
+        .rows_f32 = nullptr,
         .row_index = nullptr,
         .row_stride = data.row_stride,
         .column_offset = COLUMNS_BEFORE_BLOCK,
@@ -782,5 +783,84 @@ TEST_CASE(invalid_shapes_are_rejected_before_launch) {
     CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x + 1, nullptr, nullptr) != 0);
     CHECK(!gpu::slot_encoder_shape_supported(256, 17));
     CHECK(gpu::slot_encoder_shape_supported(128, 27));
+    gpu::device_close(device);
+}
+
+// float32 observation rows (the evaluation's input, SpcObsBlock::rows_f32): every value is rounded to bf16 once,
+// straight from float32, as the reference's encoders round their float32 input. Values f16 cannot hold (tiny,
+// huge, more than 11 significant bits) decode to bf16(value); counts and one-hot indices are truncated as there;
+// and rows whose values f16 represents exactly decode to the same bytes as the f16 rows.
+TEST_CASE(float32_rows_decode_each_value_to_bf16_once) {
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    constexpr int slots = 3, raw = 6, before = 2, rows = 70;  // one-hot block: 4 continuous + type + state
+    constexpr int features = raw - 2 + ONE_HOT_TYPE_COUNT + ONE_HOT_STATE_COUNT, feature_pad = 16;
+    constexpr int count_column = before + slots * raw, row_stride = count_column + 2;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    std::vector<float> rows_f32((size_t) rows * row_stride);
+    std::vector<uint16_t> rows_f16(rows_f32.size());
+    const float special[] = {1.0e-7f, -3.0e-6f, 70000.0f, -1.0e9f, 1.00390625f, 0.33333334f, 5.9604645e-8f};
+    for (int row = 0; row < rows; ++row) {
+        float *values = &rows_f32[(size_t) row * row_stride];
+        for (int column = 0; column < row_stride; ++column) {
+            const float value = uniform(rng);
+            values[column] = row < rows / 2 ? f16_bits_to_f32(f32_to_f16_bits(value))
+                                            : value * std::ldexp(1.0f, (int) (rng() % 20) - 10);
+        }
+        if (row >= rows / 2 && row % 5 == 1) values[before + 1] = special[(row / 5) % std::size(special)];
+        for (int slot = 0; slot < slots; ++slot) {
+            values[before + slot * raw + raw - 2] = (float) (rng() % ONE_HOT_TYPE_COUNT) + (row % 3 == 0 ? 0.75f : 0.0f);
+            values[before + slot * raw + raw - 1] = (float) (rng() % ONE_HOT_STATE_COUNT);
+        }
+        values[count_column] = row % 4 == 0 ? 2.9f : row % 4 == 1 ? -0.5f : (float) (rng() % (slots + 3));
+        for (int column = 0; column < row_stride; ++column) {
+            rows_f16[(size_t) row * row_stride + column] = f32_to_f16_bits(values[column]);
+        }
+    }
+    float *device_f32 = gpu::device_alloc<float>(device, rows_f32.size(), "rows_f32");
+    uint16_t *device_f16 = gpu::device_alloc<uint16_t>(device, rows_f16.size(), "rows_f16");
+    gpu::device_upload(device, device_f32, rows_f32);
+    gpu::device_upload(device, device_f16, rows_f16);
+    const size_t padded = (size_t) spc_slot_input_block_rows(rows) * slots * feature_pad;
+    uint16_t *by_block = gpu::device_alloc<uint16_t>(device, padded, "by_block");
+    uint16_t *by_row = gpu::device_alloc<uint16_t>(device, (size_t) rows * slots * feature_pad, "by_row");
+    int32_t *counts = gpu::device_alloc<int32_t>(device, rows, "counts");
+    SpcObsBlock obs{.rows = nullptr, .rows_f32 = device_f32, .row_index = nullptr, .row_stride = row_stride,
+                    .column_offset = before, .slot_count = slots, .raw_feature_count = raw,
+                    .feature_count = features, .one_hot_type_count = ONE_HOT_TYPE_COUNT,
+                    .one_hot_state_count = ONE_HOT_STATE_COUNT, .count_column = count_column};
+    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, rows, feature_pad, by_block, by_row, counts));
+    std::vector<uint16_t> expected_by_row((size_t) rows * slots * feature_pad, 0);
+    std::vector<int32_t> expected_counts(rows);
+    for (int row = 0; row < rows; ++row) {
+        const float *values = &rows_f32[(size_t) row * row_stride];
+        expected_counts[row] = std::clamp((int) values[count_column], 0, slots);
+        for (int slot = 0; slot < slots; ++slot) {
+            const float *slot_values = values + before + slot * raw;
+            uint16_t *out = &expected_by_row[((size_t) row * slots + slot) * feature_pad];
+            for (int feature = 0; feature < raw - 2; ++feature) out[feature] = f32_to_bf16_bits(slot_values[feature]);
+            const int type = (int) slot_values[raw - 2], state = (int) slot_values[raw - 1];
+            for (int index = 0; index < ONE_HOT_TYPE_COUNT; ++index) {
+                out[raw - 2 + index] = f32_to_bf16_bits(index == type ? 1.0f : 0.0f);
+            }
+            for (int index = 0; index < ONE_HOT_STATE_COUNT; ++index) {
+                out[raw - 2 + ONE_HOT_TYPE_COUNT + index] = f32_to_bf16_bits(index == state ? 1.0f : 0.0f);
+            }
+        }
+    }
+    CHECK_ARRAY_EQ(gpu::device_download(device, by_row, expected_by_row.size()), expected_by_row);
+    CHECK_ARRAY_EQ(gpu::device_download(device, counts, (size_t) rows), expected_counts);
+
+    // the first half holds f16 values only: there the f32 and the f16 rows give the same prepared input
+    const int f16_rows = rows / 2;
+    std::vector<uint16_t> from_f32 = gpu::device_download(device, by_row, (size_t) f16_rows * slots * feature_pad);
+    obs.rows = device_f16;
+    obs.rows_f32 = nullptr;
+    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, f16_rows, feature_pad, by_block, by_row, counts));
+    CHECK_ARRAY_EQ(gpu::device_download(device, by_row, from_f32.size()), from_f32);
+    // no rows at all is refused
+    obs.rows = nullptr;
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, rows, feature_pad, by_block, by_row, counts) != 0);
     gpu::device_close(device);
 }

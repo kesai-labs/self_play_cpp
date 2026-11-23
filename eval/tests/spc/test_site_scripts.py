@@ -42,6 +42,7 @@ exit "${REPORT_EXIT_CODE:-0}"
 NOT_INHERITED = set(REPORTED_SETTINGS.split()) | {"PD", "VENV", "SLURM_SUBMIT_DIR", "COMPLETE_RUN", "CKPT", "SBATCH"}
 NOT_INHERITED |= {"CARLA_CACHE_SOURCE", "AFTER_JOB", "EVALUATIONS"}
 NOT_INHERITED |= {"REPORT_TO_WANDB", "REPORT_KIND", "GENERIC_JOB_EXIT_CODE", "REPORT_RECORD", "REPORT_EXIT_CODE", "WANDB_REPORT"}
+NOT_INHERITED |= {"SELFPLAY_IMPLEMENTATION", "WORKERS_PER_BATCH", "SPC_EVAL"}
 NOT_INHERITED -= {"HOME", "PYTHONDONTWRITEBYTECODE"}
 SITE_SCRIPTS_WITH_A_RUN = (
     "2_eval_selfplay.sh",
@@ -193,6 +194,17 @@ def test_a_named_results_folder_of_selfplay_reaches_the_job(site):
         site, "2_eval_selfplay.sh", RUN_DIR=make_run(site["inside"]), EVAL_OUTPUT_DIR_NAME="eval_again"
     )
     assert reported(result)["EVAL_OUTPUT_DIR_NAME"] == "eval_again"
+
+
+def test_selfplay_runs_the_cpp_evaluation_unless_told_otherwise(site):
+    run_dir = make_run(site["inside"])
+    default = run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir)
+    assert "REACHED eval_selfplay_cpp.sh" in default.stdout, default.stdout + default.stderr
+    python = run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir, SELFPLAY_IMPLEMENTATION="python")
+    assert "REACHED eval_selfplay.sh" in python.stdout, python.stdout + python.stderr
+    assert_refused(
+        run_site_script(site, "2_eval_selfplay.sh", RUN_DIR=run_dir, SELFPLAY_IMPLEMENTATION="rust"), "cpp or python"
+    )
 
 
 @pytest.mark.parametrize("setting", ["COMPLETE_RUN", "CKPT"])

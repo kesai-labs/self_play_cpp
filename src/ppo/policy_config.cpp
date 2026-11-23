@@ -1,0 +1,46 @@
+#include "ppo/policy_config.hpp"
+
+namespace spc {
+
+PolicyShape trainer_policy_shape(const TrainerConfig &config, const ObservationLayout &layout) {
+    PolicyObservationLayout observation{
+        .ego_feature_count = layout.ego_feature_count,
+        .context_feature_count = layout.context_feature_count,
+        .partner_slot_count = layout.partner_slot_count,
+        .partner_feature_count = layout.partner_feature_count,
+        .lane_slot_count = layout.lane_slot_count,
+        .lane_feature_count = layout.lane_feature_count,
+        .boundary_slot_count = layout.boundary_slot_count,
+        .boundary_feature_count = layout.boundary_feature_count,
+        .traffic_control_slot_count = layout.traffic_control_slot_count,
+        .traffic_control_feature_count = layout.traffic_control_feature_count,
+        .traffic_control_type_count = layout.traffic_control_type_count,
+        .traffic_control_state_count = layout.traffic_control_state_count,
+        .valid_count_feature_count = layout.valid_count_feature_count,
+        .row_float_count = layout.row_float_count,
+    };
+    const PolicyConfig &policy = config.policy;
+    PolicySizes sizes{
+        .ego_width = policy.ego_input_size,
+        .partner_width = policy.partner_input_size,
+        .lane_width = policy.lane_input_size,
+        .boundary_width = policy.boundary_input_size,
+        .traffic_control_width = policy.traffic_control_input_size,
+        .context_width = policy.context_input_size,
+        .hidden_width = policy.backbone_hidden_size,
+        .backbone_layer_count = policy.backbone_num_layers,
+        .actor_head_width = policy.actor_hidden_size,
+        .critic_head_width = policy.critic_hidden_size,
+        .action_count = sim_discrete_action_count(),
+    };
+    PolicyDesign design{
+        .trunk_activation = policy.backbone_activation == Activation::relu ? TrunkActivation::relu : TrunkActivation::gelu,
+        .encoder_norm = config.extensions.encoder_norm == EncoderNormKind::rms_norm ? EncoderNorm::rms_norm
+                                                                                    : EncoderNorm::layer_norm,
+        .fp32_heads = policy.fp32_heads,
+        .shared_network = config.extensions.shared_network,
+    };
+    return policy_shape(observation, sizes, design);
+}
+
+}  // namespace spc

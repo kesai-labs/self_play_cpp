@@ -25,4 +25,8 @@ int64_t comm_allreduce_sum_i64(Comm &, int64_t value) { return value; }
 void comm_allreduce_sum_f64(Comm &, double *, int) {}
 int64_t comm_broadcast_i64(Comm &, int64_t root_value) { return root_value; }
 
+std::vector<std::vector<uint8_t>> comm_gather_bytes(Comm &, std::span<const uint8_t> bytes) {
+    return {std::vector<uint8_t>(bytes.begin(), bytes.end())};
+}
+
 }  // namespace spc

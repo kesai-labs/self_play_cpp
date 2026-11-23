@@ -415,10 +415,11 @@ static void sim_reseed(Drive *env, uint64_t seed) {
     env->timestep = -1; /* defeats c_reset's timestep==0 fast path so the new stream regenerates the episode */
 }
 
-/* Fills env from the config like my_init does from drive.py's kwargs, then runs init(). The caller holds
- * g_sim_map_cache_mutex. On failure the env still needs c_close (as env_init does). */
-static int sim_init_drive(Drive *env, const SimEnvConfig *c, const char *map_file, int max_agents, uint64_t seed,
-                          char *error, size_t error_capacity) {
+/* Fills env from the config like my_init does from drive.py's kwargs, then runs init(). eval_mode: the Drive
+ * constructor's eval_mode (0 training, 1 benchmark evaluation). The caller holds g_sim_map_cache_mutex. On failure the
+ * env still needs c_close (as env_init does). */
+static int sim_init_drive(Drive *env, const SimEnvConfig *c, int eval_mode, int use_exact_episode_seed,
+                          const char *map_file, int max_agents, uint64_t seed, char *error, size_t error_capacity) {
     if (sim_validate_env_config(c, error, error_capacity) != 0) {
         return -1;
     }
@@ -453,7 +454,7 @@ static int sim_init_drive(Drive *env, const SimEnvConfig *c, const char *map_fil
     env->use_map_cache = (int) c->use_map_cache;
     env->use_neighbor_cache = (int) c->use_neighbor_cache;
     sim_reseed(env, seed);
-    env->use_exact_episode_seed = SIM_USE_EXACT_EPISODE_SEED;
+    env->use_exact_episode_seed = use_exact_episode_seed;
     env->goal_radius = (float) c->goal_radius;
     env->min_goal_spacing = (float) c->min_goal_spacing;
     env->max_goal_spacing = (float) c->max_goal_spacing;
@@ -513,7 +514,7 @@ static int sim_init_drive(Drive *env, const SimEnvConfig *c, const char *map_fil
     env->reward_conditioning = (int) c->reward_conditioning;
     env->reward_randomization = (int) c->reward_randomization;
     env->compute_eval_metrics = (int) c->compute_eval_metrics;
-    env->eval_mode = SIM_TRAINING_EVAL_MODE;
+    env->eval_mode = eval_mode;
     env->obs_norm_speed_mps = (float) c->obs_norm_speed_mps;
     env->eval_training_render = (int) c->eval_training_render;
     env->obs_norm_goal_offset_m = (float) c->obs_norm_goal_offset_m;
@@ -773,6 +774,87 @@ int sim_partition_plan(const SimEnvConfig *config, const char *const *map_paths,
     return status;
 }
 
+/* ---- Eval partition: binding.c my_shared (binding.c:206-317) with eval_mode 1, gigaflow ---- */
+
+/* What eval mode needs that this port does not have (sim_api.h, "Eval mode"). */
+static int sim_check_eval_mode_supported(const SimEnvConfig *c, char *error, size_t error_capacity) {
+    if (c->simulation_mode != SIM_SIMULATION_MODE_GIGAFLOW) {
+        return sim_fail(error, error_capacity, "eval mode is ported for simulation_mode gigaflow only");
+    }
+    if (c->eval_training_render) {
+        return sim_fail(error, error_capacity, "eval mode with eval_training_render is not ported");
+    }
+    return 0;
+}
+
+int sim_partition_plan_eval(const SimEnvConfig *c, int num_maps, uint64_t seed, int starting_map_counter,
+                            const int *map_indices, int map_index_count, int num_eval_scenarios, int capacity,
+                            int *agent_offsets, int *map_ids, int *env_count_out, int *maps_consumed_out, char *error,
+                            size_t error_capacity) {
+    const int num_agents = c->num_agents;
+    const int min_agents_per_env = c->min_agents_per_env;
+    const int max_agents_per_env = c->max_agents_per_env;
+    if (sim_check_eval_mode_supported(c, error, error_capacity) != 0) {
+        return -1;
+    }
+    if (num_maps <= 0) {
+        return sim_fail(error, error_capacity, "num_maps must be > 0");
+    }
+    if (seed >= SIM_SEED_LIMIT) {
+        return sim_fail(error, error_capacity, "seed must be a non-negative 63-bit integer");
+    }
+    /* my_shared's checks, in its order */
+    if (min_agents_per_env <= 0 || max_agents_per_env <= 0) {
+        return sim_fail(error, error_capacity, "min_agents_per_env and max_agents_per_env must be > 0");
+    }
+    if (min_agents_per_env > max_agents_per_env) {
+        return sim_fail(error, error_capacity, "min_agents_per_env must be <= max_agents_per_env");
+    }
+    if (num_agents < min_agents_per_env) {
+        return sim_fail(error, error_capacity, "num_agents must be >= min_agents_per_env");
+    }
+    if (starting_map_counter < 0 || num_eval_scenarios < 1) {
+        return sim_fail(error, error_capacity, "an eval batch needs starting_map_counter >= 0 (got %d) and at least one "
+                        "scenario (got %d)", starting_map_counter, num_eval_scenarios);
+    }
+    if (max_agents_per_env > num_agents) {
+        return sim_fail(error, error_capacity, "num_agents %d holds no scenario of max_agents_per_env %d agents",
+                        num_agents, max_agents_per_env);
+    }
+    if (capacity < num_agents) {
+        return sim_fail(error, error_capacity, "partition capacity %d is below num_agents %d", capacity, num_agents);
+    }
+    /* binding.c:235-252: eval_map_indices bound the batch and must name maps of the set */
+    int target_count = num_eval_scenarios;
+    if (map_indices != NULL) {
+        for (int i = 0; i < map_index_count; i++) {
+            if (map_indices[i] < 0 || map_indices[i] >= num_maps) {
+                return sim_fail(error, error_capacity, "eval_map_indices[%d]=%d out of range [0, %d)", i, map_indices[i],
+                                num_maps);
+            }
+        }
+        target_count = map_index_count < target_count ? map_index_count : target_count;
+    }
+    /* binding.c:274-299: eval_mode without eval_training_render gives every scenario max_agents_per_env agents and
+     * stops at the first that does not fit; the maps follow the scenario counter (or the given indices). */
+    int remaining = num_agents;
+    int env_count = 0;
+    while (remaining > 0 && env_count < target_count) {
+        if (max_agents_per_env > remaining) {
+            break;
+        }
+        agent_offsets[env_count] = num_agents - remaining;
+        map_ids[env_count] = map_indices != NULL ? map_indices[env_count]
+                                                 : (int) (((int64_t) starting_map_counter + env_count) % num_maps);
+        remaining -= max_agents_per_env;
+        env_count++;
+    }
+    agent_offsets[env_count] = num_agents - remaining;
+    *env_count_out = env_count;
+    *maps_consumed_out = env_count; /* binding.c:316: gigaflow returns env_count twice */
+    return 0;
+}
+
 /* ---- Sub-environment vector: env_binding.h env_init, vectorize, vec_* ---- */
 
 struct SimVecEnv {
@@ -789,9 +871,10 @@ static void sim_close_drive(Drive *env) {
     free(env);
 }
 
-SimVecEnv *sim_vec_env_create(const SimEnvConfig *config, const char *const *map_paths, int env_count,
-                              const int *agent_offsets, const int *map_ids, const uint64_t *env_seeds,
-                              SimAgentBuffers buffers, char *error, size_t error_capacity) {
+static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, int eval_mode, int use_exact_episode_seed,
+                                          const char *const *map_paths, int env_count, const int *agent_offsets,
+                                          const int *map_ids, const uint64_t *env_seeds, SimAgentBuffers buffers,
+                                          char *error, size_t error_capacity) {
     if (env_count <= 0) {
         sim_fail(error, error_capacity, "a worker needs at least one sub-environment, got %d", env_count);
         return NULL;
@@ -829,8 +912,8 @@ SimVecEnv *sim_vec_env_create(const SimEnvConfig *config, const char *const *map
         env->truncations = buffers.truncations + agent_start;
         env->masks = buffers.masks + agent_start;
         pthread_mutex_lock(&g_sim_map_cache_mutex);
-        int status = sim_init_drive(env, config, map_paths[map_ids[env_idx]], agent_end - agent_start,
-                                    env_seeds[env_idx], error, error_capacity);
+        int status = sim_init_drive(env, config, eval_mode, use_exact_episode_seed, map_paths[map_ids[env_idx]],
+                                    agent_end - agent_start, env_seeds[env_idx], error, error_capacity);
         if (status != 0) {
             c_close(env); /* as env_init does after a failed my_init */
         } else if (env->active_agent_count > agent_end - agent_start) {
@@ -850,6 +933,24 @@ SimVecEnv *sim_vec_env_create(const SimEnvConfig *config, const char *const *map
         vec->env_count = env_idx + 1;
     }
     return vec;
+}
+
+SimVecEnv *sim_vec_env_create(const SimEnvConfig *config, const char *const *map_paths, int env_count,
+                              const int *agent_offsets, const int *map_ids, const uint64_t *env_seeds,
+                              SimAgentBuffers buffers, char *error, size_t error_capacity) {
+    return sim_vec_env_create_mode(config, SIM_TRAINING_EVAL_MODE, SIM_USE_EXACT_EPISODE_SEED, map_paths, env_count,
+                                   agent_offsets, map_ids, env_seeds, buffers, error, error_capacity);
+}
+
+SimVecEnv *sim_vec_env_create_eval(const SimEnvConfig *config, const char *const *map_paths, int env_count,
+                                   const int *agent_offsets, const int *map_ids, const uint64_t *env_seeds,
+                                   int use_exact_episode_seed, SimAgentBuffers buffers, char *error,
+                                   size_t error_capacity) {
+    if (sim_check_eval_mode_supported(config, error, error_capacity) != 0) {
+        return NULL;
+    }
+    return sim_vec_env_create_mode(config, 1, use_exact_episode_seed != 0, map_paths, env_count, agent_offsets,
+                                   map_ids, env_seeds, buffers, error, error_capacity);
 }
 
 int sim_vec_env_count(const SimVecEnv *vec) {
@@ -1078,4 +1179,195 @@ int sim_vec_env_log(SimVecEnv *vec, float min_agent_episodes, SimLogValues *valu
     }
     sim_my_log(values, vec->envs[0], &aggregate, n);
     return 1;
+}
+
+/* vec_per_episode_log (env_binding.h:198-234) with my_episode_to_dict (binding.c:694-739). */
+int sim_vec_env_episode_logs(const SimVecEnv *vec, SimEpisodeLog *logs, int capacity) {
+    if (capacity < vec->env_count) {
+        return -1;
+    }
+    const int num_log_fields = (int) (sizeof(Log) / sizeof(float));
+    int count = 0;
+    for (int i = 0; i < vec->env_count; i++) {
+        const Drive *env = vec->envs[i];
+        if (env->log.n <= 0.0f) {
+            continue;
+        }
+        SimEpisodeLog *out = &logs[count++];
+        float n = env->log.n;
+        Log normalized = env->log;
+        float *normalized_fields = (float *) &normalized;
+        for (int field_idx = 0; field_idx < num_log_fields; field_idx++) {
+            normalized_fields[field_idx] /= n;
+        }
+        sim_my_log(&out->values, env, &normalized, n);
+        out->active_agent_count = (float) env->active_agent_count;
+        out->episode_timestep = (float) env->timestep;
+        out->seed = env->log_episode_seed;
+        out->map_path = env->map_name != NULL && env->map_name[0] != '\0' ? env->map_name : NULL;
+        _Static_assert(sizeof out->scenario_id == sizeof env->scenario_id, "scenario_id capacity");
+        memcpy(out->scenario_id, env->scenario_id, sizeof out->scenario_id);
+        out->scenario_id[SIM_SCENARIO_ID_CAPACITY - 1] = '\0';
+        out->env_slot = i;
+    }
+    return count;
+}
+
+/* ---- Replay capture: binding.c my_get (binding.c:98-197) and env_binding.h vec_get_obs_html_frame (env_binding.h:334-476) */
+
+#define SIM_STATE_TRAJECTORY_LEN_LIMIT 10000 /* binding.c:46 */
+#define SIM_STATE_SEGMENT_LEN_LIMIT 100000   /* binding.c:47 */
+
+void sim_replay_field_counts(SimReplayFieldCounts *counts) {
+    counts->agent_f32 = AGENT_F32_FIELDS;
+    counts->agent_i32 = AGENT_I32_FIELDS;
+    counts->metrics_f32 = METRICS_F32_FIELDS;
+    counts->traffic_i16 = TRAFFIC_I16_FIELDS;
+    counts->goal_xy = GOAL_XY_FIELDS;
+    counts->reward_f32 = REWARD_F32_FIELDS;
+    counts->reward_coefs = NUM_REWARD_COEFS;
+    counts->agent_f32_goal_radius_idx = AGENT_F32_GOAL_RADIUS_IDX;
+}
+
+void sim_replay_feature_counts(SimReplayFeatureCounts *counts) {
+    counts->ego = EGO_FEATURES;
+    counts->reward_coefs = NUM_REWARD_COEFS;
+    counts->partner = PARTNER_FEATURES;
+    counts->partner_relative_velocity = PARTNER_RELATIVE_VELOCITY_FEATURES;
+    counts->lane = LANE_FEATURES;
+    counts->lane_speed_limit = LANE_SPEED_LIMIT_FEATURES;
+    counts->boundary = BOUNDARY_FEATURES;
+    counts->traffic_control = TRAFFIC_CONTROL_FEATURES;
+    counts->traffic_control_yellow_remaining = TRAFFIC_CONTROL_YELLOW_REMAINING_FEATURES;
+    counts->goal = GOAL_FEATURES;
+}
+
+void sim_vec_env_replay_scenario(const SimVecEnv *vec, int env_idx, SimReplayScenario *scenario) {
+    const Drive *env = vec->envs[env_idx];
+    scenario->map_name = env->map_name;
+    scenario->scenario_id = env->scenario_id[0] != '\0' ? env->scenario_id : NULL;
+    scenario->num_total_agents = env->agents != NULL && env->num_total_agents > 0 ? env->num_total_agents : 0;
+    scenario->active_agent_count = env->active_agent_count;
+    scenario->active_agent_indices = env->active_agent_indices;
+    scenario->num_road_elements = env->road_elements != NULL && env->num_road_elements > 0 ? env->num_road_elements : 0;
+    scenario->num_traffic_elements =
+        env->traffic_elements != NULL && env->num_traffic_elements > 0 ? env->num_traffic_elements : 0;
+}
+
+void sim_vec_env_replay_agent(const SimVecEnv *vec, int env_idx, int agent_idx, SimReplayAgent *out) {
+    const Agent *agent = &vec->envs[env_idx]->agents[agent_idx];
+    int trajectory_size = agent->trajectory_size;
+    trajectory_size = trajectory_size > 0 && trajectory_size < SIM_STATE_TRAJECTORY_LEN_LIMIT ? trajectory_size : 0;
+    out->mark_as_expert = agent->mark_as_expert;
+    out->sim_length = agent->sim_length;
+    out->sim_width = agent->sim_width;
+    out->trajectory_size = trajectory_size;
+    out->log_x = agent->log_trajectory_x;
+    out->log_y = agent->log_trajectory_y;
+    out->log_heading = agent->log_heading;
+    out->log_valid = agent->log_valid;
+}
+
+void sim_vec_env_replay_road(const SimVecEnv *vec, int env_idx, int road_idx, SimReplayRoad *out) {
+    const RoadMapElement *road = &vec->envs[env_idx]->road_elements[road_idx];
+    int point_count = road->segment_size;
+    out->type = road->type;
+    out->point_count = point_count > 0 && point_count < SIM_STATE_SEGMENT_LEN_LIMIT ? point_count : 0;
+    out->x = road->x;
+    out->y = road->y;
+    out->z = road->z;
+}
+
+void sim_vec_env_replay_traffic(const SimVecEnv *vec, int env_idx, int traffic_idx, SimReplayTraffic *out) {
+    const TrafficControlElement *traffic = &vec->envs[env_idx]->traffic_elements[traffic_idx];
+    out->type = traffic->type;
+    memcpy(out->stop_line, traffic->stop_line, sizeof out->stop_line);
+}
+
+void sim_vec_env_replay_frame(const SimVecEnv *vec, int env_idx, int agent_capacity, int traffic_capacity,
+                              int goal_slots, float *agent_f32, int32_t *agent_i32, float *metrics_f32,
+                              int16_t *traffic_i16, float *goals_f32, float *rewards_f32, float *coefs_f32) {
+    const int goal_fields = goal_slots * GOAL_XY_FIELDS;
+    memset(agent_f32, 0, sizeof(float) * (size_t) agent_capacity * AGENT_F32_FIELDS);
+    memset(agent_i32, 0, sizeof(int32_t) * (size_t) agent_capacity * AGENT_I32_FIELDS);
+    memset(metrics_f32, 0, sizeof(float) * (size_t) agent_capacity * METRICS_F32_FIELDS);
+    memset(traffic_i16, 0, sizeof(int16_t) * (size_t) traffic_capacity * TRAFFIC_I16_FIELDS);
+    memset(goals_f32, 0, sizeof(float) * (size_t) agent_capacity * (size_t) goal_fields);
+    memset(rewards_f32, 0, sizeof(float) * (size_t) agent_capacity * REWARD_F32_FIELDS);
+    memset(coefs_f32, 0, sizeof(float) * (size_t) agent_capacity * NUM_REWARD_COEFS);
+    const Drive *drive = vec->envs[env_idx];
+    const int agent_count = drive->num_total_agents < agent_capacity ? drive->num_total_agents : agent_capacity;
+    const int traffic_count =
+        drive->num_traffic_elements < traffic_capacity ? drive->num_traffic_elements : traffic_capacity;
+    for (int i = 0; i < agent_count; i++) {
+        const Agent *a = &drive->agents[i];
+        float *f32 = agent_f32 + (size_t) i * AGENT_F32_FIELDS;
+        int32_t *i32 = agent_i32 + (size_t) i * AGENT_I32_FIELDS;
+        f32[0] = a->sim_x;
+        f32[1] = a->sim_y;
+        f32[2] = a->sim_z;
+        f32[3] = a->sim_heading;
+        f32[4] = a->sim_length;
+        f32[5] = a->sim_width;
+        f32[6] = a->sim_speed;
+        f32[7] = a->steering_angle;
+        f32[8] = a->accel_long;
+        f32[9] = a->accel_lat;
+        f32[10] = a->jerk_long;
+        f32[11] = a->jerk_lat;
+        f32[AGENT_F32_GOAL_RADIUS_IDX] = a->reward_coefs[REWARD_COEF_GOAL_RADIUS];
+        i32[0] = i;
+        i32[1] = a->type;
+        i32[2] = a->sim_valid;
+        i32[3] = a->active_agent;
+        i32[4] = a->stopped;
+        i32[5] = a->removed;
+        i32[6] = a->current_lane_idx;
+        i32[7] = -1;
+        i32[8] = a->partner_blindness_counter > 0;
+        i32[9] = a->phantom_braking_counter > 0;
+        memcpy(metrics_f32 + (size_t) i * METRICS_F32_FIELDS, a->metrics_array, sizeof(float) * NUM_METRICS);
+        memcpy(coefs_f32 + (size_t) i * NUM_REWARD_COEFS, a->reward_coefs, sizeof(float) * NUM_REWARD_COEFS);
+    }
+    for (int j = 0; j < drive->active_agent_count; j++) {
+        const int agent_idx = drive->active_agent_indices[j];
+        if (agent_idx >= agent_count) {
+            continue;
+        }
+        agent_i32[(size_t) agent_idx * AGENT_I32_FIELDS + 7] = j;
+        const Agent *active = &drive->agents[agent_idx];
+        const int goal_count = active->goal_count < goal_slots ? active->goal_count : goal_slots;
+        float *goals = goals_f32 + (size_t) agent_idx * (size_t) goal_fields;
+        for (int goal_idx = active->current_goal_idx; goal_idx < goal_count; goal_idx++) {
+            goals[goal_idx * GOAL_XY_FIELDS] = active->list_goal_x[goal_idx];
+            goals[goal_idx * GOAL_XY_FIELDS + 1] = active->list_goal_y[goal_idx];
+        }
+        if (!drive->compute_eval_metrics || !drive->logs || j >= drive->logs_capacity) {
+            continue;
+        }
+        const Log *log = &drive->logs[j];
+        float *rewards = rewards_f32 + (size_t) agent_idx * REWARD_F32_FIELDS;
+        rewards[REWARD_F32_EPISODE_RETURN_IDX] = log->episode_return;
+        rewards[REWARD_F32_COLLISION_IDX] = log->reward_collision;
+        rewards[REWARD_F32_OFFROAD_IDX] = log->reward_offroad;
+        rewards[REWARD_F32_RED_LIGHT_IDX] = log->reward_red_light;
+        rewards[REWARD_F32_STOP_SIGN_IDX] = log->reward_stop_sign;
+        rewards[REWARD_F32_GOAL_IDX] = log->reward_goal;
+        rewards[REWARD_F32_LANE_ALIGN_IDX] = log->reward_lane_align;
+        rewards[REWARD_F32_LANE_CENTER_IDX] = log->reward_lane_center;
+        rewards[REWARD_F32_COMFORT_IDX] = log->reward_comfort;
+        rewards[REWARD_F32_VELOCITY_IDX] = log->reward_velocity;
+        rewards[REWARD_F32_TIMESTEP_IDX] = log->reward_timestep;
+        rewards[REWARD_F32_REVERSE_IDX] = log->reward_reverse;
+        rewards[REWARD_F32_OVERSPEED_IDX] = log->reward_overspeed;
+    }
+    for (int i = 0; i < traffic_count; i++) {
+        const TrafficControlElement *t = &drive->traffic_elements[i];
+        int16_t *row = traffic_i16 + (size_t) i * TRAFFIC_I16_FIELDS;
+        row[0] = 1;
+        row[1] = (int16_t) t->type;
+        if (t->states && drive->timestep >= 0 && drive->timestep < t->state_size) {
+            row[2] = (int16_t) t->states[drive->timestep];
+        }
+    }
 }

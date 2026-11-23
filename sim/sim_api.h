@@ -3,7 +3,8 @@
  * What it ports (reference: PufferDrive at sim/REFERENCE_COMMIT):
  *   - opengigaflow/ocean/drive/binding.c: my_shared (sub-env partition and map sampling), env_init + my_init
  *     (one sub-environment from the config), my_log, map_cache_preload / map_cache_release;
- *   - opengigaflow/ocean/env_binding.h: vectorize, vec_reset, vec_step, vec_log, vec_close;
+ *   - opengigaflow/ocean/env_binding.h: vectorize, vec_reset, vec_step, vec_log, vec_close, vec_per_episode_log;
+ *   - the eval mode of my_shared and my_init for the self-play benchmarks (section "Eval mode");
  *   - the C-facing part of opengigaflow/ocean/drive/drive.py: string-to-enum mapping, derived kwargs
  *     (_env_init_kwargs, compute_effective_road_obs_count, _scripted_pedestrian_slots), constructor validation,
  *     observation sizes.
@@ -193,6 +194,121 @@ typedef struct SimLogValues {
  * min_agent_episodes, clears them, fills *values with the per-episode means of my_log and returns 1; otherwise
  * leaves them and returns 0. */
 int sim_vec_env_log(SimVecEnv *vec, float min_agent_episodes, SimLogValues *values);
+
+/* ---- Eval mode (drive.py with eval_mode 1: the benchmark evaluation of rl.py eval)
+ *
+ * Ported: the benchmark path in gigaflow simulation (self-play benchmarks), and its failure re-runs (eval_map_indices,
+ * eval_scenario_seeds with use_exact_episode_seed) with the replay capture of the viewer's pages (my_get,
+ * vec_get_obs_html_frame). Not ported: replay simulation in eval mode, eval_training_render. Each function refuses
+ * what is not ported.
+ *
+ * In eval mode a sub-environment plays one episode of scenario_length steps and then freezes: its last c_step logs
+ * the episode (add_log) and returns without new observations, and further steps do nothing. The caller reads the
+ * episodes with sim_vec_env_episode_logs and replaces the sub-environments with the next batch of scenarios. */
+
+/* binding.c my_shared with eval_mode 1, gigaflow (binding.c:206-317): the sub-environments of one eval batch. The batch
+ * takes the scenarios starting_map_counter, starting_map_counter + 1, ..., at most num_eval_scenarios of them and as
+ * many as fit into config->num_agents rows with config->max_agents_per_env agents each; scenario i plays map
+ * (starting_map_counter + i) % num_maps, or with map_indices (a failure re-run's eval_map_indices, the pairs not yet
+ * played; map_index_count of them, each in [0, num_maps)) map map_indices[i], and then at most map_index_count
+ * scenarios. seed is checked like the reference's (below 2^63) but draws nothing, as there. Outputs as
+ * sim_partition_plan; *maps_consumed = *env_count = the scenarios this batch takes. Fails when not even one scenario
+ * fits into num_agents rows (the reference would then run a worker without sub-environments). */
+int sim_partition_plan_eval(const SimEnvConfig *config, int num_maps, uint64_t seed, int starting_map_counter,
+                            const int *map_indices, int map_index_count, int num_eval_scenarios, int capacity,
+                            int *agent_offsets, int *map_ids, int *env_count, int *maps_consumed, char *error,
+                            size_t error_capacity);
+
+/* sim_vec_env_create with the Drive constructor's eval_mode 1 (drive.py _env_init_kwargs, binding.c my_init): eval
+ * spawn sizes and margins, no training randomisation of traffic lights, episodes that freeze instead of restarting.
+ * use_exact_episode_seed 1 (a failure re-run, drive.py with eval_scenario_seeds): every episode of sub-environment i is
+ * the one with episode seed env_seeds[i] (the logged "seed" of an evaluated episode), instead of a draw from its seed
+ * stream. Refuses the configurations that are not ported (see above). */
+SimVecEnv *sim_vec_env_create_eval(const SimEnvConfig *config, const char *const *map_paths, int env_count,
+                                   const int *agent_offsets, const int *map_ids, const uint64_t *env_seeds,
+                                   int use_exact_episode_seed, SimAgentBuffers buffers, char *error,
+                                   size_t error_capacity);
+
+/* One finished eval episode of one sub-environment: env_binding.h vec_per_episode_log + binding.c my_episode_to_dict
+ * (binding.c:694-739). Field names are the keys of the reference's dict. */
+#define SIM_SCENARIO_ID_CAPACITY 128 /* Drive.scenario_id */
+typedef struct SimEpisodeLog {
+    SimLogValues values;      /* my_log of the sub-environment's log divided field by field by its n, with that n */
+    float active_agent_count; /* "active_agent_count": (float) env->active_agent_count */
+    float episode_timestep;   /* "episode_timestep": (float) env->timestep */
+    uint64_t seed;            /* "seed": env->log_episode_seed, the episode's seed (below 2^63) */
+    const char *map_path;     /* "map_name": the map file as given at creation (the reference's full path); NULL when
+                                 empty (the reference then leaves the key out). Valid until the vector is destroyed. */
+    char scenario_id[SIM_SCENARIO_ID_CAPACITY]; /* "scenario_id"; empty: the reference leaves the key out */
+    int env_slot;             /* "env_slot": the sub-environment's index in the vector */
+} SimEpisodeLog;
+/* vec_per_episode_log: one entry per sub-environment whose log holds a finished episode (log.n > 0), in sub-environment
+ * order; logs[0, capacity) with capacity >= sim_vec_env_count(vec). Returns the number written, or -1 when capacity is
+ * too small. Does not clear the logs (the reference reads them once, right before it closes the sub-environments). */
+int sim_vec_env_episode_logs(const SimVecEnv *vec, SimEpisodeLog *logs, int capacity);
+
+/* ---- Replay capture (the pages of failed episodes: drive.py _initialize_replay_captures / _capture_replay_step)
+ *
+ * The static scenario of a sub-environment as binding.c my_get exports it, and its current frame as
+ * env_binding.h vec_get_obs_html_frame writes it. Pointers point into the simulator's memory and stay valid until the
+ * vector is destroyed (the static data does not change during an episode). */
+
+/* Fields per row of the frame arrays (constants.h): AGENT_F32_FIELDS, AGENT_I32_FIELDS, METRICS_F32_FIELDS,
+ * TRAFFIC_I16_FIELDS, GOAL_XY_FIELDS per goal slot, REWARD_F32_FIELDS, NUM_REWARD_COEFS; and the agent_f32 column
+ * that holds the goal radius (AGENT_F32_GOAL_RADIUS_IDX). */
+typedef struct SimReplayFieldCounts {
+    int agent_f32, agent_i32, metrics_f32, traffic_i16, goal_xy, reward_f32, reward_coefs, agent_f32_goal_radius_idx;
+} SimReplayFieldCounts;
+void sim_replay_field_counts(SimReplayFieldCounts *counts);
+/* Observation feature counts the viewer's metadata names (constants.h). */
+typedef struct SimReplayFeatureCounts {
+    int ego, reward_coefs, partner, partner_relative_velocity, lane, lane_speed_limit, boundary, traffic_control,
+        traffic_control_yellow_remaining, goal;
+} SimReplayFeatureCounts;
+void sim_replay_feature_counts(SimReplayFeatureCounts *counts);
+
+typedef struct SimReplayScenario {
+    const char *map_name;              /* NULL when the sub-environment has none (my_get: None) */
+    const char *scenario_id;           /* NULL when empty */
+    int num_total_agents;              /* the agent list's length */
+    int active_agent_count;
+    const int *active_agent_indices;   /* [active_agent_count] */
+    int num_road_elements;
+    int num_traffic_elements;
+} SimReplayScenario;
+void sim_vec_env_replay_scenario(const SimVecEnv *vec, int env_idx, SimReplayScenario *scenario);
+/* One agent of my_get's list (binding.c agent_state_list): its logged trajectory (empty unless 0 < size < 10,000, as
+ * there), its size and whether it replays as an expert. */
+typedef struct SimReplayAgent {
+    int mark_as_expert;
+    float sim_length, sim_width;
+    int trajectory_size;
+    const float *log_x, *log_y, *log_heading;
+    const int *log_valid;
+} SimReplayAgent;
+void sim_vec_env_replay_agent(const SimVecEnv *vec, int env_idx, int agent_idx, SimReplayAgent *agent);
+/* One road element (binding.c road_state_list): its id is its index; its points (none unless 0 < count < 100,000). */
+typedef struct SimReplayRoad {
+    int type;
+    int point_count;
+    const float *x, *y, *z;
+} SimReplayRoad;
+void sim_vec_env_replay_road(const SimVecEnv *vec, int env_idx, int road_idx, SimReplayRoad *road);
+/* One traffic control (binding.c traffic_state_list). */
+typedef struct SimReplayTraffic {
+    int type;
+    float stop_line[6];
+} SimReplayTraffic;
+void sim_vec_env_replay_traffic(const SimVecEnv *vec, int env_idx, int traffic_idx, SimReplayTraffic *traffic);
+/* vec_get_obs_html_frame for one sub-environment: zero-fills the seven arrays, then writes its current frame:
+ * agent_f32 [agent_capacity][agent_f32], agent_i32 [..][agent_i32], metrics_f32 [..][metrics_f32],
+ * traffic_i16 [traffic_capacity][traffic_i16], goals_f32 [agent_capacity][goal_slots * goal_xy],
+ * rewards_f32 [..][reward_f32], coefs_f32 [..][reward_coefs] (field counts of sim_replay_field_counts). Agents and
+ * traffic controls beyond the capacities are left out, as there. */
+void sim_vec_env_replay_frame(const SimVecEnv *vec, int env_idx, int agent_capacity, int traffic_capacity,
+                              int goal_slots, float *agent_f32, int32_t *agent_i32, float *metrics_f32,
+                              int16_t *traffic_i16, float *goals_f32, float *rewards_f32, float *coefs_f32);
+
 /* vec_close: c_close and free every sub-env. NULL is ignored. */
 void sim_vec_env_destroy(SimVecEnv *vec);
 

@@ -30,12 +30,19 @@ only through `sim_api.h`; it never duplicates a simulator constant.
 | `sim_vec_env_reset` / `_step` / `_destroy` | `env_binding.h` `vec_reset` (with `my_reseed`), `vec_step`, `vec_close` |
 | `sim_vec_env_log`, `sim_log_key_name` | `env_binding.h` `vec_log` (env_binding.h:268-312) and `binding.c` `my_log` (binding.c:741-789); values are the float32 values handed to Python, keys in dict insertion order |
 | `sim_map_cache_preload` / `_release` | `binding.c` `map_cache_preload_py` / `map_cache_release_py` (binding.c:399-481) |
+| `sim_partition_plan_eval` | `binding.c` `my_shared` with `eval_mode` 1, gigaflow (binding.c:206-317) |
+| `sim_vec_env_create_eval` | `sim_vec_env_create` with the Drive constructor's `eval_mode` 1 |
+| `sim_vec_env_episode_logs` | `env_binding.h` `vec_per_episode_log` (env_binding.h:198-234) with `binding.c` `my_episode_to_dict` (binding.c:694-739) |
+| `sim_replay_field_counts`, `sim_replay_feature_counts` | `constants.h`: the field counts of the viewer's frame arrays and the observation feature counts its metadata names |
+| `sim_vec_env_replay_scenario` / `_agent` / `_road` / `_traffic` | `binding.c` `my_get` (the scenario the viewer's page draws: agents with their logged trajectories, road elements, traffic controls) |
+| `sim_vec_env_replay_frame` | `env_binding.h` `vec_get_obs_html_frame` (one frame of the viewer's arrays for one sub-environment) |
 
 `drive.py`'s stateful parts (the numpy RNG, `reset`, `step` with resampling) are in `src/env/drive_worker.cpp`.
 
 Drive constructor keys that the YAML does not set keep their training values in `sim.c` (`SIM_TRAINING_EVAL_MODE`,
-`SIM_CONDITIONING_ACCEL_SCALE`, `SIM_COSIM_*`, `SIM_USE_EXACT_EPISODE_SEED`): eval mode, co-simulation, replay
-capture and the eval batching are not ported.
+`SIM_CONDITIONING_ACCEL_SCALE`, `SIM_COSIM_*`, `SIM_USE_EXACT_EPISODE_SEED`); the `*_eval` functions set `eval_mode` 1
+for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of its replay pages set
+`use_exact_episode_seed` with the episodes' seeds. Co-simulation is not ported.
 
 ## Invariants
 
@@ -108,7 +115,10 @@ wrapper unnecessary.
 
 ## Known limitations
 
-- Eval mode, co-simulation setters, replay capture, `vec_get*`, `vec_per_episode_log` are not ported (training only).
+- Eval mode is ported for the self-play benchmarks only (gigaflow simulation without `eval_training_render`, with
+  the failure re-runs' `eval_map_indices` / `eval_scenario_seeds` and the replay capture of their pages); the `*_eval`
+  functions refuse the rest. Co-simulation setters and the other `vec_get*` functions are not ported. Parity:
+  `tests/env/test_eval_trace_parity.cpp` (`src/env/README.md`), the capture: `tests/eval/test_eval_replay.cpp`.
 - Replay simulation mode is ported (partition probing, sub-env creation) but not covered by a parity trace; the
   reference loops forever when no map has controllable agents, `sim_partition_plan` gives up after 100000 empty
   draws instead; and where the reference lets the last sub-env write past its rows (its row count capped at

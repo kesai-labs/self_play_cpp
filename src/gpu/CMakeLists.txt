@@ -8,11 +8,13 @@ spc_add_library(spc_gpu
         linear.cpp
         tensor_core_peak.cpp
         kernels/dense.cu
+        kernels/eval_actions.cu
         kernels/optimizer.cu
         kernels/ppo.cu
         kernels/select.cu
         kernels/slot_encoder.cu
         kernels/tensor_core_peak.cu
+        reference/eval_actions_reference.cpp
         reference/slot_encoder_reference.cpp
     LIBS spc_base CUDA::cudart_static CUDA::cublas CUDA::cublasLt)
 # Same code generation options as the reference's NVRTC build of these kernels.

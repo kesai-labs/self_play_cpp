@@ -1,5 +1,8 @@
 #include "ppo/trainer.hpp"
 
+#include "ppo/numa_binding.hpp"
+#include "ppo/policy_config.hpp"
+
 #include "env/cpu_topology.hpp"
 #include "env/env_pool.hpp"
 #include "env/seed_chain.hpp"
@@ -37,63 +40,6 @@ using Clock = std::chrono::steady_clock;
 
 double seconds_between(Clock::time_point start, Clock::time_point end) {
     return std::chrono::duration<double>(end - start).count();
-}
-
-// ---- NUMA binding (rl.py:1244-1290)
-
-// NUMA node of a CUDA device from sysfs, or nullopt when it is unknown (single-socket machines report -1).
-std::optional<int> gpu_numa_node(int device_index) {
-    char pci_bus_id[32] = {};
-    if (cudaDeviceGetPCIBusId(pci_bus_id, sizeof pci_bus_id, device_index) != cudaSuccess) return std::nullopt;
-    std::string id = pci_bus_id;
-    for (char &character : id) {
-        if (character >= 'A' && character <= 'F') character = (char) (character - 'A' + 'a');
-    }
-    std::ifstream file("/sys/bus/pci/devices/" + id + "/numa_node");
-    int node = -1;
-    if (!(file >> node) || node < 0) return std::nullopt;
-    return node;
-}
-
-// Pins this process (and the worker threads it creates later) to the CPUs of the GPU's NUMA node, shared evenly
-// with the other ranks whose GPUs sit on the same node. Returns whether the CPUs were bound.
-bool bind_process_to_gpu_numa_node(int device_index, int local_rank_count) {
-    const char *numa_bind = std::getenv("SPC_NUMA_BIND");
-    if (numa_bind != nullptr && std::string_view(numa_bind) == "0") return false;
-    std::optional<int> numa_node = gpu_numa_node(device_index);
-    if (!numa_node) return false;
-    std::ifstream cpulist_file(std::format("/sys/devices/system/node/node{}/cpulist", *numa_node));
-    std::string cpulist;
-    if (!std::getline(cpulist_file, cpulist)) return false;
-    std::vector<int> node_cpus = parse_cpulist(cpulist);
-    std::vector<int> allowed = current_thread_affinity();
-    std::sort(node_cpus.begin(), node_cpus.end());
-    std::sort(allowed.begin(), allowed.end());
-    std::vector<int> cpus;
-    std::set_intersection(node_cpus.begin(), node_cpus.end(), allowed.begin(), allowed.end(), std::back_inserter(cpus));
-    if (cpus.empty()) {
-        std::println("NUMA bind skipped: GPU {} is on node {} but none of its CPUs are in this process's affinity mask",
-                     device_index, *numa_node);
-        return false;
-    }
-    std::vector<int> node_devices;
-    for (int device = 0; device < local_rank_count; ++device) {
-        if (gpu_numa_node(device) == numa_node) node_devices.push_back(device);
-    }
-    std::vector<int> share_cpus = cpus;
-    if (node_devices.size() > 1) {
-        std::vector<CpuCore> node_cores = read_cpu_cores(cpus);
-        int share_idx = (int) (std::find(node_devices.begin(), node_devices.end(), device_index) - node_devices.begin());
-        share_cpus.clear();
-        for (const CpuCore &core : rank_core_share(node_cores, (int) node_devices.size(), share_idx)) {
-            share_cpus.insert(share_cpus.end(), core.cpus.begin(), core.cpus.end());
-        }
-    }
-    const std::vector<int> &bound = share_cpus.empty() ? cpus : share_cpus;
-    set_current_thread_affinity(bound);
-    std::println("GPU {} on NUMA node {}: process and env workers bound to {} CPUs ({} local ranks on this node)",
-                 device_index, *numa_node, bound.size(), node_devices.size());
-    return !share_cpus.empty();
 }
 
 // ---- metrics
@@ -225,46 +171,6 @@ void expect(Trainer &trainer, std::expected<void, std::string> result, std::stri
     if (!result) fail(trainer, std::format("{}: {}", what, result.error()));
 }
 
-PolicyShape shape_from_config(const TrainerConfig &config, const ObservationLayout &layout) {
-    PolicyObservationLayout observation{
-        .ego_feature_count = layout.ego_feature_count,
-        .context_feature_count = layout.context_feature_count,
-        .partner_slot_count = layout.partner_slot_count,
-        .partner_feature_count = layout.partner_feature_count,
-        .lane_slot_count = layout.lane_slot_count,
-        .lane_feature_count = layout.lane_feature_count,
-        .boundary_slot_count = layout.boundary_slot_count,
-        .boundary_feature_count = layout.boundary_feature_count,
-        .traffic_control_slot_count = layout.traffic_control_slot_count,
-        .traffic_control_feature_count = layout.traffic_control_feature_count,
-        .traffic_control_type_count = layout.traffic_control_type_count,
-        .traffic_control_state_count = layout.traffic_control_state_count,
-        .valid_count_feature_count = layout.valid_count_feature_count,
-        .row_float_count = layout.row_float_count,
-    };
-    const PolicyConfig &policy = config.policy;
-    PolicySizes sizes{
-        .ego_width = policy.ego_input_size,
-        .partner_width = policy.partner_input_size,
-        .lane_width = policy.lane_input_size,
-        .boundary_width = policy.boundary_input_size,
-        .traffic_control_width = policy.traffic_control_input_size,
-        .context_width = policy.context_input_size,
-        .hidden_width = policy.backbone_hidden_size,
-        .backbone_layer_count = policy.backbone_num_layers,
-        .actor_head_width = policy.actor_hidden_size,
-        .critic_head_width = policy.critic_hidden_size,
-        .action_count = sim_discrete_action_count(),
-    };
-    PolicyDesign design{
-        .trunk_activation = policy.backbone_activation == Activation::relu ? TrunkActivation::relu : TrunkActivation::gelu,
-        .encoder_norm = config.extensions.encoder_norm == EncoderNormKind::rms_norm ? EncoderNorm::rms_norm
-                                                                                    : EncoderNorm::layer_norm,
-        .fp32_heads = policy.fp32_heads,
-        .shared_network = config.extensions.shared_network,
-    };
-    return policy_shape(observation, sizes, design);
-}
 
 // Workers per env batch (vec.batch_size) when the config says "auto". The reference steps half of the workers
 // while the GPU serves the other half. This trainer prefers a quarter:
@@ -603,6 +509,7 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
 
 }  // namespace
 
+
 void trainer_request_stop() { stop_requested.store(true); }
 
 FlopWindow trainer_flop_window(int64_t window_agent_steps, int64_t window_trained_transitions, const PolicyFlops &flops,
@@ -716,7 +623,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
 
     // ---- policy and buffers
     const ObservationLayout layout = env_pool_observation_layout(trainer.pool);
-    PolicyShape shape = shape_from_config(config, layout);
+    PolicyShape shape = trainer_policy_shape(config, layout);
     policy_create(trainer.device, trainer.policy, shape);
     trainer.policy.inference_head_on_tensor_cores = config.runtime.inference_head_on_tensor_cores;
     trainer.flops = policy_matmul_flops_per_transition(shape);

@@ -6,6 +6,8 @@ endif()
 spc_add_library(spc_ppo
     SOURCES
         checkpoint.cpp
+        numa_binding.cpp
+        policy_config.cpp
         ppo_epoch.cpp
         ppo_update.cpp
         rollout.cpp

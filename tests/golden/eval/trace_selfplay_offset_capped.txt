@@ -1,0 +1,592 @@
+# reference eval trace: tools/export_eval_goldens.py trace, case selfplay_offset_capped
+case selfplay_offset_capped
+benchmark selfplay_fast
+overrides num_scenarios=7 vec.num_envs=2 eval.num_agents=128 env.scenario_length=30
+benchmark_env max_scenarios_per_batch=1
+scenario_offset 1003
+num_scenarios 7
+train_seed 1045
+vec_seed 1045
+workers 2
+total_steps 120
+action_seed 3225151043
+env allow_map_subset bool false
+env base_max_speed_mps float 0x1.4000000000000p+4
+env collision_behavior str stop
+env compute_eval_metrics bool true
+env conditioning_speed_scale float 0x1.0000000000000p+1
+env control_mode str control_vehicles
+env disable_red_light_infractions bool true
+env disable_stop_sign_infractions bool true
+env dt float 0x1.113404ea4a8c1p-4
+env eval_mode int 1
+env eval_perceived_size_margin_m float 0x1.999999999999ap-3
+env eval_standstill_jerk_deadband_mps3 float 0x1.8000000000000p+0
+env eval_training_render bool false
+env goal_heading_max_deg float 0x1.e000000000000p+5
+env goal_radius float 0x1.4000000000000p+3
+env goal_reach_requires_speed bool true
+env goal_regen_mode str finite
+env goal_source str route
+env goal_speed float 0x1.8000000000000p+1
+env inactive_agent_threshold float 0x1.999999999999ap-2
+env init_mode str create_all_valid
+env init_step int 0
+env init_step_min_horizon int 20
+env map_dir str ${EVAL_ROOT}/opengigaflow/resources/carla
+env max_agents_per_env int 50
+env max_goal_spacing float 0x1.9000000000000p+7
+env max_scenarios_per_batch int 1
+env max_speed_mps null null
+env min_agents_per_env int 1
+env min_goal_spacing float 0x1.4000000000000p+4
+env non_sdc_controller str policy
+env non_vehicle_controller str auto
+env num_agents int 128
+env num_goals int 3
+env num_maps int 8
+env obs_boundary_stride int 1
+env obs_dropout_boundary float 0x0.0p+0
+env obs_dropout_lane float 0x0.0p+0
+env obs_lane_stride int 2
+env obs_lane_width_clip_max_m float 0x0.0p+0
+env obs_lane_width_clip_min_m float 0x0.0p+0
+env obs_norm_goal_offset_m float 0x1.2c00000000000p+9
+env obs_norm_road_seg_length_m float 0x1.4000000000000p+3
+env obs_norm_road_seg_width_m float 0x1.4000000000000p+2
+env obs_norm_speed_mps float 0x1.e000000000000p+5
+env obs_norm_veh_length_m float 0x1.4000000000000p+3
+env obs_norm_veh_width_m float 0x1.4000000000000p+2
+env obs_norm_xy_offset_m float 0x1.9000000000000p+7
+env obs_norm_z_m float 0x1.4000000000000p+3
+env obs_partner_split_length_m float 0x0.0p+0
+env obs_range_partner_m float 0x1.9000000000000p+7
+env obs_range_road_behind_m float 0x1.e000000000000p+5
+env obs_range_road_front_m float 0x1.9000000000000p+7
+env obs_range_road_side_m float 0x1.9000000000000p+5
+env obs_range_traffic_control_m float 0x1.9000000000000p+7
+env obs_slots_boundary_n int 50
+env obs_slots_lane_n int 70
+env obs_slots_partners_n int 40
+env obs_slots_traffic_controls_n int 4
+env obs_stride_merge_segments bool true
+env obs_traffic_light_yellow_remaining bool true
+env offroad_behavior str stop
+env partner_blindness_duration_seconds float 0x1.8000000000000p+1
+env partner_blindness_prob float 0x0.0p+0
+env partner_blindness_prob_min float 0x0.0p+0
+env partner_blindness_trigger_prob float 0x0.0p+0
+env pdm_horizon_s float 0x1.0000000000000p+2
+env phantom_braking_duration_seconds float 0x1.8000000000000p+1
+env phantom_braking_prob float 0x0.0p+0
+env phantom_braking_trigger_prob float 0x0.0p+0
+env pose_noise_xy_m float 0x0.0p+0
+env pose_noise_yaw_deg float 0x0.0p+0
+env preload_map_cache bool true
+env red_light_train_front_margin_m float 0x1.3333333333333p-2
+env replay_expert_agents int 1
+env resample_frequency int 30
+env reward_center_bias float 0x0.0p+0
+env reward_collision float 0x1.8000000000000p+1
+env reward_comfort float 0x1.999999999999ap-5
+env reward_conditioning bool true
+env reward_goal float 0x1.0000000000000p+0
+env reward_lane_align float 0x1.999999999999ap-6
+env reward_lane_center float 0x1.f212d77318fc5p-9
+env reward_offroad float 0x1.8000000000000p+1
+env reward_overspeed float 0x1.999999999999ap-4
+env reward_randomization bool false
+env reward_reverse float 0x1.47ae147ae147bp-8
+env reward_stop_line float 0x1.0000000000000p+0
+env reward_timestep float 0x1.a36e2eb1c432dp-16
+env reward_vel_align float 0x1.0000000000000p+0
+env reward_velocity float 0x1.47ae147ae147bp-9
+env scenario_length int 30
+env scripted_pedestrian_ratio float 0x0.0p+0
+env sdc_controller str policy
+env simulation_mode str gigaflow
+env spawn_heading_max_deg float 0x0.0p+0
+env spawn_lateral_offset_max_frac float 0x0.0p+0
+env speed_limit_random_delta_mps float 0x1.370a3d70a3d71p+3
+env speed_limit_random_max_mps float 0x1.20e147ae147aep+5
+env speed_limit_random_min_mps float 0x1.63d70a3d70a3dp+0
+env speed_limit_random_prob float 0x0.0p+0
+env stagger_first_episode bool false
+env stop_sign_behavior str stop
+env stop_signs_enabled bool true
+env termination_mode bool false
+env traffic_light_behavior str stop
+env traffic_light_green_min_s float 0x1.8000000000000p+1
+env traffic_light_yellow_max_s float 0x1.8000000000000p+1
+env traffic_light_yellow_min_s float 0x1.0000000000000p+1
+env traffic_lights_enabled bool true
+env use_map_cache bool true
+env use_neighbor_cache bool true
+window 0 1003 4
+window 1 1007 3
+agents_per_batch 256
+reset obs a42596fd
+step 0 obs 3bd68a5b rew ebd4bbf5 term 0d968558 trunc 0d968558
+step 1 obs 5761b193 rew 11cc2e13 term 0d968558 trunc 0d968558
+step 2 obs 9196c654 rew 1b40e3e0 term 0d968558 trunc 0d968558
+step 3 obs 1b16746d rew 546a2c2c term 0d968558 trunc 0d968558
+step 4 obs 9883e48b rew 0a058a50 term 0d968558 trunc 0d968558
+step 5 obs c4607262 rew cd455625 term 0d968558 trunc 0d968558
+step 6 obs c0d78eec rew 1910a94a term 0d968558 trunc 0d968558
+step 7 obs ad2b196a rew d1814e05 term 0d968558 trunc 0d968558
+step 8 obs b7739132 rew 59feb15d term 0d968558 trunc 0d968558
+step 9 obs 383cf737 rew 463cf96b term 0d968558 trunc 0d968558
+step 10 obs c91dfd65 rew 80861e49 term 0d968558 trunc 0d968558
+step 11 obs eba48a17 rew 8414e9e7 term 0d968558 trunc 0d968558
+step 12 obs 7b0dca12 rew 2453b302 term 0d968558 trunc 0d968558
+step 13 obs d88e588a rew 19c51af7 term 0d968558 trunc 0d968558
+step 14 obs 11bd9f4d rew eb45a45f term 0d968558 trunc 0d968558
+step 15 obs 68907eda rew 687659e3 term 0d968558 trunc 0d968558
+step 16 obs 2bc0d52c rew 5aa1f686 term 0d968558 trunc 0d968558
+step 17 obs 053a67d0 rew e52cd829 term 0d968558 trunc 0d968558
+step 18 obs 92b42b70 rew 84d870cf term 0d968558 trunc 0d968558
+step 19 obs 0188da8a rew 6238660e term 0d968558 trunc 0d968558
+step 20 obs 5f3903b8 rew 6cd9e8c2 term 0d968558 trunc 0d968558
+step 21 obs 5ecb4d99 rew 0f2cf977 term 0d968558 trunc 0d968558
+step 22 obs f2912f51 rew fb328b12 term 0d968558 trunc 0d968558
+step 23 obs f4945e12 rew e1a8abb7 term 0d968558 trunc 0d968558
+step 24 obs 93a3962c rew 031faefb term 0d968558 trunc 0d968558
+step 25 obs a73c3c28 rew e7bfcfbc term 0d968558 trunc 0d968558
+step 26 obs 28b74eb5 rew 5f83160c term 0d968558 trunc 0d968558
+step 27 obs 31a52cbb rew ce9e1613 term 0d968558 trunc 0d968558
+step 28 obs 92a6780f rew c486afc7 term 0d968558 trunc 0d968558
+step 29 obs 34bd9da6 rew 15337d96 term 0d968558 trunc 613287c6
+episode step 29 index 0
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.e000000000000p+4
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.c959920000000p-4
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.21735a0000000p-4
+  velocity_progress_sum float 0x0.0p+0
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.912f820000000p-2
+  avg_distance_per_infraction float 0x1.3995380000000p+5
+  total_distance_travelled_sum float 0x1.3995380000000p+5
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.02d9920000000p-8
+  reward_components/lane_center float 0x1.1bb8760000000p-11
+  reward_components/comfort float -0x1.b22d0c0000000p-4
+  reward_components/velocity float 0x0.0p+0
+  reward_components/timestep float -0x1.9293280000000p-15
+  reward_components/reverse float -0x1.2080ac0000000p-9
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.40f2ce0000000p-5
+  comfort_score float 0x1.eb851e0000000p-5
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.e000000000000p+4
+  seed int 7538668942290142021
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town04.bin
+  scenario_id str Town04
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  agents_per_batch int 256
+episode step 29 index 1
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.e000000000000p+4
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.35831e0000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.83c1300000000p-4
+  velocity_progress_sum float 0x0.0p+0
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.c4a2a40000000p-2
+  avg_distance_per_infraction float 0x1.61cc500000000p+5
+  total_distance_travelled_sum float 0x1.61cc500000000p+5
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.ac4e580000000p-8
+  reward_components/lane_center float 0x1.11efec0000000p-11
+  reward_components/comfort float -0x1.22d0e40000000p-3
+  reward_components/velocity float 0x0.0p+0
+  reward_components/timestep float -0x1.9174b40000000p-15
+  reward_components/reverse float -0x1.9227be0000000p-9
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.6a1bb60000000p-5
+  comfort_score float 0x1.47ae140000000p-4
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.e000000000000p+4
+  seed int 127520358764105776
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town10HD.bin
+  scenario_id str Town10HD
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  agents_per_batch int 256
+step 30 obs c1054fd5 rew ccce22a5 term 0d968558 trunc 3d0a2b75
+step 31 obs 2b670861 rew 2eca1c96 term 0d968558 trunc 3d0a2b75
+step 32 obs 8f22cea1 rew 5ec0c70c term 0d968558 trunc 3d0a2b75
+step 33 obs d7dee5fd rew a8e978c0 term 0d968558 trunc 3d0a2b75
+step 34 obs 9f9662b1 rew 83dc7a3e term 0d968558 trunc 3d0a2b75
+step 35 obs dd746d82 rew e101fdb7 term 0d968558 trunc 3d0a2b75
+step 36 obs cd4dd9a7 rew df41ce62 term 0d968558 trunc 3d0a2b75
+step 37 obs 3061215b rew bdccdee1 term 0d968558 trunc 3d0a2b75
+step 38 obs 3525e027 rew a8264cf4 term 0d968558 trunc 3d0a2b75
+step 39 obs 1dbb6927 rew 8278eff3 term 0d968558 trunc 3d0a2b75
+step 40 obs 277fa4b0 rew 2c9369ab term 0d968558 trunc 3d0a2b75
+step 41 obs f4b294a8 rew 2c6b44ac term 0d968558 trunc 3d0a2b75
+step 42 obs e0a111ba rew 35744657 term 0d968558 trunc 3d0a2b75
+step 43 obs d4aa98af rew 39eb8be9 term 0d968558 trunc 3d0a2b75
+step 44 obs 1ab68625 rew 794c5cb9 term 0d968558 trunc 3d0a2b75
+step 45 obs 5ab2f2bd rew f344a731 term 0d968558 trunc 3d0a2b75
+step 46 obs 12eee450 rew 66c1b2e6 term 0d968558 trunc 3d0a2b75
+step 47 obs 7491c5b2 rew 6c1dce0a term 0d968558 trunc 3d0a2b75
+step 48 obs b9ff6d8c rew 73978866 term 0d968558 trunc 3d0a2b75
+step 49 obs 84c55e26 rew 72d39352 term 0d968558 trunc 3d0a2b75
+step 50 obs 0f17169f rew c71cb7b7 term 0d968558 trunc 3d0a2b75
+step 51 obs 7e5b6d2a rew 40e28e9f term 0d968558 trunc 3d0a2b75
+step 52 obs 625661a7 rew 816926ed term 0d968558 trunc 3d0a2b75
+step 53 obs c0dc57c4 rew e71c61a7 term 0d968558 trunc 3d0a2b75
+step 54 obs 6cd8e3fb rew 1adadc50 term 0d968558 trunc 3d0a2b75
+step 55 obs 7beadfc6 rew 6dde0535 term 0d968558 trunc 3d0a2b75
+step 56 obs ed7bb223 rew 98c24a66 term 0d968558 trunc 3d0a2b75
+step 57 obs 89c5997b rew 6ced4b19 term 0d968558 trunc 3d0a2b75
+step 58 obs bc56c909 rew d273a1fe term 0d968558 trunc 3d0a2b75
+step 59 obs 2cd95733 rew 11b9e566 term 0d968558 trunc 613287c6
+episode step 59 index 0
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.e000000000000p+4
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.3036900000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.7b900a0000000p-4
+  velocity_progress_sum float 0x1.5c77360000000p-8
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.b264c80000000p-2
+  avg_distance_per_infraction float 0x1.538a260000000p+5
+  total_distance_travelled_sum float 0x1.538a260000000p+5
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.b5810a0000000p-8
+  reward_components/lane_center float 0x1.205ce60000000p-11
+  reward_components/comfort float -0x1.1cac080000000p-3
+  reward_components/velocity float 0x1.be42520000000p-16
+  reward_components/timestep float -0x1.8d426c0000000p-15
+  reward_components/reverse float -0x1.bcfe540000000p-9
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.5b83d00000000p-5
+  comfort_score float 0x1.47ae140000000p-5
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.e000000000000p+4
+  seed int 4443057392520756660
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town05.bin
+  scenario_id str Town05
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  agents_per_batch int 256
+episode step 59 index 1
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.e000000000000p+4
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.194cc60000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.62fc920000000p-4
+  velocity_progress_sum float 0x1.03ea500000000p-7
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.99e00a0000000p-2
+  avg_distance_per_infraction float 0x1.4060040000000p+5
+  total_distance_travelled_sum float 0x1.4060040000000p+5
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.4929ae0000000p-8
+  reward_components/lane_center float 0x1.21503a0000000p-11
+  reward_components/comfort float -0x1.0a3d740000000p-3
+  reward_components/velocity float 0x1.4cdb9c0000000p-15
+  reward_components/timestep float -0x1.8f37be0000000p-15
+  reward_components/reverse float -0x1.78cd4a0000000p-9
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.47e6700000000p-5
+  comfort_score float 0x1.47ae140000000p-5
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.e000000000000p+4
+  seed int 6399200190750204312
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town01.bin
+  scenario_id str Town01
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  agents_per_batch int 256
+step 60 obs 3c8657ce rew 769380c8 term 0d968558 trunc 3d0a2b75
+step 61 obs 24ad973a rew 88a1f747 term 0d968558 trunc 3d0a2b75
+step 62 obs 0b54be7f rew 00752b96 term 0d968558 trunc 3d0a2b75
+step 63 obs 74f8b26f rew 98cef25b term 0d968558 trunc 3d0a2b75
+step 64 obs 7cf1c6a0 rew 17798430 term 0d968558 trunc 3d0a2b75
+step 65 obs d8c7f2f0 rew 7c91d20a term 0d968558 trunc 3d0a2b75
+step 66 obs 0e79c7ea rew 3e7accbb term 0d968558 trunc 3d0a2b75
+step 67 obs 693ad4c1 rew 95d7b715 term 0d968558 trunc 3d0a2b75
+step 68 obs d9d36a10 rew 543ca68b term 0d968558 trunc 3d0a2b75
+step 69 obs e9eccece rew eef8f81a term 0d968558 trunc 3d0a2b75
+step 70 obs 3cdc53de rew 8d8feeac term 0d968558 trunc 3d0a2b75
+step 71 obs a0c87f1d rew f83711dc term 0d968558 trunc 3d0a2b75
+step 72 obs 3cbb8f7f rew 42c71f79 term 0d968558 trunc 3d0a2b75
+step 73 obs 61535a93 rew b989e73c term 0d968558 trunc 3d0a2b75
+step 74 obs bdb4cfd0 rew f24c0c32 term 0d968558 trunc 3d0a2b75
+step 75 obs 9513303f rew 20f37bec term 0d968558 trunc 3d0a2b75
+step 76 obs 595c039e rew cdc16797 term 0d968558 trunc 3d0a2b75
+step 77 obs 59dfd331 rew bc919a23 term 0d968558 trunc 3d0a2b75
+step 78 obs 2b252e1a rew 63018689 term 0d968558 trunc 3d0a2b75
+step 79 obs 00306cb4 rew 4b4b7018 term 0d968558 trunc 3d0a2b75
+step 80 obs ae50b7e6 rew 59857638 term 0d968558 trunc 3d0a2b75
+step 81 obs 5d9a6a8f rew a06a43a1 term 0d968558 trunc 3d0a2b75
+step 82 obs c0038075 rew 0efa42d8 term 0d968558 trunc 3d0a2b75
+step 83 obs 1235de37 rew 809d277f term 0d968558 trunc 3d0a2b75
+step 84 obs c60a37da rew 14c13b16 term 0d968558 trunc 3d0a2b75
+step 85 obs 8a449a18 rew 8df3e1b8 term 0d968558 trunc 3d0a2b75
+step 86 obs d5472769 rew ba838118 term 0d968558 trunc 3d0a2b75
+step 87 obs bc56ca3f rew 3756f8e7 term 0d968558 trunc 3d0a2b75
+step 88 obs b90652df rew f496e0e8 term 0d968558 trunc 3d0a2b75
+step 89 obs a3b35772 rew 3d821052 term 0d968558 trunc 613287c6
+episode step 89 index 0
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.e000000000000p+4
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.454eca0000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.9c54a20000000p-4
+  velocity_progress_sum float 0x1.5bcbcc0000000p-10
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.83d8d80000000p-2
+  avg_distance_per_infraction float 0x1.2f28340000000p+5
+  total_distance_travelled_sum float 0x1.2f28340000000p+5
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.6a5c420000000p-8
+  reward_components/lane_center float 0x1.275b280000000p-11
+  reward_components/comfort float -0x1.353f7e0000000p-3
+  reward_components/velocity float 0x1.bd66cc0000000p-18
+  reward_components/timestep float -0x1.9056380000000p-15
+  reward_components/reverse float -0x1.738e700000000p-9
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.3647180000000p-5
+  comfort_score float 0x1.eb851e0000000p-5
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.e000000000000p+4
+  seed int 3108115453001949763
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town06.bin
+  scenario_id str Town06
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  agents_per_batch int 256
+episode step 89 index 1
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.e000000000000p+4
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.0f7d3c0000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.529a460000000p-4
+  velocity_progress_sum float 0x1.5af18c0000000p-11
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.89ea8c0000000p-2
+  avg_distance_per_infraction float 0x1.33e69e0000000p+5
+  total_distance_travelled_sum float 0x1.33e69e0000000p+5
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.9dd0580000000p-8
+  reward_components/lane_center float 0x1.1998940000000p-11
+  reward_components/comfort float -0x1.fbe76e0000000p-4
+  reward_components/velocity float 0x1.bc4f4c0000000p-19
+  reward_components/timestep float -0x1.912d140000000p-15
+  reward_components/reverse float -0x1.6751240000000p-9
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.3b22080000000p-5
+  comfort_score float 0x1.eb851e0000000p-5
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.e000000000000p+4
+  seed int 5475237425627929785
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town02.bin
+  scenario_id str Town02
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  agents_per_batch int 256
+step 90 obs 49314abe rew 729f2607 term 0d968558 trunc c4b7eacd
+step 91 obs ce4ef828 rew 6d7ecd54 term 0d968558 trunc c4b7eacd
+step 92 obs 89b92e3c rew 797fc178 term 0d968558 trunc c4b7eacd
+step 93 obs ac4f79bd rew 7798c477 term 0d968558 trunc c4b7eacd
+step 94 obs 820b07f4 rew 596d5501 term 0d968558 trunc c4b7eacd
+step 95 obs 298080af rew 937abd74 term 0d968558 trunc c4b7eacd
+step 96 obs 21b96124 rew 93c8bd65 term 0d968558 trunc c4b7eacd
+step 97 obs 484344fd rew 305d6028 term 0d968558 trunc c4b7eacd
+step 98 obs 9bb95640 rew 7ccc3946 term 0d968558 trunc c4b7eacd
+step 99 obs 48c1b086 rew 0f6ec2ed term 0d968558 trunc c4b7eacd
+step 100 obs 5530207e rew bb249269 term 0d968558 trunc c4b7eacd
+step 101 obs 521ee6f3 rew c2af00e9 term 0d968558 trunc c4b7eacd
+step 102 obs b7dc6ab1 rew f191ab84 term 0d968558 trunc c4b7eacd
+step 103 obs 5a326482 rew a5788557 term 0d968558 trunc c4b7eacd
+step 104 obs d0a4fa41 rew ca2353f7 term 0d968558 trunc c4b7eacd
+step 105 obs aac7547a rew 47975d37 term 0d968558 trunc c4b7eacd
+step 106 obs 2874774b rew bdc794a4 term 0d968558 trunc c4b7eacd
+step 107 obs 4ade9a91 rew 8577f203 term 0d968558 trunc c4b7eacd
+step 108 obs 01ea596e rew be87340d term 0d968558 trunc c4b7eacd
+step 109 obs 84352b90 rew ea7bc0a1 term 0d968558 trunc c4b7eacd
+step 110 obs 232acf86 rew 4968b9e2 term 0d968558 trunc c4b7eacd
+step 111 obs 9058aa1e rew 381147c7 term 0d968558 trunc c4b7eacd
+step 112 obs aa9b675b rew 120ee4dc term 0d968558 trunc c4b7eacd
+step 113 obs 231e63f0 rew 35959228 term 0d968558 trunc c4b7eacd
+step 114 obs 5e7f5c83 rew 0234cd77 term 0d968558 trunc c4b7eacd
+step 115 obs dead09da rew 13c8a8bf term 0d968558 trunc c4b7eacd
+step 116 obs 580e6e68 rew 1f3d6c47 term 0d968558 trunc c4b7eacd
+step 117 obs ec1ec049 rew 876c4d58 term 0d968558 trunc c4b7eacd
+step 118 obs 42bc415e rew 14926cb0 term 0d968558 trunc c4b7eacd
+step 119 obs 42bc415e rew 1cb365cd term 0d968558 trunc 96948960
+episode step 119 index 0
+  n float 0x1.9000000000000p+5
+  pedestrian_collision_rate float 0x0.0p+0
+  pedestrian_crossings float 0x0.0p+0
+  pedestrian_bystanders float 0x0.0p+0
+  offroad_rate float 0x0.0p+0
+  episode_length float 0x1.e000000000000p+4
+  collision_rate float 0x0.0p+0
+  episode_return float -0x1.19b60a0000000p-3
+  red_light_violation_rate float 0x0.0p+0
+  stop_sign_violation_rate float 0x0.0p+0
+  comfort_violation_count float 0x1.5acb700000000p-4
+  velocity_progress_sum float 0x1.88e4f60000000p-8
+  num_goals_reached float 0x0.0p+0
+  lane_center_rate float 0x1.0000000000000p+0
+  dnf_rate float 0x1.0000000000000p+0
+  score float 0x0.0p+0
+  avg_speed_per_agent float 0x1.f6872e0000000p-2
+  avg_distance_per_infraction float 0x1.88cbd80000000p+5
+  total_distance_travelled_sum float 0x1.88cbd80000000p+5
+  total_infraction_count float 0x0.0p+0
+  reward_components/collision float 0x0.0p+0
+  reward_components/offroad float 0x0.0p+0
+  reward_components/red_light float 0x0.0p+0
+  reward_components/stop_sign float 0x0.0p+0
+  reward_components/goal float 0x0.0p+0
+  reward_components/lane_align float -0x1.0212f80000000p-7
+  reward_components/lane_center float 0x1.18648c0000000p-11
+  reward_components/comfort float -0x1.0418960000000p-3
+  reward_components/velocity float 0x1.f727fa0000000p-16
+  reward_components/timestep float -0x1.9517c00000000p-15
+  reward_components/reverse float -0x1.a2c41a0000000p-9
+  reward_components/overspeed float 0x0.0p+0
+  at_fault_collision_rate float 0x0.0p+0
+  driving_direction_score float 0x1.0000000000000p+0
+  speed_limit_compliance float 0x1.0000000000000p+0
+  making_progress_rate float 0x0.0p+0
+  progress_ratio float 0x1.9205c00000000p-5
+  comfort_score float 0x1.1eb8520000000p-3
+  multi_lane_time float 0x0.0p+0
+  multi_lane_score float 0x1.0000000000000p+0
+  active_agent_count float 0x1.9000000000000p+5
+  episode_timestep float 0x1.e000000000000p+4
+  seed int 1586171825450596231
+  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town07.bin
+  scenario_id str Town07
+  env_slot float 0x0.0p+0
+  summary_type str evaluation_episode
+  agents_per_batch int 256
+end

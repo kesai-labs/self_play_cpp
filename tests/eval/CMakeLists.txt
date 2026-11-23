@@ -17,3 +17,21 @@ if(NOT SPC_SANITIZER)
         LABELS "gpu;parity" TIMEOUT 900 SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()
+
+# ---- The C++ self-play evaluation (src/eval). Goldens: tests/golden/eval/, written by tools/export_eval_goldens.py.
+function(spc_add_eval_test name)
+    cmake_parse_arguments(ARG "" "TIMEOUT" "LABELS;LIBS" ${ARGN})
+    if(NOT ARG_TIMEOUT)
+        set(ARG_TIMEOUT 300)
+    endif()
+    spc_add_test(${name} SOURCES ${name}.cpp LIBS ${ARG_LIBS} LABELS ${ARG_LABELS} TIMEOUT ${ARG_TIMEOUT})
+    target_compile_definitions(${name} PRIVATE SPC_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/${name}_output")
+endfunction()
+spc_add_eval_test(test_eval_report LIBS spc_eval_report spc_eval_replay spc_env LABELS cpu parity)
+spc_add_eval_test(test_eval_config LIBS spc_eval_config LABELS cpu parity)
+spc_add_eval_test(test_eval_replay LIBS spc_eval_replay LABELS cpu parity TIMEOUT 600)
+# Development tool: the evaluation's policy against observations, logits and actions the reference recorded.
+if(TARGET spc_eval_runner)
+    spc_add_eval_test(test_eval_runner LIBS spc_eval_runner LABELS gpu parity TIMEOUT 600)
+    spc_add_executable(eval_policy_probe SOURCES eval_policy_probe.cpp LIBS spc_eval_runner)
+endif()

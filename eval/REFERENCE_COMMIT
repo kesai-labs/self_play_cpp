@@ -176,8 +176,10 @@ added scripts/kesai/eval_then_report.sh
 added scripts/kesai/report_run_evals.sh
 added scripts/kesai/submit_eval.sh
 added scripts/kesai/submit_run_evals.sh
+added scripts/slurm/eval_selfplay_cpp.sh
 added tests/spc/test_ensure_pt_checkpoint.py
 added tests/spc/test_eval_only_copy.py
+added tests/spc/test_selfplay_cpp_job.py
 added tests/spc/test_site_scripts.py
 added tests/spc/test_trainer_designs.py
 added tests/spc/test_trainer_run_dirs.py

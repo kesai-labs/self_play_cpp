@@ -95,6 +95,7 @@ set(SPC_MODULE_DIRS
     src/policy          # parameter layout, forward and backward passes
     src/ppo             # rollout buffer, advantages, loss, optimiser, training loop
     src/comm            # single-rank and MPI + NCCL communication
+    src/eval            # the self-play evaluation (spc_eval): benchmark config, eval loop, reports
     src/app             # the trainer executable
     tests/harness
     tests/base

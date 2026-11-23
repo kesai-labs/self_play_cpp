@@ -61,13 +61,16 @@ void encoder_inputs_create(gpu::Device &device, EncoderInputs &inputs, const Pol
     }
 }
 
-// Decodes every encoder's block of the rows (row b is observation_rows[row_index ? row_index[b] : b]).
+// Decodes every encoder's block of the rows (row b is observation_rows[row_index ? row_index[b] : b]): f16 rows, or
+// f32 rows when rows_f32 is set.
 void encoder_inputs_prepare(gpu::Device &device, const PolicyShape &shape, EncoderInputs &inputs,
-                            const uint16_t *observation_rows, const int32_t *row_index, int row_count) {
+                            const uint16_t *observation_rows, const float *rows_f32, const int32_t *row_index,
+                            int row_count) {
     for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
         const EncoderShape &encoder = shape.encoders[encoder_idx];
         SpcObsBlock obs = encoder.obs;
         obs.rows = observation_rows;
+        obs.rows_f32 = rows_f32;
         obs.row_index = row_index;
         obs.row_stride = shape.observation.row_float_count;
         SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, row_count, encoder.feature_pad,
@@ -164,6 +167,7 @@ PolicyShape policy_shape(const PolicyObservationLayout &observation, const Polic
         encoder.concat_offset = shape.concat_width;
         encoder.obs = SpcObsBlock{
             .rows = nullptr,
+            .rows_f32 = nullptr,
             .row_index = nullptr,
             .row_stride = observation.row_float_count,
             .column_offset = column,
@@ -419,8 +423,12 @@ void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspa
     workspace.values = gpu::device_alloc<float>(device, rows, "inference.values");
 }
 
-void policy_forward_inference(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,
-                              const uint16_t *observation_rows, const int32_t *row_index, int row_count) {
+namespace {
+
+// policy_forward_inference from f16 rows (observation_rows) or f32 rows (rows_f32, when set).
+void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,
+                       const uint16_t *observation_rows, const float *rows_f32, const int32_t *row_index,
+                       int row_count) {
     const PolicyShape &shape = policy.shape;
     SPC_CHECK(row_count >= 1 && row_count <= workspace.row_capacity, "row_count {} exceeds the workspace capacity {}",
               row_count, workspace.row_capacity);
@@ -440,7 +448,7 @@ void policy_forward_inference(gpu::Device &device, const Policy &policy, Inferen
     // networks instead of two each).
     // both networks read the same decoded inputs: prepared on the main stream, in front of the fork
     device_stage(device, "inference inputs");
-    encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, row_index, row_count);
+    encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, rows_f32, row_index, row_count);
     device_stage(device, "inference encoders");
     if (shared_network(shape)) {
         // One backbone pass (ReLU trunk: the encoder kernels apply the first ReLU, the products the others), then
@@ -525,6 +533,20 @@ void policy_forward_inference(gpu::Device &device, const Policy &policy, Inferen
         }
     }
     device_stage(device, "other");
+}
+
+}  // namespace
+
+void policy_forward_inference(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,
+                              const uint16_t *observation_rows, const int32_t *row_index, int row_count) {
+    SPC_CHECK(observation_rows != nullptr, "policy_forward_inference needs observation rows");
+    forward_inference(device, policy, workspace, observation_rows, nullptr, row_index, row_count);
+}
+
+void policy_forward_inference_f32(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,
+                                  const float *observation_rows, const int32_t *row_index, int row_count) {
+    SPC_CHECK(observation_rows != nullptr, "policy_forward_inference_f32 needs observation rows");
+    forward_inference(device, policy, workspace, nullptr, observation_rows, row_index, row_count);
 }
 
 // ---- training
@@ -690,7 +712,7 @@ void policy_prepare_chunk(gpu::Device &device, const Policy &policy, TrainWorksp
     SPC_CHECK(row_count >= 1 && row_count <= workspace.row_capacity, "row_count {} exceeds the workspace capacity {}",
               row_count, workspace.row_capacity);
     device_stage(device, "prepare encoder inputs");
-    encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, row_index, row_count);
+    encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, nullptr, row_index, row_count);
     device_stage(device, "other");
 }
 
