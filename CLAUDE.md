@@ -25,6 +25,8 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
   `tools/check_eval_drift.sh` guards.
 - Eval jobs run for a full training once it has finished. Every result, log and cache stays in the cluster project
   folder; the environments and checkouts they use outside of it are only read.
+- The evaluations of a run are submitted all at once and run in parallel in `dev` (user, 2026-11-23:
+  "You can let them run in parallel on the dev partition"): `eval/scripts/kesai/submit_run_evals.sh`.
 
 ## wandb
 - Runs go to the server, team and project named in `tools/wandb_env.sh` (user, 2026-11-22): team `bern_jaeger-ke-sai`,
@@ -34,6 +36,11 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
   the tools read it themselves (`src/wandb/README.md`).
 - The trainer uploads through `spc_wandb` (`wandb=true wandb_project=self_play_cpp`); it never talks to the network
   itself. No model upload.
+- wandb work is never a Slurm job of its own (user, 2026-11-23: "we need to let the wandb stuff not be seperate jobs
+  but be part of the eval or train job so it doesn't use additional cpus (leads to fragmentation)"). A training
+  uploads itself (`wandb=true`), an evaluation job reports its result at its end
+  (`eval/scripts/kesai/eval_then_report.sh`). Anything else (an upload by hand, reading the server) runs at the end
+  of, or as a step inside (`srun --jobid=<job> --overlap`), a job that runs anyway.
 
 ## Models
 - Never run sub-agents on Sonnet or Haiku. Use Fable, or Opus 5.5 when the task allows.

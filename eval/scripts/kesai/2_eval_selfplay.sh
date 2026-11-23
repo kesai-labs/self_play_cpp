@@ -13,8 +13,8 @@
 # Self-play eval of one trained run on our cluster: our values for scripts/slurm/eval_selfplay.sh, which documents the
 # settings. Submit from the checkout root (eval/), once experiments/logs exists:
 #   RUN_DIR=<run directory inside the project folder> sbatch -w <node> scripts/kesai/2_eval_selfplay.sh
-# TOTAL_SCENARIOS and SCENARIO_LENGTH empty = the benchmark's. WANDB_REPORT stays 0: the runs of this repository's
-# trainer have no wandb run.
+# TOTAL_SCENARIOS and SCENARIO_LENGTH empty = the benchmark's. WANDB_REPORT (the generic job's own report) stays
+# 0; with REPORT_TO_WANDB=1 the job reports its result to wandb at its end (eval_then_report.sh).
 # Changed against the reference, whose script is a job array over the three seeds of one of its experiments on four
 # nodes: one run per job, named by RUN_DIR, on one node (the 80,000 scenarios took 30 minutes on four nodes there,
 # so about two hours here), and every setting can be given in the environment (a try-out, for example:
@@ -28,6 +28,7 @@ EVAL_OUTPUT_DIR_NAME=${EVAL_OUTPUT_DIR_NAME:-}
 TOTAL_SCENARIOS=${TOTAL_SCENARIOS:-}
 SCENARIO_LENGTH=${SCENARIO_LENGTH:-}
 WANDB_REPORT=${WANDB_REPORT:-0}
+REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}
 # empty = the node's CPUs / GPUS_PER_NODE: 60 env workers per shard on a whole node (x 5 scenarios = 300 per
 # 9000-step episode)
 WORKERS_PER_GPU=${WORKERS_PER_GPU:-}
@@ -38,4 +39,4 @@ case "$EVAL_OUTPUT_DIR_NAME" in
     */*|..) echo "EVAL_OUTPUT_DIR_NAME=$EVAL_OUTPUT_DIR_NAME must be a folder name without a slash" >&2; exit 1 ;;
 esac
 
-exec bash scripts/slurm/eval_selfplay.sh
+REPORT_KIND=selfplay exec bash scripts/kesai/eval_then_report.sh scripts/slurm/eval_selfplay.sh

@@ -172,6 +172,7 @@ added REFERENCE_COMMIT
 added data_utils/__init__.py
 added scripts/check_import_origin.py
 added scripts/ensure_pt_checkpoint.sh
+added scripts/kesai/eval_then_report.sh
 added scripts/kesai/report_run_evals.sh
 added scripts/kesai/submit_eval.sh
 added scripts/kesai/submit_run_evals.sh

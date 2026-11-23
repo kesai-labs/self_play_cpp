@@ -21,9 +21,8 @@
 
 Cluster (see the headers of the scripts): `tools/cluster_build_test.sbatch` (build, whole suite, benchmark),
 `tools/cluster_bench.sbatch "<spc_bench arguments>"...`, `tools/cluster_train.sbatch <overrides>` (one rank per
-GPU, one or two nodes; add `wandb=true wandb_project=self_play_cpp` to upload the run),
-`tools/cluster_wandb_follow.sbatch <project> <group> <run folder>...` (uploaders for trainings that run without
-`wandb=true`, as one small job).
+GPU, one or two nodes; with `wandb=true wandb_project=self_play_cpp`, which every full run gets, the trainer
+uploads the run itself: there are no wandb jobs, `src/wandb/README.md`).
 
 Example (dev PC, 32 GB GPU):
 

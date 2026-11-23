@@ -24,12 +24,11 @@ spc_wandb check                                              # logs in, prints t
 spc_wandb upload runs/<name> --project self_play_cpp         # a finished or stopped run; repeatable
 spc_wandb follow runs/<name> --project self_play_cpp         # a training that is running without wandb=true
 spc_wandb config runs/<name>                                 # prints the settings as they would be uploaded
-sbatch -w rtx-06 tools/cluster_wandb_follow.sbatch self_play_cpp <group> <run folder>=<tag> ...   # followers as one small job
-sbatch -w rtx-01 tools/cluster_wandb_report.sbatch self_play_cpp <run folder>   # upload, then the evaluations' results
 ```
 
 - `upload` reports the run as finished when its last step reached `train.total_timesteps`, else as stopped; `--mark finished|stopped|failed|open` overrides that.
 - `follow` without a trainer ends when the run is complete. A trainer that writes nothing for 15 minutes (`--idle-seconds`) shows as stopped until lines come again.
+- **None of this is ever a Slurm job of its own** (user, 2026-11-23: a small extra job takes a few CPUs of a node and keeps whole-node jobs off it). A training uploads itself (`wandb=true`); an evaluation job brings its run up to date (`upload`) and reports its result as its last step (`eval/scripts/kesai/eval_then_report.sh`, `eval/README.md`). Anything by hand (an upload of an old run, a look at what the server holds) runs at the end of, or as a step inside (`srun --jobid=<job> --overlap ...`), a job that runs anyway.
 - Exit codes: 0 done, 1 error, 2 wrong arguments, 3 the server could not be reached at the end and part of the run is not on it (upload the folder again).
 
 **Where things go is never guessed.** The server (`--base-url` or `WANDB_BASE_URL`) and the entity (`--entity` or `WANDB_ENTITY`) must be given: the default entity of a key can be a team the runs do not belong in. The project comes from `--project`, `WANDB_PROJECT`, or the run's `wandb_project` when the run was trained with `wandb=true` (a run trained without it carries only the default of the settings file). After creating a run the answer is checked: a run that the server put anywhere but where it was sent is never written to.
@@ -107,8 +106,7 @@ If wandb changes these requests, the uploads fail with the server's answer in th
 | `test_wandb_api` | the requests' bodies and the reading of the answers the real server gives; error sorting |
 | `test_wandb_uploader` | every line exactly once and in place through partial uploads, outages, lost answers, unusable lines; wrong folder refused; followers with and without a trainer |
 | `test_wandb_follower` | the trainer's side with the real `spc_wandb` as the follower; starts that fail leave no process behind |
-| `wandb_follow_launcher` (`test_follow_launcher.sh`) | `tools/cluster_wandb_follow.sbatch` without Slurm: one uploader per folder with its arguments, and a stop signal that reaches the uploaders and is waited for (it fails for both earlier versions of the launcher that lost the signal) |
-| `wandb_report_job` (`test_report_job.sh`) | `tools/cluster_wandb_report.sbatch` without Slurm, started as Slurm starts it: the upload first, to this project's server and team; the evaluations' report only after a successful upload; the exit code of what failed |
+| `eval/tests/spc/test_wandb_report.py`, `test_site_scripts.py` (Python, CTest `eval_python_tests`) | the report at the end of an evaluation job: only when asked for and only after an evaluation that went through, for the job's own evaluation; the run's upload first, with the key file and never the key in the uploader's environment; nothing reported after a failed upload; one upload or report of a run at a time |
 | `tests/ppo/test_trainer` (gpu) | a tiny training with `wandb=true`: same model bit for bit as without, lines on the server, a relaunch continues the run; a refused start ends before training |
 
 `stand_in_server.hpp` is a small HTTP server on 127.0.0.1; `fake_wandb_server.hpp` puts a wandb server on it that answers as the real one was seen to answer, with failures that can be ordered in advance.
@@ -117,4 +115,4 @@ If wandb changes these requests, the uploads fail with the server's answer in th
 
 ## Evaluation results
 
-The evaluations (`eval/`) write their headline numbers into a run's page as `final_eval/...` with wandb's Python library: `eval/scripts/kesai/report_run_evals.sh` (see `eval/README.md`, "On the cluster"). It needs the run to be on the server and no longer running; `spc_wandb upload <run folder>` makes sure of both. `tools/cluster_wandb_report.sbatch <project> <run folder>` is both steps as one small job, to be queued behind a run's last evaluation job (`sbatch -w rtx-01 --dependency=afterany:<job id> ...`). Do not put such steps into `sbatch --wrap`: a wrapped line runs under `/bin/sh`, which is dash on the cluster, and `source` does not exist there (job 6929 of 2026-11-22 failed that way).
+The evaluations (`eval/`) write their headline numbers into a run's page as `final_eval/...` with wandb's Python library, each evaluation job at its own end: `eval/scripts/kesai/eval_then_report.sh` calls `report_run_evals.sh` for the job's evaluation (see `eval/README.md`, "On the cluster"). The report needs the run to be on the server and no longer running; the step runs `spc_wandb upload <run folder>` first, which makes sure of both and sends nothing for a run whose training uploaded itself. It looks for the program in the checkout the run was trained in (`<checkout>/build/release/src/app/spc_wandb`), which `tools/cluster_train.sbatch` builds with the trainer.

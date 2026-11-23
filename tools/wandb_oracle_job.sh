@@ -14,7 +14,8 @@
 #                         go on where the one before ended)
 #   oracle_<tag>_py       wandb's Python library with the reference trainer's calls
 #
-# Run it from a checkout with a built spc_wandb, on a compute node (tools/cluster_run.sbatch). Everything it and
+# Run it from a checkout with a built spc_wandb, on a compute node, at the end of or as a step inside a job that runs
+# anyway (`srun --jobid=<job> --overlap ...`): wandb work is never a Slurm job of its own (CLAUDE.md). Everything it and
 # the library write stays under tmp/wandb_oracle of the checkout; the reference's venv is only read. The runs stay
 # in the scratch project.
 set -uo pipefail

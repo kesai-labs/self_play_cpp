@@ -31,10 +31,17 @@ REPORTED_SETTINGS = (
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
 for name in {REPORTED_SETTINGS}; do echo "SETTING $name=${{!name-<unset>}}"; done
+exit "${{GENERIC_JOB_EXIT_CODE:-0}}"
+"""
+# The stand-in for scripts/kesai/report_run_evals.sh in the tests of eval_then_report.sh: one line per call.
+REPORT_STAND_IN = """#!/bin/bash
+echo "$* | RUN_DIR=$RUN_DIR" >> "$REPORT_RECORD"
+exit "${REPORT_EXIT_CODE:-0}"
 """
 # settings of the shell that runs the tests must not reach the scripts
 NOT_INHERITED = set(REPORTED_SETTINGS.split()) | {"PD", "VENV", "SLURM_SUBMIT_DIR", "COMPLETE_RUN", "CKPT", "SBATCH"}
 NOT_INHERITED |= {"CARLA_CACHE_SOURCE", "AFTER_JOB", "EVALUATIONS"}
+NOT_INHERITED |= {"REPORT_TO_WANDB", "REPORT_KIND", "GENERIC_JOB_EXIT_CODE", "REPORT_RECORD", "REPORT_EXIT_CODE", "WANDB_REPORT"}
 NOT_INHERITED -= {"HOME", "PYTHONDONTWRITEBYTECODE"}
 SITE_SCRIPTS_WITH_A_RUN = (
     "2_eval_selfplay.sh",
@@ -43,6 +50,14 @@ SITE_SCRIPTS_WITH_A_RUN = (
     "5_eval_longest6_v1.sh",
     "6_eval_longest6_v2.sh",
 )
+# the name under which each site script's evaluation is reported to wandb (scripts/kesai/report_run_evals.sh)
+REPORT_KINDS = {
+    "2_eval_selfplay.sh": "selfplay",
+    "3_eval_nuplan_reactive.sh": "nuplan_reactive",
+    "4_eval_nuplan_nonreactive.sh": "nuplan_nonreactive",
+    "5_eval_longest6_v1.sh": "longest6_v1",
+    "6_eval_longest6_v2.sh": "longest6_v2",
+}
 
 
 @pytest.fixture
@@ -298,6 +313,82 @@ def test_a_bin_folder_without_bins_is_refused(site):
     assert_refused(result, "no city bins")
 
 
+# ---- scripts/kesai/eval_then_report.sh: the report to wandb is the last step of the evaluation job
+
+
+def put_report_stand_in(site):
+    """Replaces the stand-in checkout's report script by one that records its calls. -> the record's path."""
+    (site["root"] / "scripts" / "kesai" / "report_run_evals.sh").write_text(REPORT_STAND_IN)
+    return site["inside"] / "report_calls.txt"
+
+
+def report_calls(record):
+    return record.read_text().splitlines() if record.exists() else []
+
+
+@pytest.mark.parametrize("script", SITE_SCRIPTS_WITH_A_RUN)
+def test_a_job_reports_its_own_evaluation_at_its_end_when_asked(site, script):
+    run_dir = make_run(site["inside"])
+    record = put_report_stand_in(site)
+    result = run_site_script(
+        site, script, RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, **own_city_bins(site)
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    # one report, for this job's evaluation alone (the run's other evaluations report themselves), after the job
+    assert report_calls(record) == [f"{REPORT_KINDS[script]} | RUN_DIR={run_dir}"]
+    assert result.stdout.index("REACHED") < result.stdout.index(f"reporting {REPORT_KINDS[script]} to wandb")
+    # the generic job's own report, which wants the key in the job's environment, stays off
+    assert "WANDB_REPORT=1" not in result.stdout
+
+
+@pytest.mark.parametrize("script", SITE_SCRIPTS_WITH_A_RUN)
+@pytest.mark.parametrize("setting", [{}, {"REPORT_TO_WANDB": 0}])
+def test_a_job_does_not_report_unless_asked(site, script, setting):
+    """A job submitted by hand (a try-out on part of a node, fewer scenarios) leaves the run's wandb page alone."""
+    run_dir = make_run(site["inside"])
+    record = put_report_stand_in(site)
+    result = run_site_script(site, script, RUN_DIR=run_dir, REPORT_RECORD=record, **setting, **own_city_bins(site))
+    assert result.returncode == 0 and "REACHED" in result.stdout, result.stdout + result.stderr
+    assert report_calls(record) == []
+
+
+@pytest.mark.parametrize("script", SITE_SCRIPTS_WITH_A_RUN)
+def test_a_failed_evaluation_is_not_reported_and_fails_the_job(site, script):
+    run_dir = make_run(site["inside"])
+    record = put_report_stand_in(site)
+    result = run_site_script(
+        site, script, RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, GENERIC_JOB_EXIT_CODE=3,
+        **own_city_bins(site),
+    )  # fmt: skip
+    assert result.returncode == 3 and "REACHED" in result.stdout, result.stdout + result.stderr
+    assert "nothing is reported to wandb" in result.stdout
+    assert report_calls(record) == []
+    # and without the report switched on the job's exit code is the evaluation's as well
+    plain = run_site_script(site, script, RUN_DIR=run_dir, GENERIC_JOB_EXIT_CODE=4, **own_city_bins(site))
+    assert plain.returncode == 4
+
+
+def test_a_report_that_fails_fails_the_job_whose_evaluation_went_through(site):
+    run_dir = make_run(site["inside"])
+    record = put_report_stand_in(site)
+    result = run_site_script(
+        site, "2_eval_selfplay.sh", RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, REPORT_EXIT_CODE=5
+    )
+    assert result.returncode == 5 and "REACHED" in result.stdout, result.stdout + result.stderr
+    assert report_calls(record) == [f"selfplay | RUN_DIR={run_dir}"]
+    assert "the report ended with exit code 5" in result.stdout
+
+
+def test_the_step_refuses_to_report_an_evaluation_without_a_name(site):
+    """A site script that forgot REPORT_KIND would report nothing; it is told before the evaluation starts."""
+    record = put_report_stand_in(site)
+    environment = site_environment(site, {"REPORT_TO_WANDB": 1, "REPORT_RECORD": record})
+    command = ["bash", "scripts/kesai/eval_then_report.sh", "scripts/slurm/eval_selfplay.sh"]
+    result = subprocess.run(command, cwd=site["root"], env=environment, capture_output=True, text=True)
+    assert result.returncode != 0 and "REPORT_KIND must name the evaluation" in result.stderr
+    assert "REACHED" not in result.stdout and report_calls(record) == []
+
+
 # ---- scripts/kesai/submit_eval.sh
 
 
@@ -338,13 +429,17 @@ def test_the_submit_script_refuses_what_the_job_would_refuse_later(site):
 
 def run_submit_run_evals(site, arguments, failing_call=0, **settings):
     """With a stand-in for sbatch that hands out job ids 101, 102, ... like `sbatch --parsable` and records its
-    calls; its call number failing_call fails. -> (result, the calls' arguments)."""
+    calls and the REPORT_TO_WANDB it was started with (sbatch hands its environment to the job); its call number
+    failing_call fails. -> (result, the calls' arguments, the calls' REPORT_TO_WANDB)."""
     stand_in = site["outside"] / "sbatch_stand_in.sh"
     calls_path = site["outside"] / "sbatch_calls.txt"
+    report_settings_path = site["outside"] / "sbatch_report_settings.txt"
     calls_path.write_text("")
+    report_settings_path.write_text("")
     stand_in.write_text(
         "#!/bin/bash\n"
         f'echo "$*" >> "{calls_path}"\n'
+        f'echo "${{REPORT_TO_WANDB-<unset>}}" >> "{report_settings_path}"\n'
         f'call=$(wc -l < "{calls_path}")\n'
         f'[ "$call" = "{failing_call}" ] && {{ echo "sbatch: error: stand-in failure" >&2; exit 1; }}\n'
         'echo "$((100 + call));cluster"\n'
@@ -353,47 +448,53 @@ def run_submit_run_evals(site, arguments, failing_call=0, **settings):
     environment = site_environment(site, {"SBATCH": stand_in, **settings})
     command = ["bash", str(site["root"] / "scripts" / "kesai" / "submit_run_evals.sh"), *arguments]
     result = subprocess.run(command, cwd=site["outside"], env=environment, capture_output=True, text=True)
-    return result, calls_path.read_text().splitlines()
+    return result, calls_path.read_text().splitlines(), report_settings_path.read_text().splitlines()
 
 
-def test_the_evaluations_of_a_run_are_queued_one_after_the_other(site):
+def test_the_evaluations_of_a_run_are_submitted_all_at_once(site):
+    """In parallel (user, 2026-11-23): each waits for the training alone, none for another evaluation, and no node
+    is named, so they spread over the free nodes."""
     run_dir = make_run(site["inside"])
-    result, calls = run_submit_run_evals(site, ["-w", "some-node"], RUN_DIR=run_dir, AFTER_JOB="77")
+    result, calls, report_settings = run_submit_run_evals(site, [], RUN_DIR=run_dir, AFTER_JOB="77")
     assert result.returncode == 0, result.stdout + result.stderr
-    # shortest first; no AlpaSim; the first one waits for the training, each further one for the one before it
-    assert calls == [
-        "--parsable --dependency=afterok:77 -w some-node scripts/kesai/3_eval_nuplan_reactive.sh",
-        "--parsable --dependency=afterany:101 -w some-node scripts/kesai/4_eval_nuplan_nonreactive.sh",
-        "--parsable --dependency=afterany:102 -w some-node scripts/kesai/6_eval_longest6_v2.sh",
-        "--parsable --dependency=afterany:103 -w some-node scripts/kesai/5_eval_longest6_v1.sh",
-        "--parsable --dependency=afterany:104 -w some-node scripts/kesai/2_eval_selfplay.sh",
+    assert calls == [  # no AlpaSim
+        "--parsable --dependency=afterok:77 scripts/kesai/3_eval_nuplan_reactive.sh",
+        "--parsable --dependency=afterok:77 scripts/kesai/4_eval_nuplan_nonreactive.sh",
+        "--parsable --dependency=afterok:77 scripts/kesai/6_eval_longest6_v2.sh",
+        "--parsable --dependency=afterok:77 scripts/kesai/5_eval_longest6_v1.sh",
+        "--parsable --dependency=afterok:77 scripts/kesai/2_eval_selfplay.sh",
     ]
     assert result.stdout.splitlines() == [
         "3_eval_nuplan_reactive.sh: job 101, starts afterok:77",
-        "4_eval_nuplan_nonreactive.sh: job 102, starts afterany:101",
-        "6_eval_longest6_v2.sh: job 103, starts afterany:102",
-        "5_eval_longest6_v1.sh: job 104, starts afterany:103",
-        "2_eval_selfplay.sh: job 105, starts afterany:104",
+        "4_eval_nuplan_nonreactive.sh: job 102, starts afterok:77",
+        "6_eval_longest6_v2.sh: job 103, starts afterok:77",
+        "5_eval_longest6_v1.sh: job 104, starts afterok:77",
+        "2_eval_selfplay.sh: job 105, starts afterok:77",
     ]
+    # every job reports its own result to wandb at its end: there is no report job
+    assert report_settings == ["1"] * 5
 
 
 def test_the_evaluations_of_a_finished_run_start_at_once(site):
     run_dir = make_run(site["inside"])
     chosen = "2_eval_selfplay.sh 3_eval_nuplan_reactive.sh"
-    result, calls = run_submit_run_evals(site, ["-w", "some-node", "-p", "low"], RUN_DIR=run_dir, EVALUATIONS=chosen)
+    result, calls, report_settings = run_submit_run_evals(
+        site, ["-w", "some-node", "-p", "low"], RUN_DIR=run_dir, EVALUATIONS=chosen, REPORT_TO_WANDB=0
+    )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls == [
+    assert calls == [  # the sbatch options reach every job; nothing is waited for
         "--parsable -w some-node -p low scripts/kesai/2_eval_selfplay.sh",
-        "--parsable --dependency=afterany:101 -w some-node -p low scripts/kesai/3_eval_nuplan_reactive.sh",
+        "--parsable -w some-node -p low scripts/kesai/3_eval_nuplan_reactive.sh",
     ]
-    assert result.stdout.splitlines()[0] == "2_eval_selfplay.sh: job 101"
+    assert result.stdout.splitlines() == ["2_eval_selfplay.sh: job 101", "3_eval_nuplan_reactive.sh: job 102"]
+    assert report_settings == ["0", "0"]  # the report can be switched off for all of them
 
 
-def test_a_failed_submission_ends_the_queueing(site):
+def test_a_failed_submission_ends_the_submitting(site):
     run_dir = make_run(site["inside"])
-    result, calls = run_submit_run_evals(site, ["-w", "some-node"], failing_call=2, RUN_DIR=run_dir)
+    result, calls, _ = run_submit_run_evals(site, ["-w", "some-node"], failing_call=2, RUN_DIR=run_dir)
     assert result.returncode != 0 and "submitting 4_eval_nuplan_nonreactive.sh failed" in result.stderr
     assert len(calls) == 2  # nothing was submitted after the failure
     assert result.stdout.splitlines() == ["3_eval_nuplan_reactive.sh: job 101"]
-    without_run, calls = run_submit_run_evals(site, ["-w", "some-node"])
+    without_run, calls, _ = run_submit_run_evals(site, ["-w", "some-node"])
     assert without_run.returncode != 0 and calls == []

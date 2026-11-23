@@ -31,7 +31,8 @@ NUPLAN_MAPS_ROOT=$SHARED_DATA/nuplan/maps
 NUPLAN_EXP_ROOT=$PD/experiments/nuplan_exp  # never the login shell's, which lies outside the project folder
 # CPU-bound; a worker plateaus at ~2 GB with every city map cached: 384 stay under ~770 GB of a kesai node's 1 TB
 THREADS_PER_NODE=${THREADS_PER_NODE:-$([ "$CLUSTER" = kesai ] && echo 384 || echo 128)}
-WANDB_REPORT=${WANDB_REPORT:-0}  # the runs of this repository's trainer have no wandb run
+WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job's own report (it wants the key in the job's environment): off
+REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 [ "$CITY_BIN_DIR" != "$SHARED_DATA/nuplan/PufferDrive" ] && EVAL_TAG=_bins$(basename "$CITY_BIN_DIR")
 set +a
 require_inside_project "$RUN_DIR" RUN_DIR || exit 1
@@ -74,4 +75,9 @@ if [ -n "$PROJECT_ROOT" ] && ! require_inside_project "$CITY_BIN_DIR" CITY_BIN_D
     echo "city bins: $CITY_BIN_DIR (a copy of $CITY_BIN_SOURCE)"
 fi
 
-exec bash scripts/slurm/eval_nuplan.sh
+# which of the two nuPlan evaluations this job is, for its report (the generic job's own rule for CHALLENGES)
+case "${CHALLENGES:-}" in
+    closed_loop_nonreactive_agents_opengigaflow) REPORT_KIND=nuplan_nonreactive ;;
+    *) REPORT_KIND=nuplan_reactive ;;
+esac
+REPORT_KIND=$REPORT_KIND exec bash scripts/kesai/eval_then_report.sh scripts/slurm/eval_nuplan.sh

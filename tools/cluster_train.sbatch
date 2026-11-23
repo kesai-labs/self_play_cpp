@@ -21,8 +21,10 @@
 #          env.map_dir=/cephfs/home/bjaeger/PufferDrive/opengigaflow/resources/carla_128_affine_aug_v21 \
 #          train.seed=1000 train.data_dir=runs/<name> run_name=<name> tb=true
 # A requeued or restarted job resumes from runs/<name>/trainer_state.safetensors.
-# With `wandb=true wandb_project=self_play_cpp wandb_group=<group>` among the settings the run is uploaded to wandb
-# while it trains (src/wandb/README.md); a requeued job continues the same wandb run.
+# With `wandb=true wandb_project=self_play_cpp wandb_group=<group> tag=<tag>` among the settings the run is uploaded
+# to wandb while it trains (src/wandb/README.md); a requeued job continues the same wandb run. Give every full run
+# these settings: wandb work is never a Slurm job of its own (user, 2026-11-23), so there is no uploader job for a
+# training that runs without them (the run's evaluation jobs would upload it at their end, eval/README.md).
 # Second run approved on 2026-11-21: another 8-GPU node, submitted from a checkout of its own (for example
 # <project folder>/run2 with links to ../toolchain and ../tests/golden_large), because this script builds in the
 # checkout it is submitted from and a long run must keep its binary.

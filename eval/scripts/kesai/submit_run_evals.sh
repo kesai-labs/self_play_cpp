@@ -1,16 +1,24 @@
 #!/bin/bash
-# Queues the evaluations of one training run, one after the other, on the node the sbatch options name:
-#   RUN_DIR=<absolute run directory> [AFTER_JOB=<training job id>] bash scripts/kesai/submit_run_evals.sh -w <node> [more sbatch options]
-# Order: nuPlan reactive, nuPlan non-reactive, longest6 v2, longest6 v1, self-play: the shortest first (about 20,
-# 20, 30 to 80, 60 to 75 and 120 minutes on a whole 8-GPU node), so that a node lost on the way costs the least.
-# No AlpaSim: 7_eval_alpasim.sh refuses to run. EVALUATIONS names other site scripts or another order.
-# AFTER_JOB: the first evaluation starts only when that job has ended successfully (afterok), so the evaluations
-# of a training that is still running can be queued. Every further evaluation starts when the one before it has
-# ended, however it ended (afterany): a failed evaluation does not hold up the others. Each of the jobs asks for
-# the whole node, so they never run side by side. Prints one line per submitted job. Not in the reference.
+# Submits the evaluations of one training run, all at once: they run side by side on as many nodes as are free.
+#   RUN_DIR=<absolute run directory> [AFTER_JOB=<training job id>] bash scripts/kesai/submit_run_evals.sh [sbatch options]
+# nuPlan reactive, nuPlan non-reactive, longest6 v2, longest6 v1 and self-play (about 20, 20, 30 to 80, 60 to 75 and
+# 130 minutes on a whole 8-GPU node). No AlpaSim: 7_eval_alpasim.sh refuses to run. EVALUATIONS names other site
+# scripts.
+# In parallel (user, 2026-11-23: "You can let them run in parallel on the dev partition"): every job asks for a
+# whole 8-GPU node of the site scripts' partition (dev) and names none, so Slurm takes whichever is free. The
+# partition gives this account 32 GPUs, so four of the five run at once and the fifth starts when one has ended.
+# With -w <node> among the sbatch options they all wait for that node and run there one after the other.
+# What jobs of one run share is made for it: the .pt conversion, the binding's build and the copy of the nuPlan
+# city bins hold locks, the CARLA map cache of the job home is put in place by renaming, CARLA's ports are per
+# node, and every job writes a results folder of its own.
+# AFTER_JOB: each evaluation starts only when that job has ended successfully (afterok), so the evaluations of a
+# training that is still running can be submitted.
+# Every job reports its result to wandb at its end (REPORT_TO_WANDB=1 unless it is set otherwise here; see
+# eval_then_report.sh): there is no report job. Prints one line per submitted job. Not in the reference.
 set -u
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 EVALUATIONS=${EVALUATIONS:-3_eval_nuplan_reactive.sh 4_eval_nuplan_nonreactive.sh 6_eval_longest6_v2.sh 5_eval_longest6_v1.sh 2_eval_selfplay.sh}
+export REPORT_TO_WANDB=${REPORT_TO_WANDB:-1}  # sbatch hands the submitting shell's environment to the job
 dependency=${AFTER_JOB:+afterok:$AFTER_JOB}
 for site_script in $EVALUATIONS; do
     job_id=$(bash "$SCRIPT_DIR/submit_eval.sh" "$site_script" --parsable ${dependency:+--dependency="$dependency"} "$@") \
@@ -20,5 +28,4 @@ for site_script in $EVALUATIONS; do
         ''|*[!0-9]*) echo "submit_run_evals.sh: no job id for $site_script (sbatch printed: $job_id)" >&2; exit 1 ;;
     esac
     echo "$site_script: job $job_id${dependency:+, starts $dependency}"
-    dependency=afterany:$job_id
 done

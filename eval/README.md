@@ -49,10 +49,10 @@ Each change is marked by a comment at its place ("Not in the reference", "Evalua
 | `scripts/slurm/eval_*.sh` | call `scripts/ensure_pt_checkpoint.sh`; `$VENV` instead of `.venv`; call `scripts/check_import_origin.py` with the interpreter that then runs the policy; `eval_selfplay.sh` takes `BENCHMARK` and passes `train.tf32=True` for a run with bf16 heads; `eval_nuplan.sh` puts `NUPLAN_EXP_ROOT` into this folder | see below |
 | `scripts/check_import_origin.py` (added) | fails unless every loaded module of `opengigaflow` and `data_utils`, the compiled binding included, comes from this folder | the first row: an editable install of the reference serves what this copy lacks. The reference's launchers check one module each, and not the binding |
 | `scripts/kesai/cluster_env.sh` | `EXTERNAL_HOME` (the real home, from the user database), `VENV`, `PROJECT_ROOT` (fixed on kesai) with `require_inside_project`, a job home inside this folder, no bytecode, git never looks above the home | the rules of this project on the cluster, see "On the cluster". None of it is taken from the submitting shell's environment |
-| `scripts/kesai/2_` to `7_*.sh` | `RUN_DIR` must be given, and it and every other place a script is told to write to (`COMPLETE_RUN`, `CKPT`, the self-play results folder name) must lie in the project folder; external paths from `EXTERNAL_HOME`; `PY` is never the submitting shell's; `WANDB_REPORT=0`; `2_`: one run per job on one node (the reference: an array over its three seeds on four nodes); `3_`: the city bins are read from a copy inside this folder; `7_`: refuses to run (see "On the cluster"), and has the changes it will need besides (`config_full.yaml` copied next to the evaluated checkpoint copy, a clean-up that ends only this job's enroot containers) | results must stay in the project folder; the runs of this trainer have no wandb run |
-| `scripts/kesai/submit_eval.sh`, `submit_run_evals.sh` (added) | the first calls `sbatch` for a site script from this folder, wherever it is called from; the second queues the five evaluations of a run with it, one after the other, optionally behind the training job that is still running | the jobs' log paths are relative to the directory `sbatch` is called in; a run's evaluations start without anyone waiting for its training to end |
+| `scripts/kesai/2_` to `7_*.sh` | `RUN_DIR` must be given, and it and every other place a script is told to write to (`COMPLETE_RUN`, `CKPT`, the self-play results folder name) must lie in the project folder; external paths from `EXTERNAL_HOME`; `PY` is never the submitting shell's; `WANDB_REPORT=0`, and the generic job is started through `eval_then_report.sh`, which reports the result to wandb at the end of the job when `REPORT_TO_WANDB=1`; `2_`: one run per job on one node (the reference: an array over its three seeds on four nodes); `3_`: the city bins are read from a copy inside this folder; `7_`: refuses to run (see "On the cluster"), and has the changes it will need besides (`config_full.yaml` copied next to the evaluated checkpoint copy, a clean-up that ends only this job's enroot containers) | results must stay in the project folder; the report is part of the evaluation job, never a job of its own, and the key is not in the environment of the evaluation itself |
+| `scripts/kesai/submit_eval.sh`, `submit_run_evals.sh` (added) | the first calls `sbatch` for a site script from this folder, wherever it is called from; the second submits the five evaluations of a run with it, all at once, each behind the training job when that is still running, and switches each job's report to wandb on | the jobs' log paths are relative to the directory `sbatch` is called in; a run's evaluations start without anyone waiting for its training to end and run side by side on the free nodes (user, 2026-11-23) |
 | `opengigaflow/ocean/evaluation_utils/eval_wandb_report.py` | the environment variable `WANDB_PROJECT`, when set, names the run's project instead of `wandb_project` of the run's `config.yaml`; after a report it waits up to 12 rounds (0, 3, ... 33 s) instead of 3 (0, 2, 4 s) for the server to show the new values | a run of the C++ trainer can reach wandb after its training (`spc_wandb upload`, `src/wandb/README.md`) in a project its config does not name: a run trained without `wandb=true` carries only the default. The wait: the server showed three reports only after the reference's 6 seconds, and all three were called failed although they had arrived (2026-11-22) |
-| `scripts/kesai/report_run_evals.sh` (added) | reports the finished evaluations of a run to its wandb run with that script, after the fact: the newest result folder of each evaluation that has its result file; a reported result gets `.reported_to_wandb` next to it and is not reported twice; the key is read from `.wandb_key` of the project folder into the environment of the report's Python process only | the evaluation jobs here run with `WANDB_REPORT=0`: the run may not be on wandb yet when they run, and the key should not sit in the environment of a whole evaluation job |
+| `scripts/kesai/eval_then_report.sh`, `report_run_evals.sh` (added) | the first is the last step of every site script: it runs the generic job and then, with `REPORT_TO_WANDB=1`, the second for this job's evaluation. The second brings the run up to date on wandb with the repository's `spc_wandb upload` (when the run has a `metrics.jsonl` and a program is found) and reports the named evaluations (none named: all) with the reference's report script: the newest result folder of each that has its result file; a reported result gets `.reported_to_wandb` next to it and is not reported twice. The whole step holds a lock in the run directory; the key is read from `.wandb_key` of the project folder by the uploader itself and into the environment of the report's Python process only | wandb work is never a Slurm job of its own (user, 2026-11-23: a small extra job takes CPUs of a node and keeps whole-node jobs off it). The generic jobs' own report (`WANDB_REPORT=1`) is not used: it wants the key in the environment of the whole evaluation, and a run may have to be completed on wandb first |
 | `scripts/ensure_pt_checkpoint.sh` (added) | compares `<checkpoint>.pt` with `<checkpoint>.safetensors` bit for bit and writes it (`tools/convert_checkpoint.py to-pt`) when it is missing or holds other tensors | every evaluation loads a PyTorch state_dict file; the trainer writes safetensors. The files' times decide nothing: a checkpoint copied over another one can be older than the `.pt` file of the one it replaced |
 
 **How a run of this trainer reaches the policy class.** The run directory holds `final_model.safetensors`,
@@ -136,22 +136,29 @@ Rules (CLAUDE.md and PLAN.md section 11): everything this project writes stays i
 `/cephfs/home/bjaeger/self_play_cpp`; everything outside is only read. Eval jobs may be submitted for a full
 training once it has finished.
 
-- **Results on wandb:** when a run's evaluations are through,
-  `RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh` (a small job without a GPU; the
-  repository's `tools/cluster_wandb_report.sbatch <project> <run folder>` is that job, with the run's upload in
-  front of it, and can be queued behind the last evaluation: `sbatch -w rtx-01 --dependency=afterany:<job>`)
-  writes each evaluation's headline number into the run's page as `final_eval/...`
-  (`nuplan_reactive_CLS`, `nuplan_nonreactive_CLS`, `longest6_v2_DS`, `longest6_v1_DS`,
-  `selfplay_km_per_infraction`). The run must be on wandb and no longer running there (`spc_wandb` of the repository
-  uploads it; `src/wandb/README.md`). By default the run is looked for in this project's place (server, team and
-  project as in `tools/wandb_env.sh`); `WANDB_BASE_URL`, `WANDB_ENTITY` and `WANDB_PROJECT` name another. Calling it
-  again reports only what is new.
+- **Results on wandb:** every evaluation job that `submit_run_evals.sh` submits reports its own result as its
+  last step (`REPORT_TO_WANDB=1`, `scripts/kesai/eval_then_report.sh`): the evaluation's headline number goes into
+  the run's page as `final_eval/...` (`nuplan_reactive_CLS`, `nuplan_nonreactive_CLS`, `longest6_v2_DS`,
+  `longest6_v1_DS`, `selfplay_km_per_infraction`). **There is no report job and no other wandb job** (user,
+  2026-11-23): a training uploads itself (`wandb=true`), an evaluation reports itself. Before it reports, the step
+  makes sure the run is complete and ended on wandb (`spc_wandb upload`, `src/wandb/README.md`; the program of the
+  checkout the run was trained in is found by itself, `SPC_WANDB_BINARY` names another), so a training that ran
+  without `wandb=true` gets there too. A job whose report fails ends as failed although its result is in
+  `$RUN_DIR/eval`; to report what is left of a run, run
+  `RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh` at the end of, or as a step inside
+  (`srun --jobid=<job> --overlap ...`), a job of this project that runs anyway. A job submitted by hand does not
+  report unless `REPORT_TO_WANDB=1` is set: try-outs leave the run's page alone. By default the run is looked for
+  in this project's place (server, team and project as in `tools/wandb_env.sh`); `WANDB_BASE_URL`, `WANDB_ENTITY`
+  and `WANDB_PROJECT` name another.
 - **Submit with `scripts/kesai/submit_eval.sh`** from a cluster checkout:
   `RUN_DIR=<absolute run directory> bash scripts/kesai/submit_eval.sh <script> -w <node> [-p low]`. It calls
   `sbatch` in this folder (the scripts' `PD`), which the jobs' log paths are relative to. **All evaluations of a
-  run:** `RUN_DIR=<run> [AFTER_JOB=<training job id>] bash scripts/kesai/submit_run_evals.sh -w <node>` queues
-  nuPlan reactive and non-reactive, longest6 v2 and v1 and self-play, each behind the one before it, and the first
-  behind the training job when one is named (it then starts only if the training ended successfully). Results go to
+  run:** `RUN_DIR=<run> [AFTER_JOB=<training job id>] bash scripts/kesai/submit_run_evals.sh` submits nuPlan
+  reactive and non-reactive, longest6 v2 and v1 and self-play at once, each behind the training job when one is
+  named (it then starts only if the training ended successfully). They run side by side: each asks for a whole
+  8-GPU node of `dev` and names none, four fit the partition's 32 GPUs per user, the fifth follows. What they
+  share holds locks or is put in place by renaming (the `.pt` conversion, the binding's build, the city-bin
+  copy, the CARLA map cache of the job home). Results go to
   `$RUN_DIR/eval/`, job logs to `experiments/logs/`, the binding's builds (one per Python version) into the package.
   The site scripts ask for a whole 8-GPU node. For a try-out on part of a node give the matching settings
   (`GPUS_PER_NODE=1 BENCHMARK=selfplay_fast`; nuPlan: `THREADS_PER_NODE`, which is 384 otherwise, and

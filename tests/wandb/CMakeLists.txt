@@ -25,16 +25,6 @@ if(TARGET spc_wandb)
     target_compile_definitions(test_wandb_follower PRIVATE SPC_WANDB_PROGRAM_FOR_TESTS="$<TARGET_FILE:spc_wandb>")
 endif()
 
-# tools/cluster_wandb_follow.sbatch without Slurm: one uploader per run folder, and a stop signal that reaches the
-# uploaders and is waited for (stand-ins for srun and for the program).
-add_test(NAME wandb_follow_launcher
-         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_follow_launcher.sh" "${CMAKE_SOURCE_DIR}"
-                 "${CMAKE_CURRENT_BINARY_DIR}/follow_launcher_output")
-set_tests_properties(wandb_follow_launcher PROPERTIES LABELS "cpu" TIMEOUT 120)
-
-# tools/cluster_wandb_report.sbatch without Slurm: the upload first, the evaluations' report only after it succeeded,
-# the exit code of what failed (stand-ins for the program and for the report script).
-add_test(NAME wandb_report_job
-         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_report_job.sh" "${CMAKE_SOURCE_DIR}"
-                 "${CMAKE_CURRENT_BINARY_DIR}/report_job_output")
-set_tests_properties(wandb_report_job PROPERTIES LABELS "cpu" TIMEOUT 120)
+# No launcher scripts are tested here any more: wandb work is never a Slurm job of its own (user, 2026-11-23). The
+# trainer starts its uploader itself (test_wandb_follower), and an evaluation job reports its result at its end
+# (eval/scripts/kesai/eval_then_report.sh and report_run_evals.sh, tested in eval/tests/spc).
