@@ -1,38 +1,32 @@
 """OpenGigaFlow policy as a carla_garage Leaderboard 1.0 agent (CARLA 0.9.10.1, Python 3.7, no opengigaflow imports):
-the CARLA side, talking lb1_protocol to lb1/policy_server.py, which runs ShadowEgo in the OpenGigaFlow venv per route.
+the CARLA side, talking lb1_protocol to a policy server per route (policy_server_link.py): this repository's C++
+spc_cosim_server, or the reference's lb1/policy_server.py running ShadowEgo in the OpenGigaFlow venv.
 
   python $GARAGE_WORK_DIR/leaderboard/leaderboard/leaderboard_evaluator_local.py --routes <routes.xml> \
       --scenarios $GARAGE_WORK_DIR/leaderboard/data/scenarios/eval_scenarios.json \
       --agent opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py --agent-config experiments/<run>/final_model.pt \
       --checkpoint <result.json> --track MAP --timeout 600      (with BENCHMARK=longest6 and ROUTES=<routes.xml>)
 
-Environment variables (policy_server.py reads the shadow env's COSIM_* from the inherited environment):
+Environment variables (the server reads the shadow env's COSIM_* from the inherited environment):
   SCENARIO_RUNNER_ROOT         required: carla_garage's scenario_runner checkout
-  COSIM_SERVER_PYTHON          python of the OpenGigaFlow venv (default: <repo>/.venv/bin/python)
+  COSIM_SERVER_BINARY          spc_cosim_server (then --agent-config is the run's final_model.safetensors); unset:
+  COSIM_SERVER_PYTHON          python of the OpenGigaFlow venv running policy_server.py (default: <repo>/.venv/bin/python)
+  COSIM_RECORD_DIR=/dir        every message and reply of the route as JSON lines (policy_server_link.py)
   COSIM_DEBUG_CARLA_VIEW=/dir  CARLA chase-camera mp4 per route
 """
 
 import math
 import os
 import re
-import socket
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
 import carla
-import lb1_protocol
 import numpy as np
 from leaderboard.autoagents import autonomous_agent
+from policy_server_link import PolicyServerLink  # a sibling module: the leaderboard puts this folder on sys.path
 from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
 
-
-REPO_ROOT = Path(__file__).resolve().parents[5]
-POLICY_SERVER = Path(__file__).resolve().with_name("policy_server.py")
-DEFAULT_SERVER_PYTHON = REPO_ROOT / ".venv" / "bin" / "python"
-SERVER_ENV_DROPPED = ("LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME")  # the garage env's libs/paths break the venv
-PROTOCOL_TIMEOUT_S = 600.0  # one reply per tick; the evaluator's own agent watchdog is --timeout (600 s)
-SERVER_EXIT_TIMEOUT_S = 60.0
 
 CARLA_VIEW_SENSOR_ID = "opengigaflow_chase_cam"
 CARLA_VIEW_WIDTH, CARLA_VIEW_HEIGHT, CARLA_VIEW_FOV = 960, 540, 90
@@ -225,56 +219,6 @@ class Mp4Writer:
             self.writer = None
 
 
-class PolicyServerLink:
-    """policy_server.py as a child process in the OpenGigaFlow venv, one request/reply per message."""
-
-    def __init__(self, checkpoint, route_tag):
-        python = os.environ.get("COSIM_SERVER_PYTHON", str(DEFAULT_SERVER_PYTHON))
-        if not Path(python).is_file():
-            raise FileNotFoundError(f"COSIM_SERVER_PYTHON={python} does not exist (the OpenGigaFlow venv python)")
-        self.sock, child_sock = socket.socketpair()
-        self.sock.settimeout(PROTOCOL_TIMEOUT_S)
-        env = {k: v for k, v in os.environ.items() if k not in SERVER_ENV_DROPPED}
-        env["PYTHONPATH"] = str(REPO_ROOT)
-        env["PYTHONUNBUFFERED"] = "1"  # the server shares the evaluator's log file
-        command = [
-            python,
-            str(POLICY_SERVER),
-            "--checkpoint",
-            checkpoint,
-            "--socket-fd",
-            str(child_sock.fileno()),
-            "--route-tag",
-            route_tag,
-        ]
-        self.process = subprocess.Popen(command, cwd=str(REPO_ROOT), env=env, pass_fds=(child_sock.fileno(),))
-        child_sock.close()
-        self.config = self._receive()
-        if self.config.get("type") != "config":
-            raise RuntimeError(f"policy_server.py handshake failed: {self.config!r}")
-
-    def _receive(self):
-        try:
-            message = lb1_protocol.recv_message(self.sock)
-        except (ConnectionError, socket.timeout) as error:  # noqa: UP041  (alias of TimeoutError only from 3.10)
-            raise RuntimeError(f"policy_server.py connection lost ({error}, exit code {self.process.poll()!r})")
-        if message is None:
-            raise RuntimeError(f"policy_server.py exited (code {self.process.poll()!r}) without replying")
-        return message
-
-    def request(self, message):
-        lb1_protocol.send_message(self.sock, message)
-        return self._receive()
-
-    def close(self):
-        self.sock.close()
-        try:
-            self.process.wait(timeout=SERVER_EXIT_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            print("[opengigaflow_agent_lb1] policy_server.py did not exit; killed", flush=True)
-
-
 class OpenGigaFlowAgentLB1(autonomous_agent.AutonomousAgent):
     def setup(self, path_to_conf_file, route_index=None):
         if "SCENARIO_RUNNER_ROOT" not in os.environ:
@@ -284,7 +228,7 @@ class OpenGigaFlowAgentLB1(autonomous_agent.AutonomousAgent):
         self.route_tag = f"{route_index}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
         self.debug_carla_view_dir = os.environ.get("COSIM_DEBUG_CARLA_VIEW", None)
         self.ground_truth = bool(os.environ.get("COSIM_TELEMETRY"))
-        self.server = PolicyServerLink(str(Path(path_to_conf_file).resolve()), self.route_tag)
+        self.server = PolicyServerLink(str(Path(path_to_conf_file).resolve()), self.route_tag, "[opengigaflow_agent_lb1]")
         self.partner_slots = int(self.server.config["partner_slots"])
         self.partner_max_abs_dz_m = float(self.server.config["partner_max_abs_dz_m"])
         self.light_probe_steps_m = [float(v) for v in self.server.config["light_probe_steps_m"]]
@@ -343,7 +287,7 @@ class OpenGigaFlowAgentLB1(autonomous_agent.AutonomousAgent):
         }
         reply = self.server.request({"type": "init", "route": route})
         if reply.get("type") != "ready":
-            raise RuntimeError(f"policy_server.py did not become ready: {reply!r}")
+            raise RuntimeError(f"{self.server.name} did not become ready: {reply!r}")
 
         if self.debug_carla_view_dir:
             Path(self.debug_carla_view_dir).mkdir(parents=True, exist_ok=True)

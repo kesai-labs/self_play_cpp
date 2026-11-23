@@ -10,6 +10,14 @@ step=agent_steps) per epoch). Then both runs are read back through wandb's publi
                                                             <entity>/<project>/<run id of the library>
     python tools/wandb_oracle_check.py attach  <entity>/<project>/<run id of spc_wandb>   # as an evaluation report does
     python tools/wandb_oracle_check.py show    <entity>/<project>/<run id> ...            # what the public API returns
+    python tools/wandb_oracle_check.py report-compare <run folder> <report count> <entity>/<project>/<run id of the
+                                                      Python report> <entity>/<project>/<run id of spc_wandb report>
+
+report-compare is the check of `spc_wandb report` (tools/wandb_report_oracle.sh): two runs uploaded from the same
+folder, then the same results reported into one by eval_wandb_report.py (wandb's library) and into the other by
+spc_wandb. Everything must be equal but the time stamps of the reports' lines: the lines (steps, names, values),
+the summary (values, the _source entries, _step), the state and the settings; _runtime and _timestamp of a report's
+line are checked to lie where the library puts them (after the run's last time, within the run of the check).
 
 compare exits with 1 and lists what differs. What must be equal: the number of history lines, every line's step
 and every metric value in it (bit for bit), the summary's metric values, the settings (config) with their types,
@@ -226,6 +234,92 @@ def attach_with_the_library(address):
         raise SystemExit("the line the library logged did not reach the run")
 
 
+def report_compare(run_dir, report_count, library_address, cpp_address):
+    """The run the Python report (wandb's library) reported into against the run spc_wandb reported into."""
+    rows = usable_rows(run_dir)
+    expected_lines = len(rows) + report_count
+    api = wandb.Api()
+    library_run, library_history = read_back(api, library_address, expected_lines)
+    cpp_run, cpp_history = read_back(api, cpp_address, expected_lines)
+    differences = []
+    compared_values = 0
+    started = time.time()  # nothing of the check can lie after now
+
+    if len(library_history) != expected_lines or len(cpp_history) != expected_lines:
+        differences.append(f"history lines: expected {expected_lines}, library {len(library_history)}, spc_wandb {len(cpp_history)}")
+    for index, (library_line, cpp_line) in enumerate(zip(library_history, cpp_history)):
+        library_values = {key: value for key, value in library_line.items() if key not in LEFT_OUT and value is not None}
+        cpp_values = {key: value for key, value in cpp_line.items() if key not in LEFT_OUT and value is not None}
+        if library_values.keys() != cpp_values.keys():
+            differences.append(f"line {index}: names differ: {sorted(library_values.keys() ^ cpp_values.keys())}")
+            continue
+        for key in library_values:
+            compared_values += 1
+            if not same(library_values[key], cpp_values[key]):
+                differences.append(f"line {index} {key}: library {library_values[key]!r}, spc_wandb {cpp_values[key]!r}")
+        if index < len(rows):
+            # the training's own lines: the same upload in both runs, times included
+            for key in ("_runtime", "_timestamp"):
+                compared_values += 1
+                if not same(library_line.get(key), cpp_line.get(key)):
+                    differences.append(f"line {index} {key}: library {library_line.get(key)!r}, spc_wandb {cpp_line.get(key)!r}")
+            continue
+        # a report's line: the run's time goes on from the line before (whole seconds of it, as the library keeps
+        # it on resume), and the time stamp is the moment of the report
+        for name, line, history in (("library", library_line, library_history), ("spc_wandb", cpp_line, cpp_history)):
+            compared_values += 2
+            runtime, timestamp = line.get("_runtime"), line.get("_timestamp")
+            previous_runtime = history[index - 1].get("_runtime")
+            if not isinstance(runtime, (int, float)) or runtime < math.floor(previous_runtime) or runtime > previous_runtime + 600:
+                differences.append(f"line {index} _runtime of {name}: {runtime!r} after {previous_runtime!r}")
+            if not isinstance(timestamp, (int, float)) or timestamp <= rows[-1]["wall_time"] or timestamp > started:
+                differences.append(f"line {index} _timestamp of {name}: {timestamp!r}")
+        print(f"line {index}: step {library_line.get('_step')}, _runtime library {library_line.get('_runtime')!r} "
+              f"spc_wandb {cpp_line.get('_runtime')!r}")
+
+    def is_left_out(key):
+        return key in LEFT_OUT or key.startswith("_wandb.")
+
+    library_summary = {key: value for key, value in library_run.summary_metrics.items() if not is_left_out(key)}
+    cpp_summary = {key: value for key, value in cpp_run.summary_metrics.items() if not is_left_out(key)}
+    if library_summary.keys() != cpp_summary.keys():
+        differences.append(f"summary: names differ: {sorted(library_summary.keys() ^ cpp_summary.keys())}")
+    for key in library_summary.keys() & cpp_summary.keys():
+        compared_values += 1
+        if not same(library_summary[key], cpp_summary[key]):
+            differences.append(f"summary {key}: library {library_summary[key]!r}, spc_wandb {cpp_summary[key]!r}")
+    for name, summary, history in (("library", library_run.summary_metrics, library_history),
+                                   ("spc_wandb", cpp_run.summary_metrics, cpp_history)):
+        # wandb's own entries follow the last line (the library keeps _runtime in whole seconds there: 49 after 49.078)
+        last_runtime = history[-1].get("_runtime") if history else None
+        runtime = summary.get("_runtime")
+        runtime_follows = (isinstance(runtime, (int, float)) and isinstance(last_runtime, (int, float))
+                           and math.floor(last_runtime) <= runtime <= last_runtime)
+        if history and (summary.get("_step") != history[-1]["_step"] or not runtime_follows):
+            differences.append(f"summary of {name}: _step {summary.get('_step')!r} and _runtime {runtime!r} "
+                               f"are not those of the last line")
+
+    # the settings as the two uploads left them; a report must not change them (run_name is the run's id, which
+    # differs by construction)
+    library_config = {key: value for key, value in library_run.config.items() if not key.startswith("_") and key != "run_name"}
+    cpp_config = {key: value for key, value in cpp_run.config.items() if not key.startswith("_") and key != "run_name"}
+    compared_values += 1
+    if library_config != cpp_config:
+        differences.append(f"settings differ: library {library_config!r}, spc_wandb {cpp_config!r}")
+    for name, run in (("library", library_run), ("spc_wandb", cpp_run)):
+        if run.state != "finished":
+            differences.append(f"state of {name}: {run.state!r}")
+    print(f"library   {library_address}: {len(library_history)} lines, {len(library_summary)} summary values, state {library_run.state}")
+    print(f"spc_wandb {cpp_address}: {len(cpp_history)} lines, {len(cpp_summary)} summary values, state {cpp_run.state}")
+    print(f"compared {compared_values} values (history, summary, settings)")
+    if differences:
+        print(f"{len(differences)} DIFFERENCES, the first 40:")
+        for difference in differences[:40]:
+            print("  " + difference)
+        raise SystemExit(1)
+    print("no difference")
+
+
 def show(addresses):
     """What wandb's public API returns for runs: state, history lines, the summary's size and step, the settings."""
     api = wandb.Api()
@@ -248,6 +342,8 @@ def main():
         attach_with_the_library(sys.argv[2])
     elif len(sys.argv) == 5 and sys.argv[1] == "compare":
         compare(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif len(sys.argv) == 6 and sys.argv[1] == "report-compare":
+        report_compare(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])
     else:
         raise SystemExit(__doc__)
 

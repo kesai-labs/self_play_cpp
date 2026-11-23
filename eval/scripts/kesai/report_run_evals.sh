@@ -1,7 +1,8 @@
 #!/bin/bash
 # Reports finished evaluations of one training run to the run's page on wandb: the headline number of each
-# evaluation becomes final_eval/<name> there (opengigaflow/ocean/evaluation_utils/eval_wandb_report.py, the
-# reference's report, with wandb's Python library of $VENV).
+# evaluation becomes final_eval/<name> there, with `spc_wandb report` of the repository (src/wandb/eval_report.hpp:
+# the reference's report, opengigaflow/ocean/evaluation_utils/eval_wandb_report.py, in C++; no Python and no wandb
+# library are needed).
 #   RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh [evaluation ...]
 # evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, selfplay; none = all five.
 #
@@ -15,12 +16,16 @@
 # not sit in the environment of a whole evaluation (CARLA, ray, nuPlan) for hours, and the run may have to be
 # completed on wandb first.
 #
-# The run is brought up to date first, when it is a run of this repository's trainer (it has a metrics.jsonl) and
-# a spc_wandb program is there: SPC_WANDB_BINARY, else build/release/src/app/spc_wandb of the checkout the run
-# directory lies in (<checkout>/runs/<run>), else of this checkout's repository. `spc_wandb upload` sends the lines
-# of metrics.jsonl the server lacks and marks the run as ended (src/wandb/README.md of the repository): a training
-# with wandb=true has done both itself and nothing is sent, a training without it or one whose uploader died is
-# completed here. When the upload fails nothing is reported. Without a program the run is expected to be on wandb.
+# The program: SPC_WANDB_BINARY, else build/release/src/app/spc_wandb of the checkout the run directory lies in
+# (<checkout>/runs/<run>), else of this checkout's repository; a program built before `spc_wandb report` existed
+# (2026-11-23: the checkouts of the runs trained until then) is passed over in that search, and is an error when
+# SPC_WANDB_BINARY names it. Without a program nothing is reported (an error): nothing else can report.
+#
+# The run is brought up to date first, when it is a run of this repository's trainer (it has a metrics.jsonl):
+# `spc_wandb upload` sends the lines of metrics.jsonl the server lacks and marks the run as ended (src/wandb/README.md
+# of the repository): a training with wandb=true has done both itself and nothing is sent, a training without it or
+# one whose uploader died is completed here. When the upload fails nothing is reported. A run without metrics.jsonl
+# is expected to be on wandb.
 #
 # The evaluation jobs of a run end at different times on different nodes, so the whole step holds a lock in the
 # run directory (.wandb_report.lock): two of them never upload or report at the same time.
@@ -35,7 +40,7 @@
 # tools/wandb_env.sh of the repository). WANDB_PROJECT also overrides the wandb_project of the run's config.yaml,
 # which is only the default for a run that was trained without wandb=true.
 # The key: WANDB_API_KEY, else the single line of WANDB_API_KEY_FILE (default: .wandb_key in the project folder).
-# The report's Python process gets it in its environment and spc_wandb reads the file itself; it is never printed.
+# spc_wandb reads the key file itself (a key given in the environment stays there for it); it is never printed.
 set -u
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 cd "$SCRIPT_DIR/../.." || exit 1
@@ -57,9 +62,8 @@ if [ -z "${WANDB_API_KEY:-}" ] && [ ! -f "${KEY_FILE:-/nonexistent}" ]; then
     echo "report_run_evals.sh: no wandb key: set WANDB_API_KEY or WANDB_API_KEY_FILE (looked for ${KEY_FILE:-no file})" >&2
     exit 1
 fi
-# what wandb's library keeps between calls goes into the job home, like every other cache of an evaluation job
-export WANDB_DIR=$HOME/wandb WANDB_CACHE_DIR=$HOME/.cache/wandb WANDB_CONFIG_DIR=$HOME/.config/wandb WANDB_DATA_DIR=$HOME/.local/share/wandb
-mkdir -p "$WANDB_DIR" || exit 1
+# spc_wandb reads the key file itself; a key that is given in the environment stays there for it
+[ -n "${WANDB_API_KEY:-}" ] || export WANDB_API_KEY_FILE=$KEY_FILE
 
 VAL14_SCENARIO_COUNT=1118  # scripts/slurm/eval_nuplan.sh
 LONGEST6_ROUTE_COUNT=36    # routes of longest6; a complete evaluation has one run per route, seed and repetition
@@ -103,36 +107,47 @@ if [ $# -gt 0 ]; then
 fi
 wanted() { case " $KINDS " in *" $1 "*) return 0 ;; esac; return 1; }
 
-echo "wandb: $WANDB_BASE_URL, $WANDB_ENTITY/$WANDB_PROJECT, run directory $RUN_DIR, evaluations: $KINDS"
+# The program that uploads and reports (header). Whether a program can report: one built before `spc_wandb report`
+# existed answers the command without arguments with "unknown command 'report'"; a newer one with its usage (both
+# without a request to anywhere).
+can_report() { ! "$1" report 2>&1 | grep -q "unknown command 'report'"; }
+spc_wandb=${SPC_WANDB_BINARY:-}
+if [ -n "$spc_wandb" ]; then
+    if [ ! -f "$spc_wandb" ] || [ ! -x "$spc_wandb" ]; then
+        echo "report_run_evals.sh: $spc_wandb is not a program (SPC_WANDB_BINARY)" >&2
+        exit 1
+    fi
+    if ! can_report "$spc_wandb"; then
+        echo "report_run_evals.sh: $spc_wandb has no report command (built before 2026-11-23): name a newer build (SPC_WANDB_BINARY)" >&2
+        exit 1
+    fi
+else
+    for candidate in "$(dirname "$(dirname "$RUN_DIR")")/build/release/src/app/spc_wandb" "$(dirname "$PD")/build/release/src/app/spc_wandb"; do
+        [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+        if can_report "$candidate"; then
+            spc_wandb=$candidate
+            break
+        fi
+        echo "wandb: $candidate has no report command (built before 2026-11-23); looking further"
+    done
+    if [ -z "$spc_wandb" ]; then
+        echo "report_run_evals.sh: no spc_wandb program that can report (SPC_WANDB_BINARY, build/release/src/app/spc_wandb of the run's checkout or of this repository): nothing can be reported" >&2
+        exit 1
+    fi
+fi
+
+echo "wandb: $WANDB_BASE_URL, $WANDB_ENTITY/$WANDB_PROJECT, run directory $RUN_DIR, evaluations: $KINDS, program $spc_wandb"
 
 # One upload or report of a run at a time: the run's evaluation jobs end on different nodes at their own times.
 exec 8> "$RUN_DIR/.wandb_report.lock" || exit 1
 flock 8 || exit 1
 
 # The run on wandb must be complete and ended before a result is reported into it (header).
-uploader=${SPC_WANDB_BINARY:-}
-if [ -z "$uploader" ]; then
-    for candidate in "$(dirname "$(dirname "$RUN_DIR")")/build/release/src/app/spc_wandb" "$(dirname "$PD")/build/release/src/app/spc_wandb"; do
-        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-            uploader=$candidate
-            break
-        fi
-    done
-fi
 if [ ! -f "$RUN_DIR/metrics.jsonl" ]; then
     echo "wandb: $RUN_DIR has no metrics.jsonl (not a run of this repository's trainer): nothing to upload, the run is expected to be on wandb"
-elif [ -z "$uploader" ]; then
-    echo "wandb: no spc_wandb program (SPC_WANDB_BINARY, the run's checkout, this repository): the run is expected to be on wandb"
-elif [ ! -f "$uploader" ] || [ ! -x "$uploader" ]; then
-    echo "report_run_evals.sh: $uploader is not a program (SPC_WANDB_BINARY)" >&2
-    exit 1
 else
-    echo "wandb: bringing the run up to date with $uploader"
-    (
-        # spc_wandb reads the key file itself; a key that is given in the environment stays there for it
-        [ -n "${WANDB_API_KEY:-}" ] || export WANDB_API_KEY_FILE=$KEY_FILE
-        "$uploader" upload "$RUN_DIR" --project "$WANDB_PROJECT"
-    )
+    echo "wandb: bringing the run up to date with $spc_wandb"
+    "$spc_wandb" upload "$RUN_DIR" --project "$WANDB_PROJECT"
     upload_status=$?
     if [ "$upload_status" -ne 0 ]; then
         echo "report_run_evals.sh: the upload of $RUN_DIR failed (exit code $upload_status): nothing is reported" >&2
@@ -154,12 +169,8 @@ report() {
         echo "$type: already reported ($(cat "$marker")); FORCE=1 reports it again"
         return 0
     fi
-    if (
-        if [ -z "${WANDB_API_KEY:-}" ]; then WANDB_API_KEY=$(cat "$KEY_FILE") || exit 1; fi
-        export WANDB_API_KEY
-        env -u PYTHONPATH "$VENV/bin/python" opengigaflow/ocean/evaluation_utils/eval_wandb_report.py \
-            "$type" "$result" --run-dir "$RUN_DIR" ${count:+--expected-episode-count "$count"}
-    ); then
+    if "$spc_wandb" report "$type" "$result" --run-dir "$RUN_DIR" --project "$WANDB_PROJECT" \
+        ${count:+--expected-episode-count "$count"}; then
         echo "$WANDB_ENTITY/$WANDB_PROJECT, $(date '+%F %T')" > "$marker"
     else
         echo "$type: the report failed ($result)"

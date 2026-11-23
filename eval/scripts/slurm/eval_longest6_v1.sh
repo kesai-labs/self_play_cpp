@@ -12,7 +12,8 @@
 ##SBATCH --partition <partition>         # site-specific options: uncomment and set, or pass them to sbatch
 # CARLA longest6 v1 eval of an OpenGigaFlow checkpoint through carla_garage's unmodified Leaderboard 1.0 (CARLA 0.9.10)
 # and opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py: the evaluator runs in the `garage` env (Python 3.7), the
-# agent starts lb1/policy_server.py in $SERVER_PY per route. WORKERS workers pull the route runs (routes x SEEDS) from
+# agent starts a policy server per route: this repository's spc_cosim_server (POLICY_SERVER=cpp, the default; not in
+# the reference) or lb1/policy_server.py in $SERVER_PY (POLICY_SERVER=python). WORKERS workers pull the route runs (routes x SEEDS) from
 # one queue, longest first; results.csv from garage's tools/result_parser.py, the replay gallery in $OUT/obs_html, then
 # scripts/eval/tidy_carla_run.py flattens $OUT to results.csv, run_info.txt, obs_html/, routes/ and details/.
 # Submit from the checkout root, once experiments/logs exists: RUN_DIR=experiments/<run> sbatch scripts/slurm/eval_longest6_v1.sh
@@ -20,8 +21,17 @@
 #   RUN_DIR                    the training run (holds final_model.pt and config.yaml); CKPT for another checkpoint of it.
 #                              A run of this repository's trainer holds final_model.safetensors, from which the job
 #                              writes the .pt file, and config_full.yaml
+#   POLICY_SERVER (cpp)        not in the reference: cpp = spc_cosim_server (src/cosim/README.md of the repository: the
+#                              shadow env and the policy in C++, the policy on the CPU in float32 like the reference's),
+#                              which reads the run's final_model.safetensors (the default CKPT then); python = the
+#                              reference's lb1/policy_server.py with final_model.pt, for comparison runs
+#   SPC_COSIM_SERVER           the C++ server; default: the repository's build, made or brought up to date here
+#                              (scripts/slurm/build_spc_program.sh)
+#   SPC_COSIM_PAGES            POLICY_SERVER=cpp: the C++ renderer of the replay pages (render_carla_obs_html.py's
+#                              port); default: the repository's build, as SPC_COSIM_SERVER
 #   CARLA_ROOT, GARAGE_WORK_DIR  the CARLA 0.9.10.1 install and the carla_garage checkout
-#   GARAGE_PY, SERVER_PY       python of the `garage` conda env; python of the policy servers ($VENV, job_env.sh)
+#   GARAGE_PY, SERVER_PY       python of the `garage` conda env; python of the job's own helper steps and, with
+#                              POLICY_SERVER=python, of the policy servers and the replay pages ($VENV, job_env.sh)
 #   ROUTE_DIR, ROUTES_XML      the split route xmls; the combined longest6.xml for the parser and the gallery
 #   SCENARIOS (1)              1 = eval_scenarios.json, 0 = no_scenarios.json
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; empty = seed 100, legacy layout
@@ -52,9 +62,22 @@ export GARAGE_WORK_DIR=${GARAGE_WORK_DIR:-/path/to/carla_garage}
 export GARAGE_PY=${GARAGE_PY:-/path/to/envs/garage/bin/python}   # cp37: the CARLA 0.9.10 egg
 export SERVER_PY=${SERVER_PY:-$VENV/bin/python}                  # any OpenGigaFlow-capable python
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
-# the agent finds config.yaml next to final_model.pt (or one level above a models/*.pt)
-export CKPT=${CKPT:-$RUN_DIR/final_model.pt}
-bash "$PD/scripts/ensure_pt_checkpoint.sh" "$CKPT" || exit 1  # not in the reference: .safetensors -> .pt
+POLICY_SERVER=${POLICY_SERVER:-cpp}
+case "$POLICY_SERVER" in
+    cpp)  # not in the reference: the policy server in C++, on the run's own model file
+        export CKPT=${CKPT:-$RUN_DIR/final_model.safetensors}
+        if [ -z "${SPC_COSIM_SERVER:-}" ]; then
+            SPC_COSIM_SERVER=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_cosim_server | tail -n 1) || exit 1
+        fi
+        [ -x "$SPC_COSIM_SERVER" ] || { echo "no program at SPC_COSIM_SERVER=$SPC_COSIM_SERVER"; exit 1; }
+        ;;
+    python)
+        # the agent finds config.yaml next to final_model.pt (or one level above a models/*.pt)
+        export CKPT=${CKPT:-$RUN_DIR/final_model.pt}
+        bash "$PD/scripts/ensure_pt_checkpoint.sh" "$CKPT" || exit 1  # not in the reference: .safetensors -> .pt
+        ;;
+    *) echo "POLICY_SERVER=$POLICY_SERVER must be cpp or python"; exit 1 ;;
+esac
 ROUTE_DIR=${ROUTE_DIR:-$GARAGE_WORK_DIR/leaderboard/data/longest6_split}
 ROUTES_XML=${ROUTES_XML:-$GARAGE_WORK_DIR/leaderboard/data/longest6.xml}
 COMPLETE_RUN=${COMPLETE_RUN:-}
@@ -78,6 +101,8 @@ if [ -n "$COMPLETE_RUN" ]; then
     [[ "${PREVIOUS_WALKER_SPEED_FLOOR_MPS:-0}" =~ ^0([.]0+)?$ ]] || { echo "COMPLETE_RUN=$COMPLETE_RUN was driven with the removed walker speed floor ($PREVIOUS_WALKER_SPEED_FLOOR_MPS m/s) and cannot be completed"; exit 1; }
     PREVIOUS_DYNAMICS_SOURCE=$(run_info_value dynamics_source)   # a run without the line teleported the ego, like an opengigaflow one
     [ "$PREVIOUS_DYNAMICS_SOURCE" = "carla_pedals" ] || { echo "COMPLETE_RUN=$COMPLETE_RUN was driven with the removed teleport dynamics (dynamics_source ${PREVIOUS_DYNAMICS_SOURCE:-not recorded}) and cannot be completed"; exit 1; }
+    PREVIOUS_POLICY_SERVER=$(run_info_value policy_server)   # a run without the line was driven by policy_server.py
+    [ "${PREVIOUS_POLICY_SERVER:-python}" = "$POLICY_SERVER" ] || { echo "COMPLETE_RUN=$COMPLETE_RUN was driven by the ${PREVIOUS_POLICY_SERVER:-python} policy server: complete it with POLICY_SERVER=${PREVIOUS_POLICY_SERVER:-python}"; exit 1; }
     PREVIOUS_PEDAL_REVERSE=$(run_info_value pedal_reverse)   # written by runs from before reverse was removed
     [ "${PREVIOUS_PEDAL_REVERSE:-0}" = "0" ] || { echo "COMPLETE_RUN=$COMPLETE_RUN was driven with the removed pedal reverse (pedal_reverse $PREVIOUS_PEDAL_REVERSE) and cannot be completed"; exit 1; }
     # the run's own shadow-env settings unless set here; one the run did not record keeps shadow_ego.py's default
@@ -157,6 +182,7 @@ if [ -z "$COMPLETE_RUN" ]; then
         echo "checkpoint $CKPT"; echo "routes $ROUTE_DIR ($ROUTES_XML)"; echo "scenarios $SCENARIO_FILE"
         echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
         echo "dynamics_source carla_pedals"   # COMPLETE_RUN refuses a run without it
+        echo "policy_server $POLICY_SERVER"
         echo "port_base $PORT_BASE"
         echo "git $GIT_STATE"
     } > "$OUT/run_info.txt"
@@ -197,22 +223,42 @@ export BENCHMARK=longest6 DATAGEN=0
 cd "$PD" || exit 1
 OMP_THREADS=${OMP_NUM_THREADS:-$([ "$WORKERS" -ge 16 ] && echo 2 || echo 4)}
 export OMP_NUM_THREADS=$OMP_THREADS MKL_NUM_THREADS=$OMP_THREADS OPENBLAS_NUM_THREADS=$OMP_THREADS NUMEXPR_NUM_THREADS=$OMP_THREADS
-export COSIM_SERVER_PYTHON=$SERVER_PY
 export COSIM_DEVICE=${COSIM_DEVICE:-cpu}
 export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-20000}
-export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; render_carla_obs_html.py renders all pages into $OUT/obs_html
+export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; the job renders all pages into $OUT/obs_html at its end
 
-PATH="$(dirname "$SERVER_PY"):$PATH" bash "$PD/scripts/slurm/build_ext_if_changed.sh" "$PD" || exit 1
-IMPORTED_CORE=$(env -u PYTHONPATH PYTHONPATH="$PD" "$SERVER_PY" -c "import opengigaflow.ocean.cosim.carla.shadow_ego as s; print(s.__file__)") \
-    || { echo "ERROR: shadow env import failed in $SERVER_PY (see traceback above)"; exit 1; }
-case "$IMPORTED_CORE" in
-    "$PD"/*) echo "shadow env: $IMPORTED_CORE" ;;
-    *) echo "ERROR: shadow env imported from '$IMPORTED_CORE', expected $PD"; exit 1 ;;
-esac
-# not in the reference: the simulator binding and data_utils must be this checkout's too
-env -u PYTHONPATH PYTHONPATH="$PD" "$SERVER_PY" "$PD/scripts/check_import_origin.py" "$PD" || exit 1
-# the shadow env's eval settings of this run: COSIM_EVAL_DEFAULTS unless set, validated by a ShadowEgo of the checkpoint
-SHADOW_SETTINGS=$(env -u PYTHONPATH PYTHONPATH="$PD" "$SERVER_PY" - "$CKPT" <<'EOF'
+# the simulator binding for SERVER_PY: the Python policy servers and their replay pages (viz.py imports it), and the
+# HTML report (analyze_carla_cosim.py imports opengigaflow)
+if [ "$POLICY_SERVER" = python ] || [ "$REPORT" = "1" ]; then
+    PATH="$(dirname "$SERVER_PY"):$PATH" bash "$PD/scripts/slurm/build_ext_if_changed.sh" "$PD" || exit 1
+fi
+if [ "$POLICY_SERVER" = cpp ]; then
+    export COSIM_SERVER_BINARY=$SPC_COSIM_SERVER
+    unset COSIM_SERVER_PYTHON
+    echo "policy server: $SPC_COSIM_SERVER"
+    # the shadow env's eval settings of this run: the defaults unless set, validated against the checkpoint's run
+    SHADOW_SETTINGS=$(env -u LD_LIBRARY_PATH "$SPC_COSIM_SERVER" --checkpoint "$CKPT" --print-settings) \
+        || { echo "ERROR: invalid COSIM_* eval settings for $CKPT (see the message above)"; exit 1; }
+    # not in the reference: the replay pages in C++ too (render_carla_obs_html.py's port), built before the routes run
+    if [ "$OBS_HTML" != "0" ] && [ "$LOGGING" = "1" ]; then
+        if [ -z "${SPC_COSIM_PAGES:-}" ]; then
+            SPC_COSIM_PAGES=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_cosim_pages | tail -n 1) || exit 1
+        fi
+        [ -x "$SPC_COSIM_PAGES" ] || { echo "no program at SPC_COSIM_PAGES=$SPC_COSIM_PAGES"; exit 1; }
+    fi
+else
+    export COSIM_SERVER_PYTHON=$SERVER_PY
+    unset COSIM_SERVER_BINARY
+    IMPORTED_CORE=$(env -u PYTHONPATH PYTHONPATH="$PD" "$SERVER_PY" -c "import opengigaflow.ocean.cosim.carla.shadow_ego as s; print(s.__file__)") \
+        || { echo "ERROR: shadow env import failed in $SERVER_PY (see traceback above)"; exit 1; }
+    case "$IMPORTED_CORE" in
+        "$PD"/*) echo "shadow env: $IMPORTED_CORE" ;;
+        *) echo "ERROR: shadow env imported from '$IMPORTED_CORE', expected $PD"; exit 1 ;;
+    esac
+    # not in the reference: the simulator binding and data_utils must be this checkout's too
+    env -u PYTHONPATH PYTHONPATH="$PD" "$SERVER_PY" "$PD/scripts/check_import_origin.py" "$PD" || exit 1
+    # the shadow env's eval settings of this run: COSIM_EVAL_DEFAULTS unless set, validated by a ShadowEgo of the checkpoint
+    SHADOW_SETTINGS=$(env -u PYTHONPATH PYTHONPATH="$PD" "$SERVER_PY" - "$CKPT" <<'EOF'
 import os, sys
 from opengigaflow.ocean.cosim.carla.shadow_ego import COSIM_EVAL_DEFAULTS, ShadowEgo
 ShadowEgo(sys.argv[1], "settings")
@@ -220,6 +266,7 @@ for name, default in COSIM_EVAL_DEFAULTS.items():
     print(name[len("COSIM_"):].lower(), os.environ.get(name, default))
 EOF
 ) || { echo "ERROR: invalid COSIM_* eval settings for $CKPT (see traceback above)"; exit 1; }
+fi
 [ -z "$COMPLETE_RUN" ] && echo "$SHADOW_SETTINGS" >> "$OUT/run_info.txt"
 "$GARAGE_PY" -c "import carla, leaderboard.leaderboard_evaluator_local" || { echo "ERROR: the garage python cannot import the evaluator (see traceback above)"; exit 1; }
 
@@ -473,8 +520,13 @@ if [ "$REPORT" = "1" ] && [ "$LOGGING" = "1" ]; then
 fi
 # after the report: the gallery links to it when it exists
 if [ "$OBS_HTML" != "0" ] && [ "$LOGGING" = "1" ]; then
-    env -u PYTHONPATH "$SERVER_PY" "$PD/scripts/eval/render_carla_obs_html.py" "$OUT" --routes "$ROUTES_XML" --select "$OBS_HTML" \
-        || echo "obs replay gallery failed (results above are unaffected)"
+    if [ "$POLICY_SERVER" = cpp ]; then
+        env -u LD_LIBRARY_PATH "$SPC_COSIM_PAGES" "$OUT" --routes "$ROUTES_XML" --select "$OBS_HTML" \
+            || echo "obs replay gallery failed (results above are unaffected)"
+    else
+        env -u PYTHONPATH "$SERVER_PY" "$PD/scripts/eval/render_carla_obs_html.py" "$OUT" --routes "$ROUTES_XML" --select "$OBS_HTML" \
+            || echo "obs replay gallery failed (results above are unaffected)"
+    fi
 fi
 # the pages are rendered: flatten the route folders, keep the logs of the failed (OBS_HTML=all: every) route runs
 if [ "$TIDY" = "1" ]; then

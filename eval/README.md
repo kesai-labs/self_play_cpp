@@ -2,7 +2,10 @@
 
 Training in this repository is C, C++ and CUDA, and so is the self-play evaluation (`spc_eval`, `src/eval/README.md`,
 run by `scripts/kesai/2_eval_selfplay.sh`; the reference's Python self-play job was removed once the C++ one matched it
-on two full runs, 2026-11-23). The other evaluations are not ported: this folder holds the evaluation parts of
+on two full runs, 2026-11-23), and so are the policy behind the CARLA evaluations (`spc_cosim_server`,
+`src/cosim/README.md`, since 2026-11-23: the leaderboard agents stay Python and start it per route) and their replay
+pages (`spc_cosim_pages`). The other
+evaluations are not ported: this folder holds the evaluation parts of
 the reference repository (PufferDrive, Python package `opengigaflow`, MIT licence in `LICENSE`), copied at the
 commit in `REFERENCE_COMMIT` and changed only where this trainer's models need it (user's decision of 2026-11-21:
 "move the necessary eval code into our directory", "keeping the envs or docker for the eval part of the code is
@@ -12,7 +15,7 @@ fine"). The four evaluations:
 |---|---|---|---|
 | Self-play (80,000 scenarios of 9,000 steps on the 8 CARLA towns) | `2_eval_selfplay.sh` | `scripts/slurm/eval_selfplay_cpp.sh` | this repository's C++ evaluation `spc_eval` (`src/eval/README.md`: no Python, the reference's scenarios, reports and replay pages), one MPI rank per GPU |
 | nuPlan Val14, reactive and non-reactive | `3_eval_nuplan_reactive.sh`, `4_eval_nuplan_nonreactive.sh` | `scripts/slurm/eval_nuplan.sh` | `opengigaflow/ocean/cosim/nuplan/planner.py` inside nuplan-devkit's simulation |
-| CARLA longest6, Leaderboard 1.0 and 2.0 | `5_eval_longest6_v1.sh`, `6_eval_longest6_v2.sh` | `scripts/slurm/eval_longest6_v{1,2}.sh` | `opengigaflow/ocean/cosim/carla/` (v1: a policy server per route) |
+| CARLA longest6, Leaderboard 1.0 and 2.0 | `5_eval_longest6_v1.sh`, `6_eval_longest6_v2.sh` | `scripts/slurm/eval_longest6_v{1,2}.sh` | this repository's C++ policy server `spc_cosim_server` (`src/cosim/README.md`), one per route, started by the agents of `opengigaflow/ocean/cosim/carla/`, and its replay pages `spc_cosim_pages` (`POLICY_SERVER=python`: the reference's `ShadowEgo` in `lb1/policy_server.py` and its pages, for comparisons) |
 | AlpaSim (NuRec scenes) | `7_eval_alpasim.sh` | (itself) | the teacher of the external `alpasim-training` checkout, which imports this package |
 
 `docs/evaluation.md` is the reference's own description and still applies; paths in it are relative to this folder.
@@ -54,8 +57,10 @@ Each change is marked by a comment at its place ("Not in the reference", "Evalua
 | `scripts/kesai/2_` to `7_*.sh` | `RUN_DIR` must be given, and it and every other place a script is told to write to (`COMPLETE_RUN`, `CKPT`, the self-play results folder name) must lie in the project folder; external paths from `EXTERNAL_HOME`; `PY` is never the submitting shell's; `WANDB_REPORT=0`, and the generic job is started through `eval_then_report.sh`, which reports the result to wandb at the end of the job when `REPORT_TO_WANDB=1`; `2_`: one run per job on one node (the reference: an array over its three seeds on four nodes); `3_`: the city bins are read from a copy inside this folder; `7_`: refuses to run (see "On the cluster"), and has the changes it will need besides (`config_full.yaml` copied next to the evaluated checkpoint copy, a clean-up that ends only this job's enroot containers) | results must stay in the project folder; the report is part of the evaluation job, never a job of its own, and the key is not in the environment of the evaluation itself |
 | `scripts/kesai/submit_eval.sh`, `submit_run_evals.sh` (added) | the first calls `sbatch` for a site script from this folder, wherever it is called from; the second submits the five evaluations of a run with it, all at once, each behind the training job when that is still running, and switches each job's report to wandb on | the jobs' log paths are relative to the directory `sbatch` is called in; a run's evaluations start without anyone waiting for its training to end and run side by side on the free nodes (user, 2026-11-23) |
 | `opengigaflow/ocean/evaluation_utils/eval_wandb_report.py` | the environment variable `WANDB_PROJECT`, when set, names the run's project instead of `wandb_project` of the run's `config.yaml`; after a report it waits up to 12 rounds (0, 3, ... 33 s) instead of 3 (0, 2, 4 s) for the server to show the new values | a run of the C++ trainer can reach wandb after its training (`spc_wandb upload`, `src/wandb/README.md`) in a project its config does not name: a run trained without `wandb=true` carries only the default. The wait: the server showed three reports only after the reference's 6 seconds, and all three were called failed although they had arrived (2026-11-22) |
-| `scripts/kesai/eval_then_report.sh`, `report_run_evals.sh` (added) | the first is the last step of every site script: it runs the generic job and then, with `REPORT_TO_WANDB=1`, the second for this job's evaluation. The second brings the run up to date on wandb with the repository's `spc_wandb upload` (when the run has a `metrics.jsonl` and a program is found) and reports the named evaluations (none named: all) with the reference's report script: the newest result folder of each that has its result file; a reported result gets `.reported_to_wandb` next to it and is not reported twice. The whole step holds a lock in the run directory; the key is read from `.wandb_key` of the project folder by the uploader itself and into the environment of the report's Python process only | wandb work is never a Slurm job of its own (user, 2026-11-23: a small extra job takes CPUs of a node and keeps whole-node jobs off it). The generic jobs' own report (`WANDB_REPORT=1`) is not used: it wants the key in the environment of the whole evaluation, and a run may have to be completed on wandb first |
+| `scripts/kesai/eval_then_report.sh`, `report_run_evals.sh` (added) | the first is the last step of every site script: it runs the generic job and then, with `REPORT_TO_WANDB=1`, the second for this job's evaluation. The second finds the repository's `spc_wandb` (`SPC_WANDB_BINARY`, else the build of the run's checkout, else of this repository; a build from before the report command, 2026-11-23, is passed over; none found: an error, nothing is reported), brings the run up to date on wandb with `spc_wandb upload` (when the run has a `metrics.jsonl`) and reports the named evaluations (none named: all) with `spc_wandb report`, the reference's report script `eval_wandb_report.py` in C++ (same checks, refusals, lock and read-back; no Python, no wandb library; `src/wandb/README.md`, "Evaluation results"): the newest result folder of each that has its result file; a reported result gets `.reported_to_wandb` next to it and is not reported twice. The whole step holds a lock in the run directory; the key is read from `.wandb_key` of the project folder by `spc_wandb` itself and is in no process's environment (unless the caller's environment holds it) | wandb work is never a Slurm job of its own (user, 2026-11-23: a small extra job takes CPUs of a node and keeps whole-node jobs off it). The generic jobs' own report (`WANDB_REPORT=1`) is not used: it wants the key in the environment of the whole evaluation, and a run may have to be completed on wandb first |
 | `scripts/slurm/eval_selfplay_cpp.sh` (added) | the self-play benchmark by `spc_eval` (`src/eval/README.md`) with one MPI rank per GPU, in place of the reference's Python job `scripts/slurm/eval_selfplay.sh` (with `scripts/parallel_eval.py` and `scripts/eval/tidy_selfplay_eval.py`, removed here on 2026-11-23 after the C++ job matched it on two full runs; git history, commit a898fc9): that job's settings (`RUN_DIR`, `GPUS_PER_NODE`, `WORKERS_PER_GPU`, `BENCHMARK`, `MAP_DIR`, `TOTAL_SCENARIOS`, `SCENARIO_LENGTH`, `EVAL_OUTPUT_DIR_NAME`, `RENDER_FILTER` all_infractions, `CAPTURE_OBSERVATIONS` true), plus `WORKERS_PER_BATCH` and `SPC_EVAL`; builds `spc_eval` in the checkout's repository when `SPC_EVAL` is not set; retries an MPI start-up that timed out. No `WANDB_REPORT` (refused: `2_eval_selfplay.sh` reports at the end of the job); `2_eval_selfplay.sh` refuses `SELFPLAY_IMPLEMENTATION=python` with that history | the self-play evaluation without Python, twice as fast (user, 2026-11-23); the results land where the wandb report reads them |
+| `opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py`, `opengigaflow/ocean/cosim/carla/leaderboard_agent.py`; `opengigaflow/ocean/cosim/carla/lb1/policy_server_link.py` (added) | both leaderboard agents start a policy server per route through `policy_server_link.py` (the reference's `PolicyServerLink` of the Leaderboard 1.0 agent, moved there): `spc_cosim_server` when `COSIM_SERVER_BINARY` names it, else the reference's `policy_server.py` (`COSIM_SERVER_PYTHON`); `COSIM_RECORD_DIR` records a route's messages and replies (`tools/replay_cosim_messages.py` of the repository replays them). The Leaderboard 2.0 agent no longer runs `ShadowEgo` in its own process: it takes the Leaderboard 1.0 agent's client/server design, keeps CARLA's readouts of `carla_bridge.py` (driving waypoints, light and stop-sign geometry, verbatim) and `mp4.py`'s writer in its own file, and sends the flags of CaRL's criteria with each tick (`"carla_flags"`). Neither agent imports opengigaflow | the CARLA evaluations' policy in C++ (user, 2026-11-23: "start with longest6 v1 and v2"); one server program for both leaderboards |
+| `scripts/slurm/eval_longest6_v{1,2}.sh`; `scripts/slurm/build_spc_program.sh` (added) | `POLICY_SERVER` (`cpp`, the default, or `python`): with `cpp` the agents' `--agent-config` is the run's `final_model.safetensors` (no `.pt` file), `COSIM_SERVER_BINARY` is `SPC_COSIM_SERVER` (default: built in the repository by `build_spc_program.sh`, which builds one program under a lock, since a run's evaluations start at once in one checkout), the settings are checked and recorded by `spc_cosim_server --print-settings`, the replay pages are `spc_cosim_pages`'s (`SPC_COSIM_PAGES`, built like the server; `render_carla_obs_html.py`'s port), and the simulator binding is built only for `REPORT=1` (`analyze_carla_cosim.py` imports opengigaflow); `run_info.txt` records `policy_server`, and `COMPLETE_RUN` refuses to complete a run with the other server | as above; the Python server stays selectable for comparison runs |
 | `scripts/ensure_pt_checkpoint.sh` (added) | compares `<checkpoint>.pt` with `<checkpoint>.safetensors` bit for bit and writes it (`tools/convert_checkpoint.py to-pt`) when it is missing or holds other tensors | every evaluation loads a PyTorch state_dict file; the trainer writes safetensors. The files' times decide nothing: a checkpoint copied over another one can be older than the `.pt` file of the one it replaced |
 
 **How a run of this trainer reaches the policy class.** The run directory holds `final_model.safetensors`,
@@ -64,10 +69,10 @@ Each change is marked by a comment at its place ("Not in the reference", "Evalua
 `encoder_norm` and `shared_network` from `config_full.yaml`; `backbone_activation` and `fp32_heads` are reference
 settings and are in `config.yaml` already. The weights are loaded strictly, so a run directory that lost its
 `config_full.yaml` fails with missing `<encoder>.1.bias` keys instead of evaluating another network.
-`fp8_emulation` and `fp8_gradient_format` in `config_full.yaml` (the trainer's FP8 emulation, `src/policy/README.md`)
-are known and not applied: they say how the training computed, the model file holds the float32 weights either
-way, and every evaluation here runs them with bf16 products, without the rounding the training and its rollouts
-had.
+`fp8_emulation`, `fp8_gradient_format` and `fp8_kernels` in `config_full.yaml` (the trainer's FP8 emulation and
+whether parts of it ran on the FP8 tensor cores, `src/policy/README.md`) are known and not applied: they say how
+the training computed, the model file holds the float32 weights either way, and every evaluation here runs them with
+bf16 products, without the rounding the training and its rollouts had.
 
 **Shared network (`extensions.shared_network: true`).** The trainer's model file holds the one backbone once, as
 `actor_backbone.*`, with the metadata `design.shared_network: "true"`; `tools/convert_checkpoint.py to-pt` writes it
@@ -110,7 +115,10 @@ co-simulations run the policy on the CPU in float32 in any case.
   reference's packages comes from this folder and no module at all from another source checkout (it failed for
   `data_utils` before that package was copied: the cluster's environment has no editable install, the dev PC's
   has), `scripts/check_import_origin.py` finds a module of another checkout, training is refused;
-  `test_ensure_pt_checkpoint.py`: the conversion step; `test_site_scripts.py`: the site scripts refuse every
+  `test_ensure_pt_checkpoint.py`: the conversion step; `test_cosim_client.py`: both CARLA agents import nothing of
+  opengigaflow (the Leaderboard 1.0 side stays Python 3.7), the server link's command line, environment and
+  recording, and the golden route of `tests/golden/cosim` through the link into the real `spc_cosim_server` (CTest
+  names it), whose pedals are the reference server's within 1e-7; `test_site_scripts.py`: the site scripts refuse every
   place outside the project folder they are given (also through a link), take the real home from the user
   database, copy the city bins, `7_` does not run, and the two submit scripts call `sbatch` from this folder with
   the right dependencies (against a stand-in for `sbatch`). On the cluster these tests run against the real project
@@ -147,11 +155,12 @@ training once it has finished.
 - **Results on wandb:** every evaluation job that `submit_run_evals.sh` submits reports its own result as its
   last step (`REPORT_TO_WANDB=1`, `scripts/kesai/eval_then_report.sh`): the evaluation's headline number goes into
   the run's page as `final_eval/...` (`nuplan_reactive_CLS`, `nuplan_nonreactive_CLS`, `longest6_v2_DS`,
-  `longest6_v1_DS`, `selfplay_km_per_infraction`). **There is no report job and no other wandb job** (user,
-  2026-11-23): a training uploads itself (`wandb=true`), an evaluation reports itself. Before it reports, the step
-  makes sure the run is complete and ended on wandb (`spc_wandb upload`, `src/wandb/README.md`; the program of the
-  checkout the run was trained in is found by itself, `SPC_WANDB_BINARY` names another), so a training that ran
-  without `wandb=true` gets there too. A job whose report fails ends as failed although its result is in
+  `longest6_v1_DS`, `selfplay_km_per_infraction`), sent by `spc_wandb report` (no Python). **There is no report
+  job and no other wandb job** (user, 2026-11-23): a training uploads itself (`wandb=true`), an evaluation reports
+  itself. Before it reports, the step makes sure the run is complete and ended on wandb (`spc_wandb upload`,
+  `src/wandb/README.md`; the program of the checkout the run was trained in is found by itself, `SPC_WANDB_BINARY`
+  names another, and without a program nothing is reported), so a training that ran without `wandb=true` gets
+  there too. A job whose report fails ends as failed although its result is in
   `$RUN_DIR/eval`; to report what is left of a run, run
   `RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh` at the end of, or as a step inside
   (`srun --jobid=<job> --overlap ...`), a job of this project that runs anyway. A job submitted by hand does not
@@ -180,8 +189,9 @@ training once it has finished.
   CARLA evaluations on one node at the same time without giving the second one its own `PORT_BASE` (22000): each
   looks for a free port range before its servers listen, so both take 12000, and the servers that come second
   die with "bind: Address already in use" (seen in the first try-outs; the whole-node jobs cannot meet).
-- **What the jobs use and do not change** (`EXTERNAL_HOME`, the user's home): `PufferDrive/.venv` (policy servers,
-  conversion, the wandb report), the conda environments `carl_nuplan`, `carl`, `garage`, the checkouts `nuplan-devkit`,
+- **What the jobs use and do not change** (`EXTERNAL_HOME`, the user's home): `PufferDrive/.venv` (the `.pt`
+  conversion, the jobs' helper steps, the CARLA HTML report, Python policy servers and their pages when asked for), the conda
+  environments `carl_nuplan`, `carl`, `garage`, the checkouts `nuplan-devkit`,
   `CaRL`, `carla_garage_1`, `CARLA_0.9.10`, `CARLA_0.9.15`, `alpasim-training`, `alpasim`, and the data under
   `/cephfs/data` (nuPlan, NuRec).
 - **The job home.** The tools the evaluations start write under `$HOME` (CARLA: `~/carlaCache`, `~/.config/Epic`;

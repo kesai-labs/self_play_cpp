@@ -214,6 +214,10 @@ DeviceProblem upload_problem(gpu::Device &device, const ProblemData &data) {
         .w2_chunked = upload(layout.w2_chunked, "w2_chunked"),
         .b2 = upload(layout.b2, "b2"),
         .fp8_normed = 0,  // tests/gpu/test_fp8.cpp tests the option
+        .w2_fp8_chunked = nullptr,
+        .w2_fp8_shift = nullptr,
+        .w2t_fp8_chunked = nullptr,
+        .normed_codes = 0,  // tests/gpu/test_fp8.cpp tests the option
     };
     on_device.obs = data.obs_block;
     on_device.obs.rows = upload(data.observations, "observations");
@@ -359,16 +363,28 @@ void run_problem(const Problem &problem, const char *label) {
         }
         uint8_t *mask = gpu::device_alloc<uint8_t>(device, mask_bytes, "pooled_mask");
         uint16_t *pooled_with_mask = gpu::device_alloc<uint16_t>(device, pooled_count, "pooled_with_mask");
+        // the largest magnitude of the encoder's stored values as bf16 bits (the amax a native FP8 trunk casts with)
+        uint32_t expected_amax = 0;
+        for (int row = 0; row < rows; ++row) {
+            for (int column = 0; column < width; ++column) {
+                const uint16_t value = pooled_wide[(size_t) row * on_device.pooled_row_stride +
+                                                   (size_t) on_device.pooled_column_offset + (size_t) column];
+                expected_amax = std::max<uint32_t>(expected_amax, value & 0x7FFFu);
+            }
+        }
+        uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "pooled_amax");
         for (bool store : {true, false}) {
             gpu::device_upload(device, mask, std::vector<uint8_t>(mask_bytes, 0xA5));
+            gpu::device_upload(device, amax, std::vector<uint32_t>{store ? 0u : expected_amax - 1});  // raised, never lowered
             SPC_CUDA(spc_zero_f32(device.stream, (float *) pooled_with_mask, (int64_t) (pooled_count / 2)));
             SPC_CUDA(spc_slot_encoder_forward_with_mask(
                 device.stream, &on_device.weights, &on_device.input, rows,
                 pooled_with_mask + on_device.pooled_column_offset, on_device.pooled_row_stride,
                 store ? normed_plain : nullptr, store ? argmax_plain : nullptr, mask + first_byte,
-                (int64_t) mask_row_bytes));
+                (int64_t) mask_row_bytes, amax));
             CHECK_ARRAY_EQ(gpu::device_download(device, mask, mask_bytes), expected_mask);
             CHECK_ARRAY_EQ(gpu::device_download(device, pooled_with_mask, pooled_count), pooled_wide);
+            CHECK_EQ(gpu::device_download(device, amax, 1)[0], expected_amax);
         }
         // the same mask from the pass over the stored matrix
         uint8_t *mask_from_pass = gpu::device_alloc<uint8_t>(device, mask_bytes, "pooled_mask_from_pass");
@@ -387,11 +403,11 @@ void run_problem(const Problem &problem, const char *label) {
         CHECK(spc_slot_encoder_forward_with_mask(device.stream, &without_relu, &on_device.input, rows,
                                                  pooled_with_mask + on_device.pooled_column_offset,
                                                  on_device.pooled_row_stride, nullptr, nullptr, mask,
-                                                 (int64_t) mask_row_bytes) != 0);
+                                                 (int64_t) mask_row_bytes, nullptr) != 0);
         CHECK(spc_slot_encoder_forward_with_mask(device.stream, &on_device.weights, &on_device.input, rows,
                                                  pooled_with_mask + on_device.pooled_column_offset,
                                                  on_device.pooled_row_stride, nullptr, nullptr, mask,
-                                                 (int64_t) byte_count - 1) != 0);
+                                                 (int64_t) byte_count - 1, nullptr) != 0);
     }
 
     // The prepared input is the block as the reference's encoder sees it: the expanded features of every slot,
@@ -500,7 +516,7 @@ void run_problem(const Problem &problem, const char *label) {
 
     SPC_CUDA(spc_slot_encoder_backward(device.stream, &on_device.weights, &on_device.input, rows,
                                        on_device.grad_pooled + on_device.pooled_column_offset,
-                                       on_device.pooled_row_stride, on_device.normed, on_device.argmax,
+                                       on_device.pooled_row_stride, nullptr, on_device.normed, on_device.argmax,
                                        &on_device.scratch, device.sm_count, &on_device.grads));
     struct GradCheck {
         const char *name;
@@ -529,7 +545,7 @@ void run_problem(const Problem &problem, const char *label) {
     // a second backward call adds to the buffers instead of overwriting them
     SPC_CUDA(spc_slot_encoder_backward(device.stream, &on_device.weights, &on_device.input, rows,
                                        on_device.grad_pooled + on_device.pooled_column_offset,
-                                       on_device.pooled_row_stride, on_device.normed, on_device.argmax,
+                                       on_device.pooled_row_stride, nullptr, on_device.normed, on_device.argmax,
                                        &on_device.scratch, device.sm_count, &on_device.grads));
     std::vector<float> once = *grad_checks[4].expected;
     std::vector<float> twice = gpu::device_download(device, on_device.grads.w2, once.size());
@@ -739,8 +755,8 @@ TEST_CASE(the_norms_differ_and_an_unknown_norm_is_rejected) {
                                    nullptr, nullptr) != 0);
     CHECK(spc_slot_encoder_backward_main(device.stream, &on_device.weights, &on_device.input, data.problem.row_count,
                                          on_device.grad_pooled + on_device.pooled_column_offset,
-                                         on_device.pooled_row_stride, on_device.argmax, &on_device.scratch,
-                                         device.sm_count, &blocks) != 0);
+                                         on_device.pooled_row_stride, nullptr, on_device.argmax,
+                                         &on_device.scratch, device.sm_count, &blocks) != 0);
     gpu::device_close(device);
 }
 

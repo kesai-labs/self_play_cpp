@@ -8,9 +8,13 @@
   data. `spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design]`, design = `reference`
   (default), `relu`, `rms`, `second` (the second network design: ReLU trunk and RMSNorm encoders),
   `second_bf16_heads` (the second design with `policy.fp32_heads=false`) or `second_bf16_heads_shared` (that with
-  `extensions.shared_network=true`: one backbone for actor and critic). The stage
+  `extensions.shared_network=true`: one backbone for actor and critic). A sixth argument `disabled` (default),
+  `emulated` or `native` runs the FP8 emulation (`fp8_emulation=all`) or its native products
+  (`fp8_kernels=native`); MFU then counts native products against the FP8 peak. The stage
   table runs the stages one by one; the `inference of ... rows` line below it is the real, overlapped inference
-  pass.
+  pass. `spc_bench peak [seconds]` repeats the bf16 and FP8 peak measurements; `spc_bench fp8 [rows] [repeats]`
+  (`bench_fp8.cpp`) times the trunk's weight gradients as bf16, native FP8 and cuBLASLt FP8 (the gate of the native
+  FP8 plan, PLAN.md 2026-11-23).
 
 - `spc_eval` (`eval_main.cpp`): the self-play evaluation of a trained run, without Python:
   `spc_eval <benchmark> load_model_path=<run>/final_model.safetensors [section.key=value]...`, run from `eval/` (or

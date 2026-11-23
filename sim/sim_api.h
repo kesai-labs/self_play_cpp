@@ -312,6 +312,87 @@ void sim_vec_env_replay_frame(const SimVecEnv *vec, int env_idx, int agent_capac
 /* vec_close: c_close and free every sub-env. NULL is ignored. */
 void sim_vec_env_destroy(SimVecEnv *vec);
 
+/* ---- Co-simulation (env_binding.h's co-sim functions and drive.py's co-sim methods; src/cosim uses them) ---- */
+
+/* The co-simulation keys of drive.py's constructor. They are not YAML keys (SimEnvConfig holds only those): every
+ * other caller creates environments with drive.py's defaults, 0 and 0. */
+typedef struct SimCosimSettings {
+    int partner_slots;  /* cosim_partner_slots: static agent slots another simulator moves (gigaflow only, >= 0) */
+    int eval_semantics; /* cosim_eval_semantics: the eval-only obs/action tweaks without eval batching (0 or 1) */
+} SimCosimSettings;
+/* sim_vec_env_create with co-sim settings (checked like drive.py:282-294). The simulator allocates the partner
+ * slots when it creates a sub-environment (init -> set_active_agents), so they cannot be set afterwards. */
+SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSettings *cosim,
+                                    const char *const *map_paths, int env_count, const int *agent_offsets,
+                                    const int *map_ids, const uint64_t *env_seeds, SimAgentBuffers buffers, char *error,
+                                    size_t error_capacity);
+
+/* ---- Co-simulation: the functions
+ *
+ * A co-sim shadow env is one sub-environment in gigaflow mode with SimEnvConfig.cosim_partner_slots > 0, one policy
+ * agent (row 0) and goal_source external. Another simulator owns the world: before every step the co-sim writes
+ * the states of the policy agent and of the partner slots, the light states and the goals, recomputes the
+ * observations, runs the policy and steps once, which integrates the policy agent's action (the partner slots are
+ * static and never move by themselves). Every function acts on sub-environment 0, like the binding's ("Co-sim runs a
+ * single env"). Agent indices are the sub-environment's agent array (0 = the policy agent, 1.. = the partner slots).
+ * Functions that can refuse their input return 0, or -1 with a message: where the binding raises ValueError. */
+
+/* vec_set_agent_states (c_set_agent_states): world-frame states of agents idx[0, count); yaw_rate (rad/s) and
+ * accel_long (m/s^2) come from the other simulator's physics. seconds_stopped / steering may be NULL: the agent
+ * keeps its own value. */
+int sim_cosim_set_agent_states(SimVecEnv *vec, int count, const int *idx, const float *x, const float *y,
+                               const float *z, const float *heading, const float *vx, const float *vy,
+                               const float *yaw_rate, const float *accel_long, const float *seconds_stopped,
+                               const float *steering, char *error, size_t error_capacity);
+/* vec_set_agent_sizes (c_set_agent_sizes): bounding-box length and width (m), both > 0. */
+int sim_cosim_set_agent_sizes(SimVecEnv *vec, int count, const int *idx, const float *length, const float *width,
+                              char *error, size_t error_capacity);
+/* vec_recompute_observations: compute_observations of the current state, without stepping (after the setters). */
+void sim_cosim_recompute_observations(SimVecEnv *vec);
+/* The sub-environment's traffic control elements (lights, stop signs, ...): the length of the state arrays. */
+int sim_cosim_traffic_element_count(const SimVecEnv *vec);
+/* vec_set_traffic_light_states (c_set_traffic_light_states): one state per traffic element (only the lights take
+ * it); yellow_remaining_s (s, each in [0, traffic_light_yellow_max_s]) is required when the config has
+ * obs_traffic_light_yellow_remaining, else it may be NULL. drive.py clips and checks it before (src/cosim). */
+int sim_cosim_set_traffic_light_states(SimVecEnv *vec, const int *states, const float *yellow_remaining_s,
+                                       char *error, size_t error_capacity);
+/* vec_set_stop_signs (c_set_stop_signs): the map's stop signs are retired and these count world-frame stop lines
+ * (lines [count][6]: x1, y1, z1, x2, y2, z2) crossed along headings [count] take their place. *element_count is the
+ * new number of traffic elements. */
+int sim_cosim_set_stop_signs(SimVecEnv *vec, int count, const float *lines, const float *headings,
+                             int *element_count, char *error, size_t error_capacity);
+/* vec_set_traffic_light_lines (c_set_traffic_light_lines): moves the stop lines of the traffic lights indices[0,
+ * count) to world-frame lines [count][6]. */
+int sim_cosim_set_traffic_light_lines(SimVecEnv *vec, int count, const int *indices, const float *lines,
+                                      char *error, size_t error_capacity);
+/* vec_set_agent_goals (c_set_agent_goals): count (1..MAX_GOALS) world-frame goals of one agent, each snapped to the
+ * nearest lane along its direction (gdir_x, gdir_y; zero: by distance only); the agent heads for the first. */
+int sim_cosim_set_agent_goals(SimVecEnv *vec, int agent_idx, int count, const float *gx, const float *gy,
+                              const float *gz, const float *gdir_x, const float *gdir_y, char *error,
+                              size_t error_capacity);
+/* vec_get_agent_goal_progress: the goal an agent heads for and its goal count (equal: the window is consumed). */
+int sim_cosim_agent_goal_progress(const SimVecEnv *vec, int agent_idx, int *current_goal_idx, int *goal_count,
+                                  char *error, size_t error_capacity);
+/* vec_get_global_agent_state without static agents: world-frame pose and size of the active agents ([active]:
+ * here the policy agent only). */
+int sim_cosim_active_agent_count(const SimVecEnv *vec);
+void sim_cosim_active_agent_states(const SimVecEnv *vec, float *x, float *y, float *z, float *heading, int *id,
+                                   float *length, float *width);
+/* The metrics_array of one agent (vec_get's "metrics_array"): SIM_COSIM_METRIC_COUNT values, indices as in
+ * constants.h (0 collision, 1 offroad, 2 red light, 3 stop sign, ...). */
+#define SIM_COSIM_METRIC_COUNT 18
+int sim_cosim_agent_metrics(const SimVecEnv *vec, int agent_idx, float *metrics, char *error, size_t error_capacity);
+/* The sub-environment's num_total_agents: the policy agents and the partner slots. */
+int sim_cosim_total_agent_count(const SimVecEnv *vec);
+/* Constants of the simulator the co-sims read through the binding (env_binding.h, module constants), as the
+ * binding exports them: the float constants of constants.h converted to double. */
+typedef struct SimCosimConstants {
+    double accel_long_norm;               /* ACCEL_LONG_NORM = fabsf(ACCEL_LONG_LIMIT[0]): obs[4] * it = m/s^2 */
+    double steering_limit;                /* STEERING_LIMIT: obs[3] * it = the steering angle (rad) */
+    double agent_stopped_speed_threshold; /* AGENT_STOPPED_SPEED_THRESHOLD (m/s) */
+} SimCosimConstants;
+void sim_cosim_constants(SimCosimConstants *constants);
+
 #ifdef __cplusplus
 }
 #endif

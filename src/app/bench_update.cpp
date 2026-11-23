@@ -1,7 +1,10 @@
 // spc_bench: times the GPU side of the trainer on synthetic data, stage by stage.
 //
-//   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design]
-//   spc_bench peak [seconds]       the tensor-core peak measurement repeated back to back (see run_peak)
+//   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8]
+//     fp8: disabled (the default), emulated (extensions.fp8_emulation=all) or native (and fp8_kernels=native);
+//     the FP8 modes need a design with the ReLU trunk and bf16 heads
+//   spc_bench peak [seconds]       the tensor-core peak measurements repeated back to back (see run_peak)
+//   spc_bench fp8 [rows] [repeats] the trunk's weight gradients: bf16, native FP8, cuBLASLt FP8 (bench_fp8.cpp)
 //
 // design (policy/policy.hpp, PolicyDesign): reference (the default: GELU trunk, LayerNorm encoders), relu (ReLU
 // trunk), rms (RMSNorm encoders), second (both: the second network design), second_bf16_heads (the second design
@@ -70,7 +73,9 @@ std::vector<uint16_t> synthetic_observations(const PolicyShape &shape, int64_t r
     return observations;
 }
 
-void print_profile(const gpu::StageProfile &profile, int repeats, double flops_per_repeat, double peak) {
+// model_flops_per_repeat: flops_per_repeat with the native FP8 products weighted by bf16 peak / FP8 peak (MFU)
+void print_profile(const gpu::StageProfile &profile, int repeats, double flops_per_repeat, double model_flops_per_repeat,
+                   double peak) {
     double total = 0.0;
     for (const gpu::StageProfile::Entry &entry : profile.entries) total += entry.seconds;
     std::vector<gpu::StageProfile::Entry> sorted = profile.entries;
@@ -78,33 +83,41 @@ void print_profile(const gpu::StageProfile &profile, int repeats, double flops_p
     for (const gpu::StageProfile::Entry &entry : sorted) {
         std::println("  {:<36} {:9.3f} ms {:6.1f} %", entry.name, 1e3 * entry.seconds / repeats, 100.0 * entry.seconds / total);
     }
-    std::println("  {:<36} {:9.3f} ms          {:.1f} TFLOP/s = {:.1f} % of the peak (with profiling waits)", "total",
+    std::println("  {:<36} {:9.3f} ms          {:.1f} TFLOP/s, MFU {:.1f} % (with profiling waits)", "total",
                  1e3 * total / repeats, flops_per_repeat * repeats / total / 1e12,
-                 100.0 * flops_per_repeat * repeats / total / peak);
+                 100.0 * model_flops_per_repeat * repeats / total / peak);
 }
 
 }  // namespace
 
-// `spc_bench peak <seconds>`: the tensor-core peak measurement of the MFU metrics (about a second of pure
-// tensor-core multiplies each) repeated back to back, to see whether the GPU holds that rate under sustained load
-// (power cap, temperature). Watch `nvidia-smi --query-gpu=power.draw,clocks_throttle_reasons.active` next to it.
+// `spc_bench peak <seconds>`: the tensor-core peak measurements of the MFU metrics (about a second of pure
+// tensor-core multiplies each, bf16 then FP8) repeated back to back, to see whether the GPU holds those rates under
+// sustained load (power cap, temperature). Watch `nvidia-smi --query-gpu=power.draw,clocks_throttle_reasons.active`
+// next to it.
 int run_peak(double seconds) {
     gpu::Device device;
     gpu::device_open(device, 0);
     const double start = now_seconds();
-    double first = 0.0;
+    double first_bf16 = 0.0, first_fp8 = 0.0;
     while (now_seconds() - start < seconds) {
-        const double peak = gpu::measure_tensor_core_peak_flops_per_second(device);
-        if (first == 0.0) first = peak;
-        std::println("{:6.1f} s: tensor-core peak {:.1f} TFLOP/s ({:.1f} % of the first measurement)", now_seconds() - start,
-                     peak / 1e12, 100.0 * peak / first);
+        const double bf16 = gpu::measure_tensor_core_peak_flops_per_second(device, gpu::TensorCorePrecision::bf16);
+        const double fp8 = gpu::measure_tensor_core_peak_flops_per_second(device, gpu::TensorCorePrecision::fp8);
+        if (first_bf16 == 0.0) first_bf16 = bf16, first_fp8 = fp8;
+        std::println("{:6.1f} s: tensor-core peak bf16 {:.1f} TFLOP/s ({:.1f} % of the first), FP8 {:.1f} TFLOP/s "
+                     "({:.1f} %)",
+                     now_seconds() - start, bf16 / 1e12, 100.0 * bf16 / first_bf16, fp8 / 1e12, 100.0 * fp8 / first_fp8);
     }
     gpu::device_close(device);
     return 0;
 }
 
+namespace spc {
+int run_fp8_bench(int argc, char **argv);  // bench_fp8.cpp
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && std::string_view(argv[1]) == "peak") return run_peak(argc > 2 ? std::atof(argv[2]) : 20.0);
+    if (argc > 1 && std::string_view(argv[1]) == "fp8") return spc::run_fp8_bench(argc, argv);
     const int64_t minibatch_rows = argc > 1 ? std::atoll(argv[1]) : 65536;
     const int chunk_rows = argc > 2 ? std::atoi(argv[2]) : 65536;
     const int inference_rows = argc > 3 ? std::atoi(argv[3]) : 8192;
@@ -124,6 +137,16 @@ int main(int argc, char **argv) {
                      design_name);
         return 2;
     }
+    // FP8: disabled, emulated (extensions.fp8_emulation=all) or native (and extensions.fp8_kernels=native)
+    const std::string_view fp8_name = argc > 6 ? argv[6] : "disabled";
+    Fp8Options fp8;
+    if (fp8_name == "emulated" || fp8_name == "native") {
+        fp8.emulation = Fp8Emulation::all;
+        fp8.native = fp8_name == "native";
+    } else if (fp8_name != "disabled") {
+        std::println(stderr, "unknown FP8 mode '{}': disabled, emulated or native", fp8_name);
+        return 2;
+    }
     const int64_t transition_count = std::max<int64_t>(minibatch_rows * 2, inference_rows);
 
     gpu::Device device;
@@ -133,14 +156,22 @@ int main(int argc, char **argv) {
     Policy policy;
     policy_create(device, policy, shape);
     policy_upload_params(device, policy, policy_init_params(policy.layout, 1));
-    PolicyFlops flops = policy_matmul_flops_per_transition(shape);
-    double peak = gpu::measure_tensor_core_peak_flops_per_second(device);
-    std::println("{}: tensor-core peak {:.1f} TFLOP/s; {} minibatch rows in chunks of {}, {} inference rows; design "
-                 "{} ({} trunk, {} encoders, {} heads, {})",
-                 device.name, peak / 1e12, minibatch_rows, chunk_rows, inference_rows, design_name,
+    if (fp8.emulation != Fp8Emulation::disabled) policy_set_fp8(device, policy, fp8);
+    PolicyFlops flops = policy_matmul_flops_per_transition(shape, fp8);
+    double peak = gpu::measure_tensor_core_peak_flops_per_second(device, gpu::TensorCorePrecision::bf16);
+    // MFU counts the native FP8 products against the FP8 peak (trainer_flop_window): an FP8 FLOP weighs peak / fp8_peak
+    const double fp8_peak = flops.forward_fp8 > 0.0
+                                ? gpu::measure_tensor_core_peak_flops_per_second(device, gpu::TensorCorePrecision::fp8)
+                                : 0.0;
+    auto peak_weighted = [&](double all, double fp8_part) {
+        return fp8_peak > 0.0 ? all - fp8_part + fp8_part * peak / fp8_peak : all;
+    };
+    std::println("{}: tensor-core peak {:.1f} TFLOP/s (FP8 {:.1f}); {} minibatch rows in chunks of {}, {} inference rows; "
+                 "design {} ({} trunk, {} encoders, {} heads, {}), FP8 {}",
+                 device.name, peak / 1e12, fp8_peak / 1e12, minibatch_rows, chunk_rows, inference_rows, design_name,
                  trunk_activation_name(design.trunk_activation), encoder_norm_name(design.encoder_norm),
                  head_precision_name(design.fp32_heads),
-                 design.shared_network ? "one shared backbone" : "a backbone each for actor and critic");
+                 design.shared_network ? "one shared backbone" : "a backbone each for actor and critic", fp8_name);
 
     std::mt19937 rng(7);
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -186,22 +217,25 @@ int main(int argc, char **argv) {
 
     // ---- update
     const double update_flops = (double) minibatch_rows * flops.forward_and_backward;
+    const double update_model_flops =
+        (double) minibatch_rows * peak_weighted(flops.forward_and_backward, flops.forward_and_backward_fp8);
     double start = now_seconds();
     for (int repeat = 0; repeat < repeats; ++repeat) run_update();
     gpu::device_synchronize(device);
     double update_seconds = (now_seconds() - start) / repeats;
     std::println("\nupdate of one minibatch: {:.2f} ms = {:.0f} transitions/s, {:.1f} TFLOP/s, MFU {:.1f} %",
                  1e3 * update_seconds, (double) minibatch_rows / update_seconds, update_flops / update_seconds / 1e12,
-                 100.0 * update_flops / update_seconds / peak);
+                 100.0 * update_model_flops / update_seconds / peak);
     gpu::StageProfile update_profile;
     device.stage_profile = &update_profile;
     for (int repeat = 0; repeat < repeats; ++repeat) run_update();
     gpu::device_stage_end(device);
     device.stage_profile = nullptr;
-    print_profile(update_profile, repeats, update_flops, peak);
+    print_profile(update_profile, repeats, update_flops, update_model_flops, peak);
 
     // ---- inference, with the trainer's default head (first layer on the tensor cores) and with the float32 head
     const double inference_flops = (double) inference_rows * flops.forward;
+    const double inference_model_flops = (double) inference_rows * peak_weighted(flops.forward, flops.forward_fp8);
     const int inference_repeats = repeats * 20;
     std::println("");
     for (bool head_on_tensor_cores : {true, false}) {
@@ -216,7 +250,7 @@ int main(int argc, char **argv) {
         std::println("inference of {} rows{}: {:.3f} ms = {:.0f} rows/s, {:.1f} TFLOP/s, MFU {:.1f} %", inference_rows,
                      head_on_tensor_cores ? "" : " with the float32 head", 1e3 * inference_seconds,
                      inference_rows / inference_seconds, inference_flops / inference_seconds / 1e12,
-                     100.0 * inference_flops / inference_seconds / peak);
+                     100.0 * inference_model_flops / inference_seconds / peak);
     }
     gpu::device_close(device);
     return 0;

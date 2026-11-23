@@ -1,0 +1,51 @@
+// The replay pages of a CARLA longest6 run: the port of eval/scripts/eval/render_carla_obs_html.py (and of the parts of
+// scripts/eval/carla_run_layout.py it reads the run folder with). For every selected route run (failures: a flagged
+// leaderboard infraction or a status other than Completed / Perfect; all) the page of its replay (.replay.zlib, or a
+// page rendered before: its payload) with a score panel (scores, every infraction category, the messages with a link
+// to the frame where each happened) and the ego's infraction marks, then obs_html/index.html over every page.
+//
+// The pages are the reference's files: the same bytes for the same run folder (tests/cosim/test_cosim_pages.cpp, against
+// the reference's script on a synthetic run folder, tools/export_cosim_goldens.py).
+#pragma once
+
+#include "io/json.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace spc {
+
+struct CosimPagesOptions {
+    std::filesystem::path run_dir;     // the output folder of eval_longest6_v{1,2}.sh (holds routes/)
+    std::filesystem::path routes_xml;  // empty: no town from the routes file (the world log's then)
+    bool all = false;                  // --select all; default failures
+    int workers = 16;
+    std::FILE *log = stdout;  // the script's printed lines: a route run without a replay, the summary
+};
+
+struct CosimPagesSummary {
+    int pages = 0;
+    std::filesystem::path gallery;  // obs_html/index.html
+};
+
+// render_carla_obs_html.py main: refuses a run folder without a selected route run that has a replay or a page.
+std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPagesOptions &options);
+
+// ---- the pieces, exposed for tests
+
+// carla_run_layout.route_failed
+bool carla_route_failed(const JsonValue &record);
+// render_carla_obs_html.page_name: "ds<score>_<flags>_<town>_route<id>[_rep<n>][_s<seed>].html"
+std::expected<std::string, std::string> carla_page_name(const JsonValue &record, const std::string &town,
+                                                        const std::optional<std::string> &seed);
+// numpy's 0-d unicode array "meta" of a world log .npz (np.load(path)["meta"]), as text
+std::expected<std::string, std::string> npz_read_string(const std::filesystem::path &path, const std::string &name);
+// viz.read_replay_source: the compressed replay of a .replay.zlib, or the payload a rendered page embeds
+std::expected<std::vector<uint8_t>, std::string> read_replay_source(const std::filesystem::path &path);
+
+}  // namespace spc

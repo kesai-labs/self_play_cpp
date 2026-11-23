@@ -1,0 +1,29 @@
+replay_data 15172984
+replay_header {"map_name":"${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town01.bin","scenario_id":"Town01","expert_indices":[],"total_agents":150,"frames":300,"agent_cap":150,"agent_goal_radius_field":12,"default_goal_radius_meters":10.0,"traffic_cap":38,"active_count":1,"obs_dim":1514,"obs_layout":"agent_dim_frame_delta","obs_agents":null,"action_type":"discrete","num_goals":3,"reward_conditioning":true,"obs_slots_partners_n":40,"ego_dim":11,"reward_coef_count":18,"partner_features":11,"lane_features":10,"lane_speed_limit_idx":9,"boundary_features":6,"traffic_features":8,"lane_count":70,"boundary_count":50,"traffic_obs_count":4,"goal_features":3,"scales":{"meters_to_position":0.005,"veh_width_to_position":0.025,"veh_len_to_position":0.05,"goal_to_position":3.0,"road_length_to_position":0.05,"road_width_to_position":0.025,"speed_to_mps":60.0},"road_polyline_count":184,"traffic_static_count":38,"chunks":{"road_points":{"dtype":"float32","shape":[1675,3],"offset":0,"nbytes":20100},"road_lengths":{"dtype":"int32","shape":[184],"offset":20100,"nbytes":736},"road_types":{"dtype":"int16","shape":[184],"offset":20836,"nbytes":368},"road_ids":{"dtype":"int32","shape":[184],"offset":21204,"nbytes":736},"traffic_stop_lines":{"dtype":"float32","shape":[38,6],"offset":21940,"nbytes":912},"traffic_types":{"dtype":"int16","shape":[38],"offset":22852,"nbytes":76},"agent_f32":{"dtype":"float32","shape":[300,150,13],"offset":22928,"nbytes":2340000},"agent_i32":{"dtype":"int32","shape":[300,150,10],"offset":2362928,"nbytes":1800000},"metrics_f32":{"dtype":"float32","shape":[300,150,18],"offset":4162928,"nbytes":3240000},"traffic_i16":{"dtype":"int16","shape":[300,38,3],"offset":7402928,"nbytes":68400},"raw_action":{"dtype":"float32","shape":[300,1,2],"offset":7471328,"nbytes":2400},"clipped_action":{"dtype":"float32","shape":[300,1,2],"offset":7473728,"nbytes":2400},"value":{"dtype":"float32","shape":[300,1],"offset":7476128,"nbytes":1200},"entropy":{"dtype":"float32","shape":[300,1],"offset":7477328,"nbytes":1200},"goals_f32":{"dtype":"float32","shape":[300,150,6],"offset":7478528,"nbytes":1080000},"rewards_f32":{"dtype":"float32","shape":[300,150,13],"offset":8558528,"nbytes":2340000},"coefs_f32":{"dtype":"float32","shape":[300,150,18],"offset":10898528,"nbytes":3240000},"obs":{"dtype":"int16","shape":[1,1514,300],"offset":14138528,"nbytes":908400},"obs_scale":{"dtype":"float32","shape":[1514],"offset":15046928,"nbytes":6056},"policy_probs":{"dtype":"float32","shape":[300,1,12],"offset":15052984,"nbytes":14400},"action_index":{"dtype":"int32","shape":[300,1],"offset":15067384,"nbytes":1200},"pool_partner":{"dtype":"int16","shape":[300,1,40],"offset":15068584,"nbytes":24000},"pool_lane":{"dtype":"int16","shape":[300,1,70],"offset":15092584,"nbytes":42000},"pool_boundary":{"dtype":"int16","shape":[300,1,50],"offset":15134584,"nbytes":30000},"pool_traffic":{"dtype":"int16","shape":[300,1,4],"offset":15164584,"nbytes":2400},"ghost_f32":{"dtype":"float32","shape":[300,1,5],"offset":15166984,"nbytes":6000}}}
+replay_chunk road_points 20100 ccc90d55
+replay_chunk road_lengths 736 daf0eb60
+replay_chunk road_types 368 cbb98f7a
+replay_chunk road_ids 736 5d2c1d4e
+replay_chunk traffic_stop_lines 912 f7a38922
+replay_chunk traffic_types 76 afcf8273
+replay_chunk agent_f32 2340000 a62dae0e
+replay_chunk agent_i32 1800000 b8450022
+replay_chunk metrics_f32 3240000 38ed707b
+replay_chunk traffic_i16 68400 46f2a517
+replay_chunk raw_action 2400 839ec567
+replay_chunk clipped_action 2400 839ec567
+replay_chunk value 1200 891acb14
+replay_chunk entropy 1200 86a49f2e
+replay_chunk goals_f32 1080000 771ab41b
+replay_chunk rewards_f32 2340000 58a6d4dc
+replay_chunk coefs_f32 3240000 c67f5bbf
+replay_chunk obs 908400 abe59f02
+replay_chunk obs_scale 6056 57dad9d1
+replay_chunk policy_probs 14400 35b81541
+replay_chunk action_index 1200 59adbba0
+replay_chunk pool_partner 24000 24858da8
+replay_chunk pool_lane 42000 3ec5da50
+replay_chunk pool_boundary 30000 a8eca5e1
+replay_chunk pool_traffic 2400 4a65884a
+replay_chunk ghost_f32 6000 fcdc0dc4
+end

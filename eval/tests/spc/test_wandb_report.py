@@ -1,11 +1,12 @@
 """Reporting evaluation results to the wandb runs of this repository's trainer.
 
 Two things are not in the reference: WANDB_PROJECT overrides the project a run's config.yaml names
-(eval_wandb_report.py), and scripts/kesai/report_run_evals.sh, which an evaluation job runs as its last step
-(scripts/kesai/eval_then_report.sh): it brings the run up to date on wandb with the repository's uploader and
-reports the job's evaluation, under a lock, because the evaluation jobs of a run end side by side. The script runs
-here in a stand-in checkout whose "Python" and whose uploader only record how they were called; no request is made
-and no key exists.
+(eval_wandb_report.py, and its C++ port `spc_wandb report`, tested in tests/wandb/test_wandb_report.cpp of the
+repository), and scripts/kesai/report_run_evals.sh, which an evaluation job runs as its last step
+(scripts/kesai/eval_then_report.sh): it brings the run up to date on wandb with the repository's `spc_wandb upload`
+and reports the job's evaluation with `spc_wandb report`, under a lock, because the evaluation jobs of a run end
+side by side. The script runs here in a stand-in checkout whose spc_wandb only records how it was called; no
+request is made and no key exists.
 """
 
 import fcntl
@@ -27,22 +28,35 @@ REPO_ROOT = EVAL_ROOT.parent
 REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
 ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # as cluster_env.sh decides it
 SECRET = "wandb_v1_not_a_real_key_0123456789"
-# The stand-in for $VENV/bin/python: one line per call with its arguments and with what it found in its environment.
-PYTHON_STAND_IN = """#!/bin/bash
+# The stand-in for the repository's spc_wandb, which uploads and reports: one line per call with its arguments and
+# with what it found in its environment. It must get the key file's place and never the key itself in its
+# environment unless the caller's environment held one (key=right: the key of the test). A report of FAILING_TYPE
+# fails; an upload ends with UPLOADER_EXIT_CODE. `report` alone is the script's question whether the program can
+# report: answered with the usage error of the real one, not recorded.
+SPC_WANDB_STAND_IN = """#!/bin/bash
+if [ "$1" = report ] && [ $# -eq 1 ]; then echo "spc_wandb: report needs an evaluation and its result file" >&2; exit 2; fi
 key=unset
 [ -n "${WANDB_API_KEY:-}" ] && key=set
-[ "${WANDB_API_KEY:-}" = "$EXPECTED_KEY" ] && key=right
-echo "$* | project=$WANDB_PROJECT entity=$WANDB_ENTITY server=$WANDB_BASE_URL key=$key bytecode=${PYTHONDONTWRITEBYTECODE:-unset} pythonpath=${PYTHONPATH-unset}" >> "$RECORD"
-case " $* " in *" $FAILING_TYPE "*) exit 1 ;; esac
+[ -n "${WANDB_API_KEY:-}" ] && [ "${WANDB_API_KEY:-}" = "$EXPECTED_KEY" ] && key=right
+echo "spc_wandb $* | entity=$WANDB_ENTITY server=$WANDB_BASE_URL key=$key key_file=${WANDB_API_KEY_FILE:-unset}" >> "$RECORD"
+if [ "$1" = report ]; then
+    case " $* " in *" $FAILING_TYPE "*) exit 1 ;; esac
+    exit 0
+fi
+exit "${UPLOADER_EXIT_CODE:-0}"
+"""
+# A spc_wandb built before its report command existed (2026-11-23), as the checkouts of the runs trained until then
+# have it: it uploads (recorded as "old spc_wandb"), and knows no report.
+OLD_SPC_WANDB_STAND_IN = """#!/bin/bash
+if [ "$1" = report ]; then echo "spc_wandb: unknown command 'report'" >&2; exit 2; fi
+echo "old spc_wandb $*" >> "$RECORD"
 exit 0
 """
-# The stand-in for the repository's uploader, spc_wandb: one line per call in the same record. It must get the key
-# file's place and never the key itself in its environment unless the caller's environment held one.
-UPLOADER_STAND_IN = """#!/bin/bash
-key=unset
-[ -n "${WANDB_API_KEY:-}" ] && key=set
-echo "spc_wandb $* | entity=$WANDB_ENTITY server=$WANDB_BASE_URL key=$key key_file=${WANDB_API_KEY_FILE:-unset}" >> "$RECORD"
-exit "${UPLOADER_EXIT_CODE:-0}"
+# The stand-in for $VENV/bin/python, which the site environment (scripts/slurm/job_env.sh) wants to exist: the
+# report needs no Python, so a call is recorded and fails.
+PYTHON_STAND_IN = """#!/bin/bash
+echo "python $*" >> "$RECORD"
+exit 1
 """
 # Settings of the shell that runs the tests must not reach the script. SLURM_SUBMIT_DIR: inside a Slurm job (the
 # cluster's test job) the generic job environment takes it for the checkout, and it names the real one.
@@ -83,9 +97,10 @@ def test_wandb_project_names_the_project_of_a_run_that_was_uploaded_later(tmp_pa
 
 @pytest.fixture
 def site(tmp_path):
-    """A stand-in checkout with the real site scripts and a recording stand-in for Python; a run directory with
-    evaluation results as the launchers leave them. On the cluster the project folder is fixed, so everything is
-    made inside it there (the repository's build folder)."""
+    """A stand-in checkout with the real site scripts, a recording stand-in for spc_wandb (named by SPC_WANDB_BINARY
+    unless a test says otherwise) and one for Python, and a run directory with evaluation results as the launchers
+    leave them. On the cluster the project folder is fixed, so everything is made inside it there (the repository's
+    build folder)."""
     tmp_path = tmp_path.resolve()
     if ON_KESAI:
         base = REPO_ROOT / "build" / "eval_tests_cache"
@@ -98,6 +113,8 @@ def site(tmp_path):
     root = project_part / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
     (root / "setup.py").write_text("")
+    program = project_part / "bin" / "spc_wandb"
+    put_program(program)
     venv = project_part / "venv"
     (venv / "bin").mkdir(parents=True)
     (venv / "bin" / "python").write_text(PYTHON_STAND_IN)
@@ -111,12 +128,20 @@ def site(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     yield {
-        "root": root, "venv": venv, "key_file": key_file, "run_dir": run_dir, "outside": outside,
+        "root": root, "program": program, "venv": venv, "key_file": key_file, "run_dir": run_dir, "outside": outside,
         "record": project_part / "calls.txt", "project_root_setting": project_root_setting,
         "project_part": project_part,
     }  # fmt: skip
     if ON_KESAI:
         shutil.rmtree(project_part)
+
+
+def put_program(path, text=SPC_WANDB_STAND_IN):
+    """A stand-in for spc_wandb at `path` (OLD_SPC_WANDB_STAND_IN: one built before the report command)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
 
 
 def add_result(site, folder, result_file, run_info=None):
@@ -140,13 +165,18 @@ def add_all_results(site):
     }  # fmt: skip
 
 
+def add_metrics(site):
+    """A metrics.jsonl in the run directory: a run of this repository's trainer, which is uploaded first."""
+    (site["run_dir"] / "metrics.jsonl").write_text('{"step": 1, "wall_time": 1.0}\n')
+
+
 def report_command(site, working_directory, arguments, settings):
     """(command, working directory, environment) of one call of the script."""
     environment = {key: value for key, value in os.environ.items() if key not in NOT_INHERITED}
     environment.update({
         "VENV": str(site["venv"]), "RECORD": str(site["record"]), "EXPECTED_KEY": SECRET, "FAILING_TYPE": "none",
         "WANDB_API_KEY_FILE": str(site["key_file"]), "RUN_DIR": str(site["run_dir"]),
-        "CARLA_CACHE_SOURCE": str(site["outside"] / "no_carla_cache"),
+        "CARLA_CACHE_SOURCE": str(site["outside"] / "no_carla_cache"), "SPC_WANDB_BINARY": str(site["program"]),
     })  # fmt: skip
     if site["project_root_setting"] is not None:
         environment["PROJECT_ROOT"] = str(site["project_root_setting"])
@@ -162,18 +192,9 @@ def report_command(site, working_directory, arguments, settings):
 
 def run_report(site, working_directory=None, arguments=(), **settings):
     """Runs the script from the stand-in checkout's root, as its header says, or by its path from another folder;
-    arguments: the evaluations to report (none: all)."""
+    arguments: the evaluations to report (none: all); settings: environment variables (None: unset)."""
     command, working_directory, environment = report_command(site, working_directory, arguments, settings)
     return subprocess.run(command, cwd=working_directory, env=environment, capture_output=True, text=True)
-
-
-def put_uploader(site, path):
-    """A stand-in for spc_wandb at `path`, and a metrics.jsonl in the run directory (a run of this trainer)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(UPLOADER_STAND_IN)
-    path.chmod(0o755)
-    (site["run_dir"] / "metrics.jsonl").write_text('{"step": 1, "wall_time": 1.0}\n')
-    return path
 
 
 def calls(site):
@@ -185,22 +206,22 @@ def test_every_finished_evaluation_is_reported_once(site):
     result = run_report(site)
     assert result.returncode == 0, result.stdout + result.stderr
     run_dir = site["run_dir"]
-    environment = (
-        "project=self_play_cpp entity=bern_jaeger-ke-sai server=https://api.forge.coreweave.com key=right "
-        "bytecode=1 pythonpath=unset"
-    )
-    report = "opengigaflow/ocean/evaluation_utils/eval_wandb_report.py"
+    # spc_wandb reads the key file itself: the key is in no environment
+    environment = f"entity=bern_jaeger-ke-sai server=https://api.forge.coreweave.com key=unset key_file={site['key_file']}"
+    report = "spc_wandb report"
+    project = "--project self_play_cpp"
     assert calls(site) == [
-        f"{report} nuplan_reactive {results['nuplan_reactive']} --run-dir {run_dir} --expected-episode-count 1118 | {environment}",
-        f"{report} nuplan_nonreactive {results['nuplan_nonreactive']} --run-dir {run_dir} --expected-episode-count 1118 | {environment}",
-        f"{report} longest6_v2 {results['longest6_v2']} --run-dir {run_dir} --expected-episode-count 108 | {environment}",
-        f"{report} longest6_v1 {results['longest6_v1']} --run-dir {run_dir} --expected-episode-count 108 | {environment}",
-        f"{report} selfplay {results['selfplay']} --run-dir {run_dir} | {environment}",
+        f"{report} nuplan_reactive {results['nuplan_reactive']} --run-dir {run_dir} {project} --expected-episode-count 1118 | {environment}",
+        f"{report} nuplan_nonreactive {results['nuplan_nonreactive']} --run-dir {run_dir} {project} --expected-episode-count 1118 | {environment}",
+        f"{report} longest6_v2 {results['longest6_v2']} --run-dir {run_dir} {project} --expected-episode-count 108 | {environment}",
+        f"{report} longest6_v1 {results['longest6_v1']} --run-dir {run_dir} {project} --expected-episode-count 108 | {environment}",
+        f"{report} selfplay {results['selfplay']} --run-dir {run_dir} {project} | {environment}",
     ]  # fmt: skip
+    # (no Python ran: its stand-in would have left a line)
     for result_file in results.values():
         marker = result_file.parent / ".reported_to_wandb"
         assert marker.read_text().startswith("bern_jaeger-ke-sai/self_play_cpp, ")
-    # the key reached the report and nothing else: not the script's output, not a file
+    # the key reached nothing: not the script's output, not a file
     assert SECRET not in result.stdout + result.stderr
     assert all(SECRET not in path.read_text(errors="ignore") for path in run_dir.rglob("*") if path.is_file())
 
@@ -225,8 +246,8 @@ def test_the_checkout_is_the_scripts_own_whatever_job_calls_it(site):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(calls(site)) == 1 and f" nuplan_reactive {result_file} " in calls(site)[0]
-    # the job's home, where wandb's library keeps its files, is this checkout's; nothing was made anywhere else
-    assert (site["root"] / "experiments" / "home" / "wandb").is_dir()
+    # the job's home is this checkout's; nothing was made anywhere else
+    assert (site["root"] / "experiments" / "home").is_dir()
     assert not (repository_root / "experiments").exists() and list(site["outside"].iterdir()) == []
 
 
@@ -270,14 +291,15 @@ def test_a_longest6_result_without_its_run_info_is_not_reported(site):
 
 def test_the_place_and_the_key_can_be_given(site):
     add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
+    no_file = site["outside"] / "no_such_file"
     result = run_report(
         site, WANDB_PROJECT="another_project", WANDB_ENTITY="another-team", WANDB_BASE_URL="https://api.wandb.ai",
-        WANDB_API_KEY=SECRET, WANDB_API_KEY_FILE=site["outside"] / "no_such_file",
+        WANDB_API_KEY=SECRET, WANDB_API_KEY_FILE=no_file,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls(site)[0].endswith(
-        "| project=another_project entity=another-team server=https://api.wandb.ai key=right bytecode=1 pythonpath=unset"
-    )
+    assert " --project another_project " in calls(site)[0]
+    # a key given in the environment reaches the program as it is
+    assert calls(site)[0].endswith(f"| entity=another-team server=https://api.wandb.ai key=right key_file={no_file}")
     assert SECRET not in result.stdout + result.stderr
 
 
@@ -326,10 +348,10 @@ def test_only_the_named_evaluations_are_reported(site):
     # several can be named; a later call without names reports what is left
     site["record"].unlink()
     assert run_report(site, arguments=["selfplay", "nuplan_reactive"]).returncode == 0
-    assert [line.split()[1] for line in calls(site)] == ["nuplan_reactive", "selfplay"]
+    assert [line.split()[2] for line in calls(site)] == ["nuplan_reactive", "selfplay"]
     site["record"].unlink()
     assert run_report(site).returncode == 0
-    assert [line.split()[1] for line in calls(site)] == ["nuplan_nonreactive", "longest6_v1"]
+    assert [line.split()[2] for line in calls(site)] == ["nuplan_nonreactive", "longest6_v1"]
 
 
 def test_an_evaluation_the_script_does_not_know_is_refused(site):
@@ -353,10 +375,8 @@ def test_a_named_evaluation_without_a_result_is_said_and_is_no_failure(site):
 def test_two_jobs_of_one_run_do_not_upload_or_report_at_the_same_time(site):
     """The evaluation jobs of a run end side by side on different nodes; the step waits for the run's lock."""
     add_all_results(site)
-    put_uploader(site, site["project_part"] / "uploader")
-    command, working_directory, environment = report_command(
-        site, None, ["selfplay"], {"SPC_WANDB_BINARY": site["project_part"] / "uploader"}
-    )
+    add_metrics(site)
+    command, working_directory, environment = report_command(site, None, ["selfplay"], {})
     with open(site["run_dir"] / ".wandb_report.lock", "w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)  # another job of the run is in its report
         process = subprocess.Popen(command, cwd=working_directory, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -365,44 +385,45 @@ def test_two_jobs_of_one_run_do_not_upload_or_report_at_the_same_time(site):
         fcntl.flock(lock_file, fcntl.LOCK_UN)
     stdout, stderr = process.communicate(timeout=60)
     assert process.returncode == 0, stdout + stderr
-    assert len(calls(site)) == 2 and calls(site)[0].startswith("spc_wandb upload ") and " selfplay " in calls(site)[1]
+    assert len(calls(site)) == 2 and calls(site)[0].startswith("spc_wandb upload ") and calls(site)[1].startswith("spc_wandb report selfplay ")
 
 
 # ---- the run is brought up to date on wandb before a result is reported into it
 
 
-def test_the_run_is_uploaded_first_and_the_uploader_reads_the_key_file_itself(site):
+def test_the_run_is_uploaded_first_and_neither_step_gets_the_key(site):
     results = add_all_results(site)
-    uploader = put_uploader(site, site["project_part"] / "kept" / "spc_wandb")
-    result = run_report(site, arguments=["nuplan_reactive"], SPC_WANDB_BINARY=uploader)
+    add_metrics(site)
+    result = run_report(site, arguments=["nuplan_reactive"])
     assert result.returncode == 0, result.stdout + result.stderr
     recorded = calls(site)
-    assert recorded[0] == (
-        f"spc_wandb upload {site['run_dir']} --project self_play_cpp | entity=bern_jaeger-ke-sai "
-        f"server=https://api.forge.coreweave.com key=unset key_file={site['key_file']}"
-    )
-    assert len(recorded) == 2 and f" nuplan_reactive {results['nuplan_reactive']} " in recorded[1]
-    assert "key=right" in recorded[1]  # the report's Python process alone gets the key
+    environment = f"entity=bern_jaeger-ke-sai server=https://api.forge.coreweave.com key=unset key_file={site['key_file']}"
+    assert recorded == [
+        f"spc_wandb upload {site['run_dir']} --project self_play_cpp | {environment}",
+        f"spc_wandb report nuplan_reactive {results['nuplan_reactive']} --run-dir {site['run_dir']} --project self_play_cpp "
+        f"--expected-episode-count 1118 | {environment}",
+    ]
     assert SECRET not in result.stdout + result.stderr
 
 
-def test_a_key_of_the_environment_reaches_the_uploader_as_it_is(site):
+def test_a_key_of_the_environment_reaches_the_program_as_it_is(site):
     add_all_results(site)
-    uploader = put_uploader(site, site["project_part"] / "uploader")
+    add_metrics(site)
     result = run_report(
-        site, arguments=["selfplay"], SPC_WANDB_BINARY=uploader, WANDB_API_KEY=SECRET,
-        WANDB_API_KEY_FILE=site["outside"] / "no_such_file", WANDB_PROJECT="another_project",
+        site, arguments=["selfplay"], WANDB_API_KEY=SECRET, WANDB_API_KEY_FILE=site["outside"] / "no_such_file",
+        WANDB_PROJECT="another_project",
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls(site)[0].startswith(f"spc_wandb upload {site['run_dir']} --project another_project | ")
-    assert " key=set " in calls(site)[0]
+    assert calls(site)[1].startswith("spc_wandb report selfplay ") and " --project another_project " in calls(site)[1]
+    assert all(" key=right " in line for line in calls(site))
     assert SECRET not in result.stdout + result.stderr
 
 
 def test_an_upload_that_fails_reports_nothing(site):
     results = add_all_results(site)
-    uploader = put_uploader(site, site["project_part"] / "uploader")
-    result = run_report(site, SPC_WANDB_BINARY=uploader, UPLOADER_EXIT_CODE=3)
+    add_metrics(site)
+    result = run_report(site, UPLOADER_EXIT_CODE=3)
     assert result.returncode == 3  # the uploader's: 3 = the server could not be reached (src/wandb/README.md)
     assert "the upload of" in result.stderr and "failed (exit code 3): nothing is reported" in result.stderr
     assert len(calls(site)) == 1 and calls(site)[0].startswith("spc_wandb upload ")
@@ -410,50 +431,83 @@ def test_an_upload_that_fails_reports_nothing(site):
 
 
 @pytest.mark.parametrize("place", ["the run's checkout", "this checkout's repository"])
-def test_the_uploader_is_found_where_a_checkout_builds_it(site, place):
+def test_the_program_is_found_where_a_checkout_builds_it(site, place):
     """Without SPC_WANDB_BINARY: build/release/src/app/spc_wandb of the checkout the run lies in
     (<checkout>/runs/<run>), else of the repository this evaluation checkout belongs to."""
     add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
+    add_metrics(site)
     base = site["run_dir"].parent.parent if place == "the run's checkout" else site["root"].parent
-    uploader = put_uploader(site, base / "build" / "release" / "src" / "app" / "spc_wandb")
-    result = run_report(site)
+    program = put_program(base / "build" / "release" / "src" / "app" / "spc_wandb")
+    result = run_report(site, SPC_WANDB_BINARY=None)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert f"bringing the run up to date with {uploader}" in result.stdout
-    assert calls(site)[0].startswith("spc_wandb upload ") and len(calls(site)) == 2
+    assert f"bringing the run up to date with {program}" in result.stdout
+    assert calls(site)[0].startswith("spc_wandb upload ") and calls(site)[1].startswith("spc_wandb report ") and len(calls(site)) == 2
 
 
 def test_the_runs_own_checkout_comes_before_this_repository(site):
     add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
-    own = put_uploader(site, site["run_dir"].parent.parent / "build" / "release" / "src" / "app" / "spc_wandb")
-    put_uploader(site, site["root"].parent / "build" / "release" / "src" / "app" / "spc_wandb")
-    result = run_report(site)
-    assert result.returncode == 0 and f"bringing the run up to date with {own}" in result.stdout
+    own = put_program(site["run_dir"].parent.parent / "build" / "release" / "src" / "app" / "spc_wandb")
+    put_program(site["root"].parent / "build" / "release" / "src" / "app" / "spc_wandb")
+    result = run_report(site, SPC_WANDB_BINARY=None)
+    assert result.returncode == 0 and f"program {own}" in result.stdout
 
 
-def test_without_an_uploader_the_run_is_expected_to_be_on_wandb(site):
-    add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
-    (site["run_dir"] / "metrics.jsonl").write_text('{"step": 1, "wall_time": 1.0}\n')
-    result = run_report(site)
+def test_without_a_program_nothing_is_reported(site):
+    """Nothing but spc_wandb reports: without it the step fails (the evaluation job then shows as failed, and its
+    result is reported by the next call that finds a program)."""
+    results = add_all_results(site)
+    result = run_report(site, SPC_WANDB_BINARY=None)
+    assert result.returncode == 1
+    assert "no spc_wandb program that can report" in result.stderr and "nothing can be reported" in result.stderr
+    assert calls(site) == []
+    assert not any((result_file.parent / ".reported_to_wandb").exists() for result_file in results.values())
+    # a program that cannot report counts as none
+    add_metrics(site)
+    put_program(site["run_dir"].parent.parent / "build" / "release" / "src" / "app" / "spc_wandb", OLD_SPC_WANDB_STAND_IN)
+    result = run_report(site, SPC_WANDB_BINARY=None)
+    assert result.returncode == 1 and "no spc_wandb program that can report" in result.stderr
+    assert calls(site) == []  # not even the upload
+
+
+def test_a_program_built_before_the_report_command_is_passed_over(site):
+    """The checkouts of the runs trained before 2026-11-23 hold a spc_wandb without the report command: the search
+    goes on to this repository's program, which uploads and reports."""
+    result_file = add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
+    add_metrics(site)
+    old = put_program(site["run_dir"].parent.parent / "build" / "release" / "src" / "app" / "spc_wandb", OLD_SPC_WANDB_STAND_IN)
+    new = put_program(site["root"].parent / "build" / "release" / "src" / "app" / "spc_wandb")
+    result = run_report(site, SPC_WANDB_BINARY=None)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "no spc_wandb program" in result.stdout
-    assert len(calls(site)) == 1 and " nuplan_reactive " in calls(site)[0]
+    assert f"wandb: {old} has no report command (built before 2026-11-23); looking further" in result.stdout
+    assert f"bringing the run up to date with {new}" in result.stdout
+    assert [line.split(" | ")[0] for line in calls(site)] == [
+        f"spc_wandb upload {site['run_dir']} --project self_play_cpp",
+        f"spc_wandb report nuplan_reactive {result_file} --run-dir {site['run_dir']} --project self_play_cpp --expected-episode-count 1118",
+    ]
+
+
+def test_a_named_program_without_the_report_command_is_an_error(site):
+    results = add_all_results(site)
+    old = put_program(site["project_part"] / "old" / "spc_wandb", OLD_SPC_WANDB_STAND_IN)
+    result = run_report(site, SPC_WANDB_BINARY=old)
+    assert result.returncode == 1
+    assert f"{old} has no report command (built before 2026-11-23): name a newer build (SPC_WANDB_BINARY)" in result.stderr
+    assert calls(site) == []
+    assert not any((result_file.parent / ".reported_to_wandb").exists() for result_file in results.values())
 
 
 def test_a_run_of_another_trainer_is_not_uploaded(site):
     """A run directory without metrics.jsonl (a copy of a reference run's checkpoint and config) has nothing the
-    uploader could send; its page on wandb is expected to exist."""
+    uploader could send; its page on wandb is expected to exist, and the result is reported into it."""
     add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
-    uploader = put_uploader(site, site["project_part"] / "uploader")
-    (site["run_dir"] / "metrics.jsonl").unlink()
-    result = run_report(site, SPC_WANDB_BINARY=uploader)
+    result = run_report(site)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "has no metrics.jsonl" in result.stdout
-    assert len(calls(site)) == 1 and " nuplan_reactive " in calls(site)[0]
+    assert len(calls(site)) == 1 and calls(site)[0].startswith("spc_wandb report nuplan_reactive ")
 
 
-def test_a_named_uploader_that_is_no_program_is_an_error(site):
+def test_a_named_program_that_is_no_program_is_an_error(site):
     results = add_all_results(site)
-    (site["run_dir"] / "metrics.jsonl").write_text('{"step": 1, "wall_time": 1.0}\n')
     result = run_report(site, SPC_WANDB_BINARY=site["outside"] / "no_such_program")
     assert result.returncode == 1 and "is not a program" in result.stderr
     assert calls(site) == []

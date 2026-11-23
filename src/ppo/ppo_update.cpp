@@ -10,7 +10,7 @@ void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, co
                              int64_t largest_reduction_count) {
     SPC_CHECK(chunk_rows >= 1);
     workspace.chunk_rows = chunk_rows;
-    train_workspace_create(device, workspace.train, policy.shape, chunk_rows);
+    train_workspace_create(device, workspace.train, policy.shape, chunk_rows, policy.fp8);
     workspace.advantage_stats = gpu::device_alloc<float>(device, 2, "update.advantage_stats");
     workspace.advantage_sums = gpu::device_alloc<double>(device, 2, "update.advantage_sums");
     workspace.loss_stat_sums = gpu::device_alloc<double>(device, LOSS_STAT_COUNT, "update.loss_stat_sums");

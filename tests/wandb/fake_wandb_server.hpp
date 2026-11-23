@@ -1,9 +1,12 @@
-// A wandb server for tests, on top of the stand-in HTTP server: it keeps runs in memory and answers the four
-// requests the uploader makes the way the real server was seen to answer them on 2026-11-22 (PLAN.md, section 10):
+// A wandb server for tests, on top of the stand-in HTTP server: it keeps runs in memory and answers the requests
+// the uploader and the evaluation report make the way the real server was seen to answer them on 2026-11-22
+// (PLAN.md, section 10):
 //
 //   query Viewer             the user and teams of the key
 //   query RunResumeStatus    {"model":null} for an unknown project, "bucket":null for an unknown run, else the
 //                            line count, the summary, and of the last line only _step and _runtime
+//   query RunReportStatus    the same, and the run's state and its history index (historyKeys: every name with a
+//                            value in the history, and lastStep, the largest _step)
 //   mutation UpsertBucket    creates the project and the run, or attaches to the run with that id
 //   POST .../file_stream     stores history lines BY POSITION, replaces the summary, sets the run's state
 //
@@ -11,8 +14,10 @@
 // lies behind the end of the history are refused (a gap would mean lost lines).
 //
 // Failures can be ordered in advance: answers of "busy", posts that are stored but whose answer gets lost, a
-// refusal, and status answers that still show the placeholder line (the real server shows a line's values some
-// seconds after it took the line).
+// refusal, status answers that still show the placeholder line (the real server shows a line's values some
+// seconds after it took the line), report-status answers that still show the run as it was before its last post
+// (the real server shows a new summary and index entry some seconds late), and posts whose summary loses an entry
+// or whose history lines get lost although the post is answered.
 #pragma once
 
 #include "io/json.hpp"
@@ -40,6 +45,11 @@ struct FakeRun {
     int upserts = 0;
     int history_posts = 0;             // stream posts that carried history lines
     int heartbeats = 0;                // stream posts that carried nothing
+    // the run as it was before its last stream post with history lines or a summary (lagging_report_answers)
+    bool has_earlier_view = false;
+    std::vector<std::string> earlier_history;
+    std::string earlier_summary = "{}";
+    std::string earlier_state = "running";
 };
 
 struct FakeWandb {
@@ -53,9 +63,17 @@ struct FakeWandb {
     int busy_stream_answers = 0;        // HTTP 503, nothing stored
     int lost_stream_answers = 0;        // the post is stored, then the connection is dropped
     int placeholder_tail_answers = 0;   // status answers show {"_step":0,"_runtime":0} as the last line
+    int report_lag_after_next_post = 0; // once the next post with content has arrived, this many RunReportStatus
+                                        // answers show summary, state and index of the run as they were before that
+                                        // post (the line count is current)
+    int lagging_report_answers = 0;     // the same, from now on
     std::optional<Reply> stream_refusal;         // every stream post gets this answer, nothing stored
+    std::optional<Reply> content_post_refusal;   // every stream post with history lines or a summary gets this answer
     std::optional<std::string> upsert_lands_in;  // the upsert answers with this entity instead of the one asked for
     bool garbage_graphql_answers = false;        // answers that are not JSON
+    std::optional<std::string> summary_entry_lost;  // a summary that a post brings loses this entry
+    bool history_lines_lost = false;                // history lines of posts are answered but not stored
+    bool history_keys_as_text = false;              // historyKeys comes as text holding the object, not as an object
 
     // ---- state; guarded by `mutex` (the handler runs on the server's thread)
     std::mutex mutex;
@@ -113,6 +131,32 @@ struct FakeWandb {
         return out;
     }
 
+    // historyKeys of a history: {"keys":{<name>:{...},...},"lastStep":<largest _step>}; null without lines.
+    static std::string history_keys_of(const std::vector<std::string> &history) {
+        if (history.empty()) return "null";
+        std::vector<std::string> names;
+        std::optional<int64_t> last_step;
+        for (const std::string &text : history) {
+            std::expected<spc::JsonValue, spc::JsonParseError> line = spc::json_parse(text);
+            if (!line || line->kind != spc::JsonKind::object) continue;
+            for (const spc::JsonMember &member : line->object_members) {
+                if (member.key == "_step" && member.value.kind == spc::JsonKind::integer) {
+                    last_step = std::max(last_step.value_or(member.value.integer_value), member.value.integer_value);
+                }
+                if (!member.key.starts_with('_') && std::find(names.begin(), names.end(), member.key) == names.end()) {
+                    names.push_back(member.key);
+                }
+            }
+        }
+        std::string keys;
+        for (const std::string &key : names) {
+            keys += (keys.empty() ? "" : ",") + quoted(key) + ":{\"typeCounts\":[{\"type\":\"number\",\"count\":1}]}";
+        }
+        std::string index = "{\"keys\":{" + keys + "}";
+        if (last_step) index += ",\"lastStep\":" + std::to_string(*last_step);
+        return index + "}";
+    }
+
     static std::string percent_decode(std::string_view text) {
         std::string decoded;
         for (size_t index = 0; index < text.size(); ++index) {
@@ -163,19 +207,25 @@ struct FakeWandb {
         std::string name = text_of(find(variables, "name"));
         std::string project_key = entity + "/" + project;
         std::string run_key = project_key + "/" + name;
-        if (query.starts_with("query RunResumeStatus")) {
-            request_log.push_back("status " + run_key);
+        bool report_status = query.starts_with("query RunReportStatus");
+        if (query.starts_with("query RunResumeStatus") || report_status) {
+            request_log.push_back((report_status ? "report status " : "status ") + run_key);
             if (!projects.contains(project_key)) return {200, "{\"data\":{\"model\":null}}"};
             auto found = runs.find(run_key);
             if (found == runs.end()) return {200, "{\"data\":{\"model\":{\"name\":" + quoted(project) + ",\"bucket\":null}}}"};
             const FakeRun &run = found->second;
+            // a lagging report answer shows the run as it was before its last post with content
+            bool lagging = report_status && lagging_report_answers > 0 && run.has_earlier_view;
+            if (report_status && lagging_report_answers > 0) --lagging_report_answers;
+            const std::vector<std::string> &shown_history = lagging ? run.earlier_history : run.history;
+            const std::string &shown_state = lagging ? run.earlier_state : run.state;
             std::string tail = "[]";
-            if (!run.history.empty()) {
+            if (!shown_history.empty()) {
                 std::string last = "{\"_step\":0,\"_runtime\":0}";
                 if (placeholder_tail_answers > 0) {
                     --placeholder_tail_answers;
                 } else {
-                    spc::JsonValue line = spc::json_parse(run.history.back()).value();
+                    spc::JsonValue line = spc::json_parse(shown_history.back()).value();
                     spc::JsonValue shown = spc::json_object();
                     spc::json_object_set(shown, "_step", *spc::json_find(line, "_step"));
                     spc::json_object_set(shown, "_runtime", *spc::json_find(line, "_runtime"));
@@ -184,11 +234,15 @@ struct FakeWandb {
                 tail = "[" + quoted(last) + "]";
             }
             // the real server shows the summary of a run only once the run is no longer running
-            std::string summary = run.state == "running" ? "{}" : run.summary;
-            return {200, "{\"data\":{\"model\":{\"name\":" + quoted(project) + ",\"bucket\":{\"name\":" + quoted(name) +
-                             ",\"displayName\":" + quoted(run.display_name) + ",\"historyLineCount\":" +
-                             std::to_string(run.history.size()) + ",\"historyTail\":" + quoted(tail) + ",\"summaryMetrics\":" +
-                             quoted(summary) + "}}}}"};
+            std::string summary = shown_state == "running" ? "{}" : (lagging ? run.earlier_summary : run.summary);
+            std::string bucket = "{\"name\":" + quoted(name) + ",\"displayName\":" + quoted(run.display_name) +
+                                 ",\"historyLineCount\":" + std::to_string(run.history.size()) + ",\"historyTail\":" + quoted(tail) +
+                                 ",\"summaryMetrics\":" + quoted(summary);
+            if (report_status) {
+                std::string index = history_keys_of(shown_history);
+                bucket += ",\"state\":" + quoted(shown_state) + ",\"historyKeys\":" + (history_keys_as_text ? quoted(index) : index);
+            }
+            return {200, "{\"data\":{\"model\":{\"name\":" + quoted(project) + ",\"bucket\":" + bucket + "}}}}"};
         }
         if (query.starts_with("mutation UpsertBucket")) {
             request_log.push_back("upsert " + run_key);
@@ -247,6 +301,20 @@ struct FakeWandb {
         const spc::JsonValue *files = find(&*body, "files");
         const spc::JsonValue *history = find(files, "wandb-history.jsonl");
         bool has_content = false;
+        if (history != nullptr || find(files, "wandb-summary.json") != nullptr) {
+            if (content_post_refusal) {
+                request_log.push_back("refused content stream " + run_key);
+                return *content_post_refusal;
+            }
+            run.has_earlier_view = true;
+            run.earlier_history = run.history;
+            run.earlier_summary = run.summary;
+            run.earlier_state = run.state;
+            if (report_lag_after_next_post > 0) {
+                lagging_report_answers = report_lag_after_next_post;
+                report_lag_after_next_post = 0;
+            }
+        }
         if (history != nullptr) {
             const spc::JsonValue *offset = find(history, "offset");
             const spc::JsonValue *content = find(history, "content");
@@ -258,12 +326,13 @@ struct FakeWandb {
                                       std::to_string(run.history.size()) + " lines stored");
                 return {400, "{\"error\":\"offset beyond the end of the history\"}"};
             }
-            for (size_t index = 0; index < content->array_items.size(); ++index) {
+            for (size_t index = 0; index < content->array_items.size() && !history_lines_lost; ++index) {
                 size_t position = (size_t) offset->integer_value + index;
                 if (position == run.history.size()) run.history.emplace_back();
                 run.history[position] = text_of(&content->array_items[index]);
             }
             entry += " offset=" + std::to_string(offset->integer_value) + " lines=" + std::to_string(content->array_items.size());
+            if (history_lines_lost) entry += " LOST";
             ++run.history_posts;
             has_content = true;
         }
@@ -273,6 +342,14 @@ struct FakeWandb {
                 return {400, "{\"error\":\"the summary is one line\"}"};
             }
             run.summary = text_of(&content->array_items[0]);
+            if (summary_entry_lost) {
+                spc::JsonValue stored = spc::json_parse(run.summary).value();
+                spc::JsonValue kept = spc::json_object();
+                for (const spc::JsonMember &member : stored.object_members) {
+                    if (member.key != *summary_entry_lost) spc::json_object_set(kept, member.key, member.value);
+                }
+                run.summary = spc::json_write(kept);
+            }
             entry += " summary";
             has_content = true;
         }

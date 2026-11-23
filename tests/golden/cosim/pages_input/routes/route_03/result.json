@@ -1,0 +1,40 @@
+{
+  "_checkpoint": {
+    "global_record": {},
+    "progress": [
+      1,
+      1
+    ],
+    "records": [
+      {
+        "index": 0,
+        "route_id": "RouteScenario_3_rep0",
+        "status": "Completed",
+        "infractions": {
+          "collisions_pedestrian": [],
+          "collisions_vehicle": [],
+          "collisions_layout": [],
+          "red_light": [],
+          "stop_infraction": [],
+          "outside_route_lanes": [],
+          "route_dev": [],
+          "vehicle_blocked": [],
+          "route_timeout": [],
+          "scenario_timeouts": [],
+          "min_speed_infractions": [
+            "Average agent speed is 5.0 m/s"
+          ],
+          "yield_emergency_vehicle_infractions": []
+        },
+        "scores": {
+          "score_route": 100,
+          "score_penalty": 1,
+          "score_composed": 100
+        },
+        "meta": {},
+        "num_infractions": 1
+      }
+    ]
+  },
+  "entry_status": "Finished"
+}

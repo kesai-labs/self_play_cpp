@@ -1,10 +1,15 @@
-// spc_wandb: uploads a run folder of this trainer to a Weights & Biases server.
+// spc_wandb: uploads a run folder of this trainer to a Weights & Biases server, and reports evaluation results into
+// the run.
 //
 //   spc_wandb check                     logs in and prints the user and the teams of the key
 //   spc_wandb upload <run folder>       sends what the folder holds and reports how the run stands; repeatable
 //   spc_wandb follow <run folder>       keeps sending while the trainer runs; the trainer starts this itself when
 //                                       its `wandb` setting is on (src/wandb/follower.hpp)
 //   spc_wandb config <run folder>       prints the settings as they would be uploaded (no request is made)
+//   spc_wandb report <evaluation> <result file> --run-dir <run folder> [--expected-episode-count N]
+//                                       reports an evaluation's headline number into the run that trained the
+//                                       checkpoint, as the reference's eval_wandb_report.py does
+//                                       (src/wandb/eval_report.hpp)
 //
 // Where things go is never guessed: the server (--base-url or WANDB_BASE_URL) and the entity (--entity or
 // WANDB_ENTITY) must be given, because the default entity of a key can be a team the runs do not belong in.
@@ -12,6 +17,7 @@
 // printed. Everything else is documented in src/wandb/README.md.
 #include "base/check.hpp"
 #include "wandb/credentials.hpp"
+#include "wandb/eval_report.hpp"
 #include "wandb/run_data.hpp"
 #include "wandb/uploader.hpp"
 
@@ -49,10 +55,13 @@ const char *const usage_text =
     "       spc_wandb upload <run folder>      [options]\n"
     "       spc_wandb follow <run folder>      [options]\n"
     "       spc_wandb config <run folder>\n"
+    "       spc_wandb report <evaluation> <result file> --run-dir <run folder> [--expected-episode-count N]\n"
+    "                                          [--base-url URL] [--entity NAME] [--project NAME]\n"
     "options:\n"
     "  --base-url URL    the server, for example https://api.wandb.ai   (else WANDB_BASE_URL; required)\n"
     "  --entity NAME     the team or user the project belongs to        (else WANDB_ENTITY; required)\n"
-    "  --project NAME    (else WANDB_PROJECT, else wandb_project of a run that was trained with wandb=true)\n"
+    "  --project NAME    (else WANDB_PROJECT, else wandb_project of a run that was trained with wandb=true;\n"
+    "                    report: else wandb_project of the run's config.yaml)\n"
     "  --run-id ID       the run's id on the server                     (else run_name of the run's settings)\n"
     "  --name TEXT       the name shown for the run                     (else the run id)\n"
     "  --group TEXT      (else wandb_group of a run that was trained with wandb=true)\n"
@@ -60,14 +69,20 @@ const char *const usage_text =
     "  --mark STATE      upload: report the run as finished, stopped, failed or open instead of what the folder shows\n"
     "  --idle-seconds S  follow without a trainer: no new line for this long reports the run as stopped (900)\n"
     "  --status-fd N --ready-fd N   follow: the pipes of the trainer that started this program\n"
+    "  --run-dir DIR     report: the folder of the training run; its config.yaml names the run (run_name)\n"
+    "  --expected-episode-count N   report: route runs, scenarios or scenes of the complete benchmark (not selfplay)\n"
+    "evaluations: alpasim, longest6_v1, longest6_v2, nuplan_nonreactive, nuplan_reactive, selfplay\n"
     "The key is read from WANDB_API_KEY, the file WANDB_API_KEY_FILE, or the netrc file; it is never printed.\n";
 
 struct Arguments {
     std::string command;
-    std::string run_dir;
+    std::vector<std::string> positionals;  // the arguments that are no option, in order
+    std::vector<std::string> options;      // the options given, for example "--project", for the check of what fits
+    std::string run_dir;                   // upload, follow, config: the one positional; report: --run-dir
     std::optional<std::string> base_url, entity, project, run_id, name, group, mark;
     std::vector<std::string> tags;
     std::optional<double> idle_seconds;
+    std::optional<int64_t> expected_episode_count;
     int status_fd = -1;
     int ready_fd = -1;
 };
@@ -92,11 +107,11 @@ Arguments parse_arguments(int argc, char **argv) {
     for (int index = 2; index < argc; ++index) {
         std::string_view argument = argv[index];
         if (!argument.starts_with("--")) {
-            if (!arguments.run_dir.empty()) usage_error(std::format("unexpected argument '{}'", argument));
-            arguments.run_dir = argument;
+            arguments.positionals.emplace_back(argument);
             continue;
         }
         if (index + 1 >= argc) usage_error(std::format("{} needs a value", argument));
+        arguments.options.emplace_back(argument);
         std::string value = argv[++index];
         if (argument == "--base-url") {
             arguments.base_url = value;
@@ -120,10 +135,28 @@ Arguments parse_arguments(int argc, char **argv) {
             arguments.status_fd = parse_number<int>(argument, value);
         } else if (argument == "--ready-fd") {
             arguments.ready_fd = parse_number<int>(argument, value);
+        } else if (argument == "--run-dir") {
+            arguments.run_dir = value;
+        } else if (argument == "--expected-episode-count") {
+            arguments.expected_episode_count = parse_number<int64_t>(argument, value);
         } else {
             usage_error(std::format("unknown option '{}'", argument));
         }
     }
+
+    // what each command takes
+    bool is_report = arguments.command == "report";
+    size_t positional_count = arguments.command == "check" ? 0 : is_report ? 2 : 1;
+    if (arguments.positionals.size() > positional_count) {
+        usage_error(std::format("unexpected argument '{}'", arguments.positionals[positional_count]));
+    }
+    const std::vector<std::string_view> report_options = {"--base-url", "--entity", "--project", "--run-dir", "--expected-episode-count"};
+    for (const std::string &option : arguments.options) {
+        bool for_report_only = option == "--run-dir" || option == "--expected-episode-count";
+        bool fits = is_report ? std::find(report_options.begin(), report_options.end(), option) != report_options.end() : !for_report_only;
+        if (!fits) usage_error(std::format("{} is not an option of {}", option, arguments.command));
+    }
+    if (!is_report && arguments.positionals.size() == 1) arguments.run_dir = arguments.positionals[0];
     return arguments;
 }
 
@@ -264,6 +297,44 @@ int run_upload(const Arguments &arguments, const spc::WandbEnvironment &environm
     return report->unsent_lines > 0 ? exit_unsent : exit_ok;
 }
 
+// The report of one evaluation result (src/wandb/eval_report.hpp). Everything that can refuse the result is checked
+// before the key is looked for or the server is asked.
+int run_report(const Arguments &arguments, const spc::WandbEnvironment &environment) {
+    if (arguments.positionals.size() != 2) usage_error("report needs an evaluation and its result file");
+    std::optional<spc::WandbEvalType> type = spc::wandb_eval_type_of(arguments.positionals[0]);
+    if (!type) usage_error(std::format("unknown evaluation '{}'", arguments.positionals[0]));
+    if (arguments.run_dir.empty()) usage_error("report needs --run-dir, the folder of the training run");
+    spc::WandbReportRequest request;
+    request.type = *type;
+    request.result_path = arguments.positionals[1];
+    request.run_dir = arguments.run_dir;
+    request.expected_episode_count = arguments.expected_episode_count;
+    std::optional<std::string> entity = arguments.entity ? arguments.entity : environment.entity;
+    if (!entity) fail(arguments, "no entity: give --entity or set WANDB_ENTITY (the team or user the project belongs to)");
+    request.entity = *entity;
+    request.project_override = arguments.project ? arguments.project : environment.project;
+
+    std::expected<spc::WandbPreparedReport, std::string> report = spc::wandb_prepare_report(request);
+    if (!report) fail(arguments, report.error());
+    for (const std::string &note : report->notes) std::println("{}", note);
+    spc::WandbServer server = server_of(arguments, environment);
+    spc::WandbReportOptions options;
+    options.log = [](std::string_view line) {
+        std::println("{}", line);
+        std::fflush(stdout);
+    };
+    std::fflush(stdout);
+    std::expected<spc::WandbReportOutcome, std::string> outcome = spc::wandb_send_report(server, *report, request.run_dir, options);
+    if (!outcome) fail(arguments, outcome.error());
+    std::string values;
+    for (const spc::WandbEvalMetric &metric : report->metrics) {
+        values += std::format("{}{} = {}", values.empty() ? "" : ", ", metric.key, spc::wandb_number_text(metric.value));
+    }
+    std::println("wandb run {}/{}/{}: {} ({})", report->address.entity, report->address.project, report->address.run_id, values,
+                 report->source);
+    return exit_ok;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -276,6 +347,7 @@ int main(int argc, char **argv) {
     Arguments arguments = parse_arguments(argc, argv);
     spc::WandbEnvironment environment = spc::wandb_environment_from_process();
     if (arguments.command == "check") return run_check(arguments, environment);
+    if (arguments.command == "report") return run_report(arguments, environment);
     if (arguments.command != "upload" && arguments.command != "follow" && arguments.command != "config") {
         usage_error(std::format("unknown command '{}'", arguments.command));
     }

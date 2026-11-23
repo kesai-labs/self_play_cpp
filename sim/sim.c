@@ -57,9 +57,9 @@ _Static_assert(sizeof(Log) % sizeof(float) == 0, "Log must hold only floats");
 #define SIM_TRAINING_EVAL_MODE 0
 #define SIM_TRAINING_NUM_EVAL_SCENARIOS 16 /* drive.py num_eval_scenarios; my_shared reads it for eval_training_render */
 #define SIM_CONDITIONING_ACCEL_SCALE 1.0   /* drive.py conditioning_accel_scale */
-#define SIM_COSIM_PARTNER_SLOTS 0
-#define SIM_COSIM_EVAL_SEMANTICS 0
 #define SIM_USE_EXACT_EPISODE_SEED 0 /* eval_mode and eval_scenario_seeds only */
+/* cosim_partner_slots and cosim_eval_semantics (drive.py defaults) of every environment but a co-sim's */
+static const SimCosimSettings SIM_NO_COSIM = {0, 0};
 /* Seeds must survive the binding's non-negative int64 conversion (binding.c:19-36). */
 #define SIM_SEED_LIMIT (UINT64_C(1) << 63)
 
@@ -418,8 +418,9 @@ static void sim_reseed(Drive *env, uint64_t seed) {
 /* Fills env from the config like my_init does from drive.py's kwargs, then runs init(). eval_mode: the Drive
  * constructor's eval_mode (0 training, 1 benchmark evaluation). The caller holds g_sim_map_cache_mutex. On failure the
  * env still needs c_close (as env_init does). */
-static int sim_init_drive(Drive *env, const SimEnvConfig *c, int eval_mode, int use_exact_episode_seed,
-                          const char *map_file, int max_agents, uint64_t seed, char *error, size_t error_capacity) {
+static int sim_init_drive(Drive *env, const SimEnvConfig *c, const SimCosimSettings *cosim, int eval_mode,
+                          int use_exact_episode_seed, const char *map_file, int max_agents, uint64_t seed, char *error,
+                          size_t error_capacity) {
     if (sim_validate_env_config(c, error, error_capacity) != 0) {
         return -1;
     }
@@ -497,8 +498,8 @@ static int sim_init_drive(Drive *env, const SimEnvConfig *c, int eval_mode, int 
     }
     env->num_controllable_agents = max_agents;
     env->num_max_agents = c->max_agents_per_env;
-    env->cosim_partner_slots = SIM_COSIM_PARTNER_SLOTS;
-    env->cosim_eval_semantics = SIM_COSIM_EVAL_SEMANTICS;
+    env->cosim_partner_slots = cosim->partner_slots;
+    env->cosim_eval_semantics = cosim->eval_semantics;
     env->scripted_pedestrian_slots = sim_scripted_pedestrian_slots(c, max_agents);
     env->init_step = c->init_step;
     env->init_step_min_horizon = c->init_step_min_horizon;
@@ -871,10 +872,10 @@ static void sim_close_drive(Drive *env) {
     free(env);
 }
 
-static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, int eval_mode, int use_exact_episode_seed,
-                                          const char *const *map_paths, int env_count, const int *agent_offsets,
-                                          const int *map_ids, const uint64_t *env_seeds, SimAgentBuffers buffers,
-                                          char *error, size_t error_capacity) {
+static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, const SimCosimSettings *cosim, int eval_mode,
+                                          int use_exact_episode_seed, const char *const *map_paths, int env_count,
+                                          const int *agent_offsets, const int *map_ids, const uint64_t *env_seeds,
+                                          SimAgentBuffers buffers, char *error, size_t error_capacity) {
     if (env_count <= 0) {
         sim_fail(error, error_capacity, "a worker needs at least one sub-environment, got %d", env_count);
         return NULL;
@@ -912,8 +913,9 @@ static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, int eval_m
         env->truncations = buffers.truncations + agent_start;
         env->masks = buffers.masks + agent_start;
         pthread_mutex_lock(&g_sim_map_cache_mutex);
-        int status = sim_init_drive(env, config, eval_mode, use_exact_episode_seed, map_paths[map_ids[env_idx]],
-                                    agent_end - agent_start, env_seeds[env_idx], error, error_capacity);
+        int status = sim_init_drive(env, config, cosim, eval_mode, use_exact_episode_seed,
+                                    map_paths[map_ids[env_idx]], agent_end - agent_start, env_seeds[env_idx], error,
+                                    error_capacity);
         if (status != 0) {
             c_close(env); /* as env_init does after a failed my_init */
         } else if (env->active_agent_count > agent_end - agent_start) {
@@ -938,8 +940,35 @@ static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, int eval_m
 SimVecEnv *sim_vec_env_create(const SimEnvConfig *config, const char *const *map_paths, int env_count,
                               const int *agent_offsets, const int *map_ids, const uint64_t *env_seeds,
                               SimAgentBuffers buffers, char *error, size_t error_capacity) {
-    return sim_vec_env_create_mode(config, SIM_TRAINING_EVAL_MODE, SIM_USE_EXACT_EPISODE_SEED, map_paths, env_count,
-                                   agent_offsets, map_ids, env_seeds, buffers, error, error_capacity);
+    return sim_vec_env_create_mode(config, &SIM_NO_COSIM, SIM_TRAINING_EVAL_MODE, SIM_USE_EXACT_EPISODE_SEED,
+                                   map_paths, env_count, agent_offsets, map_ids, env_seeds, buffers, error,
+                                   error_capacity);
+}
+
+SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSettings *cosim,
+                                    const char *const *map_paths, int env_count, const int *agent_offsets,
+                                    const int *map_ids, const uint64_t *env_seeds, SimAgentBuffers buffers, char *error,
+                                    size_t error_capacity) {
+    /* drive.py:282-294 */
+    if (cosim->partner_slots < 0) {
+        sim_fail(error, error_capacity, "cosim_partner_slots must be >= 0. Got: %d", cosim->partner_slots);
+        return NULL;
+    }
+    if (cosim->partner_slots > 0 && config->simulation_mode != SIM_SIMULATION_MODE_GIGAFLOW) {
+        sim_fail(error, error_capacity, "cosim_partner_slots is only supported in gigaflow simulation_mode");
+        return NULL;
+    }
+    if (config->scripted_pedestrian_ratio > 0.0 && cosim->partner_slots > 0) {
+        sim_fail(error, error_capacity,
+                 "scripted_pedestrian_ratio > 0 needs gigaflow simulation_mode without cosim_partner_slots");
+        return NULL;
+    }
+    if (cosim->eval_semantics != 0 && cosim->eval_semantics != 1) {
+        sim_fail(error, error_capacity, "cosim_eval_semantics must be 0 or 1. Got: %d", cosim->eval_semantics);
+        return NULL;
+    }
+    return sim_vec_env_create_mode(config, cosim, SIM_TRAINING_EVAL_MODE, SIM_USE_EXACT_EPISODE_SEED, map_paths,
+                                   env_count, agent_offsets, map_ids, env_seeds, buffers, error, error_capacity);
 }
 
 SimVecEnv *sim_vec_env_create_eval(const SimEnvConfig *config, const char *const *map_paths, int env_count,
@@ -949,8 +978,8 @@ SimVecEnv *sim_vec_env_create_eval(const SimEnvConfig *config, const char *const
     if (sim_check_eval_mode_supported(config, error, error_capacity) != 0) {
         return NULL;
     }
-    return sim_vec_env_create_mode(config, 1, use_exact_episode_seed != 0, map_paths, env_count, agent_offsets,
-                                   map_ids, env_seeds, buffers, error, error_capacity);
+    return sim_vec_env_create_mode(config, &SIM_NO_COSIM, 1, use_exact_episode_seed != 0, map_paths, env_count,
+                                   agent_offsets, map_ids, env_seeds, buffers, error, error_capacity);
 }
 
 int sim_vec_env_count(const SimVecEnv *vec) {
@@ -1370,4 +1399,130 @@ void sim_vec_env_replay_frame(const SimVecEnv *vec, int env_idx, int agent_capac
             row[2] = (int16_t) t->states[drive->timestep];
         }
     }
+}
+
+/* ---- Co-simulation (env_binding.h vec_set_agent_states ... vec_get_agent_goal_progress; one sub-environment) ---- */
+
+_Static_assert(SIM_COSIM_METRIC_COUNT == NUM_METRICS, "metrics_array length");
+
+static Drive *sim_cosim_env(const SimVecEnv *vec) {
+    return vec->envs[0];
+}
+
+int sim_cosim_set_agent_states(SimVecEnv *vec, int count, const int *idx, const float *x, const float *y,
+                               const float *z, const float *heading, const float *vx, const float *vy,
+                               const float *yaw_rate, const float *accel_long, const float *seconds_stopped,
+                               const float *steering, char *error, size_t error_capacity) {
+    if (c_set_agent_states(sim_cosim_env(vec), count, idx, x, y, z, heading, vx, vy, yaw_rate, accel_long,
+                           seconds_stopped, steering)
+        != 0) {
+        return sim_fail(error, error_capacity,
+                        "vec_set_agent_states: agent index out of range, non-finite state, negative seconds_stopped "
+                        "or non-finite steering");
+    }
+    return 0;
+}
+
+int sim_cosim_set_agent_sizes(SimVecEnv *vec, int count, const int *idx, const float *length, const float *width,
+                              char *error, size_t error_capacity) {
+    if (c_set_agent_sizes(sim_cosim_env(vec), count, idx, length, width) != 0) {
+        return sim_fail(error, error_capacity,
+                        "vec_set_agent_sizes: agent index out of range or non-positive size");
+    }
+    return 0;
+}
+
+void sim_cosim_recompute_observations(SimVecEnv *vec) {
+    t_sim_reference_observations = vec->reference_observations;
+    for (int i = 0; i < vec->env_count; i++) {
+        compute_observations(vec->envs[i]);
+    }
+}
+
+int sim_cosim_traffic_element_count(const SimVecEnv *vec) {
+    return sim_cosim_env(vec)->num_traffic_elements;
+}
+
+int sim_cosim_set_traffic_light_states(SimVecEnv *vec, const int *states, const float *yellow_remaining_s,
+                                       char *error, size_t error_capacity) {
+    if (c_set_traffic_light_states(sim_cosim_env(vec), states, yellow_remaining_s) != 0) {
+        return sim_fail(error, error_capacity,
+                        "vec_set_traffic_light_states: timestep outside the light state buffer, invalid state, or "
+                        "yellow_remaining_s missing, non-finite, negative or above traffic_light_yellow_max_s");
+    }
+    return 0;
+}
+
+int sim_cosim_set_stop_signs(SimVecEnv *vec, int count, const float *lines, const float *headings,
+                             int *element_count, char *error, size_t error_capacity) {
+    Drive *env = sim_cosim_env(vec);
+    if (c_set_stop_signs(env, count, lines, headings) != 0) {
+        return sim_fail(error, error_capacity, "vec_set_stop_signs: non-finite value or zero-length stop line");
+    }
+    *element_count = env->num_traffic_elements;
+    return 0;
+}
+
+int sim_cosim_set_traffic_light_lines(SimVecEnv *vec, int count, const int *indices, const float *lines,
+                                      char *error, size_t error_capacity) {
+    if (c_set_traffic_light_lines(sim_cosim_env(vec), count, indices, lines) != 0) {
+        return sim_fail(error, error_capacity,
+                        "vec_set_traffic_light_lines: index is not a traffic light, non-finite value or zero-length "
+                        "line");
+    }
+    return 0;
+}
+
+int sim_cosim_set_agent_goals(SimVecEnv *vec, int agent_idx, int count, const float *gx, const float *gy,
+                              const float *gz, const float *gdir_x, const float *gdir_y, char *error,
+                              size_t error_capacity) {
+    if (c_set_agent_goals(sim_cosim_env(vec), agent_idx, count, gx, gy, gz, gdir_x, gdir_y) != 0) {
+        return sim_fail(error, error_capacity,
+                        "vec_set_agent_goals: agent index out of range, waypoint count outside 1..%d, or non-finite "
+                        "goal",
+                        MAX_GOALS);
+    }
+    return 0;
+}
+
+int sim_cosim_agent_goal_progress(const SimVecEnv *vec, int agent_idx, int *current_goal_idx, int *goal_count,
+                                  char *error, size_t error_capacity) {
+    const Drive *env = sim_cosim_env(vec);
+    if (agent_idx < 0 || agent_idx >= env->num_total_agents) {
+        return sim_fail(error, error_capacity, "vec_get_agent_goal_progress: agent index out of range");
+    }
+    *current_goal_idx = env->agents[agent_idx].current_goal_idx;
+    *goal_count = env->agents[agent_idx].goal_count;
+    return 0;
+}
+
+int sim_cosim_active_agent_count(const SimVecEnv *vec) {
+    return sim_cosim_env(vec)->active_agent_count;
+}
+
+void sim_cosim_active_agent_states(const SimVecEnv *vec, float *x, float *y, float *z, float *heading, int *id,
+                                   float *length, float *width) {
+    c_get_global_agent_state(sim_cosim_env(vec), 0, x, y, z, heading, id, length, width);
+}
+
+int sim_cosim_agent_metrics(const SimVecEnv *vec, int agent_idx, float *metrics, char *error, size_t error_capacity) {
+    const Drive *env = sim_cosim_env(vec);
+    if (agent_idx < 0 || agent_idx >= env->num_total_agents) {
+        return sim_fail(error, error_capacity, "agent index %d out of range [0, %d)", agent_idx,
+                        env->num_total_agents);
+    }
+    for (int m = 0; m < NUM_METRICS; m++) {
+        metrics[m] = env->agents[agent_idx].metrics_array[m];
+    }
+    return 0;
+}
+
+int sim_cosim_total_agent_count(const SimVecEnv *vec) {
+    return sim_cosim_env(vec)->num_total_agents;
+}
+
+void sim_cosim_constants(SimCosimConstants *constants) {
+    constants->accel_long_norm = fabsf(ACCEL_LONG_LIMIT[0]);
+    constants->steering_limit = STEERING_LIMIT;
+    constants->agent_stopped_speed_threshold = AGENT_STOPPED_SPEED_THRESHOLD;
 }

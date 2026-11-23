@@ -15,6 +15,7 @@ spc_add_io_test(test_safetensors_golden LABELS cpu parity)
 spc_add_io_test(test_tensorboard_writer LABELS cpu)
 spc_add_io_test(test_tensorboard_golden LABELS cpu parity)
 spc_add_io_test(test_jsonl_writer LABELS cpu)
+spc_add_io_test(test_python_text LABELS cpu)
 
 # Command-line helper for the manual Python cross-checks (tools/check_io_with_python.py,
 # tools/verify_checkpoint_roundtrip.sh); not a test.

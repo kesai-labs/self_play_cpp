@@ -1,14 +1,19 @@
-// The four requests the uploader makes to a wandb server, and nothing else of wandb's interface.
+// The requests the uploader and the evaluation report make to a wandb server, and nothing else of wandb's interface.
 //
-//   wandb_viewer        GraphQL query Viewer            who the key belongs to and which teams it sees
-//   wandb_run_status    GraphQL query RunResumeStatus   what the server already holds of a run
-//   wandb_upsert_run    GraphQL mutation UpsertBucket   creates a run, or attaches to the one with that id
-//   wandb_stream_post   POST files/<entity>/<project>/<run>/file_stream
-//                                                       history lines, the summary, and how the run ended
+//   wandb_viewer             GraphQL query Viewer            who the key belongs to and which teams it sees
+//   wandb_run_status         GraphQL query RunResumeStatus   what the server already holds of a run
+//   wandb_run_report_status  GraphQL query RunReportStatus   the same, and the run's state and history index
+//                                                            (the evaluation report: eval_report.hpp)
+//   wandb_upsert_run         GraphQL mutation UpsertBucket   creates a run, or attaches to the one with that id
+//   wandb_stream_post        POST files/<entity>/<project>/<run>/file_stream
+//                                                            history lines, the summary, and how the run ended
 //
 // None of this is a documented public interface. The operations and their field names were read out of the
 // uploader that wandb's own library ships (wandb/bin/wandb-core of wandb 0.31.0), which is what the reference
-// trainer's runs talk to the same server with; see README.md, "Where the requests come from".
+// trainer's runs talk to the same server with; see README.md, "Where the requests come from". The two fields that
+// RunReportStatus adds, `state` and `historyKeys`, are the ones wandb's public API reads of a run (RunFragment of
+// wandb/apis/public/runs.py, 0.31.0), which is how the reference's Python report read them (run.state,
+// run.history_keys).
 //
 // Login: HTTP Basic with the user name "api" and the API key as the password. THE KEY IS A SECRET: no error text
 // of this module contains it.
@@ -75,6 +80,22 @@ struct WandbRunStatus {
 };
 [[nodiscard]] std::expected<WandbRunStatus, WandbError> wandb_run_status(const WandbServer &server,
                                                                          const WandbRunAddress &run);
+
+// What the report of an evaluation result reads of a run (eval_report.hpp): everything of WandbRunStatus, and
+//   state           "running", "finished", "failed", "crashed", "preempting", ...; empty when the run does not exist
+//   historyKeys     the server's index of the run's history, a JSON object {"keys":{<name>:{...},...},"lastStep":N}
+//                   (also accepted as text holding that object). The reference's report checked a report's line
+//                   against it ("the index, not a history query: sampled history trails a finished session by
+//                   seconds", eval_wandb_report.py).
+// Like the summary, the index shows a new line some seconds after the post that brought it.
+struct WandbRunReportStatus {
+    WandbRunStatus status;                  // as wandb_run_status reads it
+    std::string state;
+    std::optional<int64_t> keys_last_step;  // historyKeys.lastStep; nullopt when the server shows no index or no step
+    std::vector<std::string> history_keys;  // the names in historyKeys.keys, in the server's order
+};
+[[nodiscard]] std::expected<WandbRunReportStatus, WandbError> wandb_run_report_status(const WandbServer &server,
+                                                                                      const WandbRunAddress &run);
 
 struct WandbRunSettings {
     std::string display_name;       // the name shown in lists and charts

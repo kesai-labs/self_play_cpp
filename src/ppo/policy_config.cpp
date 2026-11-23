@@ -50,6 +50,7 @@ Fp8Options trainer_fp8_options(const TrainerConfig &config) {
                      : extensions.fp8_emulation == Fp8EmulationKind::forward ? Fp8Emulation::forward
                                                                              : Fp8Emulation::disabled,
         .gradient_format = extensions.fp8_gradient_format == Fp8GradientFormat::e4m3 ? SPC_FP8_E4M3 : SPC_FP8_E5M2,
+        .native = extensions.fp8_kernels == Fp8KernelsKind::native,
     };
 }
 

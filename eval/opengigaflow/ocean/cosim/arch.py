@@ -120,10 +120,11 @@ TRAINER_FULL_CONFIG_NAME = "config_full.yaml"
 TRAINER_POLICY_EXTENSIONS = ("encoder_norm", "shared_network")
 # Extensions that say how the trainer computed, not which network it trained: an evaluation knows them and does not
 # apply them. fp8_emulation ("disabled", "forward", "all") and fp8_gradient_format: the trainer's FP8 emulation rounds
-# the operands of the backbone's matrix products to 8-bit float values (src/policy/policy.hpp of the trainer). The
-# model's tensors are the float32 master weights either way, and an evaluation runs them with bf16 products: a model
-# trained with the emulation is evaluated as a network that computes more exactly than it was trained to.
-TRAINER_NUMERICS_EXTENSIONS = ("fp8_emulation", "fp8_gradient_format")
+# the operands of the backbone's matrix products to 8-bit float values (src/policy/policy.hpp of the trainer);
+# fp8_kernels ("emulated", "native"): whether some of those products ran on the FP8 tensor cores, with the same
+# numbers. The model's tensors are the float32 master weights either way, and an evaluation runs them with bf16
+# products: a model trained with FP8 is evaluated as a network that computes more exactly than it was trained to.
+TRAINER_NUMERICS_EXTENSIONS = ("fp8_emulation", "fp8_gradient_format", "fp8_kernels")
 
 
 def apply_trainer_extensions(config, config_path):

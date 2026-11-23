@@ -16,6 +16,10 @@ if(NOT SPC_SANITIZER)
     set_tests_properties(eval_python_tests PROPERTIES
         LABELS "gpu;parity" TIMEOUT 900 SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    # the C++ policy server of the CARLA agents, driven through the agents' link (tests/spc/test_cosim_client.py)
+    if(TARGET spc_cosim_server)
+        set_tests_properties(eval_python_tests PROPERTIES ENVIRONMENT "SPC_COSIM_SERVER=$<TARGET_FILE:spc_cosim_server>")
+    endif()
 endif()
 
 # ---- The C++ self-play evaluation (src/eval). Goldens: tests/golden/eval/, written by tools/export_eval_goldens.py.

@@ -23,4 +23,8 @@ void fp8_round_tensor(std::vector<float> &values, int format);
 // True when value is one of the format's values at the scale 2^shift (0 is; a NaN or an infinity is not).
 bool fp8_representable(float value, int format, int shift);
 
+// The value of an FP8 code (native FP8, spc_fp8_cast_bf16): e4m3 (1 + m / 8) * 2^(e - 7), subnormals m * 2^-9, the
+// code 0x7F / 0xFF NaN; e5m2 (1 + m / 4) * 2^(e - 15), subnormals m * 2^-16, exponent 31 infinity (m = 0) or NaN.
+float fp8_code_value(uint8_t code, int format);
+
 }  // namespace spc::reference

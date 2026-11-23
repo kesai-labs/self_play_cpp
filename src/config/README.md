@@ -11,8 +11,8 @@ reference go into the section they have there, in the YAML's order; `tests/confi
 names, order or defaults differ from `opengigaflow/config/opengigaflow.yaml`. Parameters that exist only here go
 into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
 what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
-`extensions.shared_network`) or what the training computes (`extensions.fp8_emulation` and
-`extensions.fp8_gradient_format`).
+`extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
+`extensions.fp8_gradient_format` and `extensions.fp8_kernels`).
 Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
 `config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
 
@@ -30,7 +30,9 @@ there before a run of it can be evaluated.
 `src/policy/README.md`) is accepted on the ReLU trunk with bf16 heads, shared or not; `extensions.fp8_gradient_format`
 (`e5m2`, `e4m3`) is read with `all`. They change no tensor and no file format, and the evaluation's copy knows them
 and does not apply them. The value for no emulation is `disabled`, not `off` or `none`: PyYAML reads `off` as a
-boolean, and this module's own reader takes `none` for null.
+boolean, and this module's own reader takes `none` for null. `extensions.fp8_kernels` (`emulated`, `native`) says
+whether the products that have an FP8 kernel run on the FP8 tensor cores with the same numbers (`src/policy/README.md`,
+"Native FP8"); `native` needs `fp8_emulation` `forward` or `all`. The evaluation's copy knows it too.
 
 **The written files are read by other code.** `config.yaml` is loaded by the reference's Python tooling with
 PyYAML, which follows YAML 1.1: a float needs a point in its mantissa (`1.0e-08`; `1e-08` is a string there, and the

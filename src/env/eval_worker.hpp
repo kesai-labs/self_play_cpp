@@ -79,7 +79,8 @@ struct EvalReplayScenario {
     std::vector<Agent> agents;  // num_total_agents
     struct Road {
         int type = 0;
-        std::vector<float> x, y, z;  // the element's id is its index
+        int id = 0;                  // the element's id: its index in the scenario (my_get)
+        std::vector<float> x, y, z;
     };
     std::vector<Road> roads;
     struct Traffic {
@@ -99,6 +100,11 @@ struct EvalReplayCapture {
     std::vector<int32_t> agent_i32;
     std::vector<int16_t> traffic_i16;
 };
+
+// The replay's static scenario of sub-environment env_idx (binding.c my_get as drive.py reads it) and one frame of
+// it (vec_get_obs_html_frame) appended to a capture; the self-play worker and the co-sim (src/cosim) use them.
+EvalReplayScenario eval_replay_scenario_of(const SimVecEnv *vec_env, int env_idx);
+void eval_replay_append_frame(const SimVecEnv *vec_env, int env_idx, EvalReplayCapture &capture);
 
 // One finished episode: the reference's per-episode dict (sim_api.h SimEpisodeLog) with the map as an index.
 struct EvalEpisode {

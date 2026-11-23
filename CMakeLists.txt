@@ -59,7 +59,10 @@ endif()
 
 # ---- CUDA
 if(SPC_ENABLE_CUDA)
-    set(CMAKE_CUDA_ARCHITECTURES 120-real)  # sm_120: RTX 5090 and RTX PRO 6000 Blackwell
+    # sm_120a: RTX 5090 and RTX PRO 6000 Blackwell (compute capability 12.0), with the instructions specific to
+    # that architecture; the native FP8 kernels need one of them (ldmatrix ... .trans.b8, 8-bit transposing loads).
+    # The binary ran only on compute capability 12.0 before as well (120-real).
+    set(CMAKE_CUDA_ARCHITECTURES 120a-real)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-O3 -g")
@@ -96,6 +99,7 @@ set(SPC_MODULE_DIRS
     src/ppo             # rollout buffer, advantages, loss, optimiser, training loop
     src/comm            # single-rank and MPI + NCCL communication
     src/eval            # the self-play evaluation (spc_eval): benchmark config, eval loop, reports
+    src/cosim           # the CARLA co-simulation's policy server (spc_cosim_server)
     src/app             # the trainer executable
     tests/harness
     tests/base
@@ -110,7 +114,8 @@ set(SPC_MODULE_DIRS
     tests/ppo
     tests/comm
     tests/app
-    tests/eval)         # the evaluation copy in eval/: inventory check and its pytest suite
+    tests/eval          # the evaluation copy in eval/: inventory check and its pytest suite
+    tests/cosim)
 # A build tree can leave modules out, for example while another agent's module is mid-change:
 #   cmake --preset release -B build/mine -DSPC_SKIP_MODULES="src/io;tests/io"
 set(SPC_SKIP_MODULES "" CACHE STRING "Module directories to leave out of this build tree")

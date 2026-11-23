@@ -25,8 +25,12 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   runs the same sequence of calls. The all-reduce of the actor's gradients is started as soon as they are final
   and runs while the critic's passes compute (`runtime.overlap_gradient_allreduce`, `ppo_accumulate_minibatch`). After every epoch `check_ranks_in_sync` (trainer.cpp) compares a parameter
   checksum across the ranks and ends the run when they differ.
-- The FP8 emulation (`extensions.fp8_emulation`, `src/policy/README.md`) lives in the policy's passes; the trainer
-  only switches it on (`policy_set_fp8` after `policy_create`) and says so in its start-up lines.
+- The FP8 emulation (`extensions.fp8_emulation`, `src/policy/README.md`) and its native products
+  (`extensions.fp8_kernels: native`) live in the policy's passes; the trainer only switches them on (`policy_set_fp8`
+  after `policy_create`, `trainer_fp8_options` in `policy_config.cpp`) and says so in its start-up lines. With native
+  products it also measures the FP8 tensor-core peak and counts those products against it in MFU
+  (`trainer_flop_window`, `TensorCorePeaks`), and sizes the update chunks with the native trunk's codes
+  (`train_workspace_bytes_per_row(shape, fp8)`).
 - A shared network (`extensions.shared_network`, `src/policy/README.md`) has one forward pass, both losses and one
   backward pass per chunk (`ppo_accumulate_minibatch`). The loss is the reference's single sum
   `policy_loss + vf_coef * value_loss - ent_coef * entropy`, which with one backbone means that `train.vf_coef`

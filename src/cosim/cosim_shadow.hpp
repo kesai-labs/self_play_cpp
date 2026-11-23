@@ -1,0 +1,232 @@
+// The shadow env that drives one CARLA leaderboard ego: the port of PufferDrive
+// opengigaflow/ocean/cosim/carla/shadow_ego.py (ShadowEgo) with its outputs (telemetry CSV, world log .npz,
+// cosim/obs_replay.py's replay).
+//
+// Every CARLA tick the server gets a snapshot of the ego and its nearest actors, writes them into the shadow env (one
+// policy agent, every other agent slot a partner streamed from CARLA, the lights and the route goals), recomputes the
+// observations, runs the policy on the CPU, steps the shadow env once (the jerk integrator's acceleration and
+// steering) and turns those into pedals and steer for CARLA's physics. The environment variables of the reference
+// (COSIM_*) set the same options: cosim_settings_from_environment.
+//
+// The policy is a function of the observation row (CosimPolicyFunction): the server's is the run's network on the
+// CPU (src/cosim/cosim_policy.hpp); tests put the reference's recorded outputs in its place, so everything else can be
+// compared bit for bit.
+#pragma once
+
+#include "cosim/cosim_bridge.hpp"
+#include "cosim/cosim_env.hpp"
+#include "cosim/cosim_goals.hpp"
+#include "cosim/cosim_npz.hpp"
+#include "cosim/cosim_ground_truth.hpp"
+#include "cosim/cosim_pedals.hpp"
+#include "cosim/cosim_policy.hpp"
+#include "env/drive_worker.hpp"
+#include "env/eval_worker.hpp"
+#include "eval/eval_replay.hpp"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace spc {
+
+// The options of shadow_ego.py's environment variables (COSIM_EVAL_DEFAULTS are the defaults).
+struct CosimSettings {
+    std::optional<double> max_speed_mps = 30.0;      // COSIM_MAX_SPEED_MPS; empty text: the run's own cap
+    bool zero_partner_stopped_time = true;           // COSIM_ZERO_PARTNER_STOPPED_TIME
+    double vru_size_pad_m = 0.8;                     // COSIM_VRU_SIZE_PAD_M
+    std::optional<int> obs_slots_partners_n = 40;    // COSIM_OBS_SLOTS_PARTNERS_N; empty text: the run's
+    bool pedal_yellow_margin = true;                 // COSIM_PEDAL_YELLOW_MARGIN
+    std::string town_bin_dir;                        // COSIM_TOWN_BIN_DIR (absolute)
+    std::string telemetry_dir;                       // COSIM_TELEMETRY; empty: none
+    std::string obs_html_dir;                        // COSIM_OBS_HTML; empty: no replay
+    bool obs_html_render = true;                     // COSIM_OBS_HTML_RENDER: the page too, not only .replay.zlib
+    int obs_html_max_steps = 12000;                  // COSIM_OBS_HTML_MAX_STEPS
+    std::string world_log_dir;                       // COSIM_WORLD_LOG; empty: none
+};
+
+// The settings from the process environment, with the reference's checks and messages. default_town_bin_dir: the
+// folder COSIM_TOWN_BIN_DIR stands for when it is unset or empty (the reference: opengigaflow/resources/carla).
+std::expected<CosimSettings, std::string> cosim_settings_from_environment(const std::string &default_town_bin_dir);
+
+// shadow_ego.py ACTOR_STATE (CarlaActorState) plus box z, extent x y z, is walker, is two-wheeler, actor id.
+using CarlaPartnerRow = std::array<double, 17>;
+
+struct CosimEgoDescription {
+    std::array<double, 3> extent{};  // half extents of the bounding box
+    double box_z = 0.0;              // the box centre's height above the actor's origin
+    std::string blueprint;           // the pedal gains' key
+    CarlaActorState state{};
+};
+
+// ShadowEgo.init_route's dict, as the agents send it in their init message.
+struct CosimRoute {
+    std::string town;
+    double tick_dt = 0.0;
+    CosimEgoDescription ego;
+    std::vector<std::array<double, 3>> sparse_plan;  // the leaderboard's target points (CARLA frame)
+    std::vector<std::array<double, 3>> dense_plan;   // the dense 1 m route
+    std::vector<CarlaDrivingWaypoint> driving_waypoints;
+    std::vector<CarlaLightGeometry> lights;
+    std::vector<CarlaStopSignGeometry> stop_signs;
+    bool ground_truth = false;  // Leaderboard 1.0: the agent sends LeaderboardOneObservation each tick
+};
+
+// ShadowEgo.step's snapshot.
+struct CosimSnapshot {
+    CarlaActorState ego{};
+    int ego_gear = 0;
+    std::vector<CarlaPartnerRow> partners;                         // nearest first
+    std::vector<std::pair<int64_t, std::string>> light_states;     // [id, state name]
+    std::vector<std::array<double, 3>> light_timers;               // [id, elapsed s, yellow time s]
+    int64_t ego_light_id = -1;                                     // -1: none
+};
+
+// What the policy gives for one observation row.
+struct CosimPolicyStep {
+    std::array<float, 2> action{};  // the continuous action the shadow env executes
+    int action_index = -1;          // the discrete class behind it (the replay's action_index)
+    float value = 0.0f, entropy = 0.0f;
+    std::vector<float> probs;
+    std::vector<CosimPoolCounts> pools;
+};
+// with_details: the replay wants value, entropy, probabilities and pool winners too.
+using CosimPolicyFunction = std::function<CosimPolicyStep(std::span<const float> observation_row, bool with_details)>;
+
+struct CosimStepResult {
+    std::array<float, 2> action{};
+    std::array<double, 3> control{};  // steer, throttle, brake
+    std::optional<InfractionFlags> pd_flags;  // the shadow env's infraction flags (only with telemetry)
+};
+
+class ShadowEgo {
+  public:
+    // model_path: the run's model file; the run's settings are read from its folder (config_full.yaml, else
+    // config.yaml). policy: nullopt = the run's network on the CPU.
+    static std::expected<std::unique_ptr<ShadowEgo>, std::string> create(const std::string &model_path,
+                                                                         const std::string &route_tag,
+                                                                         const CosimSettings &settings,
+                                                                         std::optional<CosimPolicyFunction> policy = {});
+    ~ShadowEgo();
+    ShadowEgo(const ShadowEgo &) = delete;
+    ShadowEgo &operator=(const ShadowEgo &) = delete;
+
+    int partner_slots() const { return agent_slots_ - 1; }
+    std::expected<void, std::string> init_route(const CosimRoute &route);
+    std::expected<CosimStepResult, std::string> step(const CosimSnapshot &snapshot);
+    // One telemetry row (COSIM_TELEMETRY): carla_flags nullopt -> all 0.
+    void telemetry(const CosimStepResult &result, const std::optional<InfractionFlags> &carla_flags);
+    // Flushes the route's outputs and releases the shadow env.
+    std::expected<void, std::string> finish();
+
+    // State for tests and log lines.
+    const CarlaTransform &transform() const { return transform_; }
+    const CarlaCalibration &calibration() const { return calibration_; }
+    const std::vector<std::vector<int>> &light_map() const { return light_map_; }
+    const CarlaLineOverrides &line_overrides() const { return line_overrides_; }
+    const CarlaStopSignLines &stop_sign_lines() const { return stop_sign_lines_; }
+    int traffic_element_count() const { return num_traffic_; }
+    const RouteGoalWindow &goal_window() const { return *goal_window_; }
+    const std::vector<std::pair<double, double>> &stop_line_centers() const { return stop_line_centers_; }
+    std::span<const float> observation_row() const;
+    double target_speed_mps() const { return target_speed_mps_; }
+    double intent_accel_mps2() const { return intent_accel_mps2_; }
+    double intent_steering_rad() const { return intent_steering_rad_; }
+    bool held() const { return held_; }
+    const PedalMap &controller() const { return *controller_; }
+    const std::vector<int32_t> &light_states() const { return last_light_states_; }
+    const std::vector<float> &yellow_remaining_s() const { return last_yellow_remaining_s_; }
+    const SimEnvConfig &env_config() const { return env_setup_.env; }
+    // The world log's arrays and meta text as _write_world_log writes them (for tests; finish writes the file).
+    std::vector<NpyArray> world_log_arrays() const;
+
+  private:
+    ShadowEgo() = default;
+    std::expected<void, std::string> sync(const CosimSnapshot &snapshot);
+    std::expected<std::array<double, 3>, std::string> integrate(const std::array<float, 2> &action);
+    void record_world_state();
+    double ego_speed() const;  // the shadow ego's speed: obs[0] * obs_norm_speed_mps
+    std::array<double, 8> plant_state(const CarlaBinState &state);
+
+    // settings and run
+    std::string model_path_, route_tag_;
+    CosimSettings settings_;
+    TrainerConfig run_config_;
+    CosimEnvSetup env_setup_;
+    std::optional<CosimPolicy> network_;
+    CosimPolicyFunction policy_;
+    SimCosimConstants constants_{};
+    int agent_slots_ = 0;
+
+    // the shadow env (Drive) and its one agent row
+    DriveWorker *worker_ = nullptr;
+    std::vector<float> observations_, actions_, rewards_;
+    std::vector<unsigned char> terminals_, truncations_, masks_;
+    int row_float_count_ = 0;
+
+    // the route
+    std::string town_, town_bin_;  // the town and its map file (the world log's meta)
+    double tick_dt_ = 0.0, dt_ = 0.0;
+    std::array<double, 3> ego_extent_{};
+    double ego_box_z_ = 0.0;
+    CarlaTransform transform_;
+    CarlaCalibration calibration_{};
+    std::vector<std::array<double, 2>> dense_plan_xy_;  // CARLA frame
+    std::vector<RouteGoal> route_goals_;
+    std::unique_ptr<RouteGoalWindow> goal_window_;
+    std::vector<std::pair<double, double>> stop_line_centers_;  // bin elements' line centres (moved lines updated)
+    std::vector<std::vector<int>> light_map_;
+    CarlaLineOverrides line_overrides_;
+    CarlaStopSignLines stop_sign_lines_;
+    int num_traffic_ = 0;
+    std::vector<std::pair<int64_t, std::vector<int>>> light_bin_indices_by_id_;
+    std::unique_ptr<YellowCountdown> yellow_countdown_;
+    std::unique_ptr<PedalMap> controller_;
+    double yellow_margin_s_ = 0.0;
+
+    // per tick
+    int64_t step_count_ = 0;
+    bool initialized_ = false;
+    double target_speed_mps_ = 0.0, ego_speed_carla_ = 0.0;
+    double intent_accel_mps2_ = 0.0, intent_steering_rad_ = 0.0;
+    double plant_speed_mps_ = 0.0;
+    int plant_gear_ = 0;
+    bool held_ = false;
+    std::vector<std::pair<int64_t, double>> partner_stopped_s_;  // CARLA actor id -> seconds at standstill
+    std::vector<int32_t> last_light_states_;
+    std::vector<float> last_yellow_remaining_s_;
+    struct LastPartners {
+        std::vector<float> x, y, heading, vx, vy, length, width, is_walker;
+    };
+    std::optional<LastPartners> last_partners_;
+    CosimPolicyStep last_policy_;
+
+    // outputs
+    std::FILE *telemetry_file_ = nullptr;
+    struct WorldLog {
+        std::vector<std::array<float, 7>> ego;
+        std::vector<std::array<float, 8>> partners;
+        std::vector<std::vector<int8_t>> lights;
+        std::vector<std::vector<float>> light_yellow_s;
+    } world_log_;
+    struct ObsReplay {
+        EvalReplayCapture env;
+        EvalReplayPolicy policy;
+    };
+    std::optional<ObsReplay> obs_replay_;
+};
+
+// The .replay.zlib (and page) of an obs replay: obs_replay.py write. Exposed for tests: the uncompressed payload of
+// what finish() writes.
+std::vector<uint8_t> cosim_obs_replay_raw(const EvalReplayCapture &env, const EvalReplayPolicy &policy,
+                                          const SimEnvConfig &env_config);
+
+}  // namespace spc

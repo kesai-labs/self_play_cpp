@@ -18,13 +18,19 @@ spc_add_wandb_test(test_wandb_http LABELS cpu)
 spc_add_wandb_test(test_wandb_run_data LABELS cpu parity)
 spc_add_wandb_test(test_wandb_api LABELS cpu)
 spc_add_wandb_test(test_wandb_uploader LABELS cpu)
-# The trainer's side of the upload, with the real spc_wandb program as the follower.
+spc_add_wandb_test(test_wandb_eval_result LABELS cpu)
+# The trainer's side of the upload, with the real spc_wandb program as the follower; the evaluation report, also
+# through the program's command line.
 if(TARGET spc_wandb)
     spc_add_wandb_test(test_wandb_follower LABELS cpu)
     add_dependencies(test_wandb_follower spc_wandb)
     target_compile_definitions(test_wandb_follower PRIVATE SPC_WANDB_PROGRAM_FOR_TESTS="$<TARGET_FILE:spc_wandb>")
+    spc_add_wandb_test(test_wandb_report LABELS cpu)
+    add_dependencies(test_wandb_report spc_wandb)
+    target_compile_definitions(test_wandb_report PRIVATE SPC_WANDB_PROGRAM_FOR_TESTS="$<TARGET_FILE:spc_wandb>")
 endif()
 
 # No launcher scripts are tested here any more: wandb work is never a Slurm job of its own (user, 2026-11-23). The
 # trainer starts its uploader itself (test_wandb_follower), and an evaluation job reports its result at its end
-# (eval/scripts/kesai/eval_then_report.sh and report_run_evals.sh, tested in eval/tests/spc).
+# (eval/scripts/kesai/eval_then_report.sh and report_run_evals.sh, tested in eval/tests/spc; the report they call is
+# `spc_wandb report`, test_wandb_report).

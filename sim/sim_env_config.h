@@ -15,7 +15,9 @@
  * Floats are doubles so that values derived in Python (drive.py) can be derived bit-identically; the simulator
  * converts to float exactly where the reference binding does.
  * Keys of the reference Drive constructor that the YAML does not set (eval_mode, cosim_partner_slots, starting_map,
- * conditioning_accel_scale, ...) keep the training values of drive.py and are not configurable here (sim.c).
+ * conditioning_accel_scale, ...) keep the training values of drive.py and are not configurable here (sim.c); the
+ * co-simulation's two keys come with sim_vec_env_create_cosim (sim_api.h). Every field here is a YAML key (the config
+ * module reflects over this struct).
  */
 #ifndef SPC_SIM_SIM_ENV_CONFIG_H
 #define SPC_SIM_SIM_ENV_CONFIG_H

@@ -10,6 +10,7 @@ spc_add_library(spc_gpu
         kernels/dense.cu
         kernels/eval_actions.cu
         kernels/fp8.cu
+        kernels/fp8_gemm.cu
         kernels/optimizer.cu
         kernels/ppo.cu
         kernels/select.cu

@@ -1,0 +1,46 @@
+{
+  "_checkpoint": {
+    "global_record": {},
+    "progress": [
+      1,
+      1
+    ],
+    "records": [
+      {
+        "index": 0,
+        "route_id": "RouteScenario_2_rep0",
+        "status": "Failed - Agent timed out",
+        "infractions": {
+          "collisions_pedestrian": [],
+          "collisions_vehicle": [
+            "Agent collided against object with type=vehicle.tesla.model3 and id=9 at (x=83.6, y=173.16, z=0.032)"
+          ],
+          "collisions_layout": [],
+          "red_light": [],
+          "stop_infraction": [],
+          "outside_route_lanes": [],
+          "route_dev": [],
+          "vehicle_blocked": [],
+          "route_timeout": [
+            "Route timeout."
+          ],
+          "scenario_timeouts": [],
+          "min_speed_infractions": [],
+          "yield_emergency_vehicle_infractions": []
+        },
+        "scores": {
+          "score_route": 25,
+          "score_penalty": 0.5,
+          "score_composed": 12.5
+        },
+        "meta": {
+          "route_length": 99.0,
+          "duration_game": 300.0,
+          "duration_system": 900.0
+        },
+        "num_infractions": 2
+      }
+    ]
+  },
+  "entry_status": "Finished"
+}

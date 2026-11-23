@@ -1,0 +1,109 @@
+{
+  "_checkpoint": {
+    "global_record": {},
+    "progress": [
+      3,
+      3
+    ],
+    "records": [
+      {
+        "index": 0,
+        "route_id": "RouteScenario_0_rep0",
+        "status": "Failed - Agent crashed",
+        "infractions": {
+          "collisions_pedestrian": [],
+          "collisions_vehicle": [],
+          "collisions_layout": [],
+          "red_light": [],
+          "stop_infraction": [],
+          "outside_route_lanes": [],
+          "route_dev": [],
+          "vehicle_blocked": [],
+          "route_timeout": [],
+          "scenario_timeouts": [],
+          "min_speed_infractions": [],
+          "yield_emergency_vehicle_infractions": []
+        },
+        "scores": {
+          "score_route": 0.0,
+          "score_penalty": 1.0,
+          "score_composed": 0.0
+        },
+        "meta": {},
+        "num_infractions": 0
+      },
+      {
+        "index": 0,
+        "route_id": "RouteScenario_0_rep1",
+        "status": "Failed - Agent got blocked",
+        "infractions": {
+          "collisions_pedestrian": [],
+          "collisions_vehicle": [
+            "Agent collided against object with type=vehicle.audi.a2 and id=211 at (x=309.4, y=195.7, z=0.032)",
+            "Agent collided against object with type=vehicle.bmw.grandtourer and id=212 at (x=364.0, y=183.5, z=0.032)"
+          ],
+          "collisions_layout": [],
+          "red_light": [
+            "Agent ran a red light 2004 at (x=11.0, y=22.0, z=0.0)"
+          ],
+          "stop_infraction": [],
+          "outside_route_lanes": [],
+          "route_dev": [],
+          "vehicle_blocked": [
+            "Agent got blocked at (x=362.5, y=170.75, z=0.032)"
+          ],
+          "route_timeout": [],
+          "scenario_timeouts": [],
+          "min_speed_infractions": [
+            "Average agent speed is 2.1 m/s, 41.2% of the average of the other vehicles"
+          ],
+          "yield_emergency_vehicle_infractions": []
+        },
+        "scores": {
+          "score_route": 45.6,
+          "score_penalty": 0.6,
+          "score_composed": 27.36
+        },
+        "meta": {
+          "route_length": 812.5,
+          "duration_game": 95.5,
+          "duration_system": 301.7
+        },
+        "num_infractions": 5
+      },
+      {
+        "index": 0,
+        "route_id": "RouteScenario_0_rep2",
+        "status": "Completed",
+        "infractions": {
+          "collisions_pedestrian": [],
+          "collisions_vehicle": [],
+          "collisions_layout": [],
+          "red_light": [],
+          "stop_infraction": [
+            "Agent ran a stop with id=3001 at (x=326.84, y=135.75, z=0.032)"
+          ],
+          "outside_route_lanes": [],
+          "route_dev": [],
+          "vehicle_blocked": [],
+          "route_timeout": [],
+          "scenario_timeouts": [],
+          "min_speed_infractions": [],
+          "yield_emergency_vehicle_infractions": []
+        },
+        "scores": {
+          "score_route": 100.0,
+          "score_penalty": 0.8,
+          "score_composed": 80.0
+        },
+        "meta": {
+          "route_length": 400.25,
+          "duration_game": 40.0,
+          "duration_system": 120.0
+        },
+        "num_infractions": 1
+      }
+    ]
+  },
+  "entry_status": "Finished"
+}

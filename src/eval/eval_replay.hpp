@@ -32,7 +32,9 @@ struct EvalReplayPolicy {
     int frame_count = 0;
     int agent_count = 0;              // the scenario's active agents
     int class_count = 0;              // discrete action classes
-    std::vector<float> raw_action;    // [frames][agents]: the most probable class (the reference's nominal action)
+    std::vector<float> raw_action;    // [frames][agents]: the most probable class (the reference's nominal action);
+                                      // with raw_action_width 2 (the co-sims): [frames][agents][2], the action
+    int raw_action_width = 0;         // 0: the chunk is [frames][agents]; else [frames][agents][raw_action_width]
     std::vector<float> clipped_action;  // [frames][agents][2]: the action the simulator executed
     std::vector<float> value;         // [frames][agents]
     std::vector<float> entropy;       // [frames][agents]
@@ -40,6 +42,14 @@ struct EvalReplayPolicy {
     // With eval.capture_observations: the observation rows as float16 bits, [frames][agents][obs_dim]; empty without
     int obs_dim = 0;
     std::vector<uint16_t> observations;
+    // The co-sims keep float32 rows instead (cosim/obs_replay.py, clipped to +-100): [frames][agents][obs_dim]; only
+    // one of the two is filled
+    std::vector<float> observations_f32;
+    // The co-sims: the discrete class behind each continuous action (the optional chunk "action_index"), [frames]
+    // [agents]; empty: no such chunk
+    std::vector<int32_t> action_index;
+    // The header's action_type (env_cfg.get("action_type", "continuous")): the co-sims' obs_replay.py says "discrete"
+    std::string action_type = "continuous";
     // With eval.capture_observations: per slot encoder ("pool_lane", "pool_boundary", "pool_partner", "pool_traffic")
     // the number of the encoder's features each slot won in the max-pool, [frames][agents][slots]
     struct Pool {
@@ -64,8 +74,10 @@ std::vector<uint8_t> eval_replay_raw(const EvalReplayCapture &env, const EvalRep
 std::vector<uint8_t> eval_replay_compressed(const EvalReplayCapture &env, const EvalReplayPolicy &policy,
                                             const SimEnvConfig &env_config);
 
-// render_interactive_replay_zlib: writes the page for a compressed replay (atomically).
-std::expected<void, std::string> eval_write_replay_page(const std::string &path, std::span<const uint8_t> payload);
+// render_interactive_replay_zlib: writes the page for a compressed replay (atomically). body_prefix: HTML put right
+// after the page's first "<body>" (the CARLA pages' score panel: render_carla_obs_html.py render_page).
+std::expected<void, std::string> eval_write_replay_page(const std::string &path, std::span<const uint8_t> payload,
+                                                        std::string_view body_prefix = {});
 
 // build_gallery_index: writes <folder>/index.html over the pages (file names, sorted here) with the failure filters
 // of the metrics given per page (its finite numeric summary values; pages without metrics get none).
@@ -73,7 +85,10 @@ struct EvalGalleryPage {
     std::string file_name;
     std::vector<std::pair<std::string, double>> metrics;
 };
-std::expected<void, std::string> eval_write_gallery_index(const std::string &folder, std::vector<EvalGalleryPage> pages);
+// links: (label, href) pairs shown next to the gallery's title (build_gallery_index's links).
+std::expected<void, std::string> eval_write_gallery_index(
+    const std::string &folder, std::vector<EvalGalleryPage> pages,
+    const std::vector<std::pair<std::string, std::string>> &links = {});
 
 // The reference's page name of an episode: "<map file stem>__seed_<seed>__episode_<episode id, 6 digits>".
 std::string eval_replay_stem(std::string_view map_path, uint64_t seed, int episode_id);

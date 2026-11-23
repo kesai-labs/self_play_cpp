@@ -119,13 +119,18 @@ void quantize_observations(const EvalReplayPolicy &policy, std::vector<int16_t> 
     const size_t frames = static_cast<size_t>(policy.frame_count);
     const size_t agents = static_cast<size_t>(policy.agent_count);
     const size_t dims = static_cast<size_t>(policy.obs_dim);
+    // the float16 rows of the self-play evaluation or the float32 rows of the co-sims
+    const bool f32 = !policy.observations_f32.empty();
+    auto observation = [&](size_t index) {
+        return f32 ? policy.observations_f32[index] : f16_bits_to_f32(policy.observations[index]);
+    };
     std::vector<float> abs_max(dims, 0.0f);
     // the reference takes the maximum over chunks of 64 frames; a maximum does not depend on the grouping
     (void) kObsQuantizeFrameChunk;
     for (size_t frame = 0; frame < frames; ++frame) {
         for (size_t agent = 0; agent < agents; ++agent) {
-            const uint16_t *row = policy.observations.data() + (frame * agents + agent) * dims;
-            for (size_t dim = 0; dim < dims; ++dim) abs_max[dim] = std::max(abs_max[dim], std::fabs(f16_bits_to_f32(row[dim])));
+            const size_t row = (frame * agents + agent) * dims;
+            for (size_t dim = 0; dim < dims; ++dim) abs_max[dim] = std::max(abs_max[dim], std::fabs(observation(row + dim)));
         }
     }
     scale.resize(dims);
@@ -139,7 +144,7 @@ void quantize_observations(const EvalReplayPolicy &policy, std::vector<int16_t> 
             int16_t *series = quantized.data() + (agent * dims + dim) * frames;
             int16_t previous = 0;
             for (size_t frame = 0; frame < frames; ++frame) {
-                const float value = f16_bits_to_f32(policy.observations[(frame * agents + agent) * dims + dim]);
+                const float value = observation((frame * agents + agent) * dims + dim);
                 // np.round (half to even) of the float32 quotient, then astype(int16)
                 const int16_t level = static_cast<int16_t>(std::nearbyint(value / scale[dim]));
                 series[frame] = frame == 0 ? level : static_cast<int16_t>(static_cast<uint16_t>(level)
@@ -183,7 +188,7 @@ ReplayLayout replay_layout(const EvalReplayCapture &env, const EvalReplayPolicy 
         const size_t count = std::min(road.x.size(), road.y.size());
         road_lengths.push_back(static_cast<int32_t>(count));
         road_types.push_back(static_cast<int16_t>(draw_type));
-        road_ids.push_back(static_cast<int32_t>(road_idx));  // my_get: a road's id is its index
+        road_ids.push_back(static_cast<int32_t>(road.id));  // my_get: a road's id is its index
         for (size_t point = 0; point < count; ++point) {
             road_points.push_back(road.x[point]);
             road_points.push_back(road.y[point]);
@@ -227,7 +232,11 @@ ReplayLayout replay_layout(const EvalReplayCapture &env, const EvalReplayPolicy 
                                        env.metrics_f32));
     chunks.push_back(make_chunk<int16_t>("traffic_i16", "int16", {frames, env.traffic_capacity, fields.traffic_i16},
                                          env.traffic_i16));
-    chunks.push_back(make_chunk<float>("raw_action", "float32", {frames, active}, policy.raw_action));
+    chunks.push_back(make_chunk<float>("raw_action", "float32",
+                                       policy.raw_action_width == 0
+                                           ? std::vector<int64_t>{frames, active}
+                                           : std::vector<int64_t>{frames, active, policy.raw_action_width},
+                                       policy.raw_action));
     chunks.push_back(make_chunk<float>("clipped_action", "float32", {frames, active, 2}, policy.clipped_action));
     chunks.push_back(make_chunk<float>("value", "float32", {frames, active}, policy.value));
     chunks.push_back(make_chunk<float>("entropy", "float32", {frames, active}, policy.entropy));
@@ -238,7 +247,8 @@ ReplayLayout replay_layout(const EvalReplayCapture &env, const EvalReplayPolicy 
                                        env.rewards_f32));
     chunks.push_back(make_chunk<float>("coefs_f32", "float32", {frames, agent_cap, fields.reward_coefs},
                                        env.coefs_f32));
-    if (!policy.observations.empty()) {
+    const bool has_observations = !policy.observations.empty() || !policy.observations_f32.empty();
+    if (has_observations) {
         std::vector<int16_t> quantized;
         std::vector<float> scale;
         quantize_observations(policy, quantized, scale);
@@ -247,6 +257,9 @@ ReplayLayout replay_layout(const EvalReplayCapture &env, const EvalReplayPolicy 
     }
     chunks.push_back(make_chunk<float>("policy_probs", "float32", {frames, active, policy.class_count},
                                        policy.policy_probs));
+    if (!policy.action_index.empty()) {
+        chunks.push_back(make_chunk<int32_t>("action_index", "int32", {frames, active}, policy.action_index));
+    }
     for (const char *pool_name : {"pool_partner", "pool_lane", "pool_boundary", "pool_traffic"}) {
         for (const EvalReplayPolicy::Pool &pool : policy.pools) {
             if (pool.name == pool_name) {
@@ -303,10 +316,10 @@ ReplayLayout replay_layout(const EvalReplayCapture &env, const EvalReplayPolicy 
     field("default_goal_radius_meters", python_float_repr(config.goal_radius));
     field("traffic_cap", std::to_string(env.traffic_capacity));
     field("active_count", std::to_string(active));
-    field("obs_dim", std::to_string(policy.observations.empty() ? 0 : policy.obs_dim));
-    field("obs_layout", policy.observations.empty() ? std::string("null") : json_text("agent_dim_frame_delta"));
+    field("obs_dim", std::to_string(has_observations ? policy.obs_dim : 0));
+    field("obs_layout", has_observations ? json_text("agent_dim_frame_delta") : std::string("null"));
     field("obs_agents", policy.obs_agents ? json_int_list<int>(*policy.obs_agents) : std::string("null"));
-    field("action_type", json_text("continuous"));  // env_cfg.get("action_type", ...): the env section has no such key
+    field("action_type", json_text(policy.action_type));  // env_cfg.get("action_type", "continuous")
     field("num_goals", std::to_string(config.num_goals));
     field("reward_conditioning", config.reward_conditioning ? "true" : "false");
     field("obs_slots_partners_n", std::to_string(config.obs_slots_partners_n));
@@ -486,14 +499,20 @@ std::vector<uint8_t> eval_replay_compressed(const EvalReplayCapture &env, const 
     return compressed;
 }
 
-std::expected<void, std::string> eval_write_replay_page(const std::string &path, std::span<const uint8_t> payload) {
+std::expected<void, std::string> eval_write_replay_page(const std::string &path, std::span<const uint8_t> payload,
+                                                        std::string_view body_prefix) {
     std::string labels = "[";
     for (size_t index = 0; index < std::size(kMetricLabels); ++index) {
         if (index) labels += ',';
         append_json_string(labels, kMetricLabels[index]);
     }
     labels += ']';
-    const std::string page = replace_all(std::string(kVizReplayPageTemplate), "__METRIC_LABELS__", labels);
+    std::string page = replace_all(std::string(kVizReplayPageTemplate), "__METRIC_LABELS__", labels);
+    if (!body_prefix.empty()) {  // page.replace("<body>", "<body>" + panel, 1): the payload holds no "<"
+        const size_t body = page.find("<body>");
+        SPC_CHECK(body != std::string::npos, "the page template has no <body>");
+        page.insert(body + std::string_view("<body>").size(), body_prefix);
+    }
     const size_t split = page.find("__PAYLOAD_CHUNKS__");
     SPC_CHECK(split != std::string::npos && page.find("__PAYLOAD_CHUNKS__", split + 1) == std::string::npos,
               "the page template must hold __PAYLOAD_CHUNKS__ once");
@@ -512,7 +531,8 @@ std::expected<void, std::string> eval_write_replay_page(const std::string &path,
     });
 }
 
-std::expected<void, std::string> eval_write_gallery_index(const std::string &folder, std::vector<EvalGalleryPage> pages) {
+std::expected<void, std::string> eval_write_gallery_index(const std::string &folder, std::vector<EvalGalleryPage> pages,
+                                                          const std::vector<std::pair<std::string, std::string>> &links) {
     std::sort(pages.begin(), pages.end(),
               [](const EvalGalleryPage &a, const EvalGalleryPage &b) { return a.file_name < b.file_name; });
     if (pages.empty()) return {};  // the reference writes no index without pages
@@ -569,7 +589,9 @@ std::expected<void, std::string> eval_write_gallery_index(const std::string &fol
     std::string html = replace_all(std::string(kVizGalleryTemplate), "__OPTIONS__", options_html);
     html = replace_all(std::move(html), "__FIRST__", pages.front().file_name);
     html = replace_all(std::move(html), "__CATEGORY_FILTER_UI__", category_filter_ui);
-    html = replace_all(std::move(html), "__BRAND_LINKS__", "");
+    std::string links_html;  // f'<a class="brand-link" href="{href}">{label}</a>' for each link
+    for (const auto &[label, href] : links) links_html += std::format("<a class=\"brand-link\" href=\"{}\">{}</a>", href, label);
+    html = replace_all(std::move(html), "__BRAND_LINKS__", links_html);
     return write_text_file(folder + "/index.html", [&](auto &&write) { write(html); });
 }
 

@@ -98,9 +98,10 @@ std::string metadata_value(const SafetensorsFile &file, std::string_view key) {
 // tests/unit_tests/test_model_flop_utilization.py: test_flop_windows_pool_over_ranks_by_peak_rate and
 // test_no_flop_window_without_a_gpu_peak_or_new_agent_steps, with the reference's numbers.
 TEST_CASE(flop_windows_pool_over_ranks_by_peak_rate) {
-    const PolicyFlops flops{.forward = 2.0, .forward_and_backward = 6.0};
+    const PolicyFlops flops{.forward = 2.0, .forward_and_backward = 6.0, .forward_fp8 = 0.0, .forward_and_backward_fp8 = 0.0};
+    const TensorCorePeaks peaks{.bf16 = 100.0, .fp8 = 0.0};
     // 20 new agent steps, 5 trained transitions, peak 100 FLOP/s; 1.0 s of rollout and 0.5 s of update in 2 s
-    FlopWindow window = trainer_flop_window(20, 5, flops, 100.0, 2.0, 1.0, 0.5);
+    FlopWindow window = trainer_flop_window(20, 5, flops, peaks, 2.0, 1.0, 0.5);
     CHECK_EQ(window.model, 70.0);
     CHECK_EQ(window.peak, 200.0);
     CHECK_EQ(window.rollout_model, 40.0);
@@ -108,19 +109,39 @@ TEST_CASE(flop_windows_pool_over_ranks_by_peak_rate) {
     CHECK_EQ(window.train_model, 30.0);
     CHECK_EQ(window.train_peak, 50.0);
     // a second rank that did the same work on a GPU that spent longer in its rollout
-    FlopWindow slower_rank = trainer_flop_window(20, 5, flops, 100.0, 2.0, 1.5, 0.5);
+    FlopWindow slower_rank = trainer_flop_window(20, 5, flops, peaks, 2.0, 1.5, 0.5);
     CHECK_EQ(100.0 * (window.model + slower_rank.model) / (window.peak + slower_rank.peak), 35.0);
     CHECK_EQ(100.0 * (window.rollout_model + slower_rank.rollout_model) / (window.rollout_peak + slower_rank.rollout_peak), 32.0);
     CHECK_EQ(100.0 * (window.train_model + slower_rank.train_model) / (window.train_peak + slower_rank.train_peak), 60.0);
 
     // no window without a measured peak or without new agent steps
-    for (FlopWindow empty : {trainer_flop_window(20, 5, flops, 0.0, 2.0, 1.0, 0.5),
-                             trainer_flop_window(0, 5, flops, 100.0, 2.0, 1.0, 0.5)}) {
+    for (FlopWindow empty : {trainer_flop_window(20, 5, flops, TensorCorePeaks{.bf16 = 0.0, .fp8 = 0.0}, 2.0, 1.0, 0.5),
+                             trainer_flop_window(0, 5, flops, peaks, 2.0, 1.0, 0.5)}) {
         CHECK_EQ(empty.model, 0.0);
         CHECK_EQ(empty.peak, 0.0);
         CHECK_EQ(empty.rollout_peak, 0.0);
         CHECK_EQ(empty.train_peak, 0.0);
     }
+}
+
+// FP8 products count against the FP8 peak (this trainer's, extensions.fp8_kernels: native): with half of each count
+// in FP8 at twice the bf16 rate, a transition's forward pass weighs 1 + 0.5 bf16-peak FLOPs instead of 2.
+TEST_CASE(fp8_products_count_against_the_fp8_peak) {
+    const PolicyFlops mixed{.forward = 2.0, .forward_and_backward = 6.0, .forward_fp8 = 1.0, .forward_and_backward_fp8 = 3.0};
+    const TensorCorePeaks peaks{.bf16 = 100.0, .fp8 = 200.0};
+    FlopWindow window = trainer_flop_window(20, 5, mixed, peaks, 2.0, 1.0, 0.5);
+    CHECK_EQ(window.rollout_model, 20 * 1.5);
+    CHECK_EQ(window.train_model, 5 * 4.5);
+    CHECK_EQ(window.model, 52.5);
+    CHECK_EQ(window.peak, 200.0);  // the bf16 peak's time: the FP8 work was converted into it
+    CHECK_EQ(100.0 * window.model / window.peak, 26.25);
+    // all of it in FP8: the MFU against the FP8 peak alone
+    const PolicyFlops all_fp8{.forward = 2.0, .forward_and_backward = 6.0, .forward_fp8 = 2.0, .forward_and_backward_fp8 = 6.0};
+    FlopWindow fp8_only = trainer_flop_window(20, 5, all_fp8, peaks, 2.0, 1.0, 0.5);
+    CHECK_EQ(100.0 * fp8_only.model / fp8_only.peak, 100.0 * (20 * 2.0 + 5 * 6.0) / (200.0 * 2.0));
+    // without FP8 products the FP8 peak changes nothing
+    const PolicyFlops bf16_only{.forward = 2.0, .forward_and_backward = 6.0, .forward_fp8 = 0.0, .forward_and_backward_fp8 = 0.0};
+    CHECK_EQ(trainer_flop_window(20, 5, bf16_only, peaks, 2.0, 1.0, 0.5).model, 70.0);
 }
 
 TEST_CASE(the_automatic_env_batch_of_the_collectors_is_about_16384_agents_and_at_least_two_batches) {
@@ -605,6 +626,19 @@ TEST_CASE(the_fp8_emulation_trains_reproducibly_in_every_mode_and_keeps_the_mode
         const std::string dir = fresh_dir("trainer_fp8emu_disabled_e4m3");
         run(fastest_design(dir, "disabled", "e4m3"), 3);
         CHECK(read_file(dir + "/final_model.safetensors") == models[0]);
+    }
+    // native FP8 (extensions.fp8_kernels=native): the emulation's numbers on the FP8 tensor cores. At these sizes
+    // every native product gives the emulation's bits (tests/policy/test_fp8_emulation.cpp), so the run trains the
+    // emulated run's model bit for bit: "forward" with the encoders' forward product native, "all" with the trunk too.
+    for (const char *emulation : {"forward", "all"}) {
+        const std::string native_dir = fresh_dir(std::format("trainer_fp8emu_native_{}", emulation).c_str());
+        TrainerConfig native = fastest_design(native_dir, emulation);
+        REQUIRE(config_apply_override(native, "extensions.fp8_kernels=native").has_value());
+        REQUIRE(config_validate(native).has_value());
+        run(native, 3);
+        const std::string &emulated_model = std::string_view(emulation) == "forward" ? models[1] : models[2];
+        CHECK(read_file(native_dir + "/final_model.safetensors") == emulated_model);
+        CHECK(read_file(native_dir + "/config_full.yaml").find("  fp8_kernels: native\n") != std::string::npos);
     }
     // The model file holds the float32 master weights and the design, nothing of the emulation: the tensors of the
     // run without it, and it starts a run without the emulation.

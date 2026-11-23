@@ -24,11 +24,9 @@ file opengigaflow/ocean/cosim/carla/lb1/README.md
 file opengigaflow/ocean/cosim/carla/lb1/__init__.py
 file opengigaflow/ocean/cosim/carla/lb1/ground_truth.py
 file opengigaflow/ocean/cosim/carla/lb1/lb1_protocol.py
-file opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py
 file opengigaflow/ocean/cosim/carla/lb1/policy_server.py
 file opengigaflow/ocean/cosim/carla/lb1/run_evaluator.py
 file opengigaflow/ocean/cosim/carla/lb1/run_leaderboard.sh
-file opengigaflow/ocean/cosim/carla/leaderboard_agent.py
 file opengigaflow/ocean/cosim/carla/routes/longest6_no_scenarios.xml
 file opengigaflow/ocean/cosim/carla/run_evaluator.py
 file opengigaflow/ocean/cosim/carla/shadow_ego.py
@@ -148,6 +146,8 @@ file tests/unit_tests/test_vector_driver.py
 file tests/unit_tests/test_waypoint_burn_through.py
 adapted opengigaflow/config_schema.py
 adapted opengigaflow/ocean/cosim/arch.py
+adapted opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py
+adapted opengigaflow/ocean/cosim/carla/leaderboard_agent.py
 adapted opengigaflow/ocean/evaluation_utils/eval_wandb_report.py
 adapted opengigaflow/ocean/evaluation_utils/evaluation_utils.py
 adapted opengigaflow/ocean/torch.py
@@ -166,13 +166,16 @@ adapted setup.py
 replaced README.md
 added REFERENCE_COMMIT
 added data_utils/__init__.py
+added opengigaflow/ocean/cosim/carla/lb1/policy_server_link.py
 added scripts/check_import_origin.py
 added scripts/ensure_pt_checkpoint.sh
 added scripts/kesai/eval_then_report.sh
 added scripts/kesai/report_run_evals.sh
 added scripts/kesai/submit_eval.sh
 added scripts/kesai/submit_run_evals.sh
+added scripts/slurm/build_spc_program.sh
 added scripts/slurm/eval_selfplay_cpp.sh
+added tests/spc/test_cosim_client.py
 added tests/spc/test_ensure_pt_checkpoint.py
 added tests/spc/test_eval_only_copy.py
 added tests/spc/test_selfplay_cpp_job.py

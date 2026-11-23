@@ -136,7 +136,7 @@ struct Trainer {
     double *param_checksum = nullptr;  // device f64 [1], scratch of check_ranks_in_sync
     uint64_t sampling_seed = 0;        // the rank's torch seed in the reference
     TrainerCounters counters;          // epoch, global_step, ... (optimizer_step_count lives in `update`)
-    double peak_flops_per_second = 0.0;
+    TensorCorePeaks peaks;  // 0 unless runtime.measure_tensor_core_peak
     PolicyFlops flops;
 
     // the window since the last log line
@@ -215,7 +215,7 @@ int choose_chunk_rows(const Trainer &trainer) {
     const int64_t reserve = (int64_t) 3 << 30;
     const int64_t fixed = transitions * (24 + 20);
     const int64_t budget = (int64_t) free_bytes - reserve - fixed;
-    const int64_t per_row = train_workspace_bytes_per_row(trainer.policy.shape);
+    const int64_t per_row = train_workspace_bytes_per_row(trainer.policy.shape, trainer.policy.fp8);
     const int64_t affordable_rows = budget / per_row;
     SPC_CHECK(affordable_rows >= std::min<int64_t>(minibatch, 1024),
               "not enough GPU memory for the update: {:.2f} GiB free, {} bytes per row; lower vec.num_envs or "
@@ -368,7 +368,7 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     payload.agent_steps = (double) trainer.counters.global_step;
     const FlopWindow flop_window =
         trainer_flop_window(window_steps, trainer.window_trained_transitions, trainer.flops,
-                            trainer.peak_flops_per_second, window_seconds, trainer.window_rollout_seconds,
+                            trainer.peaks, window_seconds, trainer.window_rollout_seconds,
                             trainer.window_update_seconds);
     payload.flops[0] = flop_window.model;
     payload.flops[1] = flop_window.peak;
@@ -513,16 +513,22 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
 void trainer_request_stop() { stop_requested.store(true); }
 
 FlopWindow trainer_flop_window(int64_t window_agent_steps, int64_t window_trained_transitions, const PolicyFlops &flops,
-                               double peak_flops_per_second, double window_seconds, double rollout_seconds,
+                               const TensorCorePeaks &peaks, double window_seconds, double rollout_seconds,
                                double update_seconds) {
     FlopWindow window;
-    if (peak_flops_per_second <= 0.0 || window_agent_steps <= 0) return window;
-    window.rollout_model = (double) window_agent_steps * flops.forward;
-    window.train_model = (double) window_trained_transitions * flops.forward_and_backward;
+    if (peaks.bf16 <= 0.0 || window_agent_steps <= 0) return window;
+    const bool has_fp8_products = flops.forward_fp8 > 0.0 || flops.forward_and_backward_fp8 > 0.0;
+    SPC_CHECK(!has_fp8_products || peaks.fp8 > 0.0, "a policy with FP8 products needs the measured FP8 peak");
+    // an FP8 FLOP weighs peaks.bf16 / peaks.fp8 FLOPs of bf16-peak time
+    const double fp8_weight = has_fp8_products ? peaks.bf16 / peaks.fp8 : 1.0;
+    auto weighted = [&](double all, double fp8) { return all - fp8 + fp8 * fp8_weight; };
+    window.rollout_model = (double) window_agent_steps * weighted(flops.forward, flops.forward_fp8);
+    window.train_model =
+        (double) window_trained_transitions * weighted(flops.forward_and_backward, flops.forward_and_backward_fp8);
     window.model = window.rollout_model + window.train_model;
-    window.peak = peak_flops_per_second * window_seconds;
-    window.rollout_peak = peak_flops_per_second * rollout_seconds;
-    window.train_peak = peak_flops_per_second * update_seconds;
+    window.peak = peaks.bf16 * window_seconds;
+    window.rollout_peak = peaks.bf16 * rollout_seconds;
+    window.train_peak = peaks.bf16 * update_seconds;
     return window;
 }
 
@@ -627,7 +633,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     policy_create(trainer.device, trainer.policy, shape);
     policy_set_fp8(trainer.device, trainer.policy, trainer_fp8_options(config));
     trainer.policy.inference_head_on_tensor_cores = config.runtime.inference_head_on_tensor_cores;
-    trainer.flops = policy_matmul_flops_per_transition(shape);
+    trainer.flops = policy_matmul_flops_per_transition(shape, trainer.policy.fp8);
     inference_workspace_create(trainer.device, trainer.inference, shape, env_pool_batch_agent_count(trainer.pool));
     rollout_buffer_create(trainer.device, trainer.rollout, trainer.pool, trainer.sizes.horizon, shape.sizes.action_count);
     if (config.runtime.collection == Collection::collectors) {
@@ -669,6 +675,11 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                          trainer.policy.fp8.emulation == Fp8Emulation::all
                              ? std::format("to {}", fp8_format_name(trainer.policy.fp8.gradient_format))
                              : std::string("are not rounded"));
+            if (trainer.policy.fp8.native) {
+                std::println("native FP8 on the FP8 tensor cores: the encoders' second-layer product of the forward pass{}; "
+                             "the other products are emulated",
+                             fp8_native_trunk(trainer.policy.fp8) ? " and the trunk's three products" : "");
+            }
         }
         std::println("rollout: {} workers x {} agents x {} steps = {} transitions per epoch and rank, env batches of {}"
                      " workers; minibatch {} x {} accumulated, update chunks of {} rows",
@@ -678,9 +689,18 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         gpu::device_print_allocations(trainer.device);
     }
     if (config.runtime.measure_tensor_core_peak) {
-        trainer.peak_flops_per_second = gpu::measure_tensor_core_peak_flops_per_second(trainer.device);
+        trainer.peaks.bf16 = gpu::measure_tensor_core_peak_flops_per_second(trainer.device, gpu::TensorCorePrecision::bf16);
         std::println("rank {}: {} tensor-core peak {:.1f} TFLOP/s (bf16, fp32 accumulation)", comm.rank,
-                     trainer.device.name, trainer.peak_flops_per_second / 1e12);
+                     trainer.device.name, trainer.peaks.bf16 / 1e12);
+        // the FP8 peak only for a policy with FP8 products: MFU counts them against it (trainer_flop_window)
+        if (trainer.flops.forward_fp8 > 0.0 || trainer.flops.forward_and_backward_fp8 > 0.0) {
+            trainer.peaks.fp8 = gpu::measure_tensor_core_peak_flops_per_second(trainer.device, gpu::TensorCorePrecision::fp8);
+            std::println("rank {}: {} tensor-core peak {:.1f} TFLOP/s (FP8, fp32 accumulation); FP8 products: {:.1f} % of "
+                         "the forward FLOPs, {:.1f} % of forward + backward",
+                         comm.rank, trainer.device.name, trainer.peaks.fp8 / 1e12,
+                         100.0 * trainer.flops.forward_fp8 / trainer.flops.forward,
+                         100.0 * trainer.flops.forward_and_backward_fp8 / trainer.flops.forward_and_backward);
+        }
     }
 
     // ---- run directory and loggers (rank 0)

@@ -74,6 +74,74 @@ void check_finite_observations(const EvalWorker &worker, const char *when) {
                                worker.num_eval_scenarios));
 }
 
+}  // namespace
+
+EvalReplayScenario eval_replay_scenario_of(const SimVecEnv *vec_env, int env_idx) {
+    SimReplayScenario scenario;
+    sim_vec_env_replay_scenario(vec_env, env_idx, &scenario);
+    EvalReplayScenario out;
+    if (scenario.map_name != nullptr) out.map_name = scenario.map_name;
+    if (scenario.scenario_id != nullptr) out.scenario_id = scenario.scenario_id;
+    out.num_total_agents = scenario.num_total_agents;
+    out.active_agent_indices.assign(scenario.active_agent_indices,
+                                    scenario.active_agent_indices + scenario.active_agent_count);
+    for (int agent_idx = 0; agent_idx < scenario.num_total_agents; ++agent_idx) {
+        SimReplayAgent agent;
+        sim_vec_env_replay_agent(vec_env, env_idx, agent_idx, &agent);
+        const size_t size = static_cast<size_t>(agent.trajectory_size);
+        out.agents.push_back({.mark_as_expert = agent.mark_as_expert,
+                              .sim_length = agent.sim_length,
+                              .sim_width = agent.sim_width,
+                              .log_x = std::vector<float>(agent.log_x, agent.log_x + size),
+                              .log_y = std::vector<float>(agent.log_y, agent.log_y + size),
+                              .log_heading = std::vector<float>(agent.log_heading, agent.log_heading + size),
+                              .log_valid = std::vector<int>(agent.log_valid, agent.log_valid + size)});
+    }
+    for (int road_idx = 0; road_idx < scenario.num_road_elements; ++road_idx) {
+        SimReplayRoad road;
+        sim_vec_env_replay_road(vec_env, env_idx, road_idx, &road);
+        const size_t count = static_cast<size_t>(road.point_count);
+        out.roads.push_back({.type = road.type,
+                             .id = road_idx,
+                             .x = std::vector<float>(road.x, road.x + count),
+                             .y = std::vector<float>(road.y, road.y + count),
+                             .z = std::vector<float>(road.z, road.z + count)});
+    }
+    for (int traffic_idx = 0; traffic_idx < scenario.num_traffic_elements; ++traffic_idx) {
+        SimReplayTraffic traffic;
+        sim_vec_env_replay_traffic(vec_env, env_idx, traffic_idx, &traffic);
+        EvalReplayScenario::Traffic element;
+        element.type = traffic.type;
+        std::memcpy(element.stop_line, traffic.stop_line, sizeof element.stop_line);
+        out.traffic.push_back(element);
+    }
+    return out;
+}
+
+void eval_replay_append_frame(const SimVecEnv *vec_env, int env_idx, EvalReplayCapture &capture) {
+    SimReplayFieldCounts fields;
+    sim_replay_field_counts(&fields);
+    const size_t agents = static_cast<size_t>(capture.agent_capacity);
+    const size_t traffic = static_cast<size_t>(capture.traffic_capacity);
+    const size_t goal_fields = static_cast<size_t>(capture.goal_slots * fields.goal_xy);
+    auto grow = [](auto &values, size_t count) {
+        values.resize(values.size() + count);
+        return values.data() + values.size() - count;
+    };
+    float *agent_f32 = grow(capture.agent_f32, agents * static_cast<size_t>(fields.agent_f32));
+    int32_t *agent_i32 = grow(capture.agent_i32, agents * static_cast<size_t>(fields.agent_i32));
+    float *metrics_f32 = grow(capture.metrics_f32, agents * static_cast<size_t>(fields.metrics_f32));
+    int16_t *traffic_i16 = grow(capture.traffic_i16, traffic * static_cast<size_t>(fields.traffic_i16));
+    float *goals_f32 = grow(capture.goals_f32, agents * goal_fields);
+    float *rewards_f32 = grow(capture.rewards_f32, agents * static_cast<size_t>(fields.reward_f32));
+    float *coefs_f32 = grow(capture.coefs_f32, agents * static_cast<size_t>(fields.reward_coefs));
+    sim_vec_env_replay_frame(vec_env, env_idx, capture.agent_capacity, capture.traffic_capacity, capture.goal_slots,
+                             agent_f32, agent_i32, metrics_f32, traffic_i16, goals_f32, rewards_f32, coefs_f32);
+    capture.frame_count += 1;
+}
+
+namespace {
+
 // drive.py _initialize_replay_captures, after every reset of a batch: each live scenario's static data and empty
 // frame lists.
 void initialize_replay_captures(EvalWorker &worker) {
@@ -81,45 +149,9 @@ void initialize_replay_captures(EvalWorker &worker) {
     if (!worker.capture_replay) return;
     for (int env_idx = 0; env_idx < worker.env_count; ++env_idx) {
         auto capture = std::make_shared<EvalReplayCapture>();
-        SimReplayScenario scenario;
-        sim_vec_env_replay_scenario(worker.vec_env, env_idx, &scenario);
-        EvalReplayScenario &out = capture->scenario;
-        if (scenario.map_name != nullptr) out.map_name = scenario.map_name;
-        if (scenario.scenario_id != nullptr) out.scenario_id = scenario.scenario_id;
-        out.num_total_agents = scenario.num_total_agents;
-        out.active_agent_indices.assign(scenario.active_agent_indices,
-                                        scenario.active_agent_indices + scenario.active_agent_count);
-        for (int agent_idx = 0; agent_idx < scenario.num_total_agents; ++agent_idx) {
-            SimReplayAgent agent;
-            sim_vec_env_replay_agent(worker.vec_env, env_idx, agent_idx, &agent);
-            const size_t size = static_cast<size_t>(agent.trajectory_size);
-            out.agents.push_back({.mark_as_expert = agent.mark_as_expert,
-                                  .sim_length = agent.sim_length,
-                                  .sim_width = agent.sim_width,
-                                  .log_x = std::vector<float>(agent.log_x, agent.log_x + size),
-                                  .log_y = std::vector<float>(agent.log_y, agent.log_y + size),
-                                  .log_heading = std::vector<float>(agent.log_heading, agent.log_heading + size),
-                                  .log_valid = std::vector<int>(agent.log_valid, agent.log_valid + size)});
-        }
-        for (int road_idx = 0; road_idx < scenario.num_road_elements; ++road_idx) {
-            SimReplayRoad road;
-            sim_vec_env_replay_road(worker.vec_env, env_idx, road_idx, &road);
-            const size_t count = static_cast<size_t>(road.point_count);
-            out.roads.push_back({.type = road.type,
-                                 .x = std::vector<float>(road.x, road.x + count),
-                                 .y = std::vector<float>(road.y, road.y + count),
-                                 .z = std::vector<float>(road.z, road.z + count)});
-        }
-        for (int traffic_idx = 0; traffic_idx < scenario.num_traffic_elements; ++traffic_idx) {
-            SimReplayTraffic traffic;
-            sim_vec_env_replay_traffic(worker.vec_env, env_idx, traffic_idx, &traffic);
-            EvalReplayScenario::Traffic element;
-            element.type = traffic.type;
-            std::memcpy(element.stop_line, traffic.stop_line, sizeof element.stop_line);
-            out.traffic.push_back(element);
-        }
-        capture->agent_capacity = scenario.num_total_agents;
-        capture->traffic_capacity = std::max(scenario.num_traffic_elements, 1);
+        capture->scenario = eval_replay_scenario_of(worker.vec_env, env_idx);
+        capture->agent_capacity = capture->scenario.num_total_agents;
+        capture->traffic_capacity = std::max(static_cast<int>(capture->scenario.traffic.size()), 1);
         capture->goal_slots = worker.env_config.num_goals;
         capture->active_agent_offset = worker.agent_offsets[static_cast<size_t>(env_idx)];
         worker.captures.push_back(std::move(capture));
@@ -128,28 +160,8 @@ void initialize_replay_captures(EvalWorker &worker) {
 
 // drive.py _capture_replay_step, at the start of a step: the frame of every live scenario before it steps.
 void capture_replay_frames(EvalWorker &worker) {
-    SimReplayFieldCounts fields;
-    sim_replay_field_counts(&fields);
     for (int env_idx = 0; env_idx < worker.env_count; ++env_idx) {
-        EvalReplayCapture &capture = *worker.captures[static_cast<size_t>(env_idx)];
-        const size_t agents = static_cast<size_t>(capture.agent_capacity);
-        const size_t traffic = static_cast<size_t>(capture.traffic_capacity);
-        const size_t goal_fields = static_cast<size_t>(capture.goal_slots * fields.goal_xy);
-        auto grow = [](auto &values, size_t count) {
-            values.resize(values.size() + count);
-            return values.data() + values.size() - count;
-        };
-        float *agent_f32 = grow(capture.agent_f32, agents * static_cast<size_t>(fields.agent_f32));
-        int32_t *agent_i32 = grow(capture.agent_i32, agents * static_cast<size_t>(fields.agent_i32));
-        float *metrics_f32 = grow(capture.metrics_f32, agents * static_cast<size_t>(fields.metrics_f32));
-        int16_t *traffic_i16 = grow(capture.traffic_i16, traffic * static_cast<size_t>(fields.traffic_i16));
-        float *goals_f32 = grow(capture.goals_f32, agents * goal_fields);
-        float *rewards_f32 = grow(capture.rewards_f32, agents * static_cast<size_t>(fields.reward_f32));
-        float *coefs_f32 = grow(capture.coefs_f32, agents * static_cast<size_t>(fields.reward_coefs));
-        sim_vec_env_replay_frame(worker.vec_env, env_idx, capture.agent_capacity, capture.traffic_capacity,
-                                 capture.goal_slots, agent_f32, agent_i32, metrics_f32, traffic_i16, goals_f32,
-                                 rewards_f32, coefs_f32);
-        capture.frame_count += 1;
+        eval_replay_append_frame(worker.vec_env, env_idx, *worker.captures[static_cast<size_t>(env_idx)]);
     }
 }
 

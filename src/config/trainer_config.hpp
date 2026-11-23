@@ -27,6 +27,7 @@ enum class PolicyName { Drive };
 enum class EncoderNormKind { layer_norm, rms_norm };
 enum class Fp8EmulationKind { disabled, forward, all };
 enum class Fp8GradientFormat { e5m2, e4m3 };
+enum class Fp8KernelsKind { emulated, native };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -184,6 +185,13 @@ struct ExtensionConfig {
     //   e5m2  2 mantissa bits, 30 binades of normal values (the usual choice for gradients, which spread widely)
     //   e4m3  3 mantissa bits, 15 binades
     Fp8GradientFormat fp8_gradient_format = Fp8GradientFormat::e5m2;
+    // How the rounded products are computed (policy/policy.hpp, Fp8Options::native):
+    //   emulated  bf16 products of the rounded values, plus the rounding passes
+    //   native    the same numbers from 8-bit operands on the FP8 tensor cores, where a native kernel exists (so
+    //             far the encoders' second-layer product in the forward pass, and with fp8_emulation=all the
+    //             trunk's three products); the rest stays emulated. Needs fp8_emulation forward or all. MFU counts
+    //             the native products against the FP8 peak.
+    Fp8KernelsKind fp8_kernels = Fp8KernelsKind::emulated;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the

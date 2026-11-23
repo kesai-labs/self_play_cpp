@@ -42,6 +42,8 @@ struct DriveWorker {
                                                    // largest sub-environment are ever touched
     int row_float_count;                           // observation values per agent
     bool reference_observations;                   // sim_vec_env_use_reference_observations for every vec_env
+    std::optional<SimCosimSettings> cosim;         // drive.py cosim_partner_slots / cosim_eval_semantics (src/cosim);
+                                                   // nullopt: drive.py's defaults (0, 0)
     SimVecEnv *vec_env;                            // drive.py self.c_envs; owned
     int env_count;                                 // drive.py self.num_envs: sub-environments
     int tick;                                      // drive.py self.tick: steps since the last (re)sample or reset
@@ -59,10 +61,12 @@ struct DriveWorker {
 // step and buffers.observations is not used (it may be null).
 // reference_observations: compute observations with the reference's functions instead of the exact AVX-512
 // versions of sim/fast_observations.h (same values; for the test that compares them and for measuring).
+// cosim: the co-simulation's constructor keys (sim_api.h SimCosimSettings), for src/cosim's shadow env.
 DriveWorker *drive_worker_create(const SimEnvConfig &env_config, std::span<const std::string> map_files,
                                  std::optional<uint64_t> seed, std::optional<CacheDomainShare> share,
                                  SimAgentBuffers buffers, uint16_t *observations_float16 = nullptr,
-                                 bool reference_observations = false);
+                                 bool reference_observations = false,
+                                 std::optional<SimCosimSettings> cosim = std::nullopt);
 
 // With a seed: rng = default_rng(seed) and every sub-env is reseeded with a fresh random_seed draw; without: the
 // sub-envs reset on their own seed streams. Clears the truncations and the resample state; rewards and terminals

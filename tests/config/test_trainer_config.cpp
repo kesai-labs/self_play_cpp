@@ -426,6 +426,38 @@ TEST_CASE(the_fp8_emulation_is_selected_by_two_keys_and_needs_the_relu_trunk_and
           != std::string::npos);
 }
 
+// extensions.fp8_kernels (native FP8 products, policy/policy.hpp Fp8Options::native): emulated by default; native
+// computes the emulation's numbers natively, so it needs an emulation mode, and a config_full.yaml written before the
+// key existed means emulated.
+TEST_CASE(native_fp8_kernels_are_a_third_key_and_need_an_emulation_mode) {
+    const char *requirement = "extensions.fp8_kernels: native computes the FP8 emulation's numbers natively: it needs "
+                              "extensions.fp8_emulation forward or all";
+    TrainerConfig config = small_valid_config();
+    CHECK(config.extensions.fp8_kernels == Fp8KernelsKind::emulated);
+    for (const char *assignment : {"policy.backbone_activation=relu", "policy.fp32_heads=false", "train.tf32=true",
+                                   "extensions.fp8_kernels=native"}) {
+        REQUIRE(config_apply_override(config, assignment).has_value());
+    }
+    CHECK(error_mentions(config_validate(config), requirement));  // fp8_emulation disabled
+    for (const char *mode : {"forward", "all"}) {
+        TrainerConfig with_mode = config;
+        REQUIRE(config_apply_override(with_mode, std::format("extensions.fp8_emulation={}", mode)).has_value());
+        ConfigResult valid = config_validate(with_mode);
+        if (!valid) test::note(valid.error());
+        CHECK(valid.has_value());
+        const std::string full_yaml = config_to_yaml(with_mode, true);
+        CHECK(full_yaml.find(std::format("  fp8_emulation: {}\n  fp8_gradient_format: e5m2\n  fp8_kernels: native\n", mode))
+              != std::string::npos);
+        TrainerConfig reloaded;
+        REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
+        CHECK(reloaded.extensions.fp8_kernels == Fp8KernelsKind::native);
+    }
+    CHECK(!config_apply_override(config, "extensions.fp8_kernels=fp8").has_value());
+    TrainerConfig older;
+    REQUIRE(config_load_yaml_text(older, "extensions:\n  fp8_emulation: all\n", "f.yaml").has_value());
+    CHECK(older.extensions.fp8_kernels == Fp8KernelsKind::emulated);
+}
+
 TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     auto rejects = [](auto &&change, std::string_view key) {
         TrainerConfig config = small_valid_config();

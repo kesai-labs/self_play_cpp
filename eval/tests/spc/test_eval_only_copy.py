@@ -37,6 +37,7 @@ EVALUATION_MODULES = (
     "opengigaflow.ocean.cosim.carla.shadow_ego",
     "opengigaflow.ocean.cosim.carla.lb1.ground_truth",
     "opengigaflow.ocean.cosim.carla.lb1.lb1_protocol",
+    "opengigaflow.ocean.cosim.carla.lb1.policy_server_link",  # not in the reference: the agents' server link
     "opengigaflow.ocean.cosim.nuplan_bridge",
     "opengigaflow.ocean.cosim.nuplan_bicycle",
 )

@@ -133,7 +133,16 @@ enum class Fp8Emulation {
 struct Fp8Options {
     Fp8Emulation emulation = Fp8Emulation::disabled;
     int gradient_format = SPC_FP8_E5M2;  // SPC_FP8_E4M3 or SPC_FP8_E5M2 (gpu_api.h); read with Fp8Emulation::all
+    // Native FP8 (extensions.fp8_kernels: native; gpu_api.h, "Native FP8"): the products that have an FP8 kernel
+    // run on the FP8 tensor cores with the same numbers, the others stay emulated. Needs an emulation mode. So far:
+    // the encoders' second-layer product in the forward kernel (SpcSlotEncoderWeights::fp8_normed 2), and with
+    // Fp8Emulation::all the trunk's three products (fp8_native_trunk): the layers' inputs and the gradients are
+    // then kept as FP8 codes beside their bf16 tensors instead of being rounded in place.
+    bool native = false;
 };
+// The trunk's products run natively: native with Fp8Emulation::all. ("forward" keeps an emulated trunk: its backward
+// pass reads the rounded inputs as bf16, which the native forward pass does not write.)
+bool fp8_native_trunk(const Fp8Options &fp8);
 const char *fp8_emulation_name(Fp8Emulation emulation);  // "disabled" / "forward" / "all"
 const char *fp8_format_name(int format);                 // "e4m3" / "e5m2"
 
@@ -206,11 +215,16 @@ const char *shared_network_name(bool shared_network);  // "true" / "false"
 // Matmul FLOPs of one observation row through actor and critic: forward, and forward + backward. Same counting
 // rule as Drive.matmul_flops_per_transition in the reference (2 FLOPs per weight per slot row; an encoder's first
 // layer has no input gradient), so MFU values are comparable. A shared network counts its backbone once.
+// forward_fp8 and forward_and_backward_fp8: the parts of the two counts that the policy computes with FP8 products
+// (extensions.fp8_kernels: native); MFU counts them against the FP8 peak, the rest against the bf16 peak.
 struct PolicyFlops {
     double forward = 0.0;
     double forward_and_backward = 0.0;
+    double forward_fp8 = 0.0;
+    double forward_and_backward_fp8 = 0.0;
 };
-PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape);
+// fp8: the options the policy runs with (Policy::fp8); the FP8 parts are those of the products that run natively.
+PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8 = {});
 
 // ---- device state
 
@@ -220,6 +234,11 @@ struct NetworkWeights {
     std::vector<SpcSlotEncoderWeights> encoders;
     std::vector<uint16_t *> trunk_weight;  // bf16 [hidden][in], PyTorch (out, in) layout
     std::vector<uint16_t *> trunk_bias;    // bf16 [hidden]
+    // native FP8 trunk (fp8_native_trunk): each layer's weight as e4m3 codes in its layout ([hidden][in]) and
+    // transposed ([in][hidden], for the input gradient), and their shift; cast at every refresh from the unrounded
+    // working copy, so code value * 2^shift is the emulation's rounded weight
+    std::vector<uint8_t *> trunk_weight_codes, trunk_weight_codes_transposed;
+    std::vector<int32_t *> trunk_weight_shift;
     // The head's first weight as three bf16 pieces whose sum is the float32 weight (high, middle, low; each
     // [head width][hidden]), for Policy::inference_head_on_tensor_cores. Null with bf16 heads.
     std::array<uint16_t *, 3> head_w1_pieces = {nullptr, nullptr, nullptr};
@@ -231,6 +250,9 @@ struct NetworkWeights {
     struct EncoderBuffers {
         uint16_t *w1_padded, *w2, *w2_chunked;
         float *b1, *b2;
+        uint8_t *w2_fp8_chunked;  // native FP8: w2_chunked's e4m3 codes, cast at every refresh
+        int32_t *w2_fp8_shift;    // [1], their scale
+        uint8_t *w2t_fp8_chunked; // native FP8 gradients (fp8_native_trunk): the same codes for the backward kernel
     };
     std::vector<EncoderBuffers> encoder_buffers;
 };
@@ -289,6 +311,12 @@ struct InferenceWorkspace {
     float *logits = nullptr;         // f32 [rows][action_count]  (output of the actor)
     float *values = nullptr;         // f32 [rows]                (output of the critic)
     uint32_t *fp8_amax = nullptr;    // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
+    // native FP8 trunk: the e4m3 codes of the layer input of the moment ([rows][widest trunk input]), their shift,
+    // and two amax slots (the next layer's input's, reported by the product before it)
+    uint8_t *trunk_codes = nullptr;
+    int32_t *trunk_shift = nullptr;  // i32 [1]
+    uint32_t *trunk_amax = nullptr;  // u32 [2]
+    uint32_t *encoder_amax = nullptr;  // u32 [2]: the largest magnitude of each network's encoder outputs (by Network)
 };
 void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspace, const PolicyShape &shape,
                                 int row_capacity);
@@ -307,7 +335,11 @@ void policy_forward_inference_f32(gpu::Device &device, const Policy &policy, Inf
 struct TrainWorkspace {
     int row_capacity = 0;
     EncoderInputs inputs;            // this chunk's encoder inputs
-    std::vector<uint16_t *> normed;  // per encoder: bf16 [rows * slots][D]
+    // per encoder: the second layer's inputs [rows * slots][D], as bf16 values, or (normed_codes[encoder] 1: native
+    // FP8, SpcSlotEncoderWeights::normed_codes) as their e4m3 codes, one byte each. The format is fixed when the
+    // workspace is made (from the FP8 options); the policy's encoders must have the same (backbone_forward_train).
+    std::vector<uint8_t *> normed;
+    std::vector<int32_t> normed_codes;
     std::vector<uint8_t *> argmax;   // per encoder: [rows][D]
     // The trunk's stored activations. With a GELU trunk the backward pass needs every value in front of a GELU:
     //   concat [rows][concat], trunk_in[layer] [rows][in] (the layer's input, after GELU), trunk_pre[layer]
@@ -351,13 +383,28 @@ struct TrainWorkspace {
     float *column_sum_scratch = nullptr;    // f32 scratch of the bias gradients
     SpcSlotEncoderScratch encoder_scratch{};
     uint32_t *fp8_amax = nullptr;           // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
+    // native FP8 trunk (fp8_native_trunk of the options the workspace was made for; empty or null otherwise): the
+    // e4m3 codes of every layer's input ([rows][in]) with their shifts and the amax the product before reports
+    // (none for layer 0: the encoders do not report one), the codes of the gradient a layer's two backward products
+    // read ([rows][hidden]) with its shift and two amax slots (each input gradient reports the next one's), and the
+    // weight gradient's partial sums (spc_fp8_weight_gradient)
+    std::vector<uint8_t *> trunk_in_codes;
+    int32_t *trunk_in_shifts = nullptr;     // i32 [layers]
+    uint32_t *trunk_in_amax = nullptr;      // u32 [layers]
+    uint8_t *grad_codes = nullptr;
+    int32_t *grad_shift = nullptr;          // i32 [1]
+    uint32_t *grad_amax = nullptr;          // u32 [2]
+    float *weight_gradient_partials = nullptr;
+    int weight_gradient_splits = 0;
 };
+// fp8: the options the policy runs with (Policy::fp8): with a native FP8 trunk the workspace holds its codes too, and
+// with native FP8 the encoders store codes (TrainWorkspace::normed).
 void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, const PolicyShape &shape,
-                            int row_capacity);
+                            int row_capacity, const Fp8Options &fp8 = {});
 // Bytes of device memory a TrainWorkspace needs per row (to size row_capacity from free memory), including the
 // scratch that grows with the rows. Not included: the second-layer weight-gradient partials and the floors of the
 // block counts, which depend on the GPU's SM count and not on the rows (about 0.1 GB on a 188-SM GPU).
-int64_t train_workspace_bytes_per_row(const PolicyShape &shape);
+int64_t train_workspace_bytes_per_row(const PolicyShape &shape, const Fp8Options &fp8 = {});
 
 // Decodes the chunk's observation rows (row b is observation_rows[row_index ? row_index[b] : b]) into the encoder
 // inputs of the workspace. The forward and backward passes of both networks then read those: sequential memory in

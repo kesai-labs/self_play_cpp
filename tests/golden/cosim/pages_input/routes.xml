@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<routes>
+   <!-- <route id="1" town="Town09"> commented out: ElementTree drops it -->
+   <route id="0" town="Town01">
+      <waypoint x="1.0" y="2.0" z="0.0"/>
+   </route>
+   <route id='1' town='Town01'/>
+   <route id="2" town="Town02">
+   </route>
+   <route town="Town03" id="3"></route>
+</routes>

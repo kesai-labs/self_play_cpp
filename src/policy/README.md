@@ -65,6 +65,39 @@ kernel is written.
 - It changes no tensor and no file: a model trained with it loads without it, a run resumes in another mode
   (`tests/ppo/test_trainer.cpp`), and the Python evaluations run the model with bf16 products (`eval/README.md`).
 
+### Native FP8
+`extensions.fp8_kernels: native` (`Fp8Options::native`; PLAN.md from 2026-11-23 19:25) computes the same numbers on
+the FP8 tensor cores (`gpu/gpu_api.h`, "Native FP8"): the operands are stored as e4m3/e5m2 codes with the tensor's
+shift, the products are `mma.m16n8k32` with float32 sums, and the two scales (powers of two) multiply the sums
+before the epilogue. Which products are native:
+
+| Product | Native with | How |
+|---|---|---|
+| encoders' second layer, forward | `forward` and `all` | the forward kernel's mode 2 (`SpcSlotEncoderWeights::fp8_normed`): normed's codes in shared memory, W2's codes streamed (`w2_fp8_chunked`, cast at every refresh before the rounding) |
+| trunk forward, input gradient, weight gradient | `all` only (`fp8_native_trunk`) | `spc_fp8_linear_forward_relu` (epilogue: bias, ReLU, bf16 store, the next layer's ReLU mask, the output's largest magnitude), `spc_fp8_linear_backward_input_masked` (reads the weight's transposed codes; epilogue: mask, largest magnitude), `spc_fp8_weight_gradient` (reads both operands as stored, with 8-bit transposing loads) |
+
+- With the native trunk a layer's input becomes codes in one pass (`spc_fp8_cast_bf16_with_amax`: the product before
+  it reported the largest magnitude; layer 0's needs a pass of its own), and so does a gradient (the top layer's from
+  the heads needs its own pass). The bf16 copies of the inputs then stay unrounded; the codes hold the emulation's
+  values (`TrainWorkspace::trunk_in_codes`, the weight gradients read them). `forward` keeps the emulated trunk: its
+  backward pass reads the rounded inputs as bf16.
+- The encoders' backward kernels and the second-layer weight gradient are emulated in both modes; the gradient of the
+  pooled values is rounded in place for them, in one pass with the largest magnitude the trunk's last input gradient
+  reported.
+- The encoders store their second layer's inputs as e4m3 codes, one byte per value (`SpcSlotEncoderWeights::
+  normed_codes`, `TrainWorkspace::normed` and `normed_codes`, `encoder_stores_codes`): the same values in half the
+  bytes, which the forward kernels write and the W2 kernels read (about 45 kB per row in bf16 with the production
+  observation layout). Not the ego and context encoders: their weight gradient is a cuBLAS product of bf16 values.
+  The workspace's format follows the FP8 options it is made with; `backbone_forward_train` checks that the policy's
+  are the same.
+- The numbers are the emulation's: the encoder product and the trunk's forward and input-gradient products give the
+  emulated bits (`tests/gpu/test_fp8.cpp`, `tests/gpu/test_fp8_native.cpp`); the weight gradient adds its float32 sums
+  in another order (row parts added in order, reproducible), at the trainer's sizes 98 % of its values bit-identical
+  to cuBLASLt's and the rest one bf16 step apart. On the golden files and in a three-epoch training every output and
+  every gradient was bit-identical to the emulation (`tests/policy/test_fp8_emulation.cpp`, `tests/ppo/test_trainer.cpp`).
+- The kernels take widths that are multiples of 64 (the trunk's 1152 and 1024, the tests' 384 and 64).
+- MFU counts the native products against the measured FP8 peak (`policy_matmul_flops_per_transition(shape, fp8)`).
+
 ## Things to know
 - The parameter buffer holds all actor tensors, then all critic tensors, so the two gradient-clipping groups are
   contiguous ranges. Checkpoint files use state_dict order (both backbones, then both heads).

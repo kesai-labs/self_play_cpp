@@ -189,28 +189,40 @@ TEST_CASE(the_memory_estimate_per_row_is_what_a_workspace_allocates_per_row) {
     // The trainer sizes its update chunks from train_workspace_bytes_per_row. Twice the rows must cost that much
     // more memory per added row (the estimate leaves out what does not grow with the rows), in every design:
     // their trunks and heads store different things, and a shared network has the critic head's buffers and a third
-    // gradient buffer on top.
+    // gradient buffer on top. Native FP8 adds the trunk's codes and stores the encoders' activations as codes.
     PolicySizes sizes;  // the default network
-    for (PolicyDesign design : {PolicyDesign{}, PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm},
-                                PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm, false},
-                                PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm, false, true}}) {
+    struct Case {
+        PolicyDesign design;
+        Fp8Options fp8;
+    };
+    const PolicyDesign shared{TrunkActivation::relu, EncoderNorm::rms_norm, false, true};
+    for (const Case &run : {Case{PolicyDesign{}, {}}, Case{PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm}, {}},
+                            Case{PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm, false}, {}}, Case{shared, {}},
+                            Case{shared, Fp8Options{.emulation = Fp8Emulation::all, .native = true}},
+                            Case{shared, Fp8Options{.emulation = Fp8Emulation::forward, .native = true}}}) {
+        const PolicyDesign &design = run.design;
         const PolicyShape shape = policy_shape(PolicyObservationLayout{}, sizes, design);
-        const int rows = 16384;
+        // enough rows that the encoder kernels' partial sums grow with them (below about 40,000 rows their block
+        // count sits at its floor of 8 per SM, which the estimate, taken at 2^20 rows, does not model)
+        const int rows = 65536;
         size_t allocated[2] = {0, 0};
         for (int doubled = 0; doubled < 2; ++doubled) {
             gpu::Device device;
             gpu::device_open(device, 0);
             const size_t before = device.allocated_byte_count;
             TrainWorkspace workspace;
-            train_workspace_create(device, workspace, shape, rows << doubled);
+            train_workspace_create(device, workspace, shape, rows << doubled, run.fp8);
             allocated[doubled] = device.allocated_byte_count - before;
             gpu::device_close(device);
         }
         const double per_added_row = (double) (allocated[1] - allocated[0]) / rows;
-        const double estimate = (double) train_workspace_bytes_per_row(shape);
-        test::note(std::format("{} trunk, {} encoders, {} heads{}: {:.0f} bytes per added row, the estimate is {:.0f}",
+        const double estimate = (double) train_workspace_bytes_per_row(shape, run.fp8);
+        test::note(std::format("{} trunk, {} encoders, {} heads{}{}: {:.0f} bytes per added row, the estimate is {:.0f}",
                                trunk_activation_name(design.trunk_activation), encoder_norm_name(design.encoder_norm),
                                head_precision_name(design.fp32_heads), design.shared_network ? ", shared backbone" : "",
+                               !run.fp8.native                                   ? ""
+                               : run.fp8.emulation == Fp8Emulation::all ? ", native FP8 (all)"
+                                                                        : ", native FP8 (forward)",
                                per_added_row, estimate));
         CHECK(estimate >= per_added_row);           // never too little: a chunk sized by it must fit
         CHECK(estimate <= 1.02 * per_added_row);    // and not wasteful

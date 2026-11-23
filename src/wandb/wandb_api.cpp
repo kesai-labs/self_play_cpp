@@ -23,6 +23,13 @@ constexpr std::string_view run_status_query =
     "model(name: $project, entityName: $entity) { "
     "name bucket(name: $name, missingOk: true) { name displayName historyLineCount historyTail summaryMetrics } } }";
 
+// RunResumeStatus with the two fields of wandb's public API that the evaluation report needs (wandb_api.hpp)
+constexpr std::string_view run_report_status_query =
+    "query RunReportStatus ($project: String, $entity: String, $name: String!) { "
+    "model(name: $project, entityName: $entity) { "
+    "name bucket(name: $name, missingOk: true) { name displayName state historyLineCount historyTail historyKeys "
+    "summaryMetrics } } }";
+
 constexpr std::string_view upsert_mutation =
     "mutation UpsertBucket ($id: String, $name: String, $project: String, $entity: String, $groupName: String, "
     "$description: String, $displayName: String, $notes: String, $commit: String, $config: JSONString, $host: String, "
@@ -213,17 +220,20 @@ std::expected<WandbViewer, WandbError> wandb_viewer(const WandbServer &server) {
     return result;
 }
 
-std::expected<WandbRunStatus, WandbError> wandb_run_status(const WandbServer &server, const WandbRunAddress &run) {
-    check_address(run);
-    const char *operation = "RunResumeStatus";
-    std::expected<JsonValue, WandbError> data = graphql(server, operation, run_status_query, address_variables(run));
-    if (!data) return std::unexpected(data.error());
+namespace {
+
+// The fields both status queries share, from the "data" object of their answer. `bucket` is set to the run's
+// object, or to nullptr when the project or the run does not exist.
+std::expected<WandbRunStatus, WandbError> status_from_answer(const JsonValue &data, const char *operation,
+                                                             const JsonValue *&bucket) {
     WandbRunStatus status;
-    const JsonValue *project = member_of(&*data, "model");
+    bucket = nullptr;
+    const JsonValue *project = member_of(&data, "model");
     if (is_absent(project)) return status;
     status.project_exists = true;
-    const JsonValue *bucket = member_of(project, "bucket");
-    if (is_absent(bucket)) return status;
+    const JsonValue *run_object = member_of(project, "bucket");
+    if (is_absent(run_object)) return status;
+    bucket = run_object;
     status.run_exists = true;
     status.display_name = as_string(member_of(bucket, "displayName")).value_or("");
 
@@ -273,6 +283,64 @@ std::expected<WandbRunStatus, WandbError> wandb_run_status(const WandbServer &se
         }
     }
     return status;
+}
+
+// historyKeys of a run: {"keys":{<name>:{...},...},"lastStep":N}, as a JSON object or as text holding one.
+std::expected<void, WandbError> read_history_keys(const JsonValue *bucket, const char *operation, WandbRunReportStatus &report) {
+    const JsonValue *index = member_of(bucket, "historyKeys");
+    if (is_absent(index)) return {};
+    std::expected<JsonValue, JsonParseError> parsed_text;
+    if (index->kind == JsonKind::string) {
+        parsed_text = json_parse(index->string_value);
+        if (!parsed_text) return std::unexpected(unexpected_answer(operation, "historyKeys is text that is not JSON"));
+        index = &*parsed_text;
+    }
+    if (index->kind == JsonKind::null) return {};
+    if (index->kind != JsonKind::object) return std::unexpected(unexpected_answer(operation, "historyKeys is not a JSON object"));
+    const JsonValue *last_step = json_find(*index, "lastStep");
+    if (!is_absent(last_step)) {
+        report.keys_last_step = as_integer(last_step);
+        if (!report.keys_last_step) return std::unexpected(unexpected_answer(operation, "historyKeys.lastStep is not a whole number"));
+    }
+    const JsonValue *keys = json_find(*index, "keys");
+    if (!is_absent(keys)) {
+        if (keys->kind != JsonKind::object) return std::unexpected(unexpected_answer(operation, "historyKeys.keys is not a JSON object"));
+        for (const JsonMember &member : keys->object_members) report.history_keys.push_back(member.key);
+    }
+    return {};
+}
+
+}  // namespace
+
+std::expected<WandbRunStatus, WandbError> wandb_run_status(const WandbServer &server, const WandbRunAddress &run) {
+    check_address(run);
+    const char *operation = "RunResumeStatus";
+    std::expected<JsonValue, WandbError> data = graphql(server, operation, run_status_query, address_variables(run));
+    if (!data) return std::unexpected(data.error());
+    const JsonValue *bucket = nullptr;
+    return status_from_answer(*data, operation, bucket);
+}
+
+std::expected<WandbRunReportStatus, WandbError> wandb_run_report_status(const WandbServer &server, const WandbRunAddress &run) {
+    check_address(run);
+    const char *operation = "RunReportStatus";
+    std::expected<JsonValue, WandbError> data = graphql(server, operation, run_report_status_query, address_variables(run));
+    if (!data) return std::unexpected(data.error());
+    const JsonValue *bucket = nullptr;
+    std::expected<WandbRunStatus, WandbError> status = status_from_answer(*data, operation, bucket);
+    if (!status) return std::unexpected(status.error());
+    WandbRunReportStatus report;
+    report.status = std::move(*status);
+    if (bucket == nullptr) return report;
+    const JsonValue *state = member_of(bucket, "state");
+    if (!is_absent(state)) {
+        std::optional<std::string> state_text = as_string(state);
+        if (!state_text) return std::unexpected(unexpected_answer(operation, "state is not a string"));
+        report.state = std::move(*state_text);
+    }
+    std::expected<void, WandbError> keys = read_history_keys(bucket, operation, report);
+    if (!keys) return std::unexpected(keys.error());
+    return report;
 }
 
 std::expected<WandbUpsertResult, WandbError> wandb_upsert_run(const WandbServer &server, const WandbRunAddress &run,

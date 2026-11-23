@@ -60,6 +60,9 @@ struct Passes {
     // of the network with the actor's backbone (the shared one): the trunk's stored activations
     // [layers + 1][rows * width], the encoders' stored second-layer inputs, and the weights' working copies
     std::vector<std::vector<uint16_t>> trunk_in, normed, trunk_weight, encoder_w2, encoder_w2_chunked, encoder_w1;
+    std::vector<int32_t> normed_codes;  // per encoder: whether the workspace held normed as codes (decoded above)
+    // native FP8 trunk: the values the codes of every layer's input stand for, as bf16 (empty otherwise)
+    std::vector<std::vector<uint16_t>> trunk_in_code_values;
     // what the backward pass leaves in its two gradient buffers (three trunk layers): the gradient of the first
     // layer's output [rows][hidden] and the gradient of the encoders' pooled values [rows][concat]
     std::vector<uint16_t> grad_first_layer_output, grad_pooled;
@@ -82,7 +85,7 @@ Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count) {
     passes.inference_values = gpu::device_download(device, inference.values, rows);
 
     TrainWorkspace train;
-    train_workspace_create(device, train, shape, row_count);
+    train_workspace_create(device, train, shape, row_count, options);
     policy_prepare_chunk(device, policy, train, fixture.observations, nullptr, row_count);
     // the golden loss gradients are for all rows of the file: the first row_count of them
     const auto loss_gradient = [&](const char *name, size_t columns) {
@@ -97,8 +100,34 @@ Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count) {
         }
         for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
             const EncoderShape &encoder = shape.encoders[encoder_idx];
-            passes.normed.push_back(gpu::device_download(device, train.normed[encoder_idx],
-                                                         rows * encoder.obs.slot_count * encoder.width));
+            const size_t count = rows * encoder.obs.slot_count * encoder.width;
+            passes.normed_codes.push_back(train.normed_codes[encoder_idx]);
+            if (train.normed_codes[encoder_idx] == 0) {
+                passes.normed.push_back(
+                    gpu::device_download(device, reinterpret_cast<const uint16_t *>(train.normed[encoder_idx]), count));
+                continue;
+            }
+            // e4m3 codes (native FP8): the bf16 values they stand for
+            const std::vector<uint8_t> codes = gpu::device_download(device, train.normed[encoder_idx], count);
+            std::vector<uint16_t> values(count);
+            for (size_t index = 0; index < count; ++index) {
+                values[index] = f32_to_bf16_bits(
+                    std::ldexp(reference::fp8_code_value(codes[index], SPC_FP8_E4M3), SPC_FP8_NORMED_SHIFT));
+            }
+            passes.normed.push_back(std::move(values));
+        }
+        if (!train.trunk_in_codes.empty()) {
+            const std::vector<int32_t> shifts = gpu::device_download(device, train.trunk_in_shifts, (size_t) layer_count);
+            for (int layer = 0; layer < layer_count; ++layer) {
+                const size_t width = layer == 0 ? shape.concat_width : shape.sizes.hidden_width;
+                const std::vector<uint8_t> codes = gpu::device_download(device, train.trunk_in_codes[layer], rows * width);
+                std::vector<uint16_t> values(codes.size());
+                for (size_t index = 0; index < codes.size(); ++index) {
+                    values[index] =
+                        f32_to_bf16_bits(std::ldexp(reference::fp8_code_value(codes[index], SPC_FP8_E4M3), shifts[layer]));
+                }
+                passes.trunk_in_code_values.push_back(std::move(values));
+            }
         }
     };
     if (shape.design.shared_network) {
@@ -430,6 +459,72 @@ TEST_CASE(fp8_emulation_of_the_shared_second_design_at_the_production_sizes) {
 TEST_CASE(fp8_emulation_of_the_second_design_with_two_networks) {
     check_emulation(golden::SMALL_DESIGN2_BF16_HEADS_PATH,
                     Bounds{.output_cosine = 0.98, .backbone_gradient_cosine = 0.75, .e5m2_gradient_cosine = 0.75});
+}
+
+// Native FP8 (Fp8Options::native, gpu_api.h "Native FP8"): the products that run on the FP8 tensor cores compute the
+// emulation's numbers. With "forward" that is the encoders' second-layer product of the forward pass, whose kernel
+// gives the emulation's bits (tests/gpu/test_fp8.cpp): both passes, every stored activation and every gradient are
+// the emulation's, bit for bit. With "all" the trunk is native too: its forward and input-gradient products give the
+// emulated bits (tests/gpu/test_fp8_native.cpp), so the outputs, the trunk's output and the codes of every layer's
+// input (whose bf16 copies stay unrounded) are the emulation's bit for bit; the weight gradients add their float32
+// sums in another order, so nearly all gradients are bit-identical and the rest one bf16 step apart. Shared or not;
+// the production-size file (gitignored) is used when it is there.
+TEST_CASE(native_fp8_gives_the_emulations_passes_bit_for_bit) {
+    std::vector<const char *> paths = {golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH, golden::SMALL_DESIGN2_BF16_HEADS_PATH};
+    if (std::FILE *file = std::fopen(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH, "rb")) {
+        std::fclose(file);
+        paths.push_back(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
+    }
+    for (const char *path : paths) {
+        Fixture fixture;
+        open_fixture(fixture, path);
+        const int rows = fixture.row_count;
+        for (Fp8Emulation mode : {Fp8Emulation::forward, Fp8Emulation::all}) {
+            const Passes emulated = run_passes(fixture, Fp8Options{.emulation = mode}, rows);
+            const Passes native = run_passes(fixture, Fp8Options{.emulation = mode, .native = true}, rows);
+            for (const SpcSlotEncoderWeights &encoder : fixture.policy.weights[(int) Network::actor].encoders) {
+                CHECK_EQ(encoder.fp8_normed, 2);
+            }
+            // native: the encoders store codes, except those whose weight gradient is a plain cuBLAS product of bf16
+            // values (one slot, always valid); the emulation stores bf16 values
+            for (size_t encoder_idx = 0; encoder_idx < fixture.policy.shape.encoders.size(); ++encoder_idx) {
+                const EncoderShape &encoder = fixture.policy.shape.encoders[encoder_idx];
+                const bool dense = encoder.obs.slot_count == 1 && encoder.obs.count_column < 0;
+                CHECK_EQ(native.normed_codes[encoder_idx], dense ? 0 : 1);
+                CHECK_EQ(emulated.normed_codes[encoder_idx], 0);
+            }
+            CHECK(native.logits == emulated.logits);
+            CHECK(native.values == emulated.values);
+            CHECK(native.inference_logits == emulated.inference_logits);
+            CHECK(native.inference_values == emulated.inference_values);
+            CHECK(native.normed == emulated.normed);
+            CHECK(native.encoder_w2 == emulated.encoder_w2);
+            CHECK(native.trunk_in.back() == emulated.trunk_in.back());  // the trunk's output, which the heads read
+            if (mode == Fp8Emulation::forward) {
+                CHECK(native.trunk_in_code_values.empty());
+                CHECK(native.trunk_in == emulated.trunk_in);
+                CHECK(native.grads == emulated.grads);
+                test::note(std::format("{}, forward: {} rows, native equal to emulated", path, rows));
+                continue;
+            }
+            REQUIRE(native.trunk_in_code_values.size() + 1 == emulated.trunk_in.size());
+            for (size_t layer = 0; layer + 1 < emulated.trunk_in.size(); ++layer) {
+                CHECK(native.trunk_in_code_values[layer] == emulated.trunk_in[layer]);
+                CHECK(native.trunk_in[layer] != emulated.trunk_in[layer]);  // the bf16 copy stays unrounded
+            }
+            size_t equal = 0;
+            for (size_t index = 0; index < native.grads.size(); ++index) equal += native.grads[index] == emulated.grads[index];
+            const Closeness grads = closeness(native.grads, emulated.grads);
+            test::note(std::format("{}, all: {} rows, native trunk: gradients bit-identical {:.3f} %, cosine {:.9f}, largest "
+                                   "difference {:.2e} of the peak",
+                                   path, rows, 100.0 * (double) equal / (double) native.grads.size(), grads.cosine,
+                                   grads.relative_to_peak));
+            CHECK((double) equal >= 0.97 * (double) native.grads.size());
+            CHECK(grads.cosine >= 0.99999);
+            CHECK(grads.relative_to_peak <= 0.01);
+        }
+        gpu::device_close(fixture.device);
+    }
 }
 
 TEST_CASE(the_emulation_refuses_designs_it_is_not_implemented_for_only_when_switched_on) {

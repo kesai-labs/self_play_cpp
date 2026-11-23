@@ -362,6 +362,15 @@ TEST_CASE(add_bf16_is_the_rounded_float32_sum) {
             gpu::device_upload(device, b_device, b);
             SPC_CUDA(spc_add_bf16(device.stream, a_device, b_device, out, (int64_t) count));
             CHECK_ARRAY_EQ(gpu::device_download(device, out, count), expected);
+            // with the largest magnitude of the sums (bf16 bits, an infinity above every number): the same sums
+            uint32_t expected_amax = 0;
+            for (uint16_t value : expected) expected_amax = std::max<uint32_t>(expected_amax, value & 0x7FFFu);
+            uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "add.amax");
+            gpu::device_upload(device, amax, std::vector<uint32_t>{0u});
+            gpu::device_upload(device, out, std::vector<uint16_t>(count, 0));
+            SPC_CUDA(spc_add_bf16_with_amax(device.stream, a_device, b_device, out, (int64_t) count, amax));
+            CHECK_ARRAY_EQ(gpu::device_download(device, out, count), expected);
+            CHECK_EQ(gpu::device_download(device, amax, 1)[0], expected_amax);
             // in place: the sum over its first operand
             SPC_CUDA(spc_add_bf16(device.stream, a_device, b_device, a_device, (int64_t) count));
             CHECK_ARRAY_EQ(gpu::device_download(device, a_device, count), expected);

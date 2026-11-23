@@ -166,6 +166,104 @@ TEST_CASE(status_tells_project_run_and_history_apart) {
     CHECK_EQ(status->last_step.value_or(-1), 0);
 }
 
+TEST_CASE(report_status_adds_the_state_and_the_history_index) {
+    wandb_test::FakeWandb fake;
+    spc::WandbServer server = fake.client();
+    std::expected<spc::WandbRunReportStatus, spc::WandbError> status = spc::wandb_run_report_status(server, run_a);
+    REQUIRE(status.has_value());
+    CHECK(!status->status.project_exists);
+    CHECK_EQ(status->state, "");
+    CHECK(last_query(fake).starts_with("query RunReportStatus ($project: String, $entity: String, $name: String!) { "
+                                       "model(name: $project, entityName: $entity) { name bucket(name: $name, missingOk: true) {"));
+    CHECK(contains(last_query(fake), " state ") && contains(last_query(fake), " historyKeys "));
+    CHECK_EQ(spc::json_write(last_variables(fake)), "{\"project\":\"proj\",\"entity\":\"team\",\"name\":\"run_a\"}");
+
+    // a run without history: no index
+    REQUIRE(spc::wandb_upsert_run(server, run_a, {}).has_value());
+    status = spc::wandb_run_report_status(server, run_a);
+    REQUIRE(status.has_value());
+    CHECK(status->status.run_exists);
+    CHECK_EQ(status->state, "running");
+    CHECK(!status->keys_last_step.has_value());
+    CHECK(status->history_keys.empty());
+
+    // lines and the end of the run: everything of RunResumeStatus, and the state and index
+    spc::WandbStreamPost post;
+    post.history_lines = {"{\"x\":1.0,\"_step\":100,\"_runtime\":10.5}", "{\"y\":2.0,\"x\":3.0,\"_step\":1000022736896,\"_runtime\":21.25}"};
+    post.summary_line = "{\"x\":3.0,\"y\":2.0}";
+    REQUIRE(spc::wandb_stream_post(server, run_a, post).has_value());
+    spc::WandbStreamPost finished;
+    finished.exit_code = 0;
+    REQUIRE(spc::wandb_stream_post(server, run_a, finished).has_value());
+    for (bool as_text : {false, true}) {
+        fake.arrange([&](wandb_test::FakeWandb &server) { server.history_keys_as_text = as_text; });
+        status = spc::wandb_run_report_status(server, run_a);
+        if (!status) test::note(status.error().message);
+        REQUIRE(status.has_value());
+        CHECK_EQ(status->state, "finished");
+        CHECK_EQ(status->status.history_line_count, 2);
+        CHECK_EQ(status->status.last_step.value_or(-1), 1000022736896);
+        CHECK_EQ(status->status.last_runtime.value_or(-1.0), 21.25);
+        CHECK_EQ(spc::json_write(status->status.summary), "{\"x\":3.0,\"y\":2.0}");
+        CHECK_EQ(status->keys_last_step.value_or(-1), 1000022736896);
+        CHECK_EQ(status->history_keys, (std::vector<std::string>{"x", "y"}));
+    }
+    // the resume query of the uploader is unchanged
+    CHECK(spc::wandb_run_status(server, run_a).has_value());
+    CHECK(last_query(fake).starts_with("query RunResumeStatus"));
+    CHECK(!contains(last_query(fake), "historyKeys"));
+}
+
+TEST_CASE(report_status_answers_that_do_not_fit_are_unexpected) {
+    // a server whose answers to RunReportStatus have the wrong shapes; the answer is set by this thread and read by
+    // the server's, so it is guarded
+    std::mutex answer_mutex;
+    std::string answer;
+    auto set_answer = [&](std::string text) {
+        std::lock_guard<std::mutex> lock(answer_mutex);
+        answer = std::move(text);
+    };
+    wandb_test::StandInServer stand_in([&](const wandb_test::ReceivedRequest &) {
+        std::lock_guard<std::mutex> lock(answer_mutex);
+        return wandb_test::Reply{200, answer};
+    });
+    spc::WandbServer server;
+    server.base_url = stand_in.base_url();
+    server.api_key = "k";
+    server.timeout_seconds = 10;
+    auto with_bucket = [](std::string_view fields) {
+        return std::format("{{\"data\":{{\"model\":{{\"name\":\"proj\",\"bucket\":{{\"name\":\"run_a\",\"historyLineCount\":0{}}}}}}}}}", fields);
+    };
+    struct Case {
+        std::string fields;
+        std::string message;
+    };
+    for (const Case &item : std::vector<Case>{
+             {",\"state\":5", "RunReportStatus: state is not a string"},
+             {",\"historyKeys\":[1]", "RunReportStatus: historyKeys is not a JSON object"},
+             {",\"historyKeys\":\"{nope\"", "RunReportStatus: historyKeys is text that is not JSON"},
+             {",\"historyKeys\":{\"lastStep\":\"7\"}", "RunReportStatus: historyKeys.lastStep is not a whole number"},
+             {",\"historyKeys\":{\"lastStep\":7.5}", "RunReportStatus: historyKeys.lastStep is not a whole number"},
+             {",\"historyKeys\":{\"keys\":[\"x\"]}", "RunReportStatus: historyKeys.keys is not a JSON object"},
+         }) {
+        set_answer(with_bucket(item.fields));
+        std::expected<spc::WandbRunReportStatus, spc::WandbError> status = spc::wandb_run_report_status(server, run_a);
+        REQUIRE(!status.has_value());
+        CHECK_EQ(kind_name(status.error().kind), "unexpected");
+        CHECK_EQ(status.error().message, item.message);
+    }
+    // what may be missing: the state, the index, its step (a run without history), lastStep written as 7.0
+    for (std::string_view fields : {"", ",\"state\":null,\"historyKeys\":null", ",\"historyKeys\":\"null\"", ",\"historyKeys\":{}",
+                                    ",\"historyKeys\":{\"lastStep\":7.0,\"keys\":{}}"}) {
+        set_answer(with_bucket(fields));
+        std::expected<spc::WandbRunReportStatus, spc::WandbError> status = spc::wandb_run_report_status(server, run_a);
+        if (!status) test::note(status.error().message);
+        CHECK(status.has_value());
+    }
+    set_answer(with_bucket(",\"historyKeys\":{\"lastStep\":7.0,\"keys\":{}}"));
+    CHECK_EQ(spc::wandb_run_report_status(server, run_a).value().keys_last_step.value_or(-1), 7);
+}
+
 TEST_CASE(upsert_creates_a_run_and_then_attaches_to_it) {
     wandb_test::FakeWandb fake;
     spc::WandbServer server = fake.client();

@@ -252,6 +252,36 @@ __global__ void accumulate_bf16_kernel(const uint16_t *in, float *out, int64_t n
 // out = bf16(a + b), the float32 sum of the two values rounded to nearest even: torch.add on two bf16 tensors, which
 // is how autograd adds the gradients of a bf16 tensor that two consumers read (the shared backbone's output under
 // the two heads). out may be a or b.
+// add_bf16_kernel's sums, and *amax_out raised to the largest magnitude of the stored sums as bf16 bits (the rule of
+// spc_fp8_cast_bf16's amax pass). Every thread reaches the warp's reduction.
+__global__ void add_bf16_amax_kernel(const uint16_t *a, const uint16_t *b, uint16_t *out, uint32_t *amax_out, int64_t n,
+                                     int stride) {
+    const int64_t first = ((int64_t) blockIdx.x * THREADS + threadIdx.x) * stride;
+    uint32_t largest = 0u;
+    if (first < n && stride == VEC && first + VEC <= n) {
+        const uint4 raw_a = *(const uint4 *) (a + first);
+        const uint4 raw_b = *(const uint4 *) (b + first);
+        const uint32_t words_a[4] = {raw_a.x, raw_a.y, raw_a.z, raw_a.w};
+        const uint32_t words_b[4] = {raw_b.x, raw_b.y, raw_b.z, raw_b.w};
+        uint32_t words[4];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            words[t] = pack_bf16x2(bf16_bits_to_f32(words_a[t] & 0xFFFFu) + bf16_bits_to_f32(words_b[t] & 0xFFFFu),
+                                   bf16_bits_to_f32(words_a[t] >> 16) + bf16_bits_to_f32(words_b[t] >> 16));
+            largest = max(largest, max(words[t] & 0x7FFFu, (words[t] >> 16) & 0x7FFFu));
+        }
+        *(uint4 *) (out + first) = make_uint4(words[0], words[1], words[2], words[3]);
+    } else {
+        for (int64_t i = first; i < n && i < first + stride; i++) {
+            const uint32_t sum = f32_to_bf16_bits(bf16_bits_to_f32(a[i]) + bf16_bits_to_f32(b[i]));
+            out[i] = (uint16_t) sum;
+            largest = max(largest, sum & 0x7FFFu);
+        }
+    }
+    largest = __reduce_max_sync(0xffffffffu, largest);
+    if ((threadIdx.x & 31) == 0 && largest != 0u) atomicMax(amax_out, largest);
+}
+
 __global__ void add_bf16_kernel(const uint16_t *a, const uint16_t *b, uint16_t *out, int64_t n, int stride) {
     int64_t first = ((int64_t) blockIdx.x * THREADS + threadIdx.x) * stride;
     if (first >= n) return;
@@ -581,6 +611,13 @@ int spc_accumulate_bf16(spc_stream_t stream, const uint16_t *in, float *out, int
 int spc_add_bf16(spc_stream_t stream, const uint16_t *a, const uint16_t *b, uint16_t *out, int64_t n) {
     SPC_LAUNCH_VECTOR(add_bf16_kernel, n, is_aligned16_host(a) && is_aligned16_host(b) && is_aligned16_host(out), a, b,
                       out);
+}
+
+int spc_add_bf16_with_amax(spc_stream_t stream, const uint16_t *a, const uint16_t *b, uint16_t *out, int64_t n,
+                           uint32_t *amax_out) {
+    if (amax_out == nullptr) return (int) cudaErrorInvalidValue;
+    SPC_LAUNCH_VECTOR(add_bf16_amax_kernel, n, is_aligned16_host(a) && is_aligned16_host(b) && is_aligned16_host(out),
+                      a, b, out, amax_out);
 }
 
 int64_t spc_column_sum_partial_rows(int64_t row_count) {

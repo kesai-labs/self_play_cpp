@@ -1,0 +1,54 @@
+{
+  "_checkpoint": {
+    "global_record": {},
+    "progress": [
+      1,
+      1
+    ],
+    "records": [
+      {
+        "index": 0,
+        "route_id": "RouteScenario_1",
+        "status": "Failed - Agent deviated from the route",
+        "infractions": {
+          "collisions_pedestrian": [
+            "Agent collided against object with type=walker.pedestrian.0001 and id=7 at (x=266.0, y=240.0, z=0.032)",
+            "Agent collided against object with type=walker.pedestrian.0001 and id=7 at (x=266.0, y=240.0, z=0.032)"
+          ],
+          "collisions_vehicle": [],
+          "collisions_layout": [
+            "Agent collided against object with type=static.prop & <name> \"quoted\" 'single' \u00fc\u2192 and a long tail xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx at (x=300.5, y=266.0, z=0.032)"
+          ],
+          "red_light": [
+            "Agent ran a red light 2001 at (x=1.0, y=2.0, z=0.0)",
+            "Agent ran a red light 2002 at (x=3.0, y=4.0, z=0.0)"
+          ],
+          "stop_infraction": [],
+          "outside_route_lanes": [
+            "Agent went outside its route lanes for about 32.123 meters (3.21% of the completed route)"
+          ],
+          "route_dev": [
+            "Agent deviated from the route at (x=302.0, y=270.0, z=0.032)"
+          ],
+          "vehicle_blocked": [],
+          "route_timeout": [],
+          "scenario_timeouts": null,
+          "min_speed_infractions": [],
+          "yield_emergency_vehicle_infractions": []
+        },
+        "scores": {
+          "score_route": 52.5,
+          "score_penalty": 0.0598,
+          "score_composed": 3.14159
+        },
+        "meta": {
+          "route_length": 1234.5,
+          "duration_game": 100.25,
+          "duration_system": 333.0
+        },
+        "num_infractions": 7
+      }
+    ]
+  },
+  "entry_status": "Finished"
+}

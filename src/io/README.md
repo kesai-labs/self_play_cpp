@@ -13,6 +13,7 @@ Error handling follows the repo rule: problems with external files come back as 
 | `safetensors.{hpp,cpp}` | Checkpoint container: `safetensors_write` (atomic) and `safetensors_read` (mmap + full validation), `safetensors_parse` (in-memory, owns its bytes), `tensor_entry_as_span<T>`. |
 | `tensorboard_writer.{hpp,cpp}` | Scalar event files for TensorBoard: TFRecord framing with hand-encoded `Event` and `Summary` protobufs. |
 | `jsonl_writer.{hpp,cpp}` | Appends one JSON object per log step to a `.jsonl` file and resumes by appending. The wandb uploader (`src/wandb/`) reads this file: one line becomes one history line of the run. |
+| `python_text.{hpp,cpp}` | Python's readings of text for files the reference's scripts write: `python_csv_rows` (csv.reader), `python_float` / `python_float_of` (float()), `python_json_parse` (json.loads, with NaN and Infinity). Used by `src/wandb/` (evaluation results) and `src/cosim/` (CARLA leaderboard records, telemetry). |
 
 Tools that go with the module (Python runs only in `tools/`, with the reference venv `/home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python`):
 
@@ -76,6 +77,7 @@ How Python loads a checkpoint:
 | `test_tensorboard_writer` | cpu | protobuf bytes, framing, files read back by the independent CRC-checking decoder in `io_test_util.hpp` |
 | `test_tensorboard_golden` | cpu, parity | our bytes equal the official tensorboard protobuf + RecordWriter output |
 | `test_jsonl_writer` | cpu | exact line format, append on reopen, partial-line recovery, every line parsed back |
+| `test_python_text` | cpu | csv.reader rows (quotes, line ends, empty lines), float() accepted and refused texts, json.loads with NaN and Infinity |
 
 Every test executable writes only to its own `build/<preset>/tests/io/<test>_output/`.
 

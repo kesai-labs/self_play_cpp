@@ -59,4 +59,24 @@ bool fp8_representable(float value, int format, int shift) {
     return std::isfinite(value) && fp8_round(value, format, shift) == value;
 }
 
+float fp8_code_value(uint8_t code, int format) {
+    const bool negative = (code & 0x80u) != 0;
+    const int exponent_bits = format == SPC_FP8_E4M3 ? 4 : 5;
+    const int mantissa_bits = format == SPC_FP8_E4M3 ? 3 : 2;
+    const int bias = format == SPC_FP8_E4M3 ? 7 : 15;
+    const int exponent = (code >> mantissa_bits) & ((1 << exponent_bits) - 1);
+    const int mantissa = code & ((1 << mantissa_bits) - 1);
+    double magnitude = 0.0;
+    if (format == SPC_FP8_E4M3 && exponent == 15 && mantissa == 7) {
+        magnitude = std::nan("");
+    } else if (format == SPC_FP8_E5M2 && exponent == 31) {
+        magnitude = mantissa == 0 ? INFINITY : std::nan("");
+    } else if (exponent == 0) {
+        magnitude = std::ldexp((double) mantissa, 1 - bias - mantissa_bits);  // subnormal: m * 2^(1 - bias - bits)
+    } else {
+        magnitude = std::ldexp(1.0 + std::ldexp((double) mantissa, -mantissa_bits), exponent - bias);
+    }
+    return (float) (negative ? -magnitude : magnitude);
+}
+
 }  // namespace spc::reference

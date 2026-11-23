@@ -23,18 +23,28 @@ int trainer_run(const TrainerConfig &config, Comm &comm);
 // Ask the running trainer to stop after the current epoch (safe to call from a signal handler).
 void trainer_request_stop();
 
+// The measured tensor-core peaks in FLOP/s (gpu/tensor_core_peak.hpp): bf16, the denominator of every product the
+// reference has, and FP8, the denominator of the products a run computes in FP8 (0 when it computes none).
+struct TensorCorePeaks {
+    double bf16 = 0.0;
+    double fp8 = 0.0;
+};
+
 // One rank's share of the MFU metrics of a log window (rl.py flop_window): the model's matmul FLOPs and the FLOPs
 // its GPU does at the measured tensor-core peak rate in the same time, for the whole window, the rollouts and the
 // updates. The logged percentages pool the ranks: 100 * sum of model / sum of peak (rl.py
-// pooled_flop_utilization_percent), so a rank that spends longer weighs more. All zero without a measured peak or
-// without new agent steps.
+// pooled_flop_utilization_percent), so a rank that spends longer weighs more. All zero without a measured bf16 peak
+// or without new agent steps.
+// FP8 products (PolicyFlops::forward_fp8, forward_and_backward_fp8) count against the FP8 peak: in the time the bf16
+// peak gives, an FP8 FLOP weighs peaks.bf16 / peaks.fp8 FLOPs, so model / peak stays one ratio, the MFU of the
+// precision mix. A run with FP8 products must have measured the FP8 peak (checked).
 struct FlopWindow {
     double model = 0.0, peak = 0.0;                  // MFU
     double rollout_model = 0.0, rollout_peak = 0.0;  // MFU_rollout
     double train_model = 0.0, train_peak = 0.0;      // MFU_train
 };
 FlopWindow trainer_flop_window(int64_t window_agent_steps, int64_t window_trained_transitions, const PolicyFlops &flops,
-                               double peak_flops_per_second, double window_seconds, double rollout_seconds,
+                               const TensorCorePeaks &peaks, double window_seconds, double rollout_seconds,
                                double update_seconds);
 
 // Workers per env batch: vec.batch_size, or the trainer's choice for "auto" (the rules and their measurements are

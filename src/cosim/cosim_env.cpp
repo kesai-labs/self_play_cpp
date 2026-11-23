@@ -1,0 +1,136 @@
+#include "cosim/cosim_env.hpp"
+
+#include "config/reflect.hpp"
+
+#include <format>
+#include <string_view>
+#include <utility>
+
+namespace spc {
+
+namespace {
+
+// arch.py CLEAN_EVAL_OVERRIDES: the benchmark's clean-eval profile, as YAML scalars
+constexpr std::pair<std::string_view, std::string_view> kCleanEvalOverrides[] = {
+    {"obs_dropout_lane", "0.0"},
+    {"obs_dropout_boundary", "0.0"},
+    {"partner_blindness_prob", "0.0"},
+    {"partner_blindness_prob_min", "0.0"},
+    {"partner_blindness_trigger_prob", "0.0"},
+    {"phantom_braking_prob", "0.0"},
+    {"phantom_braking_trigger_prob", "0.0"},
+    {"traffic_light_behavior", "stop"},
+    {"reward_randomization", "false"},
+    {"goal_speed", "3.0"},
+    {"goal_radius", "10.0"},
+    {"reward_collision", "3.0"},
+    {"reward_offroad", "3.0"},
+    {"reward_stop_line", "1.0"},
+    {"reward_goal", "1.0"},
+    {"reward_overspeed", "0.1"},
+    {"reward_comfort", "0.05"},
+    {"reward_velocity", "0.0025"},
+    {"reward_lane_align", "0.025"},
+    {"reward_lane_center", "0.0075"},
+    {"reward_timestep", "0.000025"},
+    {"reward_reverse", "0.005"},
+    {"spawn_lateral_offset_max_frac", "0.0"},
+    {"spawn_heading_max_deg", "0.0"},
+    {"pose_noise_xy_m", "0.0"},
+    {"pose_noise_yaw_deg", "0.0"},
+    {"speed_limit_random_prob", "0.0"},
+    {"stagger_first_episode", "false"},
+    {"scripted_pedestrian_ratio", "0.0"},
+};
+
+// arch.py COSIM_EVAL_OVERRIDES without cosim_eval_semantics (a constructor key, SimCosimSettings)
+constexpr std::pair<std::string_view, std::string_view> kCosimEvalOverrides[] = {
+    {"eval_perceived_size_margin_m", "0.2"},
+    {"eval_standstill_jerk_deadband_mps3", "1.5"},
+};
+
+// shadow_ego.py: Drive() defaults for checkpoints whose config predates the keys (read with Python's `or`)
+constexpr double kDefaultBaseMaxSpeedMps = 20.0;
+constexpr double kDefaultConditioningSpeedScale = 1.5;
+
+std::expected<void, std::string> apply(TrainerConfig &config, std::string_view key, std::string_view value) {
+    if (ConfigResult applied = config_apply_override(config, std::format("env.{}={}", key, value)); !applied) {
+        return std::unexpected(std::format("shadow env setting env.{}={}: {}", key, value, applied.error()));
+    }
+    return {};
+}
+
+}  // namespace
+
+std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
+                                                                const CosimCarlaSettings &settings) {
+    TrainerConfig config = run;
+    for (const auto &[key, value] : kCleanEvalOverrides) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    for (const auto &[key, value] : kCosimEvalOverrides) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+
+    // cosim_max_speed_mps: inside the trained C_vel range of the run
+    if (settings.max_speed_mps) {
+        const double base = run.env.base_max_speed_mps != 0.0 ? run.env.base_max_speed_mps : kDefaultBaseMaxSpeedMps;
+        const double scale =
+            run.env.conditioning_speed_scale != 0.0 ? run.env.conditioning_speed_scale : kDefaultConditioningSpeedScale;
+        const double low = base / scale, high = base * scale;
+        const double cap = *settings.max_speed_mps;
+        if (!(low <= cap && cap <= high)) {
+            return std::unexpected(std::format(
+                "COSIM_MAX_SPEED_MPS={} is outside the trained C_vel range [{:.1f}, {:.1f}] m/s (base_max_speed_mps={}, "
+                "conditioning_speed_scale={})",
+                cfg::format_scalar(cap), low, high, cfg::format_scalar(base), cfg::format_scalar(scale)));
+        }
+    }
+    if (settings.obs_slots_partners_n && *settings.obs_slots_partners_n < 1) {
+        return std::unexpected(
+            std::format("COSIM_OBS_SLOTS_PARTNERS_N must be >= 1, got '{}'", *settings.obs_slots_partners_n));
+    }
+
+    // ShadowEgo._load_policy_and_env's structural keys
+    const int agent_slots = run.env.max_agents_per_env;  // ShadowEgo.num_agents
+    const std::pair<std::string_view, std::string> structural[] = {
+        {"map_dir", cfg::format_scalar(settings.town_bin)},
+        {"num_maps", "1"},
+        {"num_agents", "1"},
+        {"min_agents_per_env", "1"},
+        {"goal_source", "external"},
+        {"dt", cfg::format_scalar(settings.tick_dt)},
+        {"scenario_length", std::to_string(kCosimMaxPolicySteps + kCosimScenarioLengthMarginSteps)},
+        {"resample_frequency", "0"},
+        {"termination_mode", "false"},
+        {"collision_behavior", "ignore"},
+        {"offroad_behavior", "ignore"},
+        {"traffic_light_behavior", "ignore"},
+        {"stop_sign_behavior", "ignore"},
+    };
+    for (const auto &[key, value] : structural) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    if (settings.max_speed_mps) {
+        if (auto applied = apply(config, "max_speed_mps", cfg::format_scalar(*settings.max_speed_mps)); !applied) {
+            return std::unexpected(applied.error());
+        }
+    }
+    if (settings.obs_slots_partners_n) {
+        if (auto applied = apply(config, "obs_slots_partners_n", std::to_string(*settings.obs_slots_partners_n));
+            !applied) {
+            return std::unexpected(applied.error());
+        }
+    }
+    CosimEnvSetup setup;
+    setup.env = config.env;
+    setup.cosim = SimCosimSettings{.partner_slots = agent_slots - 1, .eval_semantics = 1};
+    setup.agent_slots = agent_slots;
+    char error[SIM_ERROR_CAPACITY] = {};
+    if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
+        return std::unexpected(std::format("shadow env settings: {}", error));
+    }
+    return setup;
+}
+
+}  // namespace spc
