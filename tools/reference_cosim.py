@@ -11,7 +11,8 @@ temporary copy of eval/, which then runs as eval/ did before the removal:
     tools/export_nuplan_goldens.py          the nuPlan planner's goldens (tests/golden/nuplan), with
                                             NUPLAN_REFERENCE_FILES: the reference's planner in a nuPlan run
     tools/export_nuplan_page_goldens.py     the nuPlan pages' goldens (tests/golden/nuplan/pages_*), with
-                                            NUPLAN_PAGES_REFERENCE_FILES: the reference's scripts/eval/render_obs_html.py
+                                            NUPLAN_PAGES_REFERENCE_FILES: the reference's
+                                            scripts/eval/render_obs_html.py
 
     tree = materialize(reference_root, destination)      # destination/: opengigaflow, data_utils, scripts/eval
     server = write_server_wrapper(tree, python, path)     # an executable for COSIM_SERVER_BINARY
@@ -43,6 +44,10 @@ REFERENCE_FILES = (
     "opengigaflow/ocean/cosim/goals.py",
     "opengigaflow/ocean/cosim/light_timing.py",
     "opengigaflow/ocean/cosim/obs_replay.py",
+    # the packages and the framing of the server, which eval/ no longer holds since its agents moved to eval/cosim
+    "opengigaflow/ocean/cosim/carla/__init__.py",
+    "opengigaflow/ocean/cosim/carla/lb1/__init__.py",
+    "opengigaflow/ocean/cosim/carla/lb1/lb1_protocol.py",
 )
 # the reference's nuPlan planner, which eval/ replaced on 2026-11-24 (spc_nuplan_server behind a thin planner; eval/
 # holds the thin planner.py and the map half of nuplan_bridge.py): tools/export_nuplan_goldens.py runs it
@@ -53,6 +58,12 @@ NUPLAN_REFERENCE_FILES = (
     "opengigaflow/ocean/cosim/goals.py",
     "opengigaflow/ocean/cosim/light_timing.py",
     "opengigaflow/ocean/cosim/obs_replay.py",
+    # its package and Hydra configs (pkg://opengigaflow.ocean.cosim.nuplan.config), which moved to eval/cosim
+    "opengigaflow/ocean/cosim/nuplan/__init__.py",
+    "opengigaflow/ocean/cosim/nuplan/config/__init__.py",
+    "opengigaflow/ocean/cosim/nuplan/config/planner/opengigaflow_planner.yaml",
+    "opengigaflow/ocean/cosim/nuplan/config/simulation/closed_loop_nonreactive_agents_opengigaflow.yaml",
+    "opengigaflow/ocean/cosim/nuplan/config/simulation/closed_loop_reactive_agents_opengigaflow.yaml",
 )
 # the reference's nuPlan replay pages, which eval/ replaced on 2026-11-24 (eval/scripts/eval/nuplan_page_data.py, then
 # spc_cosim_pages --nuplan): tools/export_nuplan_page_goldens.py runs it
@@ -95,14 +106,15 @@ def materialize(reference_root, destination, files=REFERENCE_FILES):
     ignored = shutil.ignore_patterns("__pycache__", "*.pyc")
     for part in COPIED_PARTS:
         shutil.copytree(str(EVAL_ROOT / part), str(destination / part), ignore=ignored)
-    for path in files:
+    for path in files:  # their folders too: eval/ no longer holds carla/ and nuplan/ (moved to eval/cosim)
+        (destination / path).parent.mkdir(parents=True, exist_ok=True)
         (destination / path).write_bytes(reference_file(reference_root, path))
     return destination
 
 
 def write_server_wrapper(tree, python, path):
     """Writes an executable at path that runs tree's policy_server.py in python with tree first on its import path:
-    the agents' link (eval/.../carla/lb1/policy_server_link.py) starts it like spc_cosim_server when
+    the agents' link (eval/cosim/server_link.py) starts it like spc_cosim_server when
     COSIM_SERVER_BINARY names it (same arguments, the socket inherited through exec). Returns path."""
     path = Path(path)
     tree = Path(tree).resolve()

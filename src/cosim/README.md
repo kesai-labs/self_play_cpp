@@ -3,11 +3,11 @@
 The policy behind the CARLA longest6 evaluations (Leaderboard 1.0 and 2.0) without Python: the port of the reference's
 policy server and shadow env (PufferDrive at `sim/REFERENCE_COMMIT`: `opengigaflow/ocean/cosim/carla/shadow_ego.py`,
 `carla/lb1/policy_server.py`, `carla/lb1/lb1_protocol.py`, `carla/lb1/ground_truth.py`, `carla/controller.py`,
-`carla_bridge.py`, `goals.py`, `light_timing.py`, `arch.py`, `obs_replay.py`). The leaderboard agents stay Python,
-because the leaderboards import them and CARLA's API is Python: `eval/opengigaflow/ocean/cosim/carla/lb1/
-leaderboard_agent.py` (Leaderboard 1.0, CARLA 0.9.10.1, Python 3.7) and `carla/leaderboard_agent.py` (Leaderboard
-2.0, CARLA 0.9.15, Python 3.10) read CARLA and start one server per route through `carla/lb1/policy_server_link.py`;
-they import nothing of opengigaflow. nuPlan's planner: section "nuPlan" below. AlpaSim stays in Python (`eval/`). The reference's Python server and
+`carla_bridge.py`, `goals.py`, `light_timing.py`, `arch.py`, `obs_replay.py`). The leaderboard agent stays Python,
+because the leaderboards import it and CARLA's API is Python: `eval/cosim/carla_agent.py` (one file for Leaderboard
+1.0, CARLA 0.9.10.1, Python 3.7, and Leaderboard 2.0, CARLA 0.9.15, Python 3.10; `eval/cosim/README.md`) reads CARLA
+and starts one server per route through `eval/cosim/server_link.py`; it imports nothing of opengigaflow. nuPlan's
+planner: section "nuPlan" below. AlpaSim stays in Python (`eval/`). The reference's Python server and
 page renderer were removed from `eval/` on 2026-11-24; `tools/reference_cosim.py` puts them back from the reference
 checkout (git show at `eval/REFERENCE_COMMIT`, into a temporary copy of `eval/`) for the two tools that still run them:
 `tools/export_cosim_goldens.py` and `tools/replay_cosim_messages.py --python`.
@@ -38,7 +38,7 @@ shadow env once (the jerk integrator) and turns its acceleration and steering in
 | `nuplan_bicycle.{hpp,cpp}` | `nuplan_bicycle.py` | the commands for nuPlan's kinematic bicycle model (low-pass gains, speed floor, stop snap, centre-acceleration cap) and its response (the tracking guard) |
 | `nuplan_bridge.{hpp,cpp}` | `nuplan_bridge.py` (its numeric half) | nuPlan frame <-> city-bin frame, the bin's traffic elements and lane points, the origin's cache (`<bin>.origin.json`) and registration (stop-line vote, translation ICP), light connectors onto stop lines, partner rows (VRU pad, nearest slots), light states |
 | `nuplan_planner.{hpp,cpp}` | `nuplan/planner.py` `OpenGigaFlowPlanner` (`_build`, `_sync`, `compute_planner_trajectory`, `_bicycle_action_trajectory`, ...), `arch.py` `_resolve_arch` via `cosim_env.hpp` `cosim_nuplan_env_setup` | one scenario: the shadow env on the city bin (C_acc from nuPlan's comfort bound), the route goals, per planning call the ego, partners, lights and goal window into the shadow env, the policy, the start-up jerk cap, one step, the bicycle commands; the replay with the logged ego as ghost |
-| `nuplan_server.{hpp,cpp}`, `../app/nuplan_server_main.cpp` | not in the reference (its planner ran in nuPlan's process) | `spc_nuplan_server --checkpoint <model> --socket-fd <fd> --scenario-tag <token>`, `--check-settings <json>`: the protocol of `eval/opengigaflow/ocean/cosim/nuplan/messages.py`, error answers, an idle timeout |
+| `nuplan_server.{hpp,cpp}`, `../app/nuplan_server_main.cpp` | not in the reference (its planner ran in nuPlan's process) | `spc_nuplan_server --checkpoint <model> --socket-fd <fd> --scenario-tag <token>`, `--check-settings <json>`: the protocol of `eval/cosim/nuplan_planner.py`, error answers, an idle timeout |
 
 Below it: `sim/sim_api.h` "Co-simulation" (`sim_vec_env_create_cosim` and the `sim_cosim_*` setters, the simulator's
 own `drive.h` co-sim functions), `src/env/drive_worker.hpp` (drive.py's Drive object; the shadow env is one with the
@@ -56,18 +56,18 @@ is the run's `final_model.safetensors`, next to its `config.yaml` / `config_full
 `COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1), `COSIM_VRU_SIZE_PAD_M` (0.8),
 `COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_TOWN_BIN_DIR`
 (`eval/opengigaflow/resources/carla` of the repository it was built in), the outputs `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`,
-`COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`); `COSIM_DEVICE` must be `cpu` or unset. Leaderboard
-2.0's agent sends its CaRL-criteria flags with each tick (`"carla_flags"`), Leaderboard 1.0's its observations, from
+`COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`); `COSIM_DEVICE` must be `cpu` or unset. On Leaderboard
+2.0 the agent sends its CaRL-criteria flags with each tick (`"carla_flags"`), on Leaderboard 1.0 its observations, from
 which the server computes them (`cosim_server.hpp`).
 
-`COSIM_RECORD_DIR=<dir>` makes the agents record every message and reply of a route;
+`COSIM_RECORD_DIR=<dir>` makes the agent record every message and reply of a route;
 `tools/replay_cosim_messages.py` replays a recording into `spc_cosim_server` or, with `--python`, into the reference's
 server (put back from the reference checkout) and compares the pedals.
 
 The jobs also render the replay pages with `spc_cosim_pages` (`OBS_HTML`, `SPC_COSIM_PAGES`), so a CARLA job imports
 nothing of opengigaflow unless `REPORT=1` asks for the HTML report.
 
-## What holds (tests in `tests/cosim/`, `eval/tests/spc/test_cosim_client.py`)
+## What holds (tests in `tests/cosim/`, `eval/tests/cosim/`)
 
 The goldens (`tests/golden/cosim/`, `tools/export_cosim_goldens.py`, which runs the reference's files from the reference
 checkout) are the reference's own server on a synthetic Leaderboard 1.0 route through a Town01 junction (300 ticks; a CARLA frame shifted against the stored town offset; all
@@ -85,8 +85,11 @@ gets hit), with two small runs (the reference design; the second design with bf1
 - **The network is the reference's up to float32 rounding:** against PyTorch's CPU outputs, logits within 1.6e-6, the
   action, value, entropy and probabilities within 2e-5 relative, pool winners equal (`test_cosim_policy`). With the
   network in place, the pedals over the golden route are the reference's within 1e-7, in process and through the
-  agents' link into the real `spc_cosim_server` (`the_network_drives_the_golden_route_like_the_reference`,
-  `test_cosim_client.py`).
+  agent's link into the real `spc_cosim_server` (`the_network_drives_the_golden_route_like_the_reference`,
+  `eval/tests/cosim/test_server_link.py`).
+- **The agent** (`eval/tests/cosim/test_carla_agent.py`): on a stand-in CARLA world, driven the way each leaderboard
+  drives an agent, it sends the route and tick messages, returns the controls and changes the world exactly as the
+  two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`, `tools/export_carla_agent_goldens.py`).
 - The protocol over a socket, the settings and their refusals, numpy's .npz, Python's and numpy's arithmetic.
 - **The replay pages are the reference's files:** a synthetic run folder (`tests/golden/cosim/pages_input/`: route
   folders and tidied flat files, a crashed attempt, a route whose replay survives only in its page, an older page, a
@@ -104,11 +107,11 @@ gets hit), with two small runs (the reference design; the second design with bf1
 
 ## nuPlan
 
-nuplan-devkit imports the planner class (`eval/opengigaflow/ocean/cosim/nuplan/planner.py`, Hydra target
-`opengigaflow.ocean.cosim.nuplan.planner.OpenGigaFlowPlanner`) and calls it with its own Python objects, so the class
-stays Python, thin: it checks its settings once per process (`spc_nuplan_server --check-settings`), and in a
-scenario's first planning call starts one `spc_nuplan_server` (`NUPLAN_SERVER_BINARY`, through the CARLA agents'
-link) and sends what nuPlan's map says (`messages.py`: CaRL's route correction, the route's lanes, the roadblock goals,
+nuplan-devkit imports the planner class (`eval/cosim/nuplan_planner.py`, Hydra target
+`nuplan_planner.OpenGigaFlowPlanner` with `eval/cosim` on `PYTHONPATH`) and calls it with its own Python objects, so the
+class stays Python, thin: it checks its settings once per process (`spc_nuplan_server --check-settings`), and in a
+scenario's first planning call starts one `spc_nuplan_server` (`NUPLAN_SERVER_BINARY`, through
+`eval/cosim/server_link.py`) and sends what nuPlan's map says (CaRL's route correction, the route's lanes, the roadblock goals,
 the signalised connectors near the ego, the logged ego for the replay; the city's GPKG landmarks when the city bin's
 origin is not cached); every call it sends the ego, the tracked objects (static clutter marked when its box lies on a
 lane) and the light statuses, and turns the reply into CaRL's `ActionTrajectory`. Every failure ends the server at
@@ -120,8 +123,7 @@ No simulator binding is built for nuPlan any more. `NUPLAN_RECORD_DIR=<dir>` rec
 scenario. A server holds one city bin: Las Vegas (87 MB) peaks at 646 MB per server, 223 MB of which is the program
 and its shared libraries.
 
-What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `eval/tests/spc/test_nuplan_messages.py`,
-`test_nuplan_planner_link.py`):
+What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `eval/tests/cosim/test_nuplan_planner.py`):
 - **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` ran the reference's
   planner (put back from the reference checkout) in nuPlan's `run_simulation.py` on three Pittsburgh scenarios of
   nuPlan's mini split (`tests/golden/nuplan/`, with the whole city bin) and recorded the thin planner's messages next

@@ -1,9 +1,9 @@
-// The nuPlan planner's shadow env and policy: the port of PufferDrive eval/opengigaflow/ocean/cosim/nuplan/planner.py
+// The nuPlan planner's shadow env and policy: the port of PufferDrive opengigaflow/ocean/cosim/nuplan/planner.py
 // (OpenGigaFlowPlanner: _build, _sync, compute_planner_trajectory, _bicycle_action_trajectory,
 // _check_bicycle_response, _advance_partner_stopped_s, _write_obs_replay_at_scenario_end) behind spc_nuplan_server
 // (nuplan_server.hpp).
 //
-// nuPlan runs the planner in its own Python process (eval/opengigaflow/ocean/cosim/nuplan/planner.py, a thin class):
+// nuPlan runs the planner in its own Python process (eval/cosim/nuplan_planner.py, a thin class):
 // it reads nuPlan's map and objects and sends what they say; this side holds the shadow env (the simulator in co-sim
 // mode on the scenario's city bin: one policy agent, every other agent slot a partner nuPlan moves, the lights, the
 // route goals), the run's network on the CPU and the commands for nuPlan's kinematic bicycle model.

@@ -43,7 +43,9 @@ SMOKE_MATH_PINNING = (
 )
 PEDAL_TOLERANCE = 1e-6  # the float32 rounding of another instruction set (module docstring); a wrong server is far off
 SERVER_MODULES = [
-    path[: -len(".py")].replace("/", ".") for path in reference_cosim.REFERENCE_FILES if path.startswith("opengigaflow/")
+    path[: -len(".py")].replace("/", ".")
+    for path in reference_cosim.REFERENCE_FILES
+    if path.startswith("opengigaflow/") and not path.endswith("__init__.py")
 ]
 
 
@@ -68,7 +70,7 @@ def test_eval_holds_none_of_the_files_put_back():
         fields = line.split()
         if len(fields) == 2 and fields[0] in INVENTORY_KINDS:
             listed[fields[1]] = fields[0]
-    assert len(SERVER_MODULES) == 8
+    assert len(SERVER_MODULES) == 9
     for path in (*reference_cosim.REFERENCE_FILES, *reference_cosim.NUPLAN_PAGES_REFERENCE_FILES):
         assert not (EVAL_ROOT / path).exists() and path not in listed, path
     # the reference's nuPlan planner: its files removed, or replaced by the thin planner's (adapted)
@@ -76,11 +78,19 @@ def test_eval_holds_none_of_the_files_put_back():
         assert listed.get(path) in (None, "adapted") and (EVAL_ROOT / path).exists() == (path in listed), path
 
 
+def findable(name):
+    """importlib.util.find_spec(name) finds it; a missing parent package (eval/ no longer holds carla/) finds nothing."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def test_the_removed_server_cannot_be_imported_here():
     """The reference's editable install would serve a module that this copy lacks from the reference checkout
     (test_eval_only_copy.py); none of the removed ones may be found."""
     for name in SERVER_MODULES:
-        assert importlib.util.find_spec(name) is None, name
+        assert not findable(name), name
 
 
 @needs_the_reference

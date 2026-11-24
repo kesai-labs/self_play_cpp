@@ -1,7 +1,7 @@
 // The nuPlan planner's server (spc_nuplan_server, src/app/nuplan_server_main.cpp): one process per scenario, started
-// by the Python planner (eval/opengigaflow/ocean/cosim/nuplan/planner.py) with a socket it inherits; lb1_protocol's
-// framing (cosim_server.hpp lb1_receive / lb1_send). The messages are messages.py's (the protocol is written out
-// there): config, setup, [registration], init, step ... step, finish; any failure answers {"type": "error",
+// by the Python planner (eval/cosim/nuplan_planner.py) with a socket it inherits; the framing of
+// eval/cosim/server_link.py (cosim_server.hpp lb1_receive / lb1_send). The messages are the planner's (the protocol is
+// written out there): config, setup, [registration], init, step ... step, finish; any failure answers {"type": "error",
 // "message"} and ends the server. Not in the reference, whose planner ran everything in nuPlan's process.
 #pragma once
 

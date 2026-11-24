@@ -17,8 +17,9 @@ Writes only into tests/golden/cosim/ of this repository:
                                  tests/golden/config/<design>/ with every width POLICY_WIDTH, final_model.safetensors
                                  with seeded random weights): the reference design, and the second design with bf16
                                  heads and one backbone for actor and critic (RMSNorm, ReLU trunk)
-    lb1_stream.jsonl             the messages carla/lb1/leaderboard_agent.py sends its policy server for a synthetic
-                                 route through a Town01 junction: init, TICK_COUNT ticks, finish (one JSON per line)
+    lb1_stream.jsonl             the messages the CARLA agent (eval/cosim/carla_agent.py) sends its policy server
+                                 for a synthetic route through a Town01 junction: init, TICK_COUNT ticks, finish (one
+                                 JSON per line)
     lb1_expected.txt             what the reference's server makes of them with run_reference (policy_server.serve):
                                  the route's set-up (calibration, light mapping, stop lines, goals), per tick the reply
                                  and the shadow env's state with the CRC32 of the observation row, the world log's meta

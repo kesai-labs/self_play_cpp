@@ -11,7 +11,7 @@
 #SBATCH --open-mode=append               # a requeued job keeps the log of the instance it resumes
 ##SBATCH --partition <partition>         # site-specific options: uncomment and set, or pass them to sbatch
 # CARLA longest6 v1 eval of an OpenGigaFlow checkpoint through carla_garage's unmodified Leaderboard 1.0 (CARLA 0.9.10)
-# and opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py: the evaluator runs in the `garage` env (Python 3.7), the
+# and cosim/carla_agent.py (COSIM_LEADERBOARD=1): the evaluator runs in the `garage` env (Python 3.7), the
 # agent starts a policy server per route: this repository's spc_cosim_server (not in the reference, whose
 # lb1/policy_server.py was removed here on 2026-11-24). WORKERS workers pull the route runs (routes x SEEDS) from
 # one queue, longest first; results.csv from garage's tools/result_parser.py, the replay gallery in $OUT/obs_html, then
@@ -139,7 +139,7 @@ case "${COSIM_TOWN_BIN_DIR:-}" in "") unset COSIM_TOWN_BIN_DIR ;; /*) ;; *) COSI
 for setting_name in "${!COSIM_@}"; do export "$setting_name"; done
 EVALUATOR=$GARAGE_WORK_DIR/leaderboard/leaderboard/leaderboard_evaluator_local.py
 CARLA_EGG=$CARLA_ROOT/PythonAPI/carla/dist/carla-0.9.10-py3.7-linux-x86_64.egg
-AGENT=$PD/opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py
+AGENT=$PD/cosim/carla_agent.py  # not in the reference: both leaderboards' agent (cosim/README.md)
 for path in "$CKPT" "$GARAGE_PY" "$SERVER_PY" "$CARLA_ROOT/CarlaUE4.sh" "$CARLA_EGG" "$EVALUATOR" "$ROUTE_DIR" "$ROUTES_XML" \
             "$SCENARIO_FILE" "$AGENT" "$GARAGE_WORK_DIR/tools/result_parser.py"; do
     [ -e "$path" ] || { echo "missing $path (the settings are listed at the top of scripts/slurm/eval_longest6_v1.sh)"; exit 1; }
@@ -214,6 +214,7 @@ export PYTHONPATH="$CARLA_ROOT/PythonAPI/carla:$CARLA_EGG:$GARAGE_WORK_DIR/scena
 export SCENARIO_RUNNER_ROOT=$GARAGE_WORK_DIR/scenario_runner
 export LEADERBOARD_ROOT=$GARAGE_WORK_DIR/leaderboard
 export BENCHMARK=longest6 DATAGEN=0
+export COSIM_LEADERBOARD=1  # the agent's Leaderboard 1.0 part
 cd "$PD" || exit 1
 OMP_THREADS=${OMP_NUM_THREADS:-$([ "$WORKERS" -ge 16 ] && echo 2 || echo 4)}
 export OMP_NUM_THREADS=$OMP_THREADS MKL_NUM_THREADS=$OMP_THREADS OPENBLAS_NUM_THREADS=$OMP_THREADS NUMEXPR_NUM_THREADS=$OMP_THREADS

@@ -1,7 +1,7 @@
 // CARLA's frame and the bin frame, and CARLA's lights and stop signs on the bin: the port of the numeric part of
-// PufferDrive opengigaflow/ocean/cosim/carla_bridge.py (the CARLA readouts themselves stay in the leaderboard agents,
-// which run in CARLA's Python). Every function computes what the reference computes, in its precision: Python and
-// numpy float64 where it uses them, float32 where it stores into float32 arrays.
+// PufferDrive opengigaflow/ocean/cosim/carla_bridge.py (the CARLA readouts themselves stay in the leaderboard agent,
+// eval/cosim/carla_agent.py, which runs in CARLA's Python). Every function computes what the reference computes, in its
+// precision: Python and numpy float64 where it uses them, float32 where it stores into float32 arrays.
 //
 // The bin frame is CARLA's with y mirrored and translated per town: bin_x = carla_x + tx, bin_y = -carla_y + ty,
 // bin_z = carla_z + tz. TOWN_OFFSETS gives tx, ty; calibrate_town_offset refines them against CARLA's lanes.

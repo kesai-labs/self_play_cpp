@@ -3,8 +3,8 @@
 //   spc_nuplan_server --checkpoint <run>/final_model.safetensors --socket-fd <fd> --scenario-tag <scenario token>
 //   spc_nuplan_server --check-settings '<the planner's settings as JSON>'
 //
-// The planner (eval/opengigaflow/ocean/cosim/nuplan/planner.py) starts it with a socket it inherits and sends the
-// scenario's messages (messages.py). --check-settings checks the planner's settings with the reference planner's
+// The planner (eval/cosim/nuplan_planner.py) starts it with a socket it inherits and sends the scenario's messages
+// (the protocol is written out there). --check-settings checks the planner's settings with the reference planner's
 // messages (the planner runs it once per process when it is built, before any scenario). Exit code 0 when the
 // scenario finished or the planner closed the connection, 1 on any error (the message on stderr, and to the planner).
 #include "cosim/nuplan_server.hpp"

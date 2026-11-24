@@ -3,6 +3,10 @@
 //
 //   fp8_cublas_bench [rows ...]      default 393216 (the update minibatch) and 16384 (a rollout batch)
 //   SPC_BENCH_CALLS=n                n timed calls per line and no warm-up (default 20 after 3); 1 for profiling
+//   SPC_BENCH_ONLY=forward,input,weight   only these products (default all three)
+//   SPC_BENCH_SPLITS=n               the weight gradient's splits (default spc_fp8_weight_gradient_splits)
+//   SPC_BENCH_DUMP=dir               writes our weight and bias gradients to dir/weight_gradient_<in>_<out>_<rows>.bin
+//                                    (bf16 bytes, weight then bias): `cmp` two kernel versions' files for equal bits
 //
 // Profiling on the dev PC (GPU counters are open to users there): toolchain/nsight-compute-2025.3.1.4/ncu.
 //
@@ -31,7 +35,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <format>
 #include <initializer_list>
 #include <print>
 #include <string>
@@ -108,6 +114,27 @@ float bf16_value(uint16_t bits) { return std::bit_cast<float>(static_cast<uint32
 int timed_calls() {
     const char *text = std::getenv("SPC_BENCH_CALLS");
     return text != nullptr ? std::max(1, std::atoi(text)) : TIMED_CALLS;
+}
+
+// SPC_BENCH_ONLY: a comma-separated list of the products to time ("forward", "input", "weight"); unset: all
+bool product_selected(const char *product) {
+    const char *text = std::getenv("SPC_BENCH_ONLY");
+    if (text == nullptr) return true;
+    const std::string list = std::string(",") + text + ",";
+    return list.find(std::string(",") + product + ",") != std::string::npos;
+}
+
+// SPC_BENCH_DUMP=dir: writes `bytes` to dir/name (nothing when unset)
+void dump_bytes(const std::string &name, const std::vector<uint8_t> &bytes) {
+    const char *dir = std::getenv("SPC_BENCH_DUMP");
+    if (dir == nullptr) return;
+    const std::string path = std::string(dir) + "/" + name;
+    std::FILE *file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr || std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size() || std::fclose(file) != 0) {
+        std::println(stderr, "cannot write {}", path);
+        std::exit(1);
+    }
+    std::println("  dumped {} ({} bytes)", path, bytes.size());
 }
 
 // Mean milliseconds of one call of `launch` (after WARMUP_CALLS), and prints the line.
@@ -321,125 +348,142 @@ void bench_layer(cudaStream_t stream, cublasLtHandle_t handle, void *workspace, 
     auto *amax_lt = static_cast<float *>(device_bytes(4));
     auto *codes_shift = static_cast<int32_t *>(device_bytes(8));
     auto *cast_shift = static_cast<int32_t *>(device_bytes(4));
-    const int32_t splits = spc_fp8_weight_gradient_splits(sm_count, out_width, in_width, rows);
+    const char *splits_text = std::getenv("SPC_BENCH_SPLITS");
+    const int32_t splits = splits_text != nullptr ? std::max(1, std::atoi(splits_text))
+                                                  : spc_fp8_weight_gradient_splits(sm_count, out_width, in_width, rows);
     auto *gw_workspace = static_cast<float *>(
         device_bytes(static_cast<size_t>(spc_fp8_weight_gradient_workspace_floats(out_width, in_width, splits)) * 4));
 
+    const float *out_scale_inverse = nullptr, *gin_scale_inverse = nullptr;  // cuBLAS's FP8 outputs
+
     // ---- forward
-    time_calls(stream, "ours   forward: codes + mask + amax (hidden layers)", product_flops, [&] {
-        SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
-        SPC_CUDA(spc_fp8_linear_forward_relu_codes(stream, x, x_shift, w, w_shift, bias, in_width, out_width, rows,
-                                                   out_codes, codes_shift, out_mask, amax));
-    });
-    time_calls(stream, "ours   forward: bf16 + mask + amax (last layer)", product_flops, [&] {
-        SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
-        SPC_CUDA(spc_fp8_linear_forward_relu(stream, x, x_shift, w, w_shift, bias, in_width, out_width, rows, out_bf16,
-                                             out_mask, amax));
-    });
-    LtSpec forward{CUBLAS_OP_T, CUBLAS_OP_N, out_width, rows, in_width, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF,
-                   CUDA_R_16BF};
-    forward.a_scale = w_scale;
-    forward.b_scale = x_scale;
-    time_lt(stream, handle, workspace, "cuBLAS forward TN: bf16, no epilogue", product_flops, forward, w, x,
-            out_bf16_lt, out_bf16_lt);
-    LtSpec forward_relu = forward;
-    forward_relu.epilogue = CUBLASLT_EPILOGUE_RELU_AUX_BIAS;
-    forward_relu.bias = bias;
-    forward_relu.aux = out_mask_lt;
-    forward_relu.aux_ld = spc_relu_mask_row_bits(out_width);
-    if (time_lt(stream, handle, workspace, "cuBLAS forward TN: bf16 + bias + relu + mask", product_flops, forward_relu,
-                w, x, out_bf16_lt, out_bf16_lt) >= 0.0) {
-        check_bf16("forward bf16, cuBLAS against ours", out_bf16_lt, out_bf16, g_count);
-        check_mask("forward mask, cuBLAS against ours", out_mask_lt, out_mask, out_bf16, rows, out_width);
+    if (product_selected("forward")) {
+        time_calls(stream, "ours   forward: codes + mask + amax (hidden layers)", product_flops, [&] {
+            SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
+            SPC_CUDA(spc_fp8_linear_forward_relu_codes(stream, x, x_shift, w, w_shift, bias, in_width, out_width, rows,
+                                                       out_codes, codes_shift, out_mask, amax));
+        });
+        time_calls(stream, "ours   forward: bf16 + mask + amax (last layer)", product_flops, [&] {
+            SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
+            SPC_CUDA(spc_fp8_linear_forward_relu(stream, x, x_shift, w, w_shift, bias, in_width, out_width, rows,
+                                                 out_bf16, out_mask, amax));
+        });
+        LtSpec forward{CUBLAS_OP_T, CUBLAS_OP_N, out_width, rows, in_width, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF,
+                       CUDA_R_16BF};
+        forward.a_scale = w_scale;
+        forward.b_scale = x_scale;
+        time_lt(stream, handle, workspace, "cuBLAS forward TN: bf16, no epilogue", product_flops, forward, w, x,
+                out_bf16_lt, out_bf16_lt);
+        LtSpec forward_relu = forward;
+        forward_relu.epilogue = CUBLASLT_EPILOGUE_RELU_AUX_BIAS;
+        forward_relu.bias = bias;
+        forward_relu.aux = out_mask_lt;
+        forward_relu.aux_ld = spc_relu_mask_row_bits(out_width);
+        if (time_lt(stream, handle, workspace, "cuBLAS forward TN: bf16 + bias + relu + mask", product_flops,
+                    forward_relu, w, x, out_bf16_lt, out_bf16_lt) >= 0.0) {
+            check_bf16("forward bf16, cuBLAS against ours", out_bf16_lt, out_bf16, g_count);
+            check_mask("forward mask, cuBLAS against ours", out_mask_lt, out_mask, out_bf16, rows, out_width);
+        }
+        LtSpec forward_relu_amax = forward_relu;
+        forward_relu_amax.amax_d = amax_lt;
+        time_lt(stream, handle, workspace, "cuBLAS forward TN: bf16 + bias + relu + mask + amax", product_flops,
+                forward_relu_amax, w, x, out_bf16_lt, out_bf16_lt);
+        // FP8 out at the output's scale (the shift our codes kernel found): what replaces our codes kernel
+        const int32_t out_shift_value = download(codes_shift, 1)[0];
+        out_scale_inverse = upload(std::vector<float>{std::ldexp(1.0f, -out_shift_value)});
+        LtSpec forward_codes = forward_relu;
+        forward_codes.d_type = CUDA_R_8F_E4M3;
+        forward_codes.d_scale = out_scale_inverse;
+        forward_codes.amax_d = amax_lt;
+        time_lt(stream, handle, workspace, "cuBLAS forward TN: e4m3 + bias + relu + mask + amax", product_flops,
+                forward_codes, w, x, out_bf16_lt, out_codes_lt);
+        time_calls(stream, "pass   bf16 -> e4m3 codes, amax known (cuBLAS bf16 path)", 0.0, [&] {
+            SPC_CUDA(spc_fp8_cast_bf16_with_amax(stream, out_bf16, static_cast<int64_t>(g_count), SPC_FP8_E4M3, amax,
+                                                 out_codes_lt, cast_shift));
+        });
+        time_calls(stream, "pass   bf16 -> e4m3 codes with its amax pass", 0.0, [&] {
+            SPC_CUDA(spc_fp8_cast_bf16(stream, out_bf16, static_cast<int64_t>(g_count), SPC_FP8_E4M3, out_codes_lt,
+                                       cast_shift, amax));
+        });
     }
-    LtSpec forward_relu_amax = forward_relu;
-    forward_relu_amax.amax_d = amax_lt;
-    time_lt(stream, handle, workspace, "cuBLAS forward TN: bf16 + bias + relu + mask + amax", product_flops,
-            forward_relu_amax, w, x, out_bf16_lt, out_bf16_lt);
-    // FP8 out at the output's scale (the shift our codes kernel found): what replaces our codes kernel
-    const int32_t out_shift_value = download(codes_shift, 1)[0];
-    const float *out_scale_inverse = upload(std::vector<float>{std::ldexp(1.0f, -out_shift_value)});
-    LtSpec forward_codes = forward_relu;
-    forward_codes.d_type = CUDA_R_8F_E4M3;
-    forward_codes.d_scale = out_scale_inverse;
-    forward_codes.amax_d = amax_lt;
-    time_lt(stream, handle, workspace, "cuBLAS forward TN: e4m3 + bias + relu + mask + amax", product_flops,
-            forward_codes, w, x, out_bf16_lt, out_codes_lt);
-    time_calls(stream, "pass   bf16 -> e4m3 codes, amax known (cuBLAS bf16 path)", 0.0, [&] {
-        SPC_CUDA(spc_fp8_cast_bf16_with_amax(stream, out_bf16, static_cast<int64_t>(g_count), SPC_FP8_E4M3, amax,
-                                             out_codes_lt, cast_shift));
-    });
-    time_calls(stream, "pass   bf16 -> e4m3 codes with its amax pass", 0.0, [&] {
-        SPC_CUDA(spc_fp8_cast_bf16(stream, out_bf16, static_cast<int64_t>(g_count), SPC_FP8_E4M3, out_codes_lt,
-                                   cast_shift, amax));
-    });
 
     // ---- input gradient
-    time_calls(stream, "ours   input gradient: codes + mask + amax (inner layers)", product_flops, [&] {
-        SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
-        SPC_CUDA(spc_fp8_linear_backward_input_masked_codes(stream, g, g_shift, SPC_FP8_E5M2, w_transposed, w_shift,
-                                                            in_mask, in_width, out_width, rows, SPC_FP8_E5M2,
-                                                            gin_codes, codes_shift, amax));
-    });
-    time_calls(stream, "ours   input gradient: bf16 + mask + amax", product_flops, [&] {
-        SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
-        SPC_CUDA(spc_fp8_linear_backward_input_masked(stream, g, g_shift, SPC_FP8_E5M2, w_transposed, w_shift,
-                                                      in_mask, in_width, out_width, rows, gin_bf16, amax));
-    });
-    LtSpec input_gradient{CUBLAS_OP_N, CUBLAS_OP_N, in_width, rows, out_width, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2,
-                          CUDA_R_16BF, CUDA_R_16BF};
-    input_gradient.a_scale = w_scale;
-    input_gradient.b_scale = g_scale;
-    time_lt(stream, handle, workspace, "cuBLAS input gradient NN: bf16, no epilogue", product_flops, input_gradient, w,
-            g, gin_bf16_lt, gin_bf16_lt);
-    LtSpec input_gradient_masked = input_gradient;
-    input_gradient_masked.epilogue = CUBLASLT_EPILOGUE_DRELU;
-    input_gradient_masked.aux = in_mask;
-    input_gradient_masked.aux_ld = spc_relu_mask_row_bits(in_width);
-    if (time_lt(stream, handle, workspace, "cuBLAS input gradient NN: bf16 + mask", product_flops,
-                input_gradient_masked, w, g, gin_bf16_lt, gin_bf16_lt) >= 0.0) {
-        check_bf16("input gradient bf16, cuBLAS against ours", gin_bf16_lt, gin_bf16, x_count);
+    if (product_selected("input")) {
+        time_calls(stream, "ours   input gradient: codes + mask + amax (inner layers)", product_flops, [&] {
+            SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
+            SPC_CUDA(spc_fp8_linear_backward_input_masked_codes(stream, g, g_shift, SPC_FP8_E5M2, w_transposed, w_shift,
+                                                                in_mask, in_width, out_width, rows, SPC_FP8_E5M2,
+                                                                gin_codes, codes_shift, amax));
+        });
+        time_calls(stream, "ours   input gradient: bf16 + mask + amax", product_flops, [&] {
+            SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
+            SPC_CUDA(spc_fp8_linear_backward_input_masked(stream, g, g_shift, SPC_FP8_E5M2, w_transposed, w_shift,
+                                                          in_mask, in_width, out_width, rows, gin_bf16, amax));
+        });
+        LtSpec input_gradient{CUBLAS_OP_N, CUBLAS_OP_N, in_width, rows, out_width, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2,
+                              CUDA_R_16BF, CUDA_R_16BF};
+        input_gradient.a_scale = w_scale;
+        input_gradient.b_scale = g_scale;
+        time_lt(stream, handle, workspace, "cuBLAS input gradient NN: bf16, no epilogue", product_flops, input_gradient,
+                w, g, gin_bf16_lt, gin_bf16_lt);
+        LtSpec input_gradient_masked = input_gradient;
+        input_gradient_masked.epilogue = CUBLASLT_EPILOGUE_DRELU;
+        input_gradient_masked.aux = in_mask;
+        input_gradient_masked.aux_ld = spc_relu_mask_row_bits(in_width);
+        if (time_lt(stream, handle, workspace, "cuBLAS input gradient NN: bf16 + mask", product_flops,
+                    input_gradient_masked, w, g, gin_bf16_lt, gin_bf16_lt) >= 0.0) {
+            check_bf16("input gradient bf16, cuBLAS against ours", gin_bf16_lt, gin_bf16, x_count);
+        }
+        LtSpec input_gradient_masked_amax = input_gradient_masked;
+        input_gradient_masked_amax.amax_d = amax_lt;
+        time_lt(stream, handle, workspace, "cuBLAS input gradient NN: bf16 + mask + amax", product_flops,
+                input_gradient_masked_amax, w, g, gin_bf16_lt, gin_bf16_lt);
+        const int32_t gin_shift_value = download(codes_shift, 1)[0];
+        gin_scale_inverse = upload(std::vector<float>{std::ldexp(1.0f, -gin_shift_value)});
+        LtSpec input_gradient_codes = input_gradient_masked;
+        input_gradient_codes.d_type = CUDA_R_8F_E5M2;
+        input_gradient_codes.d_scale = gin_scale_inverse;
+        input_gradient_codes.amax_d = amax_lt;
+        time_lt(stream, handle, workspace, "cuBLAS input gradient NN: e5m2 + mask + amax", product_flops,
+                input_gradient_codes, w, g, gin_bf16_lt, gin_codes_lt);
+        time_calls(stream, "pass   bf16 -> e5m2 codes, amax known (cuBLAS bf16 path)", 0.0, [&] {
+            SPC_CUDA(spc_fp8_cast_bf16_with_amax(stream, gin_bf16, static_cast<int64_t>(x_count), SPC_FP8_E5M2, amax,
+                                                 gin_codes_lt, cast_shift));
+        });
     }
-    LtSpec input_gradient_masked_amax = input_gradient_masked;
-    input_gradient_masked_amax.amax_d = amax_lt;
-    time_lt(stream, handle, workspace, "cuBLAS input gradient NN: bf16 + mask + amax", product_flops,
-            input_gradient_masked_amax, w, g, gin_bf16_lt, gin_bf16_lt);
-    const int32_t gin_shift_value = download(codes_shift, 1)[0];
-    const float *gin_scale_inverse = upload(std::vector<float>{std::ldexp(1.0f, -gin_shift_value)});
-    LtSpec input_gradient_codes = input_gradient_masked;
-    input_gradient_codes.d_type = CUDA_R_8F_E5M2;
-    input_gradient_codes.d_scale = gin_scale_inverse;
-    input_gradient_codes.amax_d = amax_lt;
-    time_lt(stream, handle, workspace, "cuBLAS input gradient NN: e5m2 + mask + amax", product_flops,
-            input_gradient_codes, w, g, gin_bf16_lt, gin_codes_lt);
-    time_calls(stream, "pass   bf16 -> e5m2 codes, amax known (cuBLAS bf16 path)", 0.0, [&] {
-        SPC_CUDA(spc_fp8_cast_bf16_with_amax(stream, gin_bf16, static_cast<int64_t>(x_count), SPC_FP8_E5M2, amax,
-                                             gin_codes_lt, cast_shift));
-    });
 
     // ---- weight gradient
-    time_calls(stream, "ours   weight gradient + bias gradient (fixed order)", product_flops, [&] {
-        SPC_CUDA(spc_fp8_weight_gradient(stream, g, g_shift, SPC_FP8_E5M2, x, x_shift, in_width, out_width, rows,
-                                         splits, gw_workspace, gw, gb));
-    });
-    LtSpec weight_gradient{CUBLAS_OP_N, CUBLAS_OP_T, in_width, out_width, rows, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2,
-                           CUDA_R_16BF, CUDA_R_16BF};
-    weight_gradient.a_scale = x_scale;
-    weight_gradient.b_scale = g_scale;
-    time_lt(stream, handle, workspace, "cuBLAS weight gradient NT: bf16, any reduction", product_flops,
-            weight_gradient, x, g, gw_lt, gw_lt);
-    LtSpec weight_gradient_float32 = weight_gradient;
-    weight_gradient_float32.reduce_in_float32_only = true;
-    if (time_lt(stream, handle, workspace, "cuBLAS weight gradient NT: bf16, float32 split sums", product_flops,
-                weight_gradient_float32, x, g, gw_lt, gw_lt) >= 0.0) {
-        check_bf16("weight gradient, cuBLAS against ours", gw_lt, gw, w_count);
-    }
-    LtSpec weight_gradient_bias = weight_gradient_float32;
-    weight_gradient_bias.epilogue = CUBLASLT_EPILOGUE_BGRADB;
-    weight_gradient_bias.bias = gb_lt;
-    if (time_lt(stream, handle, workspace, "cuBLAS weight gradient NT: bf16 + bias gradient, float32 sums",
-                product_flops, weight_gradient_bias, x, g, gw_lt, gw_lt) >= 0.0) {
-        check_bf16("bias gradient, cuBLAS against ours", gb_lt, gb, static_cast<size_t>(out_width));
+    if (product_selected("weight")) {
+        time_calls(stream, "ours   weight gradient + bias gradient (fixed order)", product_flops, [&] {
+            SPC_CUDA(spc_fp8_weight_gradient(stream, g, g_shift, SPC_FP8_E5M2, x, x_shift, in_width, out_width, rows,
+                                             splits, gw_workspace, gw, gb));
+        });
+        const std::vector<uint16_t> gw_host = download(gw, w_count);
+        const std::vector<uint16_t> gb_host = download(gb, static_cast<size_t>(out_width));
+        std::vector<uint8_t> dumped(reinterpret_cast<const uint8_t *>(gw_host.data()),
+                                    reinterpret_cast<const uint8_t *>(gw_host.data() + gw_host.size()));
+        dumped.insert(dumped.end(), reinterpret_cast<const uint8_t *>(gb_host.data()),
+                      reinterpret_cast<const uint8_t *>(gb_host.data() + gb_host.size()));
+        dump_bytes(std::format("weight_gradient_{}_{}_{}.bin", in_width, out_width, rows), dumped);
+        LtSpec weight_gradient{CUBLAS_OP_N, CUBLAS_OP_T, in_width, out_width, rows, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2,
+                               CUDA_R_16BF, CUDA_R_16BF};
+        weight_gradient.a_scale = x_scale;
+        weight_gradient.b_scale = g_scale;
+        time_lt(stream, handle, workspace, "cuBLAS weight gradient NT: bf16, any reduction", product_flops,
+                weight_gradient, x, g, gw_lt, gw_lt);
+        LtSpec weight_gradient_float32 = weight_gradient;
+        weight_gradient_float32.reduce_in_float32_only = true;
+        if (time_lt(stream, handle, workspace, "cuBLAS weight gradient NT: bf16, float32 split sums", product_flops,
+                    weight_gradient_float32, x, g, gw_lt, gw_lt) >= 0.0) {
+            check_bf16("weight gradient, cuBLAS against ours", gw_lt, gw, w_count);
+        }
+        LtSpec weight_gradient_bias = weight_gradient_float32;
+        weight_gradient_bias.epilogue = CUBLASLT_EPILOGUE_BGRADB;
+        weight_gradient_bias.bias = gb_lt;
+        if (time_lt(stream, handle, workspace, "cuBLAS weight gradient NT: bf16 + bias gradient, float32 sums",
+                    product_flops, weight_gradient_bias, x, g, gw_lt, gw_lt) >= 0.0) {
+            check_bf16("bias gradient, cuBLAS against ours", gb_lt, gb, static_cast<size_t>(out_width));
+        }
     }
 
     SPC_CUDA(cudaStreamSynchronize(stream));

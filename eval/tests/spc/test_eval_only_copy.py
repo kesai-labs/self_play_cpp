@@ -26,24 +26,18 @@ from opengigaflow import rl
 EVAL_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = EVAL_ROOT.parent
 # every module an evaluation can load: rl.py's own imports, the co-simulations, and the lazy imports inside them
+# (the CARLA agent, the nuPlan planner and their link are not opengigaflow's since 2026-11-24: eval/cosim, which
+# imports nothing of it; tests/cosim)
 EVALUATION_MODULES = (
     "data_utils.mirror_map_bin",
     "opengigaflow.rl",
     "opengigaflow.viz",
     "opengigaflow.ocean.cuda_slot_encoder",
     "opengigaflow.ocean.cosim.mp4",
-    "opengigaflow.ocean.cosim.carla.lb1.lb1_protocol",
-    "opengigaflow.ocean.cosim.carla.lb1.policy_server_link",  # not in the reference: the agents' server link
-    "opengigaflow.ocean.cosim.nuplan_bridge",
-    "opengigaflow.ocean.cosim.nuplan.messages",  # not in the reference: what the planner sends spc_nuplan_server
 )
-# need a simulator package of their own environment (CARLA, nuPlan), so they cannot be imported here; the launchers
-# check where they come from (scripts/slurm/eval_*.sh)
-MODULES_OF_OTHER_ENVIRONMENTS = (
-    "opengigaflow.ocean.cosim.carla.leaderboard_agent",
-    "opengigaflow.ocean.cosim.carla.lb1.leaderboard_agent",
-    "opengigaflow.ocean.cosim.nuplan.planner",
-)
+# need a simulator package of their own environment, so they cannot be imported here; the launchers check where they
+# come from (scripts/slurm/eval_*.sh)
+MODULES_OF_OTHER_ENVIRONMENTS = ()
 
 
 # the top-level packages of the reference repository that this copy holds
@@ -124,7 +118,7 @@ def test_the_launchers_origin_check_passes_for_this_copy():
 
 def test_the_launchers_origin_check_imports_the_modules_it_is_given():
     """The nuPlan launcher names its planner, whose process needs no simulator binding: none is imported then."""
-    result = run_origin_check([EVAL_ROOT], ["opengigaflow.ocean.cosim.carla.lb1.policy_server_link"])
+    result = run_origin_check([EVAL_ROOT], ["opengigaflow.ocean.cosim.mp4"])
     assert result.returncode == 0, result.stdout + result.stderr
     assert "all from" in result.stdout and "(no simulator binding)" in result.stdout
     result = run_origin_check([EVAL_ROOT], ["opengigaflow.ocean.cosim.no_such_module"])

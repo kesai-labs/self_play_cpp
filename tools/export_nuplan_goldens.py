@@ -4,7 +4,7 @@ planner on real scenarios, run here by nuPlan's own run_simulation.py.
 The reference's planner (eval/opengigaflow/ocean/cosim/nuplan/planner.py at eval/REFERENCE_COMMIT, put back from the
 reference checkout by tools/reference_cosim.py: eval/ holds the thin planner now) drives the scenarios under a
 recording subclass. Every planning call the subclass computes the messages this repository's planner sends to
-spc_nuplan_server (eval/opengigaflow/ocean/cosim/nuplan/messages.py, the same map queries) and records next to them
+spc_nuplan_server (eval/cosim/nuplan_planner.py, the same map queries) and records next to them
 what the reference computed: the observation row its policy saw, the policy's outputs (the C++ test puts them in the
 network's place), the ActionTrajectory's acceleration, steering rate and raw action, the light states, the goal
 window; once: the frame origin, the light connectors' elements, the route goals; at the end the replay's bytes.
@@ -74,7 +74,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from opengigaflow.ocean.cosim.nuplan import messages
+import nuplan_planner as messages  # eval/cosim/nuplan_planner.py: this repository's messages
 from opengigaflow.ocean.cosim.nuplan.planner import ROADBLOCK_GOAL_MARGIN_M, OpenGigaFlowPlanner
 
 SERVER_KWARGS = messages.SERVER_SETTINGS
@@ -337,7 +337,9 @@ def main():
         env = dict(os.environ)
         env.update(
             PYTHONDONTWRITEBYTECODE="1",
-            PYTHONPATH=os.pathsep.join([str(tree), str(args.carl_root), str(args.nuplan_devkit)]),
+            PYTHONPATH=os.pathsep.join(
+                [str(tree), str(REPO_ROOT / "eval" / "cosim"), str(args.carl_root), str(args.nuplan_devkit)]
+            ),
             NUPLAN_DATA_ROOT=str(args.nuplan_data),
             NUPLAN_MAPS_ROOT=str(args.nuplan_maps),
             NUPLAN_EXP_ROOT=str(work / "exp"),

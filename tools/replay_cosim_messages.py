@@ -2,8 +2,8 @@
 recorded ones: the offline check of the C++ server (spc_cosim_server) against the reference's (policy_server.py) on
 routes that CARLA really drove.
 
-A leaderboard agent records a route with COSIM_RECORD_DIR=<dir> (eval/opengigaflow/ocean/cosim/carla/lb1/
-policy_server_link.py): <tag>.messages.jsonl (init, every tick, finish) and <tag>.replies.jsonl (config, ready, every
+The leaderboard agent records a route with COSIM_RECORD_DIR=<dir> (eval/cosim/server_link.py):
+<tag>.messages.jsonl (init, every tick, finish) and <tag>.replies.jsonl (config, ready, every
 control, done). Replay them with the same COSIM_* settings as the recorded run (its run_info.txt lists them):
 
     python tools/replay_cosim_messages.py <dir>/<tag>.messages.jsonl --checkpoint <run>/final_model.safetensors \\
@@ -31,10 +31,10 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT / "eval" / "opengigaflow" / "ocean" / "cosim" / "carla" / "lb1"))
+sys.path.insert(0, str(REPO_ROOT / "eval" / "cosim"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 import reference_cosim  # noqa: E402  (tools/reference_cosim.py: the reference's server from the reference checkout)
-from policy_server_link import PolicyServerLink  # noqa: E402
+from server_link import PolicyServerLink  # noqa: E402  (eval/cosim/server_link.py: the agent's link)
 
 
 def main():

@@ -10,7 +10,7 @@
 #SBATCH --error experiments/logs/eval_longest6_v2_%j.err
 ##SBATCH --partition <partition>         # site-specific options: uncomment and set, or pass them to sbatch
 # CARLA longest6 v2 eval of an OpenGigaFlow checkpoint through CaRL's unmodified original_leaderboard (Leaderboard 2.0,
-# CARLA 0.9.15) and opengigaflow/ocean/cosim/carla/leaderboard_agent.py, which starts a policy server per route (not in
+# CARLA 0.9.15) and cosim/carla_agent.py (COSIM_LEADERBOARD=2), which starts a policy server per route (not in
 # the reference, where the agent ran the policy inside the evaluator): this repository's spc_cosim_server (the
 # reference's ShadowEgo and lb1/policy_server.py were removed here on 2026-11-24).
 # WORKERS workers, one CARLA server + one evaluator per route run (routes x SEEDS, longest first), results.csv from
@@ -30,7 +30,7 @@
 #   PY                         python of CaRL's `carl` conda env (3.10); runs the evaluator, the job's helper steps and
 #                              the HTML report of REPORT=1 (which imports opengigaflow: the job builds the simulator
 #                              binding for it then)
-#   ROUTES                     route xml: CaRL's longest6.xml (SCENARIOS=0: opengigaflow/ocean/cosim/carla/routes/)
+#   ROUTES                     route xml: CaRL's longest6.xml (SCENARIOS=0: cosim/longest6_no_scenarios.xml)
 #   SCENARIOS (1)              0 = opengigaflow's scenario-free longest6
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; "0" = one pass, the default seed
 #   REPETITIONS (1)            leaderboard repetitions within a pass
@@ -74,7 +74,7 @@ SCENARIOS=${SCENARIOS:-1}
 if [ "$SCENARIOS" = "1" ]; then
     ROUTES=${ROUTES:-$CARL_WORK_DIR/custom_leaderboard/leaderboard/data/longest6.xml}
 else
-    ROUTES=${ROUTES:-$PD/opengigaflow/ocean/cosim/carla/routes/longest6_no_scenarios.xml}
+    ROUTES=${ROUTES:-$PD/cosim/longest6_no_scenarios.xml}
 fi
 REPETITIONS=${REPETITIONS:-1}
 SEEDS=${SEEDS:-0 1 2}   # traffic-manager seeds, one pass over the routes each (the CaRL / carla_garage protocol)
@@ -151,9 +151,10 @@ if [ "$REPORT" = "1" ]; then
     PATH="$(dirname "$PY"):$PATH" bash "$PD/scripts/slurm/build_ext_if_changed.sh" "$PD" || exit 1
 fi
 export COSIM_SERVER_BINARY=$SPC_COSIM_SERVER
+export COSIM_LEADERBOARD=2  # the agent's Leaderboard 2.0 part
 echo "policy server: $SPC_COSIM_SERVER"
 # the leaderboard loads the agent by its path; it imports nothing of opengigaflow
-"$PY" -c "import sys; sys.path.insert(0, '$PD/opengigaflow/ocean/cosim/carla'); import leaderboard_agent" \
+"$PY" -c "import sys; sys.path.insert(0, '$PD/cosim'); import carla_agent; print('agent:', carla_agent.get_entry_point())" \
     || { echo "ERROR: agent import failed (see traceback above)"; exit 1; }
 # the shadow env's eval settings of this run: the defaults unless set, validated against the checkpoint's run
 SHADOW_SETTINGS=$(env -u LD_LIBRARY_PATH "$SPC_COSIM_SERVER" --checkpoint "$CKPT" --print-settings) \
@@ -264,7 +265,7 @@ except Exception:
     fi
     $pin env CUDA_VISIBLE_DEVICES="$gpu" "${log_env[@]}" \
         "$PY" -u "$EVALUATOR" --routes "$ROUTES" --routes-subset "$route_id" --repetitions "$REPETITIONS" \
-        --agent "$PD/opengigaflow/ocean/cosim/carla/leaderboard_agent.py" --agent-config "$CKPT" \
+        --agent "$PD/cosim/carla_agent.py" --agent-config "$CKPT" \
         --checkpoint "$route_dir/result.json" --track MAP --port "$port" --traffic-manager-port "$tm_port" \
         --traffic-manager-seed "$seed" \
         > "$evaluator_log" 2>&1

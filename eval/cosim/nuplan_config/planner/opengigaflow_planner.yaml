@@ -1,5 +1,5 @@
 opengigaflow_planner:
-  _target_: opengigaflow.ocean.cosim.nuplan.planner.OpenGigaFlowPlanner
+  _target_: nuplan_planner.OpenGigaFlowPlanner # eval/cosim/nuplan_planner.py (eval/cosim on PYTHONPATH)
   _convert_: 'all'
 
   checkpoint_path: ???
@@ -29,6 +29,6 @@ opengigaflow_planner:
     # observed lane widths [m] clipped to the CARLA training range (nuPlan lanes reach 50 m); max 0 = off
     obs_lane_width_clip_min_m: 2.85
     obs_lane_width_clip_max_m: 4.4
-  obs_html_dir: null # per-scenario opengigaflow.viz observation replay
+  obs_html_dir: null # per-scenario observation replay (spc_nuplan_server writes it)
   obs_html_max_steps: 800
   obs_html_render: true  # false: save .replay.zlib only, render later (scripts/eval/nuplan_page_data.py, then spc_cosim_pages --nuplan)

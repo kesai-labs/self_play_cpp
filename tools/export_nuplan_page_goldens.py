@@ -3,7 +3,7 @@ tests/cosim/test_nuplan_pages.cpp): the reference's scripts/eval/render_obs_html
 
 eval/ no longer holds render_obs_html.py (spc_cosim_pages --nuplan replaced it on 2026-11-24): it runs here from a
 temporary copy of eval/ with the file put back from the reference checkout at eval/REFERENCE_COMMIT's commit
-(tools/reference_cosim.py). The group folder (build_group) is nuPlan's simulation tree as run_nuplan_planner.sh leaves
+(tools/reference_cosim.py). The group folder (build_group) is nuPlan's simulation tree as scripts/slurm/eval_nuplan.sh leaves
 it before the pages: the aggregator's table (with the real one's columns, empty cells where nuPlan leaves them
 empty), the metric files the script reads (the real files' columns), and obs_html/ with the planner's replays. Its
 scenarios: an at-fault collision the shadow env flagged, a collision it never flagged, comfort failures with and

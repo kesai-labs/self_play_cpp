@@ -1,7 +1,7 @@
 // The nuPlan planner's server side (src/cosim/nuplan_planner.hpp, nuplan_server.hpp) against the reference's planner
 // on real nuPlan scenarios (tests/golden/nuplan/, tools/export_nuplan_goldens.py): the reference's planner drove
 // Pittsburgh scenarios of nuPlan's mini split in nuPlan's run_simulation.py, and the export recorded the messages this
-// repository's planner sends (eval/opengigaflow/ocean/cosim/nuplan/messages.py) with what the reference computed.
+// repository's planner sends (eval/cosim/nuplan_planner.py) with what the reference computed.
 //
 //   - With the reference's policy outputs in the network's place, everything is the reference's bit for bit: every
 //     observation row the policy is given, the frame origin, the light connectors' elements, the route goals, the

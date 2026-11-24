@@ -1,7 +1,7 @@
 // nuPlan <-> city-bin frame and the planner's numeric readback of nuPlan: the port of the numeric half of PufferDrive
 // opengigaflow/ocean/cosim/nuplan_bridge.py. The other half queries nuPlan's map (route lanes, roadblock goals, the
 // light connectors near the ego, static objects on lanes, the logged ego) and stays Python in the planner
-// (eval/opengigaflow/ocean/cosim/nuplan/planner.py), which sends its results to spc_nuplan_server.
+// (eval/cosim/nuplan_planner.py), which sends its results to spc_nuplan_server.
 //
 // A city bin (nuplan__<map>.bin, whole-city, no agents) stores no frame origin: the bin frame is nuPlan's map frame
 // minus a translation, found once per city by registering the bin's stop lines and lane centrelines onto nuPlan's

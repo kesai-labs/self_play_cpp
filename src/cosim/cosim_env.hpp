@@ -44,7 +44,7 @@ struct CosimEnvSetup {
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
                                                                 const CosimCarlaSettings &settings);
 
-// nuPlan's planner (eval/opengigaflow/ocean/cosim/nuplan/planner.py, the reference's _resolve_arch): the ego's
+// nuPlan's planner (the reference's opengigaflow/ocean/cosim/nuplan/planner.py, _resolve_arch): the ego's
 // acceleration cap is nuPlan's comfort bound with a margin (nuPlan Savitzky-Golay-smooths the reported acceleration
 // and overshoots a hard cap by about 0.5 %); it becomes the shadow env's C_acc.
 inline constexpr double kNuplanComfortMaxLonAccelMps2 = 2.40;  // ego_lon_acceleration_statistics.yaml max_lon_accel
