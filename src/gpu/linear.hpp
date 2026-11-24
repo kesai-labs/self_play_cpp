@@ -21,8 +21,9 @@
 //     than cublasGemmEx (at 393,216 rows exact in 96 to 97 % of the sampled values against 39 to 49 %)
 //   - neither matrix product is for narrow layers: for a result of 12 or 1 columns (a bf16 head's output layer)
 //     the third takes 5.5 ms at 196,608 rows on an RTX 5090, and cublasGemmEx (0.09 ms) adds partial sums in bf16
-//     there (errors of up to fifteen bf16 steps on small entries). policy_backward uses the kernel
-//     spc_narrow_weight_gradient_bf16 (gpu_api.h) and a column sum for that layer.
+//     there (errors of up to fifteen bf16 steps on small entries). policy_backward runs that layer's whole
+//     backward pass in the kernel spc_head_output_backward_bf16 (gpu_api.h) instead, the masked input gradient
+//     too (DRELU below; tests/gpu/test_dense.cpp compares the two).
 //   - the forward product of a narrow layer (12 logits) is not exactly rounded for every batch size: between 32
 //     and 1,024 rows (RTX 5090; 7 rows and 2,048 and more are fine, 1 output is fine at every size) cuBLASLt
 //     picks an algorithm that leaves only 52 to 72 % of the outputs exactly rounded, with errors of up to tens of

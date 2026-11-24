@@ -49,18 +49,16 @@ typedef struct SpcObsBlock {
 } SpcObsBlock;
 
 // One encoder's input for a batch of rows, decoded once per batch by spc_slot_encoder_prepare_input into the
-// layouts the encoder kernels' first matrix product reads; the kernels of both networks then read the same
-// prepared input. There are two orders of the same bf16 values, because the forward kernel walks a block of 64
-// rows slot by slot and the backward kernel walks the (row, slot) pairs row by row, and each is fast only when
-// its tiles of 64 rows are contiguous memory:
-//   x_by_block  [ceil(row_count / 64)][slot_count][64][feature_pad]   forward kernel; rows past row_count are zero
-//   x_by_row    [row_count][slot_count][feature_pad]                  backward kernel; NULL when only the forward
-//                                                                     kernel runs (inference)
-// The columns from feature_count to feature_pad are zero. Both arrays are 16-byte aligned.
+// layout the encoder kernels' first matrix product reads; the kernels of both networks then read the same prepared
+// input. The forward kernel walks a block of 64 rows slot by slot, and reads its tiles as contiguous memory:
+//   x_by_block  [ceil(row_count / 64)][slot_count][64][feature_pad]   rows past row_count are zero
+// The backward kernels walk the (row, slot) pairs row by row and gather each pair's feature_pad values from there
+// (slot_input_pair in kernels/slot_encoder_common.cuh: 32 bytes each, whole sectors; a second copy in their order
+// cost the preparation a write of 1.2 GB per update of 393,216 rows, PLAN.md 2026-11-24). The columns from
+// feature_count to feature_pad are zero; the array is 16-byte aligned.
 #define SPC_SLOT_INPUT_BLOCK_ROWS 64
 typedef struct SpcSlotInput {
     const uint16_t *x_by_block;
-    const uint16_t *x_by_row;
     const int32_t *counts;   // [row_count] valid slots per row, in [0, slot_count]; NULL: every slot is valid
     int32_t slot_count;
     int32_t feature_count;
@@ -68,13 +66,20 @@ typedef struct SpcSlotInput {
 } SpcSlotInput;
 
 // Decodes the block of every batch row (from obs->rows_f32 when set, else from obs->rows): bf16(feature f of slot s)
-// with the traffic-control columns expanded to
-// one-hot features, in the two orders of SpcSlotInput (x_by_row_out may be NULL), and counts_out[b] = the row's
-// valid-slot count. counts_out is required exactly when obs->count_column >= 0. feature_pad is 16 or 32.
+// with the traffic-control columns expanded to one-hot features, in SpcSlotInput's layout, and counts_out[b] = the
+// row's valid-slot count. counts_out is required exactly when obs->count_column >= 0. feature_pad is 16 or 32.
 // x_by_block_out holds spc_slot_input_block_rows(row_count) * slot_count * feature_pad values.
 int spc_slot_encoder_prepare_input(spc_stream_t stream, const SpcObsBlock *obs, int32_t row_count,
-                                   int32_t feature_pad, uint16_t *x_by_block_out, uint16_t *x_by_row_out,
-                                   int32_t *counts_out);
+                                   int32_t feature_pad, uint16_t *x_by_block_out, int32_t *counts_out);
+// The same for `count` encoders (obs[e], feature_pad[e], x_by_block_out[e], counts_out[e]) of the same observation
+// rows (equal rows, rows_f32, row_index and row_stride in every obs[e]) in one pass: each row is read once, whole, in
+// 16-byte pieces (one pass per encoder reads its block of every row, value by value: 1.27 against 1.50 ms for the six
+// encoders of 393,216 rows on an RTX PRO 6000, job 7585). Bit for bit spc_slot_encoder_prepare_input's results. Rows
+// that are not whole 16-byte pieces at a 16-byte aligned address, or longer than 6 KiB, get one pass per encoder.
+#define SPC_PREPARE_MAX_ENCODERS 8
+int spc_slot_encoder_prepare_inputs(spc_stream_t stream, const SpcObsBlock *obs, int32_t count, int32_t row_count,
+                                    const int32_t *feature_pad, uint16_t *const *x_by_block_out,
+                                    int32_t *const *counts_out);
 // row_count rounded up to whole blocks of the forward kernel.
 static inline int64_t spc_slot_input_block_rows(int64_t row_count) {
     return (row_count + SPC_SLOT_INPUT_BLOCK_ROWS - 1) / SPC_SLOT_INPUT_BLOCK_ROWS * SPC_SLOT_INPUT_BLOCK_ROWS;
@@ -123,6 +128,10 @@ typedef struct SpcSlotEncoderWeights {
                                  // FP8 tensor cores ("Native FP8" at the end of this file) from w2_fp8_chunked;
                                  // the stored activations are those of 1 (or their codes, normed_codes) and the
                                  // backward kernels compute what they compute with 1.
+                                 // 3: per-block scaling ("Per-block scaling" at the end of this file): normed is
+                                 // rounded to e4m3 per block of 32 values of a row at the block's own scale (from its
+                                 // float32 values), and the product multiplies its codes by w2_fp8_chunked's with
+                                 // the block scales w2_mx_scales. Other numbers than 1 and 2.
     const uint8_t *w2_fp8_chunked;  // e4m3 codes in w2_chunked's layout, the weight at the scale 2^(*w2_fp8_shift)
                                     // (spc_fp8_cast_bf16 of w2_chunked); read with fp8_normed 2, else may be NULL
     const int32_t *w2_fp8_shift;    // i32 [1]
@@ -134,11 +143,26 @@ typedef struct SpcSlotEncoderWeights {
                            // of the backward calls) are e4m3 codes, one byte per value, whose value times
                            // 2^SPC_FP8_NORMED_SHIFT is the bf16 value fp8_normed 1 stores: half the bytes for the
                            // forward kernel to write and the W2 kernel to read, the same numbers. 0: bf16 values.
+                           // With fp8_normed 3: 2 = the codes [rows * slots][D] followed by their block scales
+                           // [rows * slots][spc_mx_scale_stride(D)] (by rows), 0 = the bf16 values those stand for.
                            // Must be 0 with fp8_normed 0 or 1.
+    // per-block scaling (fp8_normed 3, "Per-block scaling"): w2_fp8_chunked and w2t_fp8_chunked hold codes by blocks,
+    // w2 [out][in] quantized by rows (blocks of 32 inputs: one per chunk) and by columns (blocks of 32 outputs), with
+    // these scales: w2_mx_scales [D (out)][spc_mx_scale_stride(D)], w2t_mx_scales [D (in)][...]; else may be NULL
+    const uint8_t *w2_mx_scales;
+    const uint8_t *w2t_mx_scales;
+    int32_t kernel;  // SPC_ENCODER_KERNELS_FASTEST or SPC_ENCODER_KERNELS_FIRST (below)
 } SpcSlotEncoderWeights;
+// SpcSlotEncoderWeights::kernel: which kernels the encoder's calls run. SPC_ENCODER_KERNELS_FASTEST: the second kernels
+// where they exist, else the first. The second backward kernel (slot_encoder_native_backward.cu: width 256, RMSNorm, a
+// native FP8 gradient with one scale per tensor, 16 slots or more) sums the same weight-gradient values in another
+// order; the second forward kernel (slot_encoder_native_forward.cu: width 256, RMSNorm, native FP8, codes or nothing
+// stored) gives the first's results bit for bit. SPC_ENCODER_KERNELS_FIRST: always the first kernels (slot_encoder.cu),
+// for comparisons.
+enum { SPC_ENCODER_KERNELS_FASTEST = 0, SPC_ENCODER_KERNELS_FIRST = 1 };
 
 // pooled_out: bf16, row b at pooled_out + b * pooled_row_stride, D values (lets the caller write into a column
-//             range of the concatenated feature matrix; must be 4-byte aligned)
+//             range of the concatenated feature matrix; 16-byte aligned, pooled_row_stride a multiple of 8)
 // normed_out: [row_count * slot_count][D] post-ReLU activations for the backward pass (bf16, or e4m3 codes with
 //             weights->normed_codes), or NULL (inference)
 // argmax_out: uint8 [row_count][D] winning slot per pooled feature, or NULL; required exactly when normed_out is
@@ -154,11 +178,18 @@ int spc_slot_encoder_forward(spc_stream_t stream, const SpcSlotEncoderWeights *w
 // pooled_amax_out (or NULL): raised to the largest magnitude of the stored pooled values as bf16 bits (atomicMax,
 //             the rule of spc_fp8_cast_bf16: set it to 0 before; encoders that write one matrix share the word), for
 //             spc_fp8_cast_bf16_with_amax of that matrix. Both NULL: the call is spc_slot_encoder_forward.
+// pooled_codes (or NULL): the e4m3 codes of the stored pooled values too (native FP8 trunk: layer 0's input as codes
+//             with no cast pass), at a predicted scale: SpcPooledCodes below.
+typedef struct SpcPooledCodes {
+    uint8_t *codes;        // the encoder's first column of row 0, like pooled_out (8-byte aligned)
+    int64_t row_stride;    // codes per row, a multiple of 8
+    const int32_t *shift;  // [2]: shift[1] is the prediction (spc_fp8_resolve_codes_bf16 then checks it)
+} SpcPooledCodes;
 int spc_slot_encoder_forward_with_mask(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
                                        const SpcSlotInput *input, int32_t row_count, uint16_t *pooled_out,
                                        int64_t pooled_row_stride, void *normed_out, uint8_t *argmax_out,
                                        uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes,
-                                       uint32_t *pooled_amax_out);
+                                       uint32_t *pooled_amax_out, const SpcPooledCodes *pooled_codes);
 
 // Scratch memory of one backward call. Sizes come from spc_slot_encoder_backward_scratch_sizes for the largest
 // row_count the caller will use.
@@ -195,9 +226,13 @@ typedef struct SpcSlotEncoderGrads {
 // weights->w2t_fp8_chunked on the FP8 tensor cores; the results are those of the bf16 kernels on the rounded
 // tensor. A tensor that is not finite (amax >= 0x7F80) gives NaN codes (spc_fp8_cast_bf16's rule) and the bias
 // gradient sums its values unrounded, as the emulation does.
+// With block_scaling (fp8_normed 3, "Per-block scaling"): grad_pooled is already rounded by rows
+// (spc_mx_round_bf16_rows); the main kernel takes each block's scale from its values (exactly) and multiplies the codes
+// by w2t_fp8_chunked with w2t_mx_scales; the W2 kernel reads the values as they are; amax_bits is not read.
 typedef struct SpcSlotEncoderFp8Gradient {
     int32_t format;             // SPC_FP8_E4M3 or SPC_FP8_E5M2
     const uint32_t *amax_bits;  // u32 [1]: the tensor's largest magnitude as bf16 bits
+    int32_t block_scaling;      // 0 or 1
 } SpcSlotEncoderFp8Gradient;
 
 // grad_pooled: bf16, row b at grad_pooled + b * grad_row_stride, D values (16-byte aligned rows)
@@ -288,6 +323,13 @@ int spc_add_bf16(spc_stream_t stream, const uint16_t *a, const uint16_t *b, uint
 // rule of spc_fp8_cast_bf16's amax pass): for a native FP8 trunk, which casts that sum with it.
 int spc_add_bf16_with_amax(spc_stream_t stream, const uint16_t *a, const uint16_t *b, uint16_t *out, int64_t n,
                            uint32_t *amax_out);
+// The same sums written as FP8 codes of `format` instead of bf16 values: the codes spc_fp8_cast_bf16_with_amax would
+// write for them, at the scale of their largest magnitude (*amax_out, set it to 0 before), whose shift lands in
+// shift[0]. On entry shift[0] is the prediction of that shift (shift[1] is scratch): the codes are written at the
+// predicted scale, and a second launch writes them again only when the prediction was wrong
+// (spc_fp8_linear_forward_relu_codes's rule). For a native FP8 trunk, which reads the sum only as codes.
+int spc_add_bf16_to_codes(spc_stream_t stream, const uint16_t *a, const uint16_t *b, int64_t n, int32_t format,
+                          uint8_t *codes, int32_t *shift, uint32_t *amax_out);
 // out[c] += sum over rows of in[r][c], summed in f32 by a fixed tree (chunks of rows in row order, then the levels
 // of kernels/reduce.cuh), so the result is reproducible; the bf16 variant rounds the sum to bfloat16 first when
 // round_to_bf16 is set (a bias gradient under autocast).
@@ -307,6 +349,23 @@ int spc_column_sum_f32(spc_stream_t stream, const float *in, int64_t row_count, 
 int spc_narrow_weight_gradient_bf16(spc_stream_t stream, const uint16_t *in, const uint16_t *grad_out,
                                     int64_t row_count, int32_t in_width, int32_t out_width, float *partial_scratch,
                                     float *grad_weight);
+// The whole backward pass of a bf16 head's output layer (behind a ReLU, few outputs: 12 logits or 1 value) in one
+// pass over the rows, in place of a cast, spc_narrow_weight_gradient_bf16, a column sum, a ReLU mask pass and the
+// masked input-gradient product (each of those reads or writes all rows; this reads `in` once):
+//   g[r][o]         = bf16(grad_out[r][o])                                  (spc_f32_to_bf16's rounding)
+//   grad_weight[o][i] += bf16(sum over rows of g[r][o] * in[r][i])          (spc_narrow_weight_gradient_bf16's bits)
+//   grad_bias[o]    += bf16(sum over rows of g[r][o])                       (spc_column_sum_bf16's bits, rounded)
+//   grad_in[r][i]   = in[r][i] <= 0 ? +0 : bf16(sum over o of g[r][o] * weight[o][i])
+// in is the ReLU's output (bf16 [row_count][in_width]), so it is also the mask (a value that is not <= 0 passes,
+// spc_relu_mask_bf16's rule). grad_in's sum runs in float32 over o = 0, 1, ... from +0, one fused multiply-add per
+// term (each product of two bf16 values is exact): the bits of std::fma in that order. tests/gpu/test_dense.cpp
+// counts the values that differ from cuBLASLt's masked product of the same terms (RTX 5090, 2026-11-24: none of
+// 31 million). weight: bf16 [out_width][in_width]; grad_out: f32 [row_count][out_width];
+// grad_weight: f32 [out_width][in_width]; grad_bias: f32 [out_width]; grad_in: bf16 [row_count][in_width].
+// out_width <= 16. partial_scratch: f32 [spc_column_sum_partial_rows(row_count)][out_width * (in_width + 1)]
+int spc_head_output_backward_bf16(spc_stream_t stream, const uint16_t *in, const uint16_t *weight,
+                                  const float *grad_out, int64_t row_count, int32_t in_width, int32_t out_width,
+                                  float *partial_scratch, float *grad_weight, float *grad_bias, uint16_t *grad_in);
 // GELU backward of a row-major [row_count][column_count] layer fused with the bias gradient of the layer in front
 // of the GELU: grad_in as spc_gelu_backward_bf16 / spc_gelu_backward_from_f32 compute it, and in the same pass
 // column_sum_out[c] += bf16(sum over rows of grad_in[r][c]), the result of spc_column_sum_bf16(grad_in, ...,
@@ -328,6 +387,9 @@ int spc_refresh_slot_encoder_weights(spc_stream_t stream, const float *w1, const
                                      uint16_t *w2_chunked_out, float *b2_out);
 int spc_cast_linear_bf16(spc_stream_t stream, const float *weight, const float *bias, int64_t weight_count,
                          int32_t bias_count, uint16_t *weight_out, uint16_t *bias_out);
+// out[c][r] = bf16(in[r][c]) for a float32 [rows][columns] matrix (spc_cast_linear_bf16's rounding): a weight's bf16
+// copy for the products that read it transposed (spc_bf16_linear_backward_input_masked_sum).
+int spc_cast_bf16_transposed(spc_stream_t stream, const float *in, int32_t rows, int32_t columns, uint16_t *out);
 // Every float32 value as three bf16 values whose sum is the value exactly (for finite values of magnitude at
 // least 1e-31; a value that is not finite goes to the high piece): high = bf16(value), or the largest bf16 value
 // where that would round to infinity, middle = bf16(value - high), low = value - high - middle. A product with a
@@ -603,6 +665,12 @@ int spc_fp8_cast_bf16(spc_stream_t stream, const uint16_t *values, int64_t n, in
 // pass) is already known: from the kernel that wrote the tensor (spc_fp8_linear_*'s amax_out).
 int spc_fp8_cast_bf16_with_amax(spc_stream_t stream, const uint16_t *values, int64_t n, int32_t format,
                                 const uint32_t *amax_bits, uint8_t *codes, int32_t *shift);
+// The same for a tensor whose producers already wrote the codes at a predicted shift, shift[1] (SpcPooledCodes, the
+// encoders' outputs that are layer 0's input): writes the shift to shift[0] and casts only when it differs from the
+// prediction or the tensor is not finite (then all values, as above). The codes are spc_fp8_cast_bf16_with_amax's
+// either way. shift: i32 [2].
+int spc_fp8_resolve_codes_bf16(spc_stream_t stream, const uint16_t *values, int64_t n, int32_t format,
+                               const uint32_t *amax_bits, uint8_t *codes, int32_t *shift);
 // spc_fp8_round_bf16 in one pass, for a tensor whose largest magnitude (bf16 bits) is already known.
 int spc_fp8_round_bf16_with_amax(spc_stream_t stream, uint16_t *values, int64_t n, int32_t format,
                                  const uint32_t *amax_bits);
@@ -641,6 +709,46 @@ int spc_fp8_linear_backward_input_masked(spc_stream_t stream, const uint8_t *gra
                                          int32_t grad_out_format, const uint8_t *weight_transposed,
                                          const int32_t *weight_shift, const uint8_t *input_relu_mask, int32_t in_width,
                                          int32_t out_width, int32_t row_count, uint16_t *grad_in, uint32_t *amax_out);
+// spc_fp8_linear_backward_input_masked's product with bf16 operands, on the same tiles (mma m16n8k16, the summed
+// dimension in order): grad_in[r][i] = bit i of row r of input_relu_mask ? bf16(sum_o grad_out[r][o] *
+// weight_transposed[i][o]) : 0. grad_out: bf16 [row_count][out_width]; weight_transposed: bf16 [in_width][out_width];
+// amax_out (or NULL) as above. out_width: a multiple of 32; in_width: of 64.
+int spc_bf16_linear_backward_input_masked(spc_stream_t stream, const uint16_t *grad_out,
+                                          const uint16_t *weight_transposed, const uint8_t *input_relu_mask,
+                                          int32_t in_width, int32_t out_width, int32_t row_count, uint16_t *grad_in,
+                                          uint32_t *amax_out);
+// The gradient of a bf16 tensor that feeds two bf16 layers behind a ReLU (the shared network's trunk output, read by
+// both heads): the two masked input gradients above (a and b), each rounded to bf16, then added and rounded as
+// spc_add_bf16 adds them, in one kernel (each block computes its tile of a, stores it to first_scratch [row_count]
+// [in_width], computes b's and adds). Output either bf16 (grad_in; codes_out NULL; amax_out or NULL) or FP8 codes
+// (codes_out, codes_shift, amax_out, codes_format: the scale prediction of spc_fp8_linear_backward_input_masked_codes;
+// grad_in not written). out_width_a and out_width_b (each layer's outputs, summed over): multiples of 32.
+int spc_bf16_linear_backward_input_masked_sum(spc_stream_t stream, const uint16_t *grad_out_a,
+                                              const uint16_t *weight_transposed_a, int32_t out_width_a,
+                                              const uint16_t *grad_out_b, const uint16_t *weight_transposed_b,
+                                              int32_t out_width_b, const uint8_t *input_relu_mask, int32_t in_width,
+                                              int32_t row_count, uint16_t *first_scratch, uint16_t *grad_in,
+                                              int32_t codes_format, uint8_t *codes_out, int32_t *codes_shift,
+                                              uint32_t *amax_out);
+// The two products above with their output written as FP8 codes instead of bf16 values: for a native FP8 trunk, whose
+// hidden activations and inner gradients are only ever read as codes, this saves the bf16 store and the cast pass.
+// codes_out[r][o] is the code spc_fp8_cast_bf16_with_amax would write for the bf16 value the product computes (out or
+// grad_in above), at the scale of the output's largest magnitude; amax_out (required, set to 0 before) gets that
+// magnitude as above, and codes_shift[0] the scale's shift. On entry codes_shift[0] is the prediction of that shift (the
+// tensor's shift in the pass before; any value is correct): the product writes the codes at the predicted scale, and a
+// second launch returns at once when the prediction held, else computes the product again and writes them at the
+// right scale. codes_shift: i32 [2] ([1] is scratch). codes_format: the backward product's codes (the gradient's
+// format); the forward product writes e4m3.
+int spc_fp8_linear_forward_relu_codes(spc_stream_t stream, const uint8_t *in, const int32_t *in_shift,
+                                      const uint8_t *weight, const int32_t *weight_shift, const uint16_t *bias,
+                                      int32_t in_width, int32_t out_width, int32_t row_count, uint8_t *codes_out,
+                                      int32_t *codes_shift, uint8_t *out_mask, uint32_t *amax_out);
+int spc_fp8_linear_backward_input_masked_codes(spc_stream_t stream, const uint8_t *grad_out,
+                                               const int32_t *grad_out_shift, int32_t grad_out_format,
+                                               const uint8_t *weight_transposed, const int32_t *weight_shift,
+                                               const uint8_t *input_relu_mask, int32_t in_width, int32_t out_width,
+                                               int32_t row_count, int32_t codes_format, uint8_t *codes_out,
+                                               int32_t *codes_shift, uint32_t *amax_out);
 
 // A dense layer's weight and bias gradients from FP8 operands: the native form of linear_backward_weight_bias_bf16
 // (src/gpu/linear.hpp) on the emulation's tensors.
@@ -657,6 +765,59 @@ int spc_fp8_weight_gradient(spc_stream_t stream, const uint8_t *grad_out, const 
                             int32_t grad_out_format, const uint8_t *in, const int32_t *in_shift, int32_t in_width,
                             int32_t out_width, int32_t rows, int32_t splits, float *workspace, uint16_t *grad_weight,
                             uint16_t *grad_bias);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Per-block scaling (MXFP8; extensions.fp8_scaling: block; PLAN.md, entries of 2026-11-23 from 21:25): instead of
+// one scale per tensor, every block of 32 consecutive values along the dimension that a product sums over has a
+// power-of-two scale of its own, stored as one byte (ue8m0: the scale is 2^(byte - 127)). A block's scale is the
+// tensor rule applied to the block: the smallest 2^s with the block's largest magnitude <= the format's largest finite
+// value * 2^s, s kept inside [-100, 118]. Its values are rounded to the format at that scale (to nearest even,
+// saturating) and stored as codes. A block that holds a value that is not finite gets NaN codes (0x7F) and the scale
+// byte 127; an all-zero block keeps its zeros' codes and gets 127. The quantized values are bf16 values: a kernel
+// that quantizes its float32 results rounds them to bf16 first, so a fused quantization stores the pass's codes.
+// Two layouts, by the dimension the blocks run along (scale strides: spc_mx_scale_stride, four scales per 32-bit
+// word):
+//   by rows     blocks of 32 columns of a row. codes [rows][columns]; scales [rows][spc_mx_scale_stride(columns)]:
+//               the block of columns 32 b .. 32 b + 31 of row r has scales[r * stride + b]
+//   by columns  blocks of 32 rows of a column (rows past the end count as zeros). codes [rows][columns]; scales
+//               [columns][spc_mx_scale_stride(rows)]: rows 32 b .. 32 b + 31 of column c have scales[c * stride + b]
+// The products are mma.sync ... kind::mxf8f6f4.block_scale.scale_vec::1X (QMMA.SF on sm_120a): one scale per row of
+// A, per column of B and per k32 step, applied inside the tensor core (operands measured, PLAN.md 21:31).
+int32_t spc_mx_scale_stride(int32_t count);  // (count + 31) / 32, rounded up to a multiple of 4
+
+// Quantizes a bf16 matrix (rows x columns at row_stride; columns and row_stride multiples of 64 and 8, values 16-byte
+// aligned) by rows and/or by columns in one read: row_codes with row_scales and/or column_codes with column_scales
+// (each pair both or neither; codes 8-byte aligned). format: SPC_FP8_E4M3 or SPC_FP8_E5M2. rows <= 0: nothing.
+int spc_mx_quantize_bf16(spc_stream_t stream, const uint16_t *values, int32_t rows, int32_t columns, int64_t row_stride,
+                         int32_t format, uint8_t *row_codes, uint8_t *row_scales, uint8_t *column_codes,
+                         uint8_t *column_scales);
+// Rounds a bf16 matrix in place by rows: every value becomes the value its row code stands for (the codes of
+// spc_mx_quantize_bf16 by rows, as bf16); blocks that are all zero or hold a value that is not finite stay as they
+// are. Same shapes as there. For the gradient of the encoders' pooled values, which several kernels read as bf16.
+int spc_mx_round_bf16_rows(spc_stream_t stream, uint16_t *values, int32_t rows, int32_t columns, int64_t row_stride,
+                           int32_t format);
+// chunked[i / 32][o][i % 32] = codes[o][i]: a row-major [width][width] matrix of codes in the encoder kernels'
+// chunk-major layout (SpcSlotEncoderWeights::w2_fp8_chunked). width: a multiple of 32.
+int spc_fp8_chunk_codes(spc_stream_t stream, const uint8_t *codes, int32_t width, uint8_t *chunked);
+
+// spc_fp8_linear_forward_relu and spc_fp8_linear_backward_input_masked with per-block scaling: the operands by rows
+// along the summed dimension (in [rows][in_width] and weight [out_width][in_width] with scales per 32 of in_width;
+// grad_out [rows][out_width] and the transposed weight [in_width][out_width] with scales per 32 of out_width), each
+// with its scales; the rest as there (no amax).
+int spc_mx_linear_forward_relu(spc_stream_t stream, const uint8_t *in, const uint8_t *in_scales, const uint8_t *weight,
+                               const uint8_t *weight_scales, const uint16_t *bias, int32_t in_width, int32_t out_width,
+                               int32_t row_count, uint16_t *out, uint8_t *out_mask);
+int spc_mx_linear_backward_input_masked(spc_stream_t stream, const uint8_t *grad_out, const uint8_t *grad_out_scales,
+                                        int32_t grad_out_format, const uint8_t *weight_transposed,
+                                        const uint8_t *weight_transposed_scales, const uint8_t *input_relu_mask,
+                                        int32_t in_width, int32_t out_width, int32_t row_count, uint16_t *grad_in);
+// spc_fp8_weight_gradient with per-block scaling: grad_out [rows][out_width] and in [rows][in_width] by columns
+// (blocks of 32 rows, the summed dimension), each with its scales [width][spc_mx_scale_stride(rows)]; splits and
+// workspace as there; the bias gradient sums each block's values at its scale.
+int spc_mx_weight_gradient(spc_stream_t stream, const uint8_t *grad_out, const uint8_t *grad_out_scales,
+                           int32_t grad_out_format, const uint8_t *in, const uint8_t *in_scales, int32_t in_width,
+                           int32_t out_width, int32_t rows, int32_t splits, float *workspace, uint16_t *grad_weight,
+                           uint16_t *grad_bias);
 
 #ifdef __cplusplus
 }  // extern "C"

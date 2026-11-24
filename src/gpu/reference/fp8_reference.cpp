@@ -44,6 +44,18 @@ int fp8_shift_of_amax(float amax, int format) {
     return shift;
 }
 
+int mx_shift_of_block(const float *values, int count, std::ptrdiff_t stride, int format, bool &not_finite) {
+    float amax = 0.0f;
+    not_finite = false;
+    for (int index = 0; index < count; ++index) {
+        const float value = values[index * stride];
+        if (!std::isfinite(value)) not_finite = true;
+        amax = std::max(amax, std::fabs(value));
+    }
+    if (not_finite || amax == 0.0f) return 0;
+    return fp8_shift_of_amax(amax, format);
+}
+
 void fp8_round_tensor(std::vector<float> &values, int format) {
     float amax = 0.0f;
     for (float value : values) {

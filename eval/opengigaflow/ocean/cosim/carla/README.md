@@ -1,5 +1,12 @@
 # OpenGigaFlow policy under CaRL's CARLA leaderboard
 
+> **Not in the reference (2026-11-24):** this repository runs the policy server in C++, `spc_cosim_server`
+> (`src/cosim/README.md` of the repository, with the replay pages' `spc_cosim_pages`). `shadow_ego.py`,
+> `controller.py`, `../carla_bridge.py`, `lb1/policy_server.py`, `lb1/ground_truth.py` and
+> `scripts/eval/render_carla_obs_html.py` are therefore not in this copy: they are the reference's (PufferDrive at the
+> commit of `eval/REFERENCE_COMMIT`), and the text below describes the design the C++ server ports. Both agents talk to
+> it through `lb1/policy_server_link.py` and take the run's `final_model.safetensors` as `--agent-config`.
+
 ## Goal
 
 Evaluate an OpenGigaFlow-trained policy with **CaRL's unmodified `original_leaderboard`** pipeline — the same evaluator, scenarios, scoring, and statistics that produced the CaRL longest6-v2 numbers

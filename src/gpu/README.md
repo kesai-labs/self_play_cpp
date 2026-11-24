@@ -12,10 +12,11 @@ between them (PLAN.md section 6).
 | `tensor_core_peak.{hpp,cpp}` | Measures the bf16 tensor-core peak (denominator of MFU). | `opengigaflow/tensor_core_peak.py` |
 | `slot_encoder_layout.hpp` | Host-side conversion of an encoder's float32 weights into the kernel layouts (tests, loading). | `fused_slot_encoder.py` `pad_weight`, `_feature_pad` |
 | `kernels/kernel_common.cuh` | PTX wrappers (`mma.sync`, `ldmatrix`, `cp.async`), bf16/f16 conversions, the accessors of `SpcObsBlock` (raw observation rows) and `SpcSlotInput` (prepared encoder input). | `cuda_slot_encoder.py` helper strings |
-| `kernels/slot_encoder.cu` | Fused slot encoder: input preparation (one decode of the observation block per batch, from f16 rows or, for the evaluation, from float32 rows: `SpcObsBlock::rows_f32`), forward, backward, second-layer weight gradient, reduction of partial sums. | `cuda_slot_encoder.py` `CUDA_SRC_FWD`, `CUDA_SRC_BWD`, `CUDA_SRC_W2` |
-| `kernels/dense.cu` | bf16 GELU forward and backward (also fused with the cast at the head border and with the bias gradient's column sum), ReLU backward, the ReLU trunk's bit masks and casts, column sums, weight refresh. | PyTorch's element-wise CUDA kernels |
-| `kernels/fp8.cu`, `kernels/fp8_common.cuh` | FP8 emulation (`gpu_api.h`, "FP8 emulation"): rounds a bf16 tensor in place to e4m3 or e5m2 values at the tensor's own power-of-two scale (largest magnitude, then the rounding); the device helpers also serve the forward encoder kernel's FP8 modes. Native FP8 ("Native FP8"): the same rounding as codes and a shift (`spc_fp8_cast_bf16`, one pass with a known amax `spc_fp8_cast_bf16_with_amax`), the rounding with a known amax, and the transpose of a code matrix. | none (the reference has no FP8 path) |
-| `kernels/fp8_gemm.cu` | Native FP8 products (`mma.m16n8k32`, float32 sums, fixed order): the dense layer's forward product with bias, ReLU, mask and amax in the epilogue, the masked input gradient, and the weight and bias gradients (operands read as stored, flipped by the 8-bit transposing `ldmatrix` of sm_120a; rows split into parts added in order). Blocks of 128 x 128, 8 warps, 3-slot cp.async pipelines, widths in multiples of 64. | none |
+| `kernels/slot_encoder.cu` | Fused slot encoder: input preparation (one decode of the observation block per batch, from f16 rows or, for the evaluation, from float32 rows: `SpcObsBlock::rows_f32`), forward, backward, second-layer weight gradient, reduction of partial sums; the dispatch to the second kernels below. Both forward kernels can also write the pooled values' e4m3 codes at a predicted scale (`SpcPooledCodes`: a native FP8 trunk's layer-0 input, checked by `spc_fp8_resolve_codes_bf16`), and store their outputs 8 columns per lane (`quad_transpose`). | `cuda_slot_encoder.py` `CUDA_SRC_FWD`, `CUDA_SRC_BWD`, `CUDA_SRC_W2` |
+| `kernels/slot_encoder_native_forward.cu`, `kernels/slot_encoder_native_backward.cu`, `kernels/slot_encoder_common.cuh` | The second forward and backward kernels of the production encoders (width 256, RMSNorm, native FP8; the backward with one scale per tensor and 16 slots or more), which the calls use unless `SpcSlotEncoderWeights::kernel` is `SPC_ENCODER_KERNELS_FIRST`: persistent blocks of independent groups of 4 warps with named barriers, W2's codes resident in shared memory, the groups' products taking turns. The forward gives the first kernel's results bit for bit; the backward the same per-value steps with its weight gradients summed in another order (each file's head comment says why and how). `slot_encoder_common.cuh`: what they share with `slot_encoder.cu` (the W2 code-stage swizzle, the launch declarations). | none |
+| `kernels/dense.cu` | bf16 GELU forward and backward (also fused with the cast at the head border and with the bias gradient's column sum), ReLU backward, the ReLU trunk's bit masks and casts, column sums, a bf16 head's output-layer backward in one pass (`spc_head_output_backward_bf16`), weight refresh. | PyTorch's element-wise CUDA kernels |
+| `kernels/fp8.cu`, `kernels/fp8_common.cuh` | FP8 emulation (`gpu_api.h`, "FP8 emulation"): rounds a bf16 tensor in place to e4m3 or e5m2 values at the tensor's own power-of-two scale (largest magnitude, then the rounding); the device helpers also serve the forward encoder kernel's FP8 modes. Native FP8 ("Native FP8"): the same rounding as codes and a shift (`spc_fp8_cast_bf16`, one pass with a known amax `spc_fp8_cast_bf16_with_amax`, and `spc_fp8_resolve_codes_bf16`, which casts only when the codes its producers wrote at a predicted scale were at the wrong one), the rounding with a known amax (of a whole tensor, or of a column range at a tensor's scale: `spc_fp8_round_bf16_columns_with_amax`), the transpose of a code matrix, and an encoder's W2 codes rearranged for its backward kernel (`spc_fp8_transpose_chunked_codes`). `fp8_common.cuh` also holds the FP8 `mma` (`mma_fp8_16832`), the decodes through f16 and the scale rule of a tensor (`fp8_tensor_scale`) that the native kernels share. | none (the reference has no FP8 path) |
+| `kernels/fp8_gemm.cu` | Native FP8 products (`mma.m16n8k32`, float32 sums, fixed order): the dense layer's forward product with bias, ReLU, mask and amax in the epilogue, the masked input gradient, and the weight and bias gradients (operands read as stored, flipped by the 8-bit transposing `ldmatrix` of sm_120a; rows split into parts added in order). The forward and input-gradient products can write their output as FP8 codes instead of bf16 (`*_codes`: at a predicted scale, corrected by a second launch when the output's largest magnitude gives another; `tn::CodesOut`). The input-gradient product also takes bf16 operands on the same tiles (`mma.m16n8k16`; `spc_bf16_linear_backward_input_masked`, cuBLASLt's bits), and the sum of two such products, each rounded, in one kernel (`spc_bf16_linear_backward_input_masked_sum`: the shared network's heads). Blocks of 128 x 128, 8 warps, 3-slot cp.async pipelines, widths in multiples of 64. | none |
 | `kernels/ppo.cu` | Rollout step (action sampling, bookkeeping), GAE, advantage statistics, loss gradients. | `rl.py` `evaluate`, `_ppo_loss`, `_compute_advantages`; `pytorch.py` `sample_logits`; `custom_gae.cu` |
 | `kernels/optimizer.cu` | Sum of squares, clipped AdamW step. | `clip_grad_norm_`, `torch.optim.AdamW` (foreach) |
 | `kernels/select.cu` | Thrust: valid transitions sorted by absolute advantage, random permutations. | `rl.py` 574-642 |
@@ -44,14 +45,18 @@ between them (PLAN.md section 6).
 
 The encoder kernels do not read the observation rows. `spc_slot_encoder_prepare_input` decodes an encoder's block
 once per batch (row gather through `row_index`, f16 to bf16, one-hot expansion of the traffic-control columns,
-padding to the tile width, valid-slot counts) into a `SpcSlotInput`, and the forward, backward and weight-gradient
-kernels of both networks copy their x tiles from it in 16-byte pieces. The same values are stored in two orders,
-because a tile of 64 rows must be contiguous memory to load fast and the two kernels cut their tiles differently:
-`x_by_block` (blocks of 64 batch rows, slot after slot) for the forward kernel, `x_by_row` (row after row, all
-slots of a row together) for the backward kernel. Measured on the PRO 6000: reading the f16 rows value by value
-inside the kernels cost 23 ms of a 239 ms minibatch (with the loads stubbed out: 215.5 ms); the prepared input
-brings it to 218.5 ms, of which the preparation is 2.3 ms. With one order only, the kernel with strided tiles got
-half of its share back.
+padding to the tile width, valid-slot counts) into a `SpcSlotInput`, and the forward and backward kernels of both
+networks copy their x tiles from it in 16-byte pieces. The policy prepares all its encoders at once
+(`spc_slot_encoder_prepare_inputs`, the same bits): a block copies 16 whole rows into shared memory in 16-byte pieces
+and writes every encoder's pieces from there, one read of each row instead of one per encoder (1.27 instead of
+1.50 ms for 393,216 rows, job 7585). Its order is `x_by_block` (blocks of 64 batch rows, slot after
+slot): the forward kernel's tiles (64 rows of one slot) are contiguous there; the backward kernels walk the (row,
+slot) pairs row by row and gather each pair's 32 bytes (`slot_input_pair`). Measured on the PRO 6000: reading the f16
+rows value by value inside the kernels cost 23 ms of a 239 ms minibatch (with the loads stubbed out: 215.5 ms); the
+prepared input brings it to 218.5 ms, of which the preparation is 2.3 ms. Until 2026-11-24 the preparation also
+wrote a second copy in the backward kernels' order (`x_by_row`); without it (job 7538, native FP8, 393,216 rows) the
+preparation takes 1.50 instead of 2.33 ms and the backward kernels gather (lane 4.69 against 4.41 ms, boundary 4.02
+against 3.79, partner 2.69 against 2.54): about 0.15 ms faster in all, and 1.2 GB less workspace.
 
 ## Measured (2026-11-21)
 `build/<preset>/src/app/spc_bench <minibatch rows> <chunk rows> <inference rows> <repeats>` prints the stage table
@@ -125,16 +130,22 @@ Tried on the PRO 6000, in order of what they taught:
   design, not a tuning step.
 
 ## Tests
-`tests/gpu/test_slot_encoder.cpp` (the prepared input value by value in both orders; kernels against the C++
+`tests/gpu/test_slot_encoder.cpp` (the prepared input value by value, and all encoders' in one pass against one
+pass each; kernels against the C++
 reference: shapes, tile boundaries, gather, one-hot, counts; the same with RMSNorm and with the ReLU on the pooled
 output; the RMSNorm backward formula as a derivative), `tests/gpu/test_dense.cpp` (element-wise kernels against
 host formulas, fused kernels against the separate steps, column sums, the ReLU masks and casts on both paths, the
 ReLU trunk's three products against the plain products from 7 to 40,000 rows and at 393,216, the same for the two
-layer shapes of a bf16 head, the cast of a float32 gradient to bf16, the side stream, blocking waits),
+layer shapes of a bf16 head, the head output layer's one-pass backward against the separate kernels bit for bit and
+against cuBLASLt's masked product, the bf16-operand product and the two-head sum against cuBLASLt and the separate
+sum bit for bit (bf16 and codes for any scale prediction), the cast of a float32 gradient to bf16, the side stream,
+blocking waits),
 `tests/gpu/test_tensor_core_peak.cpp` (both peaks; FP8 is twice bf16), `tests/gpu/test_fp8.cpp` (the FP8 rounding
 against the host reference bit for bit, and the forward encoder kernel with `fp8_normed` 1 and 2: mode 2 gives mode
 1's bits, and with `normed_codes` stores their codes, from which the backward pass gives the gradients of the bf16
-values bit for bit), `tests/gpu/test_fp8_native.cpp` (the casts against the emulation bit for bit, the native products against
+values bit for bit; the second forward kernel against the first bit for bit; the second backward kernel against the
+first: the same bits where every sum is order-free, float32 rounding otherwise), `tests/gpu/test_fp8_native.cpp` (also:
+the products and the gradient sum that write codes give the cast's codes for any predicted scale) (the casts against the emulation bit for bit, the native products against
 exact sums and against the emulation's cuBLASLt calls: forward and input gradient bit-identical, weight gradient
 98 to 100 %), and the PyTorch parity tests in `tests/policy/` and `tests/ppo/`. The build targets sm_120a
 (`CMAKE_CUDA_ARCHITECTURES 120a-real`): the native FP8 weight gradient needs its 8-bit transposing `ldmatrix`.

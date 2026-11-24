@@ -1,8 +1,10 @@
-"""YellowCountdown (co-sim remaining-yellow fallback) and the CARLA phase-timer helper."""
+"""YellowCountdown (co-sim remaining-yellow fallback).
+
+Not in the reference: its test of the CARLA phase-timer helper (carla_bridge.carla_yellow_remaining_s) is gone with
+carla_bridge.py, which the C++ policy server replaced (src/cosim/cosim_bridge.cpp, tested in tests/cosim)."""
 
 import pytest
 
-from opengigaflow.ocean.cosim import carla_bridge as cb
 from opengigaflow.ocean.cosim.light_timing import YellowCountdown
 
 
@@ -26,9 +28,3 @@ def test_countdown_rejects_nonpositive_durations():
         YellowCountdown(0.0, 0.1)
     with pytest.raises(ValueError):
         YellowCountdown(2.0, 0.0)
-
-
-def test_carla_timer_gives_remaining_or_none_when_frozen():
-    assert cb.carla_yellow_remaining_s(elapsed_s=0.5, yellow_time_s=3.1) == pytest.approx(2.6)
-    assert cb.carla_yellow_remaining_s(elapsed_s=3.3, yellow_time_s=3.1) == 0.0
-    assert cb.carla_yellow_remaining_s(elapsed_s=0.5, yellow_time_s=1e9) is None

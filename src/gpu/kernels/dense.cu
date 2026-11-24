@@ -4,6 +4,7 @@
 //   GELU forward   x * 0.5 * (1 + erf(x * sqrt(1/2)))                       (ActivationGeluKernel.cu, "none")
 //   GELU backward  dy * (cdf + x * pdf), cdf = (1 + erf(x * sqrt(1/2))) * 0.5,
 //                  pdf = exp(-0.5 * x * x) * (2/sqrt(pi) * sqrt(1/2) * 0.5)
+#include "gpu/kernels/fp8_common.cuh"
 #include "gpu/kernels/kernel_common.cuh"
 #include "gpu/kernels/reduce.cuh"
 
@@ -282,6 +283,58 @@ __global__ void add_bf16_amax_kernel(const uint16_t *a, const uint16_t *b, uint1
     if ((threadIdx.x & 31) == 0 && largest != 0u) atomicMax(amax_out, largest);
 }
 
+// add_bf16_amax_kernel with the sums written as FP8 codes instead of bf16 values (spc_add_bf16_to_codes): resolve 0
+// writes them at the predicted scale 2^shift[0], keeps the prediction in shift[1] and raises *amax_out; resolve 1 takes
+// the scale of *amax_out, writes its shift to shift[0], returns at once when it is the predicted one, and otherwise
+// writes the codes again at that scale (the rule of fp8_gemm.cu's CodesOut).
+__global__ void add_bf16_codes_kernel(const uint16_t *a, const uint16_t *b, int format, uint8_t *codes, int32_t *shift,
+                                      int resolve, uint32_t *amax_out, int64_t n, int stride) {
+    const bool first_thread = blockIdx.x == 0 && threadIdx.x == 0;
+    Fp8TensorScale scale{};
+    if (resolve) {
+        scale = fp8_tensor_scale(*amax_out, format);
+        if (first_thread) shift[0] = scale.shift;
+        if (!scale.not_finite && scale.shift == shift[1]) return;  // the predicted scale
+    } else {
+        const int predicted = shift[0];
+        if (first_thread) shift[1] = predicted;
+        scale = Fp8TensorScale{fp8_scale(predicted), predicted, false};
+    }
+    // the codes of two bf16 sums (one word, lo in the low half): spc_fp8_cast_bf16_with_amax's rule
+    const auto code_pair = [&](uint32_t sums) -> uint32_t {
+        if (scale.not_finite) return 0x7F7Fu;
+        const float lo = bf16_bits_to_f32(sums & 0xFFFFu) * scale.scale.into_format;
+        const float hi = bf16_bits_to_f32(sums >> 16) * scale.scale.into_format;
+        return format == SPC_FP8_E4M3 ? f32x2_to_e4m3x2(lo, hi) : f32x2_to_e5m2x2(lo, hi);
+    };
+    const int64_t first = ((int64_t) blockIdx.x * THREADS + threadIdx.x) * stride;
+    uint32_t largest = 0u;
+    if (first < n && stride == VEC && first + VEC <= n) {
+        const uint4 raw_a = *(const uint4 *) (a + first);
+        const uint4 raw_b = *(const uint4 *) (b + first);
+        const uint32_t words_a[4] = {raw_a.x, raw_a.y, raw_a.z, raw_a.w};
+        const uint32_t words_b[4] = {raw_b.x, raw_b.y, raw_b.z, raw_b.w};
+        uint32_t pairs[4];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const uint32_t sums = pack_bf16x2(bf16_bits_to_f32(words_a[t] & 0xFFFFu) + bf16_bits_to_f32(words_b[t] & 0xFFFFu),
+                                              bf16_bits_to_f32(words_a[t] >> 16) + bf16_bits_to_f32(words_b[t] >> 16));
+            largest = max(largest, max(sums & 0x7FFFu, (sums >> 16) & 0x7FFFu));
+            pairs[t] = code_pair(sums);
+        }
+        *(uint2 *) (codes + first) = make_uint2(pairs[0] | (pairs[1] << 16), pairs[2] | (pairs[3] << 16));
+    } else {
+        for (int64_t i = first; i < n && i < first + stride; i++) {
+            const uint32_t sum = f32_to_bf16_bits(bf16_bits_to_f32(a[i]) + bf16_bits_to_f32(b[i]));
+            codes[i] = (uint8_t) code_pair(sum);
+            largest = max(largest, sum & 0x7FFFu);
+        }
+    }
+    if (resolve) return;
+    largest = __reduce_max_sync(0xffffffffu, largest);
+    if ((threadIdx.x & 31) == 0 && largest != 0u) atomicMax(amax_out, largest);
+}
+
 __global__ void add_bf16_kernel(const uint16_t *a, const uint16_t *b, uint16_t *out, int64_t n, int stride) {
     int64_t first = ((int64_t) blockIdx.x * THREADS + threadIdx.x) * stride;
     if (first >= n) return;
@@ -370,6 +423,121 @@ __global__ void narrow_weight_gradient_partial_kernel(const uint16_t *in, const 
     }
     float *chunk_partial = partial + chunk * ((int64_t) out_width * in_width);
     for (int out = 0; out < out_width; out++) chunk_partial[(int64_t) out * in_width + column] = sums[out];
+}
+
+// ---- The backward pass of a bf16 head's output layer in one pass over the rows (spc_head_output_backward_bf16).
+// A block owns one chunk of COLUMN_SUM_ROWS_PER_CHUNK rows and up to HEAD_OUTPUT_THREADS column pairs; a thread owns
+// one pair (columns 2p, 2p + 1) and walks down the chunk's rows in order, so its weight sums are
+// narrow_weight_gradient_partial_kernel's and the bias sums (thread o of the chunk's first block) those of
+// column_sum_partial_kernel. The chunk's loss gradients, rounded to bf16, sit in shared memory for every thread.
+// Rows are loaded HEAD_OUTPUT_ROWS_AHEAD at a time, so that many loads per thread are in flight.
+constexpr int HEAD_OUTPUT_THREADS = 128;
+constexpr int HEAD_OUTPUT_ROWS_AHEAD = 8;
+
+// The two bf16 values at in[0] and in[1] (only in[0] when !pair) as floats; vector: one 4-byte load.
+__device__ __forceinline__ void load_bf16_pair(const uint16_t *in, bool vector, bool pair, float &first, float &second) {
+    if (vector) {
+        const uint32_t word = *(const uint32_t *) in;
+        first = bf16_bits_to_f32(word & 0xFFFFu);
+        second = bf16_bits_to_f32(word >> 16);
+    } else {
+        first = bf16_bits_to_f32(in[0]);
+        second = pair ? bf16_bits_to_f32(in[1]) : 0.0f;
+    }
+}
+
+template <int OUT_MAX>
+__global__ void __launch_bounds__(HEAD_OUTPUT_THREADS)
+    head_output_backward_kernel(const uint16_t *in, const uint16_t *weight, const float *grad_out, int64_t row_count,
+                                int32_t in_width, int32_t out_width, int blocks_per_chunk, bool vector,
+                                float *weight_partial, float *bias_partial, uint16_t *grad_in) {
+    __shared__ float gradient[COLUMN_SUM_ROWS_PER_CHUNK][OUT_MAX];
+    const int64_t chunk = blockIdx.x / blocks_per_chunk;
+    const int column = ((int) (blockIdx.x % blocks_per_chunk) * (int) blockDim.x + (int) threadIdx.x) * 2;
+    const bool active = column < in_width;  // threads past the last pair still take part in the barrier
+    const bool pair = column + 1 < in_width;
+    const int64_t row_begin = chunk * COLUMN_SUM_ROWS_PER_CHUNK;
+    const int rows = (int) (row_count - row_begin < COLUMN_SUM_ROWS_PER_CHUNK ? row_count - row_begin
+                                                                               : COLUMN_SUM_ROWS_PER_CHUNK);
+    const uint16_t *in_rows = in + row_begin * in_width + column;
+    uint16_t *grad_in_rows = grad_in + row_begin * in_width + column;
+
+    // the first rows' loads go out before the staging below
+    float ahead[HEAD_OUTPUT_ROWS_AHEAD][2];
+    #pragma unroll
+    for (int u = 0; u < HEAD_OUTPUT_ROWS_AHEAD; u++) {
+        ahead[u][0] = ahead[u][1] = 0.0f;
+        if (active && u < rows) load_bf16_pair(in_rows + (int64_t) u * in_width, vector, pair, ahead[u][0], ahead[u][1]);
+    }
+    // the chunk's loss gradients rounded to bf16 (spc_f32_to_bf16's rounding), and this thread's weight columns
+    for (int i = (int) threadIdx.x; i < rows * out_width; i += (int) blockDim.x) {
+        gradient[i / out_width][i % out_width] = bf16_round(grad_out[row_begin * out_width + i]);
+    }
+    float w[OUT_MAX][2];
+    #pragma unroll
+    for (int o = 0; o < OUT_MAX; o++) {
+        w[o][0] = w[o][1] = 0.0f;
+        if (active && o < out_width) load_bf16_pair(weight + (int64_t) o * in_width + column, vector, pair, w[o][0], w[o][1]);
+    }
+    __syncthreads();
+    if (blockIdx.x % blocks_per_chunk == 0 && (int) threadIdx.x < out_width) {
+        float sum = 0.0f;
+        for (int row = 0; row < rows; row++) sum += gradient[row][threadIdx.x];
+        bias_partial[chunk * out_width + threadIdx.x] = sum;
+    }
+    if (!active) return;
+
+    float sums[OUT_MAX][2];
+    #pragma unroll
+    for (int o = 0; o < OUT_MAX; o++) sums[o][0] = sums[o][1] = 0.0f;
+    for (int first_row = 0; first_row < rows; first_row += HEAD_OUTPUT_ROWS_AHEAD) {
+        float values[HEAD_OUTPUT_ROWS_AHEAD][2];
+        #pragma unroll
+        for (int u = 0; u < HEAD_OUTPUT_ROWS_AHEAD; u++) {
+            values[u][0] = ahead[u][0];
+            values[u][1] = ahead[u][1];
+        }
+        // the next rows' loads go out before this group's arithmetic
+        #pragma unroll
+        for (int u = 0; u < HEAD_OUTPUT_ROWS_AHEAD; u++) {
+            const int row = first_row + HEAD_OUTPUT_ROWS_AHEAD + u;
+            if (row < rows) load_bf16_pair(in_rows + (int64_t) row * in_width, vector, pair, ahead[u][0], ahead[u][1]);
+        }
+        #pragma unroll
+        for (int u = 0; u < HEAD_OUTPUT_ROWS_AHEAD; u++) {
+            const int row = first_row + u;
+            if (row >= rows) break;
+            float sum0 = 0.0f, sum1 = 0.0f;
+            #pragma unroll
+            for (int o = 0; o < OUT_MAX; o++) {
+                if (o < out_width) {
+                    const float g = gradient[row][o];
+                    sums[o][0] = fmaf(g, values[u][0], sums[o][0]);
+                    sums[o][1] = fmaf(g, values[u][1], sums[o][1]);
+                    sum0 = fmaf(g, w[o][0], sum0);
+                    sum1 = fmaf(g, w[o][1], sum1);
+                }
+            }
+            // the ReLU's mask from its output: a value that is not <= 0 passes (spc_relu_mask_bf16's rule)
+            const uint32_t low = values[u][0] <= 0.0f ? 0u : f32_to_bf16_bits(sum0);
+            const uint32_t high = values[u][1] <= 0.0f ? 0u : f32_to_bf16_bits(sum1);
+            uint16_t *destination = grad_in_rows + (int64_t) row * in_width;
+            if (vector) {
+                *(uint32_t *) destination = low | (high << 16);
+            } else {
+                destination[0] = (uint16_t) low;
+                if (pair) destination[1] = (uint16_t) high;
+            }
+        }
+    }
+    float *chunk_partial = weight_partial + chunk * ((int64_t) out_width * in_width) + column;
+    #pragma unroll
+    for (int o = 0; o < OUT_MAX; o++) {
+        if (o < out_width) {
+            chunk_partial[(int64_t) o * in_width] = sums[o][0];
+            if (pair) chunk_partial[(int64_t) o * in_width + 1] = sums[o][1];
+        }
+    }
 }
 
 // ---- GELU backward fused with the bias gradient of the layer in front of the GELU
@@ -488,6 +656,14 @@ __global__ void cast_linear_bf16_kernel(const float *weight, const float *bias, 
     if (i < bias_count) bias_out[i] = (uint16_t) f32_to_bf16_bits(bias[i]);
 }
 
+// out[c][r] = bf16(in[r][c]), one thread per value (the loads coalesced): a weight's bf16 copy, transposed
+__global__ void cast_bf16_transposed_kernel(const float *in, int32_t rows, int32_t columns, uint16_t *out) {
+    const int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x;
+    if (i >= (int64_t) rows * columns) return;
+    const int64_t row = i / columns, column = i % columns;
+    out[column * rows + row] = (uint16_t) f32_to_bf16_bits(in[i]);
+}
+
 // A float32 value as the exact sum of three bf16 values: high = bf16(value), middle = bf16(value - high), low =
 // value - high - middle. Both subtractions are exact (each remainder is at most half a step of the piece before it
 // and a multiple of the value's last bit), and the last remainder has at most 8 significant bits, so it is a bf16
@@ -539,6 +715,12 @@ int spc_cast_linear_bf16(spc_stream_t stream, const float *weight, const float *
     if (weight_count < bias_count) return (int) cudaErrorInvalidValue;
     cast_linear_bf16_kernel<<<grid_for(weight_count), THREADS, 0, stream>>>(weight, bias, weight_count, bias_count,
                                                                             weight_out, bias_out);
+    return (int) cudaGetLastError();
+}
+
+int spc_cast_bf16_transposed(spc_stream_t stream, const float *in, int32_t rows, int32_t columns, uint16_t *out) {
+    if (rows <= 0 || columns <= 0) return (int) cudaErrorInvalidValue;
+    cast_bf16_transposed_kernel<<<grid_for((int64_t) rows * columns), THREADS, 0, stream>>>(in, rows, columns, out);
     return (int) cudaGetLastError();
 }
 
@@ -620,6 +802,21 @@ int spc_add_bf16_with_amax(spc_stream_t stream, const uint16_t *a, const uint16_
                       a, b, out, amax_out);
 }
 
+int spc_add_bf16_to_codes(spc_stream_t stream, const uint16_t *a, const uint16_t *b, int64_t n, int32_t format,
+                          uint8_t *codes, int32_t *shift, uint32_t *amax_out) {
+    if (amax_out == nullptr || codes == nullptr || shift == nullptr || (format != SPC_FP8_E4M3 && format != SPC_FP8_E5M2)) {
+        return (int) cudaErrorInvalidValue;
+    }
+    if (n <= 0) return (int) cudaSuccess;
+    // 8 values per thread need 16-byte aligned sums and 8-byte aligned codes
+    const int stride = is_aligned16_host(a) && is_aligned16_host(b) && ((uintptr_t) codes & 7u) == 0 ? VEC : 1;
+    for (int resolve = 0; resolve < 2; ++resolve) {
+        add_bf16_codes_kernel<<<grid_for((n + stride - 1) / stride), THREADS, 0, stream>>>(a, b, format, codes, shift,
+                                                                                         resolve, amax_out, n, stride);
+    }
+    return (int) cudaGetLastError();
+}
+
 int64_t spc_column_sum_partial_rows(int64_t row_count) {
     const int64_t chunk_count = column_sum_chunk_count(row_count);
     return chunk_count + column_reduce_scratch_rows(chunk_count);
@@ -654,6 +851,40 @@ int spc_narrow_weight_gradient_bf16(spc_stream_t stream, const uint16_t *in, con
     if (error != cudaSuccess) return (int) error;
     return (int) launch_column_reduce(stream, partial_scratch, chunk_count, weight_count, weight_count, weight_count,
                                       weight_count, grad_weight, true);
+}
+
+int spc_head_output_backward_bf16(spc_stream_t stream, const uint16_t *in, const uint16_t *weight,
+                                  const float *grad_out, int64_t row_count, int32_t in_width, int32_t out_width,
+                                  float *partial_scratch, float *grad_weight, float *grad_bias, uint16_t *grad_in) {
+    if (row_count <= 0 || in_width <= 0 || out_width <= 0 || out_width > NARROW_OUT_WIDTH_MAX) {
+        return (int) cudaErrorInvalidValue;
+    }
+    const int64_t chunk_count = column_sum_chunk_count(row_count);
+    const int pair_count = (in_width + 1) / 2;
+    const int threads = pair_count >= HEAD_OUTPUT_THREADS ? HEAD_OUTPUT_THREADS : (pair_count + 31) / 32 * 32;
+    const int blocks_per_chunk = (pair_count + threads - 1) / threads;
+    const int weight_count = out_width * in_width;
+    const auto aligned4 = [](const void *pointer) { return ((uintptr_t) pointer & 3u) == 0; };
+    const bool vector = in_width % 2 == 0 && aligned4(in) && aligned4(weight) && aligned4(grad_in);
+    float *weight_partial = partial_scratch;
+    float *bias_partial = partial_scratch + spc_column_sum_partial_rows(row_count) * weight_count;
+    const unsigned blocks = (unsigned) (chunk_count * blocks_per_chunk);
+    if (out_width == 1) {
+        head_output_backward_kernel<1><<<blocks, threads, 0, stream>>>(in, weight, grad_out, row_count, in_width,
+                                                                       out_width, blocks_per_chunk, vector,
+                                                                       weight_partial, bias_partial, grad_in);
+    } else {
+        head_output_backward_kernel<NARROW_OUT_WIDTH_MAX><<<blocks, threads, 0, stream>>>(
+            in, weight, grad_out, row_count, in_width, out_width, blocks_per_chunk, vector, weight_partial,
+            bias_partial, grad_in);
+    }
+    cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) return (int) error;
+    error = launch_column_reduce(stream, weight_partial, chunk_count, weight_count, weight_count, weight_count,
+                                 weight_count, grad_weight, true);
+    if (error != cudaSuccess) return (int) error;
+    return (int) launch_column_reduce(stream, bias_partial, chunk_count, out_width, out_width, out_width, out_width,
+                                      grad_bias, true);
 }
 
 int spc_column_sum_bf16(spc_stream_t stream, const uint16_t *in, int64_t row_count, int32_t column_count,

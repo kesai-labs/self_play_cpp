@@ -1,5 +1,6 @@
-// The replay pages of a CARLA longest6 run: the port of eval/scripts/eval/render_carla_obs_html.py (and of the parts of
-// scripts/eval/carla_run_layout.py it reads the run folder with). For every selected route run (failures: a flagged
+// The replay pages of a CARLA longest6 run: the port of the reference's scripts/eval/render_carla_obs_html.py (no
+// longer in eval/; tools/reference_cosim.py puts it back) and of the parts of eval/scripts/eval/carla_run_layout.py it
+// reads the run folder with. For every selected route run (failures: a flagged
 // leaderboard infraction or a status other than Completed / Perfect; all) the page of its replay (.replay.zlib, or a
 // page rendered before: its payload) with a score panel (scores, every infraction category, the messages with a link
 // to the frame where each happened) and the ego's infraction marks, then obs_html/index.html over every page.

@@ -18,10 +18,13 @@
 #include "gpu/kernels/fp8_common.cuh"
 #include "gpu/kernels/kernel_common.cuh"
 #include "gpu/kernels/reduce.cuh"
+#include "gpu/kernels/slot_encoder_common.cuh"
 
-// The stored activations' format (SpcSlotEncoderWeights::normed_codes): bf16 values, or codes with the native kernel.
+// The stored activations' format (SpcSlotEncoderWeights::normed_codes): bf16 values, codes with the native kernel,
+// codes with block scales with per-block scaling.
 static bool normed_format_supported(const SpcSlotEncoderWeights *weights) {
-    return weights->normed_codes == 0 || (weights->normed_codes == 1 && weights->fp8_normed == 2);
+    return weights->normed_codes == 0 || (weights->normed_codes == 1 && weights->fp8_normed == 2) ||
+           (weights->normed_codes == 2 && weights->fp8_normed == 3);
 }
 
 // ================================================================================================================
@@ -31,12 +34,12 @@ namespace prep {
 
 constexpr int THREADS = 256;
 
-// One thread decodes one 16-byte piece: 8 consecutive (padded) features of one slot of one row, and stores it in
-// both orders. A piece index counts row-major over [row][slot][piece of the slot], over the rows rounded up to
-// whole forward blocks (the rows past row_count are zero in x_by_block); piece_shift is log2 of the pieces per slot.
+// One thread decodes one 16-byte piece: 8 consecutive (padded) features of one slot of one row. A piece index counts
+// row-major over [row][slot][piece of the slot], over the rows rounded up to whole forward blocks (the rows past
+// row_count are zero in x_by_block); piece_shift is log2 of the pieces per slot.
 template <class Value>
 __global__ void prepare_x_kernel(SpcObsBlock obs, const Value *__restrict__ rows, int row_count, int piece_shift,
-                                 uint16_t *__restrict__ x_by_block, uint16_t *__restrict__ x_by_row) {
+                                 uint16_t *__restrict__ x_by_block) {
     const uint32_t piece = blockIdx.x * (uint32_t) THREADS + threadIdx.x;
     const uint32_t flat_slot = piece >> piece_shift;
     const uint32_t q = piece - (flat_slot << piece_shift);
@@ -57,7 +60,6 @@ __global__ void prepare_x_kernel(SpcObsBlock obs, const Value *__restrict__ rows
             words[t] = pack_bf16x2(low, high);
         }
         values = make_uint4(words[0], words[1], words[2], words[3]);
-        if (x_by_row != nullptr) *(uint4 *) (x_by_row + ((((int64_t) flat_slot) << piece_shift) + q) * 8) = values;
     }
     // [block][slot][row in block][piece]
     const int64_t block_slot_row = ((int64_t) (b / block_rows) * slot_count + slot) * block_rows + b % block_rows;
@@ -73,14 +75,105 @@ __global__ void prepare_counts_kernel(SpcObsBlock obs, const Value *__restrict__
 
 template <class Value>
 cudaError_t launch_prepare(cudaStream_t stream, const SpcObsBlock &obs, const Value *rows, int32_t row_count,
-                           int piece_shift, unsigned x_grid, uint16_t *x_by_block_out, uint16_t *x_by_row_out,
-                           int32_t *counts_out) {
-    prepare_x_kernel<Value><<<x_grid, THREADS, 0, stream>>>(obs, rows, row_count, piece_shift, x_by_block_out,
-                                                            x_by_row_out);
+                           int piece_shift, unsigned x_grid, uint16_t *x_by_block_out, int32_t *counts_out) {
+    prepare_x_kernel<Value><<<x_grid, THREADS, 0, stream>>>(obs, rows, row_count, piece_shift, x_by_block_out);
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess || counts_out == nullptr) return error;
     const unsigned counts_grid = (unsigned) ((row_count + THREADS - 1) / THREADS);
     prepare_counts_kernel<Value><<<counts_grid, THREADS, 0, stream>>>(obs, rows, row_count, counts_out);
+    return cudaGetLastError();
+}
+
+// ---- Every encoder of one observation buffer in one pass (spc_slot_encoder_prepare_inputs). A block owns
+// FUSED_ROWS consecutive batch rows: it copies their observation rows, whole, into shared memory in 16-byte pieces
+// (one read of each row instead of one per encoder, and those value by value), then writes each encoder's pieces slot
+// by slot, so a slot's pieces of the block's rows are one contiguous range of x_by_block, and the counts. Each piece
+// is prepare_x_kernel's, decoded by the same functions from the same bytes.
+constexpr int FUSED_ROWS = 16;
+constexpr int FUSED_THREADS = 256;
+static_assert(SPC_SLOT_INPUT_BLOCK_ROWS % FUSED_ROWS == 0, "a block's rows lie in one forward block");
+constexpr int FUSED_MAX_SHARED_BYTES = 96 * 1024;
+
+struct FusedEncoder {
+    SpcObsBlock obs;  // the encoder's columns; the rows, row_index and row_stride are the kernel's own arguments
+    uint16_t *x_by_block;
+    int32_t *counts;  // or null
+    int piece_shift;  // log2 of the 16-byte pieces per slot
+};
+struct FusedEncoders {
+    FusedEncoder encoder[SPC_PREPARE_MAX_ENCODERS];
+    int count;
+};
+
+template <class Value>
+__global__ void __launch_bounds__(FUSED_THREADS)
+    prepare_fused_kernel(const __grid_constant__ FusedEncoders encoders, const Value *__restrict__ rows,
+                         const int32_t *__restrict__ row_index, int64_t row_stride, int row_count) {
+    extern __shared__ uint4 shared_rows[];
+    const int vectors_per_row = (int) (row_stride * (int64_t) sizeof(Value) / 16);
+    const int first_row = (int) blockIdx.x * FUSED_ROWS;
+    // the block's rows below row_count (i grows with the row, so the first row past it ends the copy)
+    for (int i = (int) threadIdx.x; i < FUSED_ROWS * vectors_per_row; i += FUSED_THREADS) {
+        const int r = i / vectors_per_row;
+        const int b = first_row + r;
+        if (b >= row_count) break;
+        const int64_t physical = row_index != nullptr ? (int64_t) row_index[b] : (int64_t) b;
+        shared_rows[i] = reinterpret_cast<const uint4 *>(rows + physical * row_stride)[i - r * vectors_per_row];
+    }
+    __syncthreads();
+    const Value *shared_values = reinterpret_cast<const Value *>(shared_rows);
+    const uint32_t block_rows = (uint32_t) SPC_SLOT_INPUT_BLOCK_ROWS;
+    for (int e = 0; e < encoders.count; ++e) {
+        const FusedEncoder &encoder = encoders.encoder[e];
+        const SpcObsBlock &obs = encoder.obs;
+        const int piece_shift = encoder.piece_shift;
+        const int pieces = (obs.slot_count * FUSED_ROWS) << piece_shift;
+        for (int i = (int) threadIdx.x; i < pieces; i += FUSED_THREADS) {
+            // i = (slot * FUSED_ROWS + r) * pieces per slot + q
+            const int q = i & ((1 << piece_shift) - 1);
+            const int slot_row = i >> piece_shift;
+            const int slot = slot_row / FUSED_ROWS, r = slot_row - slot * FUSED_ROWS;
+            const uint32_t b = (uint32_t) (first_row + r);
+            uint4 values = make_uint4(0u, 0u, 0u, 0u);
+            if (b < (uint32_t) row_count) {
+                const Value *row = shared_values + (int64_t) r * row_stride;
+                uint32_t words[4];
+                #pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    const int feature = q * 8 + t * 2;
+                    float low = feature < obs.feature_count ? obs_feature(obs, row, slot, feature) : 0.0f;
+                    float high = feature + 1 < obs.feature_count ? obs_feature(obs, row, slot, feature + 1) : 0.0f;
+                    words[t] = pack_bf16x2(low, high);
+                }
+                values = make_uint4(words[0], words[1], words[2], words[3]);
+            }
+            // [block][slot][row in block][piece], as prepare_x_kernel writes it
+            const int64_t block_slot_row =
+                ((int64_t) (b / block_rows) * obs.slot_count + slot) * block_rows + b % block_rows;
+            *(uint4 *) (encoder.x_by_block + ((block_slot_row << piece_shift) + q) * 8) = values;
+        }
+        if (encoder.counts != nullptr && (int) threadIdx.x < FUSED_ROWS) {
+            const int b = first_row + (int) threadIdx.x;
+            if (b < row_count) {
+                encoder.counts[b] = obs_valid_count(obs, shared_values + (int64_t) threadIdx.x * row_stride);
+            }
+        }
+    }
+}
+
+template <class Value>
+cudaError_t launch_prepare_fused(cudaStream_t stream, const FusedEncoders &encoders, const Value *rows,
+                                 const int32_t *row_index, int64_t row_stride, int32_t row_count, int shared_bytes) {
+    static bool shared_memory_allowed = false;
+    if (!shared_memory_allowed) {
+        cudaError_t error = cudaFuncSetAttribute(prepare_fused_kernel<Value>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, FUSED_MAX_SHARED_BYTES);
+        if (error != cudaSuccess) return error;
+        shared_memory_allowed = true;
+    }
+    const unsigned grid = (unsigned) (spc_slot_input_block_rows(row_count) / FUSED_ROWS);
+    prepare_fused_kernel<Value><<<grid, FUSED_THREADS, shared_bytes, stream>>>(encoders, rows, row_index, row_stride,
+                                                                               row_count);
     return cudaGetLastError();
 }
 
@@ -114,16 +207,20 @@ struct ForwardSmem {
     static constexpr int LDX = F_PAD + 8;    // bf16 elements per sX / sW1 row
     static constexpr int KCHUNK = 32;        // W2 inputs per streamed chunk
     static constexpr int LDW2 = KCHUNK + 8;  // bf16 per sW2 row (modes 0, 1)
-    static constexpr int LDW2B = KCHUNK + 16;  // bytes per sW2 row (mode 2: e4m3 codes)
+    static constexpr int W2_CODE_ROW = KCHUNK;  // bytes per sW2 row (modes 2, 3: e4m3 codes, w2_code_offset)
     static constexpr int LDA = D + 8;        // bf16 per sAct row
     static constexpr int LDA8 = D + 16;      // bytes per sA8 row (mode 2)
     static constexpr int X_BYTES = BLOCK_B * LDX * 2;
     static constexpr int W1_BYTES = D * LDX * 2;
-    static constexpr int W2_BYTES = FP8_MODE == 2 ? 2 * D * LDW2B : 2 * D * LDW2 * 2;
+    static constexpr bool NATIVE = FP8_MODE >= 2;  // codes in sA8, W2's codes streamed
+    static constexpr int W2_BYTES = NATIVE ? 2 * D * W2_CODE_ROW : 2 * D * LDW2 * 2;
     static constexpr int ACT_BYTES = BLOCK_B * LDA * 2;
-    static constexpr int ACT8_BYTES = FP8_MODE == 2 ? BLOCK_B * LDA8 : 0;
+    static constexpr int ACT8_BYTES = NATIVE ? BLOCK_B * LDA8 : 0;
+    static constexpr int BLOCKS = D / 32;  // blocks of 32 inputs (mode 3): one per W2 chunk
+    static constexpr int SCALE_BYTES = FP8_MODE == 3 ? (BLOCK_B + D) * BLOCKS : 0;  // sScaleA, sScaleW
     static constexpr int PARAM_BYTES = 4 * D * 4;
-    static constexpr int BYTES = X_BYTES + W1_BYTES + W2_BYTES + ACT_BYTES + ACT8_BYTES + PARAM_BYTES;
+    static constexpr int BYTES = X_BYTES + W1_BYTES + W2_BYTES + ACT_BYTES + ACT8_BYTES + SCALE_BYTES + PARAM_BYTES;
+    static_assert(SCALE_BYTES % 16 == 0, "the parameters behind the scales stay 16-byte aligned");
     static_assert(BYTES <= 101376, "within the 99 KiB of shared memory a block may have on sm_120");
 };
 
@@ -138,28 +235,38 @@ __device__ __forceinline__ uint32_t e4m3x2_values_bf16x2(uint32_t codes, float l
     return pack_bf16x2(lo != lo ? lo : value_lo, hi != hi ? hi : value_hi);
 }
 
+// Blocks per SM the forward kernel is built for: two where two fit into the SM's shared memory (100 KiB, 1 KiB of it
+// per block for the driver: D = 128 with 16 padded features), then at most 128 registers; else one. (With one, the
+// training variants of D = 128 took 140 to 157 registers and ran 8 warps per SM.)
+template <int D, int F_PAD, int FP8_MODE>
+constexpr int FORWARD_MIN_BLOCKS = 2 * (ForwardSmem<D, F_PAD, FP8_MODE>::BYTES + 1024) <= 102400 ? 2 : 1;
+
 template <int D, int F_PAD, int STORE, bool RMS, int FP8_MODE>
-__global__ void __launch_bounds__(32 * NWARPS_M * (D / WARP_N), 1)
+__global__ void __launch_bounds__(32 * NWARPS_M * (D / WARP_N), (FORWARD_MIN_BLOCKS<D, F_PAD, FP8_MODE>))
 slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float *__restrict__ b1,
                             const float *__restrict__ gamma, const float *__restrict__ beta,
                             const uint16_t *__restrict__ w2, const uint8_t *__restrict__ w2_fp8,
-                            const int32_t *__restrict__ w2_fp8_shift, const float *__restrict__ b2,
+                            const int32_t *__restrict__ w2_fp8_shift, const uint8_t *__restrict__ w2_mx_scales,
+                            const float *__restrict__ b2,
                             void *__restrict__ normed_out, uint16_t *__restrict__ pooled_out,
                             int64_t pooled_row_stride, uint8_t *__restrict__ argmax_out, int B, int relu_pooled,
                             uint8_t *__restrict__ pooled_mask_out, int64_t pooled_mask_row_bytes,
-                            uint32_t *__restrict__ pooled_amax_out) {
+                            uint32_t *__restrict__ pooled_amax_out, SpcPooledCodes pooled_codes) {
     using Smem = ForwardSmem<D, F_PAD, FP8_MODE>;
     constexpr bool FP8 = FP8_MODE != 0;      // the second layer's input is rounded to e4m3
-    constexpr bool NATIVE = FP8_MODE == 2;   // ... and multiplied as e4m3 codes
+    constexpr bool NATIVE = FP8_MODE >= 2;   // ... and multiplied as e4m3 codes
+    constexpr bool MX = FP8_MODE == 3;       // ... in blocks of 32 inputs with their own scales (per-block scaling)
     static_assert(STORE >= 0 && STORE <= 2 && (STORE != 2 || NATIVE), "codes are stored by the native kernel only");
     uint16_t *const normed_values_out = (uint16_t *) normed_out;  // STORE 1
     uint8_t *const normed_codes_out = (uint8_t *) normed_out;     // STORE 2
+    // mode 3, STORE 2: the codes [B * S][D] are followed by their scales [B * S][mx_scale_stride(D)]
+    uint8_t *const normed_scales_out = normed_codes_out + (int64_t) B * input.slot_count * D;
+    constexpr int BLOCKS = Smem::BLOCKS;
     constexpr int NWARPS_N = D / WARP_N;
     constexpr int THREADS = 32 * NWARPS_M * NWARPS_N;
     constexpr int LDX = Smem::LDX;
     constexpr int KCHUNK = Smem::KCHUNK;
     constexpr int LDW2 = Smem::LDW2;
-    constexpr int LDW2B = Smem::LDW2B;
     constexpr int NCHUNK = D / KCHUNK;
     constexpr int LDA = Smem::LDA;
     constexpr int LDA8 = Smem::LDA8;
@@ -174,11 +281,13 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
     extern __shared__ __align__(16) unsigned char smem_raw[];
     uint16_t *sX = (uint16_t *) smem_raw;                                        // [BLOCK_B][LDX]
     uint16_t *sW1 = (uint16_t *) (smem_raw + Smem::X_BYTES);                     // [D][LDX]
-    unsigned char *sW2_bytes = smem_raw + Smem::X_BYTES + Smem::W1_BYTES;        // [2][D][LDW2] bf16 or [2][D][LDW2B]
+    unsigned char *sW2_bytes = smem_raw + Smem::X_BYTES + Smem::W1_BYTES;        // [2][D][LDW2] bf16 or [2][D][32] codes
     uint16_t *sW2 = (uint16_t *) sW2_bytes;
     uint16_t *sAct = (uint16_t *) (sW2_bytes + Smem::W2_BYTES);                  // [BLOCK_B][LDA]
-    uint8_t *sA8 = (uint8_t *) sAct + Smem::ACT_BYTES;                           // [BLOCK_B][LDA8] (mode 2)
-    float *sGamma = (float *) (sA8 + Smem::ACT8_BYTES);  // [D] each of gamma, beta (unused with RMS), b1, b2
+    uint8_t *sA8 = (uint8_t *) sAct + Smem::ACT_BYTES;                           // [BLOCK_B][LDA8] (modes 2, 3)
+    uint8_t *sScaleA = sA8 + Smem::ACT8_BYTES;     // mode 3: [BLOCK_B][BLOCKS], the scales of the slot's normed blocks
+    uint8_t *sScaleW = sScaleA + BLOCK_B * BLOCKS;  // mode 3: [D][BLOCKS], W2's (the row of output o, block = chunk)
+    float *sGamma = (float *) (sA8 + Smem::ACT8_BYTES + Smem::SCALE_BYTES);  // [D] each of gamma, beta (not with RMS), b1, b2
     float *sBeta = sGamma + D;
     float *sB1 = sBeta + D;
     float *sB2 = sB1 + D;
@@ -195,11 +304,19 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
         int n = i / (F_PAD / 8), q = i % (F_PAD / 8);
         *(uint4 *) &sW1[n * LDX + q * 8] = *(const uint4 *) &w1[n * F_PAD + q * 8];
     }
+    // gamma and beta in the norm pass's order: lane c of a row reads the four values e of half `half` of its column
+    // group j (columns 8 (c + TPR j) + 4 half + e) at ((j * 2 + half) * TPR + c) * 4 + e, so the TPR lanes of a row read
+    // consecutive 16 bytes (in the plain order they were 32 bytes apart: two-way bank conflicts)
     for (int i = tid; i < D; i += THREADS) {
-        sGamma[i] = gamma[i];
-        if (!RMS) sBeta[i] = beta[i];
+        const int group = i / 8, t = i % 8;
+        const int permuted = ((group / TPR * 2 + t / 4) * TPR + group % TPR) * 4 + t % 4;
+        sGamma[permuted] = gamma[i];
+        if (!RMS) sBeta[permuted] = beta[i];
         sB1[i] = b1[i];
         sB2[i] = b2[i];
+    }
+    if constexpr (MX) {
+        for (int i = tid; i < D * BLOCKS; i += THREADS) sScaleW[i] = w2_mx_scales[(i / BLOCKS) * mx_scale_stride(D) + i % BLOCKS];
     }
     // counts for the rows this lane owns in the mma C layout: (wm*WARP_M + i*16 + lane/4 + {0, 8})
     int my_counts[MT * 2];
@@ -217,12 +334,12 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
     auto issue_w2_chunk = [&](int chunk, int stage) {
         if constexpr (NATIVE) {
             const uint8_t *src = w2_fp8 + chunk * (D * KCHUNK);
-            unsigned char *dst = sW2_bytes + stage * D * LDW2B;
+            unsigned char *dst = sW2_bytes + stage * D * Smem::W2_CODE_ROW;
             #pragma unroll
             for (int i = 0; i < (D * KCHUNK / 16) / THREADS; i++) {
                 int e = tid + i * THREADS;
                 int n = e >> 1, q = e & 1;
-                cp_async16(smem_u32(dst + n * LDW2B + q * 16), src + n * KCHUNK + q * 16);
+                cp_async16(smem_u32(dst + w2_code_offset(n, q)), src + n * KCHUNK + q * 16);
             }
         } else {
             const uint16_t *src = w2 + chunk * (D * KCHUNK);
@@ -274,8 +391,9 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
     const uint32_t sX_base = smem_u32(sX);
     const uint32_t sW1_base = smem_u32(sW1);
     const uint32_t sW2_base = smem_u32(sW2);
-    // mode 2: GEMM2's float32 sums are of codes; times 2^(normed's shift + W2's shift) they are mode 1's sums
-    const float gemm2_scale = NATIVE ? ldexpf(1.0f, SPC_FP8_NORMED_SHIFT + *w2_fp8_shift) : 1.0f;
+    // mode 2: GEMM2's float32 sums are of codes; times 2^(normed's shift + W2's shift) they are mode 1's sums (mode 3:
+    // the tensor core applied the block scales)
+    const float gemm2_scale = NATIVE && !MX ? ldexpf(1.0f, SPC_FP8_NORMED_SHIFT + *w2_fp8_shift) : 1.0f;
     cp_async_wait<0>();  // the first x tile (and the first W2 chunk) landed
     __syncthreads();
 
@@ -368,6 +486,75 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
             for (int off = TPR / 2; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
             float rstd = rsqrtf(ss / (float) D + 1e-5f);
             int b = b0 + row;
+            if constexpr (MX) {
+                // per-block scaling: the 32 columns of block q are the column groups 4 q .. 4 q + 3 (thread c holds
+                // groups c + TPR j, 8 columns each); a block is quantized at the scale of its float32 values
+                static_assert(TPR == 2 || TPR % 4 == 0, "a block's four groups lie in four lanes or in two lanes x 2");
+                float normed_values[32];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    #pragma unroll
+                    for (int t = 0; t < 8; t++) {
+                        const int param = ((j * 2 + t / 4) * TPR + c) * 4 + t % 4;  // sGamma's order, above
+                        normed_values[j * 8 + t] = RMS ? fmaxf(v[j * 8 + t] * rstd * sGamma[param], 0.0f)
+                                                       : fmaxf(v[j * 8 + t] * rstd * sGamma[param] + sBeta[param], 0.0f);
+                    }
+                }
+                uint32_t block_amax[4];  // of the block group (c, j) belongs to
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    uint32_t largest = 0u;
+                    #pragma unroll
+                    for (int t = 0; t < 8; t++) largest = max(largest, __float_as_uint(normed_values[j * 8 + t]) & 0x7FFFFFFFu);
+                    block_amax[j] = largest;
+                }
+                if constexpr (TPR % 4 == 0) {
+                    // the four lanes c with the same c / 4 hold the four groups of one block, for every j
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        block_amax[j] = max(block_amax[j], __shfl_xor_sync(0xffffffffu, block_amax[j], 1));
+                        block_amax[j] = max(block_amax[j], __shfl_xor_sync(0xffffffffu, block_amax[j], 2));
+                    }
+                } else {
+                    // D = 64: block q is j = 2 q and 2 q + 1 of both lanes of the row
+                    #pragma unroll
+                    for (int q = 0; q < 2; q++) {
+                        uint32_t largest = max(block_amax[2 * q], block_amax[2 * q + 1]);
+                        largest = max(largest, __shfl_xor_sync(0xffffffffu, largest, 1));
+                        block_amax[2 * q] = largest;
+                        block_amax[2 * q + 1] = largest;
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int col = 8 * (c + TPR * j), group = c + TPR * j, block = group / 4;
+                    const Fp8TensorScale scale = fp8_block_scale_f32(block_amax[j], SPC_FP8_E4M3);
+                    uint32_t codes[2], w[4];
+                    #pragma unroll
+                    for (int half = 0; half < 2; half++) {
+                        const float *n = &normed_values[j * 8 + half * 4];
+                        const uint32_t low = scale.not_finite ? 0x7F7Fu : e4m3x2_at_scale(n[0], n[1], scale.scale);
+                        const uint32_t high = scale.not_finite ? 0x7F7Fu : e4m3x2_at_scale(n[2], n[3], scale.scale);
+                        codes[half] = low | (high << 16);
+                        if (STORE == 1) {
+                            w[half * 2] = e4m3x2_values_bf16x2(low, n[0], n[1], scale.scale);
+                            w[half * 2 + 1] = e4m3x2_values_bf16x2(high, n[2], n[3], scale.scale);
+                        }
+                    }
+                    const uint2 code_word = make_uint2(codes[0], codes[1]);
+                    *(uint2 *) &sA8[row * LDA8 + col] = code_word;
+                    const bool first_of_block = group % 4 == 0;  // its lane writes the block's scale
+                    if (first_of_block) sScaleA[row * BLOCKS + block] = (uint8_t) mx_scale_byte(scale);
+                    const int64_t stored = ((int64_t) b * S + slot) * D + col;
+                    if (STORE == 2 && b < B) {
+                        *(uint2 *) &normed_codes_out[stored] = code_word;
+                        if (first_of_block) {
+                            normed_scales_out[((int64_t) b * S + slot) * mx_scale_stride(D) + block] = (uint8_t) mx_scale_byte(scale);
+                        }
+                    }
+                    if (STORE == 1 && b < B) *(uint4 *) &normed_values_out[stored] = make_uint4(w[0], w[1], w[2], w[3]);
+                }
+            } else {
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 int col = 8 * (c + TPR * j);
@@ -375,7 +562,8 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
                 uint32_t codes[2];  // mode 2: the eight e4m3 codes of these columns
                 #pragma unroll
                 for (int half = 0; half < 2; half++) {
-                    float4 g4 = *(const float4 *) &sGamma[col + half * 4];
+                    const int param = ((j * 2 + half) * TPR + c) * 4;  // sGamma's order (above): columns col + half * 4 ..
+                    float4 g4 = *(const float4 *) &sGamma[param];
                     float n0, n1, n2, n3;
                     if (RMS) {
                         n0 = fmaxf(v[j * 8 + half * 4] * rstd * g4.x, 0.0f);
@@ -383,7 +571,7 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
                         n2 = fmaxf(v[j * 8 + half * 4 + 2] * rstd * g4.z, 0.0f);
                         n3 = fmaxf(v[j * 8 + half * 4 + 3] * rstd * g4.w, 0.0f);
                     } else {
-                        float4 be4 = *(const float4 *) &sBeta[col + half * 4];
+                        float4 be4 = *(const float4 *) &sBeta[param];
                         n0 = fmaxf(v[j * 8 + half * 4] * rstd * g4.x + be4.x, 0.0f);
                         n1 = fmaxf(v[j * 8 + half * 4 + 1] * rstd * g4.y + be4.y, 0.0f);
                         n2 = fmaxf(v[j * 8 + half * 4 + 2] * rstd * g4.z + be4.z, 0.0f);
@@ -418,6 +606,7 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
                     if (STORE == 1 && b < B) *(uint4 *) &normed_values_out[stored] = packed;
                 }
             }
+            }  // modes 0 to 2
         }
         // ---- GEMM2: encoded = normed @ W2^T, W2 streamed in K chunks; invalid slots accumulate onto -inf
         float acc[MT][8][4];
@@ -439,7 +628,7 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
             if constexpr (NATIVE) {
                 // one k32 step: both operands hold their 32 inputs contiguously (normed's codes along its row, W2's
                 // along each output's row), so the 16-bit ldmatrix (pairs of codes) gives the 8-bit fragments
-                const uint32_t stage_base = sW2_base + (chunk & 1) * D * LDW2B;
+                const uint32_t stage_base = sW2_base + (chunk & 1) * D * Smem::W2_CODE_ROW;
                 uint32_t afrag[MT][4];
                 #pragma unroll
                 for (int i = 0; i < MT; i++) {
@@ -452,12 +641,22 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
                     uint32_t bfrag[4];
                     int m = lane >> 3, r = lane & 7;
                     int n = wn * WARP_N + jj * 16 + (m >> 1) * 8 + r;
-                    int byte = (m & 1) * 16;
-                    ldmatrix_x4(bfrag, stage_base + n * LDW2B + byte);
+                    ldmatrix_x4(bfrag, stage_base + w2_code_offset(n, m & 1));
                     #pragma unroll
                     for (int i = 0; i < MT; i++) {
-                        mma_fp8_16832<SPC_FP8_E4M3>(acc[i][jj * 2], afrag[i], bfrag[0], bfrag[1]);
-                        mma_fp8_16832<SPC_FP8_E4M3>(acc[i][jj * 2 + 1], afrag[i], bfrag[2], bfrag[3]);
+                        if constexpr (MX) {
+                            // the scales of the rows and columns this lane supplies (fp8_common.cuh, mma_mx_16832):
+                            // normed row lane / 4 + 8 (lane & 1), W2 rows (outputs) lane / 4 of both n8 tiles
+                            const uint32_t a_scale = sScaleA[(wm * WARP_M + i * 16 + (lane >> 2) + 8 * (lane & 1)) * BLOCKS + chunk];
+                            const int o = wn * WARP_N + jj * 16 + (lane >> 2);
+                            mma_mx_16832<SPC_FP8_E4M3>(acc[i][jj * 2], afrag[i], bfrag[0], bfrag[1], a_scale,
+                                                       sScaleW[o * BLOCKS + chunk]);
+                            mma_mx_16832<SPC_FP8_E4M3>(acc[i][jj * 2 + 1], afrag[i], bfrag[2], bfrag[3], a_scale,
+                                                       sScaleW[(o + 8) * BLOCKS + chunk]);
+                        } else {
+                            mma_fp8_16832<SPC_FP8_E4M3>(acc[i][jj * 2], afrag[i], bfrag[0], bfrag[1]);
+                            mma_fp8_16832<SPC_FP8_E4M3>(acc[i][jj * 2 + 1], afrag[i], bfrag[2], bfrag[3]);
+                        }
                     }
                 }
                 continue;
@@ -515,47 +714,64 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
             }
     }
     // ---- pooled = counts > 0 ? running max : 0, through a ReLU when relu_pooled is set (a negative maximum
-    // becomes +0; the comparison leaves -0 and NaN as they are); arg-max slots; the largest stored magnitude
+    // becomes +0; the comparison leaves -0 and NaN as they are); arg-max slots; the ReLU mask; the largest stored
+    // magnitude; the stored values' e4m3 codes at the predicted scale (pooled_codes). One row (i, h) and 32 columns
+    // (four 8-column blocks) at a time: quad_transpose gives lane q all 8 columns of block q, which it stores in one
+    // piece (16 bytes of pooled values, 8 of arg-max slots and of codes, the mask byte), whole sectors per quad.
     uint32_t largest = 0u;  // bf16 bits of the largest |pooled| this thread stores (pooled_amax_out)
+    const Fp8Scale codes_scale = pooled_codes.codes != nullptr ? fp8_scale(pooled_codes.shift[1]) : Fp8Scale{};
     #pragma unroll
     for (int i = 0; i < MT; i++)
         #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            int col = wn * WARP_N + j * 8 + (lane & 3) * 2;
+        for (int h = 0; h < 2; h++) {
+            const int row = wm * WARP_M + i * 16 + (lane >> 2) + h * 8;
+            const int b = b0 + row;
+            const bool any = my_counts[i * 2 + h] > 0;  // false for the rows past the batch end
             #pragma unroll
-            for (int h = 0; h < 2; h++) {
-                int row = wm * WARP_M + i * 16 + (lane >> 2) + h * 8;
-                int b = b0 + row;
-                bool any = my_counts[i * 2 + h] > 0;  // false for the rows past the batch end
-                float p0 = any ? rmax[i][j][h * 2] : 0.0f;
-                float p1 = any ? rmax[i][j][h * 2 + 1] : 0.0f;
-                if (relu_pooled) {
-                    p0 = p0 < 0.0f ? 0.0f : p0;
-                    p1 = p1 < 0.0f ? 0.0f : p1;
+            for (int group = 0; group < WARP_N / 32; group++) {
+                uint32_t pooled_pairs[4], argmax_pairs[4] = {0u, 0u, 0u, 0u};  // by block j: columns 2 q, 2 q + 1
+                #pragma unroll
+                for (int jj = 0; jj < 4; jj++) {
+                    const int j = group * 4 + jj;
+                    float p0 = any ? rmax[i][j][h * 2] : 0.0f;
+                    float p1 = any ? rmax[i][j][h * 2 + 1] : 0.0f;
+                    if (relu_pooled) {
+                        p0 = p0 < 0.0f ? 0.0f : p0;
+                        p1 = p1 < 0.0f ? 0.0f : p1;
+                    }
+                    pooled_pairs[jj] = pack_bf16x2(p0, p1);
+                    if (STORE) {
+                        const uint32_t a4 = amax[i][j];
+                        argmax_pairs[jj] = ((a4 >> (h * 16)) & 0xFFu) | (((a4 >> (h * 16 + 8)) & 0xFFu) << 8);
+                    }
                 }
-                const uint32_t packed = pack_bf16x2(p0, p1);
-                // The ReLU mask byte of this row's columns [j * 8, j * 8 + 8) of the warp's 64: this lane holds two
-                // of the eight values (bits (lane & 3) * 2 and + 1), the four lanes with the same row hold the
-                // rest. The bits are those of the stored bf16 values, by the rule of spc_relu_mask_bf16. Every
-                // lane of the warp takes part in the shuffles, the rows past the batch end too.
-                uint32_t mask_byte = 0u;
-                if (pooled_mask_out != nullptr) {
-                    mask_byte = ((bf16_bits_to_f32(packed & 0xFFFFu) <= 0.0f ? 0u : 1u) |
-                                 (bf16_bits_to_f32(packed >> 16) <= 0.0f ? 0u : 2u))
-                                << ((lane & 3) * 2);
-                    mask_byte |= __shfl_xor_sync(0xffffffffu, mask_byte, 1);
-                    mask_byte |= __shfl_xor_sync(0xffffffffu, mask_byte, 2);
-                }
+                uint32_t pooled_values[4], argmax_values[4];  // by column pair k of this lane's block
+                quad_transpose(pooled_pairs, pooled_values);  // every lane, the rows past the batch end too
+                if (STORE) quad_transpose(argmax_pairs, argmax_values);
                 if (b >= B) continue;
-                *(uint32_t *) &pooled_out[(int64_t) b * pooled_row_stride + col] = packed;
-                largest = max(largest, max(packed & 0x7FFFu, (packed >> 16) & 0x7FFFu));
-                if (pooled_mask_out != nullptr && (lane & 3) == 0) {
-                    pooled_mask_out[(int64_t) b * pooled_mask_row_bytes + wn * (WARP_N / 8) + j] = (uint8_t) mask_byte;
+                const int col = wn * WARP_N + group * 32 + (lane & 3) * 8;  // this lane's 8 columns
+                *(uint4 *) &pooled_out[(int64_t) b * pooled_row_stride + col] =
+                    make_uint4(pooled_values[0], pooled_values[1], pooled_values[2], pooled_values[3]);
+                uint32_t mask_byte = 0u;  // the rule of spc_relu_mask_bf16: above zero (NaN included)
+                uint32_t code_pairs[4];
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const float lo = bf16_bits_to_f32(pooled_values[k] & 0xFFFFu);
+                    const float hi = bf16_bits_to_f32(pooled_values[k] >> 16);
+                    largest = max(largest, max(pooled_values[k] & 0x7FFFu, (pooled_values[k] >> 16) & 0x7FFFu));
+                    mask_byte |= (lo <= 0.0f ? 0u : 1u) << (2 * k) | (hi <= 0.0f ? 0u : 1u) << (2 * k + 1);
+                    code_pairs[k] = e4m3x2_at_scale(lo, hi, codes_scale);
+                }
+                if (pooled_mask_out != nullptr) {
+                    pooled_mask_out[(int64_t) b * pooled_mask_row_bytes + col / 8] = (uint8_t) mask_byte;
+                }
+                if (pooled_codes.codes != nullptr) {
+                    *(uint2 *) &pooled_codes.codes[(int64_t) b * pooled_codes.row_stride + col] =
+                        make_uint2(code_pairs[0] | (code_pairs[1] << 16), code_pairs[2] | (code_pairs[3] << 16));
                 }
                 if (STORE) {
-                    uint32_t a4 = amax[i][j];
-                    uint16_t ap = (uint16_t) (((a4 >> (h * 16)) & 0xFFu) | (((a4 >> (h * 16 + 8)) & 0xFFu) << 8));
-                    *(uint16_t *) &argmax_out[(int64_t) b * D + col] = ap;
+                    *(uint2 *) &argmax_out[(int64_t) b * D + col] =
+                        make_uint2(argmax_values[0] | (argmax_values[1] << 16), argmax_values[2] | (argmax_values[3] << 16));
                 }
             }
         }
@@ -581,7 +797,8 @@ cudaError_t allow_shared_memory(Kernel kernel, int smem_bytes, bool &done_flag) 
 template <int D, int F_PAD, int STORE, bool RMS, int FP8_MODE>
 cudaError_t launch(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input, int row_count,
                    uint16_t *pooled_out, int64_t pooled_row_stride, void *normed_out, uint8_t *argmax_out,
-                   uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes, uint32_t *pooled_amax_out) {
+                   uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes, uint32_t *pooled_amax_out,
+                   const SpcPooledCodes &pooled_codes) {
     static bool shared_memory_allowed = false;
     constexpr int smem_bytes = ForwardSmem<D, F_PAD, FP8_MODE>::BYTES;
     auto kernel = slot_encoder_forward_kernel<D, F_PAD, STORE, RMS, FP8_MODE>;
@@ -590,31 +807,38 @@ cudaError_t launch(cudaStream_t stream, const SpcSlotEncoderWeights &weights, co
     int grid = (row_count + BLOCK_B - 1) / BLOCK_B;
     kernel<<<grid, THREADS<D, F_PAD>, smem_bytes, stream>>>(
         input, weights.w1_padded, weights.b1, weights.gamma, weights.beta, weights.w2_chunked, weights.w2_fp8_chunked,
-        weights.w2_fp8_shift, weights.b2, normed_out, pooled_out, pooled_row_stride, argmax_out, row_count,
-        weights.relu_pooled, pooled_mask_out, pooled_mask_row_bytes, pooled_amax_out);
+        weights.w2_fp8_shift, weights.w2_mx_scales, weights.b2, normed_out, pooled_out, pooled_row_stride, argmax_out,
+        row_count,
+        weights.relu_pooled, pooled_mask_out, pooled_mask_row_bytes, pooled_amax_out, pooled_codes);
     return cudaGetLastError();
 }
 
-// The fourteen kernel variants of one shape: LayerNorm or RMSNorm; the second layer's input in bf16, emulated FP8
-// or native FP8 (SpcSlotEncoderWeights::fp8_normed 0, 1, 2); no stored activations, their bf16 values, or (native
-// only, SpcSlotEncoderWeights::normed_codes) their codes.
+// The twenty kernel variants of one shape: LayerNorm or RMSNorm; the second layer's input in bf16, emulated FP8,
+// native FP8 or block-scaled FP8 (SpcSlotEncoderWeights::fp8_normed 0 to 3); no stored activations, their bf16 values,
+// or (native and block-scaled only, SpcSlotEncoderWeights::normed_codes) their codes.
 template <int D, int F_PAD>
 cudaError_t launch_variant(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input,
                            int row_count, uint16_t *pooled_out, int64_t pooled_row_stride, void *normed_out,
                            uint8_t *argmax_out, uint8_t *pooled_mask_out, int64_t pooled_mask_row_bytes,
-                           uint32_t *pooled_amax_out) {
+                           uint32_t *pooled_amax_out, const SpcPooledCodes &pooled_codes) {
     const int store = normed_out == nullptr ? 0 : weights.normed_codes ? 2 : 1;
     const bool rms = weights.norm == SPC_ENCODER_NORM_RMS;
     const int mode = weights.fp8_normed;
-    if (mode < 0 || mode > 2) return cudaErrorInvalidValue;
+    if (mode < 0 || mode > 3) return cudaErrorInvalidValue;
     if (mode == 2 && (weights.w2_fp8_chunked == nullptr || weights.w2_fp8_shift == nullptr)) return cudaErrorInvalidValue;
+    if (mode == 3 && (weights.w2_fp8_chunked == nullptr || weights.w2_mx_scales == nullptr)) return cudaErrorInvalidValue;
     if (!normed_format_supported(&weights)) return cudaErrorInvalidValue;
 #define SPC_LAUNCH_FORWARD(STORE, RMS, MODE)                                                                     \
     launch<D, F_PAD, STORE, RMS, MODE>(stream, weights, input, row_count, pooled_out, pooled_row_stride, normed_out, \
-                                       argmax_out, pooled_mask_out, pooled_mask_row_bytes, pooled_amax_out)
+                                       argmax_out, pooled_mask_out, pooled_mask_row_bytes, pooled_amax_out,      \
+                                       pooled_codes)
 #define SPC_LAUNCH_FORWARD_MODE(MODE)                                                                              \
     if (store == 1) return rms ? SPC_LAUNCH_FORWARD(1, true, MODE) : SPC_LAUNCH_FORWARD(1, false, MODE);           \
     return rms ? SPC_LAUNCH_FORWARD(0, true, MODE) : SPC_LAUNCH_FORWARD(0, false, MODE)
+    if (mode == 3) {
+        if (store == 2) return rms ? SPC_LAUNCH_FORWARD(2, true, 3) : SPC_LAUNCH_FORWARD(2, false, 3);
+        SPC_LAUNCH_FORWARD_MODE(3);
+    }
     if (mode == 2) {
         if (store == 2) return rms ? SPC_LAUNCH_FORWARD(2, true, 2) : SPC_LAUNCH_FORWARD(2, false, 2);
         SPC_LAUNCH_FORWARD_MODE(2);
@@ -675,11 +899,16 @@ __device__ __forceinline__ void row_reduce_c_layout(const float vals[2][8][4], f
 }
 
 constexpr int KCHUNK = 32;  // W2 rows (outputs of the forward) per streamed chunk
-constexpr int LDW2B = KCHUNK + 16;  // bytes per sW2 row with native FP8 (codes of W2^T: [D][KCHUNK] per chunk)
+// bf16 per sW1 row: padded by 16 bytes with a native FP8 gradient, so that the 8 rows of one ldmatrix matrix lie in
+// different banks (32-byte rows put rows r and r + 4 in the same banks: Nsight Compute, 2026-11-23); the bf16 kernel
+// keeps F_PAD, its shared memory is at the limit at width 256.
+template <int F_PAD, bool NATIVE>
+constexpr int W1_ROW = NATIVE ? F_PAD + 8 : F_PAD;
 
-// Bytes of one of the two W2 stages: bf16 rows of W2 [KCHUNK][D + 8], or (native FP8) codes of W2^T [D][LDW2B].
+// Bytes of one of the two W2 stages: bf16 rows of W2 [KCHUNK][D + 8], or (native FP8) codes of W2^T [D][KCHUNK]
+// (w2_code_offset).
 template <int D, bool NATIVE>
-constexpr int W2_STAGE_BYTES = NATIVE ? D * LDW2B : KCHUNK * (D + 8) * 2;
+constexpr int W2_STAGE_BYTES = NATIVE ? D * KCHUNK : KCHUNK * (D + 8) * 2;
 
 // RMS: RMSNorm instead of LayerNorm (beta and grad_beta_partial are not touched).
 // GRAD_FP8: -1, or (native FP8, gpu_api.h SpcSlotEncoderFp8Gradient) the format the pooled gradient is rounded to at
@@ -687,17 +916,24 @@ constexpr int W2_STAGE_BYTES = NATIVE ? D * LDW2B : KCHUNK * (D + 8) * 2;
 // grad_encoded @ W2 then multiplies the gradient's codes (sA8, in the place of sA) by those of W2^T (w2t_fp8,
 // chunk-major [D/32][D][32], at the scale 2^*w2_fp8_shift) on the FP8 tensor cores: one m16n8k32 where the bf16 path
 // does two m16n8k16, which gives the same float32 sums, then both scales. Every other step is the bf16 path's.
-template <int D, int F_PAD, bool RMS, int GRAD_FP8>
+// MX (per-block scaling, with GRAD_FP8): grad_pooled is already rounded by rows (spc_mx_round_bf16_rows); a block's
+// scale is taken from its 32 values (four lanes, two shuffles), the codes and the scales of the tile go to sA8 and
+// sAscale, and GEMM3 multiplies them by W2^T's block codes with w2t_mx_scales (sWscale), scales applied in the
+// tensor core. grad_amax and w2_fp8_shift are not read.
+template <int D, int F_PAD, bool RMS, int GRAD_FP8, bool MX>
 __global__ void __launch_bounds__(32 * NWARPS_M * (D / WARP_N), 1)
 slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float *__restrict__ b1,
                              const float *__restrict__ gamma, const float *__restrict__ beta,
                              const uint16_t *__restrict__ w2, const uint8_t *__restrict__ w2t_fp8,
-                             const int32_t *__restrict__ w2_fp8_shift, const uint32_t *__restrict__ grad_amax,
+                             const int32_t *__restrict__ w2_fp8_shift, const uint8_t *__restrict__ w2t_mx_scales,
+                             const uint32_t *__restrict__ grad_amax,
                              const uint8_t *__restrict__ argmax, const uint16_t *__restrict__ grad_pooled,
                              float *__restrict__ grad_w1_partial, float *__restrict__ grad_b2_partial,
                              float *__restrict__ grad_gamma_partial, float *__restrict__ grad_beta_partial,
                              float *__restrict__ grad_b1_partial, int B, int64_t stride_grad_row, int rows_per_block) {
     constexpr bool NATIVE = GRAD_FP8 >= 0;
+    static_assert(!MX || NATIVE, "per-block scaling is a native FP8 gradient");
+    constexpr int BLOCKS = D / 32;  // blocks of 32 outputs of W2 (one per chunk of GEMM3)
     constexpr int NWARPS_N = D / WARP_N;
     constexpr int THREADS = 32 * NWARPS_M * NWARPS_N;
     constexpr int LDX = F_PAD + 8;
@@ -711,6 +947,7 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
     constexpr int X_PIECES_PER_THREAD = (X_PIECES + THREADS - 1) / THREADS;
     constexpr int POOL_PASSES = TILE_ROWS / ROWS_PER_PASS;
     constexpr int STAGE_BYTES = W2_STAGE_BYTES<D, NATIVE>;
+    constexpr int LDW1 = W1_ROW<F_PAD, NATIVE>;
     static_assert(LDX % 8 == 0, "sX rows start on 16-byte boundaries (cp.async)");
     static_assert(TILE_ROWS * LDA8 <= TILE_ROWS * LDA * 2, "the gradient's codes fit where its bf16 values would be");
     static_assert(!NATIVE || (D * KCHUNK / 16) % THREADS == 0, "a W2 chunk of codes is a whole number of copies per thread");
@@ -719,8 +956,8 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
     uint16_t *sX = (uint16_t *) smem_raw;            // [TILE_ROWS][LDX]
-    uint16_t *sW1 = sX + TILE_ROWS * LDX;            // [D][F_PAD]
-    unsigned char *sW2_bytes = (unsigned char *) (sW1 + D * F_PAD);  // [2] stages of STAGE_BYTES
+    uint16_t *sW1 = sX + TILE_ROWS * LDX;            // [D][LDW1]
+    unsigned char *sW2_bytes = (unsigned char *) (sW1 + D * LDW1);  // [2] stages of STAGE_BYTES
     uint16_t *sW2 = (uint16_t *) sW2_bytes;          // [2][KCHUNK][LDW2] (bf16 path)
     uint16_t *sA = (uint16_t *) (sW2_bytes + 2 * STAGE_BYTES);  // [TILE_ROWS][LDA]
     uint8_t *sA8 = (uint8_t *) sA;                   // native: the gradient's codes [TILE_ROWS][LDA8] until GEMM3 is done
@@ -729,6 +966,8 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
     float *sGamma = sCol + F_PAD * D;                // [D] each of gamma, beta, b1
     float *sBeta = sGamma + D;
     float *sB1 = sBeta + D;
+    uint8_t *sAscale = (uint8_t *) (sB1 + D);         // MX: [TILE_ROWS][BLOCKS], the scales of the tile's codes
+    uint8_t *sWscale = sAscale + TILE_ROWS * BLOCKS;  // MX: [D][BLOCKS], W2^T's (input n, block = chunk)
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -738,12 +977,15 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
 
     for (int i = tid; i < D * (F_PAD / 8); i += THREADS) {
         int n = i / (F_PAD / 8), q = i % (F_PAD / 8);
-        *(uint4 *) &sW1[n * F_PAD + q * 8] = *(const uint4 *) &w1[n * F_PAD + q * 8];
+        *(uint4 *) &sW1[n * LDW1 + q * 8] = *(const uint4 *) &w1[n * F_PAD + q * 8];
     }
     for (int i = tid; i < D; i += THREADS) {
         sGamma[i] = gamma[i];
         if (!RMS) sBeta[i] = beta[i];
         sB1[i] = b1[i];
+    }
+    if constexpr (MX) {
+        for (int i = tid; i < D * BLOCKS; i += THREADS) sWscale[i] = w2t_mx_scales[(i / BLOCKS) * mx_scale_stride(D) + i % BLOCKS];
     }
     float *sAccW1 = sCol;  // [D][F_PAD] W1 weight gradient of this block
     for (int i = tid; i < D * F_PAD; i += THREADS) sAccW1[i] = 0.0f;
@@ -757,7 +999,7 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
             for (int i = 0; i < (D * KCHUNK / 16) / THREADS; i++) {
                 int e = tid + i * THREADS;
                 int n = e >> 1, q = e & 1;
-                cp_async16(smem_u32(dst + n * LDW2B + q * 16), src + n * KCHUNK + q * 16);
+                cp_async16(smem_u32(dst + w2_code_offset(n, q)), src + n * KCHUNK + q * 16);
             }
         } else {
             const uint16_t *src = w2 + (int64_t) chunk * KCHUNK * D;
@@ -796,7 +1038,7 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
     // native: the pooled gradient's rounding (the scale of spc_fp8_round_bf16_with_amax) and GEMM3's two scales
     Fp8TensorScale grad_scale{};
     float gemm3_scale = 1.0f;
-    if constexpr (NATIVE) {
+    if constexpr (NATIVE && !MX) {
         grad_scale = fp8_tensor_scale(*grad_amax, GRAD_FP8);
         gemm3_scale = ldexpf(1.0f, grad_scale.shift + *w2_fp8_shift);
     }
@@ -822,7 +1064,7 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
             int r = e / (F_PAD / 8), q = e % (F_PAD / 8);
             int64_t row = row0 + r;
             if (row < total_rows) {
-                cp_async16(smem_u32(&sX[r * LDX + q * 8]), input.x_by_row + row * F_PAD + q * 8);
+                cp_async16(smem_u32(&sX[r * LDX + q * 8]), slot_input_pair(input, (uint32_t) row, F_PAD) + q * 8);
             } else {
                 *(uint4 *) &sX[r * LDX + q * 8] = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -857,6 +1099,19 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
             const uint2 am = next_argmax;
             const uint4 gpl = next_grad;
             if (pass + 1 < POOL_PASSES) load_pool_pass(pass + 1);
+            Fp8TensorScale block_scale{};  // MX: the scale of the block of 32 features this piece is in (of row b)
+            if constexpr (MX) {
+                // the values are on their blocks' grid already: the block's largest magnitude gives its scale back
+                // exactly; the four pieces of a block are four neighbouring lanes (every lane takes part)
+                uint32_t largest = 0u;
+                const uint32_t words[4] = {gpl.x, gpl.y, gpl.z, gpl.w};
+                #pragma unroll
+                for (int t = 0; t < 4; t++) largest = max(largest, max(words[t] & 0x7FFFu, (words[t] >> 16) & 0x7FFFu));
+                largest = max(largest, __shfl_xor_sync(0xffffffffu, largest, 1));
+                largest = max(largest, __shfl_xor_sync(0xffffffffu, largest, 2));
+                block_scale = fp8_tensor_scale(largest, GRAD_FP8);
+                if (p % 4 == 0) sAscale[r * BLOCKS + p / 4] = (uint8_t) mx_scale_byte(block_scale);
+            }
             if (row < total_rows) {
                 uint32_t lane_s = tile_s + (uint32_t) r;
                 uint32_t wraps = (uint32_t) ((float) lane_s * inv_s + half_inv_s);
@@ -873,7 +1128,14 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
                         float gv = bf16_bits_to_f32((gw[t] >> (16 * e)) & 0xFFFFu);
                         out[e] = (valid && winner == s) ? gv : 0.0f;
                     }
-                    if constexpr (NATIVE) {
+                    if constexpr (MX) {
+                        // the values are on the grid: their codes at the block's scale (NaN codes for a block that
+                        // is not finite), and the bias sums the values as they are
+                        float unused_lo, unused_hi;
+                        packed[t] = block_scale.not_finite ? 0x7F7Fu
+                                                           : fp8x2_codes_and_values<GRAD_FP8>(out[0], out[1], block_scale.scale,
+                                                                                              unused_lo, unused_hi);
+                    } else if constexpr (NATIVE) {
                         // the emulation's rounding of the pooled gradient, here at load: two codes, and the values
                         // they stand for go into the bias gradient (a tensor that is not finite: NaN codes, and the
                         // bias sums the values as the emulation, which leaves such a tensor unrounded, does)
@@ -918,7 +1180,7 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
                 int m = lane >> 3, r = lane & 7;
                 int n = wn * WARP_N + jj * 16 + (m >> 1) * 8 + r;
                 int k = kk * 16 + (m & 1) * 8;
-                ldmatrix_x4(bfrag, sW1_base + (n * F_PAD + k) * 2);
+                ldmatrix_x4(bfrag, sW1_base + (n * LDW1 + k) * 2);
                 #pragma unroll
                 for (int i = 0; i < 2; i++) {
                     mma_16816(pre[i][jj * 2], afrag[i], bfrag[0], bfrag[1]);
@@ -965,12 +1227,21 @@ slot_encoder_backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1
                     uint32_t bfrag[4];
                     int m = lane >> 3, r = lane & 7;
                     int n = wn * WARP_N + jj * 16 + (m >> 1) * 8 + r;
-                    int byte = (m & 1) * 16;
-                    ldmatrix_x4(bfrag, stage_base + n * LDW2B + byte);
+                    ldmatrix_x4(bfrag, stage_base + w2_code_offset(n, m & 1));
                     #pragma unroll
                     for (int i = 0; i < 2; i++) {
-                        mma_fp8_16832<GRAD_FP8>(gnr[i][jj * 2], afrag[i], bfrag[0], bfrag[1]);
-                        mma_fp8_16832<GRAD_FP8>(gnr[i][jj * 2 + 1], afrag[i], bfrag[2], bfrag[3]);
+                        if constexpr (MX) {
+                            // the rows and columns this lane supplies (fp8_common.cuh, mma_mx_16832)
+                            const uint32_t a_scale = sAscale[(wm * WARP_M + i * 16 + (lane >> 2) + 8 * (lane & 1)) * BLOCKS + chunk];
+                            const int column = wn * WARP_N + jj * 16 + (lane >> 2);
+                            mma_mx_16832<GRAD_FP8>(gnr[i][jj * 2], afrag[i], bfrag[0], bfrag[1], a_scale,
+                                                   sWscale[column * BLOCKS + chunk]);
+                            mma_mx_16832<GRAD_FP8>(gnr[i][jj * 2 + 1], afrag[i], bfrag[2], bfrag[3], a_scale,
+                                                   sWscale[(column + 8) * BLOCKS + chunk]);
+                        } else {
+                            mma_fp8_16832<GRAD_FP8>(gnr[i][jj * 2], afrag[i], bfrag[0], bfrag[1]);
+                            mma_fp8_16832<GRAD_FP8>(gnr[i][jj * 2 + 1], afrag[i], bfrag[2], bfrag[3]);
+                        }
                     }
                 }
             } else {
@@ -1208,11 +1479,12 @@ template <int D, int F_PAD>
 constexpr int COLUMN_SCRATCH_ROWS = (F_PAD > ROWS_PER_PASS<D, F_PAD> ? F_PAD : ROWS_PER_PASS<D, F_PAD>) > 4
                                         ? (F_PAD > ROWS_PER_PASS<D, F_PAD> ? F_PAD : ROWS_PER_PASS<D, F_PAD>)
                                         : 4;
-template <int D, int F_PAD, bool NATIVE>
-constexpr int SMEM_BYTES = (TILE_ROWS * (F_PAD + 8) + D * F_PAD + TILE_ROWS * (D + 8)) * 2 + 2 * W2_STAGE_BYTES<D, NATIVE> +
-                           ((D / WARP_N) * TILE_ROWS + COLUMN_SCRATCH_ROWS<D, F_PAD> * D + 3 * D) * 4;
-static_assert(SMEM_BYTES<256, 16, false> <= 101376 && SMEM_BYTES<256, 16, true> <= 101376 &&
-                  SMEM_BYTES<128, 32, false> <= 101376 && SMEM_BYTES<128, 32, true> <= 101376,
+template <int D, int F_PAD, bool NATIVE, bool MX>
+constexpr int SMEM_BYTES = (TILE_ROWS * (F_PAD + 8) + D * W1_ROW<F_PAD, NATIVE> + TILE_ROWS * (D + 8)) * 2 + 2 * W2_STAGE_BYTES<D, NATIVE> +
+                           ((D / WARP_N) * TILE_ROWS + COLUMN_SCRATCH_ROWS<D, F_PAD> * D + 3 * D) * 4 +
+                           (MX ? (TILE_ROWS + D) * (D / 32) : 0);
+static_assert(SMEM_BYTES<256, 16, false, false> <= 101376 && SMEM_BYTES<256, 16, true, true> <= 101376 &&
+                  SMEM_BYTES<128, 32, false, false> <= 101376 && SMEM_BYTES<128, 32, true, true> <= 101376,
               "within the 99 KiB of shared memory a block may have on sm_120");
 
 // Lanes (batch row, slot pairs) per block: enough blocks for BLOCKS_PER_SM_TARGET waves, capped so the W1 partials
@@ -1232,113 +1504,263 @@ int rows_per_block(int64_t rows, int sm_count) {
 namespace w2grad {
 
 constexpr int FEATURES_PER_BLOCK = 64;
-constexpr int FEATURES_PER_THREAD = 8;
-constexpr int INPUTS_PER_THREAD = 8;
 constexpr int ROW_BLOCKS_PER_SM = 2;
 constexpr int MIN_ROWS_PER_BLOCK = 16;
+// A thread's share of a block's 64 features x D inputs: 8 x 8 with bf16 values (one 16-byte gather per feature and
+// batch row), 2 x 32 with codes (STORED 1, 2: two 16-byte gathers at one address per feature and batch row). With
+// codes the loop is bound by instruction issue, and per batch row a thread computes the gathers' addresses and the
+// gradient's codes for its features: 4 x 16 needed twice that (PLAN.md, 2026-11-24 02:00 and 04:00).
+template <int STORED>
+constexpr int FEATURES_PER_THREAD = STORED == 0 ? 8 : 2;
+template <int STORED>
+constexpr int INPUTS_PER_THREAD = STORED == 0 ? 8 : 32;
 
-// 8 stored inputs of one slot: 8 bf16 values, or 8 e4m3 codes (SpcSlotEncoderWeights::normed_codes)
-template <bool CODES>
-struct StoredInputs {
-    using Word = uint4;
-};
-template <>
-struct StoredInputs<true> {
-    using Word = uint2;
-};
 
-// grad_w2[n][k] = sum_b grad_pooled[b][n] * normed[b, argmax[b][n]][k]; a thread owns 8 features n x 8 inputs k.
+// d = a * b + c with f16 a and b and float32 c and d, one rounding (PTX fma.rn.f32.f16: one FHFMA on sm_120a)
+__device__ __forceinline__ float fma_f16_f16_f32(uint16_t a, uint16_t b, float c) {
+    float d;
+    asm("fma.rn.f32.f16 %0, %1, %2, %3;" : "=f"(d) : "h"(a), "h"(b), "f"(c));
+    return d;
+}
+// two e4m3 codes (low 16 bits, the first in the low byte) -> two f16 (exact: every e4m3 value is an f16 value)
+__device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t codes) {
+    uint32_t halves;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(halves) : "h"((uint16_t) (codes & 0xFFFFu)));
+    return halves;
+}
+
+// grad_w2[n][k] = sum_b grad_pooled[b][n] * normed[b, argmax[b][n]][k]; a thread owns FEATURES_PER_THREAD features n x
+// INPUTS_PER_THREAD inputs k.
 // CODES: normed holds e4m3 codes, each standing for its value times 2^SPC_FP8_NORMED_SHIFT. That power of two moves
 // onto the gradient, exactly (a bf16 value times 2^-3 is a float32 value, subnormals included, and no float flushes
 // to zero here), so every fused product and every sum is the one the bf16 values give, bit for bit.
 // GRAD_FP8 (native FP8, as in the main kernel): the pooled gradient is rounded at load to that format at the scale
 // of *grad_amax, as spc_fp8_round_bf16_with_amax rounds it.
-template <int D, bool CODES, int GRAD_FP8>
-__global__ void __launch_bounds__(D, 2)
+// STORED: normed holds bf16 values (0), codes at the fixed scale (1, SpcSlotEncoderWeights::normed_codes 1) or codes
+// followed by their block scales (2, per-block scaling: the scale of row (b, slot) and inputs k0 .. k0 + 15, which lie in
+// one block, moves onto the gradient like the fixed one; exact unless the product is a subnormal float32).
+// Codes at the fixed scale with a finite FP8 gradient (STORED 1, GRAD_FP8, the native path): both factors of every
+// product are FP8 codes, which f16 holds exactly, so the products run as f16 x f16 + float32 (FHFMA: 1 instruction per
+// product, the codes unpacked two at a time) and both scales (the gradient's 2^shift, the activations'
+// 2^SPC_FP8_NORMED_SHIFT) multiply the float32 sums once at the end. Powers of two: the sums are the other paths' sums
+// times that factor, exactly, while no sum or product is a subnormal float32 in either form (gradients above about
+// 2^-90). The kernel was bound by instruction issue (Nsight Compute, 2026-11-24, job 7524: issue slots 81 %).
+// Blocks per SM the kernel is built for: two for bf16 values; with codes as many as hold 512 threads, so a grid of
+// ROW_BLOCKS_PER_SM row blocks per SM for each of the D / 64 feature ranges is one wave whatever D is (D = 128 at two
+// blocks per SM took 147 registers, fitted 3 blocks of 4 warps per SM and ran 1.33 waves).
+template <int D, int STORED>
+constexpr int W2_MIN_BLOCKS = STORED == 0 ? 2 : 512 / D;
+
+template <int D, int STORED, int GRAD_FP8>
+__global__ void __launch_bounds__(D, W2_MIN_BLOCKS<D, STORED>)
 slot_encoder_w2_kernel(SpcSlotInput input, const void *__restrict__ normed, const uint8_t *__restrict__ argmax,
                        const uint16_t *__restrict__ grad_pooled, const uint32_t *__restrict__ grad_amax,
                        float *__restrict__ grad_w2_partial, int B, int64_t stride_grad_row, int rows_per_block) {
-    constexpr int INPUT_GROUPS = D / INPUTS_PER_THREAD;
+    constexpr bool CODES = STORED != 0;
+    constexpr int FPT = FEATURES_PER_THREAD<STORED>, IPT = INPUTS_PER_THREAD<STORED>;
+    constexpr int INPUT_GROUPS = D / IPT;
     constexpr int FEATURE_RANGES = D / FEATURES_PER_BLOCK;
-    using Word = typename StoredInputs<CODES>::Word;
     constexpr int64_t VALUE_BYTES = CODES ? 1 : 2;
+    static_assert(INPUT_GROUPS * (FEATURES_PER_BLOCK / FPT) == D, "D threads cover a block's features and inputs");
+    constexpr int GATHERS = IPT * (int) VALUE_BYTES / 16;  // 16-byte loads per feature and batch row
+    static_assert(GATHERS * 16 == IPT * VALUE_BYTES && (GATHERS == 1 || GATHERS == 2), "16 or 32 bytes per gather");
+    static_assert(STORED != 2 || IPT <= 32, "a thread's inputs lie in one block of 32 (one scale)");
     const int S = input.slot_count;
     const int tid = threadIdx.x;
     const int row_block = blockIdx.x / FEATURE_RANGES;
-    const int n0 = (blockIdx.x % FEATURE_RANGES) * FEATURES_PER_BLOCK + (tid / INPUT_GROUPS) * FEATURES_PER_THREAD;
-    const int k0 = (tid % INPUT_GROUPS) * INPUTS_PER_THREAD;
+    const int n0 = (blockIdx.x % FEATURE_RANGES) * FEATURES_PER_BLOCK + (tid / INPUT_GROUPS) * FPT;
+    const int k0 = (tid % INPUT_GROUPS) * IPT;
     const int b_start = row_block * rows_per_block;
     const int b_end = min(B, b_start + rows_per_block);
-    const float grad_scale = CODES ? fp8_scale(SPC_FP8_NORMED_SHIFT).from_format : 1.0f;
+    const float grad_scale = STORED == 1 ? fp8_scale(SPC_FP8_NORMED_SHIFT).from_format : 1.0f;
+    // STORED 2: the scales behind the codes, by rows of (b, slot), the block of this thread's inputs
+    const uint8_t *block_scales = STORED == 2 ? (const uint8_t *) normed + (int64_t) B * S * D + k0 / 32 : nullptr;
+    const int scale_stride = mx_scale_stride(D);
     Fp8TensorScale grad_rounding{};
     if constexpr (GRAD_FP8 >= 0) grad_rounding = fp8_tensor_scale(*grad_amax, GRAD_FP8);
+    // the f16 products (above): codes at the fixed scale, a finite FP8 gradient
+    const bool f16_products = STORED == 1 && GRAD_FP8 >= 0 && !grad_rounding.not_finite;
 
-    float acc[FEATURES_PER_THREAD][INPUTS_PER_THREAD];
+    float acc[FPT][IPT];
     #pragma unroll
-    for (int i = 0; i < FEATURES_PER_THREAD; i++)
+    for (int i = 0; i < FPT; i++)
         #pragma unroll
-        for (int j = 0; j < INPUTS_PER_THREAD; j++) acc[i][j] = 0.0f;
+        for (int j = 0; j < IPT; j++) acc[i][j] = 0.0f;
 
-    uint2 winners_next = *(const uint2 *) &argmax[(int64_t) b_start * D + n0];
-    uint4 grads_next = *(const uint4 *) &grad_pooled[(int64_t) b_start * stride_grad_row + n0];
-    int valid_next = input_valid_count(input, b_start);
-    for (int b = b_start; b < b_end; b++) {
-        const uint32_t winners[2] = {winners_next.x, winners_next.y};
-        const uint32_t grads[4] = {grads_next.x, grads_next.y, grads_next.z, grads_next.w};
-        const int valid_count = valid_next;
-        // the stored inputs of row b, slot 0, input k0 (one byte per code, two per bf16 value)
+    // Loads run ahead of their use. The arg-max slots, the gradient and the valid count of a batch row are loaded
+    // LOOKAHEAD rows ahead; with stored codes the inputs gathered from the winning slots one row ahead too (their slots
+    // are known by then): the kernel waited on those gathered loads most of its time (Nsight Compute, 2026-11-23:
+    // long-scoreboard stalls 47 % + 22 %). bf16 values keep the gathers in the same row: their double set would not
+    // fit the 128 registers of two blocks per SM. Most gathers hit L1 (the features a slot wins gather the same row):
+    // staging them through a cp.async ring in shared memory, 3 rows ahead, took L1's room and was 15 % slower (job
+    // 7556, 2026-11-24).
+#ifndef SPC_W2_GATHER_AHEAD
+#define SPC_W2_GATHER_AHEAD 1
+#endif
+    constexpr int LOOKAHEAD = CODES && SPC_W2_GATHER_AHEAD ? 2 : 1;
+    constexpr bool GATHER_AHEAD = LOOKAHEAD == 2;
+    struct RowLoads {
+        uint32_t winners[(FPT + 3) / 4];  // the arg-max slots of this thread's features, four per word
+        uint32_t grads[FPT / 2];          // their gradient values, bf16 pairs
+        int valid;                        // the row's valid-slot count
+    };
+    const auto load_row = [&](int b) {
+        RowLoads row;
+        const uint8_t *winners = &argmax[(int64_t) b * D + n0];
+        const uint16_t *grads = &grad_pooled[(int64_t) b * stride_grad_row + n0];
+        if constexpr (FPT == 8) {
+            const uint2 w = *(const uint2 *) winners;
+            const uint4 g = *(const uint4 *) grads;
+            row.winners[0] = w.x;
+            row.winners[1] = w.y;
+            row.grads[0] = g.x;
+            row.grads[1] = g.y;
+            row.grads[2] = g.z;
+            row.grads[3] = g.w;
+        } else {
+            static_assert(FPT == 2, "8 or 2 features per thread");
+            row.winners[0] = *(const uint16_t *) winners;
+            row.grads[0] = *(const uint32_t *) grads;
+        }
+        row.valid = input_valid_count(input, b);
+        return row;
+    };
+    // the winning slot of feature i (byte i of the winners, one byte permutation)
+    const auto slot_of = [&](const RowLoads &row, int i) {
+        return (int) __byte_perm(row.winners[i >> 2], 0u, 0x4440u | (uint32_t) (i & 3));
+    };
+    using Gathered = uint4[GATHERS];
+    // the stored inputs k0 .. k0 + IPT - 1 of the winning slot of each feature in row b: from the row's base, the slot's
+    // offset in 32 bits (S * D values per row, the slot's D)
+    const auto gather = [&](int b, const RowLoads &row, Gathered (&acts)[FPT]) {
         const unsigned char *row_base = (const unsigned char *) normed + ((int64_t) b * S * D + k0) * VALUE_BYTES;
-        Word acts[FEATURES_PER_THREAD];
         #pragma unroll
-        for (int i = 0; i < FEATURES_PER_THREAD; i++) {
-            uint32_t slot = (winners[i >> 2] >> (8 * (i & 3))) & 0xFFu;
-            acts[i] = *(const Word *) (row_base + (int64_t) slot * D * VALUE_BYTES);
+        for (int i = 0; i < FPT; i++) {
+            const uint4 *from = (const uint4 *) (row_base + (uint32_t) slot_of(row, i) * (uint32_t) (D * VALUE_BYTES));
+            #pragma unroll
+            for (int v = 0; v < GATHERS; v++) acts[i][v] = from[v];
         }
-        if (b + 1 < b_end) {
-            winners_next = *(const uint2 *) &argmax[(int64_t) (b + 1) * D + n0];
-            grads_next = *(const uint4 *) &grad_pooled[(int64_t) (b + 1) * stride_grad_row + n0];
-            valid_next = input_valid_count(input, b + 1);
-        }
-        float grad_values[FEATURES_PER_THREAD];  // of this thread's features (native: rounded as the tensor is)
-        #pragma unroll
-        for (int i = 0; i < FEATURES_PER_THREAD; i++) grad_values[i] = __uint_as_float((grads[i >> 1] >> (16 * (i & 1))) << 16);
-        if constexpr (GRAD_FP8 >= 0) {
-            if (!grad_rounding.not_finite) {
+    };
+    // the row's products, added in the same order whichever loop below feeds them
+    const auto accumulate_row = [&](int b, const RowLoads &row, const Gathered (&acts)[FPT]) {
+        const int valid_count = row.valid;
+        if (STORED == 1 && GRAD_FP8 >= 0 && f16_products) {
+            // the gradient's codes as f16 pairs (feature 2 q in the low half of pair q), zero where the winning slot is
+            // not valid (the code of +0)
+            uint32_t grad_pairs[FPT / 2];
+            #pragma unroll
+            for (int q = 0; q < FPT / 2; q++) {
+                const float lo = __uint_as_float(row.grads[q] << 16), hi = __uint_as_float(row.grads[q] & 0xFFFF0000u);
+                uint32_t codes = GRAD_FP8 == SPC_FP8_E4M3
+                                     ? f32x2_to_e4m3x2(lo * grad_rounding.scale.into_format, hi * grad_rounding.scale.into_format)
+                                     : f32x2_to_e5m2x2(lo * grad_rounding.scale.into_format, hi * grad_rounding.scale.into_format);
+                codes &= (slot_of(row, 2 * q) < valid_count ? 0x00FFu : 0u) | (slot_of(row, 2 * q + 1) < valid_count ? 0xFF00u : 0u);
+                // an e5m2 code is the high byte of its f16; e4m3 codes convert exactly
+                grad_pairs[q] = GRAD_FP8 == SPC_FP8_E4M3 ? e4m3x2_to_f16x2(codes) : __byte_perm(codes, 0u, 0x1404);
+            }
+            #pragma unroll
+            for (int i = 0; i < FPT; i++) {
+                const uint16_t grad = (uint16_t) (grad_pairs[i >> 1] >> (16 * (i & 1)));
                 #pragma unroll
-                for (int i = 0; i < FEATURES_PER_THREAD; i += 2) {
-                    fp8x2_codes_and_values<GRAD_FP8>(grad_values[i], grad_values[i + 1], grad_rounding.scale,
-                                                     grad_values[i], grad_values[i + 1]);
+                for (int v = 0; v < GATHERS; v++) {
+                    const uint32_t words[4] = {acts[i][v].x, acts[i][v].y, acts[i][v].z, acts[i][v].w};
+                    #pragma unroll
+                    for (int w = 0; w < 4; w++) {
+                        const int k = 16 * v + 4 * w;
+                        const uint32_t low = e4m3x2_to_f16x2(words[w]), high = e4m3x2_to_f16x2(words[w] >> 16);
+                        acc[i][k] = fma_f16_f16_f32(grad, (uint16_t) low, acc[i][k]);
+                        acc[i][k + 1] = fma_f16_f16_f32(grad, (uint16_t) (low >> 16), acc[i][k + 1]);
+                        acc[i][k + 2] = fma_f16_f16_f32(grad, (uint16_t) high, acc[i][k + 2]);
+                        acc[i][k + 3] = fma_f16_f16_f32(grad, (uint16_t) (high >> 16), acc[i][k + 3]);
+                    }
+                }
+            }
+        } else {
+            float grad_values[FPT];  // of this thread's features (native: rounded as the tensor is)
+            #pragma unroll
+            for (int i = 0; i < FPT; i++) grad_values[i] = __uint_as_float((row.grads[i >> 1] >> (16 * (i & 1))) << 16);
+            if constexpr (GRAD_FP8 >= 0) {
+                if (!grad_rounding.not_finite) {
+                    #pragma unroll
+                    for (int i = 0; i < FPT; i += 2) {
+                        fp8x2_codes_and_values<GRAD_FP8>(grad_values[i], grad_values[i + 1], grad_rounding.scale,
+                                                         grad_values[i], grad_values[i + 1]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < FPT; i++) {
+                const int slot = slot_of(row, i);
+                // a row without valid slots carries no gradient: masked by bits so sm_120 emits no branch
+                const uint32_t keep = (uint32_t) ((slot - valid_count) >> 31);
+                const float grad = __uint_as_float(__float_as_uint(grad_values[i]) & keep);
+                if constexpr (CODES) {
+                    float scaled_grad = grad * grad_scale;
+                    if constexpr (STORED == 2) scaled_grad = grad * mx_scale_value(block_scales[((int64_t) b * S + slot) * scale_stride]);
+                    #pragma unroll
+                    for (int v = 0; v < GATHERS; v++) {
+                        const uint32_t words[4] = {acts[i][v].x, acts[i][v].y, acts[i][v].z, acts[i][v].w};
+                        #pragma unroll
+                        for (int w = 0; w < 4; w++) {
+                            float values[4];
+                            e4m3x4_to_f32(words[w], values);
+                            #pragma unroll
+                            for (int t = 0; t < 4; t++) acc[i][16 * v + 4 * w + t] += scaled_grad * values[t];
+                        }
+                    }
+                } else {
+                    const uint32_t words[4] = {acts[i][0].x, acts[i][0].y, acts[i][0].z, acts[i][0].w};
+                    #pragma unroll
+                    for (int t = 0; t < 4; t++) {
+                        acc[i][t * 2] += grad * __uint_as_float(words[t] << 16);
+                        acc[i][t * 2 + 1] += grad * __uint_as_float(words[t] & 0xFFFF0000u);
+                    }
                 }
             }
         }
+    };
+    RowLoads rows[LOOKAHEAD];
+    #pragma unroll
+    for (int ahead = 0; ahead < LOOKAHEAD; ahead++) {
+        if (b_start + ahead < b_end) rows[ahead] = load_row(b_start + ahead);
+    }
+    Gathered acts[FPT];
+    if constexpr (GATHER_AHEAD) {
+        if (b_start < b_end) gather(b_start, rows[0], acts);
+    }
+    // with codes two batch rows per pass: the copies of the look-ahead buffers between rows become renamed registers
+    // (bf16 values: no room for that in 128 registers)
+    constexpr int ROW_UNROLL = CODES ? 2 : 1;
+    #pragma unroll ROW_UNROLL
+    for (int b = b_start; b < b_end; b++) {
+        const RowLoads row = rows[0];
+        Gathered acts_next[FPT];
+        if constexpr (GATHER_AHEAD) {
+            if (b + 1 < b_end) gather(b + 1, rows[1], acts_next);
+        } else {
+            gather(b, row, acts);
+        }
         #pragma unroll
-        for (int i = 0; i < FEATURES_PER_THREAD; i++) {
-            int slot = (int) ((winners[i >> 2] >> (8 * (i & 3))) & 0xFFu);
-            // a row without valid slots carries no gradient: masked by bits so sm_120 emits no branch
-            uint32_t keep = (uint32_t) ((slot - valid_count) >> 31);
-            float grad = __uint_as_float(__float_as_uint(grad_values[i]) & keep);
-            if constexpr (CODES) {
-                const float scaled_grad = grad * grad_scale;
-                float values[8];
-                e4m3x4_to_f32(acts[i].x, values);
-                e4m3x4_to_f32(acts[i].y, values + 4);
+        for (int ahead = 0; ahead + 1 < LOOKAHEAD; ahead++) rows[ahead] = rows[ahead + 1];
+        if (b + LOOKAHEAD < b_end) rows[LOOKAHEAD - 1] = load_row(b + LOOKAHEAD);
+        accumulate_row(b, row, acts);
+        if constexpr (GATHER_AHEAD) {
+            #pragma unroll
+            for (int i = 0; i < FPT; i++)
                 #pragma unroll
-                for (int t = 0; t < 8; t++) acc[i][t] += scaled_grad * values[t];
-            } else {
-                const uint32_t words[4] = {acts[i].x, acts[i].y, acts[i].z, acts[i].w};
-                #pragma unroll
-                for (int t = 0; t < 4; t++) {
-                    acc[i][t * 2] += grad * __uint_as_float(words[t] << 16);
-                    acc[i][t * 2 + 1] += grad * __uint_as_float(words[t] & 0xFFFF0000u);
-                }
-            }
+                for (int v = 0; v < GATHERS; v++) acts[i][v] = acts_next[i][v];
         }
     }
+    // the f16 products' sums are of codes: times both scales they are the values' sums
+    const float sum_scale = f16_products ? ldexpf(1.0f, grad_rounding.shift + SPC_FP8_NORMED_SHIFT) : 1.0f;
     #pragma unroll
-    for (int i = 0; i < FEATURES_PER_THREAD; i++) {
+    for (int i = 0; i < FPT; i++) {
         float *dst = grad_w2_partial + ((int64_t) row_block * D + n0 + i) * D + k0;
-        *(float4 *) dst = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-        *(float4 *) (dst + 4) = make_float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
+        #pragma unroll
+        for (int q = 0; q < IPT / 4; q++) {
+            *(float4 *) (dst + 4 * q) = make_float4(acc[i][4 * q] * sum_scale, acc[i][4 * q + 1] * sum_scale,
+                                                    acc[i][4 * q + 2] * sum_scale, acc[i][4 * q + 3] * sum_scale);
+        }
     }
 }
 
@@ -1351,14 +1773,14 @@ int rows_per_block(int row_count, int sm_count) {
 }  // namespace w2grad
 
 // GRAD_FP8: -1 (bf16) or the format of a native FP8 gradient (SpcSlotEncoderFp8Gradient; grad_amax its amax word).
-template <int D, int F_PAD, bool RMS, int GRAD_FP8>
+template <int D, int F_PAD, bool RMS, int GRAD_FP8, bool MX>
 static cudaError_t launch_backward(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input,
                                    int row_count, const uint16_t *grad_pooled, int64_t grad_row_stride,
                                    const uint32_t *grad_amax, const uint8_t *argmax, const SpcSlotEncoderScratch &scratch,
                                    int sm_count, int *block_count_out) {
     static bool shared_memory_allowed = false;
-    constexpr int smem_bytes = bwd::SMEM_BYTES<D, F_PAD, (GRAD_FP8 >= 0)>;
-    auto kernel = bwd::slot_encoder_backward_kernel<D, F_PAD, RMS, GRAD_FP8>;
+    constexpr int smem_bytes = bwd::SMEM_BYTES<D, F_PAD, (GRAD_FP8 >= 0), MX>;
+    auto kernel = bwd::slot_encoder_backward_kernel<D, F_PAD, RMS, GRAD_FP8, MX>;
     cudaError_t error = fwd::allow_shared_memory(kernel, smem_bytes, shared_memory_allowed);
     if (error != cudaSuccess) return error;
     int64_t rows = (int64_t) row_count * input.slot_count;
@@ -1369,13 +1791,14 @@ static cudaError_t launch_backward(cudaStream_t stream, const SpcSlotEncoderWeig
     int64_t vec_stride = (int64_t) scratch.block_capacity * D;
     kernel<<<blocks, bwd::THREADS<D, F_PAD>, smem_bytes, stream>>>(
         input, weights.w1_padded, weights.b1, weights.gamma, weights.beta, weights.w2, weights.w2t_fp8_chunked,
-        weights.w2_fp8_shift, grad_amax, argmax, grad_pooled, scratch.w1_partial, vec, vec + vec_stride,
+        weights.w2_fp8_shift, weights.w2t_mx_scales, grad_amax, argmax, grad_pooled, scratch.w1_partial, vec, vec + vec_stride,
         vec + 2 * vec_stride, vec + 3 * vec_stride, row_count, grad_row_stride, rows_per_block);
     *block_count_out = blocks;
     return cudaGetLastError();
 }
 
-// The six variants of one shape: LayerNorm or RMSNorm, and a bf16 or native FP8 (e4m3 or e5m2) gradient.
+// The ten variants of one shape: LayerNorm or RMSNorm, and a bf16, native FP8 (e4m3 or e5m2) or block-scaled FP8
+// gradient.
 template <int D, int F_PAD>
 static cudaError_t launch_backward_variant(cudaStream_t stream, const SpcSlotEncoderWeights &weights,
                                            const SpcSlotInput &input, int row_count, const uint16_t *grad_pooled,
@@ -1384,17 +1807,27 @@ static cudaError_t launch_backward_variant(cudaStream_t stream, const SpcSlotEnc
                                            int *block_count_out) {
     const bool rms = weights.norm == SPC_ENCODER_NORM_RMS;
     const int format = fp8_gradient == nullptr ? -1 : fp8_gradient->format;
+    const bool mx = fp8_gradient != nullptr && fp8_gradient->block_scaling;
     const uint32_t *amax = fp8_gradient == nullptr ? nullptr : fp8_gradient->amax_bits;
-#define SPC_LAUNCH_BACKWARD(RMS, FORMAT)                                                                           \
-    launch_backward<D, F_PAD, RMS, FORMAT>(stream, weights, input, row_count, grad_pooled, grad_row_stride, amax,    \
-                                           argmax, scratch, sm_count, block_count_out)
-    if (format == SPC_FP8_E5M2) return rms ? SPC_LAUNCH_BACKWARD(true, SPC_FP8_E5M2) : SPC_LAUNCH_BACKWARD(false, SPC_FP8_E5M2);
-    if (format == SPC_FP8_E4M3) return rms ? SPC_LAUNCH_BACKWARD(true, SPC_FP8_E4M3) : SPC_LAUNCH_BACKWARD(false, SPC_FP8_E4M3);
-    return rms ? SPC_LAUNCH_BACKWARD(true, -1) : SPC_LAUNCH_BACKWARD(false, -1);
+#define SPC_LAUNCH_BACKWARD(RMS, FORMAT, MX)                                                                       \
+    launch_backward<D, F_PAD, RMS, FORMAT, MX>(stream, weights, input, row_count, grad_pooled, grad_row_stride,      \
+                                               amax, argmax, scratch, sm_count, block_count_out)
+#define SPC_LAUNCH_BACKWARD_FORMAT(FORMAT)                                                                         \
+    if (mx) return rms ? SPC_LAUNCH_BACKWARD(true, FORMAT, true) : SPC_LAUNCH_BACKWARD(false, FORMAT, true);       \
+    return rms ? SPC_LAUNCH_BACKWARD(true, FORMAT, false) : SPC_LAUNCH_BACKWARD(false, FORMAT, false)
+    if (format == SPC_FP8_E5M2) {
+        SPC_LAUNCH_BACKWARD_FORMAT(SPC_FP8_E5M2);
+    }
+    if (format == SPC_FP8_E4M3) {
+        SPC_LAUNCH_BACKWARD_FORMAT(SPC_FP8_E4M3);
+    }
+    return rms ? SPC_LAUNCH_BACKWARD(true, -1, false) : SPC_LAUNCH_BACKWARD(false, -1, false);
+#undef SPC_LAUNCH_BACKWARD_FORMAT
 #undef SPC_LAUNCH_BACKWARD
 }
 
-// The six variants of the W2 kernel of one width: stored bf16 values or codes, and a bf16 or native FP8 gradient.
+// The variants of the W2 kernel of one width: stored bf16 values, codes, or codes with block scales; a bf16 or native
+// FP8 gradient (with per-block scaling the gradient comes rounded: nothing to round at load).
 template <int D>
 static cudaError_t launch_w2(cudaStream_t stream, const SpcSlotEncoderWeights &weights, const SpcSlotInput &input,
                              int row_count, const void *normed, const uint8_t *argmax, const uint16_t *grad_pooled,
@@ -1404,18 +1837,20 @@ static cudaError_t launch_w2(cudaStream_t stream, const SpcSlotEncoderWeights &w
     int row_blocks = (row_count + rows_per_block - 1) / rows_per_block;
     if (row_blocks + column_reduce_scratch_rows(row_blocks) > scratch.w2_block_capacity) return cudaErrorInvalidValue;
     int grid = row_blocks * (D / w2grad::FEATURES_PER_BLOCK);
-    const int format = fp8_gradient == nullptr ? -1 : fp8_gradient->format;
+    const int format = fp8_gradient == nullptr || fp8_gradient->block_scaling ? -1 : fp8_gradient->format;
     const uint32_t *amax = fp8_gradient == nullptr ? nullptr : fp8_gradient->amax_bits;
-#define SPC_LAUNCH_W2(CODES, FORMAT)                                                                               \
-    w2grad::slot_encoder_w2_kernel<D, CODES, FORMAT><<<grid, D, 0, stream>>>(                                     \
+#define SPC_LAUNCH_W2(STORED, FORMAT)                                                                              \
+    w2grad::slot_encoder_w2_kernel<D, STORED, FORMAT><<<grid, D, 0, stream>>>(                                    \
         input, normed, argmax, grad_pooled, amax, scratch.w2_partial, row_count, grad_row_stride, rows_per_block)
-    const bool codes = weights.normed_codes != 0;
-    if (format == SPC_FP8_E5M2) {
-        if (codes) SPC_LAUNCH_W2(true, SPC_FP8_E5M2); else SPC_LAUNCH_W2(false, SPC_FP8_E5M2);
+    const int stored = weights.normed_codes;
+    if (stored == 2) {
+        SPC_LAUNCH_W2(2, -1);
+    } else if (format == SPC_FP8_E5M2) {
+        if (stored == 1) SPC_LAUNCH_W2(1, SPC_FP8_E5M2); else SPC_LAUNCH_W2(0, SPC_FP8_E5M2);
     } else if (format == SPC_FP8_E4M3) {
-        if (codes) SPC_LAUNCH_W2(true, SPC_FP8_E4M3); else SPC_LAUNCH_W2(false, SPC_FP8_E4M3);
+        if (stored == 1) SPC_LAUNCH_W2(1, SPC_FP8_E4M3); else SPC_LAUNCH_W2(0, SPC_FP8_E4M3);
     } else {
-        if (codes) SPC_LAUNCH_W2(true, -1); else SPC_LAUNCH_W2(false, -1);
+        if (stored == 1) SPC_LAUNCH_W2(1, -1); else SPC_LAUNCH_W2(0, -1);
     }
 #undef SPC_LAUNCH_W2
     *row_block_count_out = row_blocks;
@@ -1436,46 +1871,114 @@ static bool norm_supported(const SpcSlotEncoderWeights *weights) {
     return weights->norm == SPC_ENCODER_NORM_RMS;
 }
 
-extern "C" int spc_slot_encoder_prepare_input(spc_stream_t stream, const SpcObsBlock *obs, int32_t row_count,
-                                              int32_t feature_pad, uint16_t *x_by_block_out, uint16_t *x_by_row_out,
-                                              int32_t *counts_out) {
+// The arguments spc_slot_encoder_prepare_input takes (and spc_slot_encoder_prepare_inputs for each encoder).
+static bool prepare_input_supported(const SpcObsBlock *obs, int32_t row_count, int32_t feature_pad,
+                                    const uint16_t *x_by_block_out, const int32_t *counts_out) {
     if (row_count <= 0 || obs->slot_count < 1 || obs->slot_count > 255 || (feature_pad != 16 && feature_pad != 32) ||
         obs->feature_count > feature_pad || x_by_block_out == nullptr || ((uintptr_t) x_by_block_out & 15u) != 0 ||
-        ((uintptr_t) x_by_row_out & 15u) != 0 || (counts_out != nullptr) != (obs->count_column >= 0)) {
+        (counts_out != nullptr) != (obs->count_column >= 0) || (obs->rows == nullptr && obs->rows_f32 == nullptr)) {
+        return false;
+    }
+    // prepare_x_kernel indexes pieces with 32 bits
+    const int64_t pieces = (spc_slot_input_block_rows(row_count) * obs->slot_count) << (feature_pad == 32 ? 2 : 1);
+    return pieces <= INT32_MAX;
+}
+
+extern "C" int spc_slot_encoder_prepare_input(spc_stream_t stream, const SpcObsBlock *obs, int32_t row_count,
+                                              int32_t feature_pad, uint16_t *x_by_block_out, int32_t *counts_out) {
+    if (!prepare_input_supported(obs, row_count, feature_pad, x_by_block_out, counts_out)) {
         return cudaErrorInvalidValue;
     }
     const int piece_shift = feature_pad == 32 ? 2 : 1;
     const int64_t pieces = (spc_slot_input_block_rows(row_count) * obs->slot_count) << piece_shift;
-    if (pieces > INT32_MAX) return cudaErrorInvalidValue;  // the kernel indexes pieces with 32 bits
     const unsigned x_grid = (unsigned) ((pieces + prep::THREADS - 1) / prep::THREADS);
     if (obs->rows_f32 != nullptr) {
         return prep::launch_prepare(stream, *obs, obs->rows_f32, row_count, piece_shift, x_grid, x_by_block_out,
-                                    x_by_row_out, counts_out);
+                                    counts_out);
     }
     if (obs->rows == nullptr) return cudaErrorInvalidValue;
-    return prep::launch_prepare(stream, *obs, obs->rows, row_count, piece_shift, x_grid, x_by_block_out, x_by_row_out,
-                                counts_out);
+    return prep::launch_prepare(stream, *obs, obs->rows, row_count, piece_shift, x_grid, x_by_block_out, counts_out);
+}
+
+extern "C" int spc_slot_encoder_prepare_inputs(spc_stream_t stream, const SpcObsBlock *obs, int32_t count,
+                                               int32_t row_count, const int32_t *feature_pad,
+                                               uint16_t *const *x_by_block_out, int32_t *const *counts_out) {
+    if (count < 1 || count > SPC_PREPARE_MAX_ENCODERS) return cudaErrorInvalidValue;
+    for (int e = 0; e < count; ++e) {
+        if (!prepare_input_supported(&obs[e], row_count, feature_pad[e], x_by_block_out[e], counts_out[e]) ||
+            obs[e].rows != obs[0].rows || obs[e].rows_f32 != obs[0].rows_f32 ||
+            obs[e].row_index != obs[0].row_index || obs[e].row_stride != obs[0].row_stride) {
+            return cudaErrorInvalidValue;
+        }
+    }
+    // one pass needs rows of whole 16-byte pieces that fit the block's shared memory; else one pass per encoder
+    const bool f32 = obs[0].rows_f32 != nullptr;
+    const void *rows = f32 ? (const void *) obs[0].rows_f32 : (const void *) obs[0].rows;
+    const int64_t row_bytes = obs[0].row_stride * (f32 ? 4 : 2);
+    if (row_bytes <= 0 || row_bytes % 16 != 0 || ((uintptr_t) rows & 15u) != 0 ||
+        row_bytes * prep::FUSED_ROWS > prep::FUSED_MAX_SHARED_BYTES) {
+        for (int e = 0; e < count; ++e) {
+            const int error =
+                spc_slot_encoder_prepare_input(stream, &obs[e], row_count, feature_pad[e], x_by_block_out[e], counts_out[e]);
+            if (error != cudaSuccess) return error;
+        }
+        return cudaSuccess;
+    }
+    prep::FusedEncoders encoders{};
+    encoders.count = count;
+    for (int e = 0; e < count; ++e) {
+        encoders.encoder[e] = prep::FusedEncoder{.obs = obs[e], .x_by_block = x_by_block_out[e],
+                                                 .counts = counts_out[e], .piece_shift = feature_pad[e] == 32 ? 2 : 1};
+    }
+    const int shared_bytes = (int) (row_bytes * prep::FUSED_ROWS);
+    if (f32) {
+        return prep::launch_prepare_fused(stream, encoders, obs[0].rows_f32, obs[0].row_index, obs[0].row_stride,
+                                          row_count, shared_bytes);
+    }
+    return prep::launch_prepare_fused(stream, encoders, obs[0].rows, obs[0].row_index, obs[0].row_stride, row_count,
+                                      shared_bytes);
 }
 
 extern "C" int spc_slot_encoder_forward_with_mask(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
                                                   const SpcSlotInput *input, int32_t row_count, uint16_t *pooled_out,
                                                   int64_t pooled_row_stride, void *normed_out,
                                                   uint8_t *argmax_out, uint8_t *pooled_mask_out,
-                                                  int64_t pooled_mask_row_bytes, uint32_t *pooled_amax_out) {
+                                                  int64_t pooled_mask_row_bytes, uint32_t *pooled_amax_out,
+                                                  const SpcPooledCodes *pooled_codes) {
     if (row_count <= 0 || input->x_by_block == nullptr || input->slot_count < 1 || input->slot_count > 255 ||
         input->feature_pad != weights->feature_pad || input->feature_count > weights->feature_pad ||
         (normed_out == nullptr) != (argmax_out == nullptr) || !norm_supported(weights)) {
+        return cudaErrorInvalidValue;
+    }
+    // the kernels store 8 pooled values (16 bytes) and 8 arg-max slots at a time
+    if (((uintptr_t) pooled_out & 15u) != 0 || pooled_row_stride % 8 != 0 || ((uintptr_t) argmax_out & 7u) != 0) {
         return cudaErrorInvalidValue;
     }
     // a mask is the mask of the pooled ReLU, and a mask row must hold the encoder's D / 8 bytes
     if (pooled_mask_out != nullptr && (!weights->relu_pooled || pooled_mask_row_bytes < weights->width / 8)) {
         return cudaErrorInvalidValue;
     }
+    // codes: a row holds the encoder's D codes, written eight at a time
+    if (pooled_codes != nullptr && (pooled_codes->codes == nullptr || pooled_codes->shift == nullptr ||
+                                    pooled_codes->row_stride < weights->width || pooled_codes->row_stride % 8 != 0 ||
+                                    ((uintptr_t) pooled_codes->codes & 7u) != 0)) {
+        return cudaErrorInvalidValue;
+    }
+    const SpcPooledCodes codes = pooled_codes != nullptr ? *pooled_codes : SpcPooledCodes{nullptr, 0, nullptr};
+    if (native_fwd::supported(*weights, *input, normed_out)) {
+        // its blocks are persistent: one per SM
+        int device = 0, sm_count = 0;
+        cudaError_t error = cudaGetDevice(&device);
+        if (error == cudaSuccess) error = cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
+        if (error != cudaSuccess) return error;
+        return native_fwd::launch(stream, *weights, *input, row_count, pooled_out, pooled_row_stride, normed_out,
+                                  argmax_out, pooled_mask_out, pooled_mask_row_bytes, pooled_amax_out, codes, sm_count);
+    }
 #define SPC_DISPATCH(D, F_PAD)                                                                                     \
     if (weights->width == D && weights->feature_pad == F_PAD) {                                                    \
         return fwd::launch_variant<D, F_PAD>(stream, *weights, *input, row_count, pooled_out, pooled_row_stride,     \
                                              normed_out, argmax_out, pooled_mask_out, pooled_mask_row_bytes,       \
-                                             pooled_amax_out);                                                     \
+                                             pooled_amax_out, codes);                                              \
     }
     SPC_FOR_EACH_SLOT_ENCODER_SHAPE(SPC_DISPATCH)
 #undef SPC_DISPATCH
@@ -1486,7 +1989,7 @@ extern "C" int spc_slot_encoder_forward(spc_stream_t stream, const SpcSlotEncode
                                         const SpcSlotInput *input, int32_t row_count, uint16_t *pooled_out,
                                         int64_t pooled_row_stride, void *normed_out, uint8_t *argmax_out) {
     return spc_slot_encoder_forward_with_mask(stream, weights, input, row_count, pooled_out, pooled_row_stride,
-                                              normed_out, argmax_out, nullptr, 0, nullptr);
+                                              normed_out, argmax_out, nullptr, 0, nullptr, nullptr);
 }
 
 extern "C" SpcSlotEncoderScratchSizes spc_slot_encoder_backward_scratch_sizes(int32_t max_row_count,
@@ -1507,7 +2010,9 @@ extern "C" SpcSlotEncoderScratchSizes spc_slot_encoder_backward_scratch_sizes(in
 }
 
 static bool backward_shape_supported(const SpcSlotEncoderWeights *weights, const SpcSlotInput *input, int32_t row_count) {
-    return row_count > 0 && input->x_by_row != nullptr && input->slot_count >= 1 && input->slot_count <= 255 &&
+    // pairs index with 32 bits (slot_input_pair)
+    return row_count > 0 && input->x_by_block != nullptr && input->slot_count >= 1 && input->slot_count <= 255 &&
+           (int64_t) row_count * input->slot_count <= INT32_MAX &&
            input->feature_pad == weights->feature_pad && input->feature_count <= weights->feature_pad &&
            norm_supported(weights) && normed_format_supported(weights);
 }
@@ -1515,9 +2020,10 @@ static bool backward_shape_supported(const SpcSlotEncoderWeights *weights, const
 // A native FP8 gradient (or none): a format, its amax word, and the native encoder whose W2^T codes it multiplies.
 static bool fp8_gradient_supported(const SpcSlotEncoderWeights *weights, const SpcSlotEncoderFp8Gradient *fp8_gradient) {
     if (fp8_gradient == nullptr) return true;
-    return (fp8_gradient->format == SPC_FP8_E4M3 || fp8_gradient->format == SPC_FP8_E5M2) &&
-           fp8_gradient->amax_bits != nullptr && weights->fp8_normed == 2 && weights->w2t_fp8_chunked != nullptr &&
-           weights->w2_fp8_shift != nullptr;
+    if (fp8_gradient->format != SPC_FP8_E4M3 && fp8_gradient->format != SPC_FP8_E5M2) return false;
+    if (weights->w2t_fp8_chunked == nullptr) return false;
+    if (fp8_gradient->block_scaling) return weights->fp8_normed == 3 && weights->w2t_mx_scales != nullptr;
+    return fp8_gradient->amax_bits != nullptr && weights->fp8_normed == 2 && weights->w2_fp8_shift != nullptr;
 }
 
 extern "C" int spc_slot_encoder_backward_main(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
@@ -1531,6 +2037,12 @@ extern "C" int spc_slot_encoder_backward_main(spc_stream_t stream, const SpcSlot
     }
     int blocks = 0;
     cudaError_t error = cudaErrorInvalidValue;
+    if (native_bwd::supported(*weights, *input, fp8_gradient)) {
+        error = native_bwd::launch(stream, *weights, *input, row_count, grad_pooled, grad_row_stride, *fp8_gradient,
+                                   argmax, *scratch, sm_count, &blocks);
+        *block_count_out = blocks;
+        return error;
+    }
 #define SPC_DISPATCH(D_VALUE, F_PAD_VALUE)                                                                         \
     if (weights->width == D_VALUE && weights->feature_pad == F_PAD_VALUE) {                                        \
         error = launch_backward_variant<D_VALUE, F_PAD_VALUE>(stream, *weights, *input, row_count, grad_pooled,      \

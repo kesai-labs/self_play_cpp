@@ -2,12 +2,14 @@
 # Run lb1/leaderboard_agent.py under carla_garage's leaderboard_evaluator_local.py (CARLA Leaderboard 1.0,
 # CARLA 0.9.10.1): start a CARLA server, evaluate one routes xml, stop the server. One machine, one GPU;
 # scripts/slurm/eval_longest6_v1.sh is the cluster version over all 36 longest6 routes.
+# Not in the reference: the agent's policy server is this repository's spc_cosim_server on the run's model file, in
+# place of the reference's policy_server.py and its .pt file.
 #
 # Usage:
-#   CKPT=experiments/<run>/final_model.pt bash opengigaflow/ocean/cosim/carla/lb1/run_leaderboard.sh
+#   CKPT=experiments/<run>/final_model.safetensors bash opengigaflow/ocean/cosim/carla/lb1/run_leaderboard.sh
 #
 # Required env:
-#   CKPT             OpenGigaFlow checkpoint .pt (config.yaml beside it or one level up)
+#   CKPT             the run's final_model.safetensors (config.yaml and config_full.yaml beside it or one level up)
 # Optional env:
 #   ROUTES           routes xml. Default: longest6_split/longest_weathers_0.xml (one Town01 route).
 #   SCENARIOS        scenario json. Default: eval_scenarios.json (the benchmark); no_scenarios.json = empty.
@@ -18,19 +20,22 @@
 #   CARLA_ROOT       CARLA 0.9.10.1 install.            Default: ~/ordnung/internal/CARLA_0.9.10
 #   GARAGE_WORK_DIR  carla_garage checkout.             Default: ~/ordnung/internal/carla_garage_1
 #   GARAGE_PY        python of the `garage` conda env.  Default: ~/miniconda3/envs/garage/bin/python
-#   COSIM_SERVER_PYTHON  python of the OpenGigaFlow venv for policy_server.py. Default: $PD/.venv/bin/python
+#   COSIM_SERVER_BINARY  spc_cosim_server. Default: the repository's release build (scripts/slurm/build_spc_program.sh)
 #   PD               OpenGigaFlow checkout. Default: the one holding this script.
 #   LIBTIFF5_COMPAT  1 (default): no libtiff.so.5 for the egg, not even the garage env's: link libtiff.so.6; 0 = never
 #   COSIM_*          forwarded to the agent / policy server; COSIM_DEBUG_CARLA_VIEW defaults to $OUT's folder/carla_view
 set -u
 
-: "${CKPT:?set CKPT=/path/to/final_model.pt}"
+: "${CKPT:?set CKPT=/path/to/final_model.safetensors}"
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PD=${PD:-$(cd "$SCRIPT_DIR/../../../../.." && pwd)}
 CARLA_ROOT=${CARLA_ROOT:-$HOME/ordnung/internal/CARLA_0.9.10}
 GARAGE_WORK_DIR=${GARAGE_WORK_DIR:-$HOME/ordnung/internal/carla_garage_1}
 GARAGE_PY=${GARAGE_PY:-$HOME/miniconda3/envs/garage/bin/python}
-export COSIM_SERVER_PYTHON=${COSIM_SERVER_PYTHON:-$PD/.venv/bin/python}
+if [ -z "${COSIM_SERVER_BINARY:-}" ]; then
+    COSIM_SERVER_BINARY=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_cosim_server | tail -n 1) || exit 1
+fi
+export COSIM_SERVER_BINARY
 CARLA_PORT=${CARLA_PORT:-2000}
 TM_PORT=${TM_PORT:-$((CARLA_PORT + 6000))}
 CARLA_WINDOW=${CARLA_WINDOW:-0}
@@ -44,7 +49,7 @@ mkdir -p "$OUT_DIR"
 export COSIM_DEBUG_CARLA_VIEW=${COSIM_DEBUG_CARLA_VIEW-"$OUT_DIR/carla_view"}
 EVALUATOR=$GARAGE_WORK_DIR/leaderboard/leaderboard/leaderboard_evaluator_local.py
 CARLA_EGG=$CARLA_ROOT/PythonAPI/carla/dist/carla-0.9.10-py3.7-linux-x86_64.egg
-for path in "$CKPT" "$GARAGE_PY" "$COSIM_SERVER_PYTHON" "$CARLA_ROOT/CarlaUE4.sh" "$CARLA_EGG" "$EVALUATOR" "$ROUTES" "$SCENARIOS"; do
+for path in "$CKPT" "$GARAGE_PY" "$COSIM_SERVER_BINARY" "$CARLA_ROOT/CarlaUE4.sh" "$CARLA_EGG" "$EVALUATOR" "$ROUTES" "$SCENARIOS"; do
     [ -e "$path" ] || { echo "missing $path"; exit 1; }
 done
 

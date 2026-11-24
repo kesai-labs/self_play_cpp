@@ -148,6 +148,12 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
                 || config.extensions.fp8_emulation != Fp8EmulationKind::disabled,
             "extensions.fp8_kernels: native computes the FP8 emulation's numbers natively: it needs "
             "extensions.fp8_emulation forward or all");
+    require(violations,
+            config.extensions.fp8_scaling == Fp8ScalingKind::tensor
+                || (config.extensions.fp8_kernels == Fp8KernelsKind::native
+                    && config.extensions.fp8_emulation == Fp8EmulationKind::all),
+            "extensions.fp8_scaling: block is implemented for extensions.fp8_kernels=native with "
+            "extensions.fp8_emulation=all only");
     supported(policy.fused_slot_encoder, "policy.fused_slot_encoder", "true");
     supported(policy.action_type == ActionType::discrete, "policy.action_type", "discrete");
     for (auto [key, width] : {std::pair{"policy.partner_input_size", policy.partner_input_size},

@@ -363,6 +363,112 @@ TEST_CASE(the_fp8_forward_and_input_gradient_products_are_the_emulated_ones_up_t
              (int) cudaErrorInvalidValue);
 }
 
+// The products that write their output as codes (spc_fp8_linear_forward_relu_codes, spc_fp8_linear_backward_input_
+// masked_codes) and the gradient sum that does (spc_add_bf16_to_codes): codes and shift are what the bf16 product (or
+// sum) followed by spc_fp8_cast_bf16_with_amax gives, bit for bit, whatever shift they were told to predict (the right
+// one, one off either way, far off), and the ReLU mask and the largest magnitude are the bf16 product's.
+TEST_CASE(products_that_write_codes_give_the_casts_codes_for_any_prediction) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    struct Shape {
+        int rows, in_width, out_width, grad_format;
+    };
+    for (Shape shape : {Shape{100, 384, 256, SPC_FP8_E5M2}, Shape{300, 1152, 128, SPC_FP8_E4M3}, Shape{77, 192, 192, SPC_FP8_E5M2}}) {
+        const int rows = shape.rows, in_width = shape.in_width, out_width = shape.out_width;
+        Fp8Tensor in = make_fp8_tensor(device, random_bf16((size_t) rows * in_width, -1, 5, (uint32_t) rows + 11), SPC_FP8_E4M3, "in");
+        Fp8Tensor weight = make_fp8_tensor(device, random_bf16((size_t) out_width * in_width, -5, 3, (uint32_t) rows + 12),
+                                           SPC_FP8_E4M3, "weight");
+        Fp8Tensor grad = make_fp8_tensor(device, random_bf16((size_t) rows * out_width, -12, 6, (uint32_t) rows + 13),
+                                         shape.grad_format, "grad");
+        uint16_t *bias = gpu::device_alloc<uint16_t>(device, out_width, "bias");
+        gpu::device_upload(device, bias, random_bf16(out_width, -4, 2, (uint32_t) rows + 14));
+        uint8_t *weight_transposed = gpu::device_alloc<uint8_t>(device, (size_t) out_width * in_width, "weight_t");
+        SPC_CUDA(spc_fp8_transpose_codes(device.stream, weight.codes, out_width, in_width, weight_transposed));
+        std::vector<uint8_t> input_mask((size_t) spc_relu_mask_bytes(rows, in_width));
+        std::mt19937 rng((uint32_t) rows + 15);
+        for (uint8_t &byte : input_mask) byte = (uint8_t) rng();
+        uint8_t *input_mask_device = gpu::device_alloc<uint8_t>(device, input_mask.size(), "input_mask");
+        gpu::device_upload(device, input_mask_device, input_mask);
+        const size_t out_count = (size_t) rows * out_width, grad_count = (size_t) rows * in_width;
+        const size_t mask_count = (size_t) spc_relu_mask_bytes(rows, out_width);
+
+        // the reference: the bf16 products, then the casts with the amax they reported
+        uint16_t *out = gpu::device_alloc<uint16_t>(device, out_count, "out");
+        uint16_t *grad_in = gpu::device_alloc<uint16_t>(device, grad_count, "grad_in");
+        uint8_t *mask = gpu::device_alloc<uint8_t>(device, mask_count, "mask");
+        uint32_t *amax = gpu::device_alloc<uint32_t>(device, 2, "amax");
+        uint8_t *out_codes = gpu::device_alloc<uint8_t>(device, out_count, "out_codes");
+        uint8_t *grad_codes = gpu::device_alloc<uint8_t>(device, grad_count, "grad_codes");
+        int32_t *shifts = gpu::device_alloc<int32_t>(device, 2, "shifts");
+        gpu::device_upload(device, amax, std::vector<uint32_t>(2, 0u));
+        SPC_CUDA(spc_fp8_linear_forward_relu(device.stream, in.codes, in.shift, weight.codes, weight.shift, bias, in_width,
+                                             out_width, rows, out, mask, amax));
+        SPC_CUDA(spc_fp8_linear_backward_input_masked(device.stream, grad.codes, grad.shift, shape.grad_format,
+                                                      weight_transposed, weight.shift, input_mask_device, in_width,
+                                                      out_width, rows, grad_in, amax + 1));
+        SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, out, (int64_t) out_count, SPC_FP8_E4M3, amax, out_codes, shifts));
+        SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, grad_in, (int64_t) grad_count, shape.grad_format, amax + 1,
+                                             grad_codes, shifts + 1));
+        const std::vector<uint8_t> expected_out_codes = download(device, out_codes, out_count);
+        const std::vector<uint8_t> expected_grad_codes = download(device, grad_codes, grad_count);
+        const std::vector<uint8_t> expected_mask = download(device, mask, mask_count);
+        const std::vector<uint32_t> expected_amax = download(device, amax, 2);
+        const std::vector<int32_t> expected_shift = download(device, shifts, 2);
+
+        // the products that write codes, told to predict the right shift, one off, far off
+        int32_t *out_shift = gpu::device_alloc<int32_t>(device, 2, "out_shift");
+        int32_t *grad_shift = gpu::device_alloc<int32_t>(device, 2, "grad_shift");
+        for (int offset : {0, 1, -1, 40}) {
+            gpu::device_upload(device, out_shift, std::vector<int32_t>{expected_shift[0] + offset, 12345});
+            gpu::device_upload(device, grad_shift, std::vector<int32_t>{expected_shift[1] + offset, -12345});
+            gpu::device_upload(device, amax, std::vector<uint32_t>(2, 0u));
+            gpu::device_upload(device, out_codes, std::vector<uint8_t>(out_count, 0xAAu));
+            gpu::device_upload(device, grad_codes, std::vector<uint8_t>(grad_count, 0xAAu));
+            gpu::device_upload(device, mask, std::vector<uint8_t>(mask_count, 0u));  // (the rows' padding stays as it is)
+            SPC_CUDA(spc_fp8_linear_forward_relu_codes(device.stream, in.codes, in.shift, weight.codes, weight.shift, bias,
+                                                       in_width, out_width, rows, out_codes, out_shift, mask, amax));
+            SPC_CUDA(spc_fp8_linear_backward_input_masked_codes(device.stream, grad.codes, grad.shift, shape.grad_format,
+                                                                weight_transposed, weight.shift, input_mask_device,
+                                                                in_width, out_width, rows, shape.grad_format, grad_codes,
+                                                                grad_shift, amax + 1));
+            CHECK_ARRAY_EQ(download(device, out_codes, out_count), expected_out_codes);
+            CHECK_ARRAY_EQ(download(device, grad_codes, grad_count), expected_grad_codes);
+            CHECK_ARRAY_EQ(download(device, mask, mask_count), expected_mask);
+            CHECK_ARRAY_EQ(download(device, amax, 2), expected_amax);
+            CHECK_EQ(download(device, out_shift, 1)[0], expected_shift[0]);
+            CHECK_EQ(download(device, grad_shift, 1)[0], expected_shift[1]);
+        }
+    }
+
+    // the sum of two bf16 gradients (an odd length: the tail of single values), both formats
+    for (int format : {SPC_FP8_E5M2, SPC_FP8_E4M3}) {
+        const size_t n = 4099;
+        const std::vector<uint16_t> a_bits = random_bf16(n, -10, 6, 21), b_bits = random_bf16(n, -10, 6, 22);
+        uint16_t *a = gpu::device_alloc<uint16_t>(device, n, "a"), *b = gpu::device_alloc<uint16_t>(device, n, "b");
+        uint16_t *sum = gpu::device_alloc<uint16_t>(device, n, "sum");
+        gpu::device_upload(device, a, a_bits);
+        gpu::device_upload(device, b, b_bits);
+        uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "sum_amax");
+        uint8_t *codes = gpu::device_alloc<uint8_t>(device, n, "sum_codes");
+        int32_t *shift = gpu::device_alloc<int32_t>(device, 2, "sum_shift");
+        gpu::device_upload(device, amax, std::vector<uint32_t>(1, 0u));
+        SPC_CUDA(spc_add_bf16_with_amax(device.stream, a, b, sum, (int64_t) n, amax));
+        SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, sum, (int64_t) n, format, amax, codes, shift));
+        const std::vector<uint8_t> expected_codes = download(device, codes, n);
+        const uint32_t expected_amax = download(device, amax, 1)[0];
+        const int32_t expected_shift = download(device, shift, 1)[0];
+        for (int offset : {0, 1, -1, 40}) {
+            gpu::device_upload(device, shift, std::vector<int32_t>{expected_shift + offset, 777});
+            gpu::device_upload(device, amax, std::vector<uint32_t>(1, 0u));
+            gpu::device_upload(device, codes, std::vector<uint8_t>(n, 0xAAu));
+            SPC_CUDA(spc_add_bf16_to_codes(device.stream, a, b, (int64_t) n, format, codes, shift, amax));
+            CHECK_ARRAY_EQ(download(device, codes, n), expected_codes);
+            CHECK_EQ(download(device, amax, 1)[0], expected_amax);
+            CHECK_EQ(download(device, shift, 1)[0], expected_shift);
+        }
+    }
+}
+
 // The weight and bias gradients of a dense layer from FP8 operands, at the trainer's layouts ([rows][width] row by
 // row, weight [out][in]), for both gradient formats, with rows that do not fill the last stage, several splits and
 // one split, against the exact sums and against the emulated product.

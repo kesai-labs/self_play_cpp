@@ -1,6 +1,6 @@
 """The leaderboard agents' side of the CARLA co-simulation as this repository changed it: both agents start a policy
 server per route through carla/lb1/policy_server_link.py, which runs this repository's C++ spc_cosim_server
-(COSIM_SERVER_BINARY) or the reference's policy_server.py (COSIM_SERVER_PYTHON), and import nothing of opengigaflow.
+(COSIM_SERVER_BINARY; the reference's policy_server.py is no longer in eval/), and import nothing of opengigaflow.
 
 The golden route of the C++ tests (tests/golden/cosim/lb1_stream.jsonl, tools/export_cosim_goldens.py) also runs
 through the link into the real spc_cosim_server when CTest names it (SPC_COSIM_SERVER): its pedals must be the
@@ -104,10 +104,10 @@ def test_the_link_starts_the_cpp_server_and_records_the_route(tmp_path, monkeypa
     assert [r["type"] for r in replies] == ["config", "control", "done"]
 
 
-def test_the_link_without_a_binary_starts_the_reference_server(tmp_path, monkeypatch):
+def test_the_link_needs_the_server_program(tmp_path, monkeypatch):
     monkeypatch.delenv("COSIM_SERVER_BINARY", raising=False)
-    monkeypatch.setenv("COSIM_SERVER_PYTHON", str(tmp_path / "missing" / "python"))
-    with pytest.raises(FileNotFoundError, match="COSIM_SERVER_PYTHON"):
+    monkeypatch.setenv("COSIM_SERVER_PYTHON", str(tmp_path / "python"))  # the removed reference server's setting
+    with pytest.raises(FileNotFoundError, match="COSIM_SERVER_BINARY"):
         policy_server_link.PolicyServerLink("/runs/x/final_model.pt", "route", "[test]")
     monkeypatch.setenv("COSIM_SERVER_BINARY", str(tmp_path / "missing" / "spc_cosim_server"))
     with pytest.raises(FileNotFoundError, match="COSIM_SERVER_BINARY"):

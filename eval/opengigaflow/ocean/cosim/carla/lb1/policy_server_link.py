@@ -3,9 +3,10 @@ lb1/leaderboard_agent.py and ran the Leaderboard 2.0 agent's shadow env in the a
 route, lb1_protocol on an inherited socket, one request/reply per message. Python 3.7 and the standard library only:
 the Leaderboard 1.0 agent (garage env, Python 3.7) and the Leaderboard 2.0 agent (carl env, Python 3.10) both use it.
 
-The server is this repository's C++ program spc_cosim_server (src/cosim/README.md) when COSIM_SERVER_BINARY names it,
-with the run's model file (final_model.safetensors) as checkpoint; otherwise the reference's policy_server.py in the
-OpenGigaFlow venv (COSIM_SERVER_PYTHON, default <repo>/.venv/bin/python) with its .pt file, for comparison runs.
+The server is the program COSIM_SERVER_BINARY names: this repository's C++ spc_cosim_server (src/cosim/README.md), with
+the run's model file (final_model.safetensors) as checkpoint. The reference's policy_server.py, which this link ran
+otherwise up to 2026-11-24, is no longer in eval/ (tools/replay_cosim_messages.py --python still runs it, through this
+link, from the reference checkout).
 
 COSIM_RECORD_DIR=/dir writes every message to the server and every reply, one JSON per line, into
 <dir>/<route tag>.messages.jsonl and .replies.jsonl: a recorded route can be replayed into either server offline
@@ -25,8 +26,6 @@ except ImportError:
 
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
-POLICY_SERVER = Path(__file__).resolve().with_name("policy_server.py")
-DEFAULT_SERVER_PYTHON = REPO_ROOT / ".venv" / "bin" / "python"
 SERVER_ENV_DROPPED = ("LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME")  # the agents' env libs/paths break the server
 PROTOCOL_TIMEOUT_S = 600.0  # one reply per tick; the evaluator's own agent watchdog is --timeout (600 s)
 SERVER_EXIT_TIMEOUT_S = 60.0
@@ -37,26 +36,17 @@ class PolicyServerLink:
 
     def __init__(self, checkpoint, route_tag, log_prefix):
         self.log_prefix = log_prefix
+        binary = os.environ.get("COSIM_SERVER_BINARY", "")
+        if not binary or not Path(binary).is_file():
+            raise FileNotFoundError(
+                "COSIM_SERVER_BINARY={!r} names no program (spc_cosim_server; the job scripts set it)".format(binary)
+            )
+        self.name = Path(binary).name
         self.sock, child_sock = socket.socketpair()
         self.sock.settimeout(PROTOCOL_TIMEOUT_S)
         env = {k: v for k, v in os.environ.items() if k not in SERVER_ENV_DROPPED}
-        binary = os.environ.get("COSIM_SERVER_BINARY", "")
-        if binary:
-            if not Path(binary).is_file():
-                raise FileNotFoundError("COSIM_SERVER_BINARY={} does not exist (spc_cosim_server)".format(binary))
-            command = [str(Path(binary).resolve())]  # the server starts in REPO_ROOT
-            self.name = "spc_cosim_server"
-        else:
-            python = os.environ.get("COSIM_SERVER_PYTHON", str(DEFAULT_SERVER_PYTHON))
-            if not Path(python).is_file():
-                raise FileNotFoundError(
-                    "COSIM_SERVER_PYTHON={} does not exist (the OpenGigaFlow venv python)".format(python)
-                )
-            command = [python, str(POLICY_SERVER)]
-            env["PYTHONPATH"] = str(REPO_ROOT)
-            env["PYTHONUNBUFFERED"] = "1"  # the server shares the evaluator's log file
-            self.name = "policy_server.py"
-        command += ["--checkpoint", checkpoint, "--socket-fd", str(child_sock.fileno()), "--route-tag", route_tag]
+        command = [str(Path(binary).resolve()), "--checkpoint", checkpoint]  # the server starts in REPO_ROOT
+        command += ["--socket-fd", str(child_sock.fileno()), "--route-tag", route_tag]
         self.process = subprocess.Popen(command, cwd=str(REPO_ROOT), env=env, pass_fds=(child_sock.fileno(),))
         child_sock.close()
         self.messages_file = self.replies_file = None

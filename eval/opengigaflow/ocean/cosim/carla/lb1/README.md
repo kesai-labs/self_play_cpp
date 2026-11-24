@@ -1,5 +1,12 @@
 # OpenGigaFlow policy under carla_garage's CARLA Leaderboard 1.0 (longest6 v1)
 
+> **Not in the reference (2026-11-24):** this repository runs the policy server in C++, `spc_cosim_server`
+> (`src/cosim/README.md` of the repository, with the replay pages' `spc_cosim_pages`). `../shadow_ego.py`,
+> `../controller.py`, `../../carla_bridge.py`, `policy_server.py`, `ground_truth.py` and
+> `scripts/eval/render_carla_obs_html.py` are therefore not in this copy: they are the reference's (PufferDrive at the
+> commit of `eval/REFERENCE_COMMIT`), and the text below describes the design the C++ server ports. Both agents talk to
+> it through `policy_server_link.py` and take the run's `final_model.safetensors` as `--agent-config`.
+
 ## Goal
 
 Evaluate an OpenGigaFlow-trained policy with **carla_garage's unmodified Leaderboard 1.0** pipeline
@@ -44,8 +51,9 @@ world log, obs replay (13096 frames) and chase-cam mp4 written, and both `analyz
 ## How to run
 
 Prerequisites (this machine): CARLA 0.9.10.1 at `~/ordnung/internal/CARLA_0.9.10`, carla_garage at
-`~/ordnung/internal/carla_garage_1`, the `garage` conda env (`environment.yml`, Python 3.7), the repo's
-`.venv` for the server. The 0.9.10 egg links `libtiff.so.5`, which newer distros no longer ship (Ubuntu
+`~/ordnung/internal/carla_garage_1`, the `garage` conda env (`environment.yml`, Python 3.7), the repository's
+`spc_cosim_server` (its release build; not in the reference, which ran `policy_server.py` in the repo's `.venv`). The
+0.9.10 egg links `libtiff.so.5`, which newer distros no longer ship (Ubuntu
 24.04: `libtiff.so.6` only). The launcher scripts test `import carla` in the garage env and, when it fails,
 first put the env's own lib dir on `LD_LIBRARY_PATH` (`conda install -n garage "libtiff<4.5"` installs a
 `.so.5` there; the egg does not find it without the path) and otherwise link the system `libtiff.so.6`
@@ -55,7 +63,7 @@ under that name next to the results (`LIBTIFF5_COMPAT=0` disables the link). On 
 One route, own CARLA server (the script starts and stops it):
 
 ```bash
-CKPT=experiments/k_scaled_0040_1000/final_model.pt \
+CKPT=experiments/<run>/final_model.safetensors \
 ROUTES=~/ordnung/internal/carla_garage_1/leaderboard/data/longest6_split/longest_weathers_0.xml \
 SCENARIOS=~/ordnung/internal/carla_garage_1/leaderboard/data/scenarios/no_scenarios.json \
 bash opengigaflow/ocean/cosim/carla/lb1/run_leaderboard.sh

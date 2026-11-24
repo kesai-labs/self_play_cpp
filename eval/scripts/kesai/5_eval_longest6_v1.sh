@@ -19,7 +19,7 @@ source scripts/kesai/cluster_env.sh || exit 1
 
 set -a  # every assignment up to "set +a" reaches scripts/slurm/eval_longest6_v1.sh
 GARAGE_PY=${GARAGE_PY:-$EXTERNAL_HOME/miniconda3/envs/garage/bin/python}   # cp37: the CARLA 0.9.10 egg
-SERVER_PY=${SERVER_PY:-$EXTERNAL_HOME/miniconda3/envs/carl/bin/python}     # any OpenGigaFlow-capable python
+SERVER_PY=${SERVER_PY:-$EXTERNAL_HOME/miniconda3/envs/carl/bin/python}     # helper steps; REPORT=1 imports opengigaflow
 CARLA_ROOT=${CARLA_ROOT:-$EXTERNAL_HOME/CARLA_0.9.10}
 GARAGE_WORK_DIR=${GARAGE_WORK_DIR:-$EXTERNAL_HOME/carla_garage_1}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
@@ -27,7 +27,7 @@ WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job's own report (it wants the ke
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 set +a
 require_inside_project "$RUN_DIR" RUN_DIR || exit 1
-# the job writes into these two as well: a run folder it completes, and the .pt file next to another checkpoint
+# a run folder the job completes is written to as well; another model file of the run stays inside too
 [ -z "${COMPLETE_RUN:-}" ] || require_inside_project "$COMPLETE_RUN" COMPLETE_RUN || exit 1
 [ -z "${CKPT:-}" ] || require_inside_project "$CKPT" CKPT || exit 1
 

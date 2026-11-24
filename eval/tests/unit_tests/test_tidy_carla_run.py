@@ -1,16 +1,30 @@
-"""tidy_carla_run.py flattens a longest6 run; render_carla_obs_html.py pages its failed route runs, also once tidied."""
+"""tidy_carla_run.py flattens a longest6 run once the job has rendered the replay pages of its failed route runs.
+
+Not in the reference: render_carla_obs_html.py, which rendered the pages here, is gone; the job's pages come from its
+C++ port spc_cosim_pages, so these tests write the gallery as it names it (_write_gallery). The renderer's own tests
+(the failed route runs only, a tidied run rendered again from its pages, a route driven again replacing its page)
+went with it; spc_cosim_pages is checked against the renderer's output on such runs in tests/cosim (test_cosim_pages)."""
 
 import json
 import sys
 
 import carla_run_layout as layout
 import numpy as np
-import render_carla_obs_html as render
 import tidy_carla_run as tidy
 from replay_fixtures import blank_replay, relative_tree
 
 from opengigaflow import viz
-from opengigaflow.ocean.cosim.carla.shadow_ego import TELEMETRY_HEADER
+
+
+# the policy server's telemetry columns (src/cosim/cosim_shadow.cpp; the reference's shadow_ego.TELEMETRY_HEADER)
+TELEMETRY_HEADER = (
+    "step,current_speed,target_speed,ego_action,goal_cursor,goal_dist_m,"
+    "near_light_dist_m,near_light_state,"
+    "pd_infr_collision,pd_infr_offroad,pd_infr_red,pd_infr_stop,"
+    "carla_infr_collision,carla_infr_offroad,carla_infr_red,carla_infr_stop\n"
+)
+# the pages spc_cosim_pages renders for ROUTE_RUNS (the failed route runs: a collision and a crash) and its index
+GALLERY_PAGES = ("ds000.0_Town01_route07_s1.html", "ds050.0_COL_Town01_route03_s0.html", "index.html")
 
 
 FRAMES, AGENT_CAP = 40, 2
@@ -96,9 +110,10 @@ def _write_run(root):
     return run
 
 
-def _render(run, *args, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["render_carla_obs_html", str(run), *args])
-    render.main()
+def _write_gallery(run):
+    (run / "obs_html").mkdir(exist_ok=True)
+    for name in GALLERY_PAGES:
+        (run / "obs_html" / name).write_text("<html><body></body></html>\n")
 
 
 def _tidy(run, *args, monkeypatch):
@@ -130,18 +145,9 @@ def test_layout_pairs_the_newest_attempt_files_with_the_records(tmp_path):
     assert layout.record_stems(retried, 3) == [None, "route_20261109_120000_000000", "route_20261109_120100_000001"]
 
 
-def test_gallery_pages_the_failed_route_runs_only(tmp_path, monkeypatch):
-    run = _write_run(tmp_path)
-    _render(run, monkeypatch=monkeypatch)
-    pages = sorted(path.name for path in (run / "obs_html").iterdir())
-    assert pages == ["ds000.0_Town01_route07_s1.html", "ds050.0_COL_Town01_route03_s0.html", "index.html"]
-    _render(run, "--select", "all", monkeypatch=monkeypatch)
-    assert len(list((run / "obs_html").glob("ds*.html"))) == 4
-
-
 def test_tidy_flattens_the_run_and_keeps_the_failed_routes_logs(tmp_path, monkeypatch):
     run = _write_run(tmp_path)
-    _render(run, monkeypatch=monkeypatch)
+    _write_gallery(run)
     _tidy(run, monkeypatch=monkeypatch)
     assert sorted(path.name for path in run.iterdir()) == [
         "details",
@@ -190,30 +196,3 @@ def test_tidy_keep_all_and_none(tmp_path, monkeypatch):
     assert sorted(path.name for path in (other / "routes").iterdir()) == [
         f"{r}.result.json" for r in sorted(ROUTE_RUNS)
     ]
-
-
-def test_tidied_run_renders_again_from_its_pages(tmp_path, monkeypatch):
-    run = _write_run(tmp_path)
-    _render(run, monkeypatch=monkeypatch)
-    _tidy(run, monkeypatch=monkeypatch)
-    page = run / "obs_html" / "ds050.0_COL_Town01_route03_s0.html"
-    page.write_text(page.read_text().replace("<body>", "<body><!-- stale panel -->", 1))
-    _render(run, monkeypatch=monkeypatch)
-    assert "<!-- stale panel -->" not in page.read_text()
-    assert sorted(path.name for path in (run / "obs_html").iterdir()) == [
-        "ds000.0_Town01_route07_s1.html",
-        "ds050.0_COL_Town01_route03_s0.html",
-        "index.html",
-    ]
-
-
-def test_a_route_driven_again_replaces_its_old_page(tmp_path, monkeypatch):
-    run = _write_run(tmp_path)
-    _render(run, monkeypatch=monkeypatch)
-    record = _record("route_03_s0")
-    record["infractions"] = {}
-    record["status"] = "Failed - Agent got blocked"
-    (run / "routes" / "route_03_s0" / "result.json").write_text(json.dumps({"_checkpoint": {"records": [record]}}))
-    _render(run, monkeypatch=monkeypatch)
-    pages = sorted(path.name for path in (run / "obs_html").iterdir())
-    assert pages == ["ds000.0_Town01_route07_s1.html", "ds050.0_Town01_route03_s0.html", "index.html"]

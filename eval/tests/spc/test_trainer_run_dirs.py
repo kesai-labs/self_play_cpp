@@ -136,21 +136,22 @@ def test_an_extension_the_evaluation_does_not_implement_is_refused(tmp_path):
     config_path = write_run_configs(tmp_path, POLICY_SECTION, extensions)
     expected_message = (
         r"trainer extension.*trunk_width.*does not implement.*"
-        r"known: encoder_norm, shared_network, fp8_emulation, fp8_gradient_format, fp8_kernels"
+        r"known: encoder_norm, shared_network, fp8_emulation, fp8_gradient_format, fp8_kernels, fp8_scaling"
     )
     with pytest.raises(ValueError, match=expected_message):
         arch.load_checkpoint_config(config_path)
 
 
-@pytest.mark.parametrize("fp8_emulation, fp8_kernels",
-                         [("disabled", "emulated"), ("forward", "emulated"), ("all", "emulated"), ("all", "native")])
-def test_the_fp8_emulation_is_known_and_is_no_policy_setting(tmp_path, fp8_emulation, fp8_kernels):
-    """The trainer's FP8 emulation (and whether it ran natively) says how the training computed. An evaluation
-    computes the same network with bf16 products, so the three keys must be accepted (every run of the trainer writes
-    them) and must not reach the policy, whose class has no such keywords."""
+@pytest.mark.parametrize("fp8_emulation, fp8_kernels, fp8_scaling",
+                         [("disabled", "emulated", "tensor"), ("forward", "emulated", "tensor"),
+                          ("all", "emulated", "tensor"), ("all", "native", "tensor"), ("all", "native", "block")])
+def test_the_fp8_emulation_is_known_and_is_no_policy_setting(tmp_path, fp8_emulation, fp8_kernels, fp8_scaling):
+    """The trainer's FP8 emulation (whether it ran natively, with which scales) says how the training computed. An
+    evaluation computes the same network with bf16 products, so the four keys must be accepted (every run of the
+    trainer writes them) and must not reach the policy, whose class has no such keywords."""
     policy_extensions = {"encoder_norm": "rms_norm", "shared_network": True}
     extensions = {**policy_extensions, "fp8_emulation": fp8_emulation, "fp8_gradient_format": "e5m2",
-                  "fp8_kernels": fp8_kernels}
+                  "fp8_kernels": fp8_kernels, "fp8_scaling": fp8_scaling}
     config_path = write_run_configs(tmp_path, POLICY_SECTION, extensions)
     assert arch.load_checkpoint_config(config_path)["policy"] == {**POLICY_SECTION, **policy_extensions}
     assert not set(arch.TRAINER_NUMERICS_EXTENSIONS) & set(arch.TRAINER_POLICY_EXTENSIONS)
@@ -229,6 +230,7 @@ def test_the_trainers_own_config_files_read_as_the_reference_reads_its_own(desig
         "fp8_emulation": "disabled",
         "fp8_gradient_format": "e5m2",
         "fp8_kernels": "emulated",
+        "fp8_scaling": "tensor",
     }
     assert config["policy"]["shared_network"] is policy_settings["shared_network"]
     merged = copy.deepcopy(reference_config)

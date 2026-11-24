@@ -65,16 +65,23 @@ int widest_feature_row(const PolicyShape &shape) {
     return widest;
 }
 
-// with_backward_order: also the order the backward kernels read (training workspaces).
+// Whether the shared network's two bf16 heads give the gradient of the trunk's output in one kernel
+// (spc_bf16_linear_backward_input_masked_sum, policy_backward_shared): when the widths suit its tiles and both heads'
+// hidden gradients fit side by side into one gradient buffer. The heads then keep transposed bf16 copies of their
+// first layers' weights (NetworkWeights::head_w1_transposed).
+bool shared_heads_in_one_kernel(const PolicyShape &shape) {
+    const int actor = shape.sizes.actor_head_width, critic = shape.sizes.critic_head_width;
+    return shared_network(shape) && !fp32_heads(shape) && shape.sizes.hidden_width % 64 == 0 && actor % 32 == 0 &&
+           critic % 32 == 0 && actor + critic <= widest_feature_row(shape);
+}
+
 void encoder_inputs_create(gpu::Device &device, EncoderInputs &inputs, const PolicyShape &shape, size_t rows,
-                           const std::string &name_prefix, bool with_backward_order) {
+                           const std::string &name_prefix) {
     for (const EncoderShape &encoder : shape.encoders) {
         const std::string name = name_prefix + encoder.name + ".";
         const size_t values_per_row = (size_t) encoder.obs.slot_count * (size_t) encoder.feature_pad;
         inputs.x_by_block.push_back(gpu::device_alloc<uint16_t>(
             device, (size_t) spc_slot_input_block_rows((int64_t) rows) * values_per_row, name + "x_by_block"));
-        inputs.x_by_row.push_back(
-            with_backward_order ? gpu::device_alloc<uint16_t>(device, rows * values_per_row, name + "x_by_row") : nullptr);
         inputs.counts.push_back(encoder.obs.count_column >= 0 ? gpu::device_alloc<int32_t>(device, rows, name + "counts")
                                                               : nullptr);
     }
@@ -85,23 +92,28 @@ void encoder_inputs_create(gpu::Device &device, EncoderInputs &inputs, const Pol
 void encoder_inputs_prepare(gpu::Device &device, const PolicyShape &shape, EncoderInputs &inputs,
                             const uint16_t *observation_rows, const float *rows_f32, const int32_t *row_index,
                             int row_count) {
-    for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
+    // every encoder in one pass over the rows (spc_slot_encoder_prepare_inputs)
+    const int count = (int) shape.encoders.size();
+    SPC_CHECK(count <= SPC_PREPARE_MAX_ENCODERS, "{} encoders, the preparation takes at most {}", count,
+              SPC_PREPARE_MAX_ENCODERS);
+    std::array<SpcObsBlock, SPC_PREPARE_MAX_ENCODERS> obs{};
+    std::array<int32_t, SPC_PREPARE_MAX_ENCODERS> feature_pad{};
+    for (int encoder_idx = 0; encoder_idx < count; ++encoder_idx) {
         const EncoderShape &encoder = shape.encoders[encoder_idx];
-        SpcObsBlock obs = encoder.obs;
-        obs.rows = observation_rows;
-        obs.rows_f32 = rows_f32;
-        obs.row_index = row_index;
-        obs.row_stride = shape.observation.row_float_count;
-        SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, row_count, encoder.feature_pad,
-                                                inputs.x_by_block[encoder_idx], inputs.x_by_row[encoder_idx],
-                                                inputs.counts[encoder_idx]));
+        obs[encoder_idx] = encoder.obs;
+        obs[encoder_idx].rows = observation_rows;
+        obs[encoder_idx].rows_f32 = rows_f32;
+        obs[encoder_idx].row_index = row_index;
+        obs[encoder_idx].row_stride = shape.observation.row_float_count;
+        feature_pad[encoder_idx] = encoder.feature_pad;
     }
+    SPC_CUDA(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), count, row_count, feature_pad.data(),
+                                             inputs.x_by_block.data(), inputs.counts.data()));
 }
 
 SpcSlotInput encoder_input(const EncoderShape &encoder, const EncoderInputs &inputs, size_t encoder_idx) {
     return SpcSlotInput{
         .x_by_block = inputs.x_by_block[encoder_idx],
-        .x_by_row = inputs.x_by_row[encoder_idx],
         .counts = inputs.counts[encoder_idx],
         .slot_count = encoder.obs.slot_count,
         .feature_count = encoder.obs.feature_count,
@@ -147,7 +159,7 @@ PolicyShape policy_shape(const PolicyObservationLayout &observation, const Polic
     shape.design = design;
     SPC_CHECK(design.fp32_heads || design.trunk_activation == TrunkActivation::relu,
               "bf16 heads (policy.fp32_heads: false) are implemented for the ReLU trunk only");
-    // the output layers' weight gradients come from spc_narrow_weight_gradient_bf16 (gpu_api.h)
+    // the output layers' backward passes are spc_head_output_backward_bf16 (gpu_api.h)
     SPC_CHECK(design.fp32_heads || sizes.action_count <= 16, "bf16 heads support at most 16 actions, got {}",
               sizes.action_count);
     SPC_CHECK(!design.shared_network || (!design.fp32_heads && design.trunk_activation == TrunkActivation::relu),
@@ -236,6 +248,12 @@ const char *shared_network_name(bool shared_network) { return shared_network ? "
 
 bool fp8_native_trunk(const Fp8Options &fp8) { return fp8.native && fp8.emulation == Fp8Emulation::all; }
 
+namespace {
+// Per-block scaling (Fp8Options::block_scaling): every native product reads its operands by blocks; only with a native
+// trunk (policy_set_fp8 refuses it otherwise).
+bool fp8_block_scaling(const Fp8Options &fp8) { return fp8.block_scaling && fp8_native_trunk(fp8); }
+}  // namespace
+
 const char *fp8_emulation_name(Fp8Emulation emulation) {
     return emulation == Fp8Emulation::disabled ? "disabled" : emulation == Fp8Emulation::forward ? "forward" : "all";
 }
@@ -298,12 +316,14 @@ ParamLayout param_layout(const PolicyShape &shape) {
 PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8) {
     constexpr double FLOPS_PER_MULTIPLY_ADD = 2.0;
     PolicyFlops flops;
-    // native FP8 so far: the encoders' second-layer product in the forward pass (SpcSlotEncoderWeights::fp8_normed 2),
-    // and with fp8_native_trunk the trunk's three products
+    // native FP8: the encoders' second-layer product in the forward pass (SpcSlotEncoderWeights::fp8_normed 2); with
+    // fp8_native_trunk also the trunk's three products and the encoders' second-layer input gradient (their backward
+    // kernel with a SpcSlotEncoderFp8Gradient). The encoders' second-layer weight gradient stays a float32 sum on the
+    // CUDA cores (the W2 kernel).
     const bool native_encoder_forward = fp8.native && fp8.emulation != Fp8Emulation::disabled;
     const bool native_trunk = fp8_native_trunk(fp8) && relu_trunk(shape);
     auto add_layer = [&](double rows_per_transition, double in_width, double out_width, bool reads_observations,
-                         bool fp8_forward, bool fp8_backward = false) {
+                         bool fp8_forward, bool fp8_input_gradient = false, bool fp8_weight_gradient = false) {
         double layer_flops = FLOPS_PER_MULTIPLY_ADD * rows_per_transition * in_width * out_width;
         double weight_gradient_flops = layer_flops;
         // observations need no gradient, so an encoder's first layer only computes its weight gradient
@@ -314,7 +334,8 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const F
             flops.forward_fp8 += layer_flops;
             flops.forward_and_backward_fp8 += layer_flops;
         }
-        if (fp8_backward) flops.forward_and_backward_fp8 += weight_gradient_flops + input_gradient_flops;
+        if (fp8_input_gradient) flops.forward_and_backward_fp8 += input_gradient_flops;
+        if (fp8_weight_gradient) flops.forward_and_backward_fp8 += weight_gradient_flops;
     };
     for (Network network : {Network::actor, Network::critic}) {
         // a shared network runs its backbone once for both heads
@@ -323,10 +344,11 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const F
             // the reference counts the ego and context encoders as one row, like every non-slot layer
             double rows = encoder.obs.slot_count;
             add_layer(rows, encoder.obs.feature_count, encoder.width, true, false);
-            add_layer(rows, encoder.width, encoder.width, false, native_encoder_forward);
+            add_layer(rows, encoder.width, encoder.width, false, native_encoder_forward, native_trunk);
         }
         for (int layer = 0; layer < shape.sizes.backbone_layer_count && has_own_backbone(shape, network); ++layer) {
-            add_layer(1.0, trunk_input_width(shape, layer), shape.sizes.hidden_width, false, native_trunk, native_trunk);
+            add_layer(1.0, trunk_input_width(shape, layer), shape.sizes.hidden_width, false, native_trunk, native_trunk,
+                      native_trunk);
         }
         add_layer(1.0, shape.sizes.hidden_width, head_width(shape, network), false, false);
         add_layer(1.0, head_width(shape, network), head_output_width(shape, network), false, false);
@@ -340,6 +362,13 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
     policy.params = gpu::device_alloc<float>(device, policy.layout.total_count, "policy.params");
     policy.grads = gpu::device_alloc<float>(device, policy.layout.total_count, "policy.grads");
     policy.fp8_amax = gpu::device_alloc<uint32_t>(device, 1, "policy.fp8_amax");
+    // per-block scaling: room for the widest weight's codes, twice (policy_refresh_weights)
+    size_t widest_weight = 0;
+    for (const EncoderShape &encoder : shape.encoders) widest_weight = std::max(widest_weight, (size_t) encoder.width * encoder.width);
+    for (int layer = 0; layer < shape.sizes.backbone_layer_count; ++layer) {
+        widest_weight = std::max(widest_weight, (size_t) shape.sizes.hidden_width * trunk_input_width(shape, layer));
+    }
+    for (uint8_t *&scratch : policy.mx_scratch) scratch = gpu::device_alloc<uint8_t>(device, widest_weight, "policy.mx_scratch");
     for (Network network : {Network::actor, Network::critic}) {
         NetworkWeights &weights = policy.weights[network_index(network)];
         const NetworkParamOffsets &offsets = policy.layout.networks[network_index(network)];
@@ -358,6 +387,8 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
                 .w2_fp8_chunked = gpu::device_alloc<uint8_t>(device, width * width, name + "w2_fp8_chunked"),
                 .w2_fp8_shift = gpu::device_alloc<int32_t>(device, 1, name + "w2_fp8_shift"),
                 .w2t_fp8_chunked = gpu::device_alloc<uint8_t>(device, width * width, name + "w2t_fp8_chunked"),
+                .w2_mx_scales = gpu::device_alloc<uint8_t>(device, width * spc_mx_scale_stride((int) width), name + "w2_mx_scales"),
+                .w2t_mx_scales = gpu::device_alloc<uint8_t>(device, width * spc_mx_scale_stride((int) width), name + "w2t_mx_scales"),
             };
             weights.encoder_buffers.push_back(buffers);
             weights.encoders.push_back(SpcSlotEncoderWeights{
@@ -377,6 +408,9 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
                 .w2_fp8_shift = buffers.w2_fp8_shift,
                 .w2t_fp8_chunked = buffers.w2t_fp8_chunked,
                 .normed_codes = 0,  // likewise
+                .w2_mx_scales = buffers.w2_mx_scales,
+                .w2t_mx_scales = buffers.w2t_mx_scales,
+                .kernel = SPC_ENCODER_KERNELS_FASTEST,
             });
         }
         for (int layer = 0; layer < shape.sizes.backbone_layer_count && own_backbone; ++layer) {
@@ -388,6 +422,11 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
             weights.trunk_weight_codes_transposed.push_back(
                 gpu::device_alloc<uint8_t>(device, weight_count, name + "weight_codes_transposed"));
             weights.trunk_weight_shift.push_back(gpu::device_alloc<int32_t>(device, 1, name + "weight_shift"));
+            const int in_width = trunk_input_width(shape, layer), hidden = shape.sizes.hidden_width;
+            weights.trunk_weight_scales.push_back(
+                gpu::device_alloc<uint8_t>(device, (size_t) hidden * spc_mx_scale_stride(in_width), name + "weight_scales"));
+            weights.trunk_weight_transposed_scales.push_back(gpu::device_alloc<uint8_t>(
+                device, (size_t) in_width * spc_mx_scale_stride(hidden), name + "weight_transposed_scales"));
         }
         const size_t width = head_width(shape, network);
         const size_t head_weight_count = width * shape.sizes.hidden_width;
@@ -400,6 +439,10 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
         } else {
             const size_t out_width = head_output_width(shape, network);
             weights.head_w1 = gpu::device_alloc<uint16_t>(device, head_weight_count, prefix + "head.w1");
+            if (shared_heads_in_one_kernel(shape)) {
+                weights.head_w1_transposed =
+                    gpu::device_alloc<uint16_t>(device, head_weight_count, prefix + "head.w1_transposed");
+            }
             weights.head_b1 = gpu::device_alloc<uint16_t>(device, width, prefix + "head.b1");
             weights.head_w2 = gpu::device_alloc<uint16_t>(device, out_width * width, prefix + "head.w2");
             weights.head_b2 = gpu::device_alloc<uint16_t>(device, out_width, prefix + "head.b2");
@@ -422,7 +465,18 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
                 policy.params + encoder_offsets.w2, policy.params + encoder_offsets.b2, encoder.width,
                 encoder.obs.feature_count, encoder.feature_pad, buffers.w1_padded, buffers.b1, buffers.w2,
                 buffers.w2_chunked, buffers.b2));
-            if (fp8_on(policy)) {
+            if (fp8_block_scaling(policy.fp8)) {
+                // per-block scaling: W2 [out][in] by rows (blocks of inputs: the forward kernel's chunks) and by
+                // columns (blocks of outputs: the backward kernel's chunks), from the unrounded bf16 weights; the bf16
+                // copies are not read
+                uint8_t *row_codes = policy.mx_scratch[0], *column_codes = policy.mx_scratch[1];
+                SPC_CUDA(spc_mx_quantize_bf16(device.stream, buffers.w2, encoder.width, encoder.width, encoder.width,
+                                              SPC_FP8_E4M3, row_codes, buffers.w2_mx_scales, column_codes,
+                                              buffers.w2t_mx_scales));
+                SPC_CUDA(spc_fp8_chunk_codes(device.stream, row_codes, encoder.width, buffers.w2_fp8_chunked));
+                SPC_CUDA(spc_fp8_chunk_codes(device.stream, column_codes, encoder.width, row_codes));
+                SPC_CUDA(spc_fp8_transpose_chunked_codes(device.stream, row_codes, encoder.width, buffers.w2t_fp8_chunked));
+            } else if (fp8_on(policy)) {
                 // the second layer's weights in both layouts: the same values, so the same scale and the same result
                 const int64_t weight_count = (int64_t) encoder.width * encoder.width;
                 if (policy.fp8.native) {
@@ -436,8 +490,16 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
                     SPC_CUDA(spc_fp8_transpose_chunked_codes(device.stream, buffers.w2_fp8_chunked, encoder.width,
                                                              buffers.w2t_fp8_chunked));
                 }
-                fp8_round(device, buffers.w2, weight_count, SPC_FP8_E4M3, policy.fp8_amax);
-                fp8_round(device, buffers.w2_chunked, weight_count, SPC_FP8_E4M3, policy.fp8_amax);
+                // policy.fp8_amax then holds the largest magnitude of the unrounded weights (the cast's first pass, or
+                // the first rounding's), which is what each rounding's own first pass would find again
+                if (policy.fp8.native) {
+                    SPC_CUDA(spc_fp8_round_bf16_with_amax(device.stream, buffers.w2, weight_count, SPC_FP8_E4M3,
+                                                          policy.fp8_amax));
+                } else {
+                    fp8_round(device, buffers.w2, weight_count, SPC_FP8_E4M3, policy.fp8_amax);
+                }
+                SPC_CUDA(spc_fp8_round_bf16_with_amax(device.stream, buffers.w2_chunked, weight_count, SPC_FP8_E4M3,
+                                                      policy.fp8_amax));
             }
         }
         for (int layer = 0; layer < shape.sizes.backbone_layer_count && own_backbone; ++layer) {
@@ -446,7 +508,17 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
                                           policy.params + offsets.trunk_bias[layer], weight_count,
                                           shape.sizes.hidden_width, weights.trunk_weight[layer],
                                           weights.trunk_bias[layer]));
-            if (fp8_on(policy)) {
+            if (fp8_block_scaling(policy.fp8)) {
+                // per-block scaling: the weight by rows (the forward product sums over its inputs) and by columns,
+                // transposed (the input gradient sums over its outputs), from the unrounded bf16 copy
+                const int in_width = trunk_input_width(shape, layer), hidden = shape.sizes.hidden_width;
+                SPC_CUDA(spc_mx_quantize_bf16(device.stream, weights.trunk_weight[layer], hidden, in_width, in_width,
+                                              SPC_FP8_E4M3, weights.trunk_weight_codes[layer],
+                                              weights.trunk_weight_scales[layer], policy.mx_scratch[0],
+                                              weights.trunk_weight_transposed_scales[layer]));
+                SPC_CUDA(spc_fp8_transpose_codes(device.stream, policy.mx_scratch[0], hidden, in_width,
+                                                 weights.trunk_weight_codes_transposed[layer]));
+            } else if (fp8_on(policy)) {
                 if (fp8_native_trunk(policy.fp8)) {
                     // the codes of the products, from the unrounded copy: the rounding's scale (see the encoders')
                     const int in_width = trunk_input_width(shape, layer);
@@ -456,8 +528,12 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
                     SPC_CUDA(spc_fp8_transpose_codes(device.stream, weights.trunk_weight_codes[layer],
                                                      shape.sizes.hidden_width, in_width,
                                                      weights.trunk_weight_codes_transposed[layer]));
+                    // the cast's first pass found the largest magnitude of these values (policy.fp8_amax)
+                    SPC_CUDA(spc_fp8_round_bf16_with_amax(device.stream, weights.trunk_weight[layer], weight_count,
+                                                          SPC_FP8_E4M3, policy.fp8_amax));
+                } else {
+                    fp8_round(device, weights.trunk_weight[layer], weight_count, SPC_FP8_E4M3, policy.fp8_amax);
                 }
-                fp8_round(device, weights.trunk_weight[layer], weight_count, SPC_FP8_E4M3, policy.fp8_amax);
             }
         }
         const int width = head_width(shape, network);
@@ -470,6 +546,10 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
             SPC_CUDA(spc_cast_linear_bf16(device.stream, policy.params + offsets.head_w1, policy.params + offsets.head_b1,
                                           (int64_t) width * shape.sizes.hidden_width, width, weights.head_w1,
                                           weights.head_b1));
+            if (weights.head_w1_transposed != nullptr) {
+                SPC_CUDA(spc_cast_bf16_transposed(device.stream, policy.params + offsets.head_w1, width,
+                                                  shape.sizes.hidden_width, weights.head_w1_transposed));
+            }
             SPC_CUDA(spc_cast_linear_bf16(device.stream, policy.params + offsets.head_w2, policy.params + offsets.head_b2,
                                           (int64_t) out_width * width, out_width, weights.head_w2, weights.head_b2));
         }
@@ -484,12 +564,15 @@ void policy_set_fp8(gpu::Device &device, Policy &policy, const Fp8Options &optio
               "gradient format {} is not an FP8 format", options.gradient_format);
     SPC_CHECK(!options.native || options.emulation != Fp8Emulation::disabled,
               "native FP8 products compute the emulation's numbers: they need an emulation mode");
+    SPC_CHECK(!options.block_scaling || (options.native && options.emulation == Fp8Emulation::all),
+              "per-block FP8 scaling is implemented for native products with the emulation mode all only");
     policy.fp8 = options;
+    const bool block = fp8_block_scaling(options);
     for (NetworkWeights &weights : policy.weights) {
         for (size_t encoder_idx = 0; encoder_idx < weights.encoders.size(); ++encoder_idx) {
             SpcSlotEncoderWeights &encoder = weights.encoders[encoder_idx];
-            encoder.fp8_normed = !fp8_on(policy) ? 0 : options.native ? 2 : 1;
-            encoder.normed_codes = encoder_stores_codes(shape.encoders[encoder_idx], options) ? 1 : 0;
+            encoder.fp8_normed = !fp8_on(policy) ? 0 : block ? 3 : options.native ? 2 : 1;
+            encoder.normed_codes = !encoder_stores_codes(shape.encoders[encoder_idx], options) ? 0 : block ? 2 : 1;
         }
     }
     policy_refresh_weights(device, policy);
@@ -508,7 +591,7 @@ void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspa
                                 int row_capacity) {
     const size_t rows = row_capacity;
     workspace.row_capacity = row_capacity;
-    encoder_inputs_create(device, workspace.inputs, shape, rows, "inference.", false);
+    encoder_inputs_create(device, workspace.inputs, shape, rows, "inference.");
     workspace.features_a = gpu::device_alloc<uint16_t>(device, rows * widest_feature_row(shape), "inference.features_a");
     workspace.features_b = gpu::device_alloc<uint16_t>(device, rows * widest_feature_row(shape), "inference.features_b");
     workspace.features_critic =
@@ -528,9 +611,15 @@ void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspa
             widest_input = std::max(widest_input, (size_t) trunk_input_width(shape, layer));
         }
         workspace.trunk_codes = gpu::device_alloc<uint8_t>(device, rows * widest_input, "inference.trunk_codes");
-        workspace.trunk_shift = gpu::device_alloc<int32_t>(device, 1, "inference.trunk_shift");
+        workspace.trunk_codes_next = gpu::device_alloc<uint8_t>(device, rows * widest_input, "inference.trunk_codes_next");
+        workspace.critic_codes = gpu::device_alloc<uint8_t>(device, rows * widest_input, "inference.critic_codes");
+        const size_t shift_count = 2 * 2 * (size_t) shape.sizes.backbone_layer_count;
+        workspace.trunk_shifts = gpu::device_alloc<int32_t>(device, shift_count, "inference.trunk_shifts");
+        SPC_CUDA(cudaMemsetAsync(workspace.trunk_shifts, 0, sizeof(int32_t) * shift_count, device.stream));
         workspace.trunk_amax = gpu::device_alloc<uint32_t>(device, 2, "inference.trunk_amax");
         workspace.encoder_amax = gpu::device_alloc<uint32_t>(device, 2, "inference.encoder_amax");
+        workspace.trunk_scales = gpu::device_alloc<uint8_t>(device, rows * (size_t) spc_mx_scale_stride((int) widest_input),
+                                                            "inference.trunk_scales");
     }
 }
 
@@ -538,26 +627,52 @@ namespace {
 
 // One ReLU trunk layer of the rollout's pass, current [rows][in] -> next [rows][hidden], computed as the training pass
 // computes it (backbone_forward_train): with the FP8 emulation the input is rounded in place; with a native FP8 trunk
-// it is cast to codes at the scale of the largest magnitude the kernels before reported (layer 0's: the network's
-// encoders, workspace.encoder_amax) and the product reports the next one's (the two amax slots alternate).
+// the layer's input is codes: layer 0's written by the network's encoders at the predicted scale and resolved here at
+// the scale of the largest magnitude they reported (workspace.encoder_amax), the later ones written by the product
+// before at their predicted scale (spc_fp8_linear_forward_relu_codes); only the last layer writes bf16 (next), for
+// the heads. The codes are the casts' codes either way.
+uint8_t *inference_layer_codes(InferenceWorkspace &workspace, Network network, int layer) {
+    if (layer == 0) return network == Network::actor ? workspace.trunk_codes : workspace.critic_codes;
+    return layer % 2 == 1 ? workspace.trunk_codes_next : workspace.trunk_codes;
+}
+int32_t *inference_layer_shift(const PolicyShape &shape, InferenceWorkspace &workspace, Network network, int layer) {
+    return workspace.trunk_shifts + 2 * ((int64_t) network_index(network) * shape.sizes.backbone_layer_count + layer);
+}
+
 void inference_relu_trunk_layer(gpu::Device &device, const Policy &policy, Network network, InferenceWorkspace &workspace,
                                 int layer, uint16_t *current, uint16_t *next, int row_count) {
     const PolicyShape &shape = policy.shape;
     const NetworkWeights &weights = policy.weights[network_index(network)];
     const int in_width = trunk_input_width(shape, layer), hidden = shape.sizes.hidden_width;
     const int64_t count = (int64_t) row_count * in_width;
+    if (fp8_block_scaling(policy.fp8)) {
+        // per-block scaling: the input by rows (the forward product sums over it), then the block-scaled product
+        SPC_CUDA(spc_mx_quantize_bf16(device.stream, current, row_count, in_width, in_width, SPC_FP8_E4M3,
+                                      workspace.trunk_codes, workspace.trunk_scales, nullptr, nullptr));
+        SPC_CUDA(spc_mx_linear_forward_relu(device.stream, workspace.trunk_codes, workspace.trunk_scales,
+                                            weights.trunk_weight_codes[layer], weights.trunk_weight_scales[layer],
+                                            weights.trunk_bias[layer], in_width, hidden, row_count, next, nullptr));
+        return;
+    }
     if (fp8_native_trunk(policy.fp8)) {
-        const uint32_t *amax_in =
-            layer == 0 ? workspace.encoder_amax + network_index(network) : workspace.trunk_amax + (layer & 1);
-        uint32_t *amax_out = workspace.trunk_amax + ((layer + 1) & 1);
-        SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, current, count, SPC_FP8_E4M3, amax_in, workspace.trunk_codes,
-                                             workspace.trunk_shift));
-        const bool last = layer + 1 == shape.sizes.backbone_layer_count;
-        if (!last) SPC_CUDA(cudaMemsetAsync(amax_out, 0, sizeof(uint32_t), device.stream));
-        SPC_CUDA(spc_fp8_linear_forward_relu(device.stream, workspace.trunk_codes, workspace.trunk_shift,
-                                             weights.trunk_weight_codes[layer], weights.trunk_weight_shift[layer],
-                                             weights.trunk_bias[layer], in_width, hidden, row_count, next, nullptr,
-                                             last ? nullptr : amax_out));
+        uint8_t *in_codes = inference_layer_codes(workspace, network, layer);
+        int32_t *in_shift = inference_layer_shift(shape, workspace, network, layer);
+        if (layer == 0) {
+            SPC_CUDA(spc_fp8_resolve_codes_bf16(device.stream, current, count, SPC_FP8_E4M3,
+                                                workspace.encoder_amax + network_index(network), in_codes, in_shift));
+        }
+        if (layer + 1 == shape.sizes.backbone_layer_count) {
+            SPC_CUDA(spc_fp8_linear_forward_relu(device.stream, in_codes, in_shift, weights.trunk_weight_codes[layer],
+                                                 weights.trunk_weight_shift[layer], weights.trunk_bias[layer], in_width,
+                                                 hidden, row_count, next, nullptr, nullptr));
+        } else {
+            uint32_t *amax_out = workspace.trunk_amax + ((layer + 1) & 1);
+            SPC_CUDA(cudaMemsetAsync(amax_out, 0, sizeof(uint32_t), device.stream));
+            SPC_CUDA(spc_fp8_linear_forward_relu_codes(
+                device.stream, in_codes, in_shift, weights.trunk_weight_codes[layer], weights.trunk_weight_shift[layer],
+                weights.trunk_bias[layer], in_width, hidden, row_count, inference_layer_codes(workspace, network, layer + 1),
+                inference_layer_shift(shape, workspace, network, layer + 1), nullptr, amax_out));
+        }
         return;
     }
     if (fp8_on(policy)) fp8_round(device, current, count, SPC_FP8_E4M3, workspace.fp8_amax);
@@ -574,17 +689,30 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
               row_count, workspace.row_capacity);
     const int hidden = shape.sizes.hidden_width;
     // a native FP8 trunk casts layer 0's input with the largest magnitude the network's encoders report
-    const bool native_trunk = relu_trunk(shape) && fp8_native_trunk(policy.fp8);
-    const auto launch_encoders = [&](Network network, cudaStream_t stream, uint16_t *concat) {
+    const bool native_trunk = relu_trunk(shape) && fp8_native_trunk(policy.fp8) && !fp8_block_scaling(policy.fp8);
+    // a network's largest-magnitude word and layer 0's shift prediction, set before its encoders run
+    const auto prepare_encoders = [&](Network network, cudaStream_t stream) {
+        if (!native_trunk) return;
+        uint32_t *amax = workspace.encoder_amax + network_index(network);
+        int32_t *shift = inference_layer_shift(shape, workspace, network, 0);
+        SPC_CUDA(cudaMemsetAsync(amax, 0, sizeof(uint32_t), stream));
+        // layer 0's codes come from the encoders at the scale of the call before (the prediction, shift[1])
+        SPC_CUDA(cudaMemcpyAsync(shift + 1, shift, sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+    };
+    // the encoders of `network` whose bit in `selected` is set (bit e: encoder e), on `stream`
+    const auto launch_encoders = [&](Network network, cudaStream_t stream, uint16_t *concat, uint32_t selected) {
         const NetworkWeights &weights = policy.weights[network_index(network)];
         uint32_t *amax = native_trunk ? workspace.encoder_amax + network_index(network) : nullptr;
-        if (amax != nullptr) SPC_CUDA(cudaMemsetAsync(amax, 0, sizeof(uint32_t), stream));
+        int32_t *shift = native_trunk ? inference_layer_shift(shape, workspace, network, 0) : nullptr;
         for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
+            if (((selected >> encoder_idx) & 1u) == 0) continue;
             const EncoderShape &encoder = shape.encoders[encoder_idx];
             SpcSlotInput input = encoder_input(encoder, workspace.inputs, encoder_idx);
+            const SpcPooledCodes codes{native_trunk ? inference_layer_codes(workspace, network, 0) + encoder.concat_offset : nullptr,
+                                       shape.concat_width, shift};
             SPC_CUDA(spc_slot_encoder_forward_with_mask(stream, &weights.encoders[encoder_idx], &input, row_count,
                                                         concat + encoder.concat_offset, shape.concat_width, nullptr,
-                                                        nullptr, nullptr, 0, amax));
+                                                        nullptr, nullptr, 0, amax, native_trunk ? &codes : nullptr));
         }
     };
     // The encoder kernels of the two networks are independent, so the critic's run on the side stream while the
@@ -595,11 +723,34 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
     device_stage(device, "inference inputs");
     encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, rows_f32, row_index, row_count);
     device_stage(device, "inference encoders");
+    const uint32_t all_encoders = (uint32_t) ((1ull << shape.encoders.size()) - 1);
     if (shared_network(shape)) {
         // One backbone pass (ReLU trunk: the encoder kernels apply the first ReLU, the products the others), then
         // both bf16 heads on its output. A head's two layers go through features_b and features_critic, so that the
         // trunk's output (in features_a or features_b after the swaps) is still there for the second head.
-        launch_encoders(Network::actor, device.stream, workspace.features_a);
+        // The encoders run on two streams, split by their work (slots x width, the larger first onto the stream with
+        // less): each kernel's last wave leaves SMs idle that the other stream's kernels take. They write disjoint
+        // columns and raise one amax word atomically.
+        prepare_encoders(Network::actor, device.stream);
+        uint32_t side_encoders = 0u;
+        {
+            std::vector<size_t> order(shape.encoders.size());
+            for (size_t e = 0; e < order.size(); ++e) order[e] = e;
+            const auto work = [&](size_t e) { return (int64_t) shape.encoders[e].obs.slot_count * shape.encoders[e].width; };
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return work(a) > work(b); });
+            int64_t main_work = 0, side_work = 0;
+            for (size_t e : order) {
+                if (side_work < main_work) {
+                    side_encoders |= 1u << e;
+                    side_work += work(e);
+                } else {
+                    main_work += work(e);
+                }
+            }
+        }
+        launch_encoders(Network::actor, gpu::device_fork(device), workspace.features_a, side_encoders);
+        launch_encoders(Network::actor, device.stream, workspace.features_a, all_encoders & ~side_encoders);
+        gpu::device_join(device);
         uint16_t *current = workspace.features_a;  // [rows][concat], then [rows][hidden]
         uint16_t *next = workspace.features_b;
         device_stage(device, "inference trunk");
@@ -617,8 +768,10 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
         device_stage(device, "other");
         return;
     }
-    launch_encoders(Network::critic, gpu::device_fork(device), workspace.features_critic);
-    launch_encoders(Network::actor, device.stream, workspace.features_a);
+    prepare_encoders(Network::critic, device.stream);
+    prepare_encoders(Network::actor, device.stream);
+    launch_encoders(Network::critic, gpu::device_fork(device), workspace.features_critic, all_encoders);
+    launch_encoders(Network::actor, device.stream, workspace.features_a, all_encoders);
     for (Network network : {Network::actor, Network::critic}) {
         const NetworkWeights &weights = policy.weights[network_index(network)];
         uint16_t *current = workspace.features_a;  // [rows][concat], then [rows][hidden]
@@ -698,14 +851,26 @@ int64_t train_workspace_bytes_per_row(const PolicyShape &shape, const Fp8Options
     const int64_t head = widest_head_width(shape);
     const int64_t out = widest_head_output_width(shape);
     int64_t bytes = 0;
+    const bool block = fp8_block_scaling(fp8) && relu_trunk(shape);
     if (fp8_native_trunk(fp8) && relu_trunk(shape)) {
         for (int layer = 0; layer < shape.sizes.backbone_layer_count; ++layer) bytes += trunk_input_width(shape, layer);
         bytes += hidden;                                               // the codes of the inputs and of a gradient
+        if (!block) bytes += hidden;                                   // ... and of the next gradient
+        if (block) {
+            // per-block scaling: their scales by rows, a copy by columns and its scales (width / 32 per row)
+            for (int layer = 0; layer <= shape.sizes.backbone_layer_count; ++layer) {
+                const int64_t width = layer < shape.sizes.backbone_layer_count ? trunk_input_width(shape, layer) : hidden;
+                bytes += spc_mx_scale_stride((int) width) + width + width / 32;  // (the last: the gradient's)
+            }
+        }
     }
     for (const EncoderShape &encoder : shape.encoders) {
         const int64_t normed_value_bytes = encoder_stores_codes(encoder, fp8) ? 1 : 2;
-        bytes += (int64_t) encoder.obs.slot_count * encoder.feature_pad * 2 * 2;        // the prepared input, two orders
+        bytes += (int64_t) encoder.obs.slot_count * encoder.feature_pad * 2;            // the prepared input
         bytes += (int64_t) encoder.obs.slot_count * encoder.width * normed_value_bytes;  // normed
+        if (block && encoder_stores_codes(encoder, fp8)) {
+            bytes += (int64_t) encoder.obs.slot_count * spc_mx_scale_stride(encoder.width);  // normed's block scales
+        }
         bytes += encoder.width;                                                         // argmax
         if (encoder.obs.count_column >= 0) bytes += 4;                                  // counts
     }
@@ -724,15 +889,15 @@ int64_t train_workspace_bytes_per_row(const PolicyShape &shape, const Fp8Options
     if (fp32_heads(shape)) {
         bytes += (hidden + head) * 4 * 2;                              // the head's other activations and gradients
     } else {
-        bytes += head * 2 + spc_relu_mask_row_bits(head) / 8;          // head_hidden_bf16, head_hidden_mask
-        bytes += out * 2 * 2;                                          // head_out_bf16, grad_head_out_bf16
+        bytes += head * 2;                                             // head_hidden_bf16
+        bytes += out * 2;                                              // head_out_bf16
     }
     bytes += widest_feature_row(shape) * 2 * 2;                        // grad_a, grad_b
     if (shared_network(shape)) {
         const int64_t critic_head = shape.sizes.critic_head_width;
         bytes += 4 * 2;                                                // critic_head_out, critic_grad_head_out
-        bytes += critic_head * 2 + spc_relu_mask_row_bits(critic_head) / 8;  // critic_head_hidden_bf16 and its mask
-        bytes += 2 * 2;                                                // critic_head_out_bf16, critic_grad_head_out_bf16
+        bytes += critic_head * 2;                                      // critic_head_hidden_bf16
+        bytes += 2;                                                    // critic_head_out_bf16
         bytes += widest_feature_row(shape) * 2;                        // grad_c
     }
 
@@ -746,7 +911,8 @@ int64_t train_workspace_bytes_per_row(const PolicyShape &shape, const Fp8Options
         max_feature_pad = std::max<int64_t>(max_feature_pad, encoder.feature_pad);
         max_slot_count = std::max<int64_t>(max_slot_count, encoder.obs.slot_count);
     }
-    const int64_t widest_column_sum = fp32_heads(shape) ? std::max({hidden, head, out}) : std::max(hidden, head * out);
+    const int64_t widest_column_sum =
+        fp32_heads(shape) ? std::max({hidden, head, out}) : std::max(hidden, (head + 1) * out);
     const int64_t column_sum_bytes =
         spc_column_sum_partial_rows(reference_rows) * widest_column_sum * (int64_t) sizeof(float);
     // the block counts at this row count do not depend on the SM count (it only sets a floor for small chunks)
@@ -765,14 +931,18 @@ void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, cons
     const size_t head = widest_head_width(shape);
     const size_t out = widest_head_output_width(shape);
     workspace.row_capacity = row_capacity;
-    encoder_inputs_create(device, workspace.inputs, shape, rows, "train.", true);
+    encoder_inputs_create(device, workspace.inputs, shape, rows, "train.");
     int max_encoder_width = 0, max_feature_pad = 0, max_slot_count = 0;
+    const bool block = fp8_block_scaling(fp8) && relu_trunk(shape);
     for (const EncoderShape &encoder : shape.encoders) {
         std::string name = "train." + encoder.name + ".";
         const bool codes = encoder_stores_codes(encoder, fp8);
+        // bf16 values, codes, or codes followed by their block scales (SpcSlotEncoderWeights::normed_codes)
+        const size_t value_bytes = codes ? 1 : 2;
+        const size_t scale_bytes = codes && block ? (size_t) spc_mx_scale_stride(encoder.width) : 0;
         workspace.normed.push_back(gpu::device_alloc<uint8_t>(
-            device, rows * encoder.obs.slot_count * encoder.width * (codes ? 1 : 2), name + "normed"));
-        workspace.normed_codes.push_back(codes ? 1 : 0);
+            device, rows * encoder.obs.slot_count * (encoder.width * value_bytes + scale_bytes), name + "normed"));
+        workspace.normed_codes.push_back(!codes ? 0 : block ? 2 : 1);
         workspace.argmax.push_back(gpu::device_alloc<uint8_t>(device, rows * encoder.width, name + "argmax"));
         max_encoder_width = std::max(max_encoder_width, encoder.width);
         max_feature_pad = std::max(max_feature_pad, encoder.feature_pad);
@@ -797,10 +967,11 @@ void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, cons
                 workspace.trunk_in_codes.push_back(gpu::device_alloc<uint8_t>(
                     device, rows * (size_t) width, "train.trunk" + std::to_string(layer) + ".in_codes"));
             }
-            workspace.trunk_in_shifts = gpu::device_alloc<int32_t>(device, (size_t) layer_count, "train.trunk_in_shifts");
+            workspace.trunk_in_shifts = gpu::device_alloc<int32_t>(device, 2 * (size_t) layer_count, "train.trunk_in_shifts");
             workspace.trunk_in_amax = gpu::device_alloc<uint32_t>(device, (size_t) layer_count, "train.trunk_in_amax");
             workspace.grad_codes = gpu::device_alloc<uint8_t>(device, rows * hidden, "train.grad_codes");
-            workspace.grad_shift = gpu::device_alloc<int32_t>(device, 1, "train.grad_shift");
+            if (!block) workspace.grad_codes_next = gpu::device_alloc<uint8_t>(device, rows * hidden, "train.grad_codes_next");
+            workspace.grad_shifts = gpu::device_alloc<int32_t>(device, 2 * (size_t) layer_count, "train.grad_shifts");
             workspace.grad_amax = gpu::device_alloc<uint32_t>(device, 2, "train.grad_amax");
             // the most parts any layer's weight gradient takes at this capacity, and room for them at the widest input
             int splits = 1;
@@ -812,6 +983,23 @@ void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, cons
             workspace.weight_gradient_partials = gpu::device_alloc<float>(
                 device, (size_t) spc_fp8_weight_gradient_workspace_floats((int) hidden, widest_input, splits),
                 "train.weight_gradient_partials");
+            if (block) {
+                const size_t column_scale_rows = (size_t) spc_mx_scale_stride(row_capacity);
+                for (int layer = 0; layer < layer_count; ++layer) {
+                    const size_t width = (size_t) trunk_input_width(shape, layer);
+                    const std::string name = "train.trunk" + std::to_string(layer) + ".";
+                    workspace.trunk_in_scales.push_back(gpu::device_alloc<uint8_t>(
+                        device, rows * (size_t) spc_mx_scale_stride((int) width), name + "in_scales"));
+                    workspace.trunk_in_column_codes.push_back(gpu::device_alloc<uint8_t>(device, rows * width, name + "in_column_codes"));
+                    workspace.trunk_in_column_scales.push_back(
+                        gpu::device_alloc<uint8_t>(device, width * column_scale_rows, name + "in_column_scales"));
+                }
+                workspace.grad_scales =
+                    gpu::device_alloc<uint8_t>(device, rows * (size_t) spc_mx_scale_stride((int) hidden), "train.grad_scales");
+                workspace.grad_column_codes = gpu::device_alloc<uint8_t>(device, rows * hidden, "train.grad_column_codes");
+                workspace.grad_column_scales =
+                    gpu::device_alloc<uint8_t>(device, hidden * column_scale_rows, "train.grad_column_scales");
+            }
         }
     } else {
         workspace.concat = gpu::device_alloc<uint16_t>(device, rows * shape.concat_width, "train.concat");
@@ -831,10 +1019,7 @@ void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, cons
         workspace.grad_head_in = gpu::device_alloc<float>(device, rows * hidden, "train.grad_head_in");
     } else {
         workspace.head_hidden_bf16 = gpu::device_alloc<uint16_t>(device, rows * head, "train.head_hidden_bf16");
-        workspace.head_hidden_mask = gpu::device_alloc<uint8_t>(
-            device, (size_t) spc_relu_mask_bytes((int64_t) rows, (int64_t) head), "train.head_hidden_mask");
         workspace.head_out_bf16 = gpu::device_alloc<uint16_t>(device, rows * out, "train.head_out_bf16");
-        workspace.grad_head_out_bf16 = gpu::device_alloc<uint16_t>(device, rows * out, "train.grad_head_out_bf16");
     }
     workspace.grad_a = gpu::device_alloc<uint16_t>(device, rows * widest_feature_row(shape), "train.grad_a");
     workspace.grad_b = gpu::device_alloc<uint16_t>(device, rows * widest_feature_row(shape), "train.grad_b");
@@ -846,11 +1031,7 @@ void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, cons
         workspace.critic_grad_head_out = gpu::device_alloc<float>(device, rows, "train.critic_grad_head_out");
         workspace.critic_head_hidden_bf16 =
             gpu::device_alloc<uint16_t>(device, rows * critic_head, "train.critic_head_hidden_bf16");
-        workspace.critic_head_hidden_mask = gpu::device_alloc<uint8_t>(
-            device, (size_t) spc_relu_mask_bytes((int64_t) rows, (int64_t) critic_head), "train.critic_head_hidden_mask");
         workspace.critic_head_out_bf16 = gpu::device_alloc<uint16_t>(device, rows, "train.critic_head_out_bf16");
-        workspace.critic_grad_head_out_bf16 =
-            gpu::device_alloc<uint16_t>(device, rows, "train.critic_grad_head_out_bf16");
         workspace.grad_c = gpu::device_alloc<uint16_t>(device, rows * widest_feature_row(shape), "train.grad_c");
     }
     // one weight gradient at a time: a trunk layer's [hidden][in], or an encoder's second layer [D][D]
@@ -859,9 +1040,10 @@ void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, cons
         grad_weight_count = std::max(grad_weight_count, (size_t) encoder.width * encoder.width);
     }
     workspace.grad_weight = gpu::device_alloc<uint16_t>(device, grad_weight_count, "train.grad_weight");
-    // the widest row of float32 partial sums: a bias gradient, or with bf16 heads an output layer's weight gradient
+    // the widest row of float32 partial sums: a bias gradient, or with bf16 heads an output layer's weight and bias
+    // gradients (spc_head_output_backward_bf16)
     size_t widest_column_sum = std::max({hidden, head, out});
-    if (!fp32_heads(shape)) widest_column_sum = std::max(widest_column_sum, head * out);
+    if (!fp32_heads(shape)) widest_column_sum = std::max(widest_column_sum, (head + 1) * out);
     workspace.column_sum_scratch = gpu::device_alloc<float>(
         device, (size_t) spc_column_sum_partial_rows(row_capacity) * widest_column_sum, "train.column_sum_scratch");
 
@@ -899,32 +1081,33 @@ namespace {
 struct HeadBuffersBf16 {
     float *out;                // f32 [rows][outputs], read by the loss
     const float *grad_out;     // f32 [rows][outputs], written by the loss
-    uint16_t *hidden;          // bf16 [rows][head width], after ReLU
-    uint8_t *hidden_mask;      // its ReLU mask
+    uint16_t *hidden;          // bf16 [rows][head width], after ReLU (also its mask: a value > 0 passed the ReLU)
     uint16_t *out_bf16;        // bf16 [rows][outputs]
-    uint16_t *grad_out_bf16;   // bf16 [rows][outputs]
 };
 
 HeadBuffersBf16 head_buffers_bf16(const TrainWorkspace &workspace, bool critic_of_shared_network) {
     if (critic_of_shared_network) {
         return {workspace.critic_head_out, workspace.critic_grad_head_out, workspace.critic_head_hidden_bf16,
-                workspace.critic_head_hidden_mask, workspace.critic_head_out_bf16, workspace.critic_grad_head_out_bf16};
+                workspace.critic_head_out_bf16};
     }
-    return {workspace.head_out, workspace.grad_head_out, workspace.head_hidden_bf16, workspace.head_hidden_mask,
-            workspace.head_out_bf16, workspace.grad_head_out_bf16};
+    return {workspace.head_out, workspace.grad_head_out, workspace.head_hidden_bf16, workspace.head_out_bf16};
 }
 
-// The bf16 head of one network in the training pass: it reads the trunk's bf16 output. Its hidden layer's ReLU mask
-// is for the backward pass; the loss reads the output as float32 (the reference's logits.float() and
-// value.float()).
+// The bf16 head of one network in the training pass: it reads the trunk's bf16 output; the loss reads the output
+// as float32 (the reference's logits.float() and value.float()). The backward pass takes the hidden layer's ReLU
+// mask from its stored output (spc_head_output_backward_bf16).
 void head_forward_train_bf16(gpu::Device &device, const Policy &policy, Network network, const uint16_t *trunk_out,
                              const HeadBuffersBf16 &head, int row_count) {
     const PolicyShape &shape = policy.shape;
+    const NetworkWeights &weights = policy.weights[network_index(network)];
     const int width = head_width(shape, network);
+    // head_forward_bf16's two products, each a stage of its own
     device_stage(device, "forward head");
-    head_forward_bf16(device, policy, network, trunk_out, head.hidden, head.out_bf16, row_count);
-    device_stage(device, "forward head relu mask");
-    SPC_CUDA(spc_relu_mask_bf16(device.stream, head.hidden, row_count, width, head.hidden_mask));
+    gpu::linear_forward_relu_bf16(device, weights.head_w1, weights.head_b1, shape.sizes.hidden_width, width, trunk_out,
+                                  head.hidden, row_count);
+    device_stage(device, "forward head output layer");
+    gpu::linear_forward_bf16(device, weights.head_w2, weights.head_b2, width, head_output_width(shape, network),
+                             head.hidden, head.out_bf16, row_count);
     device_stage(device, "forward head cast");
     SPC_CUDA(spc_bf16_to_f32(device.stream, head.out_bf16, row_count, head_output_width(shape, network), head.out,
                              nullptr));
@@ -948,41 +1131,80 @@ void backbone_forward_train(gpu::Device &device, const Policy &policy, Network n
     // Native FP8 trunk: every layer reports the largest magnitude of the next one's input, the encoders that of
     // layer 0's (all of them into the same word), so each input becomes codes in one pass
     const bool native_trunk = relu_trunk(shape) && fp8_native_trunk(policy.fp8);
-    if (native_trunk) {
+    const bool block = native_trunk && fp8_block_scaling(policy.fp8);
+    SPC_CHECK(!block || !workspace.trunk_in_scales.empty(), "the workspace was made without per-block FP8 scaling");
+    if (native_trunk && !block) {
         SPC_CUDA(cudaMemsetAsync(workspace.trunk_in_amax, 0, sizeof(uint32_t) * (size_t) layer_count, device.stream));
+        // layer 0's input codes come from the encoder kernels, at the scale of the pass before: that shift is the
+        // prediction (trunk_in_shifts[1]) which the resolving cast below checks
+        SPC_CUDA(cudaMemcpyAsync(workspace.trunk_in_shifts + 1, workspace.trunk_in_shifts, sizeof(int32_t),
+                                 cudaMemcpyDeviceToDevice, device.stream));
     }
+    constexpr const char *normed_formats[] = {"as bf16", "as codes", "as codes with block scales"};
     for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
         const EncoderShape &encoder = shape.encoders[encoder_idx];
         SPC_CHECK(weights.encoders[encoder_idx].normed_codes == workspace.normed_codes[encoder_idx],
-                  "encoder {} stores its activations {}, the workspace was made for {}: make it with the policy's FP8 "
-                  "options", encoder.name, weights.encoders[encoder_idx].normed_codes ? "as codes" : "as bf16",
-                  workspace.normed_codes[encoder_idx] ? "codes" : "bf16");
+                  "encoder {} stores its activations {}, the workspace was made for them {}: make it with the policy's "
+                  "FP8 options", encoder.name, normed_formats[weights.encoders[encoder_idx].normed_codes],
+                  normed_formats[workspace.normed_codes[encoder_idx]]);
         device_stage(device, encoder.forward_stage_name.c_str());
         SpcSlotInput input = encoder_input(encoder, workspace.inputs, encoder_idx);
+        const SpcPooledCodes pooled_codes{native_trunk && !block ? workspace.trunk_in_codes[0] + encoder.concat_offset : nullptr,
+                                          shape.concat_width, workspace.trunk_in_shifts};
         SPC_CUDA(spc_slot_encoder_forward_with_mask(
             device.stream, &weights.encoders[encoder_idx], &input, row_count, encoder_out + encoder.concat_offset,
             shape.concat_width, workspace.normed[encoder_idx], workspace.argmax[encoder_idx],
             encoder_mask != nullptr ? encoder_mask + encoder.concat_offset / 8 : nullptr, encoder_mask_row_bytes,
-            native_trunk ? workspace.trunk_in_amax : nullptr));
+            native_trunk && !block ? workspace.trunk_in_amax : nullptr,
+            pooled_codes.codes != nullptr ? &pooled_codes : nullptr));
     }
-    if (native_trunk) {
-        // Native FP8 trunk: a layer's input becomes e4m3 codes in one pass, at the scale of the largest magnitude
-        // the kernels before it reported, and the layer's product writes the next input, its ReLU mask (the last
-        // one too: bf16 heads have no cast) and its largest magnitude. The bf16 inputs stay unrounded: the codes
-        // hold the emulation's rounded values, and the weight gradients read the codes.
+    if (block) {
+        // Per-block scaling: a layer's input becomes codes by rows (for the forward product, which sums over the
+        // input) and by columns (for the weight gradient, which sums over the rows) in one pass; the product writes
+        // the next input as bf16 and its ReLU mask (the last one: what the heads read). Quantizing in the products'
+        // epilogues instead would save the bf16 store and this pass (PLAN.md, 2026-11-23 21:25).
         for (int layer = 0; layer < layer_count; ++layer) {
             const int in_width = trunk_input_width(shape, layer);
-            const int64_t count = (int64_t) row_count * in_width;
             device_stage(device, "forward trunk fp8 cast");
-            SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, workspace.trunk_in[layer], count, SPC_FP8_E4M3,
-                                                 workspace.trunk_in_amax + layer, workspace.trunk_in_codes[layer],
-                                                 workspace.trunk_in_shifts + layer));
+            SPC_CUDA(spc_mx_quantize_bf16(device.stream, workspace.trunk_in[layer], row_count, in_width, in_width,
+                                          SPC_FP8_E4M3, workspace.trunk_in_codes[layer], workspace.trunk_in_scales[layer],
+                                          workspace.trunk_in_column_codes[layer], workspace.trunk_in_column_scales[layer]));
             device_stage(device, "forward trunk gemm");
-            SPC_CUDA(spc_fp8_linear_forward_relu(
-                device.stream, workspace.trunk_in_codes[layer], workspace.trunk_in_shifts + layer,
-                weights.trunk_weight_codes[layer], weights.trunk_weight_shift[layer], weights.trunk_bias[layer],
-                in_width, hidden, row_count, workspace.trunk_in[layer + 1], workspace.trunk_mask[layer + 1],
-                layer + 1 < layer_count ? workspace.trunk_in_amax + layer + 1 : nullptr));
+            SPC_CUDA(spc_mx_linear_forward_relu(device.stream, workspace.trunk_in_codes[layer], workspace.trunk_in_scales[layer],
+                                                weights.trunk_weight_codes[layer], weights.trunk_weight_scales[layer],
+                                                weights.trunk_bias[layer], in_width, hidden, row_count,
+                                                workspace.trunk_in[layer + 1], workspace.trunk_mask[layer + 1]));
+        }
+    } else if (native_trunk) {
+        // Native FP8 trunk: layer 0's input codes (e4m3) come from the encoder kernels at the predicted scale (the
+        // shift of the pass before, SpcPooledCodes), and a cast at the scale of the largest magnitude they reported
+        // runs only when that shift differs (spc_fp8_resolve_codes_bf16); every product writes its ReLU mask and the next
+        // layer's input straight as codes (spc_fp8_linear_forward_relu_codes: at the scale that input had in the
+        // previous pass, written again only when its largest magnitude says otherwise; no bf16 copy, no cast pass),
+        // the last one the trunk's bf16 output for the heads. The codes hold the emulation's rounded values; layer 0's
+        // bf16 input stays unrounded, and the weight gradients read the codes.
+        for (int layer = 0; layer < layer_count; ++layer) {
+            const int in_width = trunk_input_width(shape, layer);
+            int32_t *in_shift = workspace.trunk_in_shifts + 2 * layer;
+            if (layer == 0) {
+                device_stage(device, "forward trunk fp8 cast");
+                SPC_CUDA(spc_fp8_resolve_codes_bf16(device.stream, workspace.trunk_in[0], (int64_t) row_count * in_width,
+                                                    SPC_FP8_E4M3, workspace.trunk_in_amax, workspace.trunk_in_codes[0],
+                                                    in_shift));
+            }
+            device_stage(device, "forward trunk gemm");
+            if (layer + 1 < layer_count) {
+                SPC_CUDA(spc_fp8_linear_forward_relu_codes(
+                    device.stream, workspace.trunk_in_codes[layer], in_shift, weights.trunk_weight_codes[layer],
+                    weights.trunk_weight_shift[layer], weights.trunk_bias[layer], in_width, hidden, row_count,
+                    workspace.trunk_in_codes[layer + 1], workspace.trunk_in_shifts + 2 * (layer + 1),
+                    workspace.trunk_mask[layer + 1], workspace.trunk_in_amax + layer + 1));
+            } else {
+                SPC_CUDA(spc_fp8_linear_forward_relu(
+                    device.stream, workspace.trunk_in_codes[layer], in_shift, weights.trunk_weight_codes[layer],
+                    weights.trunk_weight_shift[layer], weights.trunk_bias[layer], in_width, hidden, row_count,
+                    workspace.trunk_in[layer + 1], workspace.trunk_mask[layer + 1], nullptr));
+            }
         }
     } else if (relu_trunk(shape)) {
         // Every ReLU is part of a product (RELU_BIAS epilogue). What the backward pass needs of an activation is
@@ -1074,7 +1296,9 @@ namespace {
 
 // The backward pass of one bf16 head (PolicyDesign::fp32_heads == false). Reads the head's loss gradient
 // (head.grad_out, float32), adds the head's parameter gradients to policy.grads and writes the gradient in front of
-// the trunk's last ReLU to grad_trunk_out; grad_hidden is scratch of the same size.
+// the trunk's last ReLU to grad_trunk_out; grad_hidden ([rows][head width]) gets the gradient in front of the head's
+// ReLU. grad_trunk_out NULL: the caller computes the gradient of the trunk's output from grad_hidden itself (the shared
+// network's two heads in one kernel, policy_backward_shared).
 void head_backward_bf16(gpu::Device &device, Policy &policy, Network network, TrainWorkspace &workspace,
                         const HeadBuffersBf16 &head, uint16_t *grad_hidden, uint16_t *grad_trunk_out, int row_count) {
     const PolicyShape &shape = policy.shape;
@@ -1096,28 +1320,22 @@ void head_backward_bf16(gpu::Device &device, Policy &policy, Network network, Tr
     // cuBLASLt's BGRADB product takes 5.5 ms per network at 196,608 rows on an RTX 5090 (11 ms of a
     // 127 ms update step; about 23 ms of 192 ms at 393,216 rows on an RTX PRO 6000), and cublasGemmEx,
     // which PyTorch calls, adds partial sums in bf16 (tests/gpu/test_dense.cpp: off by up to fifteen bf16
-    // steps on small entries). Both gradients are plain sums over the rows here: a kernel that adds the
-    // row products in float32 and rounds once, and the column sum that the GELU trunk's biases use.
-    device_stage(device, "backward head cast");
-    SPC_CUDA(spc_f32_to_bf16(device.stream, head.grad_out, head.grad_out_bf16,
-                             (int64_t) row_count * out_width));
-    device_stage(device, "backward head output weight sum");
-    SPC_CUDA(spc_narrow_weight_gradient_bf16(device.stream, head.hidden,
-                                             head.grad_out_bf16, row_count, width, out_width,
-                                             scratch, grads + offsets.head_w2));
-    device_stage(device, "backward head output bias sum");
-    SPC_CUDA(spc_column_sum_bf16(device.stream, head.grad_out_bf16, row_count, out_width, scratch,
-                                 grads + offsets.head_b2, 1));
-    device_stage(device, "backward head output input gemm");
-    gpu::linear_backward_input_drelu_bf16(device, weights.head_w2, width, out_width,
-                                          head.grad_out_bf16, head.hidden_mask, grad_hidden,
-                                          row_count);
+    // steps on small entries). The output layer's whole backward pass is one kernel instead
+    // (spc_head_output_backward_bf16): one read of its input (the head's hidden values, which also give
+    // the ReLU's mask), the cast of the loss gradient, both gradients as plain float32 sums over the rows
+    // rounded once (the bits of the narrow weight-gradient kernel and the column sum it replaces), and the
+    // masked input gradient (3.2 ms of separate passes for both heads on an RTX PRO 6000, job 7508).
+    device_stage(device, "backward head output layer");
+    SPC_CUDA(spc_head_output_backward_bf16(device.stream, head.hidden, weights.head_w2, head.grad_out, row_count,
+                                           width, out_width, scratch, grads + offsets.head_w2,
+                                           grads + offsets.head_b2, grad_hidden));
     device_stage(device, "backward head weight gemm");
     gpu::linear_backward_weight_bias_bf16(device, workspace.trunk_in[layer_count], hidden, width, grad_hidden,
                                           workspace.grad_weight, workspace.grad_bias, row_count);
     SPC_CUDA(spc_accumulate_bf16(device.stream, workspace.grad_weight, grads + offsets.head_w1,
                                  (int64_t) width * hidden));
     SPC_CUDA(spc_accumulate_bf16(device.stream, workspace.grad_bias, grads + offsets.head_b1, width));
+    if (grad_trunk_out == nullptr) return;
     device_stage(device, "backward head input gemm");
     gpu::linear_backward_input_drelu_bf16(device, weights.head_w1, hidden, width, grad_hidden,
                                           workspace.trunk_mask[layer_count], grad_trunk_out, row_count);
@@ -1127,8 +1345,12 @@ void head_backward_bf16(gpu::Device &device, Policy &policy, Network network, Tr
 // of the same size. Adds the trunk's parameter gradients (network's offsets) to policy.grads and returns the buffer
 // that then holds the gradient of the encoders' pooled values. grad_amax (or NULL): the largest magnitude of grad as
 // bf16 bits, when the kernel that wrote it reported one (native FP8 trunk: its cast then needs no pass of its own).
+// top_gradient_as_codes (native FP8 trunk, per tensor): the kernel before wrote that gradient as codes into
+// workspace.grad_codes with its shift pair at workspace.grad_shifts + 2 (layers - 1) (spc_add_bf16_to_codes), and
+// grad is not read.
 uint16_t *trunk_backward_relu(gpu::Device &device, Policy &policy, Network network, TrainWorkspace &workspace,
-                              uint16_t *grad, uint16_t *grad_next, int row_count, const uint32_t *grad_amax = nullptr) {
+                              uint16_t *grad, uint16_t *grad_next, int row_count, const uint32_t *grad_amax = nullptr,
+                              bool top_gradient_as_codes = false) {
     const PolicyShape &shape = policy.shape;
     const NetworkWeights &weights = policy.weights[network_index(network)];
     const NetworkParamOffsets &offsets = policy.layout.networks[network_index(network)];
@@ -1136,49 +1358,98 @@ uint16_t *trunk_backward_relu(gpu::Device &device, Policy &policy, Network netwo
     const int layer_count = shape.sizes.backbone_layer_count;
     float *grads = policy.grads;
     const bool fp8_gradients = policy.fp8.emulation == Fp8Emulation::all;
-    if (fp8_native_trunk(policy.fp8)) {
-        // Native FP8 trunk: the layer's output gradient becomes codes in one pass, at the scale of the largest
-        // magnitude the input gradient above it reported (the top layer's, which the heads wrote, from a pass of its
-        // own); the weight gradient reads those codes and the layer input's from the forward pass, and the masked
-        // input gradient reports the largest magnitude of the next one (the two amax slots alternate).
+    if (fp8_block_scaling(policy.fp8)) {
+        // Per-block scaling: a layer's output gradient becomes codes by rows (for the input gradient, which sums over
+        // the layer's outputs) and by columns (for the weight gradient, which sums over the rows) in one pass; the
+        // weight gradient pairs them with the input's copy by columns from the forward pass, the input gradient with
+        // the transposed weight by rows. The gradient of the encoders' pooled values is then rounded by rows in
+        // place: the encoder kernels read it as bf16 and take the blocks' scales from its values.
         const int format = policy.fp8.gradient_format;
         for (int layer = layer_count - 1; layer >= 0; --layer) {
             const int in_width = trunk_input_width(shape, layer);
-            const int64_t count = (int64_t) row_count * hidden;
-            uint32_t *amax_in = workspace.grad_amax + (layer & 1), *amax_out = workspace.grad_amax + ((layer + 1) & 1);
             device_stage(device, "backward trunk fp8 cast");
-            if (layer == layer_count - 1 && grad_amax == nullptr) {
-                SPC_CUDA(spc_fp8_cast_bf16(device.stream, grad, count, format, workspace.grad_codes, workspace.grad_shift,
-                                           workspace.fp8_amax));
-            } else if (layer == layer_count - 1) {
-                SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, grad, count, format, grad_amax, workspace.grad_codes,
-                                                     workspace.grad_shift));
-            } else {
-                SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, grad, count, format, amax_in, workspace.grad_codes,
-                                                     workspace.grad_shift));
-            }
+            SPC_CUDA(spc_mx_quantize_bf16(device.stream, grad, row_count, hidden, hidden, format, workspace.grad_codes,
+                                          workspace.grad_scales, workspace.grad_column_codes, workspace.grad_column_scales));
             device_stage(device, "backward trunk weight gemm");
             const int splits = std::min(workspace.weight_gradient_splits,
                                         (int) spc_fp8_weight_gradient_splits(device.sm_count, hidden, in_width, row_count));
-            SPC_CUDA(spc_fp8_weight_gradient(device.stream, workspace.grad_codes, workspace.grad_shift, format,
-                                             workspace.trunk_in_codes[layer], workspace.trunk_in_shifts + layer, in_width,
-                                             hidden, row_count, splits, workspace.weight_gradient_partials,
-                                             workspace.grad_weight, workspace.grad_bias));
+            SPC_CUDA(spc_mx_weight_gradient(device.stream, workspace.grad_column_codes, workspace.grad_column_scales, format,
+                                            workspace.trunk_in_column_codes[layer], workspace.trunk_in_column_scales[layer],
+                                            in_width, hidden, row_count, splits, workspace.weight_gradient_partials,
+                                            workspace.grad_weight, workspace.grad_bias));
             SPC_CUDA(spc_accumulate_bf16(device.stream, workspace.grad_weight, grads + offsets.trunk_weight[layer],
                                          (int64_t) hidden * in_width));
             SPC_CUDA(spc_accumulate_bf16(device.stream, workspace.grad_bias, grads + offsets.trunk_bias[layer], hidden));
             device_stage(device, "backward trunk input gemm");
-            SPC_CUDA(cudaMemsetAsync(amax_out, 0, sizeof(uint32_t), device.stream));
-            SPC_CUDA(spc_fp8_linear_backward_input_masked(device.stream, workspace.grad_codes, workspace.grad_shift, format,
-                                                          weights.trunk_weight_codes_transposed[layer],
-                                                          weights.trunk_weight_shift[layer], workspace.trunk_mask[layer],
-                                                          in_width, hidden, row_count, grad_next, amax_out));
+            SPC_CUDA(spc_mx_linear_backward_input_masked(device.stream, workspace.grad_codes, workspace.grad_scales, format,
+                                                         weights.trunk_weight_codes_transposed[layer],
+                                                         weights.trunk_weight_transposed_scales[layer],
+                                                         workspace.trunk_mask[layer], in_width, hidden, row_count, grad_next));
             std::swap(grad, grad_next);
+        }
+        device_stage(device, "backward trunk fp8 round");
+        SPC_CUDA(spc_mx_round_bf16_rows(device.stream, grad, row_count, shape.concat_width, shape.concat_width, format));
+        return grad;
+    }
+    if (fp8_native_trunk(policy.fp8)) {
+        // Native FP8 trunk: the top layer's output gradient becomes codes in one pass (at the scale of the largest
+        // magnitude the heads' kernel reported, or from a pass of its own), unless that kernel wrote them already
+        // (top_gradient_as_codes); the weight gradient reads those codes and the layer input's from the forward pass,
+        // and the masked input gradient writes the next layer's gradient straight as codes
+        // (spc_fp8_linear_backward_input_masked_codes: at its scale of the previous pass, written again only when its
+        // largest magnitude says otherwise), layer 0's as bf16 for the encoders. The two code buffers and the two
+        // amax slots alternate.
+        const int format = policy.fp8.gradient_format;
+        uint8_t *grad_codes = workspace.grad_codes, *grad_codes_next = workspace.grad_codes_next;
+        for (int layer = layer_count - 1; layer >= 0; --layer) {
+            const int in_width = trunk_input_width(shape, layer);
+            int32_t *grad_shift = workspace.grad_shifts + 2 * layer;
+            uint32_t *amax_out = workspace.grad_amax + ((layer + 1) & 1);
+            if (layer == layer_count - 1 && !top_gradient_as_codes) {
+                device_stage(device, "backward trunk fp8 cast");
+                const int64_t count = (int64_t) row_count * hidden;
+                if (grad_amax == nullptr) {
+                    SPC_CUDA(spc_fp8_cast_bf16(device.stream, grad, count, format, grad_codes, grad_shift, workspace.fp8_amax));
+                } else {
+                    SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, grad, count, format, grad_amax, grad_codes, grad_shift));
+                }
+            }
+            // The weight gradient on the side stream and the input gradient on the main one, at the same time: the
+            // weight gradient is one wave of long blocks (parts x tiles: 320 blocks for a 1024-wide layer, 360 for
+            // layer 0 of 1152, against 376 block slots on an RTX PRO 6000), and the input gradient's blocks take the
+            // slots it leaves. Both only read this layer's gradient codes; the next layer's input gradient writes into
+            // the buffer the weight gradient reads and its weight gradient reuses the scratch, so the main stream
+            // waits for the side one at the end of the layer (device_join). The same kernels: the same bits.
+            const cudaStream_t side = gpu::device_fork(device);
+            device_stage(device, "backward trunk weight gemm");
+            const int splits = std::min(workspace.weight_gradient_splits,
+                                        (int) spc_fp8_weight_gradient_splits(device.sm_count, hidden, in_width, row_count));
+            SPC_CUDA(spc_fp8_weight_gradient(side, grad_codes, grad_shift, format, workspace.trunk_in_codes[layer],
+                                             workspace.trunk_in_shifts + 2 * layer, in_width, hidden, row_count, splits,
+                                             workspace.weight_gradient_partials, workspace.grad_weight, workspace.grad_bias));
+            SPC_CUDA(spc_accumulate_bf16(side, workspace.grad_weight, grads + offsets.trunk_weight[layer],
+                                         (int64_t) hidden * in_width));
+            SPC_CUDA(spc_accumulate_bf16(side, workspace.grad_bias, grads + offsets.trunk_bias[layer], hidden));
+            device_stage(device, "backward trunk input gemm");
+            SPC_CUDA(cudaMemsetAsync(amax_out, 0, sizeof(uint32_t), device.stream));
+            if (layer > 0) {
+                SPC_CUDA(spc_fp8_linear_backward_input_masked_codes(
+                    device.stream, grad_codes, grad_shift, format, weights.trunk_weight_codes_transposed[layer],
+                    weights.trunk_weight_shift[layer], workspace.trunk_mask[layer], in_width, hidden, row_count, format,
+                    grad_codes_next, workspace.grad_shifts + 2 * (layer - 1), amax_out));
+                std::swap(grad_codes, grad_codes_next);
+            } else {
+                SPC_CUDA(spc_fp8_linear_backward_input_masked(device.stream, grad_codes, grad_shift, format,
+                                                              weights.trunk_weight_codes_transposed[layer],
+                                                              weights.trunk_weight_shift[layer], workspace.trunk_mask[layer],
+                                                              in_width, hidden, row_count, grad_next, amax_out));
+            }
+            gpu::device_join(device);
         }
         // The gradient of the encoders' pooled values stays unrounded: its largest magnitude is known (layer 0's
         // input gradient reported it into slot 1), and the encoders' backward kernels round it as they load it
         // (encoders_backward, SpcSlotEncoderFp8Gradient).
-        return grad;
+        return grad_next;
     }
     for (int layer = layer_count - 1; layer >= 0; --layer) {
         const int in_width = trunk_input_width(shape, layer);
@@ -1225,6 +1496,7 @@ void encoders_backward(gpu::Device &device, Policy &policy, Network network, Tra
     const SpcSlotEncoderFp8Gradient fp8_gradient{
         .format = policy.fp8.gradient_format,
         .amax_bits = workspace.grad_amax != nullptr ? workspace.grad_amax + 1 : nullptr,
+        .block_scaling = policy.fp8.block_scaling ? 1 : 0,
     };
     const SpcSlotEncoderFp8Gradient *gradient_rounding = native_gradient ? &fp8_gradient : nullptr;
     for (size_t encoder_idx = 0; encoder_idx < shape.encoders.size(); ++encoder_idx) {
@@ -1243,7 +1515,7 @@ void encoders_backward(gpu::Device &device, Policy &policy, Network network, Tra
         uint16_t *grad_pooled = grad + encoder.concat_offset;
         int32_t block_count = 0, row_block_count = 0;
         device_stage(device, encoder.backward_stage_name.c_str());
-        if (native_gradient && dense_second_layer_gradient(encoder)) {
+        if (native_gradient && !policy.fp8.block_scaling && dense_second_layer_gradient(encoder)) {
             // cuBLAS reads these columns as they are: rounded in place, as the emulation's pass would have (the
             // kernels below round them again at load, which changes nothing)
             SPC_CUDA(spc_fp8_round_bf16_columns_with_amax(device.stream, grad_pooled, row_count, encoder.width,
@@ -1382,27 +1654,57 @@ void policy_backward_shared(gpu::Device &device, Policy &policy, TrainWorkspace 
     SPC_CHECK(row_count >= 1 && row_count <= workspace.row_capacity, "row_count {} exceeds the workspace capacity {}",
               row_count, workspace.row_capacity);
     SPC_CHECK(shared_network(shape), "policy_backward_shared needs a shared network");
-    // Each head's gradient in front of the trunk's last ReLU: the actor's into grad_a, the critic's into grad_c
-    // (grad_b is the scratch of both). The trunk's output is one bf16 tensor with two consumers, so autograd adds
-    // the two bf16 gradients (torch.add: the float32 sum rounded to bf16) and the ReLU's backward then masks the
-    // sum; the heads' products have masked each gradient already, which gives the same values.
-    head_backward_bf16(device, policy, Network::actor, workspace, head_buffers_bf16(workspace, false), workspace.grad_b,
-                       workspace.grad_a, row_count);
-    head_backward_bf16(device, policy, Network::critic, workspace, head_buffers_bf16(workspace, true), workspace.grad_b,
-                       workspace.grad_c, row_count);
-    device_stage(device, "backward trunk output sum");
+    // The trunk's output is one bf16 tensor with two consumers, so autograd adds the two heads' bf16 gradients
+    // (torch.add: the float32 sum rounded to bf16) and the ReLU's backward then masks the sum; the heads' products
+    // have masked each gradient already, which gives the same values.
     const int64_t count = (int64_t) row_count * shape.sizes.hidden_width;
-    uint32_t *sum_amax = nullptr;  // native FP8 trunk: the sum's largest magnitude, for the top layer's cast
-    if (relu_trunk(shape) && fp8_native_trunk(policy.fp8)) {
-        sum_amax = workspace.fp8_amax;
-        SPC_CUDA(cudaMemsetAsync(sum_amax, 0, sizeof(uint32_t), device.stream));
-        SPC_CUDA(spc_add_bf16_with_amax(device.stream, workspace.grad_a, workspace.grad_c, workspace.grad_a, count, sum_amax));
+    const int layer_count = shape.sizes.backbone_layer_count;
+    // native FP8 trunk (per tensor): the sum goes straight into the top layer's gradient codes (at its scale of the
+    // previous pass, written again only when the sum's largest magnitude says otherwise); no bf16 sum, no cast pass
+    const bool sum_as_codes = relu_trunk(shape) && fp8_native_trunk(policy.fp8) && !fp8_block_scaling(policy.fp8);
+    if (sum_as_codes) SPC_CUDA(cudaMemsetAsync(workspace.fp8_amax, 0, sizeof(uint32_t), device.stream));
+    if (shared_heads_in_one_kernel(shape)) {
+        // Each head's gradient in front of its ReLU into grad_b (the actor's, then the critic's behind it); then one
+        // kernel computes both heads' masked products of the trunk's output, rounds each to bf16 and adds them
+        // (spc_bf16_linear_backward_input_masked_sum: the bits of the two cuBLASLt products and the sum below, with
+        // one write of the result instead of two products' writes and the sum's pass; grad_c holds the actor's
+        // product meanwhile)
+        const int actor_width = head_width(shape, Network::actor), critic_width = head_width(shape, Network::critic);
+        uint16_t *actor_grad_hidden = workspace.grad_b;
+        uint16_t *critic_grad_hidden = workspace.grad_b + (int64_t) row_count * actor_width;
+        head_backward_bf16(device, policy, Network::actor, workspace, head_buffers_bf16(workspace, false),
+                           actor_grad_hidden, nullptr, row_count);
+        head_backward_bf16(device, policy, Network::critic, workspace, head_buffers_bf16(workspace, true),
+                           critic_grad_hidden, nullptr, row_count);
+        device_stage(device, "backward head input gemm");
+        const NetworkWeights &actor = policy.weights[network_index(Network::actor)];
+        const NetworkWeights &critic = policy.weights[network_index(Network::critic)];
+        SPC_CUDA(spc_bf16_linear_backward_input_masked_sum(
+            device.stream, actor_grad_hidden, actor.head_w1_transposed, actor_width, critic_grad_hidden,
+            critic.head_w1_transposed, critic_width, workspace.trunk_mask[layer_count], shape.sizes.hidden_width,
+            row_count, workspace.grad_c, sum_as_codes ? nullptr : workspace.grad_a,
+            sum_as_codes ? policy.fp8.gradient_format : 0, sum_as_codes ? workspace.grad_codes : nullptr,
+            sum_as_codes ? workspace.grad_shifts + 2 * (layer_count - 1) : nullptr,
+            sum_as_codes ? workspace.fp8_amax : nullptr));
     } else {
-        SPC_CUDA(spc_add_bf16(device.stream, workspace.grad_a, workspace.grad_c, workspace.grad_a, count));
+        // the actor's gradient of the trunk's output into grad_a, the critic's into grad_c (grad_b is the scratch of
+        // both), then their sum
+        head_backward_bf16(device, policy, Network::actor, workspace, head_buffers_bf16(workspace, false),
+                           workspace.grad_b, workspace.grad_a, row_count);
+        head_backward_bf16(device, policy, Network::critic, workspace, head_buffers_bf16(workspace, true),
+                           workspace.grad_b, workspace.grad_c, row_count);
+        device_stage(device, "backward trunk output sum");
+        if (sum_as_codes) {
+            SPC_CUDA(spc_add_bf16_to_codes(device.stream, workspace.grad_a, workspace.grad_c, count,
+                                           policy.fp8.gradient_format, workspace.grad_codes,
+                                           workspace.grad_shifts + 2 * (layer_count - 1), workspace.fp8_amax));
+        } else {
+            SPC_CUDA(spc_add_bf16(device.stream, workspace.grad_a, workspace.grad_c, workspace.grad_a, count));
+        }
     }
     // one backward pass through the backbone, whose tensors are the actor's
     uint16_t *grad = trunk_backward_relu(device, policy, Network::actor, workspace, workspace.grad_a, workspace.grad_b,
-                                         row_count, sum_amax);
+                                         row_count, nullptr, sum_as_codes);
     encoders_backward(device, policy, Network::actor, workspace, grad, row_count);
     device_stage(device, "other");
 }

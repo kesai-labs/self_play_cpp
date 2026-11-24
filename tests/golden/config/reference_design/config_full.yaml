@@ -202,6 +202,7 @@ extensions:
   fp8_emulation: disabled
   fp8_gradient_format: e5m2
   fp8_kernels: emulated
+  fp8_scaling: tensor
 runtime:
   update_chunk_rows: auto
   pin_workers: auto

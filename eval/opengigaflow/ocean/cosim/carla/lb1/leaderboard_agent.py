@@ -1,16 +1,15 @@
 """OpenGigaFlow policy as a carla_garage Leaderboard 1.0 agent (CARLA 0.9.10.1, Python 3.7, no opengigaflow imports):
 the CARLA side, talking lb1_protocol to a policy server per route (policy_server_link.py): this repository's C++
-spc_cosim_server, or the reference's lb1/policy_server.py running ShadowEgo in the OpenGigaFlow venv.
+spc_cosim_server (src/cosim/README.md), in place of the reference's lb1/policy_server.py running ShadowEgo.
 
   python $GARAGE_WORK_DIR/leaderboard/leaderboard/leaderboard_evaluator_local.py --routes <routes.xml> \
       --scenarios $GARAGE_WORK_DIR/leaderboard/data/scenarios/eval_scenarios.json \
-      --agent opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py --agent-config experiments/<run>/final_model.pt \
+      --agent opengigaflow/ocean/cosim/carla/lb1/leaderboard_agent.py --agent-config experiments/<run>/final_model.safetensors \
       --checkpoint <result.json> --track MAP --timeout 600      (with BENCHMARK=longest6 and ROUTES=<routes.xml>)
 
 Environment variables (the server reads the shadow env's COSIM_* from the inherited environment):
   SCENARIO_RUNNER_ROOT         required: carla_garage's scenario_runner checkout
-  COSIM_SERVER_BINARY          spc_cosim_server (then --agent-config is the run's final_model.safetensors); unset:
-  COSIM_SERVER_PYTHON          python of the OpenGigaFlow venv running policy_server.py (default: <repo>/.venv/bin/python)
+  COSIM_SERVER_BINARY          required: spc_cosim_server (--agent-config is the run's final_model.safetensors)
   COSIM_RECORD_DIR=/dir        every message and reply of the route as JSON lines (policy_server_link.py)
   COSIM_DEBUG_CARLA_VIEW=/dir  CARLA chase-camera mp4 per route
 """

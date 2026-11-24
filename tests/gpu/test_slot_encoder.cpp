@@ -12,6 +12,7 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <random>
 #include <string_view>
@@ -170,7 +171,6 @@ struct DeviceProblem {
     SpcObsBlock obs{};       // where the block lies in the uploaded observation rows
     SpcSlotInput input{};    // the block as spc_slot_encoder_prepare_input decoded it
     uint16_t *x_by_block = nullptr;
-    uint16_t *x_by_row = nullptr;
     int32_t *input_counts = nullptr;
     SpcSlotEncoderScratch scratch{};
     SpcSlotEncoderGrads grads{};
@@ -218,19 +218,20 @@ DeviceProblem upload_problem(gpu::Device &device, const ProblemData &data) {
         .w2_fp8_shift = nullptr,
         .w2t_fp8_chunked = nullptr,
         .normed_codes = 0,  // tests/gpu/test_fp8.cpp tests the option
+        .w2_mx_scales = nullptr,
+        .w2t_mx_scales = nullptr,
+        .kernel = SPC_ENCODER_KERNELS_FASTEST,
     };
     on_device.obs = data.obs_block;
     on_device.obs.rows = upload(data.observations, "observations");
     on_device.obs.row_index = data.problem.gather ? upload(data.row_index, "row_index") : nullptr;
     on_device.x_by_block = gpu::device_alloc<uint16_t>(
         device, (size_t) spc_slot_input_block_rows(rows) * slots * layout.feature_pad, "x_by_block");
-    on_device.x_by_row = gpu::device_alloc<uint16_t>(device, (size_t) rows * slots * layout.feature_pad, "x_by_row");
     if (data.obs_block.count_column >= 0) on_device.input_counts = gpu::device_alloc<int32_t>(device, rows, "input_counts");
     SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &on_device.obs, rows, layout.feature_pad,
-                                            on_device.x_by_block, on_device.x_by_row, on_device.input_counts));
+                                            on_device.x_by_block, on_device.input_counts));
     on_device.input = SpcSlotInput{
         .x_by_block = on_device.x_by_block,
-        .x_by_row = on_device.x_by_row,
         .counts = on_device.input_counts,
         .slot_count = slots,
         .feature_count = params.feature_count,
@@ -381,7 +382,7 @@ void run_problem(const Problem &problem, const char *label) {
                 device.stream, &on_device.weights, &on_device.input, rows,
                 pooled_with_mask + on_device.pooled_column_offset, on_device.pooled_row_stride,
                 store ? normed_plain : nullptr, store ? argmax_plain : nullptr, mask + first_byte,
-                (int64_t) mask_row_bytes, amax));
+                (int64_t) mask_row_bytes, amax, nullptr));
             CHECK_ARRAY_EQ(gpu::device_download(device, mask, mask_bytes), expected_mask);
             CHECK_ARRAY_EQ(gpu::device_download(device, pooled_with_mask, pooled_count), pooled_wide);
             CHECK_EQ(gpu::device_download(device, amax, 1)[0], expected_amax);
@@ -403,38 +404,34 @@ void run_problem(const Problem &problem, const char *label) {
         CHECK(spc_slot_encoder_forward_with_mask(device.stream, &without_relu, &on_device.input, rows,
                                                  pooled_with_mask + on_device.pooled_column_offset,
                                                  on_device.pooled_row_stride, nullptr, nullptr, mask,
-                                                 (int64_t) mask_row_bytes, nullptr) != 0);
+                                                 (int64_t) mask_row_bytes, nullptr, nullptr) != 0);
         CHECK(spc_slot_encoder_forward_with_mask(device.stream, &on_device.weights, &on_device.input, rows,
                                                  pooled_with_mask + on_device.pooled_column_offset,
                                                  on_device.pooled_row_stride, nullptr, nullptr, mask,
-                                                 (int64_t) byte_count - 1, nullptr) != 0);
+                                                 (int64_t) byte_count - 1, nullptr, nullptr) != 0);
     }
 
     // The prepared input is the block as the reference's encoder sees it: the expanded features of every slot,
-    // rounded to bf16 and zero in the padding columns, in the backward kernel's order (row by row) and in the
-    // forward kernel's (blocks of 64 rows, slot by slot, zero rows behind the last row); and the clamped
-    // valid-slot counts. All of it also through row_index.
+    // rounded to bf16 and zero in the padding columns, in blocks of 64 rows, slot by slot, zero rows behind the last
+    // row (the backward kernels gather their row order from it); and the clamped valid-slot counts. All of it also
+    // through row_index.
     {
         const int feature_pad = on_device.weights.feature_pad;
         const int features = data.feature_count;
         const size_t block_rows = SPC_SLOT_INPUT_BLOCK_ROWS;
         const size_t padded_rows = (size_t) spc_slot_input_block_rows(rows);
-        std::vector<uint16_t> by_row = gpu::device_download(device, on_device.x_by_row, (size_t) rows * slots * feature_pad);
         std::vector<uint16_t> by_block =
             gpu::device_download(device, on_device.x_by_block, padded_rows * slots * feature_pad);
-        std::vector<uint16_t> expected_by_row(by_row.size(), 0), expected_by_block(by_block.size(), 0);
+        std::vector<uint16_t> expected_by_block(by_block.size(), 0);
         for (size_t row = 0; row < (size_t) rows; ++row) {
             for (size_t slot = 0; slot < (size_t) slots; ++slot) {
-                const size_t by_row_at = (row * slots + slot) * feature_pad;
                 const size_t by_block_at = (((row / block_rows) * slots + slot) * block_rows + row % block_rows) * feature_pad;
                 for (int feature = 0; feature < features; ++feature) {
-                    const uint16_t bits = f32_to_bf16_bits(data.inputs[(row * slots + slot) * features + feature]);
-                    expected_by_row[by_row_at + feature] = bits;
-                    expected_by_block[by_block_at + feature] = bits;
+                    expected_by_block[by_block_at + feature] =
+                        f32_to_bf16_bits(data.inputs[(row * slots + slot) * features + feature]);
                 }
             }
         }
-        CHECK_ARRAY_EQ(by_row, expected_by_row);
         CHECK_ARRAY_EQ(by_block, expected_by_block);
         if (problem.has_count_column) {
             CHECK_ARRAY_EQ(gpu::device_download(device, on_device.input_counts, rows),
@@ -442,19 +439,6 @@ void run_problem(const Problem &problem, const char *label) {
         } else {
             CHECK(on_device.input_counts == nullptr);
         }
-        // without the backward order (inference) the forward kernel gets the same input and gives the same bits
-        uint16_t *block_only = gpu::device_alloc<uint16_t>(device, by_block.size(), "x_by_block_only");
-        SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &on_device.obs, rows, feature_pad, block_only, nullptr,
-                                                on_device.input_counts));
-        CHECK_ARRAY_EQ(gpu::device_download(device, block_only, by_block.size()), by_block);
-        SpcSlotInput forward_only = on_device.input;
-        forward_only.x_by_block = block_only;
-        forward_only.x_by_row = nullptr;
-        uint16_t *pooled_forward_only = gpu::device_alloc<uint16_t>(device, pooled_count, "pooled_forward_only");
-        SPC_CUDA(spc_slot_encoder_forward(device.stream, &on_device.weights, &forward_only, rows,
-                                          pooled_forward_only + on_device.pooled_column_offset,
-                                          on_device.pooled_row_stride, nullptr, nullptr));
-        CHECK_ARRAY_EQ(gpu::device_download(device, pooled_forward_only, pooled_count), pooled_wide);
     }
     bool outside_untouched = true;
     for (int row = 0; row < rows; ++row) {
@@ -768,8 +752,7 @@ TEST_CASE(invalid_shapes_are_rejected_before_launch) {
     weights.feature_pad = 16;
     uint16_t dummy = 0;
     alignas(16) uint16_t x[64 * 4 * 16] = {};
-    SpcSlotInput input{.x_by_block = x, .x_by_row = x, .counts = nullptr, .slot_count = 4, .feature_count = 8,
-                       .feature_pad = 16};
+    SpcSlotInput input{.x_by_block = x, .counts = nullptr, .slot_count = 4, .feature_count = 8, .feature_pad = 16};
     CHECK(spc_slot_encoder_forward(device.stream, &weights, &input, 16, &dummy, 512, nullptr, nullptr) != 0);
     weights.width = 256;
     input.feature_count = 20;  // wider than the feature tile
@@ -790,14 +773,14 @@ TEST_CASE(invalid_shapes_are_rejected_before_launch) {
     obs.slot_count = 4;
     obs.raw_feature_count = obs.feature_count = 8;
     obs.count_column = -1;
-    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 24, x, nullptr, nullptr) != 0);
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 24, x, nullptr) != 0);
     obs.feature_count = 20;
-    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x, nullptr, nullptr) != 0);
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x, nullptr) != 0);
     obs.feature_count = 8;
     obs.count_column = 3;
-    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x, nullptr, nullptr) != 0);
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x, nullptr) != 0);
     obs.count_column = -1;
-    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x + 1, nullptr, nullptr) != 0);
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, 16, 16, x + 1, nullptr) != 0);
     CHECK(!gpu::slot_encoder_shape_supported(256, 17));
     CHECK(gpu::slot_encoder_shape_supported(128, 27));
     gpu::device_close(device);
@@ -841,13 +824,25 @@ TEST_CASE(float32_rows_decode_each_value_to_bf16_once) {
     gpu::device_upload(device, device_f16, rows_f16);
     const size_t padded = (size_t) spc_slot_input_block_rows(rows) * slots * feature_pad;
     uint16_t *by_block = gpu::device_alloc<uint16_t>(device, padded, "by_block");
-    uint16_t *by_row = gpu::device_alloc<uint16_t>(device, (size_t) rows * slots * feature_pad, "by_row");
     int32_t *counts = gpu::device_alloc<int32_t>(device, rows, "counts");
+    // the prepared values of the first row_count rows, row after row ([row][slot][feature_pad])
+    const auto prepared_by_row = [&](int row_count) {
+        const std::vector<uint16_t> blocks = gpu::device_download(device, by_block, padded);
+        const size_t block_rows = SPC_SLOT_INPUT_BLOCK_ROWS;
+        std::vector<uint16_t> values((size_t) row_count * slots * feature_pad);
+        for (size_t row = 0; row < (size_t) row_count; ++row) {
+            for (size_t slot = 0; slot < (size_t) slots; ++slot) {
+                const size_t from = (((row / block_rows) * slots + slot) * block_rows + row % block_rows) * feature_pad;
+                std::copy_n(&blocks[from], feature_pad, &values[(row * slots + slot) * feature_pad]);
+            }
+        }
+        return values;
+    };
     SpcObsBlock obs{.rows = nullptr, .rows_f32 = device_f32, .row_index = nullptr, .row_stride = row_stride,
                     .column_offset = before, .slot_count = slots, .raw_feature_count = raw,
                     .feature_count = features, .one_hot_type_count = ONE_HOT_TYPE_COUNT,
                     .one_hot_state_count = ONE_HOT_STATE_COUNT, .count_column = count_column};
-    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, rows, feature_pad, by_block, by_row, counts));
+    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, rows, feature_pad, by_block, counts));
     std::vector<uint16_t> expected_by_row((size_t) rows * slots * feature_pad, 0);
     std::vector<int32_t> expected_counts(rows);
     for (int row = 0; row < rows; ++row) {
@@ -866,18 +861,154 @@ TEST_CASE(float32_rows_decode_each_value_to_bf16_once) {
             }
         }
     }
-    CHECK_ARRAY_EQ(gpu::device_download(device, by_row, expected_by_row.size()), expected_by_row);
+    CHECK_ARRAY_EQ(prepared_by_row(rows), expected_by_row);
     CHECK_ARRAY_EQ(gpu::device_download(device, counts, (size_t) rows), expected_counts);
 
     // the first half holds f16 values only: there the f32 and the f16 rows give the same prepared input
     const int f16_rows = rows / 2;
-    std::vector<uint16_t> from_f32 = gpu::device_download(device, by_row, (size_t) f16_rows * slots * feature_pad);
+    const std::vector<uint16_t> from_f32 = prepared_by_row(f16_rows);
     obs.rows = device_f16;
     obs.rows_f32 = nullptr;
-    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, f16_rows, feature_pad, by_block, by_row, counts));
-    CHECK_ARRAY_EQ(gpu::device_download(device, by_row, from_f32.size()), from_f32);
+    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, f16_rows, feature_pad, by_block, counts));
+    CHECK_ARRAY_EQ(prepared_by_row(f16_rows), from_f32);
     // no rows at all is refused
     obs.rows = nullptr;
-    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, rows, feature_pad, by_block, by_row, counts) != 0);
+    CHECK(spc_slot_encoder_prepare_input(device.stream, &obs, rows, feature_pad, by_block, counts) != 0);
+    gpu::device_close(device);
+}
+
+// spc_slot_encoder_prepare_inputs (every encoder of the policy's observation rows in one pass) against
+// spc_slot_encoder_prepare_input for each encoder: the same bits in x_by_block (including the zero rows up to the
+// forward block) and the counts. The policy's six blocks in its 824-column rows (feature pads 16 and 32, one-hot
+// traffic controls, counts out of range), f16 and float32 rows, with and without a row index (repeats included),
+// row counts around the one-pass kernel's 16 rows and the forward blocks' 64; then rows of 823 values (not whole
+// 16-byte pieces: one pass per encoder) and refused arguments.
+TEST_CASE(all_encoders_prepared_in_one_pass_give_each_encoders_own_preparation) {
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    struct Block {
+        int column, slots, raw, type_count, state_count, count_column, feature_pad;
+    };
+    // ego, context, partner, lane, boundary, traffic control (policy_shape's default layout)
+    const Block blocks[] = {{0, 1, 11, 0, 0, -1, 16},      {11, 1, 27, 0, 0, -1, 32},     {38, 20, 11, 0, 0, 820, 16},
+                            {258, 35, 10, 0, 0, 821, 16},  {608, 30, 6, 0, 0, 822, 16},   {788, 4, 8, 4, 5, 823, 16}};
+    constexpr int encoder_count = (int) std::size(blocks);
+    constexpr int max_rows = 4099, physical_rows = 3000;
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> uniform(-2.0f, 2.0f);
+    auto make_rows = [&](int row_stride) {
+        std::vector<float> values((size_t) physical_rows * row_stride);
+        for (float &value : values) value = uniform(rng);
+        for (int row = 0; row < physical_rows; ++row) {
+            float *row_values = &values[(size_t) row * row_stride];
+            for (const Block &block : blocks) {
+                if (block.type_count > 0) {
+                    for (int slot = 0; slot < block.slots; ++slot) {
+                        float *slot_values = row_values + block.column + slot * block.raw;
+                        slot_values[block.raw - 2] = (float) (rng() % (block.type_count + 1));   // one past: no one-hot
+                        slot_values[block.raw - 1] = (float) (rng() % block.state_count) + 0.5f;
+                    }
+                }
+                if (block.count_column >= 0 && block.count_column < row_stride) {
+                    row_values[block.count_column] = (float) ((int) (rng() % (block.slots + 8)) - 3) + 0.25f;
+                }
+            }
+        }
+        return values;
+    };
+    for (const int row_stride : {824, 823}) {
+        const std::vector<float> values = make_rows(row_stride);
+        std::vector<uint16_t> values_f16(values.size());
+        for (size_t i = 0; i < values.size(); ++i) values_f16[i] = f32_to_f16_bits(values[i]);
+        float *rows_f32 = gpu::device_alloc<float>(device, values.size(), "rows_f32");
+        uint16_t *rows_f16 = gpu::device_alloc<uint16_t>(device, values_f16.size(), "rows_f16");
+        gpu::device_upload(device, rows_f32, values);
+        gpu::device_upload(device, rows_f16, values_f16);
+        std::vector<int32_t> index(max_rows);
+        for (int32_t &row : index) row = (int32_t) (rng() % physical_rows);
+        int32_t *row_index = gpu::device_alloc<int32_t>(device, index.size(), "row_index");
+        gpu::device_upload(device, row_index, index);
+        std::array<uint16_t *, encoder_count> one_pass{}, own{};
+        std::array<int32_t *, encoder_count> one_pass_counts{}, own_counts{};
+        std::array<size_t, encoder_count> x_count{};
+        for (int e = 0; e < encoder_count; ++e) {
+            x_count[e] = (size_t) spc_slot_input_block_rows(max_rows) * blocks[e].slots * blocks[e].feature_pad;
+            one_pass[e] = gpu::device_alloc<uint16_t>(device, x_count[e], "one_pass");
+            own[e] = gpu::device_alloc<uint16_t>(device, x_count[e], "own");
+            const bool counted = blocks[e].count_column >= 0 && blocks[e].count_column < row_stride;
+            one_pass_counts[e] = counted ? gpu::device_alloc<int32_t>(device, max_rows, "one_pass_counts") : nullptr;
+            own_counts[e] = counted ? gpu::device_alloc<int32_t>(device, max_rows, "own_counts") : nullptr;
+        }
+        for (const bool f32 : {false, true}) {
+            for (const bool indexed : {false, true}) {
+                for (const int rows : {1, 15, 16, 17, 64, 65, 1000, max_rows}) {
+                    if (!indexed && rows > physical_rows) continue;
+                    std::array<SpcObsBlock, encoder_count> obs{};
+                    std::array<int32_t, encoder_count> feature_pad{};
+                    for (int e = 0; e < encoder_count; ++e) {
+                        const Block &block = blocks[e];
+                        const bool counted = own_counts[e] != nullptr;
+                        obs[e] = SpcObsBlock{.rows = f32 ? nullptr : rows_f16, .rows_f32 = f32 ? rows_f32 : nullptr,
+                                             .row_index = indexed ? row_index : nullptr, .row_stride = row_stride,
+                                             .column_offset = block.column, .slot_count = block.slots,
+                                             .raw_feature_count = block.raw,
+                                             .feature_count = block.type_count > 0
+                                                                  ? block.raw - 2 + block.type_count + block.state_count
+                                                                  : block.raw,
+                                             .one_hot_type_count = block.type_count,
+                                             .one_hot_state_count = block.state_count,
+                                             .count_column = counted ? block.count_column : -1};
+                        feature_pad[e] = block.feature_pad;
+                        // stale values must not survive: both outputs start as different garbage
+                        SPC_CUDA(cudaMemsetAsync(one_pass[e], 0x5A, x_count[e] * 2, device.stream));
+                        SPC_CUDA(cudaMemsetAsync(own[e], 0xA5, x_count[e] * 2, device.stream));
+                        SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs[e], rows, feature_pad[e], own[e],
+                                                                own_counts[e]));
+                    }
+                    SPC_CUDA(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), encoder_count, rows,
+                                                             feature_pad.data(), one_pass.data(),
+                                                             one_pass_counts.data()));
+                    for (int e = 0; e < encoder_count; ++e) {
+                        const size_t prepared =
+                            (size_t) spc_slot_input_block_rows(rows) * blocks[e].slots * blocks[e].feature_pad;
+                        CHECK_ARRAY_EQ(gpu::device_download(device, one_pass[e], prepared),
+                                       gpu::device_download(device, own[e], prepared));
+                        if (own_counts[e] != nullptr) {
+                            CHECK_ARRAY_EQ(gpu::device_download(device, one_pass_counts[e], (size_t) rows),
+                                           gpu::device_download(device, own_counts[e], (size_t) rows));
+                        }
+                    }
+                }
+            }
+        }
+        if (row_stride == 824) {
+            // refused: no encoders, too many, encoders of different rows, an argument spc_slot_encoder_prepare_input
+            // refuses
+            std::array<SpcObsBlock, SPC_PREPARE_MAX_ENCODERS + 1> obs{};
+            std::array<int32_t, SPC_PREPARE_MAX_ENCODERS + 1> feature_pad{};
+            std::array<uint16_t *, SPC_PREPARE_MAX_ENCODERS + 1> x{};
+            std::array<int32_t *, SPC_PREPARE_MAX_ENCODERS + 1> counts{};
+            for (size_t e = 0; e < obs.size(); ++e) {
+                obs[e] = SpcObsBlock{.rows = rows_f16, .rows_f32 = nullptr, .row_index = nullptr, .row_stride = 824,
+                                     .column_offset = 0, .slot_count = 1, .raw_feature_count = 11, .feature_count = 11,
+                                     .one_hot_type_count = 0, .one_hot_state_count = 0, .count_column = -1};
+                feature_pad[e] = 16;
+                x[e] = one_pass[0];
+            }
+            CHECK(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), 2, 16, feature_pad.data(), x.data(),
+                                                  counts.data()) == 0);
+            CHECK(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), 0, 16, feature_pad.data(), x.data(),
+                                                  counts.data()) != 0);
+            CHECK(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), SPC_PREPARE_MAX_ENCODERS + 1, 16,
+                                                  feature_pad.data(), x.data(), counts.data()) != 0);
+            obs[1].row_index = row_index;
+            CHECK(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), 2, 16, feature_pad.data(), x.data(),
+                                                  counts.data()) != 0);
+            obs[1].row_index = nullptr;
+            feature_pad[1] = 24;
+            CHECK(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), 2, 16, feature_pad.data(), x.data(),
+                                                  counts.data()) != 0);
+        }
+    }
     gpu::device_close(device);
 }

@@ -29,6 +29,24 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
 }
+
+// A 4 x 4 transpose of 32-bit words within each quad of lanes (lanes 4 t to 4 t + 3, quad = lane & 3): word j of lane q
+// becomes word q of lane j. For epilogues of mma tiles: lane q holds columns 2 q and 2 q + 1 of each 8-column block j
+// of a row, and afterwards all 8 columns of block q, which it stores in one piece (whole 32-byte sectors per quad
+// instead of 2- or 4-byte pieces). Every lane of the warp must take part.
+__device__ __forceinline__ void quad_transpose(const uint32_t in[4], uint32_t out[4]) {
+    const int quad = threadIdx.x & 3;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        // round r: send the word meant for lane quad ^ r, receive that lane's word meant for this one
+        const int partner = quad ^ r;
+        const uint32_t send = partner == 0 ? in[0] : partner == 1 ? in[1] : partner == 2 ? in[2] : in[3];
+        const uint32_t got = r == 0 ? send : __shfl_xor_sync(0xffffffffu, send, r);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) out[k] = partner == k ? got : out[k];
+    }
+}
+
 // c += a (16x16 bf16, row-major fragment) * b (16x8 bf16, column-major fragment), f32 accumulation
 __device__ __forceinline__ void mma_16816(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
     asm volatile(

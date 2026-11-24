@@ -1,24 +1,20 @@
-"""Infraction -> replay step links in the obs replay panels of the CARLA and nuPlan renderers."""
+"""Infraction -> replay step links in the obs replay panels of the nuPlan renderer, and viz.py's replay files.
+
+Not in the reference: the tests of the CARLA renderer (render_carla_obs_html.py: infractions placed at the nearest
+ego frame or the telemetry's red-light step, the ego marks, the town-offset fallback) are gone with it; its C++
+port spc_cosim_pages is checked against its output in tests/cosim (test_cosim_pages)."""
 
 import sys
 
 import numpy as np
 import pandas as pd
-import render_carla_obs_html as carla_render
 import render_obs_html as nuplan_render
 from replay_fixtures import blank_replay
 
 from opengigaflow import viz
-from opengigaflow.ocean.cosim.carla.shadow_ego import TELEMETRY_HEADER
 
 
 FRAMES, AGENT_CAP = 3000, 3
-TICK_DT = 0.05
-OFFSET = (10.0, 20.0)
-COLLISION_FRAME = 600
-RED_LIGHT_FRAME = 450
-# the light itself, 18 m off the ego's path
-RED_LIGHT_MESSAGE = "Agent ran a red light 365 at (x=310.0, y=-62.0, z=0.3)"
 
 
 def _replay(ego_xy, collision_frames=()):
@@ -32,24 +28,6 @@ def _straight_ego_xy():
     return np.column_stack([0.5 * np.arange(FRAMES), np.full(FRAMES, 100.0)])
 
 
-def _carla_record():
-    # bin (300, 100) = ego at frame 600; CARLA x = bin_x - tx, CARLA y = -(bin_y - ty)
-    return {
-        "route_id": "RouteScenario_3_rep0",
-        "status": "Completed",
-        "scores": {"score_composed": 50.0, "score_route": 100.0, "score_penalty": 0.5},
-        "infractions": {
-            "collisions_vehicle": [
-                "Agent collided against object with type=vehicle and id=1 at (x=290.0, y=-80.0, z=0.0)"
-            ],
-            "route_dev": ["Agent deviated from the route at (x=5000.0, y=0.0, z=0.0)"],
-            "outside_route_lanes": [
-                "Agent went outside its route lanes for about 18.0 meters (1.5% of the completed route)"
-            ],
-        },
-    }
-
-
 def test_read_replay_zlib_chunk_subset_matches_full_read(tmp_path):
     path = tmp_path / "route.replay.zlib"
     viz.save_interactive_replay_zlib({}, _replay(_straight_ego_xy(), collision_frames=(7,)), str(path))
@@ -60,95 +38,6 @@ def test_read_replay_zlib_chunk_subset_matches_full_read(tmp_path):
     for name, arr in chunks_part.items():
         assert np.array_equal(arr, chunks_full[name])
     assert chunks_full["agent_f32"].nbytes > viz.REPLAY_HEADER_PROBE_BYTES
-
-
-def test_carla_infractions_are_placed_at_the_nearest_ego_frame(tmp_path):
-    path = tmp_path / "route.replay.zlib"
-    viz.save_interactive_replay_zlib({}, _replay(_straight_ego_xy()), str(path))
-    record = _carla_record()
-    log_meta = {"offset": list(OFFSET), "tick_dt": TICK_DT}
-
-    frames, frame_count = carla_render.infraction_frames(record, str(path), "Town01", log_meta)
-    collision, deviation, outside = (
-        record["infractions"][key][0] for key in ("collisions_vehicle", "route_dev", "outside_route_lanes")
-    )
-    assert frame_count == FRAMES
-    assert frames == {collision: COLLISION_FRAME, deviation: FRAMES}
-    assert carla_render.infraction_frames(record, str(path), "", {}) == ({}, FRAMES)
-
-    steps = carla_render.step_links(frames, frame_count, TICK_DT)
-    assert steps[collision] == viz.replay_step_link(COLLISION_FRAME, COLLISION_FRAME * TICK_DT)
-    assert steps[deviation] == "beyond the replay"
-    assert outside not in steps
-    panel = carla_render.score_panel(record, "Town01", steps)
-    assert f'onclick="step={COLLISION_FRAME};' in panel
-    assert "beyond the replay" in panel
-
-
-def test_carla_ego_is_marked_from_every_infraction_placed_in_the_replay(tmp_path):
-    path = tmp_path / "route.replay.zlib"
-    viz.save_interactive_replay_zlib({}, _replay(_straight_ego_xy()), str(path))
-    record = _carla_record()
-    frames, frame_count = carla_render.infraction_frames(record, str(path), "Town01", {"offset": list(OFFSET)})
-
-    marks = carla_render.ego_marks(record, frames, frame_count)
-    assert marks == [(carla_render.EGO_AGENT_IDX, COLLISION_FRAME, carla_render.MARK_FRAMES, "LEADERBOARD COLLISION")]
-    script = viz.replay_agent_marks(marks)
-    mark_end_frame = COLLISION_FRAME + carla_render.MARK_FRAMES
-    assert script == (
-        f'<script>window.REPLAY_AGENT_MARKS=[[0,{COLLISION_FRAME},{mark_end_frame},"LEADERBOARD COLLISION"]];</script>'
-    )
-
-
-def test_carla_infraction_steps_fall_back_to_town_offset(tmp_path):
-    path = tmp_path / "route.replay.zlib"
-    viz.save_interactive_replay_zlib({}, _replay(_straight_ego_xy()), str(path))
-    tx, ty = carla_render.TOWN_OFFSETS["Town01"]
-    message = f"Agent got blocked at (x={300.0 - tx:.3f}, y={-(100.0 - ty):.3f}, z=0.0)"
-    record = {"infractions": {"vehicle_blocked": [message]}}
-    frames, frame_count = carla_render.infraction_frames(record, str(path), "Town01", {})
-    assert frames == {message: COLLISION_FRAME}
-    assert carla_render.step_links(frames, frame_count, None)[message] == viz.replay_step_link(COLLISION_FRAME)
-
-
-def _write_telemetry(path, row_count, red_light_rows):
-    columns = TELEMETRY_HEADER.strip().split(",")
-    with open(path, "w") as telemetry_file:
-        telemetry_file.write(TELEMETRY_HEADER)
-        for row in range(row_count):
-            values = {"step": row + 1, carla_render.RED_LIGHT_FLAG_COLUMN: int(row in red_light_rows)}
-            telemetry_file.write(",".join(str(values.get(column, 0)) for column in columns) + "\n")
-
-
-def test_carla_red_lights_are_placed_at_the_step_the_telemetry_flagged(tmp_path):
-    path = tmp_path / "route.replay.zlib"
-    viz.save_interactive_replay_zlib({}, _replay(_straight_ego_xy()), str(path))
-    telemetry = tmp_path / "route.csv"
-    _write_telemetry(telemetry, FRAMES + 100, {RED_LIGHT_FRAME, FRAMES + 50})
-    after_the_replay = "Agent ran a red light 366 at (x=1500.0, y=-62.0, z=0.3)"
-    record = {"infractions": {"red_light": [RED_LIGHT_MESSAGE, after_the_replay]}}
-    log_meta = {"offset": list(OFFSET), "tick_dt": TICK_DT}
-
-    frames, frame_count = carla_render.infraction_frames(record, str(path), "Town01", log_meta, str(telemetry))
-    assert frames == {RED_LIGHT_MESSAGE: RED_LIGHT_FRAME, after_the_replay: FRAMES + 50}
-    steps = carla_render.step_links(frames, frame_count, TICK_DT)
-    assert steps[RED_LIGHT_MESSAGE] == viz.replay_step_link(RED_LIGHT_FRAME, RED_LIGHT_FRAME * TICK_DT)
-    assert steps[after_the_replay] == "beyond the replay"
-    assert carla_render.ego_marks(record, frames, frame_count) == [
-        (carla_render.EGO_AGENT_IDX, RED_LIGHT_FRAME, carla_render.MARK_FRAMES, "LEADERBOARD RED LIGHT")
-    ]
-
-
-def test_carla_red_lights_are_not_placed_without_one_telemetry_flag_each(tmp_path):
-    path = tmp_path / "route.replay.zlib"
-    viz.save_interactive_replay_zlib({}, _replay(_straight_ego_xy()), str(path))
-    record = {"infractions": {"red_light": [RED_LIGHT_MESSAGE]}}
-    log_meta = {"offset": list(OFFSET), "tick_dt": TICK_DT}
-    assert carla_render.infraction_frames(record, str(path), "Town01", log_meta) == ({}, FRAMES)
-
-    telemetry = tmp_path / "route.csv"
-    _write_telemetry(telemetry, FRAMES, {RED_LIGHT_FRAME, RED_LIGHT_FRAME + 200})
-    assert carla_render.infraction_frames(record, str(path), "Town01", log_meta, str(telemetry)) == ({}, FRAMES)
 
 
 def _write_series(metrics_dir, name, values, extra=None):

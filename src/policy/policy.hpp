@@ -139,6 +139,10 @@ struct Fp8Options {
     // Fp8Emulation::all the trunk's three products (fp8_native_trunk): the layers' inputs and the gradients are
     // then kept as FP8 codes beside their bf16 tensors instead of being rounded in place.
     bool native = false;
+    // Per-block scaling (extensions.fp8_scaling: block; gpu_api.h, "Per-block scaling"): every native product reads
+    // its operands in blocks of 32 values along the summed dimension, each block with its own scale (MXFP8), instead of
+    // one scale per tensor. Other numbers than the emulation's. Needs native with Fp8Emulation::all.
+    bool block_scaling = false;
 };
 // The trunk's products run natively: native with Fp8Emulation::all. ("forward" keeps an emulated trunk: its backward
 // pass reads the rounded inputs as bf16, which the native forward pass does not write.)
@@ -239,6 +243,9 @@ struct NetworkWeights {
     // working copy, so code value * 2^shift is the emulation's rounded weight
     std::vector<uint8_t *> trunk_weight_codes, trunk_weight_codes_transposed;
     std::vector<int32_t *> trunk_weight_shift;
+    // per-block scaling (Fp8Options::block_scaling): the codes above by blocks, with these scales (gpu_api.h, "Per-block
+    // scaling"): the weight [hidden][in] by rows [hidden][stride(in)], its transposed copy by rows [in][stride(hidden)]
+    std::vector<uint8_t *> trunk_weight_scales, trunk_weight_transposed_scales;
     // The head's first weight as three bf16 pieces whose sum is the float32 weight (high, middle, low; each
     // [head width][hidden]), for Policy::inference_head_on_tensor_cores. Null with bf16 heads.
     std::array<uint16_t *, 3> head_w1_pieces = {nullptr, nullptr, nullptr};
@@ -246,6 +253,9 @@ struct NetworkWeights {
     // (null otherwise): head_w1 [head width][hidden], head_b1 [head width], head_w2 [outputs][head width],
     // head_b2 [outputs]
     uint16_t *head_w1 = nullptr, *head_b1 = nullptr, *head_w2 = nullptr, *head_b2 = nullptr;
+    // shared network whose heads' input gradients run in one kernel (policy.cpp shared_heads_in_one_kernel; null
+    // otherwise): head_w1 transposed, [hidden][head width]
+    uint16_t *head_w1_transposed = nullptr;
     // slot encoder buffers that are written by policy_refresh_weights (the pointers above are const views)
     struct EncoderBuffers {
         uint16_t *w1_padded, *w2, *w2_chunked;
@@ -253,6 +263,9 @@ struct NetworkWeights {
         uint8_t *w2_fp8_chunked;  // native FP8: w2_chunked's e4m3 codes, cast at every refresh
         int32_t *w2_fp8_shift;    // [1], their scale
         uint8_t *w2t_fp8_chunked; // native FP8 gradients (fp8_native_trunk): the same codes for the backward kernel
+        // per-block scaling: the block scales of the two code copies (SpcSlotEncoderWeights::w2_mx_scales and
+        // w2t_mx_scales, [D][stride(D)])
+        uint8_t *w2_mx_scales, *w2t_mx_scales;
     };
     std::vector<EncoderBuffers> encoder_buffers;
 };
@@ -275,6 +288,8 @@ struct Policy {
     // working copies.
     Fp8Options fp8;
     uint32_t *fp8_amax = nullptr;  // device u32 [1]: scratch of spc_fp8_round_bf16 for the weights
+    // per-block scaling: two scratch buffers of codes for the weights' refresh (the widest weight's bytes each)
+    uint8_t *mx_scratch[2] = {nullptr, nullptr};
 };
 
 // Allocates the parameter buffers (zero-filled) and the working copies.
@@ -292,9 +307,7 @@ void policy_set_fp8(gpu::Device &device, Policy &policy, const Fp8Options &optio
 // The encoders' inputs for one batch of rows, decoded from the observation rows once and read by the encoder
 // kernels of both networks (SpcSlotInput in gpu_api.h).
 struct EncoderInputs {
-    std::vector<uint16_t *> x_by_block;  // per encoder: bf16 [rows / 64][slots][64][feature_pad] (forward kernels)
-    std::vector<uint16_t *> x_by_row;    // per encoder: bf16 [rows][slots][feature_pad] (backward kernels); null in
-                                         // an inference workspace
+    std::vector<uint16_t *> x_by_block;  // per encoder: bf16 [rows / 64][slots][64][feature_pad]
     std::vector<int32_t *> counts;       // per encoder: [rows] valid-slot counts; null for the always-valid encoders
 };
 
@@ -311,12 +324,18 @@ struct InferenceWorkspace {
     float *logits = nullptr;         // f32 [rows][action_count]  (output of the actor)
     float *values = nullptr;         // f32 [rows]                (output of the critic)
     uint32_t *fp8_amax = nullptr;    // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
-    // native FP8 trunk: the e4m3 codes of the layer input of the moment ([rows][widest trunk input]), their shift,
-    // and two amax slots (the next layer's input's, reported by the product before it)
+    // native FP8 trunk: the e4m3 codes of the layer inputs ([rows][widest trunk input] each): the actor's layer 0 (from
+    // its encoders) and every even layer in trunk_codes, odd layers in trunk_codes_next, the critic's layer 0 in
+    // critic_codes (its encoders run beside the actor's trunk); the inputs' shift pairs, kept from call to call as
+    // the predictions of the kernels that write the codes (trunk_shifts: i32 [2 networks][layers][2], by Network);
+    // two amax slots (the next layer's input's, reported by the product before it)
     uint8_t *trunk_codes = nullptr;
-    int32_t *trunk_shift = nullptr;  // i32 [1]
+    uint8_t *trunk_codes_next = nullptr;
+    uint8_t *critic_codes = nullptr;
+    int32_t *trunk_shifts = nullptr;
     uint32_t *trunk_amax = nullptr;  // u32 [2]
     uint32_t *encoder_amax = nullptr;  // u32 [2]: the largest magnitude of each network's encoder outputs (by Network)
+    uint8_t *trunk_scales = nullptr;   // per-block scaling: trunk_codes' scales by rows [rows][stride(widest input)]
 };
 void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspace, const PolicyShape &shape,
                                 int row_capacity);
@@ -361,18 +380,14 @@ struct TrainWorkspace {
     float *grad_head_hidden = nullptr;      // f32 [rows][head width]
     float *grad_head_in = nullptr;          // f32 [rows][hidden]
     // bf16 heads (null otherwise). The head reads trunk_in[layer count], the trunk's output, directly.
-    uint16_t *head_hidden_bf16 = nullptr;   // bf16 [rows][head width], after ReLU
-    uint8_t *head_hidden_mask = nullptr;    // its ReLU mask (spc_relu_mask_bytes(rows, head width))
+    uint16_t *head_hidden_bf16 = nullptr;   // bf16 [rows][head width], after ReLU (the backward's ReLU mask too)
     uint16_t *head_out_bf16 = nullptr;      // bf16 [rows][outputs]; head_out is its cast
-    uint16_t *grad_head_out_bf16 = nullptr; // bf16 [rows][outputs]: grad_head_out rounded to bf16
     // Shared network (PolicyDesign::shared_network; null otherwise): the critic head's buffers. The fields above are
     // then the actor head's, and both heads read trunk_in[layer count].
     float *critic_head_out = nullptr;              // f32 [rows][1]: the values
     float *critic_grad_head_out = nullptr;         // f32 [rows][1]: the value loss gradient, set by the caller
     uint16_t *critic_head_hidden_bf16 = nullptr;   // bf16 [rows][critic head width], after ReLU
-    uint8_t *critic_head_hidden_mask = nullptr;    // its ReLU mask
     uint16_t *critic_head_out_bf16 = nullptr;      // bf16 [rows][1]
-    uint16_t *critic_grad_head_out_bf16 = nullptr; // bf16 [rows][1]
     uint16_t *grad_c = nullptr;                    // bf16, like grad_a: the critic head's gradient of the trunk's output
     uint16_t *grad_a = nullptr;             // bf16 [rows][widest bf16 activation row]: max(concat, hidden), with bf16
     uint16_t *grad_b = nullptr;             // heads also the head widths
@@ -384,21 +399,29 @@ struct TrainWorkspace {
     SpcSlotEncoderScratch encoder_scratch{};
     uint32_t *fp8_amax = nullptr;           // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
     // native FP8 trunk (fp8_native_trunk of the options the workspace was made for; empty or null otherwise): the
-    // e4m3 codes of every layer's input ([rows][in]) with their shifts and the amax the product before reports
-    // (none for layer 0: the encoders do not report one), the codes of the gradient a layer's two backward products
-    // read ([rows][hidden]) with its shift and two amax slots (each input gradient reports the next one's), and the
-    // weight gradient's partial sums (spc_fp8_weight_gradient)
+    // e4m3 codes of every layer's input ([rows][in]) with their shifts and the amax the kernel before reports (for
+    // layer 0 the encoders), the codes of the gradient a layer's two backward products read ([rows][hidden], two
+    // buffers: each input gradient writes the next one's codes) with their shifts and two amax slots (each input
+    // gradient reports the next one's), and the weight gradient's partial sums (spc_fp8_weight_gradient). The shifts
+    // are pairs: [0] the tensor's shift, kept from pass to pass as the prediction of the products that write codes
+    // (spc_fp8_linear_forward_relu_codes), [1] their scratch.
     std::vector<uint8_t *> trunk_in_codes;
-    int32_t *trunk_in_shifts = nullptr;     // i32 [layers]
+    int32_t *trunk_in_shifts = nullptr;     // i32 [layers][2]
     uint32_t *trunk_in_amax = nullptr;      // u32 [layers]
     uint8_t *grad_codes = nullptr;
-    int32_t *grad_shift = nullptr;          // i32 [1]
+    uint8_t *grad_codes_next = nullptr;
+    int32_t *grad_shifts = nullptr;         // i32 [layers][2]: of the gradient of each layer's output
     uint32_t *grad_amax = nullptr;          // u32 [2]
     float *weight_gradient_partials = nullptr;
     int weight_gradient_splits = 0;
+    // per-block scaling (Fp8Options::block_scaling; null otherwise): the scales of trunk_in_codes and grad_codes (by
+    // rows: [rows][stride(width)]), and a second copy of each by columns (codes [rows][width], scales
+    // [width][stride(rows)]) for the weight gradients, which sum over the rows
+    std::vector<uint8_t *> trunk_in_scales, trunk_in_column_codes, trunk_in_column_scales;
+    uint8_t *grad_scales = nullptr, *grad_column_codes = nullptr, *grad_column_scales = nullptr;
 };
 // fp8: the options the policy runs with (Policy::fp8): with a native FP8 trunk the workspace holds its codes too, and
-// with native FP8 the encoders store codes (TrainWorkspace::normed).
+// with native FP8 the encoders store codes (TrainWorkspace::normed); with per-block scaling also the block scales.
 void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, const PolicyShape &shape,
                             int row_capacity, const Fp8Options &fp8 = {});
 // Bytes of device memory a TrainWorkspace needs per row (to size row_capacity from free memory), including the

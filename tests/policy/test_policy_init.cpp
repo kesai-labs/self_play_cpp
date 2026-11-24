@@ -222,6 +222,32 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     CHECK_EQ(param_layout(full).total_count, 4070925);
     CHECK_EQ(policy_matmul_flops_per_transition(full).forward, 19355648.0);
     CHECK_EQ(policy_matmul_flops_per_transition(full).forward_and_backward, 57657856.0);
+
+    // The FP8 share that MFU counts against the FP8 peak: native forward = the encoders' second-layer products of the
+    // forward pass (2 S D^2 per encoder); native all = those, the encoders' second-layer input gradients (the same
+    // count) and all three products of every trunk layer. The encoders' second-layer weight gradient (the W2 kernel,
+    // CUDA cores) and the heads stay bf16; the emulation alone has no FP8 products.
+    double encoder_second_layers = 0.0, trunk = 0.0;
+    for (const EncoderShape &encoder : full.encoders) {
+        encoder_second_layers += 2.0 * encoder.obs.slot_count * encoder.width * encoder.width;
+    }
+    for (int layer = 0; layer < full.sizes.backbone_layer_count; ++layer) {
+        trunk += 2.0 * (layer == 0 ? full.concat_width : full.sizes.hidden_width) * full.sizes.hidden_width;
+    }
+    CHECK_EQ(encoder_second_layers, 11337728.0);
+    CHECK_EQ(trunk, 6553600.0);
+    const PolicyFlops emulated = policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all});
+    CHECK_EQ(emulated.forward_fp8, 0.0);
+    CHECK_EQ(emulated.forward_and_backward_fp8, 0.0);
+    const PolicyFlops native_forward =
+        policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::forward, .native = true});
+    CHECK_EQ(native_forward.forward_fp8, encoder_second_layers);
+    CHECK_EQ(native_forward.forward_and_backward_fp8, encoder_second_layers);
+    const PolicyFlops native_all =
+        policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all, .native = true});
+    CHECK_EQ(native_all.forward_fp8, encoder_second_layers + trunk);
+    CHECK_EQ(native_all.forward_and_backward_fp8, 2.0 * encoder_second_layers + 3.0 * trunk);
+    CHECK_EQ(native_all.forward_and_backward, 57657856.0);  // the total does not change
 }
 
 TEST_CASE(flop_count_follows_the_reference_rule) {

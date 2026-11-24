@@ -458,6 +458,41 @@ TEST_CASE(native_fp8_kernels_are_a_third_key_and_need_an_emulation_mode) {
     CHECK(older.extensions.fp8_kernels == Fp8KernelsKind::emulated);
 }
 
+TEST_CASE(per_block_fp8_scaling_is_a_fourth_key_and_needs_native_kernels_with_all) {
+    const char *requirement = "extensions.fp8_scaling: block is implemented for extensions.fp8_kernels=native with "
+                              "extensions.fp8_emulation=all only";
+    TrainerConfig config = small_valid_config();
+    CHECK(config.extensions.fp8_scaling == Fp8ScalingKind::tensor);
+    for (const char *assignment : {"policy.backbone_activation=relu", "policy.fp32_heads=false", "train.tf32=true",
+                                   "extensions.fp8_scaling=block"}) {
+        REQUIRE(config_apply_override(config, assignment).has_value());
+    }
+    CHECK(error_mentions(config_validate(config), requirement));  // no FP8 at all
+    // per-tensor emulation only; native with the forward emulation only
+    const std::vector<std::vector<const char *>> partial_settings = {
+        {"extensions.fp8_emulation=all"}, {"extensions.fp8_emulation=forward", "extensions.fp8_kernels=native"}};
+    for (const std::vector<const char *> &settings : partial_settings) {
+        TrainerConfig partial = config;
+        for (const char *assignment : settings) REQUIRE(config_apply_override(partial, assignment).has_value());
+        CHECK(error_mentions(config_validate(partial), requirement));
+    }
+    for (const char *assignment : {"extensions.fp8_emulation=all", "extensions.fp8_kernels=native"}) {
+        REQUIRE(config_apply_override(config, assignment).has_value());
+    }
+    ConfigResult valid = config_validate(config);
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+    const std::string full_yaml = config_to_yaml(config, true);
+    CHECK(full_yaml.find("  fp8_kernels: native\n  fp8_scaling: block\n") != std::string::npos);
+    TrainerConfig reloaded;
+    REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
+    CHECK(reloaded.extensions.fp8_scaling == Fp8ScalingKind::block);
+    CHECK(!config_apply_override(config, "extensions.fp8_scaling=mx").has_value());
+    TrainerConfig older;
+    REQUIRE(config_load_yaml_text(older, "extensions:\n  fp8_kernels: native\n", "f.yaml").has_value());
+    CHECK(older.extensions.fp8_scaling == Fp8ScalingKind::tensor);
+}
+
 TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     auto rejects = [](auto &&change, std::string_view key) {
         TrainerConfig config = small_valid_config();

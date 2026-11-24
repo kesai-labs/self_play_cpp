@@ -21,8 +21,10 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <format>
 #include <limits>
 #include <random>
+#include <tuple>
 
 namespace {
 
@@ -836,6 +838,174 @@ void check_drelu_epilogue(gpu::Device &device, LayerShape shape) {
     CHECK(differing * 20000 <= expected.size());  // at most 50 per million
 }
 
+// The masked input gradient of a bf16 layer from the FP8 product kernel's tiles with bf16 operands
+// (spc_bf16_linear_backward_input_masked, mma m16n8k16 over the summed dimension in order) against cuBLASLt's
+// (linear_backward_input_drelu_bf16): the same bits. Measured on an RTX 5090 (2026-11-24) for these shapes: cuBLASLt
+// adds the k steps of its tensor-core product in order too. The bits of the sum of two such products
+// (spc_bf16_linear_backward_input_masked_sum, the shared network's heads) rest on this.
+struct MaskedProductShape {
+    int rows, in_width, out_width;
+};
+struct MaskedProductData {
+    std::vector<uint16_t> weight_transposed;
+    uint16_t *weight = nullptr, *weight_transposed_device = nullptr, *gradient = nullptr;
+};
+// A layer's bf16 weight [out][in] (and its transpose) and gradient [rows][out] on the device
+MaskedProductData masked_product_data(gpu::Device &device, MaskedProductShape shape, uint32_t seed) {
+    const size_t rows = (size_t) shape.rows, in_width = (size_t) shape.in_width, out_width = (size_t) shape.out_width;
+    const std::vector<uint16_t> weight = random_bf16(out_width * in_width, 0.05f, seed);
+    MaskedProductData data;
+    data.weight_transposed.resize(weight.size());
+    for (size_t out = 0; out < out_width; ++out) {
+        for (size_t in = 0; in < in_width; ++in) data.weight_transposed[in * out_width + out] = weight[out * in_width + in];
+    }
+    const std::vector<uint16_t> gradient = random_bf16(rows * out_width, 0.01f, seed + 1);
+    data.weight = gpu::device_alloc<uint16_t>(device, weight.size(), "masked.weight");
+    data.weight_transposed_device = gpu::device_alloc<uint16_t>(device, weight.size(), "masked.weight_t");
+    data.gradient = gpu::device_alloc<uint16_t>(device, gradient.size(), "masked.gradient");
+    gpu::device_upload(device, data.weight, weight);
+    gpu::device_upload(device, data.weight_transposed_device, data.weight_transposed);
+    gpu::device_upload(device, data.gradient, gradient);
+    return data;
+}
+
+// The ReLU mask of a random ReLU output [rows][in_width] (about half the bits set)
+uint8_t *random_relu_mask(gpu::Device &device, int rows, int in_width, uint32_t seed) {
+    std::vector<uint16_t> input = random_bf16((size_t) rows * (size_t) in_width, 1.0f, seed);
+    for (uint16_t &value : input) {
+        if (!(bf16_bits_to_f32(value) > 0.0f)) value = 0;
+    }
+    uint16_t *device_input = gpu::device_alloc<uint16_t>(device, input.size(), "masked.input");
+    uint8_t *mask = gpu::device_alloc<uint8_t>(device, (size_t) spc_relu_mask_bytes(rows, in_width), "masked.mask");
+    gpu::device_upload(device, device_input, input);
+    SPC_CUDA(spc_relu_mask_bf16(device.stream, device_input, rows, in_width, mask));
+    return mask;
+}
+
+void check_bf16_operand_product(gpu::Device &device, MaskedProductShape shape) {
+    {
+        const size_t count = (size_t) shape.rows * (size_t) shape.in_width;
+        const MaskedProductData data = masked_product_data(device, shape, 122);
+        uint8_t *mask = random_relu_mask(device, shape.rows, shape.in_width, 121);
+        uint16_t *cublas_out = gpu::device_alloc<uint16_t>(device, count, "tn_bf16.cublas_out");
+        uint16_t *tn_out = gpu::device_alloc<uint16_t>(device, count, "tn_bf16.tn_out");
+        uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "tn_bf16.amax");
+        gpu::linear_backward_input_drelu_bf16(device, data.weight, shape.in_width, shape.out_width, data.gradient, mask,
+                                              cublas_out, shape.rows);
+        SPC_CUDA(cudaMemsetAsync(amax, 0, sizeof(uint32_t), device.stream));
+        SPC_CUDA(spc_bf16_linear_backward_input_masked(device.stream, data.gradient, data.weight_transposed_device, mask,
+                                                       shape.in_width, shape.out_width, shape.rows, tn_out, amax));
+        const std::vector<uint16_t> expected = gpu::device_download(device, cublas_out, count);
+        CHECK_ARRAY_EQ(gpu::device_download(device, tn_out, count), expected);
+        uint32_t largest = 0;
+        for (uint16_t value : expected) largest = std::max<uint32_t>(largest, value & 0x7FFFu);
+        CHECK_EQ(gpu::device_download(device, amax, 1)[0], largest);
+    }
+}
+
+TEST_CASE(the_bf16_operand_product_of_the_fp8_tiles_gives_cublaslts_bits) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    // a bf16 head's first layer (1024 <- 256) at several batch sizes (the production size is in the case further
+    // down), and the trunk's shapes
+    const MaskedProductShape shapes[] = {{256, 1024, 256},   {4099, 1024, 256},   {16384, 1024, 256},
+                                         {40000, 1024, 256}, {4099, 1024, 1024}, {16384, 1152, 1024}};
+    for (MaskedProductShape shape : shapes) check_bf16_operand_product(device, shape);
+    // rejected: no mask, a summed width that is not a multiple of 32, an output width that is not one of 64
+    uint16_t *bits = gpu::device_alloc<uint16_t>(device, 1 << 16, "tn_bf16.bits");
+    uint8_t *bytes = gpu::device_alloc<uint8_t>(device, 1 << 16, "tn_bf16.bytes");
+    CHECK(spc_bf16_linear_backward_input_masked(device.stream, bits, bits, nullptr, 64, 64, 8, bits, nullptr) != 0);
+    CHECK(spc_bf16_linear_backward_input_masked(device.stream, bits, bits, bytes, 64, 48, 8, bits, nullptr) != 0);
+    CHECK(spc_bf16_linear_backward_input_masked(device.stream, bits, bits, bytes, 96, 64, 8, bits, nullptr) != 0);
+}
+
+// The shared network's two heads: the sum of their masked input gradients in one kernel
+// (spc_bf16_linear_backward_input_masked_sum) against the steps it replaces: two cuBLASLt products, spc_add_bf16
+// (bf16 output, its largest magnitude) or spc_add_bf16_to_codes (codes output, for each gradient format and for a
+// right, a nearby and a far scale prediction): the same bits and the same shift.
+TEST_CASE(the_masked_input_gradient_sum_of_two_bf16_layers_gives_the_separate_steps_bits) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    struct SumShape {
+        int rows, in_width, out_width_a, out_width_b;
+    };
+    // the production heads (1024 <- 256 twice) at several batch sizes, and two heads of different widths
+    const SumShape shapes[] = {{256, 1024, 256, 256}, {4099, 1024, 256, 256}, {40000, 1024, 256, 256},
+                               {4099, 1024, 256, 512}};
+    for (SumShape shape : shapes) {
+        const size_t count = (size_t) shape.rows * (size_t) shape.in_width;
+        const MaskedProductData a = masked_product_data(device, {shape.rows, shape.in_width, shape.out_width_a}, 131);
+        const MaskedProductData b = masked_product_data(device, {shape.rows, shape.in_width, shape.out_width_b}, 133);
+        uint8_t *mask = random_relu_mask(device, shape.rows, shape.in_width, 135);
+        uint16_t *product_a = gpu::device_alloc<uint16_t>(device, count, "sum.product_a");
+        uint16_t *product_b = gpu::device_alloc<uint16_t>(device, count, "sum.product_b");
+        uint16_t *expected_sum = gpu::device_alloc<uint16_t>(device, count, "sum.expected");
+        uint16_t *scratch = gpu::device_alloc<uint16_t>(device, count, "sum.scratch");
+        uint16_t *fused = gpu::device_alloc<uint16_t>(device, count, "sum.fused");
+        uint8_t *expected_codes = gpu::device_alloc<uint8_t>(device, count, "sum.expected_codes");
+        uint8_t *codes = gpu::device_alloc<uint8_t>(device, count, "sum.codes");
+        int32_t *shift = gpu::device_alloc<int32_t>(device, 2, "sum.shift");
+        uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "sum.amax");
+        gpu::linear_backward_input_drelu_bf16(device, a.weight, shape.in_width, shape.out_width_a, a.gradient, mask,
+                                              product_a, shape.rows);
+        gpu::linear_backward_input_drelu_bf16(device, b.weight, shape.in_width, shape.out_width_b, b.gradient, mask,
+                                              product_b, shape.rows);
+        SPC_CUDA(spc_add_bf16(device.stream, product_a, product_b, expected_sum, (int64_t) count));
+        const std::vector<uint16_t> expected = gpu::device_download(device, expected_sum, count);
+        uint32_t largest = 0;
+        size_t nonzero = 0;
+        for (uint16_t value : expected) {
+            largest = std::max<uint32_t>(largest, value & 0x7FFFu);
+            nonzero += (value & 0x7FFFu) != 0;
+        }
+        CHECK(nonzero * 4 > count && nonzero * 4 < count * 3);  // the mask cuts some and not all
+
+        SPC_CUDA(cudaMemsetAsync(amax, 0, sizeof(uint32_t), device.stream));
+        SPC_CUDA(spc_bf16_linear_backward_input_masked_sum(
+            device.stream, a.gradient, a.weight_transposed_device, shape.out_width_a, b.gradient,
+            b.weight_transposed_device, shape.out_width_b, mask, shape.in_width, shape.rows, scratch, fused, 0, nullptr,
+            nullptr, amax));
+        CHECK_ARRAY_EQ(gpu::device_download(device, fused, count), expected);
+        CHECK_EQ(gpu::device_download(device, amax, 1)[0], largest);
+
+        for (int32_t format : {SPC_FP8_E5M2, SPC_FP8_E4M3}) {
+            // the steps it replaces, from a prediction of 0, give the right shift
+            const std::vector<int32_t> zero_prediction = {0, 0};
+            gpu::device_upload(device, shift, zero_prediction);
+            SPC_CUDA(cudaMemsetAsync(amax, 0, sizeof(uint32_t), device.stream));
+            SPC_CUDA(spc_add_bf16_to_codes(device.stream, product_a, product_b, (int64_t) count, format, expected_codes,
+                                           shift, amax));
+            const int32_t right = gpu::device_download(device, shift, 1)[0];
+            const std::vector<uint8_t> expected_code_bytes = gpu::device_download(device, expected_codes, count);
+            for (int32_t prediction : {right, right + 1, right - 1, right + 9}) {
+                const std::vector<int32_t> predicted = {prediction, 0};
+                gpu::device_upload(device, shift, predicted);
+                SPC_CUDA(cudaMemsetAsync(amax, 0, sizeof(uint32_t), device.stream));
+                SPC_CUDA(cudaMemsetAsync(codes, 0xAA, count, device.stream));
+                SPC_CUDA(spc_bf16_linear_backward_input_masked_sum(
+                    device.stream, a.gradient, a.weight_transposed_device, shape.out_width_a, b.gradient,
+                    b.weight_transposed_device, shape.out_width_b, mask, shape.in_width, shape.rows, scratch, nullptr,
+                    format, codes, shift, amax));
+                CHECK_ARRAY_EQ(gpu::device_download(device, codes, count), expected_code_bytes);
+                CHECK_EQ(gpu::device_download(device, shift, 1)[0], right);
+                CHECK_EQ(gpu::device_download(device, amax, 1)[0], largest);
+            }
+        }
+    }
+    // rejected: no scratch, a summed width that is not a multiple of 32, codes without their shift, bf16 without out
+    uint16_t *bits = gpu::device_alloc<uint16_t>(device, 1 << 16, "sum.bits");
+    uint8_t *bytes = gpu::device_alloc<uint8_t>(device, 1 << 16, "sum.bytes");
+    uint32_t *word = gpu::device_alloc<uint32_t>(device, 1, "sum.word");
+    CHECK(spc_bf16_linear_backward_input_masked_sum(device.stream, bits, bits, 64, bits, bits, 64, bytes, 64, 8, nullptr,
+                                                    bits, 0, nullptr, nullptr, nullptr) != 0);
+    CHECK(spc_bf16_linear_backward_input_masked_sum(device.stream, bits, bits, 64, bits, bits, 48, bytes, 64, 8, bits,
+                                                    bits, 0, nullptr, nullptr, nullptr) != 0);
+    CHECK(spc_bf16_linear_backward_input_masked_sum(device.stream, bits, bits, 64, bits, bits, 64, bytes, 64, 8, bits,
+                                                    nullptr, SPC_FP8_E5M2, bytes, nullptr, word) != 0);
+    CHECK(spc_bf16_linear_backward_input_masked_sum(device.stream, bits, bits, 64, bits, bits, 64, bytes, 64, 8, bits,
+                                                    nullptr, 0, nullptr, nullptr, nullptr) != 0);
+}
+
 TEST_CASE(the_drelu_epilogue_gives_the_bits_of_the_product_followed_by_the_mask) {
     DeviceFixture fixture;
     for (LayerShape shape : RELU_LAYER_SHAPES) check_drelu_epilogue(fixture.device, shape);
@@ -1019,6 +1189,151 @@ TEST_CASE(the_narrow_weight_gradient_is_the_exactly_rounded_float64_product) {
     CHECK(spc_narrow_weight_gradient_bf16(device.stream, values, values, 4, 8, 17, floats, floats) != 0);
 }
 
+// The one-pass backward of a bf16 head's output layer (spc_head_output_backward_bf16) against what it replaces:
+// the weight and bias gradients bit for bit those of spc_narrow_weight_gradient_bf16 and spc_column_sum_bf16 on
+// the gradient cast by spc_f32_to_bf16 (both added to what the buffers held), the input gradient bit for bit a host
+// loop of std::fma over the outputs in order with the ReLU's mask (sampled rows at the production size), the same
+// bits from the vector path and the one-value path (a misaligned input), and against cuBLASLt's masked product
+// (the path before, through spc_relu_mask_bf16): rare values one bf16 step apart, each within the rounding of the
+// exact sum. Returns the number of input-gradient values that differ from cuBLASLt's.
+size_t check_head_output_backward(gpu::Device &device, LayerShape shape) {
+    const size_t rows = (size_t) shape.rows, in_width = (size_t) shape.in_width, out_width = (size_t) shape.out_width;
+    const size_t weight_count = out_width * in_width;
+    // the layer's input is a ReLU output: about half of it +0; some -0 and negative values check the mask's rule
+    std::vector<uint16_t> input = random_bf16(rows * in_width, 1.0f, 111);
+    for (size_t index = 0; index < input.size(); ++index) {
+        if (bf16_bits_to_f32(input[index]) > 0.0f) continue;
+        input[index] = index % 97 == 0 ? 0x8000u : index % 89 == 0 ? input[index] : 0u;
+    }
+    const std::vector<uint16_t> weight = random_bf16(weight_count, 0.05f, 112);
+    const std::vector<float> gradient = random_f32(rows * out_width, 0.01f, 113);
+    const std::vector<float> weight_base = random_f32(weight_count, 1.0f, 114);
+    const std::vector<float> bias_base = random_f32(out_width, 1.0f, 115);
+    const size_t scratch_floats = (size_t) spc_column_sum_partial_rows((int64_t) rows) * out_width * (in_width + 1);
+    // the input once at a 16-byte aligned address and once two bytes behind one (the one-value path)
+    uint16_t *device_input = gpu::device_alloc<uint16_t>(device, input.size(), "head_output.input");
+    uint16_t *misaligned_input = alloc_with_offset<uint16_t>(device, input.size(), 1, "head_output.misaligned_input");
+    uint16_t *device_weight = gpu::device_alloc<uint16_t>(device, weight.size(), "head_output.weight");
+    float *device_gradient = gpu::device_alloc<float>(device, gradient.size(), "head_output.gradient");
+    uint16_t *gradient_bf16 = gpu::device_alloc<uint16_t>(device, gradient.size(), "head_output.gradient_bf16");
+    float *grad_weight = gpu::device_alloc<float>(device, weight_count, "head_output.grad_weight");
+    float *grad_bias = gpu::device_alloc<float>(device, out_width, "head_output.grad_bias");
+    uint16_t *grad_in = gpu::device_alloc<uint16_t>(device, rows * in_width, "head_output.grad_in");
+    float *scratch = gpu::device_alloc<float>(device, scratch_floats, "head_output.scratch");
+    uint8_t *mask = gpu::device_alloc<uint8_t>(device, (size_t) spc_relu_mask_bytes((int64_t) rows, (int64_t) in_width),
+                                               "head_output.mask");
+    uint16_t *cublas_grad_in = gpu::device_alloc<uint16_t>(device, rows * in_width, "head_output.cublas_grad_in");
+    gpu::device_upload(device, device_input, input);
+    gpu::device_upload(device, misaligned_input, input);
+    gpu::device_upload(device, device_weight, weight);
+    gpu::device_upload(device, device_gradient, gradient);
+
+    auto run = [&](const uint16_t *layer_input) {
+        gpu::device_upload(device, grad_weight, weight_base);
+        gpu::device_upload(device, grad_bias, bias_base);
+        SPC_CUDA(spc_head_output_backward_bf16(device.stream, layer_input, device_weight, device_gradient, shape.rows,
+                                               shape.in_width, shape.out_width, scratch, grad_weight, grad_bias,
+                                               grad_in));
+        return std::tuple{gpu::device_download(device, grad_weight, weight_count),
+                          gpu::device_download(device, grad_bias, out_width),
+                          gpu::device_download(device, grad_in, rows * in_width)};
+    };
+    const auto [fused_weight, fused_bias, fused_grad_in] = run(device_input);
+    {
+        // the same bits again, and from the one-value path
+        const auto [weight_again, bias_again, grad_in_again] = run(device_input);
+        CHECK_ARRAY_EQ(weight_again, fused_weight);
+        CHECK_ARRAY_EQ(bias_again, fused_bias);
+        CHECK_ARRAY_EQ(grad_in_again, fused_grad_in);
+        const auto [weight_scalar, bias_scalar, grad_in_scalar] = run(misaligned_input);
+        CHECK_ARRAY_EQ(weight_scalar, fused_weight);
+        CHECK_ARRAY_EQ(bias_scalar, fused_bias);
+        CHECK_ARRAY_EQ(grad_in_scalar, fused_grad_in);
+    }
+
+    // the kernels it replaces
+    SPC_CUDA(spc_f32_to_bf16(device.stream, device_gradient, gradient_bf16, (int64_t) gradient.size()));
+    gpu::device_upload(device, grad_weight, weight_base);
+    gpu::device_upload(device, grad_bias, bias_base);
+    SPC_CUDA(spc_narrow_weight_gradient_bf16(device.stream, device_input, gradient_bf16, shape.rows, shape.in_width,
+                                             shape.out_width, scratch, grad_weight));
+    SPC_CUDA(spc_column_sum_bf16(device.stream, gradient_bf16, shape.rows, shape.out_width, scratch, grad_bias, 1));
+    CHECK_ARRAY_EQ(fused_weight, gpu::device_download(device, grad_weight, weight_count));
+    CHECK_ARRAY_EQ(fused_bias, gpu::device_download(device, grad_bias, out_width));
+    SPC_CUDA(spc_relu_mask_bf16(device.stream, device_input, shape.rows, shape.in_width, mask));
+    gpu::linear_backward_input_drelu_bf16(device, device_weight, shape.in_width, shape.out_width, gradient_bf16, mask,
+                                          cublas_grad_in, shape.rows);
+    const std::vector<uint16_t> cublas_host = gpu::device_download(device, cublas_grad_in, rows * in_width);
+
+    // the input gradient on the host: every row up to 40,000 rows, about 50,000 rows spread over larger batches
+    const size_t row_stride = std::max<size_t>(rows / 50000, 1);
+    size_t checked = 0, kept = 0, wrong = 0;
+    auto check_row = [&](size_t row) {
+        for (size_t column = 0; column < in_width; ++column) {
+            const float value = bf16_bits_to_f32(input[row * in_width + column]);
+            float sum = 0.0f;
+            for (size_t out = 0; out < out_width; ++out) {
+                const float g = bf16_bits_to_f32(f32_to_bf16_bits(gradient[row * out_width + out]));
+                sum = std::fma(g, bf16_bits_to_f32(weight[out * in_width + column]), sum);
+            }
+            const uint16_t expected = value <= 0.0f ? 0 : f32_to_bf16_bits(sum);
+            ++checked;
+            kept += !(value <= 0.0f);
+            wrong += fused_grad_in[row * in_width + column] != expected;
+        }
+    };
+    for (size_t row = 0; row < rows; row += row_stride) check_row(row);
+    if ((rows - 1) % row_stride != 0) check_row(rows - 1);
+    CHECK_EQ(wrong, (size_t) 0);
+    CHECK(kept * 4 > checked && kept * 4 < checked * 3);
+
+    // against cuBLASLt's masked product: a value that differs is a kept one, and both are within the rounding of
+    // the exact (float64) sum
+    size_t differing = 0;
+    for (size_t index = 0; index < cublas_host.size(); ++index) {
+        if (fused_grad_in[index] == cublas_host[index]) continue;
+        ++differing;
+        const size_t row = index / in_width, column = index % in_width;
+        CHECK(!(bf16_bits_to_f32(input[index]) <= 0.0f));
+        double sum = 0.0, magnitude = 0.0;
+        for (size_t out = 0; out < out_width; ++out) {
+            const double term = (double) bf16_bits_to_f32(f32_to_bf16_bits(gradient[row * out_width + out])) *
+                                (double) bf16_bits_to_f32(weight[out * in_width + column]);
+            sum += term;
+            magnitude += std::fabs(term);
+        }
+        CHECK(bf16_error_over_allowed(fused_grad_in[index], sum, magnitude) <= 1.0);
+        CHECK(bf16_error_over_allowed(cublas_host[index], sum, magnitude) <= 1.0);
+    }
+    CHECK(differing * 20000 <= cublas_host.size());  // at most 50 per million
+    return differing;
+}
+
+TEST_CASE(the_head_output_backward_pass_gives_the_separate_kernels_bits) {
+    DeviceFixture fixture;
+    // a bf16 head's output layers and the small network's, then shapes for the kernel's edges: an odd width (the
+    // one-value path and a lone last column), two blocks per chunk with a partly idle second one, 16 outputs, one
+    // row, an exact chunk
+    std::vector<LayerShape> shapes(std::begin(HEAD_SECOND_LAYER_SHAPES), std::end(HEAD_SECOND_LAYER_SHAPES));
+    shapes.insert(shapes.end(), {{130, 63, 5}, {96, 300, 12}, {200, 256, 16}, {1, 256, 12}, {64, 256, 1}, {65, 2, 3}});
+    size_t differing = 0, values = 0;
+    for (LayerShape shape : shapes) {
+        differing += check_head_output_backward(fixture.device, shape);
+        values += (size_t) shape.rows * (size_t) shape.in_width;
+    }
+    test::note(std::format("{} of {} input-gradient values differ from cuBLASLt's masked product (one bf16 step, both "
+                           "within the rounding of the exact sum)",
+                           differing, values));
+    gpu::Device &device = fixture.device;
+    uint16_t *bits = gpu::device_alloc<uint16_t>(device, 4096, "head_output.bits");
+    float *floats = gpu::device_alloc<float>(device, 4096, "head_output.floats");
+    // rejected: no rows, no columns, no outputs, more outputs than the kernel's sums
+    CHECK(spc_head_output_backward_bf16(device.stream, bits, bits, floats, 0, 8, 2, floats, floats, floats, bits) != 0);
+    CHECK(spc_head_output_backward_bf16(device.stream, bits, bits, floats, 4, 0, 2, floats, floats, floats, bits) != 0);
+    CHECK(spc_head_output_backward_bf16(device.stream, bits, bits, floats, 4, 8, 0, floats, floats, floats, bits) != 0);
+    CHECK(spc_head_output_backward_bf16(device.stream, bits, bits, floats, 4, 8, 17, floats, floats, floats, bits) != 0);
+}
+
 TEST_CASE(the_relu_trunk_products_hold_at_the_production_batch_size) {
     // 393,216 rows, the update's chunk of a production run, for both trunk layer shapes: cuBLASLt chooses its
     // algorithm by shape (here it splits the rows of the weight gradient into 7 or 13 parts), so the small shapes
@@ -1059,7 +1374,17 @@ TEST_CASE(the_relu_trunk_products_hold_at_the_production_batch_size) {
                 check_narrow_weight_gradient(fixture.device, shape);  // a head's output layer
             }
         }
+        if (shape.out_width < 64) {  // a head's output layer: its one-pass backward
+            DeviceFixture fixture;
+            const size_t differing = check_head_output_backward(fixture.device, shape);
+            test::note(std::format("{} x {} <- {}: {} input-gradient values differ from cuBLASLt's masked product",
+                                   shape.rows, shape.in_width, shape.out_width, differing));
+        }
     }
+    // a bf16 head's first layer: its masked input gradient from the bf16-operand tiles (what the shared network's
+    // two-head kernel computes for each head) against cuBLASLt's
+    DeviceFixture fixture;
+    check_bf16_operand_product(fixture.device, {393216, 1024, 256});
 }
 
 // ---- side stream

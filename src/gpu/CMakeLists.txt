@@ -11,10 +11,13 @@ spc_add_library(spc_gpu
         kernels/eval_actions.cu
         kernels/fp8.cu
         kernels/fp8_gemm.cu
+        kernels/mx.cu
         kernels/optimizer.cu
         kernels/ppo.cu
         kernels/select.cu
         kernels/slot_encoder.cu
+        kernels/slot_encoder_native_backward.cu
+        kernels/slot_encoder_native_forward.cu
         kernels/tensor_core_peak.cu
         reference/eval_actions_reference.cpp
         reference/fp8_reference.cpp

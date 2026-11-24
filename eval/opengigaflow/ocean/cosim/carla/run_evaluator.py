@@ -1,8 +1,10 @@
 """Run CaRL's leaderboard_evaluator.py (via CARL_WORK_DIR) for one model directory, outputs under its eval folder.
 
-usage: run_evaluator.py --model-dir <dir holding final_model.pt + config.yaml> [evaluator args...]
+usage: run_evaluator.py --model-dir <dir holding final_model.safetensors, config.yaml, config_full.yaml> [args...]
 Adds --agent-config and --checkpoint <dir>/eval/carla_leaderboard/result.json (created first: the evaluator opens it
 before any agent code runs) and points unset COSIM_TELEMETRY/WORLD_LOG/OBS_HTML/DEBUG_CARLA_VIEW into that folder.
+Not in the reference: the agent's policy server is this repository's spc_cosim_server (COSIM_SERVER_BINARY, default:
+its release build) on the run's final_model.safetensors, in place of the reference's policy_server.py and its .pt file.
 """
 
 import os
@@ -11,6 +13,7 @@ import sys
 from pathlib import Path
 
 
+REPO_ROOT = Path(__file__).resolve().parents[5]  # not in the reference: the repository this eval/ folder lies in
 DEFAULT_MODEL_DIR = "experiments/k_scaled_0036_1000"
 EVAL_SUBDIR = "eval/carla_leaderboard"
 OUTPUT_ENV_DIRS = {
@@ -35,9 +38,17 @@ def main():
     model_dir = Path(model_dir)
     if not model_dir.is_absolute():
         model_dir = Path.cwd() / model_dir
-    checkpoint = model_dir / "final_model.pt"
+    checkpoint = model_dir / "final_model.safetensors"
     if not checkpoint.is_file():
         raise SystemExit(f"run_evaluator.py: no checkpoint at {checkpoint}")
+    # Not in the reference: the policy server is spc_cosim_server (the reference's Python server read final_model.pt)
+    release_build = REPO_ROOT / "build" / "release" / "src" / "app" / "spc_cosim_server"
+    server = os.environ.setdefault("COSIM_SERVER_BINARY", str(release_build))
+    if not Path(server).is_file():
+        raise SystemExit(
+            f"run_evaluator.py: no policy server at COSIM_SERVER_BINARY={server} "
+            "(cmake --build --preset release --target spc_cosim_server in the repository)"
+        )
     eval_dir = model_dir / EVAL_SUBDIR
     eval_dir.mkdir(parents=True, exist_ok=True)
     if "--agent-config" not in argv:

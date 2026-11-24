@@ -4,6 +4,7 @@
 // that everything else must agree bit for bit: the route's set-up, every observation row, every reply, the shadow
 // env's state after every tick, the telemetry file, the world log's arrays and the replay. The offset calibration's
 // least squares are the one tolerance (numpy's lstsq against the normal equations, cosim_bridge.hpp).
+#include "cosim/cosim_bridge.hpp"
 #include "cosim/cosim_npz.hpp"
 #include "cosim/cosim_numeric.hpp"
 #include "cosim/cosim_server.hpp"
@@ -13,10 +14,12 @@
 
 #include <zlib.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <sys/socket.h>
 #include <thread>
@@ -417,6 +420,15 @@ TEST_CASE(an_npz_archive_holds_numpy_files) {
     const std::vector<uint8_t> text = spc::npy_bytes(spc::npy_string("meta", "ab"));
     const size_t text_header = text[8] | (text[9] << 8);
     CHECK(std::string(reinterpret_cast<const char *>(text.data()) + 10, text_header).starts_with("{'descr': '<U2', 'fortran_order': False, 'shape': (), }"));
+}
+
+// The reference's tests/unit_tests/test_light_timing.py checked carla_bridge.carla_yellow_remaining_s with these cases;
+// the Python test went with carla_bridge.py (eval/, 2026-11-24), so the port keeps them here.
+TEST_CASE(the_yellow_time_left_is_carlas_phase_timer_unless_a_scenario_froze_it) {
+    const std::optional<double> left = spc::carla_yellow_remaining_s(0.5, 3.1);
+    CHECK(left.has_value() && std::abs(*left - 2.6) < 1e-12);
+    CHECK(spc::carla_yellow_remaining_s(3.3, 3.1) == std::optional<double>(0.0));
+    CHECK(!spc::carla_yellow_remaining_s(0.5, 1e9).has_value());
 }
 
 TEST_CASE(python_and_numpy_arithmetic_helpers) {

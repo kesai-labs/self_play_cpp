@@ -33,9 +33,6 @@ EVALUATION_MODULES = (
     "opengigaflow.ocean.cuda_slot_encoder",
     "opengigaflow.ocean.cosim.obs_replay",
     "opengigaflow.ocean.cosim.mp4",
-    "opengigaflow.ocean.cosim.carla_bridge",
-    "opengigaflow.ocean.cosim.carla.shadow_ego",
-    "opengigaflow.ocean.cosim.carla.lb1.ground_truth",
     "opengigaflow.ocean.cosim.carla.lb1.lb1_protocol",
     "opengigaflow.ocean.cosim.carla.lb1.policy_server_link",  # not in the reference: the agents' server link
     "opengigaflow.ocean.cosim.nuplan_bridge",
@@ -46,7 +43,6 @@ EVALUATION_MODULES = (
 MODULES_OF_OTHER_ENVIRONMENTS = (
     "opengigaflow.ocean.cosim.carla.leaderboard_agent",
     "opengigaflow.ocean.cosim.carla.lb1.leaderboard_agent",
-    "opengigaflow.ocean.cosim.carla.lb1.policy_server",
     "opengigaflow.ocean.cosim.nuplan.planner",
 )
 

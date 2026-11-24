@@ -19,7 +19,7 @@ second one, which exists because it is faster on the GPU (user's ablation of 202
 | RMSNorm encoders | `extensions.encoder_norm=rms_norm` (this trainer only) | `torch.nn.RMSNorm(width, eps=1e-5)` in place of `nn.LayerNorm`: no mean, no bias. The parameters `<encoder>.1.bias` do not exist (2,304 fewer; 80 tensors instead of 92). The backward kernel needs two row reductions instead of four | 199.5 ms, MFU 47.4 % |
 | second design | both | | **187.9 ms, MFU 50.5 %**; rollout inference of 32,768 rows 5.03 -> 4.53 ms. In a 300-epoch run on 7 GPUs: 201 against 228 ms per minibatch step, epoch MFU 49.0 against 44.5 % |
 | bf16 heads | `policy.fp32_heads=false train.tf32=true` (reference keys; the reference demands the second with the first; here for the ReLU trunk only) | the heads compute in bfloat16 like the trunk, as PyTorch does under autocast: Linear -> ReLU -> Linear as two more tensor-core products (`RELU_BIAS`, `BIAS`), logits and values rounded to bf16 and then cast for the float32 loss; the loss gradient is rounded to bf16 on its way back, each head layer's weight and bias gradient come from one product (`BGRADB`), and the input gradients are masked inside the products (`DRELU`: the head's own ReLU mask, then the trunk's last one). No float32 product and no cast of the trunk's output is left. Same parameter tensors | on top of the second design: **169.8 ms, MFU 55.6 %** (head stages 9.1 ms instead of 28.8 ms); rollout inference of 32,768 rows 4.54 -> 4.22 ms (MFU 62.7 %) |
-| shared network | `extensions.shared_network=true` (this trainer only: the reference had it as `policy.shared_network` until its commit `cda8d310` removed the option; here on the ReLU trunk with bf16 heads only, either encoder norm) | one backbone (the six encoders and the trunk) for actor and critic, a head each. The tensors `critic_backbone.*` do not exist: 4,070,925 parameters instead of 7,613,709 on top of the second design. One backbone pass per row in the rollout and in the update: 19.36 M matmul FLOPs forward and 57.66 M forward + backward per transition instead of 37.66 M and 112.15 M (51.4 %). In the update both heads read the trunk's output; their two bf16 gradients of it are added in float32 and rounded once (`spc_add_bf16`), as autograd adds them under autocast, and one backward pass runs through the backbone. The value loss therefore trains the backbone too, weighted by `train.vf_coef`. The gradient-clipping groups are the ones the reference formed by name: the backbone with the actor head, and the critic head alone | on top of bf16 heads (both measured in one job, 2026-11-23): **92.4 ms, MFU 52.6 %** against 170.0 ms, 55.5 %; rollout inference of 32,768 rows 4.22 -> 2.43 ms (MFU 62.6 -> 55.9 %), of 16,384 rows, the collectors' batch, 2.14 -> 1.49 ms (61.7 -> 45.6 %). What does not halve: the two heads (9.1 ms), the input preparation (2.3 ms) and the sum of the two gradients (1.6 ms), together 13 of the 92 ms. In a full 8-GPU run: an update step in 54 % of the time, the rollout unchanged at 2.5 s (it waits for the simulator), see PLAN.md section 10 |
+| shared network | `extensions.shared_network=true` (this trainer only: the reference had it as `policy.shared_network` until its commit `cda8d310` removed the option; here on the ReLU trunk with bf16 heads only, either encoder norm) | one backbone (the six encoders and the trunk) for actor and critic, a head each. The tensors `critic_backbone.*` do not exist: 4,070,925 parameters instead of 7,613,709 on top of the second design. One backbone pass per row in the rollout and in the update: 19.36 M matmul FLOPs forward and 57.66 M forward + backward per transition instead of 37.66 M and 112.15 M (51.4 %). In the update both heads read the trunk's output; their two bf16 gradients of it are added in float32 and rounded once (`spc_add_bf16`'s rounding, inside the heads' input-gradient kernel `spc_bf16_linear_backward_input_masked_sum` when the widths suit it), as autograd adds them under autocast, and one backward pass runs through the backbone. The value loss therefore trains the backbone too, weighted by `train.vf_coef`. The gradient-clipping groups are the ones the reference formed by name: the backbone with the actor head, and the critic head alone | on top of bf16 heads (both measured in one job, 2026-11-23): **92.4 ms, MFU 52.6 %** against 170.0 ms, 55.5 %; rollout inference of 32,768 rows 4.22 -> 2.43 ms (MFU 62.6 -> 55.9 %), of 16,384 rows, the collectors' batch, 2.14 -> 1.49 ms (61.7 -> 45.6 %). What does not halve: the two heads (9.1 ms), the input preparation (2.3 ms) and the sum of the two gradients (1.6 ms), together 13 of the 92 ms. In a full 8-GPU run: an update step in 54 % of the time, the rollout unchanged at 2.5 s (it waits for the simulator), see PLAN.md section 10 |
 
 - The matrix products and therefore the FLOP count of the MFU are the same in every design with two networks. A
   shared network computes and counts its backbone once (`policy_flops`): its MFU is measured against the FLOPs it
@@ -73,28 +73,47 @@ before the epilogue. Which products are native:
 
 | Product | Native with | How |
 |---|---|---|
-| encoders' second layer, forward | `forward` and `all` | the forward kernel's mode 2 (`SpcSlotEncoderWeights::fp8_normed`): normed's codes in shared memory, W2's codes streamed (`w2_fp8_chunked`, cast at every refresh before the rounding) |
+| encoders' second layer, forward | `forward` and `all` | the forward kernel's mode 2 (`SpcSlotEncoderWeights::fp8_normed`): normed's codes in shared memory, W2's codes streamed (`w2_fp8_chunked`, cast at every refresh before the rounding); for the 256-wide RMSNorm encoders the second forward kernel (`gpu/kernels/slot_encoder_native_forward.cu`: W2's codes resident, the same bits) |
 | trunk forward, input gradient, weight gradient | `all` only (`fp8_native_trunk`) | `spc_fp8_linear_forward_relu` (epilogue: bias, ReLU, bf16 store, the next layer's ReLU mask, the output's largest magnitude), `spc_fp8_linear_backward_input_masked` (reads the weight's transposed codes; epilogue: mask, largest magnitude), `spc_fp8_weight_gradient` (reads both operands as stored, with 8-bit transposing loads) |
+| encoders' second layer, input gradient | `all` only | the backward kernel with a `SpcSlotEncoderFp8Gradient` (template `GRAD_FP8`): the pooled gradient rounded to codes at load, multiplied by W2^T's codes (`w2t_fp8_chunked`, `spc_fp8_transpose_chunked_codes` at every refresh); for the 256-wide RMSNorm encoders with 16 slots or more the second backward kernel (`gpu/kernels/slot_encoder_native_backward.cu`) |
 
-- With the native trunk a layer's input becomes codes in one pass (`spc_fp8_cast_bf16_with_amax`: the product before
-  it reported the largest magnitude; layer 0's needs a pass of its own), and so does a gradient (the top layer's from
-  the heads needs its own pass). The bf16 copies of the inputs then stay unrounded; the codes hold the emulation's
-  values (`TrainWorkspace::trunk_in_codes`, the weight gradients read them). `forward` keeps the emulated trunk: its
-  backward pass reads the rounded inputs as bf16.
-- The encoders' backward kernels and the second-layer weight gradient are emulated in both modes; the gradient of the
-  pooled values is rounded in place for them, in one pass with the largest magnitude the trunk's last input gradient
-  reported.
+- With the native trunk layer 0's input becomes codes at the scale of the largest magnitude the encoder kernels
+  reported (`pooled_amax_out`): the encoder kernels write the codes themselves at the scale of the pass before
+  (`SpcPooledCodes`), and `spc_fp8_resolve_codes_bf16` casts only when that scale was not the right one (in the update
+  0.04 ms where the cast took 0.93). The rollout's pass does the same per network (`InferenceWorkspace::trunk_shifts`
+  keeps the predictions from call to call) and writes every later layer's input as codes too (inference of 16,384
+  rows 0.865 -> 0.813 ms; with a shared network its six encoders also run on two streams, split by their work, 0.780
+  ms; with all encoders' inputs prepared in one pass, 0.756 ms). In the update every later input and every gradient
+  between trunk layers is
+  written as codes by the kernel that produces it (`spc_fp8_linear_forward_relu_codes`,
+  `spc_fp8_linear_backward_input_masked_codes`, and for the top gradient of a shared network the kernel of both heads'
+  masked products and their sum, `spc_bf16_linear_backward_input_masked_sum`, see below): at the scale the tensor had
+  in the pass before, kept in the first word of its
+  shift pair (`TrainWorkspace::trunk_in_shifts`, `grad_shifts`), and written again by a second launch only when the
+  tensor's largest magnitude gives another scale. No bf16 copy and no cast pass for those tensors; the codes are the
+  cast's codes bit for bit. With two networks the top gradient comes from cuBLAS and takes a cast with its own amax
+  pass. Layer 0's bf16 input stays unrounded; the codes hold the emulation's values (`TrainWorkspace::trunk_in_codes`,
+  the weight gradients read them).
+  `forward` keeps the emulated trunk: its backward pass reads the rounded inputs as bf16.
+- The gradient of the pooled values stays unrounded with the native trunk: the encoders' backward and W2 kernels round
+  it as they load it (at the scale of the largest magnitude the trunk's first input gradient reported,
+  `TrainWorkspace::grad_amax[1]`), and the ego and context columns, which cuBLAS reads, are rounded in place
+  (`encoders_backward`). With `forward` the encoders' backward is bf16, as in the emulation.
 - The encoders store their second layer's inputs as e4m3 codes, one byte per value (`SpcSlotEncoderWeights::
   normed_codes`, `TrainWorkspace::normed` and `normed_codes`, `encoder_stores_codes`): the same values in half the
   bytes, which the forward kernels write and the W2 kernels read (about 45 kB per row in bf16 with the production
   observation layout). Not the ego and context encoders: their weight gradient is a cuBLAS product of bf16 values.
   The workspace's format follows the FP8 options it is made with; `backbone_forward_train` checks that the policy's
   are the same.
-- The numbers are the emulation's: the encoder product and the trunk's forward and input-gradient products give the
+- The numbers are the emulation's: the encoder products and the trunk's forward and input-gradient products give the
   emulated bits (`tests/gpu/test_fp8.cpp`, `tests/gpu/test_fp8_native.cpp`); the weight gradient adds its float32 sums
   in another order (row parts added in order, reproducible), at the trainer's sizes 98 % of its values bit-identical
-  to cuBLASLt's and the rest one bf16 step apart. On the golden files and in a three-epoch training every output and
-  every gradient was bit-identical to the emulation (`tests/policy/test_fp8_emulation.cpp`, `tests/ppo/test_trainer.cpp`).
+  to cuBLASLt's and the rest one bf16 step apart. The second encoder backward kernel (the production encoders: width
+  256, RMSNorm, 16 slots or more) does the same with the encoders' first-layer, b1, gamma and b2 gradients: the same
+  values summed in another order (`SpcSlotEncoderWeights::kernel` selects the first kernels for comparisons). On the
+  golden files every output is bit-identical to the emulation and at least 97 % of the gradients
+  (`tests/policy/test_fp8_emulation.cpp`); a three-epoch training with 64-wide encoders, which only the first kernels
+  serve, trains the emulated run's model bit for bit (`tests/ppo/test_trainer.cpp`).
 - The kernels take widths that are multiples of 64 (the trunk's 1152 and 1024, the tests' 384 and 64).
 - MFU counts the native products against the measured FP8 peak (`policy_matmul_flops_per_transition(shape, fp8)`).
 
@@ -113,17 +132,22 @@ before the epilogue. Which products are native:
   runs them as dense PyTorch layers: same math, slightly different (more exact) weight-gradient rounding. One
   piece is computed as in the reference: their second-layer weight gradient is a single cuBLAS product
   (`policy_backward`), because the fused path's sparse kernel for it costs ten times as much with one slot.
-- Inference runs the critic's encoder kernels on the device's side stream while the main stream runs the actor's
-  (`gpu::device_fork` / `device_join`); they write different buffers. Everything else is on the main stream. A
-  shared network has one set of encoders and one trunk, all on the main stream, and then the two heads.
+- Two streams (`gpu::device_fork` / `device_join`; with a stage profile the fork returns the main stream, so the
+  stage times stay sequential): inference runs the critic's encoder kernels on the device's side stream while the
+  main stream runs the actor's, and a shared network splits its six encoders across the two streams by their work;
+  they write different columns. The update's native FP8 trunk runs each layer's weight gradient on the side stream
+  beside the layer's input gradient (`trunk_backward_relu`): the weight gradient is one wave that leaves block slots
+  free, both only read the layer's gradient codes, and the main stream joins at the end of the layer. Same kernels,
+  same bits; everything else is on the main stream.
 - Observation rows reach the encoders as IEEE half (the rollouts' f16 transport, `policy_forward_inference`) or as
   float32 (`policy_forward_inference_f32`, the self-play evaluation, which feeds float32 rows as the reference's
   evaluation does): each value is rounded to bf16 once either way, so both give the same bits for f16-representable
   values (`tests/gpu/test_slot_encoder.cpp`, `float32_rows_decode_each_value_to_bf16_once`).
 - The encoders' inputs are decoded from the observation rows once per batch (`EncoderInputs`: inference before the
   two networks' encoders, training in `policy_prepare_chunk`, which reads the minibatch's rows through its row
-  index), in the forward kernel's order and, for training, also in the backward kernel's (`SpcSlotInput` in
-  `gpu/gpu_api.h`). `policy_forward_train` and `policy_backward` of both networks read those.
+  index), all encoders in one pass over the rows (`spc_slot_encoder_prepare_inputs`), in the forward kernel's order;
+  the backward kernels gather their pairs from it (`SpcSlotInput` in `gpu/gpu_api.h`). `policy_forward_train` and
+  `policy_backward` of both networks read those.
 - Supported architecture family: see `config_validate` in `src/config/trainer_config.cpp`.
 
 ## Tests and goldens
@@ -162,11 +186,26 @@ before the epilogue. Which products are native:
   the host's rounding of the bf16 working copies, that the rollout's pass equals the training pass, that the modes
   differ where they should and `disabled` restores the plain pass, and that outputs and gradients stay near the bf16
   ones (logits cosine 0.996; the least gradient cosine over the backbone's tensors 0.92 at the production sizes).
+- A shared network's two heads give the gradient of the trunk's output in one kernel
+  (`spc_bf16_linear_backward_input_masked_sum`, when `shared_heads_in_one_kernel`: hidden width a multiple of 64,
+  head widths multiples of 32): each block computes its tile of the actor head's masked product (bf16 operands on
+  the FP8 product kernel's tiles, `mma.m16n8k16`, the summed dimension in order), stores it, computes the critic's,
+  and adds the two bf16 values with `spc_add_bf16`'s rounding, writing bf16 or, for a native FP8 trunk, the codes at
+  the predicted scale. Its bits are those of the two cuBLASLt products and the sum it replaced (`test_dense`: cuBLASLt
+  adds the k steps in order too, 0 of 85 million values differ on an RTX 5090); the heads keep transposed bf16 copies
+  of their first weights for it (`NetworkWeights::head_w1_transposed`). The two products' writes and the sum's pass
+  (2.6 + 1.5 ms on an RTX PRO 6000) become one write.
 - The weight gradient of a bf16 head's output layer (12 or 1 columns) is not a matrix product: cuBLASLt's
   product with the bias gradient takes 23 ms of a 192 ms step for it, and `cublasGemmEx`, which PyTorch calls,
   adds partial sums in bf16 there (up to fifteen bf16 steps off on small entries). The kernel
   `spc_narrow_weight_gradient_bf16` adds the row products in float32 by a fixed tree and rounds once (exactly
   rounded in 3,072 of 3,072 values at 393,216 rows, `tests/gpu/test_dense.cpp`).
+- That layer's whole backward pass is one kernel, `spc_head_output_backward_bf16`: one read of the head's hidden
+  values (which also give its ReLU mask: no mask pass in the forward), the loss gradient's cast, the weight and
+  bias gradients with the bits of `spc_narrow_weight_gradient_bf16` and the column sum, and the masked input
+  gradient as float32 fused multiply-adds over the 12 or 1 outputs in order (identical to cuBLASLt's masked
+  product in every value of `test_dense`'s shapes on an RTX 5090). It replaced five passes that took 3.2 ms of an
+  update on an RTX PRO 6000 (job 7508: cast, weight sum, bias sum, the masked product, the mask).
 - bf16 heads are tested twice in `test_policy_parity.cpp`: against PyTorch with `policy.fp32_heads=false` (the
   second design's tolerances; 36 to 41 % of the logits bit-identical, since both sides round them to bf16), and
   against this trainer's float32 heads on the same parameters and inputs, where everything in front of the head is

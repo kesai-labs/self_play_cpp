@@ -1,11 +1,16 @@
-"""Exports the golden files of the C++ CARLA co-simulation (src/cosim/) from the reference's co-simulation code in
-this repository's eval/ folder: opengigaflow/ocean/cosim/carla/shadow_ego.py (ShadowEgo) behind
-carla/lb1/policy_server.py, with carla/lb1/ground_truth.py for the telemetry's CARLA columns.
+"""Exports the golden files of the C++ CARLA co-simulation (src/cosim/) from the reference's co-simulation code:
+opengigaflow/ocean/cosim/carla/shadow_ego.py (ShadowEgo) behind carla/lb1/policy_server.py, with
+carla/lb1/ground_truth.py for the telemetry's CARLA columns, and scripts/eval/render_carla_obs_html.py for the pages.
+eval/ no longer holds those files (spc_cosim_server and spc_cosim_pages replaced them): the script runs them from a
+temporary copy of eval/ with the reference's files put back from the reference checkout at eval/REFERENCE_COMMIT's
+commit (tools/reference_cosim.py), so the copy's adapted modules (arch.py, torch.py) load this trainer's runs and its
+town maps are eval/'s.
 
-Run with the reference venv, from eval/ (so the copied package and its town maps are used):
+Run with the reference venv (eval/'s simulator binding built for it, as tools/run_eval_tests.sh does):
 
-    cd /home/jaeger/ordnung/internal/self_play_cpp/eval && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PWD \\
-        /home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python -B ../tools/export_cosim_goldens.py [--pages-only]
+    cd /home/jaeger/ordnung/internal/self_play_cpp && PYTHONDONTWRITEBYTECODE=1 \\
+        /home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python -B tools/export_cosim_goldens.py \\
+        [--reference <reference checkout>] [--pages-only]
 
 Writes only into tests/golden/cosim/ of this repository:
     run_reference/, run_shared/  two small runs as the C++ trainer leaves them (config.yaml and config_full.yaml of
@@ -52,11 +57,14 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EVAL_ROOT = REPO_ROOT / "eval"
+# The eval/ the reference's code runs from: main() sets it to the temporary copy (reference_cosim.materialize). The
+# goldens write paths under it as ${EVAL_ROOT}/..., which the C++ tests read as the repository's eval/.
+EVAL_ROOT = None
 GOLDEN_DIR = REPO_ROOT / "tests" / "golden" / "cosim"
 CONFIG_GOLDEN_DIR = REPO_ROOT / "tests" / "golden" / "config"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import convert_checkpoint  # noqa: E402  (tools/convert_checkpoint.py: writes the trainer's model file format)
+import reference_cosim  # noqa: E402  (tools/reference_cosim.py: eval/ with the reference's server files put back)
 
 TOWN = "Town01"
 TICK_DT = 0.05
@@ -115,7 +123,7 @@ def require_eval_copy():
 
     package_dir = Path(opengigaflow.__file__).resolve().parent
     if package_dir != EVAL_ROOT / "opengigaflow":
-        sys.exit(f"opengigaflow comes from {package_dir}, not from {EVAL_ROOT}: run from eval/ with PYTHONPATH=$PWD")
+        sys.exit(f"opengigaflow comes from {package_dir}, not from the copy {EVAL_ROOT}: was it imported before main()?")
 
 
 def hex_double(value):
@@ -1088,11 +1096,19 @@ def export_pages(work_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--pages-only", action="store_true", help="write only pages_input/ and pages_expected.txt")
+    parser.add_argument(
+        "--reference",
+        default=str(reference_cosim.DEFAULT_REFERENCE_ROOT),
+        help="the reference checkout the removed server files are read from (default: %(default)s)",
+    )
     args = parser.parse_args()
-    require_eval_copy()
+    global EVAL_ROOT
     GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
-    work_dir = Path(tempfile.mkdtemp(prefix="cosim_goldens_"))
+    work_dir = Path(tempfile.mkdtemp(prefix="cosim_goldens_")).resolve()
     try:
+        EVAL_ROOT = reference_cosim.materialize(args.reference, work_dir / "eval")
+        sys.path.insert(0, str(EVAL_ROOT))
+        require_eval_copy()
         if not args.pages_only:
             pt_paths = export_runs(work_dir)
             init, tick_messages = build_world()

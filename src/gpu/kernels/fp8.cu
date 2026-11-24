@@ -74,12 +74,16 @@ __global__ void round_kernel(uint16_t *__restrict__ values, int64_t n, const uin
 // codes[i] = the format's code of values[i] * 2^-shift, at the scale of *amax_bits (the rounding of round_kernel
 // without the way back), and *shift_out = shift. An all-zero tensor gets shift 0 and its zeros' codes; a tensor
 // with an infinity or a NaN gets NaN codes throughout (0x7F in both formats) and shift 0.
+// predicted (or NULL): a shift at which the producer of the values already wrote these codes; when it is the shift and
+// the tensor is finite, every block returns after the shift is written.
 __global__ void cast_kernel(const uint16_t *__restrict__ values, int64_t n, const uint32_t *__restrict__ amax_bits,
-                            int format, uint8_t *__restrict__ codes, int32_t *__restrict__ shift_out) {
+                            int format, uint8_t *__restrict__ codes, int32_t *__restrict__ shift_out,
+                            const int32_t *__restrict__ predicted) {
     const uint32_t amax = *amax_bits;
     const bool not_finite = amax >= 0x7F80u;
     const int shift = amax == 0u || not_finite ? 0 : fp8_shift_of_amax(amax, format);
     if (blockIdx.x == 0 && threadIdx.x == 0) *shift_out = shift;
+    if (predicted != nullptr && !not_finite && *predicted == shift) return;
     const float into_format = fp8_scale(shift).into_format;
     auto pair = [&](uint32_t word) -> uint32_t {  // two bf16 -> two codes in the low 16 bits
         if (not_finite) return 0x7F7Fu;
@@ -152,7 +156,15 @@ int spc_fp8_cast_bf16_with_amax(spc_stream_t stream, const uint16_t *values, int
                                 const uint32_t *amax_bits, uint8_t *codes, int32_t *shift) {
     if (format != SPC_FP8_E4M3 && format != SPC_FP8_E5M2) return (int) cudaErrorInvalidValue;
     if (n <= 0) return (int) cudaSuccess;
-    cast_kernel<<<grid_for(n), THREADS, 0, stream>>>(values, n, amax_bits, format, codes, shift);
+    cast_kernel<<<grid_for(n), THREADS, 0, stream>>>(values, n, amax_bits, format, codes, shift, nullptr);
+    return (int) cudaGetLastError();
+}
+
+int spc_fp8_resolve_codes_bf16(spc_stream_t stream, const uint16_t *values, int64_t n, int32_t format,
+                               const uint32_t *amax_bits, uint8_t *codes, int32_t *shift) {
+    if (format != SPC_FP8_E4M3 && format != SPC_FP8_E5M2) return (int) cudaErrorInvalidValue;
+    if (n <= 0) return (int) cudaSuccess;
+    cast_kernel<<<grid_for(n), THREADS, 0, stream>>>(values, n, amax_bits, format, codes, shift, shift + 1);
     return (int) cudaGetLastError();
 }
 
@@ -204,7 +216,7 @@ int spc_fp8_cast_bf16(spc_stream_t stream, const uint16_t *values, int64_t n, in
     amax_kernel<<<grid_for(n), THREADS, 0, stream>>>(values, n, amax_scratch);
     error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
-    cast_kernel<<<grid_for(n), THREADS, 0, stream>>>(values, n, amax_scratch, format, codes, shift);
+    cast_kernel<<<grid_for(n), THREADS, 0, stream>>>(values, n, amax_scratch, format, codes, shift, nullptr);
     return (int) cudaGetLastError();
 }
 

@@ -24,11 +24,32 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import carla_run_layout as layout
-from render_carla_obs_html import POSITION_PATTERN, page_name
 
 import data_utils.mirror_map_bin as mbin
 import opengigaflow
 from opengigaflow.ocean.cosim.mp4 import write_mp4
+
+
+# Not in the reference: POSITION_PATTERN, page_key and page_name came from render_carla_obs_html.py, which is gone
+# (the job renders the pages with its C++ port spc_cosim_pages, same names); verbatim, for the report's links to them.
+POSITION_PATTERN = re.compile(r"x=([-\d.]+), y=([-\d.]+)")
+
+
+def page_key(record, seed=None):
+    """-> 'route08_rep1_s1': the part of a page name that names the route run, whatever its score and flags."""
+    route_idx, rep = layout.route_index_rep(record)
+    return f"route{route_idx:02d}" + (f"_rep{rep}" if rep else "") + (f"_s{seed}" if seed is not None else "")
+
+
+def page_name(record, town, seed=None):
+    parts = [f"ds{float(record['scores']['score_composed']):05.1f}"]
+    parts += [
+        flag for flag, keys in layout.FLAG_INFRACTIONS if any(layout.infraction_messages(record, key) for key in keys)
+    ]
+    if town:
+        parts.append(town)
+    parts.append(page_key(record, seed))
+    return "_".join(parts) + ".html"
 
 
 LIGHT_COLOR = {1: "red", 2: "orange", 3: "limegreen", 4: "0.5", 0: "0.7"}

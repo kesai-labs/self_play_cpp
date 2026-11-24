@@ -77,6 +77,27 @@ __device__ __forceinline__ void mma_fp8_16832(float c[4], const uint32_t a[4], u
     }
 }
 
+// Per-block scaling (gpu_api.h, "Per-block scaling"): mma_fp8_16832 with a scale per row of A and per column of B
+// for this k32 step, applied inside the tensor core (QMMA.SF). The scales are byte 0 of scale_a and scale_b (ue8m0:
+// 2^(byte - 127)); measured (PLAN.md, 2026-11-23 21:31): row r of A takes lane 4 (r % 8) + r / 8's byte (the lanes
+// with lane % 4 = 0 give rows lane / 4, those with lane % 4 = 1 rows lane / 4 + 8; lanes 2 and 3 are not read),
+// column c of B lane 4 c's (lane % 4 = 0).
+template <int A_FORMAT>
+__device__ __forceinline__ void mma_mx_16832(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1, uint32_t scale_a,
+                                             uint32_t scale_b) {
+    if constexpr (A_FORMAT == SPC_FP8_E5M2) {
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e5m2.e4m3.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(scale_a), "r"(scale_b));
+    } else {
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(scale_a), "r"(scale_b));
+    }
+}
+
 // A power-of-two scale 2^shift as the two factors of a rounding: into the format's range and back.
 struct Fp8Scale {
     float into_format;  // 2^-shift
@@ -129,6 +150,15 @@ __device__ __forceinline__ void fp8x2_to_f32(uint32_t codes, float &lo, float &h
     hi = f16_bits_to_f32((uint16_t) (halves >> 16));
 }
 
+// One code -> its float32 value through f16 (fp8x2_to_f32 with one code): exact, a NaN code gives a NaN, and a few
+// instructions where fp8_code_to_f32 takes about ten.
+template <int FORMAT>
+__device__ __forceinline__ float fp8_code_to_f32_by_f16(uint32_t code) {
+    float value, unused;
+    fp8x2_to_f32<FORMAT>(code & 0xFFu, value, unused);
+    return value;
+}
+
 // The rounding above for two finite values, as their codes (low 16 bits, lo in the low byte) and the float32 values
 // those stand for at the scale (value_lo, value_hi: what fp8_round_pack_bf16x2 stores, bf16 values).
 template <int FORMAT>
@@ -154,3 +184,27 @@ __device__ __forceinline__ Fp8TensorScale fp8_tensor_scale(uint32_t amax_bits, i
     const int shift = amax_bits == 0u || not_finite ? 0 : fp8_shift_of_amax(amax_bits, format);
     return {fp8_scale(shift), shift, not_finite};
 }
+
+// Per-block scaling (gpu_api.h, "Per-block scaling"): the scale bytes per row (or column) of a matrix whose rows (or
+// columns) have `count` values: one per block of 32, rounded up to four (one 32-bit word holds four).
+__host__ __device__ __forceinline__ int mx_scale_stride(int count) { return ((count + 31) / 32 + 3) / 4 * 4; }
+
+// The scale of a block of float32 values whose largest magnitude has the float32 bits amax_bits (magnitude bits: a
+// NaN above an infinity above every number, so an integer maximum over the values' bits & 0x7FFFFFFF finds it): the
+// rule of fp8_tensor_scale for float32 instead of bf16 values. For kernels that quantize float32 results directly
+// (the encoders' normed values, which the per-tensor recipe rounds from float32 too).
+__device__ __forceinline__ Fp8TensorScale fp8_block_scale_f32(uint32_t amax_bits, int format) {
+    const bool not_finite = amax_bits >= 0x7F800000u;
+    int shift = 0;
+    if (amax_bits != 0u && !not_finite) {
+        const int exponent = (int) (amax_bits >> 23) - 127;  // a subnormal amax is below 2^-126: clamped below
+        const int top = format == SPC_FP8_E4M3 ? 8 : 15;    // the largest finite value is 1.75 * 2^top
+        shift = exponent - top + ((amax_bits & 0x7FFFFFu) > 0x600000u ? 1 : 0);
+        shift = min(max(shift, FP8_SHIFT_MIN), FP8_SHIFT_MAX);
+    }
+    return {fp8_scale(shift), shift, not_finite};
+}
+
+// A block scale as its ue8m0 byte: 2^(byte - 127)
+__device__ __forceinline__ uint32_t mx_scale_byte(const Fp8TensorScale &scale) { return (uint32_t) (127 + scale.shift); }
+__device__ __forceinline__ float mx_scale_value(uint32_t byte) { return __uint_as_float(byte << 23); }

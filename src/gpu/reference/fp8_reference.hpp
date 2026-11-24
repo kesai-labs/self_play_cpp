@@ -2,6 +2,7 @@
 // kernels: the same rules written out with host arithmetic instead of the GPU's conversion instruction.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -15,6 +16,12 @@ float fp8_round(float value, int format, int shift);
 // The scale of a tensor with the largest magnitude amax (finite, not 0): the smallest shift with
 // amax <= (the format's largest finite value) * 2^shift, kept inside [-100, 118] like the kernels'.
 int fp8_shift_of_amax(float amax, int format);
+
+// Per-block scaling (gpu_api.h, "Per-block scaling"): the shift of a block of count values at values[i * stride] (the
+// rule above applied to the block), 0 for an all-zero block and for one that holds a value that is not finite
+// (not_finite reports which). The block's scale byte is 127 + shift; its values are fp8_round(value, format, shift),
+// or NaN when not_finite.
+int mx_shift_of_block(const float *values, int count, std::ptrdiff_t stride, int format, bool &not_finite);
 
 // What spc_fp8_round_bf16 does to a tensor of bf16 values (given as float32): rounds every value at the tensor's
 // own scale; leaves a tensor alone that is all zero or holds a value that is not finite.

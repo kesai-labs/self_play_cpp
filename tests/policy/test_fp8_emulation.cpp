@@ -83,6 +83,11 @@ Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count) {
     policy_forward_inference(device, policy, inference, fixture.observations, nullptr, row_count);
     passes.inference_logits = gpu::device_download(device, inference.logits, rows * shape.sizes.action_count);
     passes.inference_values = gpu::device_download(device, inference.values, rows);
+    // again on the same workspace: a native trunk's kernels then write their codes at the right predicted scales (the
+    // first call's predictions were wrong and resolved), and the outputs are the same
+    policy_forward_inference(device, policy, inference, fixture.observations, nullptr, row_count);
+    CHECK(gpu::device_download(device, inference.logits, rows * shape.sizes.action_count) == passes.inference_logits);
+    CHECK(gpu::device_download(device, inference.values, rows) == passes.inference_values);
 
     TrainWorkspace train;
     train_workspace_create(device, train, shape, row_count, options);
@@ -107,24 +112,35 @@ Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count) {
                     gpu::device_download(device, reinterpret_cast<const uint16_t *>(train.normed[encoder_idx]), count));
                 continue;
             }
-            // e4m3 codes (native FP8): the bf16 values they stand for
-            const std::vector<uint8_t> codes = gpu::device_download(device, train.normed[encoder_idx], count);
+            // e4m3 codes (native FP8): the bf16 values they stand for, at the fixed scale or (normed_codes 2, per-block
+            // scaling) at the scales stored behind the codes
+            const bool block = train.normed_codes[encoder_idx] == 2;
+            const size_t stride = (size_t) spc_mx_scale_stride(encoder.width);
+            const size_t scale_count = block ? rows * encoder.obs.slot_count * stride : 0;
+            const std::vector<uint8_t> stored = gpu::device_download(device, train.normed[encoder_idx], count + scale_count);
             std::vector<uint16_t> values(count);
             for (size_t index = 0; index < count; ++index) {
-                values[index] = f32_to_bf16_bits(
-                    std::ldexp(reference::fp8_code_value(codes[index], SPC_FP8_E4M3), SPC_FP8_NORMED_SHIFT));
+                const int shift = block ? (int) stored[count + index / encoder.width * stride + index % encoder.width / 32] - 127
+                                        : SPC_FP8_NORMED_SHIFT;
+                values[index] = f32_to_bf16_bits(std::ldexp(reference::fp8_code_value(stored[index], SPC_FP8_E4M3), shift));
             }
             passes.normed.push_back(std::move(values));
         }
         if (!train.trunk_in_codes.empty()) {
-            const std::vector<int32_t> shifts = gpu::device_download(device, train.trunk_in_shifts, (size_t) layer_count);
+            // per tensor: one shift per layer (the first of a pair); per block (trunk_in_scales): a scale per row and
+            // block of 32 columns
+            const bool block = !train.trunk_in_scales.empty();
+            const std::vector<int32_t> shifts = gpu::device_download(device, train.trunk_in_shifts, 2 * (size_t) layer_count);
             for (int layer = 0; layer < layer_count; ++layer) {
                 const size_t width = layer == 0 ? shape.concat_width : shape.sizes.hidden_width;
+                const size_t stride = (size_t) spc_mx_scale_stride((int) width);
                 const std::vector<uint8_t> codes = gpu::device_download(device, train.trunk_in_codes[layer], rows * width);
+                const std::vector<uint8_t> scales =
+                    block ? gpu::device_download(device, train.trunk_in_scales[layer], rows * stride) : std::vector<uint8_t>();
                 std::vector<uint16_t> values(codes.size());
                 for (size_t index = 0; index < codes.size(); ++index) {
-                    values[index] =
-                        f32_to_bf16_bits(std::ldexp(reference::fp8_code_value(codes[index], SPC_FP8_E4M3), shifts[layer]));
+                    const int shift = block ? (int) scales[index / width * stride + index % width / 32] - 127 : shifts[2 * layer];
+                    values[index] = f32_to_bf16_bits(std::ldexp(reference::fp8_code_value(codes[index], SPC_FP8_E4M3), shift));
                 }
                 passes.trunk_in_code_values.push_back(std::move(values));
             }
@@ -466,7 +482,9 @@ TEST_CASE(fp8_emulation_of_the_second_design_with_two_networks) {
 // gives the emulation's bits (tests/gpu/test_fp8.cpp): both passes, every stored activation and every gradient are
 // the emulation's, bit for bit. With "all" the trunk is native too: its forward and input-gradient products give the
 // emulated bits (tests/gpu/test_fp8_native.cpp), so the outputs, the trunk's output and the codes of every layer's
-// input (whose bf16 copies stay unrounded) are the emulation's bit for bit; the weight gradients add their float32
+// input are the emulation's bit for bit (layer 0's bf16 input stays unrounded; the later inputs exist only as codes,
+// written by the products at a predicted scale and corrected: every workspace here is new, so the predictions start
+// wrong, and tests/gpu/test_fp8_native.cpp checks the right ones); the weight gradients add their float32
 // sums in another order, so nearly all gradients are bit-identical and the rest one bf16 step apart. Shared or not;
 // the production-size file (gitignored) is used when it is there.
 TEST_CASE(native_fp8_gives_the_emulations_passes_bit_for_bit) {
@@ -510,8 +528,8 @@ TEST_CASE(native_fp8_gives_the_emulations_passes_bit_for_bit) {
             REQUIRE(native.trunk_in_code_values.size() + 1 == emulated.trunk_in.size());
             for (size_t layer = 0; layer + 1 < emulated.trunk_in.size(); ++layer) {
                 CHECK(native.trunk_in_code_values[layer] == emulated.trunk_in[layer]);
-                CHECK(native.trunk_in[layer] != emulated.trunk_in[layer]);  // the bf16 copy stays unrounded
             }
+            CHECK(native.trunk_in[0] != emulated.trunk_in[0]);  // layer 0's bf16 input stays unrounded
             size_t equal = 0;
             for (size_t index = 0; index < native.grads.size(); ++index) equal += native.grads[index] == emulated.grads[index];
             const Closeness grads = closeness(native.grads, emulated.grads);
@@ -523,6 +541,86 @@ TEST_CASE(native_fp8_gives_the_emulations_passes_bit_for_bit) {
             CHECK(grads.cosine >= 0.99999);
             CHECK(grads.relative_to_peak <= 0.01);
         }
+        gpu::device_close(fixture.device);
+    }
+}
+
+// Per-block scaling (Fp8Options::block_scaling, gpu_api.h "Per-block scaling"): other numbers than the emulation's,
+// so the check is closeness to bf16, against the per-tensor recipe's: outputs and the least gradient cosine over the
+// backbone's tensors, on the small files and at the production sizes (when that file is there). Also: the pass is
+// reproducible, the rollout's pass is the training pass, the encoders store codes with block scales (ego and context
+// bf16 values), and every layer's input codes decode to values within a block step of the bf16 input.
+TEST_CASE(per_block_fp8_scaling_stays_close_to_bf16) {
+    std::vector<const char *> paths = {golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH, golden::SMALL_DESIGN2_BF16_HEADS_PATH};
+    if (std::FILE *file = std::fopen(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH, "rb")) {
+        std::fclose(file);
+        paths.push_back(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
+    }
+    const auto backbone = [](const std::string &name) { return !name.contains("_head."); };
+    for (const char *path : paths) {
+        Fixture fixture;
+        open_fixture(fixture, path);
+        const int rows = fixture.row_count;
+        const Fp8Options tensor_options{.emulation = Fp8Emulation::all, .native = true};
+        const Fp8Options block_options{.emulation = Fp8Emulation::all, .native = true, .block_scaling = true};
+        const Passes plain = run_passes(fixture, Fp8Options{}, rows);
+        const Passes tensor = run_passes(fixture, tensor_options, rows);
+        const Passes block = run_passes(fixture, block_options, rows);
+        const Passes block_again = run_passes(fixture, block_options, rows);
+        for (const SpcSlotEncoderWeights &encoder : fixture.policy.weights[(int) Network::actor].encoders) {
+            CHECK_EQ(encoder.fp8_normed, 3);
+        }
+        for (size_t encoder_idx = 0; encoder_idx < fixture.policy.shape.encoders.size(); ++encoder_idx) {
+            const EncoderShape &encoder = fixture.policy.shape.encoders[encoder_idx];
+            const bool dense = encoder.obs.slot_count == 1 && encoder.obs.count_column < 0;
+            CHECK_EQ(block.normed_codes[encoder_idx], dense ? 0 : 2);
+        }
+        CHECK(block_again.logits == block.logits);
+        CHECK(block_again.grads == block.grads);
+        CHECK(block.inference_logits == block.logits);
+        CHECK(block.inference_values == block.values);
+        // every layer's input: its codes stand for values within the rounding of the bf16 input at its block's scale
+        // (half a step: 1/16 of the value for the normal values, 2^(shift - 10) for the subnormal ones), and they
+        // differ from the per-tensor codes where a block's scale is finer than the tensor's (small values, which a
+        // tensor scale leaves with fewer bits or flushes; rare: e4m3 has 15 binades of normal values, and rounding a
+        // normal value keeps 4 significant bits at any scale, so the two recipes agree on everything else)
+        size_t differing_from_tensor = 0, inputs = 0;
+        for (size_t layer = 0; layer < block.trunk_in_code_values.size(); ++layer) {
+            const std::vector<uint16_t> &input = block.trunk_in[layer];
+            const size_t width = layer == 0 ? fixture.policy.shape.concat_width : fixture.policy.shape.sizes.hidden_width;
+            size_t too_far = 0;
+            for (size_t start = 0; start < input.size(); start += 32) {
+                float amax = 0.0f;
+                for (size_t index = start; index < start + 32; ++index) amax = std::max(amax, std::fabs(bf16_bits_to_f32(input[index])));
+                const int shift = amax > 0.0f ? reference::fp8_shift_of_amax(amax, SPC_FP8_E4M3) : 0;
+                for (size_t index = start; index < start + 32; ++index) {
+                    const float value = bf16_bits_to_f32(input[index]);
+                    const float coded = bf16_bits_to_f32(block.trunk_in_code_values[layer][index]);
+                    too_far += std::fabs(coded - value) > std::max(std::fabs(value) / 16.0f, std::ldexp(1.0f, shift - 10));
+                }
+            }
+            CHECK_EQ(too_far, size_t{0});
+            CHECK(width % 32 == 0);
+            if (layer < tensor.trunk_in_code_values.size()) {
+                for (size_t index = 0; index < input.size(); ++index) {
+                    differing_from_tensor += block.trunk_in_code_values[layer][index] != tensor.trunk_in_code_values[layer][index];
+                }
+            }
+            inputs += input.size();
+        }
+        const Closeness tensor_logits = closeness(tensor.logits, plain.logits), block_logits = closeness(block.logits, plain.logits);
+        const Closeness tensor_values = closeness(tensor.values, plain.values), block_values = closeness(block.values, plain.values);
+        const LeastCosine tensor_gradients = least_gradient_cosine(fixture.policy.layout, tensor.grads, plain.grads, backbone);
+        const LeastCosine block_gradients = least_gradient_cosine(fixture.policy.layout, block.grads, plain.grads, backbone);
+        test::note(std::format("{} ({} rows), against bf16: logits cosine per tensor {:.5f}, per block {:.5f}; values {:.5f}, "
+                               "{:.5f}; least backbone gradient cosine {:.4f} ({}), {:.4f} ({}); trunk input codes that "
+                               "differ between the recipes: {} of {}",
+                               path, rows, tensor_logits.cosine, block_logits.cosine, tensor_values.cosine,
+                               block_values.cosine, tensor_gradients.cosine, tensor_gradients.name, block_gradients.cosine,
+                               block_gradients.name, differing_from_tensor, inputs));
+        CHECK(block_logits.cosine >= 0.97);
+        CHECK(block_values.cosine >= 0.97);
+        CHECK(block_gradients.cosine >= 0.75);
         gpu::device_close(fixture.device);
     }
 }

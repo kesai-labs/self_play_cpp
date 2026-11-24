@@ -237,6 +237,15 @@ struct EncoderRun {
     // with a gradient format (FP8 emulation of the gradients): the same with the gradient rounded in place at its
     // tensor's scale and the bf16 kernels (the emulation), and with the native kernels on the unrounded gradient
     std::vector<float> grads_emulated_fp8, grads_native_fp8;
+    // the native backward pass with the first kernel (SPC_ENCODER_KERNELS_FIRST); grads_native_fp8 has the fastest,
+    // which is the second kernel where it exists (slot_encoder_native_backward.cu)
+    std::vector<float> grads_native_fp8_first;
+    // native runs with stored codes: the forward pass with the first kernel (SPC_ENCODER_KERNELS_FIRST), and the ReLU
+    // masks and largest pooled magnitudes of both kernels (spc_slot_encoder_forward_with_mask); pooled etc. above are
+    // the fastest kernel's, the second one where it exists (slot_encoder_native_forward.cu)
+    std::vector<uint16_t> pooled_first, pooled_without_store_first;
+    std::vector<uint8_t> argmax_first, normed_codes_first, mask, mask_first;
+    uint32_t pooled_amax = 0, pooled_amax_first = 0;
 };
 
 // The pooled gradient every run's backward pass gets: bf16 [rows][D], seeded by the problem's shape.
@@ -294,6 +303,9 @@ EncoderRun run_encoder(gpu::Device &device, const EncoderProblem &problem, int f
         .w2_fp8_shift = w2_fp8_shift,
         .w2t_fp8_chunked = w2t_fp8_chunked,
         .normed_codes = normed_codes ? 1 : 0,
+        .w2_mx_scales = nullptr,
+        .w2t_mx_scales = nullptr,
+        .kernel = SPC_ENCODER_KERNELS_FASTEST,
     };
     const int row_stride = slots * problem.feature_count + 1;
     const SpcObsBlock obs{
@@ -311,12 +323,10 @@ EncoderRun run_encoder(gpu::Device &device, const EncoderProblem &problem, int f
     };
     uint16_t *x_by_block = gpu::device_alloc<uint16_t>(
         device, (size_t) spc_slot_input_block_rows(rows) * slots * layout.feature_pad, "x_by_block");
-    uint16_t *x_by_row = gpu::device_alloc<uint16_t>(device, (size_t) rows * slots * layout.feature_pad, "x_by_row");
     int32_t *counts = gpu::device_alloc<int32_t>(device, rows, "counts");
-    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, rows, layout.feature_pad, x_by_block, x_by_row, counts));
+    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, rows, layout.feature_pad, x_by_block, counts));
     const SpcSlotInput input{
         .x_by_block = x_by_block,
-        .x_by_row = x_by_row,
         .counts = counts,
         .slot_count = slots,
         .feature_count = problem.feature_count,
@@ -348,6 +358,60 @@ EncoderRun run_encoder(gpu::Device &device, const EncoderProblem &problem, int f
     } else {
         run.normed = gpu::device_download(device, reinterpret_cast<const uint16_t *>(normed), normed_count);
     }
+    if (fp8_mode == 2 && normed_codes) {
+        SpcSlotEncoderWeights first = weights;
+        first.kernel = SPC_ENCODER_KERNELS_FIRST;
+        uint16_t *pooled_first = gpu::device_alloc<uint16_t>(device, (size_t) rows * width, "pooled_first");
+        uint16_t *pooled_without_store_first = gpu::device_alloc<uint16_t>(device, (size_t) rows * width, "pooled_ws_first");
+        uint8_t *normed_first = gpu::device_alloc<uint8_t>(device, normed_count, "normed_first");
+        uint8_t *argmax_first = gpu::device_alloc<uint8_t>(device, (size_t) rows * width, "argmax_first");
+        SPC_CUDA(spc_slot_encoder_forward(device.stream, &first, &input, rows, pooled_first, width, normed_first, argmax_first));
+        SPC_CUDA(spc_slot_encoder_forward(device.stream, &first, &input, rows, pooled_without_store_first, width, nullptr,
+                                          nullptr));
+        run.pooled_first = gpu::device_download(device, pooled_first, (size_t) rows * width);
+        run.pooled_without_store_first = gpu::device_download(device, pooled_without_store_first, (size_t) rows * width);
+        run.normed_codes_first = gpu::device_download(device, normed_first, normed_count);
+        run.argmax_first = gpu::device_download(device, argmax_first, (size_t) rows * width);
+        // the ReLU mask and the largest pooled magnitude, both kernels (into scratch outputs)
+        const int64_t mask_row_bytes = width / 8;
+        uint8_t *mask = gpu::device_alloc<uint8_t>(device, (size_t) rows * mask_row_bytes, "mask");
+        uint32_t *pooled_amax = gpu::device_alloc<uint32_t>(device, 1, "pooled_amax");
+        const size_t pooled_count = (size_t) rows * width;
+        uint8_t *codes = gpu::device_alloc<uint8_t>(device, pooled_count, "pooled_codes");
+        uint8_t *cast_codes = gpu::device_alloc<uint8_t>(device, pooled_count, "pooled_cast_codes");
+        int32_t *shifts = gpu::device_alloc<int32_t>(device, 3, "pooled_shifts");  // a pair, and the cast's
+        for (int kernel : {SPC_ENCODER_KERNELS_FASTEST, SPC_ENCODER_KERNELS_FIRST}) {
+            SpcSlotEncoderWeights with_kernel = weights;
+            with_kernel.kernel = kernel;
+            gpu::device_upload(device, pooled_amax, std::vector<uint32_t>(1, 0u));
+            SPC_CUDA(spc_slot_encoder_forward_with_mask(device.stream, &with_kernel, &input, rows, pooled_first, width,
+                                                        normed_first, argmax_first, mask, mask_row_bytes, pooled_amax,
+                                                        nullptr));
+            const bool fastest = kernel == SPC_ENCODER_KERNELS_FASTEST;
+            (fastest ? run.mask : run.mask_first) = gpu::device_download(device, mask, (size_t) rows * mask_row_bytes);
+            (fastest ? run.pooled_amax : run.pooled_amax_first) = gpu::device_download(device, pooled_amax, 1)[0];
+            // the pooled values' codes written by the kernel at a predicted scale (SpcPooledCodes) and resolved
+            // (spc_fp8_resolve_codes_bf16): the cast's codes of the pooled values for a right prediction (then the
+            // kernel's own codes) and for wrong ones (then the cast's), and the right shift
+            SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, pooled_first, (int64_t) pooled_count, SPC_FP8_E4M3,
+                                                 pooled_amax, cast_codes, shifts + 2));
+            const std::vector<uint8_t> expected_codes = gpu::device_download(device, cast_codes, pooled_count);
+            const int32_t right = gpu::device_download(device, shifts + 2, 1)[0];
+            for (int32_t prediction : {right, right + 1, right - 5}) {
+                gpu::device_upload(device, shifts, std::vector<int32_t>{777, prediction});
+                gpu::device_upload(device, pooled_amax, std::vector<uint32_t>(1, 0u));
+                gpu::device_upload(device, codes, std::vector<uint8_t>(pooled_count, 0xAAu));
+                const SpcPooledCodes pooled_codes{codes, width, shifts};
+                SPC_CUDA(spc_slot_encoder_forward_with_mask(device.stream, &with_kernel, &input, rows, pooled_first,
+                                                            width, normed_first, argmax_first, mask, mask_row_bytes,
+                                                            pooled_amax, &pooled_codes));
+                SPC_CUDA(spc_fp8_resolve_codes_bf16(device.stream, pooled_first, (int64_t) pooled_count, SPC_FP8_E4M3,
+                                                    pooled_amax, codes, shifts));
+                CHECK_ARRAY_EQ(gpu::device_download(device, codes, pooled_count), expected_codes);
+                CHECK_EQ(gpu::device_download(device, shifts, 1)[0], right);
+            }
+        }
+    }
 
     // the backward pass for the fixed pooled gradient: every gradient, the second layer's from the stored activations
     const SpcSlotEncoderScratchSizes sizes = spc_slot_encoder_backward_scratch_sizes(rows, slots, device.sm_count);
@@ -369,10 +433,13 @@ EncoderRun run_encoder(gpu::Device &device, const EncoderProblem &problem, int f
         .w2 = grads + w1_count + 3 * width,
         .b2 = grads + w1_count + 3 * width + w2_count,
     };
-    const auto backward = [&](const uint16_t *gradient, const SpcSlotEncoderFp8Gradient *fp8_gradient) {
+    const auto backward = [&](const uint16_t *gradient, const SpcSlotEncoderFp8Gradient *fp8_gradient,
+                              int kernel = SPC_ENCODER_KERNELS_FASTEST) {
         gpu::device_upload(device, grads, std::vector<float>(grad_count, 0.0f));  // the call adds to the buffers
-        SPC_CUDA(spc_slot_encoder_backward(device.stream, &weights, &input, rows, gradient, width, fp8_gradient, normed,
-                                           argmax, &scratch, device.sm_count, &grad_buffers));
+        SpcSlotEncoderWeights with_kernel = weights;
+        with_kernel.kernel = kernel;
+        SPC_CUDA(spc_slot_encoder_backward(device.stream, &with_kernel, &input, rows, gradient, width, fp8_gradient,
+                                           normed, argmax, &scratch, device.sm_count, &grad_buffers));
         return gpu::device_download(device, grads, grad_count);
     };
     const std::vector<uint16_t> gradient = encoder_gradient(problem);
@@ -385,8 +452,9 @@ EncoderRun run_encoder(gpu::Device &device, const EncoderProblem &problem, int f
         uint32_t *grad_amax = gpu::device_alloc<uint32_t>(device, 1, "grad_amax");
         SPC_CUDA(spc_fp8_round_bf16(device.stream, rounded, (int64_t) gradient.size(), gradient_format, grad_amax));
         run.grads_emulated_fp8 = backward(rounded, nullptr);
-        const SpcSlotEncoderFp8Gradient fp8_gradient{.format = gradient_format, .amax_bits = grad_amax};
+        const SpcSlotEncoderFp8Gradient fp8_gradient{.format = gradient_format, .amax_bits = grad_amax, .block_scaling = 0};
         run.grads_native_fp8 = backward(grad_pooled, &fp8_gradient);
+        run.grads_native_fp8_first = backward(grad_pooled, &fp8_gradient, SPC_ENCODER_KERNELS_FIRST);
     }
     return run;
 }
@@ -551,6 +619,367 @@ TEST_CASE(the_native_encoder_backward_gives_the_emulations_gradients_bit_for_bit
                 size_t nonzero = 0;
                 for (float value : run.grads_native_fp8) nonzero += value != 0.0f;
                 CHECK(nonzero * 2 >= run.grads_native_fp8.size());
+            }
+        }
+    }
+}
+
+// The second native forward kernel (slot_encoder_native_forward.cu: width 256, RMSNorm, native FP8 with codes or nothing
+// stored) against the first (SpcSlotEncoderWeights::kernel = SPC_ENCODER_KERNELS_FIRST): the same operations in the
+// same order, so the pooled values (with and without stored activations), the arg-max slots, the stored codes, the
+// ReLU mask and the largest pooled magnitude are the same bits. Slot counts from 1 up, batch rows that are not a
+// multiple of the kernel's 16 (and blocks whose groups get different numbers of work items, or none), a fifth of the
+// batch rows without valid slots.
+TEST_CASE(the_second_native_encoder_forward_kernel_gives_the_first_kernels_results_bit_for_bit) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    uint32_t seed = 130;
+    for (int slots : {1, 6, 20, 35}) {
+        for (int rows : {150, 1000}) {
+            const EncoderProblem problem = make_encoder_problem(256, slots, rows, true, ++seed, 10);
+            const EncoderRun run = run_encoder(device, problem, 2, true, true);
+            CHECK_ARRAY_EQ(run.pooled, run.pooled_first);
+            CHECK_ARRAY_EQ(run.pooled_without_store, run.pooled_without_store_first);
+            CHECK_ARRAY_EQ(run.argmax, run.argmax_first);
+            CHECK_ARRAY_EQ(run.normed_codes, run.normed_codes_first);
+            CHECK_ARRAY_EQ(run.mask, run.mask_first);
+            CHECK_EQ(run.pooled_amax, run.pooled_amax_first);
+            size_t nonzero = 0;
+            for (uint16_t value : run.pooled) nonzero += (value & 0x7FFFu) != 0u;
+            // the comparison compares something (with one slot 60 % of the batch rows have none valid)
+            CHECK(nonzero * 8 >= run.pooled.size());
+        }
+    }
+}
+
+// Sets every batch row's valid-slot count, and the observation column that holds it.
+void set_valid_counts(EncoderProblem &problem, const std::vector<int> &counts) {
+    const int row_stride = problem.slot_count * problem.feature_count + 1;
+    for (int row = 0; row < problem.row_count; ++row) {
+        problem.valid_counts[row] = counts[row];
+        problem.observations[(size_t) row * row_stride + row_stride - 1] = f32_to_f16_bits((float) counts[row]);
+    }
+}
+
+// The second native backward kernel (slot_encoder_native_backward.cu: width 256, RMSNorm, 16 slots or more) against the
+// first (SpcSlotEncoderWeights::kernel = SPC_ENCODER_KERNELS_FIRST) on the same forward pass. Their per-value
+// steps are the same; they sum the weight gradients in other orders.
+//   (1) A single batch row with valid slots, whose rows lie within 8 rows of one tile: every gradient sum then has
+//       the same terms in an arrangement where the order cannot change the result, so both kernels give the same
+//       bits. This checks the routing of the pooled gradient, the products, the norm and the first layer's gradient
+//       value by value.
+//   (2) Dense problems: the weight gradients agree to float32 rounding (the ones rounded to bf16 within one bf16
+//       step, nearly all of them equal), and the second layer's, which the shared W2 kernel computes, is the same.
+TEST_CASE(the_second_native_encoder_backward_kernel_agrees_with_the_first) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    uint32_t seed = 110;
+    const int width = 256, features = 10;
+    const size_t w1_count = (size_t) width * features, w2_count = (size_t) width * width;
+    // the parts of EncoderRun::grads
+    struct Part {
+        const char *name;
+        size_t begin, count;
+        bool bf16;  // rounded to bf16 by the reduction
+    };
+    const Part parts[] = {
+        {"w1", 0, w1_count, true},
+        {"b1", w1_count, (size_t) width, true},
+        {"gamma", w1_count + width, (size_t) width, false},
+        {"b2", w1_count + 3 * (size_t) width + w2_count, (size_t) width, true},
+    };
+    const size_t w2_begin = w1_count + 3 * (size_t) width;
+    for (int slots : {16, 20, 35}) {
+        for (int pick : {0, 1}) {
+            // (1) five valid slots of one batch row, at most 3 rows into a tile of 32: the first batch row, or one
+            // further on whose tile has an odd index
+            EncoderProblem problem = make_encoder_problem(width, slots, 200, true, ++seed, features);
+            int batch_row = 0;
+            if (pick == 1) {
+                batch_row = 100;
+                while ((batch_row * slots) % 32 > 3 || (batch_row * slots / 32) % 2 == 0) ++batch_row;
+            }
+            std::vector<int> counts(problem.row_count, 0);
+            counts[batch_row] = 5;
+            set_valid_counts(problem, counts);
+            for (int format : {SPC_FP8_E5M2, SPC_FP8_E4M3}) {
+                const EncoderRun run = run_encoder(device, problem, 2, true, true, format);
+                CHECK_ARRAY_EQ(run.grads_native_fp8, run.grads_native_fp8_first);
+                size_t nonzero_b1 = 0;
+                for (size_t index = 0; index < (size_t) width; ++index) nonzero_b1 += run.grads_native_fp8[w1_count + index] != 0.0f;
+                CHECK(nonzero_b1 * 10 >= (size_t) width * 9);  // the comparison compares something
+            }
+        }
+        for (int rows : {150, 1000}) {
+            // (2) the problem's random valid counts (a fifth of the batch rows without any)
+            const EncoderProblem problem = make_encoder_problem(width, slots, rows, true, ++seed, features);
+            for (int format : {SPC_FP8_E5M2, SPC_FP8_E4M3}) {
+                const EncoderRun run = run_encoder(device, problem, 2, true, true, format);
+                const std::vector<float> &second = run.grads_native_fp8, &first = run.grads_native_fp8_first;
+                CHECK(std::equal(second.begin() + (std::ptrdiff_t) w2_begin,
+                                 second.begin() + (std::ptrdiff_t) (w2_begin + w2_count), first.begin() + (std::ptrdiff_t) w2_begin));
+                for (const Part &part : parts) {
+                    const std::vector<float> a(second.begin() + (std::ptrdiff_t) part.begin,
+                                               second.begin() + (std::ptrdiff_t) (part.begin + part.count));
+                    const std::vector<float> b(first.begin() + (std::ptrdiff_t) part.begin,
+                                               first.begin() + (std::ptrdiff_t) (part.begin + part.count));
+                    double largest = 0.0;
+                    size_t equal = 0;
+                    for (size_t index = 0; index < b.size(); ++index) {
+                        largest = std::max(largest, (double) std::fabs(b[index]));
+                        equal += a[index] == b[index];
+                    }
+                    CHECK(largest > 0.0);
+                    // float32 sums of a few thousand terms in two orders: far below 1e-4 of the largest sum; a bf16
+                    // rounding may then go the other way (one step, 2^-8 of the value)
+                    CHECK_ARRAY_NEAR(a, b, (test::Tolerance{.abs = 1e-4 * largest, .rel = part.bf16 ? 1.0 / 128.0 : 1e-5}));
+                    if (part.bf16) CHECK(equal * 100 >= b.size() * 95);
+                    test::note(std::format("{} slots, {} rows, {}: {} equal in {:.2f} % of the values", slots, rows,
+                                           format == SPC_FP8_E5M2 ? "e5m2" : "e4m3", part.name,
+                                           100.0 * (double) equal / (double) b.size()));
+                }
+            }
+        }
+    }
+}
+
+// ---- per-block scaling (fp8_normed 3)
+
+// A host value of codes by rows or columns with their scale bytes.
+float block_value(uint8_t code, uint8_t scale_byte) {
+    return std::ldexp(reference::fp8_code_value(code, SPC_FP8_E4M3), (int) scale_byte - 127);
+}
+
+struct MxEncoderRun {
+    std::vector<uint16_t> pooled;          // bf16 [rows][D]
+    std::vector<uint8_t> argmax;           // [rows][D]
+    std::vector<float> normed;             // the stored codes' values [rows][slots][D]
+    std::vector<uint8_t> normed_scales;    // [rows * slots][stride]
+    std::vector<float> w2_rows;            // W2 [out][in] by rows (blocks of inputs): what the forward multiplies
+    std::vector<float> grads_block, grads_bf16;  // the backward passes (EncoderRun::grads' order), see run_encoder_mx
+};
+
+// The encoder with per-block scaling: W2 quantized both ways as policy_refresh_weights does, the forward pass with
+// stored codes and block scales, then two backward passes for the gradient rounded by rows (spc_mx_round_bf16_rows):
+// grads_block with the block-scaled kernels, grads_bf16 with the bf16 kernels on the same block values (W2 = its
+// values by columns, normed = the stored codes' values as bf16).
+MxEncoderRun run_encoder_mx(gpu::Device &device, const EncoderProblem &problem, int gradient_format) {
+    const int width = problem.width, rows = problem.row_count, slots = problem.slot_count;
+    const gpu::SlotEncoderHostLayout layout = gpu::slot_encoder_host_layout(
+        width, problem.feature_count, problem.w1.data(), problem.b1.data(), problem.w2.data(), problem.b2.data());
+    const auto upload = [&]<class Element>(const std::vector<Element> &host, const char *name) {
+        Element *pointer = gpu::device_alloc<Element>(device, host.size(), name);
+        gpu::device_upload(device, pointer, host);
+        return pointer;
+    };
+    const int stride = spc_mx_scale_stride(width);
+    const size_t weight_count = (size_t) width * width;
+    uint16_t *w2 = upload(layout.w2, "w2");
+    uint8_t *row_codes = gpu::device_alloc<uint8_t>(device, weight_count, "w2_row_codes");
+    uint8_t *column_codes = gpu::device_alloc<uint8_t>(device, weight_count, "w2_column_codes");
+    uint8_t *w2_mx_scales = gpu::device_alloc<uint8_t>(device, (size_t) width * stride, "w2_mx_scales");
+    uint8_t *w2t_mx_scales = gpu::device_alloc<uint8_t>(device, (size_t) width * stride, "w2t_mx_scales");
+    uint8_t *w2_fp8_chunked = gpu::device_alloc<uint8_t>(device, weight_count, "w2_fp8_chunked");
+    uint8_t *column_chunked = gpu::device_alloc<uint8_t>(device, weight_count, "w2_column_chunked");
+    uint8_t *w2t_fp8_chunked = gpu::device_alloc<uint8_t>(device, weight_count, "w2t_fp8_chunked");
+    SPC_CUDA(spc_mx_quantize_bf16(device.stream, w2, width, width, width, SPC_FP8_E4M3, row_codes, w2_mx_scales,
+                                  column_codes, w2t_mx_scales));
+    SPC_CUDA(spc_fp8_chunk_codes(device.stream, row_codes, width, w2_fp8_chunked));
+    SPC_CUDA(spc_fp8_chunk_codes(device.stream, column_codes, width, column_chunked));
+    SPC_CUDA(spc_fp8_transpose_chunked_codes(device.stream, column_chunked, width, w2t_fp8_chunked));
+    MxEncoderRun run;
+    // W2's values both ways (the column scales are by input: [in][stride], block = out / 32)
+    const std::vector<uint8_t> host_rows = gpu::device_download(device, row_codes, weight_count);
+    const std::vector<uint8_t> host_columns = gpu::device_download(device, column_codes, weight_count);
+    const std::vector<uint8_t> row_scales = gpu::device_download(device, w2_mx_scales, (size_t) width * stride);
+    const std::vector<uint8_t> column_scales = gpu::device_download(device, w2t_mx_scales, (size_t) width * stride);
+    run.w2_rows.resize(weight_count);
+    std::vector<uint16_t> w2_columns_bf16(weight_count);
+    for (int o = 0; o < width; ++o)
+        for (int i = 0; i < width; ++i) {
+            const size_t index = (size_t) o * width + i;
+            run.w2_rows[index] = block_value(host_rows[index], row_scales[(size_t) o * stride + i / 32]);
+            w2_columns_bf16[index] = f32_to_bf16_bits(block_value(host_columns[index], column_scales[(size_t) i * stride + o / 32]));
+        }
+    SpcSlotEncoderWeights weights{
+        .width = width,
+        .feature_pad = layout.feature_pad,
+        .norm = problem.rms_norm ? SPC_ENCODER_NORM_RMS : SPC_ENCODER_NORM_LAYER,
+        .relu_pooled = 1,
+        .w1_padded = upload(layout.w1_padded, "w1_padded"),
+        .b1 = upload(layout.b1, "b1"),
+        .gamma = upload(problem.gamma, "gamma"),
+        .beta = problem.rms_norm ? nullptr : upload(problem.beta, "beta"),
+        .w2 = upload(w2_columns_bf16, "w2_columns"),  // the bf16 backward multiplies W2's values by columns
+        .w2_chunked = upload(layout.w2_chunked, "w2_chunked"),
+        .b2 = upload(layout.b2, "b2"),
+        .fp8_normed = 3,
+        .w2_fp8_chunked = w2_fp8_chunked,
+        .w2_fp8_shift = nullptr,
+        .w2t_fp8_chunked = w2t_fp8_chunked,
+        .normed_codes = 2,
+        .w2_mx_scales = w2_mx_scales,
+        .w2t_mx_scales = w2t_mx_scales,
+        .kernel = SPC_ENCODER_KERNELS_FASTEST,
+    };
+    const int row_stride = slots * problem.feature_count + 1;
+    const SpcObsBlock obs{
+        .rows = upload(problem.observations, "observations"),
+        .rows_f32 = nullptr,
+        .row_index = nullptr,
+        .row_stride = row_stride,
+        .column_offset = 0,
+        .slot_count = slots,
+        .raw_feature_count = problem.feature_count,
+        .feature_count = problem.feature_count,
+        .one_hot_type_count = 0,
+        .one_hot_state_count = 0,
+        .count_column = row_stride - 1,
+    };
+    uint16_t *x_by_block = gpu::device_alloc<uint16_t>(
+        device, (size_t) spc_slot_input_block_rows(rows) * slots * layout.feature_pad, "x_by_block");
+    int32_t *counts = gpu::device_alloc<int32_t>(device, rows, "counts");
+    SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, rows, layout.feature_pad, x_by_block, counts));
+    const SpcSlotInput input{
+        .x_by_block = x_by_block,
+        .counts = counts,
+        .slot_count = slots,
+        .feature_count = problem.feature_count,
+        .feature_pad = layout.feature_pad,
+    };
+    const size_t normed_count = (size_t) rows * slots * width;
+    uint16_t *pooled = gpu::device_alloc<uint16_t>(device, (size_t) rows * width, "pooled");
+    uint16_t *pooled_without_store = gpu::device_alloc<uint16_t>(device, (size_t) rows * width, "pooled_without_store");
+    uint8_t *normed = gpu::device_alloc<uint8_t>(device, normed_count + (size_t) rows * slots * stride, "normed");
+    uint8_t *argmax = gpu::device_alloc<uint8_t>(device, (size_t) rows * width, "argmax");
+    SPC_CUDA(spc_slot_encoder_forward(device.stream, &weights, &input, rows, pooled, width, normed, argmax));
+    SPC_CUDA(spc_slot_encoder_forward(device.stream, &weights, &input, rows, pooled_without_store, width, nullptr, nullptr));
+    run.pooled = gpu::device_download(device, pooled, (size_t) rows * width);
+    CHECK(gpu::device_download(device, pooled_without_store, (size_t) rows * width) == run.pooled);
+    run.argmax = gpu::device_download(device, argmax, (size_t) rows * width);
+    const std::vector<uint8_t> stored = gpu::device_download(device, normed, normed_count + (size_t) rows * slots * stride);
+    run.normed_scales.assign(stored.begin() + (ptrdiff_t) normed_count, stored.end());
+    run.normed.resize(normed_count);
+    std::vector<uint16_t> normed_bf16(normed_count);
+    for (size_t index = 0; index < normed_count; ++index) {
+        const size_t row = index / width;
+        run.normed[index] = block_value(stored[index], run.normed_scales[row * stride + (index % width) / 32]);
+        normed_bf16[index] = f32_to_bf16_bits(run.normed[index]);
+    }
+
+    // the backward passes: the gradient rounded by rows, then the block-scaled kernels and the bf16 ones
+    const SpcSlotEncoderScratchSizes sizes = spc_slot_encoder_backward_scratch_sizes(rows, slots, device.sm_count);
+    const SpcSlotEncoderScratch scratch{
+        .w1_partial = gpu::device_alloc<float>(device, (size_t) sizes.block_capacity * width * layout.feature_pad, "w1_partial"),
+        .vec_partial = gpu::device_alloc<float>(device, (size_t) 4 * sizes.block_capacity * width, "vec_partial"),
+        .w2_partial = gpu::device_alloc<float>(device, (size_t) sizes.w2_block_capacity * width * width, "w2_partial"),
+        .block_capacity = sizes.block_capacity,
+        .w2_block_capacity = sizes.w2_block_capacity,
+    };
+    const size_t w1_count = (size_t) width * problem.feature_count;
+    const size_t grad_count = w1_count + 4 * (size_t) width + weight_count;
+    float *grads = gpu::device_alloc<float>(device, grad_count, "grads");
+    const SpcSlotEncoderGrads grad_buffers{
+        .w1 = grads,
+        .b1 = grads + w1_count,
+        .gamma = grads + w1_count + width,
+        .beta = grads + w1_count + 2 * width,
+        .w2 = grads + w1_count + 3 * width,
+        .b2 = grads + w1_count + 3 * width + weight_count,
+    };
+    uint16_t *gradient = upload(encoder_gradient(problem), "grad_pooled");
+    SPC_CUDA(spc_mx_round_bf16_rows(device.stream, gradient, rows, width, width, gradient_format));
+    const auto backward = [&](const SpcSlotEncoderWeights &with, const SpcSlotEncoderFp8Gradient *fp8_gradient,
+                              const void *stored_normed) {
+        gpu::device_upload(device, grads, std::vector<float>(grad_count, 0.0f));
+        SPC_CUDA(spc_slot_encoder_backward(device.stream, &with, &input, rows, gradient, width, fp8_gradient, stored_normed,
+                                           argmax, &scratch, device.sm_count, &grad_buffers));
+        return gpu::device_download(device, grads, grad_count);
+    };
+    const SpcSlotEncoderFp8Gradient block_gradient{.format = gradient_format, .amax_bits = nullptr, .block_scaling = 1};
+    run.grads_block = backward(weights, &block_gradient, normed);
+    SpcSlotEncoderWeights plain = weights;
+    plain.fp8_normed = 0;
+    plain.normed_codes = 0;
+    run.grads_bf16 = backward(plain, nullptr, upload(normed_bf16, "normed_bf16"));
+    return run;
+}
+
+// Per-block scaling in the encoder (fp8_normed 3, normed_codes 2, SpcSlotEncoderFp8Gradient::block_scaling):
+//   - every stored block is the rule applied to the block: its largest code sits in the format's top binade (the
+//     block scale is the smallest that holds the block's float32 values), and the pooled outputs are relu(max over
+//     the slots of the stored values times W2's values by rows), a host sum, within the float32 sums' error;
+//   - the block-scaled backward pass gives what the bf16 kernels give on the same block values: the second layer's
+//     weight gradient bit for bit (the W2 kernel decodes the same numbers), the others up to the order of GEMM3's
+//     float32 sums.
+TEST_CASE(the_block_scaled_encoder_multiplies_its_block_values) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    uint32_t seed = 110;
+    struct Shape {
+        int width, feature_count;
+    };
+    for (Shape shape : {Shape{64, 10}, Shape{128, 20}, Shape{256, 10}}) {
+        for (bool rms_norm : {false, true}) {
+            const EncoderProblem problem = make_encoder_problem(shape.width, 6, 150, rms_norm, ++seed, shape.feature_count);
+            for (int format : {SPC_FP8_E5M2, SPC_FP8_E4M3}) {
+                const MxEncoderRun run = run_encoder_mx(device, problem, format);
+                const int width = problem.width, stride = spc_mx_scale_stride(width);
+                // a block's largest value is in [448, 896) * 2^-9 * 2^shift... i.e. its largest code has the format's top
+                // exponent or the block saturates: the scale is the smallest that holds the block
+                size_t blocks = 0, too_coarse = 0;
+                for (size_t row = 0; row < run.normed.size() / width; ++row) {
+                    for (int block = 0; block < width / 32; ++block) {
+                        float largest = 0.0f;
+                        for (int index = 0; index < 32; ++index) largest = std::max(largest, run.normed[row * width + block * 32 + index]);
+                        if (largest == 0.0f) continue;
+                        ++blocks;
+                        const int shift = (int) run.normed_scales[row * stride + block] - 127;
+                        too_coarse += largest < std::ldexp(224.0f, shift);  // half of 448: a smaller scale would hold it
+                    }
+                }
+                CHECK(blocks > 0);
+                CHECK_EQ(too_coarse, size_t{0});
+                // the pooled outputs: the second layer on exactly the stored values and W2's row values
+                std::vector<float> expected((size_t) problem.row_count * width, 0.0f);
+                for (int r = 0; r < problem.row_count; ++r) {
+                    for (int o = 0; o < width; ++o) {
+                        float best = -std::numeric_limits<float>::infinity();
+                        for (int s = 0; s < problem.valid_counts[r]; ++s) {
+                            double sum = 0.0;
+                            for (int i = 0; i < width; ++i) {
+                                sum += (double) run.normed[((size_t) r * problem.slot_count + s) * width + i] *
+                                       run.w2_rows[(size_t) o * width + i];
+                            }
+                            best = std::max(best, round_to_bf16((float) sum + round_to_bf16(problem.b2[o])));
+                        }
+                        expected[(size_t) r * width + o] = problem.valid_counts[r] > 0 ? std::max(best, 0.0f) : 0.0f;
+                    }
+                }
+                std::vector<float> actual(run.pooled.size());
+                for (size_t index = 0; index < actual.size(); ++index) actual[index] = bf16_bits_to_f32(run.pooled[index]);
+                CHECK_ARRAY_NEAR(actual, expected, (test::Tolerance{.abs = 1e-4, .rel = 1.0 / 64.0}));
+                // the backward pass against the bf16 kernels on the same values
+                const size_t w2_first = (size_t) width * problem.feature_count + 4 * (size_t) width;
+                const size_t w2_count = (size_t) width * width;
+                size_t w2_equal = 0, equal = 0;
+                double dot = 0.0, norm_block = 0.0, norm_bf16 = 0.0;
+                for (size_t index = 0; index < run.grads_block.size(); ++index) {
+                    const bool same = std::bit_cast<uint32_t>(run.grads_block[index]) == std::bit_cast<uint32_t>(run.grads_bf16[index]);
+                    equal += same;
+                    if (index >= w2_first && index < w2_first + w2_count) w2_equal += same;
+                    dot += (double) run.grads_block[index] * run.grads_bf16[index];
+                    norm_block += (double) run.grads_block[index] * run.grads_block[index];
+                    norm_bf16 += (double) run.grads_bf16[index] * run.grads_bf16[index];
+                }
+                const double cosine = dot / std::sqrt(norm_block * norm_bf16);
+                test::note(std::format("width {}, {}, {}: {} blocks; gradients equal to the bf16 kernels' {:.2f} % "
+                                       "(second layer's weights {} of {}), cosine {:.9f}",
+                                       width, rms_norm ? "RMSNorm" : "LayerNorm", format_name(format), blocks,
+                                       100.0 * (double) equal / (double) run.grads_block.size(), w2_equal, w2_count, cosine));
+                CHECK_EQ(w2_equal, w2_count);
+                CHECK(cosine >= 0.99999);
+                CHECK(equal * 10 >= run.grads_block.size() * 8);
             }
         }
     }

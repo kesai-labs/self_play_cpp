@@ -6,16 +6,15 @@
 
 Not in the reference, where this agent ran ShadowEgo in its own process: like the Leaderboard 1.0 agent it reads CARLA
 and talks lb1_protocol to a policy server per route (lb1/policy_server_link.py), this repository's C++
-spc_cosim_server (COSIM_SERVER_BINARY; --agent-config is then the run's final_model.safetensors) or the reference's
-lb1/policy_server.py in the OpenGigaFlow venv (COSIM_SERVER_PYTHON; --agent-config its final_model.pt). It imports
-nothing from opengigaflow: the CARLA readouts it sends are the ones carla_bridge.py had (driving_waypoint_samples,
+spc_cosim_server (COSIM_SERVER_BINARY; --agent-config is the run's final_model.safetensors). It imports nothing from
+opengigaflow: the CARLA readouts it sends are the ones the reference's carla_bridge.py had (driving_waypoint_samples,
 light_geometry_from_carla, stop_sign_geometry_from_carla, kept here verbatim), and with COSIM_TELEMETRY it computes the
 telemetry's carla_* flags with CaRL's criteria and sends them along ("carla_flags").
 
-Environment variables (the server reads the shadow env's COSIM_* listed in shadow_ego.py / src/cosim):
+Environment variables (the server reads the shadow env's COSIM_* listed in src/cosim/README.md):
   SCENARIO_RUNNER_ROOT         required: the scenario_runner checkout (route scenarios silently fail without it)
   CARL_WORK_DIR                required with COSIM_TELEMETRY: the CaRL/CARLA checkout, for its reward.criteria
-  COSIM_SERVER_BINARY, COSIM_SERVER_PYTHON, COSIM_RECORD_DIR   the server (lb1/policy_server_link.py)
+  COSIM_SERVER_BINARY, COSIM_RECORD_DIR   the server (lb1/policy_server_link.py)
   COSIM_DEBUG_CARLA_VIEW=/dir  CARLA chase-camera mp4 per route
 """
 

@@ -28,6 +28,7 @@ enum class EncoderNormKind { layer_norm, rms_norm };
 enum class Fp8EmulationKind { disabled, forward, all };
 enum class Fp8GradientFormat { e5m2, e4m3 };
 enum class Fp8KernelsKind { emulated, native };
+enum class Fp8ScalingKind { tensor, block };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -192,6 +193,12 @@ struct ExtensionConfig {
     //             trunk's three products); the rest stays emulated. Needs fp8_emulation forward or all. MFU counts
     //             the native products against the FP8 peak.
     Fp8KernelsKind fp8_kernels = Fp8KernelsKind::emulated;
+    // The scales of the FP8 operands (gpu/gpu_api.h, "Per-block scaling"):
+    //   tensor  one power-of-two scale per tensor: the emulation's rule (and, with native kernels, its numbers)
+    //   block   one power-of-two scale per block of 32 values along the dimension a product sums over (MXFP8), applied
+    //           by the FP8 tensor cores. Other numbers than the emulation's: an ablation of its own (PLAN.md,
+    //           2026-11-23). Needs fp8_kernels=native and fp8_emulation=all.
+    Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the

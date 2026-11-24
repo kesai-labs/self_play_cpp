@@ -251,6 +251,13 @@ int main(int argc, char **argv) {
                      head_on_tensor_cores ? "" : " with the float32 head", 1e3 * inference_seconds,
                      inference_rows / inference_seconds, inference_flops / inference_seconds / 1e12,
                      100.0 * inference_model_flops / inference_seconds / peak);
+        // its stages (the waits between them cost more here than in the update: the passes are short)
+        gpu::StageProfile inference_profile;
+        device.stage_profile = &inference_profile;
+        for (int repeat = 0; repeat < inference_repeats; ++repeat) run_inference();
+        gpu::device_stage_end(device);
+        device.stage_profile = nullptr;
+        print_profile(inference_profile, inference_repeats, inference_flops, inference_model_flops, peak);
     }
     gpu::device_close(device);
     return 0;

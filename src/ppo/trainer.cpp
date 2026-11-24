@@ -678,8 +678,14 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             if (trainer.policy.fp8.native) {
                 std::println("native FP8 on the FP8 tensor cores: the encoders' second-layer product of the forward pass{}; "
                              "the other products are emulated",
-                             fp8_native_trunk(trainer.policy.fp8) ? " and the trunk's three products" : "");
+                             fp8_native_trunk(trainer.policy.fp8)
+                                 ? ", their second-layer input gradient and the trunk's three products"
+                                 : "");
             }
+            std::println("FP8 scales: {}", trainer.policy.fp8.block_scaling
+                                               ? "one per block of 32 values along the summed dimension (MXFP8; other "
+                                                 "numbers than the emulation's)"
+                                               : "one per tensor");
         }
         std::println("rollout: {} workers x {} agents x {} steps = {} transitions per epoch and rank, env batches of {}"
                      " workers; minibatch {} x {} accumulated, update chunks of {} rows",
