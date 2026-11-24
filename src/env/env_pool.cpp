@@ -349,6 +349,11 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
         if (!pool_config.cache_domain_shares_override.empty()) {
             pool->worker_shares = pool_config.cache_domain_shares_override;
         }
+        if (pool_config.dedicated_maps) {
+            pool->worker_shares = dedicated_map_shares(pool->worker_shares, pool_config.worker_count,
+                                                       env_config.num_maps, pool_config.map_shard_index,
+                                                       pool_config.map_shard_count);
+        }
         if (env_config.preload_map_cache) {
             preload_map_cache(env_config, pool->map_files);  // drive.py preload_shared_resources, before the workers
             pool->map_cache_preloaded = true;

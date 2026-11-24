@@ -1,0 +1,4 @@
+city us-pa-pittsburgh-hazelwood origin 0x1.1f3c04cf993a9p+19 0x1.112640b0066d7p+22
+scenario 136a2f54e24f5895 waiting_for_pedestrian_to_cross 149
+scenario 16404eadaeba596b near_trafficcone_on_driveable 150
+scenario bf609c981fb35835 starting_straight_traffic_light_intersection_traversal 149

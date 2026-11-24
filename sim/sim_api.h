@@ -320,13 +320,17 @@ void sim_vec_env_destroy(SimVecEnv *vec);
 /* ---- Co-simulation (env_binding.h's co-sim functions and drive.py's co-sim methods; src/cosim uses them) ---- */
 
 /* The co-simulation keys of drive.py's constructor. They are not YAML keys (SimEnvConfig holds only those): every
- * other caller creates environments with drive.py's defaults, 0 and 0. */
+ * other caller creates environments with drive.py's defaults, 0, 0 and 1.0. */
 typedef struct SimCosimSettings {
     int partner_slots;  /* cosim_partner_slots: static agent slots another simulator moves (gigaflow only, >= 0) */
     int eval_semantics; /* cosim_eval_semantics: the eval-only obs/action tweaks without eval batching (0 or 1) */
+    /* conditioning_accel_scale: the eval C_acc, every agent's C_acc coefficient when reward_randomization is off
+     * (it scales the positive acceleration cap ACCEL_LONG_LIMIT[1] and is observed); 1.0 = training and the CARLA
+     * co-sim, 0.9216 = nuPlan's planner; within the trained C_acc range (REWARD_BOUNDS) */
+    double conditioning_accel_scale;
 } SimCosimSettings;
-/* sim_vec_env_create with co-sim settings (checked like drive.py:282-294). The simulator allocates the partner
- * slots when it creates a sub-environment (init -> set_active_agents), so they cannot be set afterwards. */
+/* sim_vec_env_create with co-sim settings (checked like drive.py:189-194 and 282-294). The simulator allocates the
+ * partner slots when it creates a sub-environment (init -> set_active_agents), so they cannot be set afterwards. */
 SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSettings *cosim,
                                     const char *const *map_paths, int env_count, const int *agent_offsets,
                                     const int *map_ids, const uint64_t *env_seeds, SimAgentBuffers buffers, char *error,
@@ -395,6 +399,8 @@ typedef struct SimCosimConstants {
     double accel_long_norm;               /* ACCEL_LONG_NORM = fabsf(ACCEL_LONG_LIMIT[0]): obs[4] * it = m/s^2 */
     double steering_limit;                /* STEERING_LIMIT: obs[3] * it = the steering angle (rad) */
     double agent_stopped_speed_threshold; /* AGENT_STOPPED_SPEED_THRESHOLD (m/s) */
+    double accel_long_max;                /* ACCEL_LONG_MAX = ACCEL_LONG_LIMIT[1]: the positive acceleration cap at C_acc 1 */
+    double max_backward_speed;            /* MAX_BACKWARD_SPEED (m/s, negative): the reversing speed floor */
 } SimCosimConstants;
 void sim_cosim_constants(SimCosimConstants *constants);
 

@@ -230,6 +230,16 @@ struct RuntimeConfig {
     // With pinned workers: false = one hardware thread per worker, as the reference pins its worker processes;
     // true = a worker may run on any hardware thread of its L3 cache domain.
     bool workers_float_in_cache_domain = false;
+    // Not in the reference (default on since 2026-11-24: +34 % simulator throughput on the dev PC). Every env worker
+    // simulates one map instead of drawing its sub-environments' maps from all maps (or its cache domain's share of
+    // them). Each rank takes an equal slice of the maps (rank r of R: the slice r / R in the maps' spread order), and
+    // its workers get the slice's maps in contiguous blocks along their L3 cache domains, so a domain works on few
+    // maps and their data stays in its cache. Every map gets the same number of workers (to one), so the same number
+    // of agents; a sub-environment's size stays random. With fewer workers than maps in a slice, every worker gets a
+    // block of floor or ceil of maps / workers maps instead and every map one worker (the agents of a map in a smaller
+    // block then outnumber those of a map in a larger one by that ratio). Changes which maps a rank trains on: the
+    // reference draws every sub-environment's map from all maps. Needs at least as many maps as ranks.
+    bool dedicated_maps = true;
     // The simulator computes observations with the reference's own functions instead of the exact AVX-512 versions
     // of their scans (sim/fast_observations.h). Both give the same values bit for bit; true is slower and exists
     // to measure the difference and to rule the fast versions out when chasing a problem.

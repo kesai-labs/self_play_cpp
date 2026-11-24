@@ -1,9 +1,10 @@
 """Fails unless the reference's packages are imported from the given checkout.
 
-    <python> scripts/check_import_origin.py <checkout root>      (with the PYTHONPATH of the run that follows)
+    <python> scripts/check_import_origin.py <checkout root> [<module> ...]   (with the PYTHONPATH of the run that follows)
 
-Imports opengigaflow, its compiled simulator binding and data_utils, then checks where every loaded module of these
-packages comes from. The environments the evaluations run in belong to other checkouts; where one of them is
+Imports the modules (default: opengigaflow, its compiled simulator binding and data_utils; the nuPlan launcher names
+its planner, whose process needs no binding any more), then checks where every loaded module of these packages comes
+from. The environments the evaluations run in belong to other checkouts; where one of them is
 installed there in editable mode, its import hook serves every module this checkout lacks (a missing package, or a
 binding that was never built for this interpreter) from that other checkout, without an error.
 
@@ -11,10 +12,13 @@ Run by every launcher under the interpreter that then runs the policy (scripts/s
 valid for the oldest of them (Python 3.9, the nuPlan environment). Not in the reference.
 """
 
+import importlib
 import os
 import sys
 
 REFERENCE_PACKAGES = ("opengigaflow", "data_utils")
+DEFAULT_MODULES = ("data_utils.mirror_map_bin", "opengigaflow", "opengigaflow.ocean.drive.binding")
+BINDING_MODULE = "opengigaflow.ocean.drive.binding"
 
 
 def is_inside(root, path):
@@ -38,18 +42,19 @@ def foreign_locations(root, modules):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: check_import_origin.py <checkout root>")
+    if len(sys.argv) < 2:
+        sys.exit("usage: check_import_origin.py <checkout root> [<module> ...]")
     root = os.path.realpath(sys.argv[1])
-    import data_utils.mirror_map_bin  # noqa: F401
-    import opengigaflow  # noqa: F401
-    from opengigaflow.ocean.drive import binding
+    for module_name in sys.argv[2:] or DEFAULT_MODULES:
+        importlib.import_module(module_name)
 
     checked_count, foreign = foreign_locations(root, sys.modules)
     if foreign:
         sys.exit("ERROR: imported from outside %s:\n  %s" % (root, "\n  ".join(foreign)))
-    print("imports: %d modules of %s, all from %s (binding: %s)"
-          % (checked_count, " and ".join(REFERENCE_PACKAGES), root, os.path.basename(binding.__file__)))
+    binding = sys.modules.get(BINDING_MODULE)
+    print("imports: %d modules of %s, all from %s (%s)"
+          % (checked_count, " and ".join(REFERENCE_PACKAGES), root,
+             "binding: " + os.path.basename(binding.__file__) if binding is not None else "no simulator binding"))
 
 
 if __name__ == "__main__":

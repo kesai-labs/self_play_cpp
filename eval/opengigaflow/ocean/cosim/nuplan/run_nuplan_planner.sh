@@ -2,9 +2,15 @@
 # Run opengigaflow/ocean/cosim/nuplan/planner.py under nuPlan's unmodified closed-loop run_simulation.py for both
 # agent-reactivity challenges (nonreactive log replay + reactive IDM).
 #
-# Usage: CKPT=/path/to/final_model.pt srun --jobid=<job> --overlap bash run_nuplan_planner.sh
+# Usage: CKPT=/path/to/final_model.safetensors NUPLAN_SERVER_BINARY=<spc_nuplan_server> srun --jobid=<job> --overlap \
+#            bash run_nuplan_planner.sh
 #
-#   CKPT                   OpenGigaFlow checkpoint .pt (required)
+#   CKPT                   the run's model file, final_model.safetensors (required; not in the reference, which took
+#                          an OpenGigaFlow checkpoint .pt: the planner's work runs in this repository's spc_nuplan_server)
+#   NUPLAN_SERVER_BINARY   spc_nuplan_server (required; scripts/slurm/eval_nuplan.sh builds and sets it)
+#   SPC_COSIM_PAGES        spc_cosim_pages (required unless COSIM_OBS_HTML=0; eval_nuplan.sh builds and sets it): the
+#                          replay pages, once scripts/eval/nuplan_page_data.py has read nuPlan's metric files (the
+#                          reference rendered them with scripts/eval/render_obs_html.py)
 #   SPLIT                  carl_nuplan scenario_filter (default val14_split; filter_pgh = quick Pittsburgh-only check)
 #   CHALLENGES             challenge list (default: closed_loop_{nonreactive,reactive}_agents_opengigaflow)
 #   THREADS_PER_NODE       caps worker.threads_per_node (ray sizes its pool from the node's CPUs; ~12 GB per worker)
@@ -42,7 +48,8 @@ if [ -z "$INSIDE_OPENGIGAFLOW_CONTAINER" ] && [ -f /share/apps/images/slurm-ib-b
 fi
 set -u
 
-: "${CKPT:?set CKPT=/path/to/model_xxx.pt}"
+: "${CKPT:?set CKPT=/path/to/final_model.safetensors}"
+: "${NUPLAN_SERVER_BINARY:?set NUPLAN_SERVER_BINARY to spc_nuplan_server}"
 PY=${PY:-/scratch/yw4142/venvs/pufferdrive/bin/python}
 PD=${PD:-/scratch/yw4142/PufferDrive_cosim}
 export NUPLAN_DATA_ROOT=${NUPLAN_DATA_ROOT:-/scratch/yw4142/datasets/ad/nuplan}
@@ -57,6 +64,7 @@ TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 GROUP=${GROUP:-$NUPLAN_EXP_ROOT/nuplan_leaderboard_${TIMESTAMP}}
 OBS_HTML=${COSIM_OBS_HTML:-failures}
 [ "$OBS_HTML" = "1" ] && OBS_HTML=all
+[ "$OBS_HTML" = "0" ] || : "${SPC_COSIM_PAGES:?set SPC_COSIM_PAGES to spc_cosim_pages, or COSIM_OBS_HTML=0}"
 
 EXTRA_ARGS=()
 [ "$OBS_HTML" != "0" ] && EXTRA_ARGS+=("planner.opengigaflow_planner.obs_html_dir=$GROUP/obs_html" "planner.opengigaflow_planner.obs_html_render=false")
@@ -103,12 +111,15 @@ for CHALLENGE in $CHALLENGES; do
     echo "[run_nuplan_planner] $CHALLENGE exit ${STATUS[$CHALLENGE]}"
 done
 
+render_pages() {  # render_obs_html.py's arguments: its parquet reading in Python, the pages in C++
+    "$PY" "$PD/scripts/eval/nuplan_page_data.py" "$GROUP" && "$SPC_COSIM_PAGES" --nuplan "$GROUP" "$@"
+}
 if [ "$OBS_HTML" = "all" ]; then
-    "$PY" "$PD/scripts/eval/render_obs_html.py" "$GROUP" --max-score 1.01
+    render_pages --max-score 1.01
 elif [ "$OBS_HTML" = "failures" ]; then
-    "$PY" "$PD/scripts/eval/render_obs_html.py" "$GROUP" --max-score "${COSIM_OBS_HTML_MAX_SCORE:-0.9}" --prune
+    render_pages --max-score "${COSIM_OBS_HTML_MAX_SCORE:-0.9}" --prune
 elif [ "$OBS_HTML" = "infractions" ]; then
-    "$PY" "$PD/scripts/eval/render_obs_html.py" "$GROUP" --max-score 0 --prune \
+    render_pages --max-score 0 --prune \
         --metric no_ego_at_fault_collisions --metric drivable_area_compliance \
         --metric driving_direction_compliance --metric ego_is_making_progress
 fi

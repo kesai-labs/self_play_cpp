@@ -15,6 +15,8 @@
 #include <expected>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace spc {
 
@@ -41,5 +43,28 @@ struct CosimEnvSetup {
 // below 1, with the reference's messages.
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
                                                                 const CosimCarlaSettings &settings);
+
+// nuPlan's planner (eval/opengigaflow/ocean/cosim/nuplan/planner.py, the reference's _resolve_arch): the ego's
+// acceleration cap is nuPlan's comfort bound with a margin (nuPlan Savitzky-Golay-smooths the reported acceleration
+// and overshoots a hard cap by about 0.5 %); it becomes the shadow env's C_acc.
+inline constexpr double kNuplanComfortMaxLonAccelMps2 = 2.40;  // ego_lon_acceleration_statistics.yaml max_lon_accel
+inline constexpr double kNuplanComfortAccelMargin = 0.96;      // COMFORT_ACCEL_MARGIN
+inline constexpr double kNuplanEgoAccelCapMps2 = kNuplanComfortAccelMargin * kNuplanComfortMaxLonAccelMps2;
+
+struct CosimNuplanSettings {
+    std::string city_bin;  // the city's map file (map_dir; num_maps 1)
+    double dt = 0.0;       // the scenario's database_interval: one shadow env step per planning iteration
+    int iterations = 0;    // scenario.get_number_of_iterations(): scenario_length = iterations + the margin
+    int num_agents = 64;   // the planner's num_agents: the ego and num_agents - 1 partner slots
+    // the planner's env_overrides (Drive keys as YAML scalars, in its order), applied after the clean-eval profile
+    std::vector<std::pair<std::string, std::string>> env_overrides;
+};
+
+// The shadow env of one nuPlan scenario: the run's settings < CLEAN_EVAL_OVERRIDES < COSIM_EVAL_OVERRIDES < the
+// planner's env_overrides < its structural keys (one map, one policy agent, num_agents - 1 partner slots, external
+// goals that clear only below goal_speed, the scenario's dt and length, no resampling, no termination, collisions,
+// off-road and red lights ignored), with C_acc = kNuplanEgoAccelCapMps2 / ACCEL_LONG_LIMIT[1].
+std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerConfig &run,
+                                                                 const CosimNuplanSettings &settings);
 
 }  // namespace spc

@@ -1,4 +1,4 @@
-// Tests of src/io/file_util: complete writes, directory creation, atomic replacement and cleanup.
+// Tests of src/io/file_util: whole-file reads, complete writes, directory creation, atomic replacement and cleanup.
 #include "io/file_util.hpp"
 #include "tests/harness/test_harness.hpp"
 #include "tests/io/io_test_util.hpp"
@@ -76,4 +76,20 @@ TEST_CASE(errors_are_reported_not_fatal) {
     CHECK(!spc::create_directories(directory + "/plain_file").has_value());
     CHECK(!spc::write_all(-1, "x", 1, "invalid descriptor").has_value());
     CHECK(!spc::errno_message(2).empty());
+}
+
+TEST_CASE(whole_files_are_read_with_every_byte) {
+    std::string directory = io_test::fresh_directory("read_file");
+    std::string bytes = std::string("a\0b\r\n", 5) + std::string(3 << 20, 'y');  // NUL and CR kept, several reads
+    CHECK_EQ(write_atomically(directory + "/data.bin", bytes), "");
+    std::expected<std::string, std::string> read = spc::read_file(directory + "/data.bin");
+    REQUIRE(read.has_value());
+    CHECK(*read == bytes);
+    CHECK_EQ(write_atomically(directory + "/empty", ""), "");
+    CHECK_EQ(spc::read_file(directory + "/empty").value_or("x"), "");
+    // a missing file and a folder: errors naming the path
+    std::expected<std::string, std::string> missing = spc::read_file(directory + "/missing");
+    REQUIRE(!missing.has_value());
+    CHECK(missing.error().starts_with("reading " + directory + "/missing failed: "));
+    CHECK(!spc::read_file(directory).has_value());
 }

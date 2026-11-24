@@ -78,6 +78,51 @@ SimVecEnv *create_vec_env(const SimEnvConfig &config, const std::vector<std::str
     return vec;
 }
 
+// create_vec_env through sim_vec_env_create_cosim.
+SimVecEnv *create_cosim_vec_env(const SimEnvConfig &config, const std::vector<std::string> &maps, uint64_t seed,
+                                const SimCosimSettings &cosim, Buffers &buffers, std::string *error) {
+    std::vector<const char *> map_pointers;
+    for (const std::string &path : maps) map_pointers.push_back(path.c_str());
+    std::vector<int> offsets(static_cast<size_t>(config.num_agents) + 1), map_ids(static_cast<size_t>(config.num_agents));
+    int env_count = 0, maps_consumed = 0;
+    char message[SIM_ERROR_CAPACITY] = {};
+    if (sim_partition_plan(&config, map_pointers.data(), static_cast<int>(maps.size()), seed, config.num_agents,
+                           offsets.data(), map_ids.data(), &env_count, &maps_consumed, message, sizeof message) != 0) {
+        *error = message;
+        return nullptr;
+    }
+    std::vector<uint64_t> seeds;
+    for (int env_idx = 0; env_idx < env_count; ++env_idx) seeds.push_back(seed * 1000 + static_cast<uint64_t>(env_idx));
+    SimVecEnv *vec = sim_vec_env_create_cosim(&config, &cosim, map_pointers.data(), env_count, offsets.data(),
+                                              map_ids.data(), seeds.data(), buffers.view, message, sizeof message);
+    if (vec == nullptr) *error = message;
+    return vec;
+}
+
+// The C_acc coefficients (constants.h REWARD_COEF_ACC) of the first sub-environment's agents, from the replay frame;
+// agents without coefficients (0) are left out.
+std::vector<float> c_acc_coefficients(const SimVecEnv *vec, int num_goals) {
+    constexpr int kRewardCoefAcc = 16;
+    SimReplayFieldCounts counts{};
+    sim_replay_field_counts(&counts);
+    const int agents = 64;
+    std::vector<float> agent_f32(static_cast<size_t>(agents * counts.agent_f32));
+    std::vector<int32_t> agent_i32(static_cast<size_t>(agents * counts.agent_i32));
+    std::vector<float> metrics_f32(static_cast<size_t>(agents * counts.metrics_f32));
+    std::vector<int16_t> traffic_i16(static_cast<size_t>(counts.traffic_i16));
+    std::vector<float> goals_f32(static_cast<size_t>(agents * num_goals * counts.goal_xy));
+    std::vector<float> rewards_f32(static_cast<size_t>(agents * counts.reward_f32));
+    std::vector<float> coefs_f32(static_cast<size_t>(agents * counts.reward_coefs));
+    sim_vec_env_replay_frame(vec, 0, agents, 1, num_goals, agent_f32.data(), agent_i32.data(), metrics_f32.data(),
+                             traffic_i16.data(), goals_f32.data(), rewards_f32.data(), coefs_f32.data());
+    std::vector<float> c_acc;
+    for (int agent = 0; agent < agents; ++agent) {
+        const float value = coefs_f32[static_cast<size_t>(agent * counts.reward_coefs + kRewardCoefAcc)];
+        if (value != 0.0f) c_acc.push_back(value);
+    }
+    return c_acc;
+}
+
 std::string output_dir(const char *name) {
     std::string path = std::string(SPC_TEST_OUTPUT_DIR) + "/" + name;
     std::filesystem::create_directories(path);
@@ -385,6 +430,54 @@ TEST_CASE(map_cache_preload_is_shared_and_released) {
 }
 
 // test_map_load_failure.py: a map bin that cannot be loaded fails creation with an error, not a crash.
+// SimCosimSettings.conditioning_accel_scale (drive.py conditioning_accel_scale): with reward_randomization off every
+// agent's C_acc coefficient is the setting (nuPlan's planner: 0.9216); other environments keep drive.py's 1.0; a
+// value outside the trained C_acc range is refused as drive.py refuses it.
+TEST_CASE(the_cosim_accel_scale_is_every_agents_c_acc_within_the_trained_range) {
+    SimEnvConfig config = small_config(4);
+    config.reward_randomization = false;
+    config.num_maps = 1;
+    const std::vector<std::string> maps = {reference_map("opendrive__Town01.bin")};
+    std::string error;
+
+    Buffers plain_buffers(config);
+    SimVecEnv *plain = create_vec_env(config, maps, 3, plain_buffers, &error);
+    REQUIRE(plain != nullptr);
+    sim_vec_env_reset(plain, nullptr);
+    const std::vector<float> training = c_acc_coefficients(plain, config.num_goals);
+    CHECK(!training.empty());
+    for (float value : training) CHECK_EQ(value, 1.0f);
+    sim_vec_env_destroy(plain);
+
+    Buffers cosim_buffers(config);
+    const SimCosimSettings nuplan{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 2.304 / 2.5};
+    SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, nuplan, cosim_buffers, &error);
+    REQUIRE(cosim != nullptr);
+    sim_vec_env_reset(cosim, nullptr);
+    const std::vector<float> scaled = c_acc_coefficients(cosim, config.num_goals);
+    CHECK_EQ(scaled.size(), training.size());
+    for (float value : scaled) CHECK_EQ(value, static_cast<float>(2.304 / 2.5));
+    sim_vec_env_destroy(cosim);
+
+    Buffers refused_buffers(config);
+    const SimCosimSettings outside{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 0.5};
+    CHECK(create_cosim_vec_env(config, maps, 3, outside, refused_buffers, &error) == nullptr);
+    CHECK(contains(error, "conditioning_accel_scale must be within the trained C_acc range"));
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}
+
+// The constants the co-sims read through the binding (env_binding.h module constants): constants.h's floats as
+// doubles.
+TEST_CASE(the_cosim_constants_are_the_bindings) {
+    SimCosimConstants constants{};
+    sim_cosim_constants(&constants);
+    CHECK_EQ(constants.accel_long_norm, 5.0);            // fabsf(ACCEL_LONG_LIMIT[0])
+    CHECK_EQ(constants.accel_long_max, 2.5);             // ACCEL_LONG_LIMIT[1]
+    CHECK_EQ(constants.max_backward_speed, -2.0);        // MAX_BACKWARD_SPEED
+    CHECK_EQ(constants.agent_stopped_speed_threshold, static_cast<double>(0.2f));
+    CHECK(constants.steering_limit > 0.0);
+}
+
 TEST_CASE(unloadable_maps_fail_creation_cleanly) {
     std::vector<char> map_bytes = read_bytes(reference_map("opendrive__Town01.bin"));
     REQUIRE(map_bytes.size() > 1024);

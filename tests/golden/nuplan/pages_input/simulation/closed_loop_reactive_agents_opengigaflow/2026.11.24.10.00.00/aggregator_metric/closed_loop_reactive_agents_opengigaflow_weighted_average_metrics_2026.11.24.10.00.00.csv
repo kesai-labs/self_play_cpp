@@ -1,0 +1,14 @@
+scenario,log_name,scenario_type,num_scenarios,planner_name,aggregator_type,corners_in_drivable_area,drivable_area_compliance,driving_direction_compliance,ego_is_comfortable,ego_is_making_progress,ego_jerk,ego_lane_change,ego_lat_acceleration,ego_lon_acceleration,ego_lon_jerk,ego_progress_along_expert_route,ego_yaw_acceleration,ego_yaw_rate,no_ego_at_fault_collisions,speed_limit_compliance,time_to_collision_within_bound,score
+1f00a7c3e5b20001,2021.06.08.14.14.51_veh-35_20001,starting_left_turn,,OpenGigaFlowPlanner,weighted_average,,1.0,1.0,1.0,1.0,,,,,,0.8123456789012345,,,0.0,1.0,0.0,0.0
+1f00a7c3e5b20002,2021.06.08.14.14.51_veh-35_20002,high_magnitude_speed,,OpenGigaFlowPlanner,weighted_average,,1.0,1.0,0.0,1.0,,,,,,0.95,,,1.0,0.8,1.0,0.8512345678901234
+1f00a7c3e5b20003,2021.06.08.14.14.51_veh-35_20003,low_magnitude_speed,,OpenGigaFlowPlanner,weighted_average,,1.0,1.0,1.0,1.0,,,,,,0.8,,,1.0,1.0,1.0,0.9500000000000001
+1f00a7c3e5b20004,2021.06.08.14.14.51_veh-35_20004,stationary_in_traffic,,OpenGigaFlowPlanner,weighted_average,,,1.0,1.0,1.0,,,,,,1.0,,,1.0,1.0,1.0,
+1f00a7c3e5b20005,2021.06.08.14.14.51_veh-35_20005,near_multiple_vehicles,,OpenGigaFlowPlanner,weighted_average,,0.0,0.5,1.0,0.0,,,,,,1.0,,,1.0,1.0,1.0,0.0
+1f00a7c3e5b20006,2021.06.08.14.14.51_veh-35_20006,following_lane_with_lead,,OpenGigaFlowPlanner,weighted_average,,1.0,1.0,1.0,1.0,,,,,,1.0,,,0.5,1.0,1.0,0.4
+following_lane_with_lead,,following_lane_with_lead,1.0,OpenGigaFlowPlanner,weighted_average,,0.75,0.75,0.75,0.75,,,,,,0.75,,,0.75,0.75,0.75,0.5
+high_magnitude_speed,,high_magnitude_speed,1.0,OpenGigaFlowPlanner,weighted_average,,0.75,0.75,0.75,0.75,,,,,,0.75,,,0.75,0.75,0.75,0.5
+low_magnitude_speed,,low_magnitude_speed,1.0,OpenGigaFlowPlanner,weighted_average,,0.75,0.75,0.75,0.75,,,,,,0.75,,,0.75,0.75,0.75,0.5
+near_multiple_vehicles,,near_multiple_vehicles,1.0,OpenGigaFlowPlanner,weighted_average,,0.75,0.75,0.75,0.75,,,,,,0.75,,,0.75,0.75,0.75,0.5
+starting_left_turn,,starting_left_turn,1.0,OpenGigaFlowPlanner,weighted_average,,0.75,0.75,0.75,0.75,,,,,,0.75,,,0.75,0.75,0.75,0.5
+stationary_in_traffic,,stationary_in_traffic,1.0,OpenGigaFlowPlanner,weighted_average,,0.75,0.75,0.75,0.75,,,,,,0.75,,,0.75,0.75,0.75,0.5
+final_score,,final_score,6.0,OpenGigaFlowPlanner,weighted_average,,,,,,,,,,,,,,,,,0.5

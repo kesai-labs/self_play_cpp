@@ -27,6 +27,16 @@
   `SPC_WANDB_PROGRAM`); the trainer never talks to the network. Needs `WANDB_BASE_URL`, `WANDB_ENTITY` and a key
   (`WANDB_API_KEY`, `WANDB_API_KEY_FILE` or the netrc file); `tools/wandb_env.sh` sets this project's. Everything
   else: `src/wandb/README.md`. Needs no GPU module and is built in every preset.
+- `spc_cosim_server` (`cosim_server_main.cpp`): the CARLA leaderboard agents' policy server, one per route,
+  started by the agents (`spc_cosim_server --checkpoint <model> --socket-fd <fd> --route-tag <tag>`;
+  `--print-settings`). CPU only. `src/cosim/README.md`.
+- `spc_nuplan_server` (`nuplan_server_main.cpp`): the nuPlan planner's server, one per scenario, started by the thin
+  planner in nuplan-devkit (`spc_nuplan_server --checkpoint <model> --socket-fd <fd> --scenario-tag <token>`;
+  `--check-settings <json>`). CPU only. `src/cosim/README.md`, section "nuPlan".
+- `spc_cosim_pages` (`cosim_pages_main.cpp`): the replay pages and gallery of a co-simulation run: a CARLA longest6
+  run (`spc_cosim_pages <run dir> [--routes <xml>] [--select failures|all] [--workers <n>]`) or a nuPlan run
+  (`spc_cosim_pages --nuplan <group dir> [--max-score <x>] [--metric <column>]... [--tokens <token>...] [--prune]
+  [--workers <n>]`, after `eval/scripts/eval/nuplan_page_data.py`). `src/cosim/README.md`.
 
 Cluster (see the headers of the scripts): `tools/cluster_build_test.sbatch` (build, whole suite, benchmark),
 `tools/cluster_bench.sbatch "<spc_bench arguments>"...`, `tools/cluster_train.sbatch <overrides>` (one rank per

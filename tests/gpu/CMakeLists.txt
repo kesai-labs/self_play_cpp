@@ -9,3 +9,5 @@ spc_add_test(test_mx SOURCES test_mx.cpp LIBS spc_gpu LABELS gpu)
 spc_add_test(test_tensor_core_peak SOURCES test_tensor_core_peak.cpp LIBS spc_gpu LABELS gpu)
 # The evaluation's action selection against PyTorch (tests/golden/eval/eval_actions.safetensors).
 spc_add_test(test_eval_actions SOURCES test_eval_actions.cpp LIBS spc_gpu spc_io LABELS gpu parity)
+# FP8 trunk products against cuBLASLt's (not a test): see fp8_cublas_bench.cpp.
+spc_add_executable(fp8_cublas_bench SOURCES fp8_cublas_bench.cpp LIBS spc_gpu)

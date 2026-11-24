@@ -1,10 +1,12 @@
 // Python's readings of text, for files the reference's Python scripts write and read: the rows of csv.reader,
-// float(), and json.loads (which also takes NaN, Infinity and -Infinity). Users: src/wandb (the evaluation results it
-// reports) and src/cosim (the CARLA runs' leaderboard records and telemetry). Tests: tests/io/test_python_text.cpp.
+// float(), and json.loads (which also takes NaN, Infinity and -Infinity); and its fixed-point format of a float.
+// Users: src/wandb (the evaluation results it reports) and src/cosim (the CARLA runs' leaderboard records and
+// telemetry, the nuPlan runs' page data, the numbers of the replay pages). Tests: tests/io/test_python_text.cpp.
 #pragma once
 
 #include "io/json.hpp"
 
+#include <cstddef>
 #include <expected>
 #include <optional>
 #include <string>
@@ -30,6 +32,11 @@ std::optional<double> python_float(std::string_view text);
 
 // float(value) of Python for a value json.loads gave: a number, a boolean, or text float() reads. std::nullopt else.
 std::optional<double> python_float_of(const JsonValue &value);
+
+// format(value, f"0{width}.{precision}f") of Python, f"{value:.{precision}f}" for width 0: the correctly rounded
+// digits; nan and inf as words, without the sign of a NaN; zeros after the sign up to the width, also before nan and
+// inf. Users: the replay pages of src/cosim.
+std::string python_format_fixed(double value, int precision, size_t width = 0);
 
 // json.loads of Python: strict JSON, and the words NaN, Infinity and -Infinity as numbers (kind number with that
 // value). Error: why the text is not JSON. Unlike Python, a key twice in one object is refused (json_parse).

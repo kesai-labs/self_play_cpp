@@ -62,18 +62,24 @@ __device__ __forceinline__ float fp8_code_to_f32(uint32_t code) {
 // sums. The fragments are those of the PTX manual (measured, PLAN.md 2026-11-23): A row lane / 4 + 8 (reg & 1), k
 // (lane % 4) * 4 + byte + 16 (reg >> 1); B k (lane % 4) * 4 + byte + 16 reg, n lane / 4. The sums are those of two
 // bf16 m16n8k16 products of the same values (measured bit for bit), so the scales can wait for the epilogue.
+//
+// The instruction is the block-scaled form (kind::mxf8f6f4, QMMA.SF) with every scale 2^0, not the plain FP8 mma
+// (QMMA): on the RTX 5090 the plain form runs at half the rate (494 against 950 TFLOP/s in a loop of independent
+// products, scratch qmma_probe, PLAN.md 2026-11-24 16:05), and the two give the same sums bit for bit (a scale of
+// 2^0 is exact). cuBLASLt's sm_120 FP8 kernels use the scaled form too, also for per-tensor scales.
 template <int A_FORMAT>
 __device__ __forceinline__ void mma_fp8_16832(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    const uint32_t unit_scales = 0x7F7F7F7Fu;  // ue8m0 127 = 2^0 in every byte
     if constexpr (A_FORMAT == SPC_FP8_E5M2) {
-        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                     "{%0,%1,%2,%3};"
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e5m2.e4m3.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %10, {0, 0};"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(unit_scales));
     } else {
-        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                     "{%0,%1,%2,%3};"
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %10, {0, 0};"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(unit_scales));
     }
 }
 

@@ -1,4 +1,5 @@
-// POSIX file helpers shared by the io writers: complete writes, directory creation, atomic file replacement.
+// POSIX file helpers shared by the io writers and readers: whole-file reads, complete writes, directory creation,
+// atomic file replacement.
 //
 // Errors with external files are returned as text (std::expected<..., std::string>), never thrown or aborted on.
 #pragma once
@@ -12,6 +13,9 @@ namespace spc {
 
 // Text for an errno value, for example "No such file or directory". Thread-safe.
 std::string errno_message(int error_number);
+
+// The whole content of a regular file (any bytes), retrying EINTR. Error: "reading <path> failed: <reason>".
+[[nodiscard]] std::expected<std::string, std::string> read_file(const std::string &path);
 
 // Writes all `size` bytes, retrying partial writes and EINTR. `path_for_errors` only labels the error text.
 [[nodiscard]] std::expected<void, std::string> write_all(int file_descriptor, const void *data, size_t size,

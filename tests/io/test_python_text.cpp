@@ -1,4 +1,5 @@
-// Tests of src/io/python_text: the rows of Python's csv.reader, float() and json.loads (with NaN and Infinity).
+// Tests of src/io/python_text: the rows of Python's csv.reader, float() and json.loads (with NaN and Infinity), and
+// format(value, "0<width>.<precision>f").
 #include "io/python_text.hpp"
 #include "tests/harness/test_harness.hpp"
 
@@ -69,5 +70,28 @@ TEST_CASE(json_is_read_as_pythons_json_reads_it) {
     for (std::string_view refused : {"{NaN: 1}", "-NaN", "nan", "NaNa", "{\"a\": Infinityx}", "{\"a\": 1", ""}) {
         if (spc::python_json_parse(refused)) test::note(std::format("'{}' was taken", refused));
         CHECK(!spc::python_json_parse(refused).has_value());
+    }
+}
+
+TEST_CASE(fixed_point_numbers_are_formatted_as_pythons_format_writes_them) {
+    // format(value, spec) of Python 3 for each (value, precision, width); ties of the exact binary value go to even
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    struct Case {
+        double value;
+        int precision;
+        size_t width;
+        std::string_view python;
+    };
+    const Case cases[] = {
+        {2.675, 2, 0, "2.67"},   {0.125, 2, 0, "0.12"},      {-0.0, 2, 0, "-0.00"},  {nan, 1, 5, "00nan"},
+        {-inf, 1, 6, "-00inf"},  {-nan, 2, 0, "nan"},        {1e16, 2, 0, "10000000000000000.00"},
+        {7.5, 1, 5, "007.5"},    {-3.14159, 2, 6, "-03.14"}, {0.05, 1, 0, "0.1"},    {0.25, 1, 0, "0.2"},
+        {0.35, 1, 0, "0.3"},     {inf, 0, 0, "inf"},         {123.456, 1, 2, "123.5"}, {4.2 * 0.1, 1, 0, "0.4"},
+    };
+    for (const Case &item : cases) {
+        const std::string written = spc::python_format_fixed(item.value, item.precision, item.width);
+        if (written != item.python) test::note(std::format("{} .{}f width {}: '{}'", item.value, item.precision, item.width, written));
+        CHECK(written == item.python);
     }
 }

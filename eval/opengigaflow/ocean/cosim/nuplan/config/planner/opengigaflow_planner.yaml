@@ -31,4 +31,4 @@ opengigaflow_planner:
     obs_lane_width_clip_max_m: 4.4
   obs_html_dir: null # per-scenario opengigaflow.viz observation replay
   obs_html_max_steps: 800
-  obs_html_render: true  # false: save .replay.zlib only, render later (scripts/eval/render_obs_html.py)
+  obs_html_render: true  # false: save .replay.zlib only, render later (scripts/eval/nuplan_page_data.py, then spc_cosim_pages --nuplan)

@@ -61,6 +61,10 @@ struct EvalReplayPolicy {
     // eval.capture_observations_agents infracting: the agents whose observations were kept (the header's
     // "obs_agents"); nullopt: all were (the default)
     std::optional<std::vector<int>> obs_agents;
+    // The co-sims' explicit ghost (viz.py replay["ghost_f32"]: the logged trajectory lives outside the bin scenario,
+    // nuPlan's logged ego), [frames][max(1, agents)][5] = x, y, heading, length, width; nullopt: the ghost comes from
+    // the scenario's logged trajectories
+    std::optional<std::vector<float>> ghost_f32;
 };
 
 // eval_replay.py keep_observations_of_infracting_agents: zeroes the observations and pool counts of the agents

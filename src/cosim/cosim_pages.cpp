@@ -7,6 +7,7 @@
 
 #include "cosim/cosim_bridge.hpp"
 #include "eval/eval_replay.hpp"
+#include "io/file_util.hpp"
 #include "io/python_text.hpp"
 
 #include <zlib.h>
@@ -18,7 +19,6 @@
 #include <cmath>
 #include <cstring>
 #include <format>
-#include <fstream>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -91,27 +91,8 @@ constexpr std::string_view kReportLinkHref = "../report/index.html";  // os.path
 constexpr std::string_view kPayloadChunkOpen = "<script type=\"application/octet-stream\" class=\"payload-chunk\">";
 constexpr std::string_view kPayloadChunkClose = "</script>";
 
-std::expected<std::string, std::string> read_file(const fs::path &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return std::unexpected(std::format("{}: cannot be read", path.string()));
-    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    if (file.bad()) return std::unexpected(std::format("{}: read error", path.string()));
-    return text;
-}
-
 const JsonValue *member(const JsonValue &object, std::string_view key) {
     return object.kind == JsonKind::object ? json_find(object, key) : nullptr;
-}
-
-// format(value, f"0{width}.{precision}f") of Python (width 0: no padding): nan and inf as words, the sign of a NaN
-// dropped, zeros after the sign up to the width (also before nan and inf).
-std::string python_fixed(double value, int precision, size_t width = 0) {
-    std::string text = std::isnan(value)   ? "nan"
-                       : std::isinf(value) ? (value < 0 ? "-inf" : "inf")
-                                           : std::format("{:.{}f}", value, precision);
-    const size_t sign = !text.empty() && text[0] == '-' ? 1 : 0;
-    if (text.size() < width) text.insert(sign, width - text.size(), '0');
-    return text;
 }
 
 // html.escape(text, quote=True)
@@ -283,7 +264,7 @@ std::expected<std::string, std::string> page_name(const Record &record, const st
     if (!route) return std::unexpected(route.error());
     auto score = record_number(record.json, "scores", "score_composed", std::nullopt);
     if (!score) return std::unexpected(score.error());
-    std::string name = "ds" + python_fixed(*score, 1, 5);
+    std::string name = "ds" + python_format_fixed(*score, 1, 5);
     for (const FlagInfraction &flag : kFlagInfractions) {
         if (std::ranges::any_of(flag.keys, [&](std::string_view key) { return !messages_of(record, key).empty(); })) {
             name += "_" + std::string(flag.flag);
@@ -375,82 +356,26 @@ struct EgoTrack {
 };
 
 std::expected<EgoTrack, std::string> ego_track(const fs::path &source) {
-    auto compressed = read_replay_source(source);
-    if (!compressed) return std::unexpected(compressed.error());
-    z_stream stream{};
-    if (inflateInit(&stream) != Z_OK) return std::unexpected("inflateInit failed");
-    stream.next_in = compressed->data();
-    stream.avail_in = static_cast<uInt>(compressed->size());
-    std::vector<uint8_t> raw;
-    bool stream_end = false;
-    auto inflate_to = [&](size_t needed) -> bool {  // _inflate_through
-        while (raw.size() < needed && !stream_end) {
-            const size_t before = raw.size();
-            raw.resize(std::max(needed, before + (size_t{1} << 20)));
-            stream.next_out = raw.data() + before;
-            stream.avail_out = static_cast<uInt>(raw.size() - before);
-            const int status = inflate(&stream, Z_NO_FLUSH);
-            raw.resize(raw.size() - stream.avail_out);
-            stream_end = status == Z_STREAM_END;
-            if (status != Z_OK && status != Z_STREAM_END && status != Z_BUF_ERROR) return false;
-            if (raw.size() == before && stream.avail_in == 0) break;
-        }
-        return raw.size() >= needed;
-    };
-    auto track = [&]() -> std::expected<EgoTrack, std::string> {
-        const std::string truncated = std::format("{}: truncated replay", source.string());
-        if (!inflate_to(4)) return std::unexpected(truncated);
-        uint32_t header_length = 0;
-        std::memcpy(&header_length, raw.data(), 4);
-        const size_t header_end = 4 + size_t{header_length};
-        if (!inflate_to(header_end)) return std::unexpected(truncated);
-        auto header = python_json_parse(std::string_view(reinterpret_cast<const char *>(raw.data()) + 4, header_length));
-        if (!header) return std::unexpected(std::format("{}: replay header: {}", source.string(), header.error()));
-        const JsonValue *chunks = member(*header, "chunks");
-        const JsonValue *agent = chunks != nullptr ? member(*chunks, "agent_f32") : nullptr;
-        const JsonValue *shape = agent != nullptr ? member(*agent, "shape") : nullptr;
-        const JsonValue *dtype = agent != nullptr ? member(*agent, "dtype") : nullptr;
-        const JsonValue *offset = agent != nullptr ? member(*agent, "offset") : nullptr;
-        const JsonValue *nbytes = agent != nullptr ? member(*agent, "nbytes") : nullptr;
-        const bool shape_ok = shape != nullptr && shape->kind == JsonKind::array && shape->array_items.size() == 3
-                              && std::ranges::all_of(shape->array_items, [](const JsonValue &extent) {
-                                     return extent.kind == JsonKind::integer && extent.integer_value >= 0
-                                            && extent.integer_value < (int64_t{1} << 31);
-                                 });
-        if (!shape_ok || dtype == nullptr || dtype->kind != JsonKind::string || dtype->string_value != "float32"
-            || offset == nullptr || offset->kind != JsonKind::integer || offset->integer_value < 0 || nbytes == nullptr
-            || nbytes->kind != JsonKind::integer) {
-            return std::unexpected(std::format("{}: no float32 agent_f32 chunk [frames, agents, fields]", source.string()));
-        }
-        const auto frames = static_cast<size_t>(shape->array_items[0].integer_value);
-        const auto agents = static_cast<size_t>(shape->array_items[1].integer_value);
-        const auto fields = static_cast<size_t>(shape->array_items[2].integer_value);
-        if (agents < 1 || fields < 2 || nbytes->integer_value != static_cast<int64_t>(frames * agents * fields * sizeof(float))) {
-            return std::unexpected(std::format("{}: agent_f32 chunk of shape [{}, {}, {}] and {} bytes", source.string(),
-                                               frames, agents, fields, nbytes->integer_value));
-        }
-        const size_t data_start = header_end + (4 - header_end % 4) % 4;
-        const size_t start = data_start + static_cast<size_t>(offset->integer_value);
-        if (!inflate_to(start + static_cast<size_t>(nbytes->integer_value))) return std::unexpected(truncated);
-        EgoTrack ego;
-        ego.x.resize(frames);
-        ego.y.resize(frames);
-        for (size_t frame = 0; frame < frames; ++frame) {
-            float xy[2];
-            std::memcpy(xy, raw.data() + start + (frame * agents + kEgoAgentIdx) * fields * sizeof(float), sizeof xy);
-            ego.x[frame] = xy[0];
-            ego.y[frame] = xy[1];
-        }
-        return ego;
-    }();
-    inflateEnd(&stream);
-    return track;
+    auto agents = read_replay_chunk_f32(source, "agent_f32");
+    if (!agents) return std::unexpected(agents.error());
+    if (agents->agents < 1 || agents->fields < 2) {
+        return std::unexpected(std::format("{}: agent_f32 chunk of shape [{}, {}, {}]", source.string(), agents->frames,
+                                           agents->agents, agents->fields));
+    }
+    EgoTrack ego;
+    ego.x.resize(agents->frames);
+    ego.y.resize(agents->frames);
+    for (size_t frame = 0; frame < agents->frames; ++frame) {
+        ego.x[frame] = agents->at(frame, kEgoAgentIdx, 0);
+        ego.y[frame] = agents->at(frame, kEgoAgentIdx, 1);
+    }
+    return ego;
 }
 
 // red_light_steps: the steps (the rows csv.DictReader gives of the telemetry CSV, = replay frames) on which the
 // telemetry flagged a run red light
 std::expected<std::vector<int>, std::string> red_light_steps(const fs::path &telemetry) {
-    auto text = read_file(telemetry);
+    auto text = read_file(telemetry.string());
     if (!text) return std::unexpected(text.error());
     const std::vector<std::vector<std::string>> rows = python_csv_rows(*text);
     std::vector<int> steps;
@@ -591,14 +516,6 @@ std::expected<std::pair<MessageFrames, int>, std::string> infraction_frames(cons
     return std::pair{frames, frame_count};
 }
 
-// viz.replay_step_link
-std::string step_link(int step, std::optional<double> seconds) {
-    const std::string label = std::format("step {}", step) + (seconds ? " (" + python_fixed(*seconds, 1) + " s)" : "");
-    return std::format("<a href=\"#\" style=\"color:inherit;text-decoration:underline dotted\" "
-                       "onclick=\"step={};play=false;updateBtn();draw(true);return false\">{}</a>",
-                       step, label);
-}
-
 // score_panel(record, town, step_links(frames, frame_count, tick_dt), seed)
 std::expected<std::string, std::string> score_panel(const Job &job, const MessageFrames &frames, int frame_count) {
     const JsonValue &json = job.record.json;
@@ -606,7 +523,7 @@ std::expected<std::string, std::string> score_panel(const Job &job, const Messag
     for (const auto &[message, frame] : frames) {
         std::optional<double> seconds;
         if (job.meta.tick_dt) seconds = static_cast<double>(frame) * *job.meta.tick_dt;
-        steps[message] = frame < frame_count ? step_link(frame, seconds) : "beyond the replay";
+        steps[message] = frame < frame_count ? replay_step_link(frame, seconds) : "beyond the replay";
     }
     std::string lines;
     for (const auto &[key, label] : kPanelInfractions) {
@@ -633,8 +550,8 @@ std::expected<std::string, std::string> score_panel(const Job &job, const Messag
             if (!duration_game) return std::unexpected(duration_game.error());
             if (!duration_system) return std::unexpected(duration_system.error());
             lines += std::format("<div style=\"color:#7f8ba0\">route {} m &middot; game {} s &middot; wall {} s</div>",
-                                 python_fixed(*route_length, 0), python_fixed(*duration_game, 0),
-                                 python_fixed(*duration_system, 0));
+                                 python_format_fixed(*route_length, 0), python_format_fixed(*duration_game, 0),
+                                 python_format_fixed(*duration_system, 0));
         }
     }
     const std::string title = (job.town.empty() ? "" : job.town + " ") + std::format("route {}", job.route.first)
@@ -652,7 +569,7 @@ std::expected<std::string, std::string> score_panel(const Job &job, const Messag
         "border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.4);max-width:640px\">"
         "<summary style=\"cursor:pointer;font-weight:600\">driving score {} &middot; RC {}% &middot; IP {} &middot; {} "
         "&middot; {}</summary>{}</details>",
-        python_fixed(*composed, 1), python_fixed(*route_completion, 0), python_fixed(*penalty, 3), html_escape(title),
+        python_format_fixed(*composed, 1), python_format_fixed(*route_completion, 0), python_format_fixed(*penalty, 3), html_escape(title),
         html_escape(job.record.status), lines);
 }
 
@@ -717,7 +634,7 @@ std::optional<std::string> xml_unescape(std::string_view text) {
 
 // route_towns: {int(id): town} of every <route> element of the routes file (a later route of the same id wins)
 std::expected<std::map<int, std::string>, std::string> route_towns(const fs::path &routes_xml) {
-    auto text = read_file(routes_xml);
+    auto text = read_file(routes_xml.string());
     if (!text) return std::unexpected(text.error());
     std::string xml;  // without its comments, which ElementTree drops
     for (size_t at = 0; at < text->size();) {
@@ -784,7 +701,7 @@ std::expected<std::string, std::string> carla_page_name(const JsonValue &json, c
 }
 
 std::expected<std::vector<uint8_t>, std::string> read_replay_source(const fs::path &path) {
-    auto data = read_file(path);
+    auto data = read_file(path.string());
     if (!data) return std::unexpected(data.error());
     if (!path.string().ends_with(".html")) return std::vector<uint8_t>(data->begin(), data->end());
     auto sextet = [](char character) -> int {
@@ -825,8 +742,96 @@ std::expected<std::vector<uint8_t>, std::string> read_replay_source(const fs::pa
     return payload;
 }
 
+float ReplayChunkF32::at(size_t frame, size_t agent, size_t field) const {
+    float value = 0.0f;
+    std::memcpy(&value, raw.data() + start + ((frame * agents + agent) * fields + field) * sizeof(float), sizeof value);
+    return value;
+}
+
+std::expected<ReplayChunkF32, std::string> read_replay_chunk_f32(const fs::path &source, std::string_view name) {
+    auto compressed = read_replay_source(source);
+    if (!compressed) return std::unexpected(compressed.error());
+    return read_replay_chunk_f32(*compressed, name, source.string());
+}
+
+std::expected<ReplayChunkF32, std::string> read_replay_chunk_f32(std::span<const uint8_t> compressed, std::string_view name,
+                                                               const std::string &where) {
+    if (compressed.size() > std::numeric_limits<uInt>::max()) return std::unexpected(std::format("{}: a replay above 4 GB", where));
+    z_stream stream{};
+    if (inflateInit(&stream) != Z_OK) return std::unexpected("inflateInit failed");
+    stream.next_in = const_cast<Bytef *>(compressed.data());  // zlib's input is const in fact (ZLIB_CONST)
+    stream.avail_in = static_cast<uInt>(compressed.size());
+    ReplayChunkF32 chunk;
+    std::vector<uint8_t> &raw = chunk.raw;
+    bool stream_end = false;
+    auto inflate_to = [&](size_t needed) -> bool {  // _inflate_through
+        while (raw.size() < needed && !stream_end) {
+            const size_t before = raw.size();  // below needed; zlib takes at most 4 GB of output per call
+            const size_t grow = std::min(std::max(needed - before, size_t{1} << 20), size_t{std::numeric_limits<uInt>::max()});
+            raw.resize(before + grow);
+            stream.next_out = raw.data() + before;
+            stream.avail_out = static_cast<uInt>(raw.size() - before);
+            const int status = inflate(&stream, Z_NO_FLUSH);
+            raw.resize(raw.size() - stream.avail_out);
+            stream_end = status == Z_STREAM_END;
+            if (status != Z_OK && status != Z_STREAM_END && status != Z_BUF_ERROR) return false;
+            if (raw.size() == before && stream.avail_in == 0) break;
+        }
+        return raw.size() >= needed;
+    };
+    auto read = [&]() -> std::expected<void, std::string> {
+        const std::string truncated = std::format("{}: truncated replay", where);
+        if (!inflate_to(4)) return std::unexpected(truncated);
+        uint32_t header_length = 0;
+        std::memcpy(&header_length, raw.data(), 4);
+        const size_t header_end = 4 + size_t{header_length};
+        if (!inflate_to(header_end)) return std::unexpected(truncated);
+        auto header = python_json_parse(std::string_view(reinterpret_cast<const char *>(raw.data()) + 4, header_length));
+        if (!header) return std::unexpected(std::format("{}: replay header: {}", where, header.error()));
+        const JsonValue *chunks = member(*header, "chunks");
+        const JsonValue *entry = chunks != nullptr ? member(*chunks, name) : nullptr;
+        const JsonValue *shape = entry != nullptr ? member(*entry, "shape") : nullptr;
+        const JsonValue *dtype = entry != nullptr ? member(*entry, "dtype") : nullptr;
+        const JsonValue *offset = entry != nullptr ? member(*entry, "offset") : nullptr;
+        const JsonValue *nbytes = entry != nullptr ? member(*entry, "nbytes") : nullptr;
+        const bool shape_ok = shape != nullptr && shape->kind == JsonKind::array && shape->array_items.size() == 3
+                              && std::ranges::all_of(shape->array_items, [](const JsonValue &extent) {
+                                     return extent.kind == JsonKind::integer && extent.integer_value >= 0
+                                            && extent.integer_value < (int64_t{1} << 31);
+                                 });
+        if (!shape_ok || dtype == nullptr || dtype->kind != JsonKind::string || dtype->string_value != "float32"
+            || offset == nullptr || offset->kind != JsonKind::integer || offset->integer_value < 0 || nbytes == nullptr
+            || nbytes->kind != JsonKind::integer) {
+            return std::unexpected(std::format("{}: no float32 {} chunk [frames, agents, fields]", where, name));
+        }
+        chunk.frames = static_cast<size_t>(shape->array_items[0].integer_value);
+        chunk.agents = static_cast<size_t>(shape->array_items[1].integer_value);
+        chunk.fields = static_cast<size_t>(shape->array_items[2].integer_value);
+        const size_t cells = chunk.frames * chunk.agents;  // below 2^62: every extent is below 2^31
+        const bool sized = chunk.fields == 0 || cells <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) / sizeof(float) / chunk.fields;
+        if (!sized || nbytes->integer_value != static_cast<int64_t>(cells * chunk.fields * sizeof(float))) {
+            return std::unexpected(std::format("{}: {} chunk of shape [{}, {}, {}] and {} bytes", where, name,
+                                               chunk.frames, chunk.agents, chunk.fields, nbytes->integer_value));
+        }
+        const size_t data_start = header_end + (4 - header_end % 4) % 4;
+        chunk.start = data_start + static_cast<size_t>(offset->integer_value);
+        if (!inflate_to(chunk.start + static_cast<size_t>(nbytes->integer_value))) return std::unexpected(truncated);
+        return {};
+    }();
+    inflateEnd(&stream);
+    if (!read) return std::unexpected(read.error());
+    return chunk;
+}
+
+std::string replay_step_link(int step, std::optional<double> seconds) {
+    const std::string label = std::format("step {}", step) + (seconds ? " (" + python_format_fixed(*seconds, 1) + " s)" : "");
+    return std::format("<a href=\"#\" style=\"color:inherit;text-decoration:underline dotted\" "
+                       "onclick=\"step={};play=false;updateBtn();draw(true);return false\">{}</a>",
+                       step, label);
+}
+
 std::expected<std::string, std::string> npz_read_string(const fs::path &path, const std::string &name) {
-    auto archive = read_file(path);
+    auto archive = read_file(path.string());
     if (!archive) return std::unexpected(archive.error());
     const std::string &zip = *archive;
     const std::string where = path.string();
@@ -929,7 +934,7 @@ std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPage
     std::vector<Job> jobs;
     for (const auto &[route_run, result_path] : route_runs(options.run_dir)) {
         const std::optional<std::string> seed = seed_of(route_run);
-        auto text = read_file(result_path);
+        auto text = read_file(result_path.string());
         if (!text) return std::unexpected(text.error());
         auto json = python_json_parse(*text);
         if (!json) return std::unexpected(std::format("{}: {}", result_path.string(), json.error()));

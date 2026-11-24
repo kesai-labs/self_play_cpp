@@ -29,6 +29,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -79,5 +80,20 @@ void cosim_policy_forward(const CosimPolicy &policy, std::span<const float> obse
 // Sum of a[i] * b[i] in float32: element i goes to partial sum i % 16, the 16 partial sums are then added pairwise
 // (k + 8, k + 4, k + 2, k + 1). The same bits whether or not the compiler vectorises it.
 float cosim_dot_f32(const float *a, const float *b, int count);
+
+// What a co-sim's policy gives for one observation row: the shadow envs' policy hook (the CARLA shadow ego and the
+// nuPlan planner). The servers' is the run's network (cosim_policy_function); tests put the reference's recorded
+// outputs in its place, so everything around the network can be compared bit for bit.
+struct CosimPolicyStep {
+    std::array<float, 2> action{};  // the continuous action the shadow env executes
+    int action_index = -1;          // the discrete class behind it (the replay's action_index)
+    float value = 0.0f, entropy = 0.0f;
+    std::vector<float> probs;
+    std::vector<CosimPoolCounts> pools;
+};
+// with_details: the replay wants value, entropy, probabilities and pool winners too.
+using CosimPolicyFunction = std::function<CosimPolicyStep(std::span<const float> observation_row, bool with_details)>;
+// The run's network as the hook (sample_logits' mean action); policy must outlive the function.
+CosimPolicyFunction cosim_policy_function(const CosimPolicy &policy);
 
 }  // namespace spc

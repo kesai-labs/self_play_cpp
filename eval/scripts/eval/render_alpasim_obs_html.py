@@ -13,12 +13,19 @@ import numpy as np
 import pandas as pd
 import yaml
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
-from render_obs_html import render_page
 
 from opengigaflow import viz
+
+
+def render_page(zlib_path, html_path, panel):
+    """render_obs_html.render_page of the reference (adapted, eval/README.md: that script went with the nuPlan pages'
+    port to spc_cosim_pages): the replay's page with the panel right after <body>."""
+    viz.render_interactive_replay_zlib(str(zlib_path), str(html_path))
+    if panel:
+        html = Path(html_path).read_text()
+        Path(html_path).write_text(html.replace("<body>", "<body>" + panel, 1))
 
 
 PROGRESS_FLAG = "PROG"

@@ -16,4 +16,6 @@ if(TARGET spc_cosim)
     spc_add_executable(spc_cosim_server SOURCES cosim_server_main.cpp LIBS spc_cosim spc_comm_single)
     # The CARLA runs' replay pages and gallery (render_carla_obs_html.py of the reference).
     spc_add_executable(spc_cosim_pages SOURCES cosim_pages_main.cpp LIBS spc_cosim spc_comm_single)
+    # nuPlan's planner's server (src/cosim): CPU only, one process per scenario.
+    spc_add_executable(spc_nuplan_server SOURCES nuplan_server_main.cpp LIBS spc_cosim spc_comm_single)
 endif()

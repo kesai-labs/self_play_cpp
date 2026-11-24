@@ -8,7 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nuplan_run_layout  # noqa: E402
-from render_obs_html import FLAG_METRICS, GALLERY_INDEX, REPLAY_SUFFIX, page_token, scenario_rows, selected_tokens  # noqa: E402
+# adapted (eval/README.md): the reference imported these from render_obs_html.py, which spc_cosim_pages replaced
+from nuplan_page_data import FLAG_METRICS, GALLERY_INDEX, REPLAY_SUFFIX, page_token, scenario_rows, selected_tokens  # noqa: E402
 from tidy_alpasim_run import move, remove, remove_empty_dirs  # noqa: E402
 
 KEEP_MODES = ("infractions", "failures", "all", "none")

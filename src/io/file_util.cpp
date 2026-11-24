@@ -16,6 +16,34 @@ namespace spc {
 
 std::string errno_message(int error_number) { return std::error_code(error_number, std::generic_category()).message(); }
 
+std::expected<std::string, std::string> read_file(const std::string &path) {
+    const int file_descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (file_descriptor < 0) return std::unexpected(std::format("reading {} failed: {}", path, errno_message(errno)));
+    std::expected<std::string, std::string> result = [&]() -> std::expected<std::string, std::string> {
+        struct stat status{};
+        if (::fstat(file_descriptor, &status) != 0) {
+            return std::unexpected(std::format("reading {} failed: {}", path, errno_message(errno)));
+        }
+        if (!S_ISREG(status.st_mode)) return std::unexpected(std::format("reading {} failed: not a regular file", path));
+        std::string content(static_cast<size_t>(status.st_size) + 1, '\0');  // one byte more: the end reads as 0
+        size_t filled = 0;
+        while (true) {
+            if (filled == content.size()) content.resize(content.size() * 2);
+            const ssize_t got = ::read(file_descriptor, content.data() + filled, content.size() - filled);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                return std::unexpected(std::format("reading {} failed: {}", path, errno_message(errno)));
+            }
+            if (got == 0) break;
+            filled += static_cast<size_t>(got);
+        }
+        content.resize(filled);
+        return content;
+    }();
+    ::close(file_descriptor);
+    return result;
+}
+
 std::expected<void, std::string> write_all(int file_descriptor, const void *data, size_t size,
                                            std::string_view path_for_errors) {
     const char *bytes = (const char *) data;

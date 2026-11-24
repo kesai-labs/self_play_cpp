@@ -1,4 +1,4 @@
-# cosim: the CARLA leaderboard agents' policy server in C++ (spc_cosim_server) and the runs' replay pages (spc_cosim_pages)
+# cosim: the co-simulations' policy servers in C++: CARLA's (spc_cosim_server), nuPlan's (spc_nuplan_server), and the replay pages of both (spc_cosim_pages)
 
 The policy behind the CARLA longest6 evaluations (Leaderboard 1.0 and 2.0) without Python: the port of the reference's
 policy server and shadow env (PufferDrive at `sim/REFERENCE_COMMIT`: `opengigaflow/ocean/cosim/carla/shadow_ego.py`,
@@ -7,7 +7,7 @@ policy server and shadow env (PufferDrive at `sim/REFERENCE_COMMIT`: `opengigafl
 because the leaderboards import them and CARLA's API is Python: `eval/opengigaflow/ocean/cosim/carla/lb1/
 leaderboard_agent.py` (Leaderboard 1.0, CARLA 0.9.10.1, Python 3.7) and `carla/leaderboard_agent.py` (Leaderboard
 2.0, CARLA 0.9.15, Python 3.10) read CARLA and start one server per route through `carla/lb1/policy_server_link.py`;
-they import nothing of opengigaflow. nuPlan and AlpaSim stay in Python (`eval/`). The reference's Python server and
+they import nothing of opengigaflow. nuPlan's planner: section "nuPlan" below. AlpaSim stays in Python (`eval/`). The reference's Python server and
 page renderer were removed from `eval/` on 2026-11-24; `tools/reference_cosim.py` puts them back from the reference
 checkout (git show at `eval/REFERENCE_COMMIT`, into a temporary copy of `eval/`) for the two tools that still run them:
 `tools/export_cosim_goldens.py` and `tools/replay_cosim_messages.py --python`.
@@ -31,7 +31,14 @@ shadow env once (the jerk integrator) and turns its acceleration and steering in
 | `cosim_server.{hpp,cpp}` | `carla/lb1/policy_server.py` `serve`, `lb1_protocol.py` | the protocol and the message loop |
 | `../app/cosim_server_main.cpp` | `policy_server.py` `main` | `spc_cosim_server --checkpoint <model> --socket-fd <fd> --route-tag <tag>`; `--print-settings` |
 | `cosim_pages.{hpp,cpp}` | the reference's `scripts/eval/render_carla_obs_html.py`; `eval/scripts/eval/carla_run_layout.py`, `viz.py` `read_replay_source`, `read_replay_zlib` | after the routes: the replay page of each failed (or every) route run with its leaderboard panel (scores, infractions, a link to the frame of each) and the ego's infraction marks, and `obs_html/index.html`; reads route folders and tidied runs, takes the replay from a page rendered before when only that is left, removes a route run's older page |
-| `../app/cosim_pages_main.cpp` | `render_carla_obs_html.py` `main` | `spc_cosim_pages <run dir> [--routes <xml>] [--select failures\|all] [--workers <n>]` |
+| `nuplan_pages.{hpp,cpp}` | the reference's `scripts/eval/render_obs_html.py` but its parquet reading; `viz.py` `read_replay_zlib` | after a nuPlan run: the replay page of each selected scenario (a score below `--max-score`, a `--metric` below 1, `--tokens`) with its score panel (the score, every scored metric with a link to the step it was first violated at, the shadow env's collision step, nuPlan's comfort failures), `obs_html/index.html`, `--prune`; from `obs_html/page_data.json`, which `eval/scripts/eval/nuplan_page_data.py` (pandas, the nuPlan environment) writes first |
+| `../app/cosim_pages_main.cpp` | `render_carla_obs_html.py` `main`, `render_obs_html.py` `main` | `spc_cosim_pages <run dir> [--routes <xml>] [--select failures\|all] [--workers <n>]`; `spc_cosim_pages --nuplan <group dir> [--max-score <x>] [--metric <column>]... [--tokens <token>...] [--prune] [--workers <n>]` |
+| `cosim_obs_replay.{hpp,cpp}` | `obs_replay.py` `ObsReplayCapture` | the replay of a shadow env's policy agent (frames, clipped observation rows, policy outputs), written with the road elements near the ego's path; an explicit ghost (nuPlan's logged ego). Shared by `cosim_shadow` and `nuplan_planner` |
+| `cosim_json.hpp` | the reference's reads of the clients' dicts | members and numbers of the clients' JSON messages (both servers) |
+| `nuplan_bicycle.{hpp,cpp}` | `nuplan_bicycle.py` | the commands for nuPlan's kinematic bicycle model (low-pass gains, speed floor, stop snap, centre-acceleration cap) and its response (the tracking guard) |
+| `nuplan_bridge.{hpp,cpp}` | `nuplan_bridge.py` (its numeric half) | nuPlan frame <-> city-bin frame, the bin's traffic elements and lane points, the origin's cache (`<bin>.origin.json`) and registration (stop-line vote, translation ICP), light connectors onto stop lines, partner rows (VRU pad, nearest slots), light states |
+| `nuplan_planner.{hpp,cpp}` | `nuplan/planner.py` `OpenGigaFlowPlanner` (`_build`, `_sync`, `compute_planner_trajectory`, `_bicycle_action_trajectory`, ...), `arch.py` `_resolve_arch` via `cosim_env.hpp` `cosim_nuplan_env_setup` | one scenario: the shadow env on the city bin (C_acc from nuPlan's comfort bound), the route goals, per planning call the ego, partners, lights and goal window into the shadow env, the policy, the start-up jerk cap, one step, the bicycle commands; the replay with the logged ego as ghost |
+| `nuplan_server.{hpp,cpp}`, `../app/nuplan_server_main.cpp` | not in the reference (its planner ran in nuPlan's process) | `spc_nuplan_server --checkpoint <model> --socket-fd <fd> --scenario-tag <token>`, `--check-settings <json>`: the protocol of `eval/opengigaflow/ocean/cosim/nuplan/messages.py`, error answers, an idle timeout |
 
 Below it: `sim/sim_api.h` "Co-simulation" (`sim_vec_env_create_cosim` and the `sim_cosim_*` setters, the simulator's
 own `drive.h` co-sim functions), `src/env/drive_worker.hpp` (drive.py's Drive object; the shadow env is one with the
@@ -95,9 +102,52 @@ gets hit), with two small runs (the reference design; the second design with bf1
   stuck, the reference's server brakes the same way on every tick. Leaderboard 1.0 runs differ from run to run even with
   one server; Leaderboard 2.0 runs mostly repeat.
 
+## nuPlan
+
+nuplan-devkit imports the planner class (`eval/opengigaflow/ocean/cosim/nuplan/planner.py`, Hydra target
+`opengigaflow.ocean.cosim.nuplan.planner.OpenGigaFlowPlanner`) and calls it with its own Python objects, so the class
+stays Python, thin: it checks its settings once per process (`spc_nuplan_server --check-settings`), and in a
+scenario's first planning call starts one `spc_nuplan_server` (`NUPLAN_SERVER_BINARY`, through the CARLA agents'
+link) and sends what nuPlan's map says (`messages.py`: CaRL's route correction, the route's lanes, the roadblock goals,
+the signalised connectors near the ego, the logged ego for the replay; the city's GPKG landmarks when the city bin's
+origin is not cached); every call it sends the ego, the tracked objects (static clutter marked when its box lies on a
+lane) and the light statuses, and turns the reply into CaRL's `ActionTrajectory`. Every failure ends the server at
+once (nuPlan keeps failed runners referenced). The job (`eval/scripts/slurm/eval_nuplan.sh`) builds the server and
+`spc_cosim_pages` (`build_spc_program.sh`), evaluates `final_model.safetensors`, and renders the replay pages:
+`eval/scripts/eval/nuplan_page_data.py` reads what the pages show from nuPlan's parquet metric files (pandas, as the
+reference's `render_obs_html.py` read them) into `obs_html/page_data.json`, then `spc_cosim_pages --nuplan` renders.
+No simulator binding is built for nuPlan any more. `NUPLAN_RECORD_DIR=<dir>` records every message and reply of a
+scenario. A server holds one city bin: Las Vegas (87 MB) peaks at 646 MB per server, 223 MB of which is the program
+and its shared libraries.
+
+What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `eval/tests/spc/test_nuplan_messages.py`,
+`test_nuplan_planner_link.py`):
+- **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` ran the reference's
+  planner (put back from the reference checkout) in nuPlan's `run_simulation.py` on three Pittsburgh scenarios of
+  nuPlan's mini split (`tests/golden/nuplan/`, with the whole city bin) and recorded the thin planner's messages next
+  to what the reference computed. With the reference's policy outputs in the network's place, every observation row,
+  the origin, the light connectors' elements, the route goals, C_acc, per call the commands, raw action, goal window
+  and light states, and the replay file are the reference's bits; with the run's network on the CPU the commands
+  are within 2e-6 (`test_nuplan_planner`). The protocol through a socket, the settings with the reference's messages.
+- The bicycle commands with the reference's bits in every branch, the light matching, slots, pads, light states, the
+  origin cache and the registration (its ICP gives the reference's bits; on the real Pittsburgh bin it wrote exactly
+  the reference's origin), the goal window and the yellow countdown with the reference's own cases.
+- **In nuPlan, closed loop** (this machine, the golden scenarios): the thin planner's first messages are the
+  export's, and its commands stay within 2.2e-6 of the reference planner's over whole scenarios. Val14 on the cluster:
+  PLAN.md section 10.
+- **The replay pages byte for byte** (`test_nuplan_pages`): `tools/export_nuplan_page_goldens.py` ran the reference's
+  `render_obs_html.py` (put back from the reference checkout) three times on a synthetic group folder
+  (`tests/golden/nuplan/pages_input`: the aggregator's table with the real one's columns, the metric files, replays,
+  an older page as the only source of a scenario, a scenario without a score, one nuPlan never scored); every file of
+  `obs_html/` after each render is the reference's. `eval/tests/spc/test_nuplan_page_data.py` writes that folder's
+  `page_data.json` again byte for byte.
+
 ## Not ported
 
-- nuPlan's planner and AlpaSim's teacher (their evaluators import the Python package).
+- AlpaSim's teacher (its evaluator imports the Python package) and its replay pages
+  (`eval/scripts/eval/render_alpasim_obs_html.py`).
+- The reading of nuPlan's parquet metric files for the pages (`eval/scripts/eval/nuplan_page_data.py`, pandas): C++
+  has no parquet reader here, and the page data is a few hundred kilobytes.
 - The HTML report (`eval/scripts/eval/analyze_carla_cosim.py`, `REPORT=1`, off by default) stays Python and reads
   what the server writes (world log, telemetry); `tidy_carla_run.py` and the result parsers are plain Python without
   opengigaflow.

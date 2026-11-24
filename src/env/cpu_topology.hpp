@@ -33,6 +33,17 @@ std::vector<int> plan_worker_cpus(std::span<const CpuCore> cores, int worker_cou
 // Per worker, the [start, end) fraction of a resource its cache domain owns, in proportion to the domain's workers.
 std::vector<CacheDomainShare> cache_domain_shares(std::span<const std::string> worker_cache_domains);
 
+// Not in the reference (runtime.dedicated_maps). Per worker, a share for cache_domain_map_files: this rank's slice of
+// the map_count maps, [shard_index, shard_index + 1) / shard_count of them in the maps' golden-ratio spread order,
+// dealt to the workers in contiguous blocks in the order of their cache domains (by the domain's share, then worker
+// index). With at least as many workers as maps in the slice, every worker gets one map and every map floor or ceil
+// of worker_count / slice workers; with fewer workers, every worker gets floor or ceil of slice / worker_count maps
+// and every map one worker. The workers of a domain then share few maps, whose data stays in the domain's L3 cache.
+// worker_domain_shares: the workers' cache-domain shares (cache_domain_shares; one per worker), empty = all workers in
+// one domain. Throws EnvError when the slice is empty (more ranks than maps).
+std::vector<CacheDomainShare> dedicated_map_shares(std::span<const CacheDomainShare> worker_domain_shares,
+                                                   int worker_count, int map_count, int shard_index, int shard_count);
+
 // Where the driver thread runs relative to the pinned workers.
 enum class DriverCore {
     // vector.py:355-363: the last core is kept free of workers when there is more than one. Right for a driver that

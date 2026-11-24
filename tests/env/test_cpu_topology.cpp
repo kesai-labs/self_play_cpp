@@ -1,13 +1,17 @@
 // cpu_topology.cpp: ports of the pinning tests of test_vector_driver.py and rank_core_share of
-// test_training_transfers.py, plus sysfs parsing on a fixture tree and the affinity syscalls.
+// test_training_transfers.py, plus sysfs parsing on a fixture tree, the affinity syscalls and dedicated_map_shares
+// (not in the reference).
 #include "env/cpu_topology.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <format>
+#include <map>
 #include <set>
 #include <thread>
+#include <tuple>
 
 namespace {
 
@@ -94,6 +98,139 @@ TEST_CASE(cache_domain_shares_partition_a_resource_in_proportion_to_workers) {
     for (size_t worker : {0, 2, 5, 6}) CHECK(equal(shares[worker], 0.0, 0.5));
     for (size_t worker : {1, 4}) CHECK(equal(shares[worker], 0.5, 0.75));
     for (size_t worker : {3, 7}) CHECK(equal(shares[worker], 0.75, 1.0));
+}
+
+namespace {
+
+// Map files named by their index in file order; cache_domain_map_files returns the names it selects.
+std::vector<std::string> numbered_maps(int count) {
+    std::vector<std::string> maps;
+    for (int map = 0; map < count; ++map) maps.push_back(std::format("map_{:03d}.bin", map));
+    return maps;
+}
+
+// The one map each worker's share selects (a share that selects another number of maps fails the test).
+std::vector<std::string> selected_maps(const std::vector<spc::CacheDomainShare> &shares,
+                                       const std::vector<std::string> &maps) {
+    std::vector<std::string> chosen;
+    for (const spc::CacheDomainShare &share : shares) {
+        std::vector<std::string> selected = spc::cache_domain_map_files(maps, share);
+        CHECK_EQ(selected.size(), size_t{1});
+        chosen.push_back(selected.empty() ? std::string() : selected.front());
+    }
+    return chosen;
+}
+
+}  // namespace
+
+TEST_CASE(dedicated_map_shares_give_each_worker_one_map_and_the_shards_every_map_once) {
+    // (workers per rank, maps, ranks): the cluster's 128 workers per rank and 8 ranks, the dev PC's 32 workers,
+    // one rank, uneven divisions
+    const std::tuple<int, int, int> cases[] = {{128, 128, 8}, {32, 128, 8}, {16, 16, 1}, {7, 7, 1}, {130, 128, 8},
+                                               {34, 100, 3}, {5, 9, 2}};
+    for (auto [workers, map_count, shards] : cases) {
+        const std::vector<std::string> maps = numbered_maps(map_count);
+        std::set<std::string> every_shard;
+        size_t total = 0;
+        for (int shard = 0; shard < shards; ++shard) {
+            std::vector<std::string> chosen =
+                selected_maps(spc::dedicated_map_shares({}, workers, map_count, shard, shards), maps);
+            std::map<std::string, int> workers_per_map;
+            for (const std::string &map : chosen) ++workers_per_map[map];
+            // the slice holds this shard's share of the maps, and its maps' worker counts differ by at most one
+            const int slice = (shard + 1) * map_count / shards - shard * map_count / shards;
+            CHECK_EQ(static_cast<int>(workers_per_map.size()), slice);
+            for (const auto &[map, count] : workers_per_map) {
+                CHECK(count == workers / slice || count == (workers + slice - 1) / slice);
+                every_shard.insert(map);
+            }
+            total += workers_per_map.size();
+        }
+        // the shards partition the maps: disjoint (no map counted twice) and complete
+        CHECK_EQ(every_shard.size(), total);
+        CHECK_EQ(every_shard.size(), maps.size());
+    }
+}
+
+TEST_CASE(dedicated_map_shares_keep_a_cache_domains_workers_on_their_own_maps) {
+    // 32 workers dealt over two L3 domains as plan_worker_cpus deals them (alternating), rank 0 of 8 with 128 maps:
+    // each domain gets its own 8 of the rank's 16 maps, two workers on each
+    std::vector<std::string> domains;
+    for (int worker = 0; worker < 32; ++worker) domains.push_back(worker % 2 == 0 ? "a" : "b");
+    const std::vector<std::string> chosen =
+        selected_maps(spc::dedicated_map_shares(spc::cache_domain_shares(domains), 32, 128, 0, 8), numbered_maps(128));
+    std::set<std::string> maps_a, maps_b;
+    for (int worker = 0; worker < 32; ++worker) (worker % 2 == 0 ? maps_a : maps_b).insert(chosen[worker]);
+    CHECK_EQ(maps_a.size(), size_t{8});
+    CHECK_EQ(maps_b.size(), size_t{8});
+    for (const std::string &map : maps_a) CHECK(maps_b.count(map) == 0);
+    // three domains of 13, 13 and 6 workers on 7 maps: a domain shares at most one map with the next one
+    std::vector<std::string> uneven;
+    for (int worker = 0; worker < 32; ++worker) uneven.push_back(worker < 13 ? "x" : worker < 26 ? "y" : "z");
+    const std::vector<std::string> chosen_uneven =
+        selected_maps(spc::dedicated_map_shares(spc::cache_domain_shares(uneven), 32, 7, 0, 1), numbered_maps(7));
+    std::set<std::string> maps_x, maps_y, maps_z;
+    for (int worker = 0; worker < 32; ++worker) {
+        (worker < 13 ? maps_x : worker < 26 ? maps_y : maps_z).insert(chosen_uneven[worker]);
+    }
+    CHECK(maps_x.size() <= 4 && maps_y.size() <= 4 && maps_z.size() <= 3);
+    CHECK_EQ(maps_x.size() + maps_y.size() + maps_z.size() <= 7 + 2, true);
+}
+
+TEST_CASE(dedicated_map_shares_give_fewer_workers_than_maps_blocks_and_every_map_one_worker) {
+    // (workers per rank, maps, ranks): the trainer tests' 2 workers on 8 maps, the dev PC's 32 workers on all 128
+    // maps of one rank, uneven blocks, a slice that ends at the last map
+    const std::tuple<int, int, int> cases[] = {{2, 8, 1}, {3, 8, 1}, {32, 128, 1}, {48, 128, 1}, {5, 128, 8},
+                                               {4, 128, 8}, {7, 100, 3}};
+    for (auto [workers, map_count, shards] : cases) {
+        const std::vector<std::string> maps = numbered_maps(map_count);
+        std::set<std::string> every_shard;
+        size_t total = 0;
+        for (int shard = 0; shard < shards; ++shard) {
+            const int slice = (shard + 1) * map_count / shards - shard * map_count / shards;
+            REQUIRE(slice > workers);
+            std::set<std::string> this_shard;
+            for (const spc::CacheDomainShare &share : spc::dedicated_map_shares({}, workers, map_count, shard, shards)) {
+                const std::vector<std::string> block = spc::cache_domain_map_files(maps, share);
+                CHECK(static_cast<int>(block.size()) == slice / workers ||
+                      static_cast<int>(block.size()) == (slice + workers - 1) / workers);
+                for (const std::string &map : block) CHECK(this_shard.insert(map).second);  // one worker per map
+                total += block.size();
+            }
+            CHECK_EQ(static_cast<int>(this_shard.size()), slice);
+            every_shard.insert(this_shard.begin(), this_shard.end());
+        }
+        CHECK_EQ(every_shard.size(), total);
+        CHECK_EQ(every_shard.size(), maps.size());
+    }
+    // two domains of 16 workers on one rank's 128 maps: each domain's workers cover their own 64 maps
+    std::vector<std::string> domains;
+    for (int worker = 0; worker < 32; ++worker) domains.push_back(worker % 2 == 0 ? "a" : "b");
+    const std::vector<spc::CacheDomainShare> shares =
+        spc::dedicated_map_shares(spc::cache_domain_shares(domains), 32, 128, 0, 1);
+    std::set<std::string> maps_a, maps_b;
+    for (int worker = 0; worker < 32; ++worker) {
+        for (const std::string &map : spc::cache_domain_map_files(numbered_maps(128), shares[worker])) {
+            (worker % 2 == 0 ? maps_a : maps_b).insert(map);
+        }
+    }
+    CHECK_EQ(maps_a.size(), size_t{64});
+    CHECK_EQ(maps_b.size(), size_t{64});
+    for (const std::string &map : maps_a) CHECK(maps_b.count(map) == 0);
+}
+
+TEST_CASE(dedicated_map_shares_refuse_a_rank_without_maps) {
+    auto refused = [](int workers, int map_count, int shard, int shards) {
+        try {
+            spc::dedicated_map_shares({}, workers, map_count, shard, shards);
+        } catch (const spc::EnvError &) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(refused(4, 3, 1, 8));  // shard 1 of 8 of 3 maps gets none
+    CHECK(!refused(4, 128, 0, 8));
+    CHECK(!refused(16, 128, 7, 8));
 }
 
 TEST_CASE(the_last_core_is_kept_for_the_driver) {

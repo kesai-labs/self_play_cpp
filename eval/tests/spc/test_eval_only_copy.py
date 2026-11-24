@@ -31,12 +31,11 @@ EVALUATION_MODULES = (
     "opengigaflow.rl",
     "opengigaflow.viz",
     "opengigaflow.ocean.cuda_slot_encoder",
-    "opengigaflow.ocean.cosim.obs_replay",
     "opengigaflow.ocean.cosim.mp4",
     "opengigaflow.ocean.cosim.carla.lb1.lb1_protocol",
     "opengigaflow.ocean.cosim.carla.lb1.policy_server_link",  # not in the reference: the agents' server link
     "opengigaflow.ocean.cosim.nuplan_bridge",
-    "opengigaflow.ocean.cosim.nuplan_bicycle",
+    "opengigaflow.ocean.cosim.nuplan.messages",  # not in the reference: what the planner sends spc_nuplan_server
 )
 # need a simulator package of their own environment (CARLA, nuPlan), so they cannot be imported here; the launchers
 # check where they come from (scripts/slurm/eval_*.sh)
@@ -109,18 +108,27 @@ def test_no_module_comes_from_another_source_checkout():
 ORIGIN_CHECK_SCRIPT = EVAL_ROOT / "scripts" / "check_import_origin.py"
 
 
-def run_origin_check(python_path_entries):
+def run_origin_check(python_path_entries, modules=()):
     environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     environment["PYTHONPATH"] = os.pathsep.join(str(entry) for entry in python_path_entries)
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
-    command = [sys.executable, str(ORIGIN_CHECK_SCRIPT), str(EVAL_ROOT)]
+    command = [sys.executable, str(ORIGIN_CHECK_SCRIPT), str(EVAL_ROOT), *modules]
     return subprocess.run(command, env=environment, capture_output=True, text=True)
 
 
 def test_the_launchers_origin_check_passes_for_this_copy():
     result = run_origin_check([EVAL_ROOT])
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "all from" in result.stdout and "binding" in result.stdout
+    assert "all from" in result.stdout and "binding: binding." in result.stdout
+
+
+def test_the_launchers_origin_check_imports_the_modules_it_is_given():
+    """The nuPlan launcher names its planner, whose process needs no simulator binding: none is imported then."""
+    result = run_origin_check([EVAL_ROOT], ["opengigaflow.ocean.cosim.carla.lb1.policy_server_link"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "all from" in result.stdout and "(no simulator binding)" in result.stdout
+    result = run_origin_check([EVAL_ROOT], ["opengigaflow.ocean.cosim.no_such_module"])
+    assert result.returncode != 0 and "No module named" in result.stderr
 
 
 def test_the_launchers_origin_check_names_a_module_of_another_checkout(tmp_path):

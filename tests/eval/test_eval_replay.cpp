@@ -222,6 +222,25 @@ TEST_CASE(failure_rerun_replays_are_the_references) {
         }
         CHECK_EQ(eval_replay_stem(*capture.scenario.map_name, episode.seed, static_cast<int>(episode_idx)) + ".replay.zlib",
                  expected.replay_file);
+
+        // an explicit ghost (the co-sims' replay["ghost_f32"]) replaces exactly the ghost chunk
+        EvalReplayPolicy with_ghost = policy;
+        std::vector<float> ghost(static_cast<size_t>(policy.frame_count) * std::max(1, policy.agent_count) * 5);
+        for (size_t value = 0; value < ghost.size(); ++value) ghost[value] = 0.25f * static_cast<float>(value % 97);
+        with_ghost.ghost_f32 = ghost;
+        const std::vector<uint8_t> ghosted = eval_replay_raw(capture, with_ghost, env_config);
+        REQUIRE(ghosted.size() == raw.size());
+        size_t chunk_offset = 0;
+        for (const auto &[name, bytes, crc] : expected.chunks) {
+            const uint8_t *chunk = ghosted.data() + data_start + chunk_offset;
+            if (name == "ghost_f32") {
+                REQUIRE(bytes == ghost.size() * sizeof(float));
+                CHECK(std::memcmp(chunk, ghost.data(), bytes) == 0);
+            } else {
+                CHECK_EQ(golden::crc32_zlib(chunk, bytes), crc);
+            }
+            chunk_offset += bytes + (4 - bytes % 4) % 4;
+        }
     }
     eval_pool_destroy(pool);
 }

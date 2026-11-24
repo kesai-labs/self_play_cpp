@@ -1,43 +1,15 @@
-"""nuPlan <-> OpenGigaFlow city-bin frame (translation only) and nuPlan readback; nuplan is imported lazily."""
+"""nuPlan's map read for the nuPlan planner (Hydra target opengigaflow.ocean.cosim.nuplan.planner): the lane-graph
+route, the roadblock goals and the static objects on lanes; nuplan is imported lazily.
 
-from pathlib import Path
+Adapted (eval/README.md): the reference's module also held the planner's numeric readback (the city-bin frame, the
+bin's geometry and origin registration, the light matching, the partner rows and light states), which
+spc_nuplan_server does now (src/cosim/nuplan_bridge.hpp, tested against the reference in tests/cosim); what is left
+is the reference's code unchanged, the part that needs nuPlan's Python map API.
+"""
 
 import numpy as np
 
-import data_utils.mirror_map_bin as _mbin
-
-
-TRAFFIC_TYPE_LIGHT = 1  # matches the CARLA bins' traffic-element type
-
-# nuPlan TrackedObjectType -> OpenGigaFlow agent type (1=vehicle 2=ped 3=cyclist)
-_NUPLAN_AGENT_TYPE = {"VEHICLE": 1, "PEDESTRIAN": 2, "BICYCLE": 3}
-
-# nuPlan TrafficLightStatusType -> light state; training never produces UNKNOWN, so unknown or unreported is GREEN
-LIGHT_STATE_RED = 1
-LIGHT_STATE_YELLOW = 2
-LIGHT_STATE_GREEN = 3
-_NUPLAN_LIGHT_STATE = {
-    "RED": LIGHT_STATE_RED,
-    "YELLOW": LIGHT_STATE_YELLOW,
-    "GREEN": LIGHT_STATE_GREEN,
-    "UNKNOWN": LIGHT_STATE_GREEN,
-}
-
 ROUTE_SEARCH_DEPTH_BLOCKS = 30  # PDM's Dijkstra window over route roadblocks
-
-
-class NuPlanTransform:
-    """Translation-only nuPlan <-> bin-frame transform for one scenario."""
-
-    def __init__(self, origin_x: float, origin_y: float):
-        self.ox = float(origin_x)
-        self.oy = float(origin_y)
-
-    def loc_to_bin(self, x, y):
-        return x - self.ox, y - self.oy
-
-    def bin_to_loc(self, bx, by):
-        return bx + self.ox, by + self.oy
 
 
 def route_lane_ids(map_api, route_roadblock_ids, start_x: float, start_y: float, start_heading: float):
@@ -140,139 +112,6 @@ def extend_route_past_loop_cut(corrected_ids, raw_ids):
     return corrected + raw[raw.index(corrected[-1]) + 1 :]
 
 
-def logged_ego_boxes(scenario, transform: NuPlanTransform) -> np.ndarray:
-    """Human-driven ego per scenario iteration -> (N, 5) float32 [x, y, heading, length, width], bin frame."""
-    iteration_count = scenario.get_number_of_iterations()
-    boxes = np.zeros((iteration_count, 5), np.float32)
-    for i in range(iteration_count):
-        state = scenario.get_ego_state_at_iteration(i)
-        bx, by = transform.loc_to_bin(float(state.center.x), float(state.center.y))
-        footprint = state.car_footprint
-        boxes[i] = (bx, by, float(state.center.heading), float(footprint.length), float(footprint.width))
-    return boxes
-
-
-def read_bin_geometry(bin_path: Path) -> dict:
-    """Bin-frame traffic elements of a bin: stop_line_centers (K, 2), stop_lines (K, 4) [x1, y1, x2, y2],
-    stop_line_headings (K,) [rad], traffic_types (K,) and num_traffic K."""
-    data = _mbin.read_bin(Path(bin_path))
-    stop_lines = np.array(
-        [[t["stop_line"][0], t["stop_line"][1], t["stop_line"][3], t["stop_line"][4]] for t in data["traffic"]],
-        dtype=np.float64,
-    ).reshape(-1, 4)
-    centers = 0.5 * (stop_lines[:, 0:2] + stop_lines[:, 2:4])
-    stop_line_headings = np.array([t["heading"] for t in data["traffic"]], dtype=np.float64)
-    traffic_types = np.array([t["type"] for t in data["traffic"]], dtype=np.int32)
-    return {
-        "stop_line_centers": centers,
-        "stop_lines": stop_lines,
-        "stop_line_headings": stop_line_headings,
-        "traffic_types": traffic_types,
-        "num_traffic": len(centers),
-    }
-
-
-def fit_translation(src: np.ndarray, ref: np.ndarray, init=None, iterations: int = 50, max_points: int = 2000):
-    """(t (2,), median residual [m]): translation-only ICP of src + t onto ref, two samplings of the same curves;
-    callers reject large residuals rather than trust a bad fit."""
-    src = np.asarray(src, np.float64).reshape(-1, 2)
-    ref = np.asarray(ref, np.float64).reshape(-1, 2)
-    if len(src) < 2 or len(ref) < 2:
-        raise ValueError("fit_translation needs at least 2 points in src and ref")
-    if len(src) > max_points:
-        src = src[np.linspace(0, len(src) - 1, max_points).astype(int)]
-
-    from scipy.spatial import cKDTree
-
-    nearest = cKDTree(ref).query
-    t = np.asarray(init, np.float64) if init is not None else ref.mean(0) - src.mean(0)
-    for _ in range(iterations):
-        dist, j = nearest(src + t)
-        step = (ref[j] - (src + t)).mean(0)
-        t = t + step
-        if float(np.hypot(*step)) < 1e-6:
-            break
-    dist, _ = nearest(src + t)
-    return t, float(np.median(dist))
-
-
-def read_bin_lane_points(bin_path: Path, max_points: int = 200_000) -> np.ndarray:
-    """(N, 2) float64 lane-centerline vertices of a bin (road types 0-9), uniformly subsampled to max_points."""
-    data = _mbin.read_bin(Path(bin_path))
-    pts = [
-        np.stack([np.asarray(r["x"], np.float64), np.asarray(r["y"], np.float64)], axis=1)
-        for r in data["roads"]
-        if 0 <= r["type"] <= 9
-    ]
-    if not pts:
-        raise ValueError(f"{bin_path}: no lane elements to register against")
-    out = np.concatenate(pts)
-    if len(out) > max_points:
-        out = out[np.linspace(0, len(out) - 1, max_points).astype(int)]
-    return out
-
-
-def coarse_translation_vote(src: np.ndarray, ref: np.ndarray, grid: float = 5.0) -> np.ndarray:
-    """Translation between two sparse constellations of the same landmarks: every ref - src pair votes on a grid-m
-    cell, the median of the diffs near the winner is a few-metre init for fit_translation."""
-    src = np.asarray(src, np.float64).reshape(-1, 2)
-    ref = np.asarray(ref, np.float64).reshape(-1, 2)
-    if len(src) < 3 or len(ref) < 3:
-        raise ValueError("coarse_translation_vote needs at least 3 landmarks per side")
-    if len(src) > 3000:
-        src = src[np.linspace(0, len(src) - 1, 3000).astype(int)]
-    if len(ref) > 3000:
-        ref = ref[np.linspace(0, len(ref) - 1, 3000).astype(int)]
-
-    d = (ref[None, :, :] - src[:, None, :]).reshape(-1, 2)
-    keys = np.round(d / grid).astype(np.int64)
-    hashed = keys[:, 0] * 1_000_003 + keys[:, 1]
-    vals, counts = np.unique(hashed, return_counts=True)
-    t0 = d[hashed == vals[counts.argmax()]].mean(axis=0)
-    near = d[np.hypot(d[:, 0] - t0[0], d[:, 1] - t0[1]) < 1.5 * grid]
-    return np.median(near, axis=0)
-
-
-LIGHT_MATCH_MAX_DIST_M = 15.0  # nuPlan connector entries sit up to 14 m before/after the bin stop line
-# keeps skewed stop lines, rejects cross-street (90) and oncoming (180)
-LIGHT_MATCH_MAX_HEADING_DIFF_RAD = np.radians(75.0)
-
-
-def point_to_segment_distance(px: float, py: float, segments: np.ndarray) -> np.ndarray:
-    """Distance from (px, py) to each segment of a (K, 4) [x1, y1, x2, y2] array."""
-    ax, ay, bx, by = segments[:, 0], segments[:, 1], segments[:, 2], segments[:, 3]
-    dx, dy = bx - ax, by - ay
-    length_sq = np.maximum(dx * dx + dy * dy, 1e-9)
-    t = np.clip(((px - ax) * dx + (py - ay) * dy) / length_sq, 0.0, 1.0)
-    return np.hypot(ax + t * dx - px, ay + t * dy - py)
-
-
-def match_connectors_to_stop_lines(
-    connector_entries: dict,
-    transform: NuPlanTransform,
-    stop_lines: np.ndarray,
-    stop_line_headings: np.ndarray,
-    traffic_types: np.ndarray,
-    max_dist_m: float = LIGHT_MATCH_MAX_DIST_M,
-    max_heading_diff_rad: float = LIGHT_MATCH_MAX_HEADING_DIFF_RAD,
-) -> dict:
-    """{lane_connector_id: bin traffic element idx}: each connector entry pose (x, y, heading in nuPlan map coordinates)
-    takes the nearest light stop line within max_dist_m facing its travel direction, measured to the line segment."""
-    mapping = {}
-    is_light = traffic_types == TRAFFIC_TYPE_LIGHT
-    for cid, (x, y, heading) in connector_entries.items():
-        bx, by = transform.loc_to_bin(x, y)
-        heading_diff = np.abs((stop_line_headings - heading + np.pi) % (2.0 * np.pi) - np.pi)
-        candidate = is_light & (heading_diff <= max_heading_diff_rad)
-        if not candidate.any():
-            continue
-        dist = np.where(candidate, point_to_segment_distance(bx, by, stop_lines), np.inf)
-        j = int(dist.argmin())
-        if dist[j] <= max_dist_m:
-            mapping[str(cid)] = j
-    return mapping
-
-
 MOVING_PARTNER_TYPES = ("VEHICLE", "PEDESTRIAN", "BICYCLE")  # the only types the training bins turn into agents
 STATIC_PARTNER_TYPES = ("TRAFFIC_CONE", "BARRIER", "CZONE_SIGN", "GENERIC_OBJECT")
 # lane connectors match by centerline (lanes by polygon): reach every connector whose polygon can touch the box
@@ -313,73 +152,3 @@ def partner_tracked_objects(tracked_objects, map_api, static_on_lane: dict):
         if on_lane:
             kept.append(obj)
     return kept
-
-
-VRU_PARTNER_TYPE_IDS = (_NUPLAN_AGENT_TYPE["PEDESTRIAN"], _NUPLAN_AGENT_TYPE["BICYCLE"])
-
-
-def pad_vru_partner_sizes(types, lengths, widths, pad_m: float):
-    """Pedestrian and bicycle boxes grow by pad_m in length and width (0.8 puts every nuPlan pedestrian
-    and bicycle strictly above the 0.8 x 0.8 m training minimum). Other types untouched."""
-    vru = np.isin(types, VRU_PARTNER_TYPE_IDS)
-    lengths = np.where(vru, lengths + pad_m, lengths).astype(np.float32)
-    widths = np.where(vru, widths + pad_m, widths).astype(np.float32)
-    return lengths, widths
-
-
-def nearest_partner_slots(x, y, ego_x: float, ego_y: float, slots: int):
-    """Row order for at most `slots` partners: the devkit order when they fit, else nearest to the ego first."""
-    if len(x) <= slots:
-        return np.arange(len(x))
-    distance_sq = (np.asarray(x, np.float64) - ego_x) ** 2 + (np.asarray(y, np.float64) - ego_y) ** 2
-    return np.argsort(distance_sq, kind="stable")[:slots]
-
-
-def tracked_objects_to_arrays(tracked_objects, transform: NuPlanTransform):
-    """nuPlan DetectionsTracks objects -> (x, y, heading, vx, vy, types, lengths, widths) arrays in the bin frame."""
-    x, y, h, vx, vy, tp, ln, wd = [], [], [], [], [], [], [], []
-    for obj in tracked_objects:
-        bx, by = transform.loc_to_bin(obj.center.x, obj.center.y)
-        v = getattr(obj, "velocity", None)
-        x.append(bx)
-        y.append(by)
-        h.append(float(obj.center.heading))
-        vx.append(float(v.x) if v is not None else 0.0)
-        vy.append(float(v.y) if v is not None else 0.0)
-        tp.append(_NUPLAN_AGENT_TYPE.get(obj.tracked_object_type.name, 1))
-        ln.append(float(obj.box.length))
-        wd.append(float(obj.box.width))
-    return (
-        np.array(x, np.float32),
-        np.array(y, np.float32),
-        np.array(h, np.float32),
-        np.array(vx, np.float32),
-        np.array(vy, np.float32),
-        np.array(tp, np.int32),
-        np.array(ln, np.float32),
-        np.array(wd, np.float32),
-    )
-
-
-_LIGHT_RESTRICTIVENESS = {LIGHT_STATE_RED: 0, LIGHT_STATE_YELLOW: 1, LIGHT_STATE_GREEN: 2}
-
-
-def traffic_light_states(
-    traffic_light_data, connector_map: dict, num_traffic: int, route_connector_ids=()
-) -> np.ndarray:
-    """Per-element light states from PlannerInput.traffic_light_data: connectors share stop-line elements, so a route
-    element takes its route connector's status, any other the most restrictive reported one; unreported = GREEN."""
-    states = np.full(num_traffic, LIGHT_STATE_GREEN, dtype=np.int32)
-    on_route = set(str(cid) for cid in route_connector_ids)
-    route_elements = {connector_map[cid] for cid in on_route if cid in connector_map}
-    for tl in traffic_light_data:
-        cid = str(tl.lane_connector_id)
-        j = connector_map.get(cid)
-        if j is None:
-            continue
-        state = _NUPLAN_LIGHT_STATE[tl.status.name]
-        if cid in on_route:
-            states[j] = state
-        elif j not in route_elements and _LIGHT_RESTRICTIVENESS[state] < _LIGHT_RESTRICTIVENESS[int(states[j])]:
-            states[j] = state
-    return states

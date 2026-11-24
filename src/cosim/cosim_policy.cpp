@@ -318,4 +318,13 @@ void cosim_policy_forward(const CosimPolicy &policy, std::span<const float> obse
     output.action = {std::clamp(long_norm, -1.0f, 1.0f), std::clamp(lat_norm, -1.0f, 1.0f)};
 }
 
+CosimPolicyFunction cosim_policy_function(const CosimPolicy &policy) {
+    return [&policy](std::span<const float> row, bool with_details) {
+        CosimPolicyOutput output;
+        cosim_policy_forward(policy, row, with_details, output);
+        return CosimPolicyStep{output.action, output.action_index, output.value, output.entropy,
+                               std::move(output.probs), std::move(output.pools)};
+    };
+}
+
 }  // namespace spc

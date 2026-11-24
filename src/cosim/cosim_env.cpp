@@ -124,8 +124,60 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
     }
     CosimEnvSetup setup;
     setup.env = config.env;
-    setup.cosim = SimCosimSettings{.partner_slots = agent_slots - 1, .eval_semantics = 1};
+    // shadow_ego.py leaves conditioning_accel_scale at drive.py's 1.0 (nuPlan's planner does not)
+    setup.cosim = SimCosimSettings{.partner_slots = agent_slots - 1, .eval_semantics = 1, .conditioning_accel_scale = 1.0};
     setup.agent_slots = agent_slots;
+    char error[SIM_ERROR_CAPACITY] = {};
+    if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
+        return std::unexpected(std::format("shadow env settings: {}", error));
+    }
+    return setup;
+}
+
+std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerConfig &run,
+                                                                 const CosimNuplanSettings &settings) {
+    TrainerConfig config = run;
+    for (const auto &[key, value] : kCleanEvalOverrides) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    for (const auto &[key, value] : kCosimEvalOverrides) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    // _resolve_arch's overrides: env_overrides first, then the structural keys (later keys of one dict win)
+    for (const auto &[key, value] : settings.env_overrides) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    const std::pair<std::string_view, std::string> structural[] = {
+        {"map_dir", cfg::format_scalar(settings.city_bin)},
+        {"num_maps", "1"},
+        {"num_agents", "1"},
+        {"min_agents_per_env", "1"},
+        {"goal_source", "external"},
+        // training semantics: a window's final goal clears only below goal_speed
+        {"goal_reach_requires_speed", "true"},
+        // lockstep with nuPlan's planning iterations, not the training dt
+        {"dt", cfg::format_scalar(settings.dt)},
+        {"scenario_length", std::to_string(settings.iterations + kCosimScenarioLengthMarginSteps)},
+        {"resample_frequency", "0"},
+        // the external sim owns the episode: termination_mode 1 would reset the pool, ego included
+        {"termination_mode", "false"},
+        // enforcement off (the flags still fire): a "stop" latch would freeze the ego for good
+        {"collision_behavior", "ignore"},
+        {"offroad_behavior", "ignore"},
+        {"traffic_light_behavior", "ignore"},
+    };
+    for (const auto &[key, value] : structural) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    SimCosimConstants constants{};
+    sim_cosim_constants(&constants);
+    CosimEnvSetup setup;
+    setup.env = config.env;
+    // C_acc conditioning: the jerk model's positive acceleration capped at the planner's cap instead of 2.5 m/s^2
+    setup.cosim = SimCosimSettings{.partner_slots = settings.num_agents - 1,
+                                   .eval_semantics = 1,
+                                   .conditioning_accel_scale = kNuplanEgoAccelCapMps2 / constants.accel_long_max};
+    setup.agent_slots = settings.num_agents;
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
         return std::unexpected(std::format("shadow env settings: {}", error));

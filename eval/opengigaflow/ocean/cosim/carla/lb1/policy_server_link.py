@@ -1,7 +1,8 @@
 """The policy server of a leaderboard agent as a child process (not in the reference, which had this class inside
 lb1/leaderboard_agent.py and ran the Leaderboard 2.0 agent's shadow env in the agent's own process): one server per
 route, lb1_protocol on an inherited socket, one request/reply per message. Python 3.7 and the standard library only:
-the Leaderboard 1.0 agent (garage env, Python 3.7) and the Leaderboard 2.0 agent (carl env, Python 3.10) both use it.
+the Leaderboard 1.0 agent (garage env, Python 3.7) and the Leaderboard 2.0 agent (carl env, Python 3.10) both use it,
+and so does nuPlan's planner (nuplan/planner.py: spc_nuplan_server, one per scenario, through its own variables).
 
 The server is the program COSIM_SERVER_BINARY names: this repository's C++ spc_cosim_server (src/cosim/README.md), with
 the run's model file (final_model.safetensors) as checkpoint. The reference's policy_server.py, which this link ran
@@ -34,23 +35,34 @@ SERVER_EXIT_TIMEOUT_S = 60.0
 class PolicyServerLink:
     """The policy server as a child process, one request/reply per message."""
 
-    def __init__(self, checkpoint, route_tag, log_prefix):
+    def __init__(
+        self,
+        checkpoint,
+        route_tag,
+        log_prefix,
+        binary_variable="COSIM_SERVER_BINARY",
+        tag_option="--route-tag",
+        record_dir_variable="COSIM_RECORD_DIR",
+    ):
+        """binary_variable names the environment variable that holds the server program (CARLA: spc_cosim_server,
+        nuPlan: NUPLAN_SERVER_BINARY, spc_nuplan_server), tag_option its option for the route or scenario tag,
+        record_dir_variable the variable of the recording folder."""
         self.log_prefix = log_prefix
-        binary = os.environ.get("COSIM_SERVER_BINARY", "")
+        binary = os.environ.get(binary_variable, "")
         if not binary or not Path(binary).is_file():
             raise FileNotFoundError(
-                "COSIM_SERVER_BINARY={!r} names no program (spc_cosim_server; the job scripts set it)".format(binary)
+                "{}={!r} names no program (the job scripts set it)".format(binary_variable, binary)
             )
         self.name = Path(binary).name
         self.sock, child_sock = socket.socketpair()
         self.sock.settimeout(PROTOCOL_TIMEOUT_S)
         env = {k: v for k, v in os.environ.items() if k not in SERVER_ENV_DROPPED}
         command = [str(Path(binary).resolve()), "--checkpoint", checkpoint]  # the server starts in REPO_ROOT
-        command += ["--socket-fd", str(child_sock.fileno()), "--route-tag", route_tag]
+        command += ["--socket-fd", str(child_sock.fileno()), tag_option, route_tag]
         self.process = subprocess.Popen(command, cwd=str(REPO_ROOT), env=env, pass_fds=(child_sock.fileno(),))
         child_sock.close()
         self.messages_file = self.replies_file = None
-        record_dir = os.environ.get("COSIM_RECORD_DIR", "")
+        record_dir = os.environ.get(record_dir_variable, "")
         if record_dir:
             Path(record_dir).mkdir(parents=True, exist_ok=True)
             self.messages_file = open(str(Path(record_dir) / (route_tag + ".messages.jsonl")), "w")

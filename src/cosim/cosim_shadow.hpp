@@ -17,6 +17,7 @@
 #include "cosim/cosim_env.hpp"
 #include "cosim/cosim_goals.hpp"
 #include "cosim/cosim_npz.hpp"
+#include "cosim/cosim_obs_replay.hpp"
 #include "cosim/cosim_ground_truth.hpp"
 #include "cosim/cosim_pedals.hpp"
 #include "cosim/cosim_policy.hpp"
@@ -89,17 +90,6 @@ struct CosimSnapshot {
     std::vector<std::array<double, 3>> light_timers;               // [id, elapsed s, yellow time s]
     int64_t ego_light_id = -1;                                     // -1: none
 };
-
-// What the policy gives for one observation row.
-struct CosimPolicyStep {
-    std::array<float, 2> action{};  // the continuous action the shadow env executes
-    int action_index = -1;          // the discrete class behind it (the replay's action_index)
-    float value = 0.0f, entropy = 0.0f;
-    std::vector<float> probs;
-    std::vector<CosimPoolCounts> pools;
-};
-// with_details: the replay wants value, entropy, probabilities and pool winners too.
-using CosimPolicyFunction = std::function<CosimPolicyStep(std::span<const float> observation_row, bool with_details)>;
 
 struct CosimStepResult {
     std::array<float, 2> action{};
@@ -217,16 +207,7 @@ class ShadowEgo {
         std::vector<std::vector<int8_t>> lights;
         std::vector<std::vector<float>> light_yellow_s;
     } world_log_;
-    struct ObsReplay {
-        EvalReplayCapture env;
-        EvalReplayPolicy policy;
-    };
-    std::optional<ObsReplay> obs_replay_;
+    std::optional<CosimObsReplay> obs_replay_;
 };
-
-// The .replay.zlib (and page) of an obs replay: obs_replay.py write. Exposed for tests: the uncompressed payload of
-// what finish() writes.
-std::vector<uint8_t> cosim_obs_replay_raw(const EvalReplayCapture &env, const EvalReplayPolicy &policy,
-                                          const SimEnvConfig &env_config);
 
 }  // namespace spc

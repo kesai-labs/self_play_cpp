@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <set>
+#include <span>
 #include <stdfloat>
 #include <thread>
 #include <unistd.h>
@@ -349,6 +351,62 @@ TEST_CASE(pinned_workers_run_on_their_planned_cpu) {
     for (int cpu : worker_cpus) CHECK(std::find(driver_cpus.begin(), driver_cpus.end(), cpu) == driver_cpus.end());
     spc::env_pool_release_driver_thread(pool);
     CHECK_EQ(spc::current_thread_affinity(), process_cpus);
+    spc::env_pool_destroy(pool);
+}
+
+TEST_CASE(dedicated_maps_give_every_worker_one_map_of_its_ranks_slice) {
+    // rank 0 of 2 with the 8 maps: 4 maps for 4 workers, one each, and the workers step on them
+    SimEnvConfig env_config = small_config();
+    spc::EnvPoolConfig config = pool_config(4, 2, false);
+    config.dedicated_maps = true;
+    config.map_shard_index = 0;
+    config.map_shard_count = 2;
+    spc::EnvPool *pool = spc::env_pool_create(env_config, config);
+    const std::vector<spc::CacheDomainShare> &shares = spc::env_pool_worker_shares(pool);
+    REQUIRE(shares.size() == size_t{4});
+    const std::vector<std::string> maps = spc::list_map_files(env_config);
+    std::set<std::string> chosen;
+    for (const spc::CacheDomainShare &share : shares) {
+        std::vector<std::string> selected =
+            spc::cache_domain_map_files(std::span(maps).first(static_cast<size_t>(env_config.num_maps)), share);
+        CHECK_EQ(selected.size(), size_t{1});
+        if (!selected.empty()) chosen.insert(selected.front());
+    }
+    CHECK_EQ(chosen.size(), size_t{4});
+    spc::env_pool_async_reset(pool, 7);
+    std::vector<float> actions(static_cast<size_t>(2 * 2 * env_config.num_agents), 0.0f);
+    for (int recv = 0; recv < 4; ++recv) {
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        CHECK_EQ(batch.agent_row_count, 2 * env_config.num_agents);
+        spc::env_pool_send(pool, actions.data());
+    }
+    spc::env_pool_destroy(pool);
+}
+
+TEST_CASE(dedicated_maps_give_fewer_workers_than_maps_a_block_each) {
+    // one rank, 2 workers, the 8 maps (the trainer tests' setting): 4 maps each, every map one worker
+    SimEnvConfig env_config = small_config();
+    spc::EnvPoolConfig config = pool_config(2, 2, false);
+    config.dedicated_maps = true;
+    spc::EnvPool *pool = spc::env_pool_create(env_config, config);
+    const std::vector<spc::CacheDomainShare> &shares = spc::env_pool_worker_shares(pool);
+    REQUIRE(shares.size() == size_t{2});
+    const std::vector<std::string> maps = spc::list_map_files(env_config);
+    std::set<std::string> chosen;
+    for (const spc::CacheDomainShare &share : shares) {
+        std::vector<std::string> selected =
+            spc::cache_domain_map_files(std::span(maps).first(static_cast<size_t>(env_config.num_maps)), share);
+        CHECK_EQ(selected.size(), size_t{4});
+        chosen.insert(selected.begin(), selected.end());
+    }
+    CHECK_EQ(chosen.size(), size_t{8});
+    spc::env_pool_async_reset(pool, 7);
+    std::vector<float> actions(static_cast<size_t>(2 * 2 * env_config.num_agents), 0.0f);
+    for (int recv = 0; recv < 4; ++recv) {
+        spc::EnvBatch batch = spc::env_pool_recv(pool);
+        CHECK_EQ(batch.agent_row_count, 2 * env_config.num_agents);
+        spc::env_pool_send(pool, actions.data());
+    }
     spc::env_pool_destroy(pool);
 }
 

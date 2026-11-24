@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <numeric>
 #include <sched.h>
 
 namespace spc {
@@ -109,6 +112,42 @@ std::vector<CacheDomainShare> cache_domain_shares(std::span<const std::string> w
     for (const std::string &domain : worker_cache_domains) {
         auto found = std::find(domain_keys.begin(), domain_keys.end(), domain);
         shares.push_back(domain_shares[static_cast<size_t>(found - domain_keys.begin())]);
+    }
+    return shares;
+}
+
+std::vector<CacheDomainShare> dedicated_map_shares(std::span<const CacheDomainShare> worker_domain_shares,
+                                                   int worker_count, int map_count, int shard_index, int shard_count) {
+    SPC_CHECK(worker_count > 0 && map_count > 0 && shard_count > 0 && shard_index >= 0 && shard_index < shard_count,
+              "dedicated maps: {} workers, {} maps, shard {} of {}", worker_count, map_count, shard_index, shard_count);
+    SPC_CHECK(worker_domain_shares.empty() || worker_domain_shares.size() == static_cast<size_t>(worker_count),
+              "dedicated maps: {} domain shares for {} workers", worker_domain_shares.size(), worker_count);
+    // the slice's positions in the spread order, in integers so that the shards partition the maps exactly
+    const int64_t first = static_cast<int64_t>(shard_index) * map_count / shard_count;
+    const int64_t last = static_cast<int64_t>(shard_index + 1) * map_count / shard_count;
+    const int64_t slice = last - first;
+    if (slice < 1) {
+        throw EnvError(std::format("dedicated maps: shard {} of {} gets none of the {} maps (more ranks than maps; "
+                                   "set runtime.dedicated_maps=false)", shard_index, shard_count, map_count));
+    }
+    std::vector<int> order(static_cast<size_t>(worker_count));
+    std::iota(order.begin(), order.end(), 0);
+    if (!worker_domain_shares.empty()) {
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return worker_domain_shares[static_cast<size_t>(a)].start < worker_domain_shares[static_cast<size_t>(b)].start;
+        });
+    }
+    std::vector<CacheDomainShare> shares(static_cast<size_t>(worker_count));
+    for (int k = 0; k < worker_count; ++k) {
+        // the k-th worker's positions [k slice / W, (k + 1) slice / W) of the slice, at least the first of them:
+        // one map while there are at least as many workers as maps, a block of floor or ceil of slice / W otherwise
+        const int64_t begin = first + static_cast<int64_t>(k) * slice / worker_count;
+        const int64_t end = std::max(first + static_cast<int64_t>(k + 1) * slice / worker_count, begin + 1);
+        // a quarter of a map past each boundary, so that cache_domain_map_files' rounding (floor of share * map_count)
+        // lands exactly on begin and end; a share may not end past 1
+        shares[static_cast<size_t>(order[static_cast<size_t>(k)])]
+            = {(static_cast<double>(begin) + 0.25) / map_count,
+               std::min(1.0, (static_cast<double>(end) + 0.25) / map_count)};
     }
     return shares;
 }

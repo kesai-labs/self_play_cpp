@@ -28,8 +28,6 @@ constexpr int kEgoObsAccelLongIdx = 4;
 constexpr double kMinPartnerSizeM = 0.1;        // shadow_ego.py MIN_PARTNER_SIZE_M
 constexpr double kDriveWheelbasePerLength = 0.6;  // DRIVE_WHEELBASE_PER_LENGTH
 constexpr double kStandstillSpeedMps = 0.1;     // STANDSTILL_SPEED_MPS
-constexpr float kObsClip = 100.0f;              // obs_replay.py OBS_CLIP
-constexpr float kRoadCropMarginM = 250.0f;      // obs_replay.py ROAD_CROP_MARGIN_M
 constexpr const char *kTelemetryHeader =
     "step,current_speed,target_speed,ego_action,goal_cursor,goal_dist_m,"
     "near_light_dist_m,near_light_state,"
@@ -232,12 +230,7 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
         auto network = cosim_policy_load(run_config_, layout, model_path_);
         if (!network) return std::unexpected(network.error());
         network_ = std::move(*network);
-        policy_ = [this](std::span<const float> row, bool with_details) {
-            CosimPolicyOutput output;
-            cosim_policy_forward(*network_, row, with_details, output);
-            return CosimPolicyStep{output.action, output.action_index, output.value, output.entropy,
-                                   std::move(output.probs), std::move(output.pools)};
-        };
+        policy_ = cosim_policy_function(*network_);
     }
     std::println("[opengigaflow_agent] loaded policy from {} (obs partner slots {})", model_path_,
                  env_setup_.env.obs_slots_partners_n);
@@ -348,12 +341,7 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
 
     if (!settings_.obs_html_dir.empty()) {
         fs::create_directories(settings_.obs_html_dir);
-        obs_replay_.emplace();
-        EvalReplayCapture &capture = obs_replay_->env;
-        capture.scenario = eval_replay_scenario_of(worker_->vec_env, 0);
-        capture.agent_capacity = capture.scenario.num_total_agents;
-        capture.traffic_capacity = std::max(static_cast<int>(capture.scenario.traffic.size()), 1);
-        capture.goal_slots = env_setup_.env.num_goals;
+        obs_replay_ = cosim_obs_replay_begin(worker_->vec_env, env_setup_.env.num_goals, settings_.obs_html_max_steps);
     }
     if (!settings_.telemetry_dir.empty()) {
         fs::create_directories(settings_.telemetry_dir);
@@ -624,28 +612,7 @@ std::expected<CosimStepResult, std::string> ShadowEgo::step(const CosimSnapshot 
     const bool capture = obs_replay_.has_value();
     last_policy_ = policy_(observation_row(), capture);
     if (!settings_.world_log_dir.empty()) record_world_state();
-    if (capture && obs_replay_->env.frame_count < settings_.obs_html_max_steps) {
-        ObsReplay &replay = *obs_replay_;
-        eval_replay_append_frame(worker_->vec_env, 0, replay.env);
-        EvalReplayPolicy &policy = replay.policy;
-        for (float value : observation_row()) policy.observations_f32.push_back(std::clamp(value, -kObsClip, kObsClip));
-        policy.raw_action.insert(policy.raw_action.end(), last_policy_.action.begin(), last_policy_.action.end());
-        policy.action_index.push_back(last_policy_.action_index);
-        policy.value.push_back(last_policy_.value);
-        policy.entropy.push_back(last_policy_.entropy);
-        policy.policy_probs.insert(policy.policy_probs.end(), last_policy_.probs.begin(), last_policy_.probs.end());
-        policy.class_count = static_cast<int>(last_policy_.probs.size());
-        for (const CosimPoolCounts &pool : last_policy_.pools) {
-            auto existing = std::find_if(policy.pools.begin(), policy.pools.end(),
-                                         [&](const EvalReplayPolicy::Pool &p) { return p.name == pool.name; });
-            if (existing == policy.pools.end()) {
-                existing = policy.pools.insert(policy.pools.end(),
-                                               {pool.name, static_cast<int>(pool.counts.size()), {}});
-            }
-            existing->counts.insert(existing->counts.end(), pool.counts.begin(), pool.counts.end());
-        }
-        policy.frame_count += 1;
-    }
+    if (capture) cosim_obs_replay_capture(*obs_replay_, worker_->vec_env, observation_row(), last_policy_.action, last_policy_);
     auto control = integrate(last_policy_.action);
     if (!control) return std::unexpected(control.error());
     CosimStepResult result{last_policy_.action, *control, std::nullopt};
@@ -739,11 +706,6 @@ std::vector<NpyArray> ShadowEgo::world_log_arrays() const {
     return arrays;
 }
 
-std::vector<uint8_t> cosim_obs_replay_raw(const EvalReplayCapture &env, const EvalReplayPolicy &policy,
-                                          const SimEnvConfig &env_config) {
-    return eval_replay_raw(env, policy, env_config);
-}
-
 std::expected<void, std::string> ShadowEgo::finish() {
     if (!initialized_) return {};
     std::println("[opengigaflow_agent] route done: goals {}/{}, tracking {}", goal_window_->current_index() + 1,
@@ -753,53 +715,11 @@ std::expected<void, std::string> ShadowEgo::finish() {
         telemetry_file_ = nullptr;
     }
     if (obs_replay_ && obs_replay_->env.frame_count > 0) {
-        ObsReplay &replay = *obs_replay_;
-        EvalReplayPolicy &policy = replay.policy;
-        policy.agent_count = 1;
-        policy.raw_action_width = 2;
-        policy.clipped_action = policy.raw_action;
-        policy.obs_dim = row_float_count_;
-        policy.action_type = "discrete";
-        // _cropped_scenario: the road elements within 250 m of the ego's driven positions
-        SimReplayFieldCounts fields;
-        sim_replay_field_counts(&fields);
-        const size_t agent_stride = static_cast<size_t>(replay.env.agent_capacity * fields.agent_f32);
-        float lo_x = replay.env.agent_f32[0], lo_y = replay.env.agent_f32[1], hi_x = lo_x, hi_y = lo_y;
-        for (int frame = 0; frame < replay.env.frame_count; ++frame) {
-            const float fx = replay.env.agent_f32[static_cast<size_t>(frame) * agent_stride];
-            const float fy = replay.env.agent_f32[static_cast<size_t>(frame) * agent_stride + 1];
-            lo_x = std::min(lo_x, fx);
-            lo_y = std::min(lo_y, fy);
-            hi_x = std::max(hi_x, fx);
-            hi_y = std::max(hi_y, fy);
-        }
-        lo_x -= kRoadCropMarginM;
-        lo_y -= kRoadCropMarginM;
-        hi_x += kRoadCropMarginM;
-        hi_y += kRoadCropMarginM;
-        EvalReplayCapture cropped = replay.env;
-        cropped.scenario.roads.clear();
-        for (const EvalReplayScenario::Road &road : replay.env.scenario.roads) {
-            if (road.x.empty() || road.y.empty()) continue;
-            const auto [min_x, max_x] = std::minmax_element(road.x.begin(), road.x.end());
-            const auto [min_y, max_y] = std::minmax_element(road.y.begin(), road.y.end());
-            if (*max_x >= lo_x && *min_x <= hi_x && *max_y >= lo_y && *min_y <= hi_y) cropped.scenario.roads.push_back(road);
-        }
-        SimEnvConfig header_config = env_setup_.env;
-        header_config.init_step = 0;  // the co-sim's env_cfg has no init_step
-        const std::vector<uint8_t> payload = eval_replay_compressed(cropped, policy, header_config);
-        const std::string stem = std::format("{}/{}", settings_.obs_html_dir, route_tag_);
-        {
-            std::ofstream file(stem + ".replay.zlib", std::ios::binary | std::ios::trunc);
-            file.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
-            if (!file) return std::unexpected(std::format("{}.replay.zlib: write failed", stem));
-        }
-        std::string written = stem + ".replay.zlib";
-        if (settings_.obs_html_render) {
-            if (auto page = eval_write_replay_page(stem + ".html", payload); !page) return std::unexpected(page.error());
-            written = stem + ".html";
-        }
-        std::println("[opengigaflow_agent] wrote obs replay ({} frames) -> {}", replay.env.frame_count, written);
+        auto written = cosim_obs_replay_write(*obs_replay_, env_setup_.env, row_float_count_,
+                                              std::format("{}/{}", settings_.obs_html_dir, route_tag_),
+                                              settings_.obs_html_render, nullptr);
+        if (!written) return std::unexpected(written.error());
+        std::println("[opengigaflow_agent] wrote obs replay ({} frames) -> {}", obs_replay_->env.frame_count, *written);
     }
     if (!settings_.world_log_dir.empty() && !world_log_.ego.empty()) {
         fs::create_directories(settings_.world_log_dir);

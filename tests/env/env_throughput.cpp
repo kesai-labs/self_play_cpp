@@ -11,8 +11,9 @@
 // `peak` lets them float in their cache domain when SPC_FLOAT_WORKERS is set as well and transports float32
 // observations (no float16 pass) when SPC_FLOAT32_TRANSPORT is set. SPC_MAP_DIR replaces the config's map
 // directory in every mode, and SPC_REFERENCE_OBSERVATIONS makes the workers of every mode compute observations
-// with the reference's functions instead of sim/fast_observations.h. Needs SPC_RESOURCE_ROOT or runs with the
-// reference maps via SPC_REFERENCE_ROOT.
+// with the reference's functions instead of sim/fast_observations.h. SPC_DEDICATED_MAPS=r/R makes the workers of
+// `pool` and `peak` run with dedicated maps as rank r of R would (runtime.dedicated_maps). Needs SPC_RESOURCE_ROOT or
+// runs with the reference maps via SPC_REFERENCE_ROOT.
 // Memory: about 5 GB for the map cache plus 5 MB per worker.
 #include "env/drive_worker.hpp"
 #include "env/env_pool.hpp"
@@ -46,6 +47,20 @@ SimEnvConfig benchmark_config() {
 
 bool reference_observations() {
     return std::getenv("SPC_REFERENCE_OBSERVATIONS") != nullptr;
+}
+
+// SPC_DEDICATED_MAPS=r/R: dedicated maps as rank r of R (runtime.dedicated_maps)
+void apply_dedicated_maps(spc::EnvPoolConfig &pool_config) {
+    const char *text = std::getenv("SPC_DEDICATED_MAPS");
+    if (text == nullptr) return;
+    int shard_index = 0, shard_count = 0;
+    if (std::sscanf(text, "%d/%d", &shard_index, &shard_count) != 2) {
+        std::println(stderr, "SPC_DEDICATED_MAPS={} is not r/R", text);
+        std::exit(2);
+    }
+    pool_config.dedicated_maps = true;
+    pool_config.map_shard_index = shard_index;
+    pool_config.map_shard_count = shard_count;
 }
 
 void fill_actions(std::vector<float> &actions, std::mt19937 &generator, bool zero) {
@@ -121,6 +136,7 @@ int run_pool(int worker_count, int recv_count, bool zero_actions) {
     pool_config.pin_workers = std::getenv("SPC_PIN_WORKERS") != nullptr;
     pool_config.reserve_driver_core = false;
     pool_config.reference_observations = reference_observations();
+    apply_dedicated_maps(pool_config);
     Clock::time_point create_start = Clock::now();
     spc::EnvPool *pool = spc::env_pool_create(config, pool_config);
     std::println("pool of {} workers created in {:.1f} s (pin_workers {})", worker_count, seconds_since(create_start),
@@ -155,6 +171,7 @@ int run_peak(int worker_count, double seconds) {
     pool_config.reserve_driver_core = false;
     pool_config.workers_float_in_cache_domain = std::getenv("SPC_FLOAT_WORKERS") != nullptr;
     pool_config.reference_observations = reference_observations();
+    apply_dedicated_maps(pool_config);
     spc::SimulatorPeak peak = spc::measure_simulator_peak(config, pool_config, 0.2 * seconds, seconds);
     std::println("simulator peak, {} workers x {} agents on {} CPUs (pin_workers {}, float {}, float16 {}): {:.0f} agent "
                  "steps/s, {:.3f} ms per worker step, CPU utilisation {:.1f} %",

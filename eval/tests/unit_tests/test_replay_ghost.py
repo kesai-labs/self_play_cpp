@@ -1,13 +1,13 @@
-"""Explicit ghost (logged/human trajectory) in interactive replays: the encoder override."""
+"""Explicit ghost (logged/human trajectory) in interactive replays: the encoder override.
 
-from types import SimpleNamespace
+Adapted: the reference's case of nuplan_bridge.logged_ego_boxes went with the planner's numeric half (spc_nuplan_server
+puts the logged ego into the bin frame; tests/cosim/test_nuplan_planner.cpp checks the replay's ghost chunk)."""
 
 import numpy as np
 import pytest
 from replay_fixtures import blank_replay
 
 from opengigaflow import viz
-from opengigaflow.ocean.cosim import nuplan_bridge as nb
 
 
 FRAMES, AGENT_CAP = 6, 3
@@ -66,18 +66,3 @@ def test_scenario_log_still_used_without_explicit_ghost(tmp_path):
 def test_explicit_ghost_shape_mismatch_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="ghost_f32 shape"):
         viz.save_interactive_replay_zlib({}, _replay(_ghost_values()[:2]), str(tmp_path / "c.replay.zlib"))
-
-
-def test_logged_ego_boxes_in_bin_frame():
-    def ego_state(i):
-        return SimpleNamespace(
-            center=SimpleNamespace(x=100.0 + i, y=200.0, heading=0.25),
-            car_footprint=SimpleNamespace(length=5.1, width=2.3),
-        )
-
-    scenario = SimpleNamespace(get_number_of_iterations=lambda: 4, get_ego_state_at_iteration=ego_state)
-    boxes = nb.logged_ego_boxes(scenario, nb.NuPlanTransform(100.0, 200.0))
-    assert boxes.shape == (4, 5) and boxes.dtype == np.float32
-    assert np.allclose(boxes[:, 0], [0.0, 1.0, 2.0, 3.0])
-    assert np.allclose(boxes[:, 1], 0.0)
-    assert np.allclose(boxes[:, 2:], [0.25, 5.1, 2.3])

@@ -54,6 +54,12 @@ struct EnvPoolConfig {
     // Cache-domain shares that replace the ones derived from the CPU topology (vector.py passes the shares only
     // when pinning). Tests use it to replay a trace recorded on another machine; empty = derive when pinning.
     std::vector<CacheDomainShare> cache_domain_shares_override;
+    // Not in the reference (runtime.dedicated_maps): every worker simulates one map, from this rank's slice
+    // map_shard_index / map_shard_count of the first env.num_maps maps, handed out along the workers' cache domains
+    // (dedicated_map_shares in cpu_topology.hpp). Replaces the cache-domain shares above.
+    bool dedicated_maps = false;
+    int map_shard_index = 0;
+    int map_shard_count = 1;
 };
 
 // Views into pool-owned arrays for the rows of one batch. The row arrays are valid until the batch's actions are

@@ -55,6 +55,20 @@ std::vector<RouteGoal> route_goals_from_target_points(
     return result;
 }
 
+std::vector<RouteGoal> route_goals_from_xy(const std::vector<std::array<double, 2>> &goals_xy,
+                                           std::optional<std::array<double, 2>> origin_xy) {
+    std::vector<RouteGoal> goals;
+    goals.reserve(goals_xy.size());
+    for (size_t k = 0; k < goals_xy.size(); ++k) {
+        // prev = vstack([origin_xy or xy[:1], xy[:-1]])
+        const std::array<double, 2> &previous = k > 0 ? goals_xy[k - 1] : (origin_xy ? *origin_xy : goals_xy[0]);
+        const auto &xy = goals_xy[k];
+        goals.push_back({static_cast<float>(xy[0]), static_cast<float>(xy[1]), 0.0f,
+                         static_cast<float>(xy[0] - previous[0]), static_cast<float>(xy[1] - previous[1])});
+    }
+    return goals;
+}
+
 RouteGoalWindow::RouteGoalWindow(std::vector<RouteGoal> goals, int num_goals, double goal_radius, bool sliding,
                                  int agent_idx)
     : goals_(std::move(goals)), num_goals_(num_goals), goal_radius_(goal_radius), sliding_(sliding),
@@ -100,15 +114,22 @@ std::pair<double, double> RouteGoalWindow::route_progress(double ego_x, double e
 }
 
 std::expected<bool, std::string> RouteGoalWindow::sync(SimVecEnv *vec, double ego_x, double ego_y) {
-    if (!pushed_) {
-        if (auto pushed = push(vec, 0); !pushed) return std::unexpected(pushed.error());
-        return true;
-    }
-    char error[SIM_ERROR_CAPACITY] = {};
     int current_goal_idx = 0, goal_count = 0;
-    if (sim_cosim_agent_goal_progress(vec, agent_idx_, &current_goal_idx, &goal_count, error, sizeof error) != 0) {
-        return std::unexpected(std::string(error));
+    if (pushed_) {
+        char error[SIM_ERROR_CAPACITY] = {};
+        if (sim_cosim_agent_goal_progress(vec, agent_idx_, &current_goal_idx, &goal_count, error, sizeof error) != 0) {
+            return std::unexpected(std::string(error));
+        }
     }
+    const std::optional<int> start = next_window_start(current_goal_idx, goal_count, ego_x, ego_y);
+    if (!start) return false;
+    if (auto pushed = push(vec, *start); !pushed) return std::unexpected(pushed.error());
+    return true;
+}
+
+std::optional<int> RouteGoalWindow::next_window_start(int current_goal_idx, int goal_count, double ego_x,
+                                                      double ego_y) {
+    if (!pushed_) return 0;
     int next_start = 0;
     if (current_goal_idx >= goal_count) {
         next_start = window_start_ + goal_count;
@@ -123,16 +144,25 @@ std::expected<bool, std::string> RouteGoalWindow::sync(SimVecEnv *vec, double eg
                             : window_start_;
         if (sliding_ && !passed) next_start = current_index_;
     }
-    if (next_start == window_start_ || next_start >= static_cast<int>(goals_.size())) return false;
-    if (auto pushed = push(vec, next_start); !pushed) return std::unexpected(pushed.error());
-    return true;
+    // window still live, or route exhausted: the last window stays saturated
+    if (next_start == window_start_ || next_start >= static_cast<int>(goals_.size())) return std::nullopt;
+    return next_start;
+}
+
+std::span<const RouteGoal> RouteGoalWindow::window(int start) const {
+    const int count = std::min(num_goals_, static_cast<int>(goals_.size()) - start);
+    return std::span<const RouteGoal>(goals_.data() + start, static_cast<size_t>(count));
+}
+
+void RouteGoalWindow::window_pushed(int start) {
+    window_start_ = start;
+    current_index_ = start;
+    pushed_ = true;
 }
 
 std::expected<void, std::string> RouteGoalWindow::push(SimVecEnv *vec, int start) {
-    const int count = std::min(num_goals_, static_cast<int>(goals_.size()) - start);
     std::vector<float> gx, gy, gz, gdx, gdy;
-    for (int k = start; k < start + count; ++k) {
-        const RouteGoal &goal = goals_[static_cast<size_t>(k)];
+    for (const RouteGoal &goal : window(start)) {
         gx.push_back(goal[0]);
         gy.push_back(goal[1]);
         gz.push_back(goal[2]);
@@ -140,14 +170,12 @@ std::expected<void, std::string> RouteGoalWindow::push(SimVecEnv *vec, int start
         gdy.push_back(goal[4]);
     }
     char error[SIM_ERROR_CAPACITY] = {};
-    if (sim_cosim_set_agent_goals(vec, agent_idx_, count, gx.data(), gy.data(), gz.data(), gdx.data(), gdy.data(),
-                                  error, sizeof error)
+    if (sim_cosim_set_agent_goals(vec, agent_idx_, static_cast<int>(gx.size()), gx.data(), gy.data(), gz.data(),
+                                  gdx.data(), gdy.data(), error, sizeof error)
         != 0) {
         return std::unexpected(std::string(error));
     }
-    window_start_ = start;
-    current_index_ = start;
-    pushed_ = true;
+    window_pushed(start);
     return {};
 }
 

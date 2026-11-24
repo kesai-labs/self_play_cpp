@@ -273,8 +273,16 @@ ReplayLayout replay_layout(const EvalReplayCapture &env, const EvalReplayPolicy 
     std::vector<float> ghost(static_cast<size_t>(frames * std::max<int64_t>(1, active) * 5), 0.0f);
     const int64_t ghost_slots = std::max<int64_t>(1, active);
     const int64_t init_step = config.init_step;
-    for (int64_t slot = 0; slot < std::min<int64_t>(active, static_cast<int64_t>(scenario.active_agent_indices.size()));
-         ++slot) {
+    // an explicit ghost replaces the derived one (viz.py: the scenario's active slots are then not read)
+    const bool explicit_ghost = policy.ghost_f32.has_value();
+    if (explicit_ghost) {
+        SPC_CHECK(policy.ghost_f32->size() == ghost.size(), "ghost_f32 has {} values, the replay's shape {}",
+                  policy.ghost_f32->size(), ghost.size());
+        ghost = *policy.ghost_f32;
+    }
+    const int64_t derived_slots =
+        explicit_ghost ? 0 : std::min<int64_t>(active, static_cast<int64_t>(scenario.active_agent_indices.size()));
+    for (int64_t slot = 0; slot < derived_slots; ++slot) {
         const int agent_idx = scenario.active_agent_indices[static_cast<size_t>(slot)];
         if (agent_idx < 0 || agent_idx >= static_cast<int>(scenario.agents.size())) continue;
         const EvalReplayScenario::Agent &agent = scenario.agents[static_cast<size_t>(agent_idx)];

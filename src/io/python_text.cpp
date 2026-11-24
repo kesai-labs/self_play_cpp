@@ -3,7 +3,9 @@
 
 #include "base/check.hpp"
 
+#include <cmath>
 #include <cstdlib>
+#include <format>
 #include <limits>
 #include <utility>
 
@@ -221,6 +223,15 @@ std::optional<double> python_float_of(const JsonValue &value) {
         case JsonKind::string: return python_float(value.string_value);
         default: return std::nullopt;
     }
+}
+
+std::string python_format_fixed(double value, int precision, size_t width) {
+    std::string text = std::isnan(value)   ? "nan"
+                       : std::isinf(value) ? (value < 0 ? "-inf" : "inf")
+                                           : std::format("{:.{}f}", value, precision);
+    const size_t sign = !text.empty() && text[0] == '-' ? 1 : 0;
+    if (text.size() < width) text.insert(sign, width - text.size(), '0');
+    return text;
 }
 
 std::expected<JsonValue, std::string> python_json_parse(std::string_view text) {

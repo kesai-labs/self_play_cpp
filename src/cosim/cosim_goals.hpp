@@ -9,6 +9,8 @@
 #include <expected>
 #include <functional>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +29,12 @@ std::vector<RouteGoal> route_goals_from_target_points(
     const std::function<std::pair<double, double>(double, double)> &to_bin, std::pair<double, double> start_xy_bin,
     double skip_radius);
 
+// route_goals_from_xy: goal points (bin frame) as route goals at z 0, dir = previous goal -> goal, the first one's
+// from origin_xy (the ego; without it zero, and the simulator snaps that goal by distance alone, the wrong branch at
+// junctions). float64 differences, then float32.
+std::vector<RouteGoal> route_goals_from_xy(const std::vector<std::array<double, 2>> &goals_xy,
+                                           std::optional<std::array<double, 2>> origin_xy);
+
 // RouteGoalWindow: keeps the next num_goals route goals in the shadow env's goal slots of one agent.
 class RouteGoalWindow {
   public:
@@ -36,8 +44,17 @@ class RouteGoalWindow {
 
     // sync: pushes the next window when the current one is exhausted (sliding: when a goal was consumed) or the ego
     // has passed its current goal along the route; off the route (more than 8 m away) it keeps the window. Returns
-    // true when it pushed. Errors come from the simulator's setters.
+    // true when it pushed. Errors come from the simulator's setters. It is next_window_start with the agent's goal
+    // progress read from the simulator, then the push of window() and window_pushed().
     std::expected<bool, std::string> sync(SimVecEnv *vec, double ego_x, double ego_y);
+
+    // sync's decision without the simulator (tests drive it with a progress of their own): the window start to push
+    // for the agent's goal progress (its current goal index in the window and the window's goal count) and the ego's
+    // position, nullopt to keep the window; 0 before the first push. Sets current_index like sync.
+    std::optional<int> next_window_start(int current_goal_idx, int goal_count, double ego_x, double ego_y);
+    // The goals of the window that starts at start (at most num_goals), and the state after the simulator took them.
+    std::span<const RouteGoal> window(int start) const;
+    void window_pushed(int start);
 
     // (arc length, lateral distance) of the ego on the goal polyline between two goal indices.
     std::pair<double, double> route_progress(double ego_x, double ego_y, int first_goal, int last_goal) const;

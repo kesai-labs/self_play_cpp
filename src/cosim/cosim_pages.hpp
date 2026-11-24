@@ -11,12 +11,15 @@
 
 #include "io/json.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace spc {
@@ -48,5 +51,23 @@ std::expected<std::string, std::string> carla_page_name(const JsonValue &record,
 std::expected<std::string, std::string> npz_read_string(const std::filesystem::path &path, const std::string &name);
 // viz.read_replay_source: the compressed replay of a .replay.zlib, or the payload a rendered page embeds
 std::expected<std::vector<uint8_t>, std::string> read_replay_source(const std::filesystem::path &path);
+
+// ---- shared with the nuPlan runs' pages (nuplan_pages.hpp)
+
+// viz.read_replay_zlib(path, chunk_names=(name,)): the float32 chunk `name` [frames, agents, fields] of a replay (a
+// .replay.zlib or the page that embeds it), inflated only through the chunk's end (a long route inflates to GBs).
+struct ReplayChunkF32 {
+    size_t frames = 0, agents = 0, fields = 0;
+    std::vector<uint8_t> raw;  // the replay inflated through the chunk
+    size_t start = 0;          // the chunk's first byte in raw
+    float at(size_t frame, size_t agent, size_t field) const;  // indices below the extents
+};
+std::expected<ReplayChunkF32, std::string> read_replay_chunk_f32(const std::filesystem::path &source, std::string_view name);
+// the same of a replay's compressed bytes (read_replay_source's); `where` names them in the errors
+std::expected<ReplayChunkF32, std::string> read_replay_chunk_f32(std::span<const uint8_t> compressed, std::string_view name,
+                                                               const std::string &where);
+
+// viz.replay_step_link: the link of a panel that moves the page's viewer to `step` ("step <n> (<seconds:.1f> s)")
+std::string replay_step_link(int step, std::optional<double> seconds);
 
 }  // namespace spc

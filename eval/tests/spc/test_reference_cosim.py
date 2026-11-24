@@ -63,14 +63,17 @@ needs_the_reference = pytest.mark.skipif(
 
 
 def test_eval_holds_none_of_the_files_put_back():
-    listed = set()
+    listed = {}
     for line in (EVAL_ROOT / "REFERENCE_COMMIT").read_text().splitlines():
         fields = line.split()
         if len(fields) == 2 and fields[0] in INVENTORY_KINDS:
-            listed.add(fields[1])
-    assert len(SERVER_MODULES) == 5
-    for path in reference_cosim.REFERENCE_FILES:
+            listed[fields[1]] = fields[0]
+    assert len(SERVER_MODULES) == 8
+    for path in (*reference_cosim.REFERENCE_FILES, *reference_cosim.NUPLAN_PAGES_REFERENCE_FILES):
         assert not (EVAL_ROOT / path).exists() and path not in listed, path
+    # the reference's nuPlan planner: its files removed, or replaced by the thin planner's (adapted)
+    for path in reference_cosim.NUPLAN_REFERENCE_FILES:
+        assert listed.get(path) in (None, "adapted") and (EVAL_ROOT / path).exists() == (path in listed), path
 
 
 def test_the_removed_server_cannot_be_imported_here():
@@ -108,6 +111,21 @@ def test_the_copy_runs_the_reference_server_and_pages_from_itself(tmp_path):
     assert pages.returncode == 0, pages.stderr
     with pytest.raises(FileExistsError):
         reference_cosim.materialize(REFERENCE_ROOT, tree)
+
+
+@needs_the_reference
+def test_the_copy_runs_the_reference_nuplan_pages_from_itself(tmp_path):
+    """tools/export_nuplan_page_goldens.py runs the reference's render_obs_html.py from such a copy."""
+    tree = reference_cosim.materialize(REFERENCE_ROOT, tmp_path / "eval", files=reference_cosim.NUPLAN_PAGES_REFERENCE_FILES)
+    pages = subprocess.run(  # the script puts its own tree on the path; --help needs every import done
+        [sys.executable, "-B", str(tree / "scripts" / "eval" / "render_obs_html.py"), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pages.returncode == 0, pages.stderr
+    assert "--max-score" in pages.stdout
 
 
 @needs_the_reference

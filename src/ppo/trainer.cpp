@@ -601,6 +601,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     pool_config.reserve_driver_core = config.runtime.reserve_driver_core;
     pool_config.workers_float_in_cache_domain = config.runtime.workers_float_in_cache_domain;
     pool_config.reference_observations = config.runtime.reference_observations;
+    pool_config.dedicated_maps = config.runtime.dedicated_maps;
+    pool_config.map_shard_index = comm.rank;
+    pool_config.map_shard_count = comm.world_size;
     pool_config.observations_float16 = true;
     if (config.runtime.measure_simulator_peak_seconds > 0.0) {
         // Before the trainer's own pool exists, so that only the measured workers run. All ranks measure at the

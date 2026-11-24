@@ -1,0 +1,300 @@
+setup goal_min_ahead_m 0x1.e000000000000p+3 registration_needed 0
+origin 0x1.1f3c04cf993a9p+19 0x1.112640b0066d7p+22
+conditioning_accel_scale 0x1.d7dbf487fcb92p-1
+scenario_length 152
+num_traffic 115
+connector 18359 64
+connector 18374 34
+connector 18392 105
+connector 18396 19
+connector 18404 18
+connector 18405 18
+connector 18413 20
+connector 18431 78
+connector 18441 77
+connector 18442 77
+connector 18446 67
+connector 18452 12
+connector 18456 76
+connector 18470 69
+connector 18471 69
+connector 18485 113
+connector 18486 113
+connector 18490 75
+connector 18494 29
+connector 18564 59
+connector 18568 60
+connector 18569 60
+connector 18590 73
+connector 18594 65
+connector 18595 65
+connector 18603 62
+connector 18684 74
+connector 18852 20
+connector 18855 62
+connector 18871 74
+connector 18876 12
+connector 18889 70
+connector 19949 62
+connector 19950 74
+connector 19951 64
+connector 19952 64
+connector 19953 64
+connector 19954 73
+connector 19955 73
+connector 19956 34
+connector 19957 34
+connector 19958 65
+connector 19959 65
+connector 19978 67
+connector 19979 67
+connector 19980 67
+connector 19981 77
+connector 19982 77
+connector 19983 78
+connector 19984 78
+connector 19985 29
+connector 19986 29
+connector 19987 29
+connector 19988 19
+connector 19989 19
+connector 19990 70
+connector 19991 61
+connector 19992 61
+connector 19993 61
+connector 19994 61
+connector 20002 20
+connector 20136 58
+connector 20137 28
+connector 20138 28
+connector 20166 69
+connector 20167 69
+connector 20168 18
+connector 20169 18
+connector 20170 18
+connector 20171 76
+connector 20172 76
+connector 20173 76
+connector 20174 75
+connector 20175 75
+connector 20176 75
+connector 20210 20
+connector 20211 12
+connector 20212 10
+connector 20213 10
+connector 20214 10
+connector 20222 34
+connector 20223 77
+connector 20224 58
+connector 20225 70
+connector 20227 10
+connector 20228 12
+connector 20230 62
+connector 20231 74
+connector 20246 60
+connector 20369 105
+connector 20370 59
+connector 20371 105
+connector 20391 113
+connector 20392 113
+connector 20393 28
+connector 20398 58
+goal 0 c3ce2e94 43553650 00000000 c0d85545 c1796135
+goal 1 c3b4e9e5 431f896a 00000000 424a2575 c256b398
+goal 2 c395ef5b 42d88a98 00000000 4277d450 c24d1077
+goal 3 c38b0255 42b5ad49 00000000 41aed065 c18b753c
+goal 4 c382b4f9 4298cb3d 00000000 4184d5bf c167105b
+goal 5 c37313e4 428685a5 00000000 4192b069 c1122cc0
+goal 6 c357a3e2 42b53c0f 00000000 41db8015 41bad9a5
+goal 7 c345f1bb 42df5f57 00000000 418d9137 41a88d21
+goal 8 c331b74f 4307825b 00000000 41a1d35d 41be9579
+goal 9 c31f4930 43261362 00000000 419370f8 41f4883d
+goal 10 c32ba55b 433ecc13 00000000 c145c2b2 41c5c585
+goal 11 c3395c2a 43508d72 00000000 c15b6cf1 418e0afd
+goal 12 c351bc9c 436a12e1 00000000 c1c3038b 41cc2b74
+goal 13 c36764d2 437cd375 00000000 c1ad41b5 4196049d
+goal 14 c37960c5 43852957 00000000 c18fdf92 4157f388
+goal 15 c3907101 439203e2 00000000 c21e04f3 41cda8b3
+goal 16 c3a3e535 439a41ac 00000000 c21ba1a5 4183dcaa
+goal 17 c397d7fc 43aaaa22 00000000 41c0d390 420343ad
+goal 18 c38a1e1d 43bad0c5 00000000 41db9ded 42013519
+goal 19 c3834c1d 43c2c9c7 00000000 415a4018 417f202d
+goal 20 c37e36be 43cce7ca 00000000 410617bd 41a1e03b
+goal 21 c39b6bde 43df899d 00000000 c26283f9 42150e97
+step 0 tick 1 accel 0x0.0p+0 steering_rate -0x1.33333380c24c8p-1 raw_action be088889 bd470cb2 window 0 0 lights 06a7d12a obs d203e6eb
+step 1 tick 2 accel -0x1.11d57fed0d7ccp-5 steering_rate 0x1.999affeb0f062p-2 raw_action be088889 bd4a65fa window 0 0 lights 06a7d12a obs 2ba85c19
+step 2 tick 3 accel 0x1.2c0727e7a6b5cp-6 steering_rate -0x1.dddf44424a98fp-2 raw_action be088889 bd49fc70 window 0 0 lights 06a7d12a obs a52c0115
+step 3 tick 4 accel -0x1.725b499052000p-21 steering_rate -0x1.4ab9888c29d78p-3 raw_action be088889 bd48093e window 0 0 lights 06a7d12a obs 5811c0c5
+step 4 tick 5 accel 0x1.2f66a5b7d8a85p-34 steering_rate -0x1.915f07b25255cp-5 raw_action be088889 bd46707e window 0 0 lights 06a7d12a obs 9aa6e221
+step 5 tick 6 accel -0x1.e5da22c71b76ap-36 steering_rate 0x1.2ad78776f09b7p-1 raw_action be088889 bd55ce96 window 0 0 lights 4482d657 obs f9488140
+step 6 tick 7 accel 0x1.4198ca2c50410p-46 steering_rate -0x1.9f4075729b64ap-2 raw_action be088889 bd53f396 window 0 0 lights 4482d657 obs d6736f7e
+step 7 tick 8 accel -0x1.8ee3ff9ef4aaap-49 steering_rate 0x1.dc09c3ce6389ep-2 raw_action be088889 bd531b00 window 0 0 lights 4482d657 obs ac340f4d
+step 8 tick 9 accel 0x1.81f8fefc6203ep-59 steering_rate -0x1.c7c57ce59c308p-2 raw_action be088889 bd524eb4 window 0 0 lights 4482d657 obs a485dbc9
+step 9 tick 10 accel -0x1.05f3ab3138024p-62 steering_rate -0x1.76de8f7b6b8c1p-3 raw_action be088889 bd51ecf6 window 0 0 lights 4482d657 obs 806731ab
+step 10 tick 11 accel 0x1.600b6342617bep-74 steering_rate -0x1.f73457015825cp-5 raw_action be088889 bd520e64 window 0 0 lights 4482d657 obs 2c5462bc
+step 11 tick 12 accel 0x1.3b262a7552307p-76 steering_rate -0x1.4d459e62c0168p-6 raw_action be088889 bd52026e window 0 0 lights 4482d657 obs 5386c038
+step 12 tick 13 accel -0x1.187a8dcc2cf7ap-88 steering_rate -0x1.1ea90623feac8p-5 raw_action be088889 bd5b59d8 window 0 0 lights 4482d657 obs d9b96a97
+step 13 tick 14 accel -0x1.587591d2daed8p-91 steering_rate -0x1.7c0f9adf93600p-7 raw_action be088889 bd5b542c window 0 0 lights 4482d657 obs 29f7cfd5
+step 14 tick 15 accel -0x1.88eee0937c5a8p-105 steering_rate -0x1.78f0bdb5acc00p-10 raw_action be088889 bd5a862e window 0 0 lights 4482d657 obs 244915db
+step 15 tick 16 accel 0x1.e90b92d9f9f7dp-105 steering_rate -0x1.d888883e06580p-10 raw_action be56d471 bd5af65c window 0 0 lights 4482d657 obs c57a1584
+step 16 tick 17 accel 0x1.72ccf238a0792p-116 steering_rate -0x1.8b8a4aa15c000p-14 raw_action be5641c6 bd5acb64 window 0 0 lights 4482d657 obs 9dd4c77d
+step 17 tick 18 accel -0x1.8fda55fb4fa50p-118 steering_rate 0x1.9aefa4995ae00p-12 raw_action be55a5b1 bd5aa780 window 0 0 lights 4482d657 obs a776a34e
+step 18 tick 19 accel -0x1.14b0f5991744ap-127 steering_rate 0x1.0c910f58ef848p-4 raw_action be57d5de bd44fdf8 window 0 0 lights 8114e97e obs 9b35f979
+step 19 tick 20 accel 0x1.71710112dadcap-130 steering_rate -0x1.6132e3eddcf5dp-4 raw_action be570e80 bd68ca26 window 0 0 lights 8114e97e obs 5e539ee0
+step 20 tick 21 accel 0x1.a5772c33d82f0p-139 steering_rate -0x1.04592d142809cp-4 raw_action be56c3fb bd745266 window 0 0 lights 8114e97e obs aad818aa
+step 21 tick 22 accel -0x1.4ad199b58cf49p-142 steering_rate -0x1.70e05ac894820p-6 raw_action be568824 bd74c1da window 0 0 lights 8114e97e obs 47b98274
+step 22 tick 23 accel -0x1.964a2e81a6834p-151 steering_rate -0x1.d72ee24527220p-8 raw_action be568117 bd74a690 window 0 0 lights 8114e97e obs 94a98746
+step 23 tick 24 accel 0x1.1e5761770f1a7p-154 steering_rate 0x1.63bd26dc3e600p-10 raw_action be5691f5 bd7367c8 window 0 0 lights 8114e97e obs 6335a976
+step 24 tick 25 accel 0x1.0b46326ad48f2p-162 steering_rate 0x1.87f653bf41004p-4 raw_action be576f61 bd53da16 window 0 0 lights 8114e97e obs c4fb56ba
+step 25 tick 26 accel -0x1.de5a1b44f4432p-167 steering_rate 0x1.0009dc0ba59f0p-5 raw_action be579455 bd5412fc window 0 0 lights 8114e97e obs 40202a83
+step 26 tick 27 accel -0x1.220e0261add4ep-174 steering_rate 0x1.1963698492250p-7 raw_action be578f76 bd54af00 window 0 0 lights 8114e97e obs 1134af23
+step 27 tick 28 accel 0x1.c2705f1c442b2p-179 steering_rate 0x1.9f3b769258360p-8 raw_action be5829d7 bd5388c8 window 0 0 lights 8114e97e obs 25402a8f
+step 28 tick 29 accel 0x1.06a5ef0bbd76bp-186 steering_rate 0x1.d7f1c528ad800p-13 raw_action be586bd3 bd5428ca window 0 0 lights 8114e97e obs 21055b6f
+step 29 tick 30 accel -0x1.55bfbc857a398p-192 steering_rate -0x1.a8017bc9b9380p-10 raw_action be589585 bd54b83e window 0 0 lights 8114e97e obs fc871789
+step 30 tick 31 accel -0x1.e5d989edefdd4p-202 steering_rate -0x1.fcf719b889180p-9 raw_action be58b2d4 bd55d3ae window 0 0 lights 8114e97e obs 2543d1ee
+step 31 tick 32 accel 0x1.c0e475afc4f90p-208 steering_rate 0x1.aaa0b31f7dd60p-7 raw_action be587f23 bd51167a window 0 0 lights 8114e97e obs d6fac3f6
+step 32 tick 33 accel -0x1.87fc43d44d300p-217 steering_rate -0x1.34912e993cd00p-9 raw_action be588577 bd534da4 window 0 0 lights 8114e97e obs 43c06b38
+step 33 tick 34 accel 0x1.bd48c62b25134p-221 steering_rate -0x1.d9f9e089fa700p-8 raw_action be588b84 bd557032 window 0 0 lights 8114e97e obs 01841c64
+step 34 tick 35 accel -0x1.92d374a0fd362p-229 steering_rate -0x1.8e34338cb5580p-9 raw_action be588eba bd55a580 window 0 0 lights 8114e97e obs 504813c9
+step 35 tick 36 accel 0x1.34b34f5cfcf94p-233 steering_rate 0x1.4f5c477167740p-9 raw_action be58905c bd5476de window 0 0 lights 8114e97e obs c3892baf
+step 36 tick 37 accel -0x1.c5cf2c83d7b7ap-241 steering_rate 0x1.1118ee6131e78p-6 raw_action be57e354 bd4f3a5e window 0 0 lights 8114e97e obs 103c742c
+step 37 tick 38 accel 0x1.9573be9bdafb8p-245 steering_rate 0x1.3cedd1aee1c20p-7 raw_action be57f9af bd4ddcde window 0 0 lights 8114e97e obs 00ac2bd8
+step 38 tick 39 accel -0x1.b5591c810fcf8p-252 steering_rate 0x1.88ef70df4b540p-9 raw_action be58096e bd4def8a window 0 0 lights 8114e97e obs af7452ca
+step 39 tick 40 accel 0x1.7e969d1ab61acp-256 steering_rate 0x1.2a3a3189c3800p-13 raw_action be581d5f bd4e3800 window 0 0 lights 8114e97e obs 7143df63
+step 40 tick 41 accel -0x1.0a71323874a06p-262 steering_rate -0x1.aa997ab920480p-11 raw_action be582a04 bd4e80f4 window 0 0 lights 8114e97e obs e1b4f7c3
+step 41 tick 42 accel 0x1.bd1d0d6593e14p-267 steering_rate -0x1.374533acc1a40p-9 raw_action be5844e0 bd4f3348 window 0 0 lights 8114e97e obs 7cffb5f8
+step 42 tick 43 accel -0x1.74cba83c6e910p-273 steering_rate -0x1.53776c92973e0p-8 raw_action be5865ae bd50a754 window 0 0 lights 8114e97e obs 4154e032
+step 43 tick 44 accel 0x1.24126fd417a03p-277 steering_rate -0x1.eef0a8804b280p-8 raw_action be58978e bd529566 window 0 0 lights 8114e97e obs b4b2fdad
+step 44 tick 45 accel -0x1.0789186027e09p-283 steering_rate 0x1.e6b8d4308fc00p-11 raw_action be58a3e1 bd5171cc window 0 0 lights 8114e97e obs a4640229
+step 45 tick 46 accel 0x1.37e974c32ae58p-288 steering_rate -0x1.a04b108bdd800p-8 raw_action be58b9d7 bd53a658 window 0 0 lights 8114e97e obs 3738f3a9
+step 46 tick 47 accel -0x1.f7d69171a279ap-295 steering_rate -0x1.708958b2671f0p-7 raw_action be58bbc5 bd56ac7c window 0 0 lights 8114e97e obs 14242fa5
+step 47 tick 48 accel 0x1.15472fdf3b8f2p-299 steering_rate -0x1.464706ea88c00p-7 raw_action be58bc73 bd58bb64 window 0 0 lights 8114e97e obs 76e26d4c
+step 48 tick 49 accel -0x1.1d1b274a8d006p-305 steering_rate -0x1.cfeb3771c2000p-16 raw_action be588bf1 bd57a4ec window 0 0 lights 8114e97e obs 7fb5c7db
+step 49 tick 50 accel 0x1.249915d37efb1p-310 steering_rate 0x1.38d76f414e310p-7 raw_action be586f93 bd547ae0 window 0 0 lights 8114e97e obs 28830c1d
+step 50 tick 51 accel -0x1.b6cc0c64e1ad0p-317 steering_rate 0x1.27ec385515930p-7 raw_action be583d40 bd528b06 window 0 0 lights 8114e97e obs dd81f24c
+step 51 tick 52 accel 0x1.55c966674ad36p-323 steering_rate 0x1.1f48823266770p-7 raw_action be57caca bd50a314 window 0 0 lights 8114e97e obs 36645601
+step 52 tick 53 accel -0x1.c4f9ad26a5c78p-332 steering_rate 0x1.59b2c58398520p-8 raw_action be5777ab bd4fdbc8 window 0 0 lights 8114e97e obs 5f15c2c0
+step 53 tick 54 accel -0x1.a1045650393e0p-337 steering_rate 0x1.8f4baaa5b0000p-10 raw_action be5744bc bd4fefcc window 0 0 lights 8114e97e obs d2897bc7
+step 54 tick 55 accel 0x1.d5e0dd23c7db0p-345 steering_rate -0x1.1d674e36c38c0p-8 raw_action be5731e0 bd518bf0 window 0 0 lights 8114e97e obs be0e27e0
+step 55 tick 56 accel 0x1.7f15e03372226p-349 steering_rate -0x1.b77ff6cc49b00p-7 raw_action be571c79 bd55818e window 0 0 lights 8114e97e obs a69396a5
+step 56 tick 57 accel -0x1.d73a8c7c99ef8p-357 steering_rate -0x1.5a09ccace7648p-6 raw_action be5743f3 bd5b0486 window 0 0 lights 8114e97e obs 01ab185e
+step 57 tick 58 accel -0x1.f344a3dd2c7ecp-361 steering_rate -0x1.0e0e2ac710810p-5 raw_action be576bd1 bd639a4c window 0 0 lights 8114e97e obs d7e6362f
+step 58 tick 59 accel 0x1.9560bd430ec0cp-369 steering_rate -0x1.0334f7569a020p-5 raw_action be5789e7 bd6a7126 window 0 0 lights 8114e97e obs be33001a
+step 59 tick 60 accel 0x1.1a6a60a096301p-372 steering_rate -0x1.c38f23c446bb8p-6 raw_action be579e14 bd7013d6 window 0 0 lights 8114e97e obs c8d18462
+step 60 tick 61 accel -0x1.2dad0d5cb3530p-381 steering_rate -0x1.0d31ac5a190a0p-8 raw_action be5878a2 bd6e6434 window 0 0 lights 8114e97e obs 78f3e4ea
+step 61 tick 62 accel -0x1.d1aba684723bcp-385 steering_rate -0x1.1eba39ea96d40p-9 raw_action be581099 bd6ea992 window 0 0 lights 8114e97e obs 5f745ab3
+step 62 tick 63 accel 0x1.0de1b1db19ca0p-394 steering_rate -0x1.5a8bc40f1c060p-8 raw_action be56f54f bd702c5c window 0 0 lights 8114e97e obs b49d3021
+step 63 tick 64 accel 0x1.18f2710d34484p-397 steering_rate -0x1.7d56928cb1780p-9 raw_action be56e18e bd708d94 window 0 0 lights 8114e97e obs 616bd9da
+step 64 tick 65 accel -0x1.ce12632ab8c00p-408 steering_rate 0x1.44755ecfa0580p-9 raw_action be56bc95 bd6f6932 window 0 0 lights 8114e97e obs d31d524c
+step 65 tick 66 accel -0x1.ebc1504d05a4cp-411 steering_rate 0x1.82d971e00de80p-10 raw_action be56aad1 bd6f31fe window 0 0 lights 8114e97e obs cd833834
+step 66 tick 67 accel 0x1.1128f22c343a6p-425 steering_rate -0x1.07d918a260800p-11 raw_action be56a4ff bd6f8672 window 0 0 lights 8114e97e obs c367be01
+step 67 tick 68 accel 0x1.27772d0b445dcp-424 steering_rate -0x1.0a4d8cdf77fa0p-8 raw_action be56b73c bd70d108 window 0 0 lights 8114e97e obs c2725da8
+step 68 tick 69 accel 0x1.1915f1e937113p-436 steering_rate -0x1.ad5eb166b2960p-8 raw_action be56d50a bd728a0c window 0 0 lights 8114e97e obs effbe14c
+step 69 tick 70 accel -0x1.82f9279125171p-438 steering_rate -0x1.866e71d243000p-15 raw_action be56c4c3 bd71d49a window 0 0 lights 8114e97e obs 7fc9c312
+step 70 tick 71 accel -0x1.bdbdcaa1dda08p-449 steering_rate -0x1.e7ee22d8f0780p-10 raw_action be56cb39 bd72713e window 0 0 lights 8114e97e obs 96f3b02b
+step 71 tick 72 accel 0x1.3c5e5563792dep-451 steering_rate -0x1.9ed864b978000p-11 raw_action be56ca69 bd727fb8 window 0 0 lights 8114e97e obs 7e96f7d4
+step 72 tick 73 accel 0x1.7c77c1bfab0b6p-461 steering_rate -0x1.a995f8df74e00p-11 raw_action be56c625 bd72ae36 window 0 0 lights 8114e97e obs 8518d38f
+step 73 tick 74 accel -0x1.e191b543402c0p-464 steering_rate -0x1.93eafb33d59e0p-8 raw_action be56d60c bd74a24e window 0 0 lights 8114e97e obs 953a3f12
+step 74 tick 75 accel -0x1.0850378c075c8p-472 steering_rate -0x1.0544c1affaa80p-9 raw_action be5700a2 bd749cf8 window 0 0 lights 8114e97e obs 84212eb1
+step 75 tick 76 accel 0x1.a19d98e7d1992p-476 steering_rate 0x1.5a06934f80f40p-8 raw_action be571439 bd72a46a window 0 0 lights 8114e97e obs cecae72d
+step 76 tick 77 accel 0x1.3cf66610fc85bp-484 steering_rate 0x1.2d40b4c4cd9a0p-8 raw_action be570585 bd71b3cc window 0 0 lights 8114e97e obs 6ce8cbb2
+step 77 tick 78 accel -0x1.5e512969cad22p-488 steering_rate 0x1.7302803bd4300p-8 raw_action be570c74 bd705580 window 0 0 lights 8114e97e obs ef8d73bc
+step 78 tick 79 accel -0x1.0887cf4d02f27p-496 steering_rate 0x1.72c79d82618e0p-8 raw_action be5727dc bd6f159c window 0 0 lights 8114e97e obs 064f20c8
+step 79 tick 80 accel 0x1.2f410819a4982p-501 steering_rate 0x1.f399482f18640p-8 raw_action be573551 bd6d2eda window 0 0 lights 8114e97e obs d3cc6dc8
+step 80 tick 81 accel 0x1.eb6fe06ce314cp-510 steering_rate 0x1.447d3b6c79f80p-7 raw_action be574ea3 bd6abe72 window 0 0 lights 8114e97e obs f3056f36
+step 81 tick 82 accel -0x1.ca1909109b4dep-514 steering_rate 0x1.4454193811590p-7 raw_action be575097 bd688f0c window 0 0 lights 8114e97e obs 39129a5d
+step 82 tick 83 accel -0x1.fd39f55cecac0p-522 steering_rate 0x1.10c42b31e54c0p-7 raw_action be573ac3 bd66e502 window 0 0 lights 8114e97e obs d7880cde
+step 83 tick 84 accel 0x1.5a11ebe88af10p-526 steering_rate -0x1.d676de5a0ca80p-10 raw_action be5731f5 bd6868bc window 0 0 lights 8114e97e obs 8ab8688b
+step 84 tick 85 accel 0x1.30b8d22a71d06p-534 steering_rate -0x1.3551788876100p-8 raw_action be5764e6 bd69c65e window 0 0 lights 8114e97e obs a00de572
+step 85 tick 86 accel -0x1.7910d8c7f695ep-540 steering_rate -0x1.ce035eb71b060p-8 raw_action be57a884 bd6b96fc window 0 0 lights 8114e97e obs 60e6b7d2
+step 86 tick 87 accel 0x1.eb57996e48006p-552 steering_rate -0x1.9404607843fe0p-8 raw_action be57cc09 bd6cdaa4 window 0 0 lights 8114e97e obs 54e04313
+step 87 tick 88 accel 0x1.49daac8822c3ep-556 steering_rate -0x1.6d41d896dc810p-7 raw_action be57de23 bd6fde16 window 0 0 lights 8114e97e obs 344162d0
+step 88 tick 89 accel -0x1.3e4646ad89754p-567 steering_rate -0x1.e026afe6ada40p-9 raw_action be57eeac bd6fd9ba window 0 0 lights 8114e97e obs 89d268ad
+step 89 tick 90 accel 0x1.68c7faa79dd38p-570 steering_rate -0x1.413ac78d12080p-9 raw_action be582556 bd70421a window 0 0 lights 8114e97e obs b89051dc
+step 90 tick 91 accel -0x1.84a8b6b0fd08ep-582 steering_rate 0x1.3d36d930b2100p-10 raw_action be583be9 bd6f9614 window 0 0 lights 8114e97e obs cc2572ef
+step 91 tick 92 accel -0x1.8aa796fd55c88p-584 steering_rate -0x1.8b2f7cb940578p-6 raw_action be587dc4 bd77b770 window 0 0 lights 8114e97e obs 9c74bd0e
+step 92 tick 93 accel 0x1.20e9e748d5310p-599 steering_rate -0x1.ca375c30aaa20p-8 raw_action be5874f6 bd775e12 window 0 0 lights 8114e97e obs 7859f202
+step 93 tick 94 accel 0x1.c4b0befbc275cp-597 steering_rate -0x1.0e2ba7471f300p-8 raw_action be58683d bd77f612 window 0 0 lights 8114e97e obs b7f8e0d1
+step 94 tick 95 accel 0x1.40385c0a39abcp-608 steering_rate -0x1.cda152bc583c0p-9 raw_action be58626c bd78ac5a window 0 0 lights 8114e97e obs 3c871772
+step 95 tick 96 accel -0x1.59d649af4ce1cp-610 steering_rate -0x1.f567af42413c0p-9 raw_action be585f41 bd798d6a window 0 0 lights 8114e97e obs 6c147a6b
+step 96 tick 97 accel -0x1.19c8be7c2f59dp-622 steering_rate -0x1.38e49a0861920p-8 raw_action be585e11 bd7ab680 window 0 0 lights 8114e97e obs 2a88dc7d
+step 97 tick 98 accel -0x1.7932517347db4p-625 steering_rate -0x1.0d440ddaee900p-8 raw_action be585d9b bd7b8c42 window 0 0 lights 8114e97e obs 2b08c015
+step 98 tick 99 accel -0x1.c91d3890f03eep-638 steering_rate -0x1.3f76fe9430940p-8 raw_action be58586c bd7cb5e8 window 0 0 lights 8114e97e obs 5dc71df1
+step 99 tick 100 accel -0x1.5df60f56d0439p-638 steering_rate -0x1.59772203a5400p-8 raw_action be58519a bd7deb9c window 0 0 lights 8114e97e obs 6264c8b0
+step 100 tick 101 accel 0x1.1f700a39439d3p-649 steering_rate -0x1.4b141ea6aecc0p-8 raw_action be584b25 bd7f037a window 0 0 lights 8114e97e obs 890ff782
+step 101 tick 102 accel -0x1.026a33732cc3ap-650 steering_rate -0x1.1bc8768c0a4a0p-8 raw_action be58468f bd7fe450 window 0 0 lights 8114e97e obs 8decb4e3
+step 102 tick 103 accel 0x1.620afb44912c0p-660 steering_rate -0x1.e2116e9747a40p-9 raw_action be584513 bd805119 window 0 0 lights 8114e97e obs fc76d04e
+step 103 tick 104 accel -0x1.1474580c9461dp-662 steering_rate -0x1.16b19111abd40p-8 raw_action be584375 bd80d1aa window 0 0 lights 8114e97e obs 0d4a3d0d
+step 104 tick 105 accel 0x1.3af215a8a6c57p-671 steering_rate -0x1.fbc2b9e611ac0p-9 raw_action be584160 bd813a08 window 0 0 lights 8114e97e obs 85e6ad63
+step 105 tick 106 accel -0x1.20d792c98b06ep-674 steering_rate -0x1.2bf672902afa0p-8 raw_action be583b15 bd81c59c window 0 0 lights 8114e97e obs 2112137e
+step 106 tick 107 accel 0x1.8b2e952aa3162p-683 steering_rate -0x1.06b477a59c300p-8 raw_action be58347f bd822f1c window 0 0 lights 8114e97e obs d35202eb
+step 107 tick 108 accel -0x1.fd58c5cff3f9cp-687 steering_rate -0x1.8e88d888f2e80p-9 raw_action be5833c2 bd82778a window 0 0 lights 8114e97e obs d21cfa00
+step 108 tick 109 accel 0x1.a1ee18e280008p-695 steering_rate -0x1.59a6f083b3b80p-9 raw_action be58301d bd82bc85 window 0 0 lights 8114e97e obs ed6eed72
+step 109 tick 110 accel -0x1.6acd1eb5e7b2ep-699 steering_rate -0x1.796f683277900p-9 raw_action be582b53 bd83117d window 0 0 lights 8114e97e obs a9993900
+step 110 tick 111 accel -0x1.91e7a92362ba7p-711 steering_rate -0x1.184fd65090f80p-9 raw_action be58260d bd834387 window 0 0 lights 8114e97e obs 244be4c0
+step 111 tick 112 accel 0x1.db22a5ca3ecd3p-712 steering_rate 0x1.fc210d9d61c00p-11 raw_action be582c30 bd82fc11 window 0 0 lights 8114e97e obs cadeb8db
+step 112 tick 113 accel 0x1.2a256c09d6cdfp-722 steering_rate -0x1.eb8dc941fe800p-12 raw_action be5829c5 bd831db4 window 0 0 lights 8114e97e obs 1f190b36
+step 113 tick 114 accel -0x1.36a54a37e6538p-725 steering_rate -0x1.771b3ba342140p-9 raw_action be58229d bd83909e window 0 0 lights 8114e97e obs 370ba931
+step 114 tick 115 accel -0x1.41481cf06a4dap-735 steering_rate -0x1.132b87a60f4c0p-8 raw_action be581693 bd841a6d window 0 0 lights 8114e97e obs 8c921252
+step 115 tick 116 accel 0x1.9564968c71818p-739 steering_rate -0x1.5ffcf14639900p-9 raw_action be5811a1 bd845105 window 0 0 lights 8114e97e obs c0dc7ad2
+step 116 tick 117 accel 0x1.709d537d66ba0p-748 steering_rate -0x1.3dc32abfafdc0p-9 raw_action be580b7d bd8491f4 window 0 0 lights 8114e97e obs 295065ce
+step 117 tick 118 accel -0x1.a1c41b49ec9d8p-752 steering_rate 0x1.15a2490a92264p-5 raw_action be587504 bd7da0cc window 0 0 lights c331ee03 obs 2bcb3c50
+step 118 tick 119 accel -0x1.07e4e4170ae9ap-760 steering_rate 0x1.79a576f8d95a0p-8 raw_action be587450 bd7f7724 window 0 0 lights c331ee03 obs 42967d00
+step 119 tick 120 accel 0x1.549524a7810ecp-765 steering_rate 0x1.4084440706c00p-12 raw_action be5868d4 bd800028 window 0 0 lights c331ee03 obs 73ac4891
+step 120 tick 121 accel 0x1.bf03471c84118p-775 steering_rate -0x1.d23f4f7228800p-10 raw_action be585dcd bd805001 window 0 0 lights c331ee03 obs 884557eb
+step 121 tick 122 accel -0x1.15661c1ad329fp-778 steering_rate -0x1.18734a6251980p-9 raw_action be5854ef bd8091ab window 0 0 lights c331ee03 obs 7c57ef91
+step 122 tick 123 accel -0x1.3c7c34eb0a3c9p-787 steering_rate -0x1.2ab9dd561eb40p-9 raw_action be584d1a bd80d426 window 0 0 lights c331ee03 obs e614a0cb
+step 123 tick 124 accel 0x1.fff648833ea7cp-792 steering_rate -0x1.3cc43a3b90d40p-9 raw_action be5844fa bd811a80 window 0 0 lights c331ee03 obs 49c9a618
+step 124 tick 125 accel 0x1.c9acb3dab36fcp-801 steering_rate -0x1.11096f0d6ddc0p-9 raw_action be58432f bd8150be window 0 0 lights c331ee03 obs a3dbe64d
+step 125 tick 126 accel -0x1.17dcf90e9f52cp-806 steering_rate 0x1.598e40f2c1b80p-6 raw_action be58ca3a bd7b6796 window 0 0 lights c331ee03 obs eb50f00d
+step 126 tick 127 accel 0x1.23543e238caa1p-816 steering_rate 0x1.294a867bb2c20p-8 raw_action be58ccd1 bd7c3b62 window 0 0 lights c331ee03 obs 7b500577
+step 127 tick 128 accel 0x1.7385b29373248p-822 steering_rate 0x1.10bbeeb4da000p-11 raw_action be58c502 bd7c8fa6 window 0 0 lights c331ee03 obs 5bedd283
+step 128 tick 129 accel -0x1.a7f8fa2757990p-830 steering_rate -0x1.ce21d0369f900p-11 raw_action be58be7e bd7ce938 window 0 0 lights c331ee03 obs fdfb0287
+step 129 tick 130 accel -0x1.485d58ca22d1ap-836 steering_rate -0x1.43b47d395a780p-10 raw_action be58b6df bd7d391c window 0 0 lights c331ee03 obs c28570d9
+step 130 tick 131 accel 0x1.be4a250c7720ap-845 steering_rate -0x1.6e24254dd3f80p-10 raw_action be58af24 bd7d8cc0 window 0 0 lights c331ee03 obs a80a65f7
+step 131 tick 132 accel 0x1.2471958730ddcp-851 steering_rate -0x1.86b76a30cfd80p-10 raw_action be58a712 bd7de3c4 window 0 0 lights c331ee03 obs c5451038
+step 132 tick 133 accel -0x1.d102f01497160p-859 steering_rate -0x1.92e275c4bb980p-10 raw_action be589f05 bd7e3c0e window 0 0 lights c331ee03 obs 94281570
+step 133 tick 134 accel -0x1.c96ec1ad84b1ap-865 steering_rate -0x1.975629b097900p-10 raw_action be5896ef bd7e947c window 0 0 lights c331ee03 obs e66b6117
+step 134 tick 135 accel 0x1.723f2f1d69fd0p-872 steering_rate -0x1.98f0f77bcc080p-10 raw_action be588ec3 bd7eecf6 window 0 0 lights c331ee03 obs 7adbcef7
+step 135 tick 136 accel 0x1.e57b821d4d668p-880 steering_rate -0x1.8fac73517b000p-10 raw_action be5886a6 bd7f424a window 0 0 lights c331ee03 obs 7f10fb70
+step 136 tick 137 accel 0x1.b2487c6009c70p-886 steering_rate -0x1.8761f7588f900p-10 raw_action be587f05 bd7f95ee window 0 0 lights c331ee03 obs 6834c022
+step 137 tick 138 accel 0x1.9371f5d552a04p-893 steering_rate -0x1.94dd84ae12600p-10 raw_action be58777a bd7feed6 window 0 0 lights c331ee03 obs 609bf25f
+step 138 tick 139 accel 0x1.70f7752396e54p-899 steering_rate -0x1.8741631b98100p-10 raw_action be58704c bd8020f1 window 0 0 lights c331ee03 obs 73203bbe
+step 139 tick 140 accel 0x1.76639e15d12aep-906 steering_rate -0x1.7dbbed2ff6c00p-10 raw_action be586939 bd8049a9 window 0 0 lights c331ee03 obs 31b08a91
+step 140 tick 141 accel 0x1.989d10756db3cp-912 steering_rate -0x1.abe976b59db80p-10 raw_action be58616b bd807a60 window 0 0 lights c331ee03 obs c951a280
+step 141 tick 142 accel 0x1.0af85357bac71p-918 steering_rate -0x1.c6e4fc1e2ec80p-10 raw_action be58593c bd80acf9 window 0 0 lights c331ee03 obs 04ca4939
+step 142 tick 143 accel 0x1.622a5b46eb606p-924 steering_rate -0x1.eeaa4ccb14980p-10 raw_action be5853e2 bd80e491 window 0 0 lights c331ee03 obs d08baa5f
+step 143 tick 144 accel 0x1.e83eab8cf9b58p-931 steering_rate -0x1.038dea3c09d40p-9 raw_action be58508f bd811df8 window 0 0 lights c331ee03 obs f2da16ad
+step 144 tick 145 accel 0x1.3ad59ad410373p-936 steering_rate -0x1.e69028bceaf80p-10 raw_action be584d23 bd8150c9 window 0 0 lights c331ee03 obs 4a3a2c2c
+step 145 tick 146 accel 0x1.f39e5a7cf198cp-943 steering_rate -0x1.d6e4962ccbf00p-10 raw_action be5849e4 bd8182d1 window 0 0 lights c331ee03 obs 1007e73d
+step 146 tick 147 accel 0x1.15fef3d083c43p-948 steering_rate -0x1.d1c4318c7f580p-10 raw_action be584696 bd81b4de window 0 0 lights c331ee03 obs 077a333a
+step 147 tick 148 accel 0x1.01651a6922657p-954 steering_rate -0x1.d2d674a2df400p-10 raw_action be584347 bd81e75f window 0 0 lights c331ee03 obs 2c594f93
+step 148 tick 149 accel 0x1.085217adc5d91p-960 steering_rate -0x1.db94a41bd8a00p-10 raw_action be5840b7 bd821b37 window 0 0 lights c331ee03 obs 4cd3952c
+replay_data 3672796
+replay_header {"map_name":"${CITY_BIN}","scenario_id":"us-pa-pittsburgh-hazelwood","expert_indices":[],"total_agents":64,"frames":149,"agent_cap":64,"agent_goal_radius_field":12,"default_goal_radius_meters":10.0,"traffic_cap":115,"active_count":1,"obs_dim":1514,"obs_layout":"agent_dim_frame_delta","obs_agents":null,"action_type":"discrete","num_goals":3,"reward_conditioning":true,"obs_slots_partners_n":40,"ego_dim":11,"reward_coef_count":18,"partner_features":11,"lane_features":10,"lane_speed_limit_idx":9,"boundary_features":6,"traffic_features":8,"lane_count":70,"boundary_count":50,"traffic_obs_count":4,"goal_features":3,"scales":{"meters_to_position":0.005,"veh_width_to_position":0.025,"veh_len_to_position":0.05,"goal_to_position":3.0,"road_length_to_position":0.05,"road_width_to_position":0.025,"speed_to_mps":60.0},"road_polyline_count":628,"traffic_static_count":115,"chunks":{"road_points":{"dtype":"float32","shape":[5423,3],"offset":0,"nbytes":65076},"road_lengths":{"dtype":"int32","shape":[628],"offset":65076,"nbytes":2512},"road_types":{"dtype":"int16","shape":[628],"offset":67588,"nbytes":1256},"road_ids":{"dtype":"int32","shape":[628],"offset":68844,"nbytes":2512},"traffic_stop_lines":{"dtype":"float32","shape":[115,6],"offset":71356,"nbytes":2760},"traffic_types":{"dtype":"int16","shape":[115],"offset":74116,"nbytes":230},"agent_f32":{"dtype":"float32","shape":[149,64,13],"offset":74348,"nbytes":495872},"agent_i32":{"dtype":"int32","shape":[149,64,10],"offset":570220,"nbytes":381440},"metrics_f32":{"dtype":"float32","shape":[149,64,18],"offset":951660,"nbytes":686592},"traffic_i16":{"dtype":"int16","shape":[149,115,3],"offset":1638252,"nbytes":102810},"raw_action":{"dtype":"float32","shape":[149,1,2],"offset":1741064,"nbytes":1192},"clipped_action":{"dtype":"float32","shape":[149,1,2],"offset":1742256,"nbytes":1192},"value":{"dtype":"float32","shape":[149,1],"offset":1743448,"nbytes":596},"entropy":{"dtype":"float32","shape":[149,1],"offset":1744044,"nbytes":596},"goals_f32":{"dtype":"float32","shape":[149,64,6],"offset":1744640,"nbytes":228864},"rewards_f32":{"dtype":"float32","shape":[149,64,13],"offset":1973504,"nbytes":495872},"coefs_f32":{"dtype":"float32","shape":[149,64,18],"offset":2469376,"nbytes":686592},"obs":{"dtype":"int16","shape":[1,1514,149],"offset":3155968,"nbytes":451172},"obs_scale":{"dtype":"float32","shape":[1514],"offset":3607140,"nbytes":6056},"policy_probs":{"dtype":"float32","shape":[149,1,12],"offset":3613196,"nbytes":7152},"action_index":{"dtype":"int32","shape":[149,1],"offset":3620348,"nbytes":596},"pool_partner":{"dtype":"int16","shape":[149,1,40],"offset":3620944,"nbytes":11920},"pool_lane":{"dtype":"int16","shape":[149,1,70],"offset":3632864,"nbytes":20860},"pool_boundary":{"dtype":"int16","shape":[149,1,50],"offset":3653724,"nbytes":14900},"pool_traffic":{"dtype":"int16","shape":[149,1,4],"offset":3668624,"nbytes":1192},"ghost_f32":{"dtype":"float32","shape":[149,1,5],"offset":3669816,"nbytes":2980}}}
+replay_chunk road_points 65076 d6b43625
+replay_chunk road_lengths 2512 a24b8360
+replay_chunk road_types 1256 56c85297
+replay_chunk road_ids 2512 bc52457a
+replay_chunk traffic_stop_lines 2760 91937ce3
+replay_chunk traffic_types 230 bc2ea2c0
+replay_chunk agent_f32 495872 9a9f6701
+replay_chunk agent_i32 381440 0d8628ac
+replay_chunk metrics_f32 686592 b4eff027
+replay_chunk traffic_i16 102810 89381f8a
+replay_chunk raw_action 1192 45d399e3
+replay_chunk clipped_action 1192 45d399e3
+replay_chunk value 596 e8b9150e
+replay_chunk entropy 596 4fb4f705
+replay_chunk goals_f32 228864 6d91a632
+replay_chunk rewards_f32 495872 6ed76fbb
+replay_chunk coefs_f32 686592 810b68bc
+replay_chunk obs 451172 351bcd44
+replay_chunk obs_scale 6056 52a0b3dc
+replay_chunk policy_probs 7152 661cea97
+replay_chunk action_index 596 68fb65ce
+replay_chunk pool_partner 11920 65d16662
+replay_chunk pool_lane 20860 a624c2a5
+replay_chunk pool_boundary 14900 e649de35
+replay_chunk pool_traffic 1192 6b3073ae
+replay_chunk ghost_f32 2980 5cbc6594

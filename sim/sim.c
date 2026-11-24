@@ -62,8 +62,9 @@ _Static_assert(sizeof(Log) % sizeof(float) == 0, "Log must hold only floats");
 #define SIM_TRAINING_NUM_EVAL_SCENARIOS 16 /* drive.py num_eval_scenarios; my_shared reads it for eval_training_render */
 #define SIM_CONDITIONING_ACCEL_SCALE 1.0   /* drive.py conditioning_accel_scale */
 #define SIM_USE_EXACT_EPISODE_SEED 0 /* eval_mode and eval_scenario_seeds only */
-/* cosim_partner_slots and cosim_eval_semantics (drive.py defaults) of every environment but a co-sim's */
-static const SimCosimSettings SIM_NO_COSIM = {0, 0};
+/* cosim_partner_slots, cosim_eval_semantics and conditioning_accel_scale (drive.py defaults) of every environment but
+ * a co-sim's */
+static const SimCosimSettings SIM_NO_COSIM = {0, 0, SIM_CONDITIONING_ACCEL_SCALE};
 /* Seeds must survive the binding's non-negative int64 conversion (binding.c:19-36). */
 #define SIM_SEED_LIMIT (UINT64_C(1) << 63)
 
@@ -490,7 +491,7 @@ static int sim_init_drive(Drive *env, const SimEnvConfig *c, const SimCosimSetti
     env->speed_limit_random_min_mps = (float) c->speed_limit_random_min_mps;
     env->speed_limit_random_max_mps = (float) c->speed_limit_random_max_mps;
     env->goal_speed = (float) c->goal_speed;
-    env->conditioning_accel_scale = (float) SIM_CONDITIONING_ACCEL_SCALE;
+    env->conditioning_accel_scale = (float) cosim->conditioning_accel_scale;
     env->conditioning_speed_scale = (float) c->conditioning_speed_scale;
     env->goal_reach_requires_speed = (int) c->goal_reach_requires_speed;
     env->scenario_length = c->scenario_length;
@@ -1043,6 +1044,15 @@ SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSe
     }
     if (cosim->eval_semantics != 0 && cosim->eval_semantics != 1) {
         sim_fail(error, error_capacity, "cosim_eval_semantics must be 0 or 1. Got: %d", cosim->eval_semantics);
+        return NULL;
+    }
+    /* drive.py:189-194, with the bounds as the binding exports them (float -> double) */
+    const double acc_min = (double) REWARD_BOUNDS[REWARD_COEF_ACC].min_val;
+    const double acc_max = (double) REWARD_BOUNDS[REWARD_COEF_ACC].max_val;
+    if (!(acc_min <= cosim->conditioning_accel_scale && cosim->conditioning_accel_scale <= acc_max)) {
+        sim_fail(error, error_capacity,
+                 "conditioning_accel_scale must be within the trained C_acc range [%.17g, %.17g]. Got: %.17g", acc_min,
+                 acc_max, cosim->conditioning_accel_scale);
         return NULL;
     }
     return sim_vec_env_create_mode(config, cosim, SIM_TRAINING_EVAL_MODE, SIM_USE_EXACT_EPISODE_SEED, map_paths,
@@ -1643,4 +1653,6 @@ void sim_cosim_constants(SimCosimConstants *constants) {
     constants->accel_long_norm = fabsf(ACCEL_LONG_LIMIT[0]);
     constants->steering_limit = STEERING_LIMIT;
     constants->agent_stopped_speed_threshold = AGENT_STOPPED_SPEED_THRESHOLD;
+    constants->accel_long_max = ACCEL_LONG_LIMIT[1];
+    constants->max_backward_speed = MAX_BACKWARD_SPEED;
 }

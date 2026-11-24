@@ -1,5 +1,15 @@
 # OpenGigaFlow policy under nuPlan's closed-loop evaluation
 
+> **Not in the reference (2026-11-24):** the planner's work runs in this repository's C++ `spc_nuplan_server`
+> (`src/cosim/README.md` of the repository), one per scenario. `planner.py` is a thin planner with the same class,
+> Hydra target and settings: it reads nuPlan's map and objects (`messages.py`, which also writes out the protocol),
+> starts the server in its first planning call and turns the server's commands into CaRL's `ActionTrajectory`;
+> `checkpoint_path` is the run's `final_model.safetensors`, `NUPLAN_SERVER_BINARY` names the server. The shadow env,
+> the policy, the bicycle commands, the goal window, the light timing and the replay capture (`../nuplan_bicycle.py`,
+> the numeric half of `../nuplan_bridge.py`, `../goals.py`, `../light_timing.py`, `../obs_replay.py`) are therefore
+> not in this copy: they are the reference's (PufferDrive at the commit of `eval/REFERENCE_COMMIT`), and the text
+> below describes the design the C++ server ports.
+
 ## Goal
 
 Evaluate an OpenGigaFlow-trained policy with nuPlan's **unmodified** `run_simulation.py` closed-loop pipeline — the same simulator, metrics, and scoring CaRL's own nuPlan planners are evaluated with — so scores are directly comparable. The nuPlan analog of `opengigaflow/ocean/cosim/carla/`.
@@ -93,8 +103,12 @@ Zero changes to nuplan-devkit or CaRL's `carl_nuplan`. Hydra loads any planner v
   scenario, `infractions` only collision / drivable-area / direction / no-progress failures.
   `obs_html/index.html` is the same navigator as the self-play eval replays (pages named
   `s<score>_<flags>_<type>_<token>.html`, worst first). Every `.replay.zlib` is deleted after
-  rendering: a page embeds its replay, `scripts/eval/render_obs_html.py` re-renders pages from
-  themselves and `opengigaflow.viz.read_replay_zlib` reads a page like a `.replay.zlib`.
+  rendering: a page embeds its replay, the renderer re-renders pages from themselves and
+  `opengigaflow.viz.read_replay_zlib` reads a page like a `.replay.zlib`. The renderer is this
+  repository's `spc_cosim_pages --nuplan` (adapted: the reference's `scripts/eval/render_obs_html.py`,
+  removed here), after `scripts/eval/nuplan_page_data.py` has read nuPlan's metric files into
+  `obs_html/page_data.json`; by hand:
+  `<nuPlan python> scripts/eval/nuplan_page_data.py $GROUP && spc_cosim_pages --nuplan $GROUP --max-score 0.9`.
 - nuPlan ground-truth videos are opt-in: `CALLBACKS="[simulation_log_callback, carl_visualization_callback]"`
   renders one `.avi` per scenario (every step of all 1118 scenarios through matplotlib, 14 GB, plus a frame-shape
   print per step in the job log) for the few the tidy keeps. Off since 2026-11-09: the kept simulation logs

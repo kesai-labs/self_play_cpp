@@ -9,12 +9,15 @@
 #SBATCH --output experiments/logs/eval_nuplan_%j.out
 #SBATCH --error experiments/logs/eval_nuplan_%j.err
 ##SBATCH --partition <partition>         # site-specific options: uncomment and set, or pass them to sbatch
-# nuPlan Val14 closed-loop eval of a run's final_model.pt on one node (opengigaflow/ocean/cosim/nuplan/run_nuplan_planner.sh);
+# nuPlan Val14 closed-loop eval of a run's final_model.safetensors on one node (opengigaflow/ocean/cosim/nuplan/run_nuplan_planner.sh);
 # results go to $RUN_DIR/eval/nuplan_val14[_nonreactive]_<date>_<job>. Submit from the checkout root, once experiments/logs exists:
 #   RUN_DIR=experiments/<run> sbatch scripts/slurm/eval_nuplan.sh
 # Settings, from the environment or edited here:
-#   RUN_DIR             the training run (holds final_model.pt and config.yaml; a run of this repository's trainer
-#                       holds final_model.safetensors, from which the job writes final_model.pt, and config_full.yaml)
+#   RUN_DIR             the training run (final_model.safetensors with config_full.yaml or config.yaml beside it)
+#   SPC_NUPLAN_SERVER   the planner's server (NUPLAN_SERVER_BINARY); default: spc_nuplan_server of the repository this
+#                       eval/ lies in, built or brought up to date here (scripts/slurm/build_spc_program.sh)
+#   SPC_COSIM_PAGES     the replay pages (spc_cosim_pages --nuplan, after scripts/eval/nuplan_page_data.py); default:
+#                       spc_cosim_pages of that repository, built like the server; unused with COSIM_OBS_HTML=0
 #   PY                  python of the nuPlan environment (CaRL's carl_nuplan conda env)
 #   NUPLAN_DEVKIT_ROOT, CARL_DEVKIT_ROOT  the nuplan-devkit checkout and CaRL's nuPlan folder (holds carl_nuplan)
 #   NUPLAN_DATA_ROOT, NUPLAN_MAPS_ROOT, NUPLAN_EXP_ROOT  as nuplan-devkit reads them; NUPLAN_EXP_ROOT defaults to
@@ -49,9 +52,23 @@ source scripts/slurm/job_env.sh || exit 1
 
 NUPLAN_EXP_ROOT=${NUPLAN_EXP_ROOT:-$PD/experiments/nuplan_exp}
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
-# the planner finds config.yaml next to final_model.pt (or one level above a models/*.pt)
-export CKPT=$RUN_DIR/final_model.pt
-bash "$PD/scripts/ensure_pt_checkpoint.sh" "$CKPT" || exit 1  # not in the reference: .safetensors -> .pt
+# not in the reference: the planner's work runs in this repository's spc_nuplan_server (src/cosim/README.md), on the
+# run's model file; it finds config_full.yaml (or config.yaml) next to it (or one level above a models/* file)
+export CKPT=$RUN_DIR/final_model.safetensors
+if [ -z "${SPC_NUPLAN_SERVER:-}" ]; then
+    SPC_NUPLAN_SERVER=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_nuplan_server | tail -n 1) || exit 1
+fi
+[ -x "$SPC_NUPLAN_SERVER" ] || { echo "no program at SPC_NUPLAN_SERVER=$SPC_NUPLAN_SERVER"; exit 1; }
+export NUPLAN_SERVER_BINARY=$SPC_NUPLAN_SERVER
+# not in the reference: the replay pages are spc_cosim_pages's (render_obs_html.py's port), after
+# scripts/eval/nuplan_page_data.py has read nuPlan's metric files
+if [ "$COSIM_OBS_HTML" != "0" ]; then
+    if [ -z "${SPC_COSIM_PAGES:-}" ]; then
+        SPC_COSIM_PAGES=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_cosim_pages | tail -n 1) || exit 1
+    fi
+    [ -x "$SPC_COSIM_PAGES" ] || { echo "no program at SPC_COSIM_PAGES=$SPC_COSIM_PAGES"; exit 1; }
+    export SPC_COSIM_PAGES
+fi
 for path in "$CKPT" "$PY" "$NUPLAN_DEVKIT_ROOT" "$CARL_DEVKIT_ROOT" "$NUPLAN_DATA_ROOT" "$NUPLAN_MAPS_ROOT" "$CITY_BIN_DIR"; do
     [ -e "$path" ] || { echo "missing $path (the settings are listed at the top of scripts/slurm/eval_nuplan.sh)"; exit 1; }
 done
@@ -81,17 +98,15 @@ done
 # results: the model's own eval folder, next to the OpenGigaFlow benchmark evals (overview.csv, scenarios.csv, obs_html/, simulation_log/, details/)
 export GROUP=$RUN_DIR/eval/nuplan_val14${CHALLENGE_TAG}${ABLATION_TAG}${EVAL_TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 
-# NO_TRAIN: the nuPlan env builds only the C binding, without the torch training extension
-NO_TRAIN=1 PATH="$(dirname "$PY"):$PATH" bash "$PD/scripts/slurm/build_ext_if_changed.sh" "$PD" || exit 1
-
-# The planner must come from this checkout (needs the freshly built C extension above).
+# The planner must come from this checkout.
 IMPORTED_PLANNER=$("$PY" -c "import opengigaflow.ocean.cosim.nuplan.planner as p; print(p.__file__)") || { echo "ERROR: planner import failed (see traceback above)"; exit 1; }
 case "$IMPORTED_PLANNER" in
     "$PD"/*) echo "planner: $IMPORTED_PLANNER" ;;
     *) echo "ERROR: planner imported from '$IMPORTED_PLANNER', expected $PD"; exit 1 ;;
 esac
-# not in the reference: the simulator binding and data_utils must be this checkout's too
-"$PY" "$PD/scripts/check_import_origin.py" "$PD" || exit 1
+# not in the reference: every module the planner loads must be this checkout's too (no simulator binding: neither the
+# planner's process nor the pages need one since 2026-11-24, so none is built here)
+"$PY" "$PD/scripts/check_import_origin.py" "$PD" opengigaflow.ocean.cosim.nuplan.planner || exit 1
 
 bash "$PD/opengigaflow/ocean/cosim/nuplan/run_nuplan_planner.sh"
 RUNNER_STATUS=$?
