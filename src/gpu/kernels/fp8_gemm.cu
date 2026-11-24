@@ -14,16 +14,17 @@
 // tiles (r0, r1) and b1 of both (r2, r3). The mma reads B as an aligned register pair (b0, b1), so grad_out (A) is
 // stored as its rows are, and in (B) interleaved (in_tile_offset), which puts each n8 tile's pair side by side.
 //
-// Work split: blocks of 256 x 128 outputs (8 warps of 64 x 64, one block per SM), the rows in stages of 64 through a
-// three-slot pipeline (72 KiB of shared memory): grad_out's tile by TMA, in's by every thread's 8-byte cp.async
-// pieces. A layer has only 32 to 36 such tiles, so the rows are also split into `splits` parts; each part writes its
-// float32 sums to the workspace, and a second kernel adds the parts in order, applies the two scales and rounds to
-// bf16. The bias gradient (sum over the rows of grad_out) comes from the same tiles: block column c of a part sums the
-// grad_out rows of the stages s with s % columns == c, so the work is spread over all blocks; the reduction adds
-// those sums in order too. Every addition has a fixed order: the result is reproducible, and at the same parts it is
-// the kernel's earlier form's bit for bit (128 x 128 blocks of 8 warps of 64 x 32 and two blocks per SM, all copies
-// by cp.async, until 2026-11-24; PLAN.md, entry of 17:46: that form lost to cuBLASLt on 2 MOVs per mma to pair the B
-// registers, the per-thread copies' address arithmetic, and the bias sums in one burst).
+// Work split: blocks of 128 x 128 outputs (4 warps of 64 x 64, two blocks per SM), the rows in stages of 64 through
+// a three-slot pipeline (48 KiB of shared memory and three mbarriers per block): grad_out's tile by TMA, in's by every
+// thread's 8-byte cp.async pieces. A layer has only 64 to 72 such tiles, so the rows are also split into `splits`
+// parts; each part writes its float32 sums to the workspace, and a second kernel adds the parts in order, applies the
+// two scales and rounds to bf16. The bias gradient (sum over the rows of grad_out) comes from the same tiles: block
+// column c of a part sums the grad_out rows of the stages s with s % columns == c, so the work is spread over all
+// blocks; the reduction adds those sums in order too. Every addition has a fixed order: the result is reproducible,
+// and at the same parts it is bit for bit that of the kernel's earlier forms (PLAN.md, entries of 2026-11-24 from
+// 17:46): until 5fb450d 128 x 128 blocks of 8 warps of 64 x 32, all copies by cp.async, which lost to cuBLASLt on 2
+// MOVs per mma to pair the B registers, the per-thread copies' address arithmetic, and the bias sums in one burst;
+// in 1215406 256 x 128 blocks of 8 warps, one per SM, which the RTX 5090 prefers and the RTX PRO 6000 does not.
 #include "gpu/kernels/fp8_common.cuh"
 
 #include <cuda.h>
@@ -32,26 +33,22 @@
 #include <algorithm>
 #include <type_traits>
 
-#ifndef SPC_WG_WAVE_SPLITS
-#define SPC_WG_WAVE_SPLITS 0
-#endif
-
 namespace {
 
-constexpr int BM = 256;  // outputs per block along out (m)
+constexpr int BM = 128;  // outputs per block along out (m)
 constexpr int BN = 128;  // along in (n)
 constexpr int BK = 64;   // rows per pipeline stage
 constexpr int STAGES = 3;
-constexpr int THREADS = 256;  // 8 warps of 64 x 64 outputs: 4 along m x 2 along n
-constexpr int A_TILE_BYTES = BK * BM;  // grad_out: two TMA boxes of 128 columns (A_BOX_BYTES each)
-constexpr int A_BOX_BYTES = BK * 128;
+constexpr int THREADS = 128;  // 4 warps of 64 x 64 outputs: 2 along m x 2 along n
+constexpr int A_TILE_BYTES = BK * BM;  // grad_out: one TMA box of 128 columns
 constexpr int B_TILE_BYTES = BK * BN;  // in, interleaved (in_tile_offset)
 constexpr int STAGE_BYTES = A_TILE_BYTES + B_TILE_BYTES;
 constexpr int BARRIERS = STAGES * STAGE_BYTES;  // byte offset of the mbarriers full[STAGES] (grad_out tiles arrived)
 constexpr int SMEM_BYTES = BARRIERS + STAGES * 8;
 constexpr int MIN_ROWS_PER_SPLIT = 8 * BK;  // a part of fewer rows spends more on its sums than it saves
-constexpr int BLOCKS_PER_SM = 1;
-static_assert(STAGE_BYTES % 1024 == 0 && A_BOX_BYTES % 1024 == 0, "boxes at multiples of 1024 bytes (the swizzle's unit)");
+constexpr int BLOCKS_PER_SM = 2;
+static_assert(STAGE_BYTES % 1024 == 0 && A_TILE_BYTES % 1024 == 0, "tiles at multiples of 1024 bytes (the swizzle's unit)");
+static_assert(BLOCKS_PER_SM * (SMEM_BYTES + 1024) <= 102400, "within the shared memory of an SM (1 KiB per block reserved)");
 
 // Byte offset of (row, column) in the grad_out tile (rows of 128 bytes). The eight 16-byte chunks of a row are
 // permuted by the row's low three bits, so the 16 rows that one transposing load reads at the same column lie in
@@ -77,17 +74,10 @@ __device__ __forceinline__ void cp_async16_or_zero(uint32_t smem_addr, const voi
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr), "l"(src), "r"(valid ? 16 : 0));
 }
 
-// BYTES (16 or 8) bytes from global to shared memory, of which the first src_bytes are read and the rest zeroed
-template <int BYTES>
-__device__ __forceinline__ void cp_async_sized(uint32_t smem_addr, const void *src, uint32_t src_bytes) {
-    if constexpr (BYTES == 16) {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr), "l"(src), "r"(src_bytes));
-    } else {
-        static_assert(BYTES == 8, "16 or 8 bytes");
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(smem_addr), "l"(src), "r"(src_bytes));
-    }
+// 8 bytes from global to shared memory, of which the first src_bytes (8 or 0) are read and the rest zeroed
+__device__ __forceinline__ void cp_async8(uint32_t smem_addr, const void *src, uint32_t src_bytes) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(smem_addr), "l"(src), "r"(src_bytes));
 }
-
 
 // mbarriers and TMA (the weight gradient's pipeline)
 __device__ __forceinline__ void mbarrier_init(uint32_t barrier, uint32_t count) {
@@ -125,7 +115,7 @@ __device__ __forceinline__ void ldmatrix_b8_x2_trans(uint32_t r[4], uint32_t add
                  : "r"(addr));
 }
 
-// One block: outputs [m0, m0 + 256) x [n0, n0 + 128) over the rows of part blockIdx.z. grad_map: the TMA map of
+// One block: outputs [m0, m0 + 128) x [n0, n0 + 128) over the rows of part blockIdx.z. grad_map: the TMA map of
 // grad_out (encode_rows_map: boxes of 128 columns x BK rows, 128-byte swizzle); in: codes [rows][in_width]. partial:
 // f32 [splits][out_width][in_width]; partial_bias: f32 [splits][column_count][out_width].
 // MX (per-block scaling): grad_out and in by columns (blocks of 32 rows), their scales grad_scales
@@ -169,19 +159,20 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
         if (stage_count > 0) load_scale_words(0, a_scale_words, b_scale_words);
     }
 
-    // A stage: grad_out's BK rows of 256 columns by TMA (thread 0: two boxes, completing full[slot]), in's BK rows of
+    // A stage: grad_out's BK rows of 128 columns by TMA (thread 0: one box, completing full[slot]), in's BK rows of
     // 128 columns by every thread (cp.async: in_tile_offset's interleaved layout needs 8-byte pieces, which TMA does
     // not write; per-thread copies cost about 4 to 5 tensor cycles each (Nsight Compute, 2026-11-24), so grad_out's
-    // twice larger tile goes by TMA). Thread t copies the same places of every stage: in rows b_row + 0, 8, 32 and 40,
-    // 8 bytes at piece lane % 16 (warp w fills lines w and w + 8 of both k32 steps; lanes 0-15 row j of a line, lanes
-    // 16-31 row j + 16). Zeros past the last row and past the widths (TMA: past the tensor; the copies: src-size 0;
-    // a part other than the last has whole stages).
+    // tile goes by TMA). Thread t copies the same places of every stage: in rows b_row + 0, 1, 8, 9, 32, 33, 40 and
+    // 41, 8 bytes at piece lane % 16 (warp w fills lines 2w, 2w + 1, 2w + 8 and 2w + 9 of both k32 steps; lanes 0-15
+    // row j of a line, lanes 16-31 row j + 16). Zeros past the last row and past the widths (TMA: past the tensor;
+    // the copies: src-size 0; a part other than the last has whole stages).
     const uint32_t tiles = smem_u32(smem), full = tiles + BARRIERS;
-    const int b_piece = lane & 15, b_row = (lane >> 4) * 16 + warp;
+    const int b_piece = lane & 15, b_row = (lane >> 4) * 16 + 2 * warp;
     const bool b_inside = n0 + b_piece * 8 < in_width;
-    const uint32_t b_offset = in_tile_offset(b_row, b_piece * 8);  // rows + 8, 32, 40: + 2048, 4096, 6144
-    const uint32_t b_bytes = b_inside ? 8 : 0;                     // bytes read per copy, rows permitting
-    const int64_t b_rows8 = (int64_t) 8 * in_width, b_rows32 = (int64_t) 32 * in_width;
+    // rows b_row and b_row + 1; + 8 rows: + 2048 (line + 8, the same permutation), + 32 rows: + 4096 (next k32 step)
+    const uint32_t b_offset0 = in_tile_offset(b_row, b_piece * 8), b_offset1 = in_tile_offset(b_row + 1, b_piece * 8);
+    const uint32_t b_bytes = b_inside ? 8 : 0;  // bytes read per copy, rows permitting
+    const int64_t b_row1 = in_width, b_rows8 = (int64_t) 8 * in_width, b_rows32 = (int64_t) 32 * in_width;
     // the next stage's first row of this thread (moved by BK rows per stage: per-stage products of the stage index
     // cost about 110 instructions per warp)
     const uint8_t *b_next = in + (int64_t) (row_begin + b_row) * in_width + n0 + (b_inside ? b_piece * 8 : 0);
@@ -192,23 +183,37 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
             const uint32_t barrier = full + 8 * slot;
             mbarrier_expect_bytes(barrier, A_TILE_BYTES);
             tma_load_2d(a_tile, &grad_map, m0, row_begin + stage * BK, barrier);
-            tma_load_2d(a_tile + A_BOX_BYTES, &grad_map, m0 + 128, row_begin + stage * BK, barrier);
         }
-        const uint8_t *b[4] = {b_next, b_next + b_rows8, b_next + b_rows32, b_next + b_rows32 + b_rows8};
+        const uint8_t *b[8];  // rows b_row + (q & 1) + 8 ((q >> 1) & 1) + 32 (q >> 2)
+        b[0] = b_next;
+        b[2] = b_next + b_rows8;
+        b[4] = b_next + b_rows32;
+        b[6] = b[4] + b_rows8;
         #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int row = b_row + (q & 1) * 8 + (q >> 1) * 32;
-            cp_async_sized<8>(b_tile + b_offset + q * 2048, b[q], row < rows_left ? b_bytes : 0u);
+        for (int q = 1; q < 8; q += 2) b[q] = b[q - 1] + b_row1;
+        if (rows_left >= BK) {  // every row of the stage exists (all stages but a last part's last)
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const uint32_t offset = ((q & 1) ? b_offset1 : b_offset0) + ((q >> 1) & 1) * 2048 + (q >> 2) * 4096;
+                cp_async8(b_tile + offset, b[q], b_bytes);
+            }
+        } else {  // zeros past the last row
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const int row = b_row + (q & 1) + ((q >> 1) & 1) * 8 + (q >> 2) * 32;
+                const uint32_t offset = ((q & 1) ? b_offset1 : b_offset0) + ((q >> 1) & 1) * 2048 + (q >> 2) * 4096;
+                cp_async8(b_tile + offset, b[q], row < rows_left ? b_bytes : 0u);
+            }
         }
         b_next += BK * (int64_t) in_width;
         rows_left -= BK;
     };
 
     // the transposing loads' addresses (k = 0) in a stage's tiles: grad_out rows lane, the columns of the warp's m16
-    // tile i (box warp_m / 2); in lines lane % 16 of n8 tile 2 pair (lanes 0-15) and of the next tile (lanes 16-31)
+    // tile i; in lines lane % 16 of n8 tile 2 pair (lanes 0-15) and of the next tile (lanes 16-31)
     uint32_t a_fragment[4], b_fragment[4];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) a_fragment[i] = (warp_m >> 1) * A_BOX_BYTES + tile_offset(lane, (warp_m & 1) * 64 + i * 16);
+    for (int i = 0; i < 4; ++i) a_fragment[i] = tile_offset(lane, warp_m * 64 + i * 16);
     #pragma unroll
     for (int pair = 0; pair < 4; ++pair) b_fragment[pair] = in_tile_offset(lane & 15, (warp_n * 8 + pair * 2 + (lane >> 4)) * 8);
 
@@ -223,7 +228,6 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
     // down, as a division per stage cost about 15 instructions), rows 0-31 and 32-63 of a stage apart and the two
     // added at the end (the order of the kernel's earlier form, whose two threads per column took a half each)
     float bias_low = 0.0f, bias_high = 0.0f;
-    const uint32_t bias_column = (tid >> 7) * A_BOX_BYTES;  // + tile_offset(row, tid % 128)
     int stages_to_bias = column;
 
     if (tid == 0) {
@@ -305,7 +309,7 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
                     if constexpr (decltype(with_bias)::value) {
                         #pragma unroll
                         for (int row = 0; row < 8; ++row) {
-                            const uint32_t offset = bias_column + tile_offset(k + i * 8 + row, tid & 127);
+                            const uint32_t offset = tile_offset(k + i * 8 + row, tid);
                             block_sum += fp8_code_to_f32_by_f16<GRAD_FORMAT>(a_tile[offset]);
                         }
                     }
@@ -1038,29 +1042,14 @@ int spc_mx_linear_backward_input_masked(spc_stream_t stream, const uint8_t *grad
                                                  nullptr);
 }
 
+// One wave of blocks: parts x tiles <= block slots. Whole waves (more parts, each shorter) make the kernel alone up to
+// 5 % faster for the 1024-wide layers on an RTX PRO 6000, but the update slower, as training runs it beside the
+// input gradient, whose blocks take the slots this one leaves (PLAN.md, entry of 2026-11-24 18:20).
 int32_t spc_fp8_weight_gradient_splits(int32_t sm_count, int32_t out_width, int32_t in_width, int32_t rows) {
-    const int64_t tiles = std::max(1, ((out_width + BM - 1) / BM) * ((in_width + BN - 1) / BN));
-    const int64_t slots = std::max(1, BLOCKS_PER_SM * sm_count), stages = std::max(1, (rows + BK - 1) / BK);
+    const int tiles = std::max(1, ((out_width + BM - 1) / BM) * ((in_width + BN - 1) / BN));
+    const int by_occupancy = std::max(1, BLOCKS_PER_SM * sm_count / tiles);
     const int by_rows = std::max(1, (rows + MIN_ROWS_PER_SPLIT - 1) / MIN_ROWS_PER_SPLIT);
-#if SPC_WG_WAVE_SPLITS
-    // the estimated time in stages of one block: waves x stages per part, plus a part's share of the partial sums'
-    // traffic (written here, read by the reduction: 8 bytes per output, about 6 us per part at 1152 x 1024 against
-    // about 1.2 us per stage on an RTX 5090, Nsight Compute 2026-11-24)
-    const double part_cost = (double) out_width * in_width / 200000.0;
-    int best = 1;
-    double best_cost = 1e300;
-    for (int splits = 1; splits <= std::min(by_rows, 64); ++splits) {
-        const int64_t waves = (tiles * splits + slots - 1) / slots, stages_per_part = (stages + splits - 1) / splits;
-        const double cost = (double) (waves * stages_per_part) + part_cost * splits;
-        if (cost < best_cost) {
-            best_cost = cost;
-            best = splits;
-        }
-    }
-    return best;
-#else
-    return (int32_t) std::min<int64_t>(std::max<int64_t>(1, slots / tiles), by_rows);
-#endif
+    return std::min(by_occupancy, by_rows);
 }
 
 int64_t spc_fp8_weight_gradient_workspace_floats(int32_t out_width, int32_t in_width, int32_t splits) {
