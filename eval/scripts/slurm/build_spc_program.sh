@@ -3,6 +3,8 @@
 # date, under a lock, and prints its path on the last line of standard output. The evaluation jobs of a run start at
 # once in the same checkout (scripts/kesai/submit_run_evals.sh), and two builds in one build folder would collide.
 #   PROGRAM=$(bash scripts/slurm/build_spc_program.sh spc_cosim_server | tail -n 1) || exit 1
+# Used by eval_longest6_v{1,2}.sh (spc_cosim_server, spc_cosim_pages) and eval_selfplay_cpp.sh (spc_eval); tested by
+# tests/spc/test_build_spc_program.py with a stand-in cmake.
 # The repository is the one this eval/ folder lies in; it needs its toolchain/ (tools/setup_toolchain.sh).
 set -u
 TARGET=${1:?usage: build_spc_program.sh <cmake target>}
@@ -15,7 +17,10 @@ JOBS=${SLURM_CPUS_PER_TASK:-$(nproc)}
     cd "$REPOSITORY" || exit 1
     export PATH="$REPOSITORY/toolchain/cmake-4.5.1/bin:$PATH"
     echo "== $(date '+%F %T') building $TARGET in $REPOSITORY" >&2
-    [ -f build/release/build.ninja ] || cmake --preset release > /dev/null || exit 1
+    # configures when there is no build yet, afresh when CMakePresets.json changed (a synced checkout); cmake's output
+    # goes to build/configure_release.log, whose end the job's log shows when configuring failed
+    tools/configure_release.sh build/configure_release.log \
+        || { tail -n 40 build/configure_release.log >&2; exit 1; }
     cmake --build --preset release -j "$JOBS" --target "$TARGET" | tail -3 >&2
     exit "${PIPESTATUS[0]}"
 ) 9> "$REPOSITORY/build/.build_release.lock" || { echo "building $TARGET failed" >&2; exit 1; }

@@ -28,9 +28,8 @@ echo "== node $(hostname): ${SLURM_CPUS_PER_TASK:-?} CPUs, GPUs ${CUDA_VISIBLE_D
 targets="$1"
 shift
 if [ -n "$targets" ]; then
-    if [ ! -f build/release/build.ninja ]; then
-        cmake --preset release -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" > "tmp/run_${SLURM_JOB_ID}_configure.log" 2>&1 || exit 1
-    fi
+    # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
+    tools/configure_release.sh "tmp/run_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
     # shellcheck disable=SC2086  # the target list is split into words on purpose
     cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target $targets 2>&1 | tail -2 || exit 1
 fi

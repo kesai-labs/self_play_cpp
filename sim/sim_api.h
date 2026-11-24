@@ -1,4 +1,4 @@
-/* C API of the simulator translation unit sim/sim.c (system gcc 15, reference flags). No Python, no C++ types.
+/* C API of the simulator translation unit sim/sim.c (toolchain gcc 16, reference flags). No Python, no C++ types.
  *
  * What it ports (reference: PufferDrive at sim/REFERENCE_COMMIT):
  *   - opengigaflow/ocean/drive/binding.c: my_shared (sub-env partition and map sampling), env_init + my_init
@@ -160,16 +160,21 @@ void sim_vec_env_reseed(SimVecEnv *vec, const uint64_t *seeds);
 void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx);
 void sim_vec_env_step_one(SimVecEnv *vec, int env_idx);
 
-/* ---- Observation functions (not in the reference)
+/* ---- Fast paths (not in the reference)
  *
  * sim/fast_observations.h replaces the scans of the reference's partner and road observation code by exact
- * AVX-512 versions: the same values bit for bit, about a third of the simulator's time less on a loaded node. They
- * run on every CPU with AVX-512 F, BW, DQ, VL and BMI1/2; other CPUs run the reference's functions. */
+ * AVX-512 versions, and sim/fast_step.h replaces c_step, collision_check, update_agent_z and find_lane_and_offroad by
+ * versions that read compact copies of the same data (sim/fast_map.h): the same values bit for bit. They run on every
+ * CPU with AVX-512 F, BW, DQ, VL and BMI1/2; other CPUs run the reference's functions. */
 /* 1 when this CPU runs the AVX-512 versions. */
 int sim_fast_observations_available(void);
-/* enabled != 0: this SimVecEnv computes its observations with the reference's functions from its next reset or
- * step on (creation computes none). For the test that compares the two and for measuring. */
+/* enabled != 0: this SimVecEnv runs the reference's functions in place of every fast path from its next reset or
+ * step on (creation runs none); the name predates the fast paths outside the observations. For the tests that compare
+ * the two and for measuring. */
 void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled);
+/* 1 when every fast path runs for this SimVecEnv: the CPU has AVX-512, it does not use the reference's functions, and
+ * every sub-environment's map has its side table. For the tests that compare the fast paths with the reference's. */
+int sim_vec_env_fast_paths_active(const SimVecEnv *vec);
 /* Test hook: the selection of the nearest partners on caller data, as write_partner_obs runs it on the candidates
  * in range: the to_write (<= count) smallest of dist_sq[0, count) come to the front in ascending order, dz and
  * index move with them. version 0: the reference's selection sort. version 1: the same with vector minimum scans

@@ -1,3 +1,8 @@
+# tools/configure_release.sh, the cluster scripts' configure step, against a stub cmake (no compiler involved).
+add_test(NAME test_configure_release
+         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_configure_release.sh" "${CMAKE_SOURCE_DIR}")
+set_tests_properties(test_configure_release PROPERTIES LABELS "cpu" TIMEOUT 30)
+
 if(NOT SPC_ENABLE_CUDA)
     return()
 endif()

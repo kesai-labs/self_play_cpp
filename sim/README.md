@@ -13,9 +13,11 @@ only through `sim_api.h`; it never duplicates a simulator constant.
 | `sim_env_config.h` | `SimEnvConfig`: every key of the YAML `env:` section, in YAML order, with the YAML default (C++ only) and a comment. Rules for the reflection-based config system are in the header. |
 | `sim_api.h` | The C API (opaque `SimVecEnv`, layout, action tables, validation, partition, map cache, logs). |
 | `sim.c` | The translation unit: includes `<drive.h>` once and implements `sim_api.h`. `<drive.h>` is the build tree's copy of `drive/drive.h` (next two rows). |
-| `override_drive_header.cmake` | Build step that writes that copy: the verbatim file with the definitions of the functions `fast_observations.h` replaces renamed to `<name>_reference`, and a prototype of the name in front (same line, so line numbers stay). Stops the build when a definition is not found exactly once. The verbatim files are never edited. |
-| `fast_observations.h` | Exact AVX-512 versions of the observation code's scans (`compute_observations`, `write_road_obs_kind`), with the reference's functions as the fallback. See "Fast observations". |
-| `CMakeLists.txt` | `spc_sim_c` (the archive, gcc 15) and `spc_sim` (what consumers link; see "Linking"). |
+| `override_drive_header.cmake` | Build step that writes that copy: the verbatim file with the definitions of the functions the fast paths replace renamed to `<name>_reference`, and a prototype of the name in front (same line, so line numbers stay). Stops the build when a definition is not found exactly once. The verbatim files are never edited. |
+| `fast_map.h` | The fast paths' shared state: CPU check, switch to the reference, the per-map side table (compact copies of the road data the step reads), the per-sub-environment context `sim.c` sets around each call. See "Fast paths". |
+| `fast_observations.h` | Exact AVX-512 versions of the observation code (`compute_observations`, `write_road_obs_kind`; partner, road and traffic-control rows), with the reference's functions as the fallback. |
+| `fast_step.h` | Exact versions of `c_step`, `collision_check`, `update_agent_z` and `find_lane_and_offroad` on compact data, with the reference's functions as the fallback. |
+| `CMakeLists.txt` | `spc_sim_c` (the archive, gcc 16) and `spc_sim` (what consumers link; see "Linking"). |
 
 ## Mapping to the reference
 
@@ -46,10 +48,10 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 
 ## Invariants
 
-- **Floating point:** `sim.c` is compiled by `/usr/bin/gcc-15` with `-O3 -fwrapv -ffp-contract=off` and no `-march`
-  in every preset (the reference's flags from `setup.py`). Without `-ffp-contract=off` trajectories stop being
-  bit-identical. No `-flto`: g++ 16 does the final link and cannot read GCC 15 LTO bytecode; with contraction off and
-  no fast-math, inlining cannot change results. Values cross the API as the reference converts them: config doubles
+- **Floating point:** `sim.c` is compiled by the toolchain's gcc 16 (`toolchain/gcc-16.2.0/bin/gcc`; it was the
+  system gcc 15 until 2026-11-24) with `-O3 -fwrapv -ffp-contract=off` and no `-march` in every preset (the reference's
+  flags from `setup.py`). Without `-ffp-contract=off` trajectories stop being bit-identical. With contraction off and
+  no fast-math, neither the compiler version nor inlining can change results (the trace tests check it); no `-flto`. Values cross the API as the reference converts them: config doubles
   become float exactly where `my_init` casts (`(float) unpack(...)`), derived values (`int(n * (1 - dropout))`, the
   `max_speed_mps` default, ...) are computed in double first, as Python does.
 - **Threads:** `drive/map_data.h` keeps a process-global map cache. Every function that can touch it takes one
@@ -65,38 +67,57 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 - **Defaults** of `SimEnvConfig` exist only in C++ (`SIM_DEFAULT`); C code always receives a filled struct.
   Enum values equal the simulator's `#define`s (`_Static_assert`s at the top of `sim.c`).
 
-## Fast observations
+## Fast paths
 
-On a node whose cores all simulate, building observations was 60 % of the simulator's time, most of it in two
-scalar scans with a hard-to-predict branch per candidate (road segments of the ego's neighbourhood; every agent of
-the sub-environment as a partner candidate, then a selection of the 20 nearest). `fast_observations.h` runs these
-scans 16 candidates at a time with AVX-512, keeps the nearest partners in a sorted register buffer in one pass
-(falling back to the reference's swap order when two are equally far), chooses the road rows that survive the
-YAML's road dropout before writing them instead of after (65 rows per agent instead of 120), and leaves every
-statement that writes an observation value as the reference has it. The observations are bit-identical; its file
-comment gives the argument and the three assumptions about the verbatim sources that must be re-checked when
-`drive/` changes.
+Replacements for the hottest functions of the reference's step that give its results bit for bit. Each file's
+comment gives the argument and the assumptions about the verbatim sources that must be re-checked when `drive/`
+changes.
+
+- `fast_observations.h` (2026-11-21): on a node whose cores all simulate, building observations was 60 % of the
+  simulator's time, most of it in scalar scans with a hard-to-predict branch per candidate (road segments of the
+  ego's neighbourhood; every agent of the sub-environment as a partner candidate, then a selection of the 20
+  nearest). It runs these scans 16 candidates at a time with AVX-512, keeps the nearest partners in a sorted register
+  buffer in one pass (falling back to the reference's swap order when two are equally far), chooses the road rows
+  that survive the YAML's road dropout before writing them instead of after (65 rows per agent instead of 120), and
+  leaves every statement that writes an observation value as the reference has it. Since 2026-11-24 it also scans
+  the traffic controls 16 at a time, reads the road midpoints and the lanes of road rows from the side table and the
+  partners' row fields from a 40-byte copy per agent instead of the 800-byte `Agent`.
+- `fast_step.h` (2026-11-24): `c_step` is the reference's with one addition: after the agents moved, it copies what
+  `collision_check` reads about every agent once (32 bytes per agent), and `collision_check` then pre-tests 16 agents
+  at a time. `update_agent_z` and `find_lane_and_offroad` run the reference's statements on the side table's copies
+  of the grid points and of the road points (x, y, z and heading side by side), and `update_agent_z` computes depth
+  points only for the points it uses.
+- Measured 2026-11-24 on the dev PC (`env_throughput peak 32 30`, 128 maps, against the previous version built by
+  the same gcc 16): 5.91 -> 6.35 M agent steps per second with every hardware thread simulating (+7.5 %), 0.424 ->
+  0.465 M for one worker alone (+10 %). The loaded simulator waits for map data: under `perf` every hot line is the
+  first touch of a list entry, segment record or road point, so less arithmetic shows little there.
+- `fast_map.h`: the side table holds copies, built when the first sub-environment on a map is created and freed with
+  the last (`sim_fast_map_acquire` / `_release` in `sim.c`, under the map cache mutex): about 0.3 MB per map. A fast
+  function runs only when the calling thread's context names its sub-environment (`sim_enter` / `sim_leave` around
+  every call from `sim.c`, also the co-simulation setters); otherwise, for example from map loading, it runs the
+  reference's function.
 
 - Measured on 2 x EPYC 9755 with every core simulating: 6.55 M -> 8.2 M agent steps per second per 68 hardware
   threads (+24 %); one worker alone on a Ryzen 9950X: 3.22 -> 2.29 ms per step of 1,024 agents (+40 %). The
   loaded node gains less because the simulator waits for memory there: what is left of the road rows' time is
   mostly the cache misses of fetching the candidates' midpoints.
-- It runs when the CPU has AVX-512 F, BW, DQ, VL and BMI1/2 (`sim_fast_observations_available`); otherwise, and
-  for a `SimVecEnv` that asked for it (`sim_vec_env_use_reference_observations`; trainer:
-  `runtime.reference_observations`; `env_throughput`: `SPC_REFERENCE_OBSERVATIONS`), the reference's functions run.
+- They run when the CPU has AVX-512 F, BW, DQ, VL and BMI1/2 (`sim_fast_observations_available`); otherwise, and
+  for a `SimVecEnv` that asked for it (`sim_vec_env_use_reference_observations`, which switches every fast path;
+  trainer: `runtime.reference_observations`; `env_throughput`: `SPC_REFERENCE_OBSERVATIONS`), the reference's
+  functions run. `sim_vec_env_fast_paths_active` tells whether all of them run for a `SimVecEnv`.
 - To replace another function of `drive.h`: add an `override_definition` call to `override_drive_header.cmake`,
-  define the name in `fast_observations.h` as "fast version or `<name>_reference`", and extend
-  `tests/env/test_fast_observations.cpp` so that a config reaches every branch of it. Where the next candidates
-  are: `tools/profile_sim_loaded.sh` (perf on a loaded node; a single worker's profile is dominated by the map
-  preload and tells nothing).
+  define the name in a `fast_*.h` as "fast version when `sim_fast_env_for(env)` gives a context, else
+  `<name>_reference`", and extend `tests/env/test_fast_observations.cpp` so that a config reaches every branch of it.
+  Where the next candidates are: `perf record` on `env_throughput peak` with every hardware thread simulating
+  (`perf_event_paranoid` is 2 on the dev PC since 2026-11-24; `tools/profile_sim_loaded.sh` on a cluster node); a
+  single worker's profile is dominated by the map preload and tells nothing.
 
 ## Linking
 
 Consumers link `spc_sim`, an interface target that names the `spc_sim_c` archive by path. Linking the C target
-directly makes CMake add the C compiler's implicit link directory (`/usr/lib/gcc/x86_64-linux-gnu/15`) to g++ 16
-links, and the linker then picks GCC 15's `libstdc++.a` (undefined `std::__cow_string` symbols). Setting
-`CMAKE_C_IMPLICIT_LINK_DIRECTORIES` to empty in the top-level `CMakeLists.txt` (as it does for CUDA) would make the
-wrapper unnecessary.
+directly makes CMake add the C compiler's implicit link directory to g++ 16 links; while the C compiler was gcc 15
+(until 2026-11-24) the linker then picked GCC 15's `libstdc++.a` (undefined `std::__cow_string` symbols). The
+top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so the wrapper is belt and braces now.
 
 ## Tests
 
@@ -105,10 +126,11 @@ wrapper unnecessary.
   via reflection, enum naming, layout, action tables, validation, partition, map cache, map-load failures),
   `sim_drift_check`.
 - Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`); they
-  run the AVX-512 observation functions on every machine of this project.
-- `tests/env/test_fast_observations.cpp`: the AVX-512 observation functions against the reference's, bit for bit
-  over every buffer and every step in seven configs, and the vector partner selection against the reference's loop
-  on tie-heavy lists.
+  run the fast paths on every machine of this project.
+- `tests/env/test_fast_observations.cpp`: every fast path against the reference's functions, bit for bit over every
+  buffer and every step in eleven configs (among them collisions and offroad that do not stop the agents, 0.6 s
+  steps, and maps of the 128-map training set), each first checking that the fast worker runs all fast paths; and
+  the vector partner selection against the reference's loop on tie-heavy lists.
 - Under the asan preset the reference C tests run with `tests/sim/ubsan_reference_suppressions.txt`: one known
   out-of-bounds read in the reference's `roll_goals` (`list_goal_lane[current_goal_idx - 1]` with index -1, rolling
   goals with route source) is suppressed; every other UBSan finding stays fatal.

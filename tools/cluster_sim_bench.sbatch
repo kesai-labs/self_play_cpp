@@ -24,9 +24,8 @@ export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
 export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
 
 echo "== node $(hostname): ${SLURM_NTASKS} task(s), ${SLURM_CPUS_PER_TASK:-?} CPUs per task"
-if [ ! -f build/release/build.ninja ]; then
-    cmake --preset release -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" > "tmp/simbench_${SLURM_JOB_ID}_configure.log" 2>&1 || exit 1
-fi
+# configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
+tools/configure_release.sh "tmp/simbench_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
 cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target env_throughput 2>&1 | tail -1 || exit 1
 
 variant_index=0

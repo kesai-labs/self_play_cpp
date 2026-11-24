@@ -31,8 +31,9 @@
 #   EVAL_OUTPUT_DIR_NAME         results folder inside the run instead of eval
 #   RENDER_FILTER (all_infractions), CAPTURE_OBSERVATIONS (true)  replay pages of the failed episodes, as the Python
 #                                job; RENDER_FILTER= for none
-#   SPC_EVAL                     the program; default: this repository's build, made or brought up to date here (as
-#                                tools/cluster_train.sbatch builds the trainer), which needs <repository>/toolchain
+#   SPC_EVAL                     the program; default: this repository's build, made or brought up to date here by
+#                                scripts/slurm/build_spc_program.sh (under the build folder's lock: the run's other
+#                                evaluations build in the same checkout at once), which needs <repository>/toolchain
 # No WANDB_REPORT: spc_eval does not talk to wandb. scripts/kesai/2_eval_selfplay.sh reports the result at the end of
 # the job (REPORT_TO_WANDB=1, eval_then_report.sh).
 RUN_DIR=${RUN_DIR:-experiments/my_run}
@@ -63,17 +64,11 @@ WORKERS_PER_GPU=${WORKERS_PER_GPU:-$CPUS_PER_RANK}
 
 REPOSITORY=$(cd "$PD/.." && pwd)
 if [ -z "${SPC_EVAL:-}" ]; then
-    SPC_EVAL=$REPOSITORY/build/release/src/app/spc_eval
     [ -d "$REPOSITORY/toolchain" ] \
         || { echo "no toolchain in $REPOSITORY (link the project's toolchain/ there) or set SPC_EVAL" >&2; exit 1; }
-    echo "== $(date '+%F %T') building spc_eval in $REPOSITORY"
-    (
-        cd "$REPOSITORY" || exit 1
-        export PATH="$REPOSITORY/toolchain/cmake-4.5.1/bin:$PATH"
-        [ -f build/release/build.ninja ] || cmake --preset release > /dev/null || exit 1
-        cmake --build --preset release -j "$SLURM_CPUS_PER_TASK" --target spc_eval | tail -3
-        exit "${PIPESTATUS[0]}"
-    ) || { echo "building spc_eval failed" >&2; exit 1; }
+    # under the build folder's lock: the longest6 jobs of the run build spc_cosim_server there at the same time
+    # (scripts/kesai/submit_run_evals.sh), and their configure may start afresh after a sync
+    SPC_EVAL=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_eval) || exit 1
 fi
 [ -x "$SPC_EVAL" ] || { echo "no program at SPC_EVAL=$SPC_EVAL" >&2; exit 1; }
 

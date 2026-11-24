@@ -4,8 +4,9 @@ The job is run for real, in a stand-in checkout, with stand-ins for srun (it rec
 with the codes it is given) and for the program (SPC_EVAL). What is checked: one MPI rank per GPU with the node's
 CPUs split between them, the settings that reach spc_eval in the reference's key=value form (the replay pages of the
 failed episodes by default, as the Python job), a run without a model is refused before anything starts, a wandb
-report is refused (the site script reports), and an MPI start-up that timed out (exit code 75) is retried up to three
-times.
+report is refused (the site script reports), an MPI start-up that timed out (exit code 75) is retried up to three
+times, and without SPC_EVAL the job builds spc_eval through scripts/slurm/build_spc_program.sh (the build folder's
+lock, test_build_spc_program.py; a stand-in for it here) and starts nothing when that fails.
 """
 
 import os
@@ -16,7 +17,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 
 EVAL_ROOT = Path(__file__).resolve().parents[2]
 SRUN_STAND_IN = """#!/bin/bash
@@ -69,7 +69,12 @@ def run_job(job, **settings):
         if value is None:
             environment.pop(name, None)
     result = subprocess.run(
-        ["bash", "scripts/slurm/eval_selfplay_cpp.sh"], cwd=job["root"], env=environment, capture_output=True, text=True
+        ["bash", "scripts/slurm/eval_selfplay_cpp.sh"],
+        cwd=job["root"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     calls = job["record"].read_text().splitlines() if job["record"].exists() else []
     return result, [call[len("SRUN ") :].split() for call in calls]
@@ -143,4 +148,25 @@ def test_without_a_program_the_job_needs_the_repositorys_toolchain(job):
     result, calls = run_job(job, SPC_EVAL=None)  # the stand-in checkout has no toolchain to build with
     assert result.returncode != 0
     assert "no toolchain" in result.stderr
+    assert calls == []
+
+
+def test_without_a_program_the_job_builds_spc_eval_through_build_spc_program(job):
+    (job["root"].parent / "toolchain").mkdir()
+    record = job["root"].parent / "builds.log"
+    make_executable(
+        job["root"] / "scripts" / "slurm" / "build_spc_program.sh",
+        f'#!/bin/bash\necho "$*" >> "{record}"\necho "{job["program"]}"\n',
+    )
+    result, calls = run_job(job, SPC_EVAL=None)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert record.read_text() == "spc_eval\n"
+    assert len(calls) == 1 and str(job["program"]) in calls[0]
+
+
+def test_a_failed_build_starts_nothing(job):
+    (job["root"].parent / "toolchain").mkdir()
+    make_executable(job["root"] / "scripts" / "slurm" / "build_spc_program.sh", "#!/bin/bash\nexit 1\n")
+    result, calls = run_job(job, SPC_EVAL=None)
+    assert result.returncode != 0
     assert calls == []

@@ -29,9 +29,8 @@ export NCCL_IB_HCA="${NCCL_IB_HCA:-mlx5_0}" NCCL_IB_GID_INDEX="${NCCL_IB_GID_IND
 export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 
 echo "== node $(hostname): ${SLURM_NTASKS} rank(s), ${SLURM_CPUS_PER_TASK:-?} CPUs per rank"
-if [ ! -f build/release/build.ninja ]; then
-    cmake --preset release -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" > "tmp/sweep_${SLURM_JOB_ID}_configure.log" 2>&1 || exit 1
-fi
+# configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
+tools/configure_release.sh "tmp/sweep_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
 cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target spc_train 2>&1 | tail -2 || exit 1
 
 common_overrides="$1"

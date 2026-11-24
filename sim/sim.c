@@ -1,8 +1,8 @@
 /* The simulator translation unit: the verbatim reference sources (sim/drive/) plus the port of the reference's
  * C binding layer behind sim/sim_api.h. Reference line numbers below are for PufferDrive at sim/REFERENCE_COMMIT.
  *
- * Built by the system gcc 15 with the reference's floating-point flags (-O3 -fwrapv -ffp-contract=off, no -march):
- * bit-identical trajectories depend on them. See sim/CMakeLists.txt.
+ * Built by the toolchain's gcc 16 (the system gcc 15 until 2026-11-24) with the reference's floating-point flags
+ * (-O3 -fwrapv -ffp-contract=off, no -march): bit-identical trajectories depend on them. See sim/CMakeLists.txt.
  */
 #include <math.h>
 #include <pthread.h>
@@ -15,9 +15,13 @@
  * include guards. sim/drive is a system include directory, so the reference's own warnings stay out of ours. */
 #include <drive.h>
 
-/* compute_observations and write_road_obs_kind: AVX-512 versions with the reference's as the fallback. <drive.h> is
- * the build tree's copy of sim/drive/drive.h in which those two definitions are renamed (sim/CMakeLists.txt). */
+/* The fast paths: their shared state (CPU check, switch to the reference, per-map side table, per-sub-environment
+ * context), the AVX-512 observation functions and the fast step functions. Each replaces a function that the build
+ * tree's copy of sim/drive/drive.h (<drive.h>) renames to <name>_reference (sim/CMakeLists.txt,
+ * sim/override_drive_header.cmake) and runs that one whenever its context is not set up (sim_enter below). */
+#include "sim/fast_map.h"
 #include "sim/fast_observations.h"
+#include "sim/fast_step.h"
 
 #include "sim/sim_api.h"
 
@@ -861,8 +865,75 @@ int sim_partition_plan_eval(const SimEnvConfig *c, int num_maps, uint64_t seed, 
 struct SimVecEnv {
     int env_count;
     Drive **envs;               /* [env_count], each calloc'ed, owned */
+    SimFastEnv *fast;           /* [env_count]: each sub-environment's fast-path context (sim/fast_map.h) */
     int reference_observations; /* sim_vec_env_use_reference_observations */
 };
+
+/* ---- Side tables of the fast paths (sim/fast_map.h): one per map, shared by its sub-environments ---- */
+
+typedef struct SimFastMapEntry {
+    const GridMap *grid; /* the map's grid: the same pointer for every sub-environment on a cached map */
+    SimFastMap *map;
+    int users;
+} SimFastMapEntry;
+static SimFastMapEntry *g_sim_fast_maps;
+static int g_sim_fast_map_count;
+static int g_sim_fast_map_capacity;
+
+/* The side table of env's map, built by the first sub-environment on the map; NULL when it cannot be built (the fast
+ * paths that need one then run the reference's functions). The caller holds g_sim_map_cache_mutex. */
+static const SimFastMap *sim_fast_map_acquire(const Drive *env) {
+    for (int i = 0; i < g_sim_fast_map_count; i++) {
+        if (g_sim_fast_maps[i].grid == env->grid_map) {
+            g_sim_fast_maps[i].users++;
+            return g_sim_fast_maps[i].map;
+        }
+    }
+    SimFastMap *map = sim_fast_map_build(env);
+    if (map == NULL) {
+        return NULL;
+    }
+    if (g_sim_fast_map_count == g_sim_fast_map_capacity) {
+        int capacity = g_sim_fast_map_capacity > 0 ? 2 * g_sim_fast_map_capacity : 16;
+        SimFastMapEntry *grown = (SimFastMapEntry *) realloc(g_sim_fast_maps, (size_t) capacity * sizeof *grown);
+        if (grown == NULL) {
+            sim_fast_map_free(map);
+            return NULL;
+        }
+        g_sim_fast_maps = grown;
+        g_sim_fast_map_capacity = capacity;
+    }
+    g_sim_fast_maps[g_sim_fast_map_count++] = (SimFastMapEntry) {env->grid_map, map, 1};
+    return map;
+}
+
+/* Drops one user of map; the last one frees it, before c_close can free the map's own data and malloc hand its address
+ * to another map. The caller holds g_sim_map_cache_mutex. */
+static void sim_fast_map_release(const SimFastMap *map) {
+    if (map == NULL) {
+        return;
+    }
+    for (int i = 0; i < g_sim_fast_map_count; i++) {
+        if (g_sim_fast_maps[i].map == map) {
+            if (--g_sim_fast_maps[i].users == 0) {
+                sim_fast_map_free(g_sim_fast_maps[i].map);
+                g_sim_fast_maps[i] = g_sim_fast_maps[--g_sim_fast_map_count];
+            }
+            return;
+        }
+    }
+}
+
+/* Every call into the simulator for vec->envs[env_idx] runs between these two: the fast paths run only for the
+ * sub-environment of the calling thread's context (sim_fast_env_for). */
+static void sim_enter(const SimVecEnv *vec, int env_idx) {
+    t_sim_reference_observations = vec->reference_observations;
+    t_sim_fast_env = &vec->fast[env_idx];
+}
+
+static void sim_leave(void) {
+    t_sim_fast_env = NULL;
+}
 
 /* c_close + free under the cache mutex (c_close may release shared map geometry). */
 static void sim_close_drive(Drive *env) {
@@ -884,13 +955,16 @@ static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, const SimC
     sim_observation_layout(config, &layout);
     SimVecEnv *vec = (SimVecEnv *) calloc(1, sizeof(SimVecEnv));
     Drive **envs = (Drive **) calloc((size_t) env_count, sizeof(Drive *));
-    if (vec == NULL || envs == NULL) {
+    SimFastEnv *fast = (SimFastEnv *) calloc((size_t) env_count, sizeof(SimFastEnv));
+    if (vec == NULL || envs == NULL || fast == NULL) {
         free(vec);
         free(envs);
+        free(fast);
         sim_fail(error, error_capacity, "out of memory allocating %d sub-environments", env_count);
         return NULL;
     }
     vec->envs = envs;
+    vec->fast = fast;
     for (int env_idx = 0; env_idx < env_count; env_idx++) {
         int agent_start = agent_offsets[env_idx];
         int agent_end = agent_offsets[env_idx + 1];
@@ -924,6 +998,10 @@ static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, const SimC
             status = sim_fail(error, error_capacity, "sub-environment %d on map %s has %d agents for %d rows", env_idx,
                               map_paths[map_ids[env_idx]], env->active_agent_count, agent_end - agent_start);
             c_close(env);
+        }
+        if (status == 0) {
+            fast[env_idx].env = env;
+            fast[env_idx].map = sim_fast_map_acquire(env);
         }
         pthread_mutex_unlock(&g_sim_map_cache_mutex);
         if (status != 0) {
@@ -1000,6 +1078,18 @@ void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled) {
     vec->reference_observations = enabled != 0;
 }
 
+int sim_vec_env_fast_paths_active(const SimVecEnv *vec) {
+    if (!g_sim_avx512_available || vec->reference_observations) {
+        return 0;
+    }
+    for (int i = 0; i < vec->env_count; i++) {
+        if (vec->fast[i].map == NULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int sim_test_select_nearest_partners(float *dist_sq, float *dz, int *index, int count, int to_write, int version) {
     if (version == 2) {
         return select_nearest_partners_sorted_avx512(dist_sq, dz, index, count, to_write);
@@ -1016,16 +1106,18 @@ void sim_vec_env_reset(SimVecEnv *vec, const uint64_t *seeds) {
     if (seeds != NULL) {
         sim_vec_env_reseed(vec, seeds);
     }
-    t_sim_reference_observations = vec->reference_observations;
     for (int i = 0; i < vec->env_count; i++) {
+        sim_enter(vec, i);
         c_reset(vec->envs[i]);
+        sim_leave();
     }
 }
 
 void sim_vec_env_step(SimVecEnv *vec) {
-    t_sim_reference_observations = vec->reference_observations;
     for (int i = 0; i < vec->env_count; i++) {
+        sim_enter(vec, i);
         c_step(vec->envs[i]);
+        sim_leave();
     }
 }
 
@@ -1054,13 +1146,15 @@ int sim_vec_env_agent_count(const SimVecEnv *vec, int env_idx) {
 }
 
 void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx) {
-    t_sim_reference_observations = vec->reference_observations;
+    sim_enter(vec, env_idx);
     c_reset(vec->envs[env_idx]);
+    sim_leave();
 }
 
 void sim_vec_env_step_one(SimVecEnv *vec, int env_idx) {
-    t_sim_reference_observations = vec->reference_observations;
+    sim_enter(vec, env_idx);
     c_step(vec->envs[env_idx]);
+    sim_leave();
 }
 
 void sim_vec_env_destroy(SimVecEnv *vec) {
@@ -1068,9 +1162,15 @@ void sim_vec_env_destroy(SimVecEnv *vec) {
         return;
     }
     for (int i = 0; i < vec->env_count; i++) {
+        /* the side table goes first: c_close may free the map it copies */
+        pthread_mutex_lock(&g_sim_map_cache_mutex);
+        sim_fast_map_release(vec->fast[i].map);
+        pthread_mutex_unlock(&g_sim_map_cache_mutex);
+        sim_fast_env_free_scratch(&vec->fast[i]);
         sim_close_drive(vec->envs[i]);
     }
     free(vec->envs);
+    free(vec->fast);
     free(vec);
 }
 
@@ -1413,9 +1513,11 @@ int sim_cosim_set_agent_states(SimVecEnv *vec, int count, const int *idx, const 
                                const float *z, const float *heading, const float *vx, const float *vy,
                                const float *yaw_rate, const float *accel_long, const float *seconds_stopped,
                                const float *steering, char *error, size_t error_capacity) {
-    if (c_set_agent_states(sim_cosim_env(vec), count, idx, x, y, z, heading, vx, vy, yaw_rate, accel_long,
-                           seconds_stopped, steering)
-        != 0) {
+    sim_enter(vec, 0);
+    int status = c_set_agent_states(sim_cosim_env(vec), count, idx, x, y, z, heading, vx, vy, yaw_rate, accel_long,
+                                    seconds_stopped, steering);
+    sim_leave();
+    if (status != 0) {
         return sim_fail(error, error_capacity,
                         "vec_set_agent_states: agent index out of range, non-finite state, negative seconds_stopped "
                         "or non-finite steering");
@@ -1425,7 +1527,10 @@ int sim_cosim_set_agent_states(SimVecEnv *vec, int count, const int *idx, const 
 
 int sim_cosim_set_agent_sizes(SimVecEnv *vec, int count, const int *idx, const float *length, const float *width,
                               char *error, size_t error_capacity) {
-    if (c_set_agent_sizes(sim_cosim_env(vec), count, idx, length, width) != 0) {
+    sim_enter(vec, 0);
+    int status = c_set_agent_sizes(sim_cosim_env(vec), count, idx, length, width);
+    sim_leave();
+    if (status != 0) {
         return sim_fail(error, error_capacity,
                         "vec_set_agent_sizes: agent index out of range or non-positive size");
     }
@@ -1433,9 +1538,10 @@ int sim_cosim_set_agent_sizes(SimVecEnv *vec, int count, const int *idx, const f
 }
 
 void sim_cosim_recompute_observations(SimVecEnv *vec) {
-    t_sim_reference_observations = vec->reference_observations;
     for (int i = 0; i < vec->env_count; i++) {
+        sim_enter(vec, i);
         compute_observations(vec->envs[i]);
+        sim_leave();
     }
 }
 
@@ -1445,7 +1551,10 @@ int sim_cosim_traffic_element_count(const SimVecEnv *vec) {
 
 int sim_cosim_set_traffic_light_states(SimVecEnv *vec, const int *states, const float *yellow_remaining_s,
                                        char *error, size_t error_capacity) {
-    if (c_set_traffic_light_states(sim_cosim_env(vec), states, yellow_remaining_s) != 0) {
+    sim_enter(vec, 0);
+    int status = c_set_traffic_light_states(sim_cosim_env(vec), states, yellow_remaining_s);
+    sim_leave();
+    if (status != 0) {
         return sim_fail(error, error_capacity,
                         "vec_set_traffic_light_states: timestep outside the light state buffer, invalid state, or "
                         "yellow_remaining_s missing, non-finite, negative or above traffic_light_yellow_max_s");
@@ -1456,7 +1565,10 @@ int sim_cosim_set_traffic_light_states(SimVecEnv *vec, const int *states, const 
 int sim_cosim_set_stop_signs(SimVecEnv *vec, int count, const float *lines, const float *headings,
                              int *element_count, char *error, size_t error_capacity) {
     Drive *env = sim_cosim_env(vec);
-    if (c_set_stop_signs(env, count, lines, headings) != 0) {
+    sim_enter(vec, 0);
+    int status = c_set_stop_signs(env, count, lines, headings);
+    sim_leave();
+    if (status != 0) {
         return sim_fail(error, error_capacity, "vec_set_stop_signs: non-finite value or zero-length stop line");
     }
     *element_count = env->num_traffic_elements;
@@ -1465,7 +1577,10 @@ int sim_cosim_set_stop_signs(SimVecEnv *vec, int count, const float *lines, cons
 
 int sim_cosim_set_traffic_light_lines(SimVecEnv *vec, int count, const int *indices, const float *lines,
                                       char *error, size_t error_capacity) {
-    if (c_set_traffic_light_lines(sim_cosim_env(vec), count, indices, lines) != 0) {
+    sim_enter(vec, 0);
+    int status = c_set_traffic_light_lines(sim_cosim_env(vec), count, indices, lines);
+    sim_leave();
+    if (status != 0) {
         return sim_fail(error, error_capacity,
                         "vec_set_traffic_light_lines: index is not a traffic light, non-finite value or zero-length "
                         "line");
@@ -1476,7 +1591,10 @@ int sim_cosim_set_traffic_light_lines(SimVecEnv *vec, int count, const int *indi
 int sim_cosim_set_agent_goals(SimVecEnv *vec, int agent_idx, int count, const float *gx, const float *gy,
                               const float *gz, const float *gdir_x, const float *gdir_y, char *error,
                               size_t error_capacity) {
-    if (c_set_agent_goals(sim_cosim_env(vec), agent_idx, count, gx, gy, gz, gdir_x, gdir_y) != 0) {
+    sim_enter(vec, 0);
+    int status = c_set_agent_goals(sim_cosim_env(vec), agent_idx, count, gx, gy, gz, gdir_x, gdir_y);
+    sim_leave();
+    if (status != 0) {
         return sim_fail(error, error_capacity,
                         "vec_set_agent_goals: agent index out of range, waypoint count outside 1..%d, or non-finite "
                         "goal",

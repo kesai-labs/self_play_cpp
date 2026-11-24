@@ -9,7 +9,7 @@
             "binaryDir": "${sourceDir}/build/${presetName}",
             "cacheVariables": {
                 "CMAKE_MAKE_PROGRAM": "${sourceDir}/toolchain/ninja-1.13.2/ninja",
-                "CMAKE_C_COMPILER": "/usr/bin/gcc-15",
+                "CMAKE_C_COMPILER": "${sourceDir}/toolchain/gcc-16.2.0/bin/gcc",
                 "CMAKE_CXX_COMPILER": "${sourceDir}/toolchain/gcc-16.2.0/bin/g++",
                 "CMAKE_CUDA_COMPILER": "${sourceDir}/toolchain/cuda-13.0.2/bin/nvcc",
                 "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-15",

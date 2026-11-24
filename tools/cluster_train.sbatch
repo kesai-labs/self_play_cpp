@@ -62,9 +62,8 @@ export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 [ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ] && export NCCL_ALGO="${NCCL_ALGO:-Tree}"
 
 echo "== node(s) ${SLURM_JOB_NODELIST}: ${SLURM_NTASKS} rank(s), ${SLURM_CPUS_PER_TASK:-?} CPUs per rank, GPUs on $(hostname): ${CUDA_VISIBLE_DEVICES:-all}"
-if [ ! -f build/release/build.ninja ]; then
-    cmake --preset release -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" > "tmp/train_${SLURM_JOB_ID}_configure.log" 2>&1 || exit 1
-fi
+# configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
+tools/configure_release.sh "tmp/train_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
 cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target spc_train spc_wandb 2>&1 | tail -3 || exit 1
 for attempt in 1 2 3; do
     if [ "${SLURM_NTASKS}" -gt 1 ]; then

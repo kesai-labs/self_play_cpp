@@ -1,7 +1,7 @@
 # self_play_cpp: C, C++ and CUDA port of the OpenGigaFlow PPO trainer.
 #
 # Three compilers build this project (PLAN.md section 6):
-#   C     system gcc 15      the simulator translation unit (sim/), built with the reference's flags
+#   C     toolchain gcc 16   the simulator translation unit (sim/), built with the reference's flags
 #   CXX   toolchain g++ 16   all host code (src/, tests/), C++26 with reflection
 #   CUDA  toolkit nvcc 13.0  kernels (*.cu), with g++ 15 as nvcc's host compiler, C++20
 # Configure through the presets in CMakePresets.json; they point at the compilers in toolchain/.
@@ -36,9 +36,9 @@ target_compile_definitions(spc_options INTERFACE
     SPC_REPO_ROOT="${CMAKE_SOURCE_DIR}"
     SPC_REFERENCE_ROOT="${SPC_REFERENCE_ROOT}")
 
-# The C compiler is GCC 15 (the simulator). Its library directories must not reach the link line of g++ 16
-# targets, or the linker takes GCC 15's libstdc++.a (undefined std::__cow_string and friends). CMake would add
-# them for any target that contains a C object.
+# The C compiler (the simulator) was GCC 15 until 2026-11-24 and is the toolchain's GCC 16 since (user decision).
+# Its implicit library directories stay off the link line of the C++ targets, which choose their own static
+# libstdc++: with GCC 15 they made the linker take GCC 15's libstdc++.a (undefined std::__cow_string and friends).
 set(CMAKE_C_IMPLICIT_LINK_DIRECTORIES "")
 
 find_package(Threads REQUIRED)

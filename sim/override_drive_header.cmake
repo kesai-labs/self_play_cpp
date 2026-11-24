@@ -35,5 +35,22 @@ override_definition(
     "\nstatic int write_road_obs_kind(\n"
     "static int write_road_obs_kind(Drive *env, Agent *ego, NeighborCursor *neighbor_cursor, float *dest, int slot_count, int kept_slot_count, int goal_graph_idx, float ego_dist_to_goal_m);"
     "static int write_road_obs_kind_reference(\n")
+# sim/fast_step.h
+override_definition(
+    "\nstatic void update_agent_z(Drive *env, Agent *agent) {"
+    "static void update_agent_z(Drive *env, Agent *agent);"
+    "static void update_agent_z_reference(Drive *env, Agent *agent) {")
+override_definition(
+    "\nstatic int collision_check(Drive *env, int agent_idx) {"
+    "static int collision_check(Drive *env, int agent_idx);"
+    "static int collision_check_reference(Drive *env, int agent_idx) {")
+override_definition(
+    "\nstatic void find_lane_and_offroad(\n"
+    "static void find_lane_and_offroad(Drive *env, Agent *agent, int cell_idx, bool *is_offroad_out, int *lane_idx_out, int *lane_seg_idx_out, float *signed_lane_distance_out, float *lane_heading_out);"
+    "static void find_lane_and_offroad_reference(\n")
+override_definition(
+    "\nvoid c_step(Drive *env) {"
+    "void c_step(Drive *env);"
+    "static void c_step_reference(Drive *env) {")
 
 file(WRITE "${OUTPUT}" "${content}")

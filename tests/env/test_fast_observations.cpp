@@ -1,12 +1,14 @@
-// sim/fast_observations.h against the reference's observation functions: two workers with the same config, seed and
-// actions, one computing its observations with the AVX-512 versions and one with the reference's own functions
+// The simulator's fast paths (sim/fast_observations.h, sim/fast_step.h) against the reference's functions: two
+// workers with the same config, seed and actions, one running the fast paths and one the reference's own functions
 // (drive_worker_create's reference_observations), must agree on every byte of every buffer after every reset and
-// step. The observation code also draws random numbers (partner blindness, road dropout) and counts down per-agent
-// state, so a difference would also show up later in rewards, terminals and the next episodes.
+// step. The replaced code also draws random numbers (partner blindness, road dropout) and moves, stops and counts down
+// per-agent state, so a difference would also show up later in rewards, terminals and the next episodes. Every
+// comparison first checks that the fast worker really runs every fast path (sim_vec_env_fast_paths_active).
 //
 // The configs are chosen to reach every branch of the replaced code: lists that end before the slots are full and
 // lists that fill them, road dropout on and off, the neighbour cache on and off, partners split into pieces, more
-// partners in range than slots, blind agents, resampling onto other maps.
+// partners in range than slots, blind agents, resampling onto other maps, collisions and offroad driving that do not
+// stop the agents, steps long enough to leave the lane query window, and maps of the 128-map training set.
 #include "env/drive_worker.hpp"
 #include "tests/harness/test_harness.hpp"
 
@@ -79,6 +81,8 @@ int differing_steps_with_float16_transport(const SimEnvConfig &config, uint64_t 
     };
     spc::drive_worker_reset(*fast, seed);
     spc::drive_worker_reset(*reference, seed);
+    CHECK_EQ(sim_vec_env_fast_paths_active(fast->vec_env), 1);
+    CHECK_EQ(sim_vec_env_fast_paths_active(reference->vec_env), 0);
     compare();
     std::mt19937 generator(static_cast<uint32_t>(seed) + 17u);
     std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
@@ -115,7 +119,10 @@ Comparison compare_workers(const SimEnvConfig &config, uint64_t seed, int step_c
     spc::DriveWorker *reference =
         spc::drive_worker_create(config, maps, seed, std::nullopt, reference_buffers.view(), nullptr, true);
     Comparison comparison;
+    int inactive_steps = 0; // steps the fast worker took without every fast path (resampling builds new vec envs)
     auto compare = [&](int step) {
+        inactive_steps += sim_vec_env_fast_paths_active(fast->vec_env) == 1 ? 0 : 1;
+        inactive_steps += sim_vec_env_fast_paths_active(reference->vec_env) == 0 ? 0 : 1;
         const char *differing = nullptr;
         auto same = [](const auto &a, const auto &b) {
             return std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
@@ -169,6 +176,7 @@ Comparison compare_workers(const SimEnvConfig &config, uint64_t seed, int step_c
         comparison.logs += fast_logged ? 1 : 0;
     }
     comparison.steps = step_count;
+    CHECK_EQ(inactive_steps, 0);
     spc::drive_worker_destroy(fast);
     spc::drive_worker_destroy(reference);
     return comparison;
@@ -361,4 +369,37 @@ TEST_CASE(one_big_sub_environment_equals_the_references) {
     config.min_agents_per_env = 150;
     config.max_agents_per_env = 150;
     check_identical(config, 7, 300, "150 agents in one sub-environment");
+}
+
+TEST_CASE(collisions_and_offroad_that_do_not_stop_the_agents_equal_the_references) {
+    // Agents keep driving after collisions and offroad: the pair pre-test and the box test run between moving agents
+    // all episode long, the lane search keeps running for agents far off their lanes, and no episode ends early.
+    SimEnvConfig config = base_config();
+    config.collision_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.offroad_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.traffic_light_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.stop_sign_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    check_identical(config, 11, 400, "infractions ignored");
+}
+
+TEST_CASE(long_steps_equal_the_references) {
+    // 0.6 s steps: steps long enough to leave the 5 x 5-cell lane query window reach the previous cell's road edges,
+    // and the swept collision tests see long sweeps
+    SimEnvConfig config = base_config();
+    config.dt = 0.6;
+    config.collision_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.offroad_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    check_identical(config, 12, 300, "0.6 s steps");
+}
+
+TEST_CASE(training_maps_equal_the_references) {
+    // 8 of the 128 maps the training runs on (affine-augmented CARLA towns), at the training's 1,024 agents
+    SimEnvConfig config = base_config();
+    std::snprintf(config.map_dir, sizeof config.map_dir, "%s",
+                  (std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla_128_affine_aug").c_str());
+    config.num_maps = 8;
+    config.allow_map_subset = true;
+    config.num_agents = 1024;
+    config.max_agents_per_env = 150;
+    check_identical(config, 13, 150, "training maps");
 }
