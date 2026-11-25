@@ -316,6 +316,132 @@ TEST_CASE(with_cache_domain_affinity_every_worker_may_use_its_whole_domain) {
     CHECK(plan.worker_shares[1].start == 0.5 && plan.worker_shares[1].end == 1.0);
 }
 
+// Workers and distinct hardware threads per cache domain of a plan, the domains in the order of their first core.
+struct DomainLoad {
+    std::vector<int> workers;
+    std::vector<int> threads;
+};
+DomainLoad domain_load(std::span<const spc::CpuCore> cores, std::span<const int> worker_cpus) {
+    std::vector<std::string> domains;
+    for (const spc::CpuCore &core : cores) {
+        if (std::find(domains.begin(), domains.end(), core.cache_domain) == domains.end()) domains.push_back(core.cache_domain);
+    }
+    DomainLoad load{std::vector<int>(domains.size(), 0), std::vector<int>(domains.size(), 0)};
+    std::set<int> seen_cpus;
+    for (int cpu : worker_cpus) {
+        for (const spc::CpuCore &core : cores) {
+            if (std::find(core.cpus.begin(), core.cpus.end(), cpu) == core.cpus.end()) continue;
+            const size_t domain = static_cast<size_t>(std::find(domains.begin(), domains.end(), core.cache_domain) - domains.begin());
+            ++load.workers[domain];
+            if (seen_cpus.insert(cpu).second) ++load.threads[domain];
+        }
+    }
+    return load;
+}
+
+// The case the option exists for: a NUMA node of the cluster has 120 usable cores in 15 cache domains of 8, and
+// rank_core_share cuts them into 4 ranks of 30 cores, so three of the four slices start or end inside a domain.
+TEST_CASE(the_reference_spread_crowds_a_small_piece_of_a_cache_domain_and_the_even_spread_does_not) {
+    const std::vector<spc::CpuCore> node = synthetic_cores(120);
+    struct Expected {
+        std::vector<int> threads, reference_workers, even_workers;
+    };
+    const Expected expected[4] = {
+        {{16, 16, 16, 12}, {34, 34, 34, 26}, {34, 34, 34, 26}},             // cores 8 + 8 + 8 + 6
+        {{4, 16, 16, 16, 8}, {10, 34, 34, 33, 17}, {8, 35, 34, 34, 17}},    // cores 2 + 8 + 8 + 8 + 4
+        {{8, 16, 16, 16, 4}, {18, 34, 34, 33, 9}, {17, 35, 34, 34, 8}},     // cores 4 + 8 + 8 + 8 + 2
+        {{12, 16, 16, 16}, {26, 34, 34, 34}, {26, 34, 34, 34}},             // cores 6 + 8 + 8 + 8
+    };
+    for (int rank = 0; rank < 4; ++rank) {
+        const std::vector<spc::CpuCore> cores = spc::rank_core_share(node, 4, rank);
+        REQUIRE(cores.size() == size_t{30});
+        const std::vector<int> reference = spc::plan_worker_cpus(cores, 128);
+        const std::vector<int> even = spc::plan_worker_cpus(cores, 128, spc::WorkerSpread::even);
+        CHECK_EQ(domain_load(cores, reference).threads, expected[rank].threads);
+        CHECK_EQ(domain_load(cores, reference).workers, expected[rank].reference_workers);
+        CHECK_EQ(domain_load(cores, even).threads, expected[rank].threads);
+        CHECK_EQ(domain_load(cores, even).workers, expected[rank].even_workers);
+        // the two whole passes over the 60 hardware threads are the reference's; only the last 8 workers differ
+        REQUIRE(even.size() == size_t{128});
+        CHECK(std::equal(even.begin(), even.begin() + 120, reference.begin()));
+    }
+    // the second rank's 2-core piece: 10 workers on 4 hardware threads, and its text for the log
+    const std::vector<spc::CpuCore> second = spc::rank_core_share(node, 4, 1);
+    CHECK_EQ(spc::describe_worker_plan(spc::plan_worker_pinning(second, 128, spc::DriverCore::shared)),
+             std::string("128 workers on 60 hardware threads; workers / threads per cache domain: 10 / 4, 34 / 16, 34 / 16, "
+                         "33 / 16, 17 / 8 (at most 2.50 workers per thread)"));
+    const spc::WorkerPinningPlan even_plan = spc::plan_worker_pinning(second, 128, spc::DriverCore::shared,
+                                                                      spc::WorkerAffinity::hardware_thread,
+                                                                      spc::WorkerSpread::even);
+    CHECK_EQ(spc::describe_worker_plan(even_plan),
+             std::string("128 workers on 60 hardware threads; workers / threads per cache domain: 8 / 4, 35 / 16, 34 / 16, "
+                         "34 / 16, 17 / 8 (at most 2.19 workers per thread)"));
+    // a surplus worker floats in the cache domain it was planned into, and its map share is that domain's
+    REQUIRE(even_plan.worker_affinities.size() == size_t{128});
+    for (size_t worker = 120; worker < 128; ++worker) {
+        const std::vector<int> &affinity = even_plan.worker_affinities[worker];
+        CHECK(std::find(affinity.begin(), affinity.end(), even_plan.worker_cpus[worker]) != affinity.end());
+        for (size_t other = 0; other < 120; ++other) {
+            if (even_plan.worker_cpus[other] != even_plan.worker_cpus[worker]) continue;
+            CHECK(even_plan.worker_shares[other].start == even_plan.worker_shares[worker].start);
+        }
+    }
+}
+
+TEST_CASE(the_even_spread_is_the_references_plan_without_surplus_workers) {
+    for (int rank_count : {1, 3, 4, 7}) {
+        for (int rank = 0; rank < rank_count; ++rank) {
+            const std::vector<spc::CpuCore> cores = spc::rank_core_share(synthetic_cores(120), rank_count, rank);
+            const int thread_count = 2 * static_cast<int>(cores.size());
+            for (int worker_count : {1, 16, thread_count - 1, thread_count, 2 * thread_count, 3 * thread_count}) {
+                CHECK_EQ(spc::plan_worker_cpus(cores, worker_count, spc::WorkerSpread::even),
+                         spc::plan_worker_cpus(cores, worker_count));
+            }
+        }
+    }
+}
+
+// No cache domain could hand one of its surplus workers to another domain and end with fewer workers per hardware
+// thread than that domain then has: the largest number of workers per thread is as small as it can be.
+TEST_CASE(the_even_spread_leaves_no_cache_domain_with_a_worker_another_domain_could_carry_better) {
+    for (int node_cores : {112, 120, 128}) {
+        for (int rank_count : {2, 3, 4, 5, 7, 8}) {
+            for (int rank = 0; rank < rank_count; ++rank) {
+                const std::vector<spc::CpuCore> cores = spc::rank_core_share(synthetic_cores(node_cores), rank_count, rank);
+                const int thread_count = 2 * static_cast<int>(cores.size());
+                for (int worker_count : {64, 128, 200}) {
+                    if (worker_count <= thread_count) continue;
+                    const std::vector<int> even = spc::plan_worker_cpus(cores, worker_count, spc::WorkerSpread::even);
+                    REQUIRE(even.size() == static_cast<size_t>(worker_count));
+                    const DomainLoad load = domain_load(cores, even);
+                    const int passes = worker_count / thread_count;
+                    int surplus_total = 0;
+                    for (size_t from = 0; from < load.workers.size(); ++from) {
+                        const int surplus = load.workers[from] - passes * load.threads[from];
+                        CHECK(surplus >= 0);
+                        surplus_total += surplus;
+                        if (surplus == 0) continue;
+                        for (size_t to = 0; to < load.workers.size(); ++to) {
+                            // workers[from] / threads[from] <= (workers[to] + 1) / threads[to]
+                            CHECK(load.workers[from] * load.threads[to] <= (load.workers[to] + 1) * load.threads[from]);
+                        }
+                    }
+                    CHECK_EQ(surplus_total, worker_count - passes * thread_count);
+                    // and never more workers per thread anywhere than the reference's spread has somewhere
+                    const DomainLoad reference = domain_load(cores, spc::plan_worker_cpus(cores, worker_count));
+                    double most_even = 0.0, most_reference = 0.0;
+                    for (size_t domain = 0; domain < load.workers.size(); ++domain) {
+                        most_even = std::max(most_even, static_cast<double>(load.workers[domain]) / load.threads[domain]);
+                        most_reference = std::max(most_reference,
+                                                  static_cast<double>(reference.workers[domain]) / reference.threads[domain]);
+                    }
+                    CHECK(most_even <= most_reference);
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE(read_cpu_cores_groups_siblings_and_cache_domains) {
     std::filesystem::path root = std::filesystem::path(SPC_TEST_OUTPUT_DIR) / "sysfs_cpu";
     std::filesystem::remove_all(root);

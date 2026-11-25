@@ -5,6 +5,7 @@
 #include <format>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace spc {
 
@@ -178,6 +179,68 @@ std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerCo
                                    .eval_semantics = 1,
                                    .conditioning_accel_scale = kNuplanEgoAccelCapMps2 / constants.accel_long_max};
     setup.agent_slots = settings.num_agents;
+    char error[SIM_ERROR_CAPACITY] = {};
+    if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
+        return std::unexpected(std::format("shadow env settings: {}", error));
+    }
+    return setup;
+}
+
+double cosim_alpasim_max_speed_mps(const TrainerConfig &run) {
+    return run.env.base_max_speed_mps * run.env.conditioning_speed_scale;
+}
+
+std::expected<CosimEnvSetup, std::string> cosim_alpasim_env_setup(const TrainerConfig &run,
+                                                                  const CosimAlpasimSettings &settings) {
+    TrainerConfig config = run;
+    for (const auto &[key, value] : kCleanEvalOverrides) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    for (const auto &[key, value] : kCosimEvalOverrides) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    // shadow_env_kwargs' overrides, in the order ShadowScene builds them (each key once)
+    std::vector<std::pair<std::string_view, std::string>> keys = {
+        {"map_dir", cfg::format_scalar(settings.scene_bin)},
+        {"num_maps", "1"},
+        {"num_agents", "1"},
+        {"simulation_mode", "replay"},
+        {"control_mode", "control_sdc_only"},
+        {"sdc_controller", "policy"},
+        {"non_sdc_controller", "replay"},
+    };
+    if (settings.route_goals) {
+        keys.insert(keys.end(), {{"goal_source", "route"},
+                                 {"min_goal_spacing", "30.0"},
+                                 {"max_goal_spacing", "30.0"},
+                                 {"goal_regen_mode", "rolling"}});
+    } else {
+        keys.emplace_back("goal_source", "gt_map");
+    }
+    keys.emplace_back("goal_radius", cfg::format_scalar(settings.goal_radius.value_or(6.0)));
+    const std::pair<std::string_view, std::string> rest[] = {
+        {"max_speed_mps", cfg::format_scalar(cosim_alpasim_max_speed_mps(run))},
+        {"init_step", std::to_string(settings.init_step)},
+        {"scenario_length", std::to_string(settings.scenario_length)},
+        {"resample_frequency", "0"},  // 0 disables scenario resampling
+        {"collision_behavior", "ignore"},
+        {"offroad_behavior", "ignore"},
+        {"traffic_light_behavior", "ignore"},
+        {"stop_sign_behavior", "ignore"},
+        {"stagger_first_episode", "false"},
+        {"reward_randomization", "false"},
+        {"dt", cfg::format_scalar(settings.dt)},
+    };
+    keys.insert(keys.end(), std::begin(rest), std::end(rest));
+    if (settings.partner_split_length_m > 0.0) {
+        keys.emplace_back("obs_partner_split_length_m", cfg::format_scalar(settings.partner_split_length_m));
+    }
+    for (const auto &[key, value] : keys) {
+        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    }
+    CosimEnvSetup setup;
+    setup.env = config.env;
+    setup.cosim = SimCosimSettings{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 1.0};
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
         return std::unexpected(std::format("shadow env settings: {}", error));

@@ -22,8 +22,12 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   also the fastest. `train.max_minibatch_size` is the reference's gradient accumulation and is implemented as
   there.
 - Multi-rank: the hooks are the `comm_*` calls in `ppo_update.cpp`, `ppo_epoch.cpp` and `trainer.cpp`; every rank
-  runs the same sequence of calls. The all-reduce of the actor's gradients is started as soon as they are final
-  and runs while the critic's passes compute (`runtime.overlap_gradient_allreduce`, `ppo_accumulate_minibatch`). After every epoch `check_ranks_in_sync` (trainer.cpp) compares a parameter
+  runs the same sequence of calls. The all-reduce of the gradients that are final before an optimizer step's last
+  backward pass has ended starts there and runs while the rest of the pass computes
+  (`runtime.overlap_gradient_allreduce`, `ppo_accumulate_minibatch`): the actor's while the critic's passes compute
+  (two networks), or the trunk's and the heads', 94 % of the buffer, while the encoders' backward pass computes
+  (shared network; `policy_backward_shared` reports the point through `GradientsFinal`; about 0.5 ms per optimizer
+  step with two ranks, `src/comm/README.md`). After every epoch `check_ranks_in_sync` (trainer.cpp) compares a parameter
   checksum across the ranks and ends the run when they differ.
 - The FP8 emulation (`extensions.fp8_emulation`, `src/policy/README.md`) and its native products
   (`extensions.fp8_kernels: native`) live in the policy's passes; the trainer only switches them on (`policy_set_fp8`
@@ -69,9 +73,17 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   a batch has at least 16,384 agents or the rank has fewer cores than half of the workers, else half as in the
   reference (`choose_workers_per_batch`).
 - Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*` are
-  ours: seconds per log window and rank for the rollout (mean over the ranks, and the slowest rank's), the update,
+  ours: seconds per log window and rank for the rollout (mean over the ranks, the slowest and the fastest rank's,
+  and the slowest rank's index, `profile/rollout_slowest_rank`: every rank waits for the slowest), the update,
   the wait for the simulator and the GPU part of the rollout; `profile/rollout_received_ahead_fraction`; the
   utilisation metrics of the point above; and `profile/host_memory_gib` (resident memory of all ranks together).
+- Two lines per rank in the log, for the question why ranks differ: at start "rank r: 128 workers on 60 hardware
+  threads; workers / threads per cache domain: ..." (the pinning plan, `describe_worker_plan`), and at the end
+  "rank r: a rollout took ... s on average" (all rollouts of the process but the first). The lines of ranks other
+  than 0 reach the log when the job ends. `runtime.even_worker_spread` changes the plan (`src/env/README.md`).
+  With `runtime.worker_executors` (one thread per hardware thread runs the workers' steps, `src/env/README.md`
+  "Executors") a third line follows at the end: "rank r: x % of the worker steps ran on an executor of another
+  cache domain".
 - Comparing a run with a reference run: `tools/compare_with_reference_run.py --ours <run dir> --reference <run
   dirs>` prints the metrics at equal agent steps and splits each run's epoch time into a fixed part (collection)
   and a part per minibatch step (update); it needs only Python's standard library.

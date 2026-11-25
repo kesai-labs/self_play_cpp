@@ -144,7 +144,8 @@ def test_an_extension_the_evaluation_does_not_implement_is_refused(tmp_path):
 
 @pytest.mark.parametrize("fp8_emulation, fp8_kernels, fp8_scaling",
                          [("disabled", "emulated", "tensor"), ("forward", "emulated", "tensor"),
-                          ("all", "emulated", "tensor"), ("all", "native", "tensor"), ("all", "native", "block")])
+                          ("all", "emulated", "tensor"), ("all", "native", "tensor"), ("all", "native", "block"),
+                          ("all", "native", "tensor_sticky")])
 def test_the_fp8_emulation_is_known_and_is_no_policy_setting(tmp_path, fp8_emulation, fp8_kernels, fp8_scaling):
     """The trainer's FP8 emulation (whether it ran natively, with which scales) says how the training computed. An
     evaluation computes the same network with bf16 products, so the four keys must be accepted (every run of the

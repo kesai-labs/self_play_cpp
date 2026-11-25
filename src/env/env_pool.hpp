@@ -47,6 +47,20 @@ struct EnvPoolConfig {
     // With pin_workers: false = one hardware thread per worker (vector.py); true = a worker may run on any
     // hardware thread of its L3 cache domain (WorkerAffinity in cpu_topology.hpp).
     bool workers_float_in_cache_domain = false;
+    // With pin_workers and more workers than hardware threads: false = the workers beyond the last whole pass over
+    // the hardware threads take the first threads of the plan's order (vector.py); true = they go to the cache
+    // domains with the fewest workers per hardware thread (WorkerSpread in cpu_topology.hpp).
+    bool even_worker_spread = false;
+    // Not in the reference (runtime.worker_executors). With pin_workers: false = one thread per worker, as vector.py
+    // has one process per worker; with more workers than hardware threads the kernel then time-slices two or three
+    // workers of different batches on a hardware thread in whatever phase they arrive, a step takes one to two step
+    // times, and each batch waits for its slowest worker. true = one executor thread per hardware thread; the workers
+    // of a cache-domain piece queue their commands, and the piece's executors run them one after the other, each
+    // from start to end; an executor whose piece has nothing queued runs a command that waits in a piece that was
+    // planned clearly fuller than its own (the reference's plan crowds small pieces, WorkerSpread).
+    // Every worker still sees its own command sequence, so the data is the same; the hardware threads stay busy
+    // (dev PC, 64 workers on 32 threads: 94 % against 77 %, rollouts 8 % shorter).
+    bool worker_executors = false;
     bool observations_float16 = false;  // train.rollout_dtype float16: transport observations as IEEE half
     // Workers compute observations with the reference's functions instead of the exact AVX-512 versions
     // (drive_worker.hpp, sim/fast_observations.h): the same values, slower.
@@ -133,8 +147,17 @@ int env_pool_batch_agent_count(const EnvPool *pool);  // workers_per_batch * env
 EnvPoolObservationBuffer env_pool_observation_buffer(EnvPool *pool);
 const std::vector<int> &env_pool_worker_cpus(const EnvPool *pool);   // empty unless pin_workers
 const std::vector<int> &env_pool_driver_cpus(const EnvPool *pool);   // empty unless pin_workers and > 1 core
+// describe_worker_plan of the pool's pinning plan (cpu_topology.hpp), for the log; empty unless pin_workers
+std::string env_pool_worker_plan_text(const EnvPool *pool);
+// The hardware thread of every executor as the executor itself recorded it after pinning, group after group (tests);
+// empty without worker_executors.
+std::vector<int> env_pool_executor_cpus(const EnvPool *pool);
+// How many commands so far were run by an executor of another cache-domain piece than their worker's (one that had
+// nothing queued of its own and whose piece was planned clearly less full); 0 without worker_executors.
+int64_t env_pool_helped_command_count(const EnvPool *pool);
 const std::vector<CacheDomainShare> &env_pool_worker_shares(const EnvPool *pool);  // empty when no share applies
-// The CPUs each worker thread could run on after pinning, as recorded by the worker itself (tests).
+// The CPUs each worker could run on after pinning, as recorded by the worker's thread itself or, with
+// worker_executors, by the executors of its cache-domain piece (tests).
 const std::vector<std::vector<int>> &env_pool_worker_affinities(const EnvPool *pool);
 
 // vector.py bind_driver_thread / release_driver_thread: move the calling thread onto the core kept free of pinned

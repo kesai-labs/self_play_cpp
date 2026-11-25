@@ -61,7 +61,9 @@ def scenario_rows(group_dir):
     except FileNotFoundError as error:
         print(f"[render_obs_html] no aggregator table, pages named by token only: {error}")
         return {}
-    agg = pd.read_csv(csv)
+    # round_trip: the numbers as written. pandas 3.0.3's default parser reads 0.9500000000000001 as 0.95, the cluster's
+    # pandas 3.1.0 exactly, and the page data must not depend on which pandas runs (tests/spc/test_nuplan_page_data.py)
+    agg = pd.read_csv(csv, float_precision="round_trip")
     per_scenario = agg[(agg["scenario_type"] != "final_score") & (agg["scenario"] != agg["scenario_type"])]
     return {str(row["scenario"]): row for _, row in per_scenario.iterrows()}
 

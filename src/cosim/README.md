@@ -1,4 +1,4 @@
-# cosim: the co-simulations' policy servers in C++: CARLA's (spc_cosim_server), nuPlan's (spc_nuplan_server), and the replay pages of both (spc_cosim_pages)
+# cosim: the co-simulations' policy servers in C++: CARLA's (spc_cosim_server), nuPlan's (spc_nuplan_server), the replay pages of both (spc_cosim_pages), and AlpaSim's driver (spc_alpasim)
 
 The policy behind the CARLA longest6 evaluations (Leaderboard 1.0 and 2.0) without Python: the port of the reference's
 policy server and shadow env (PufferDrive at `sim/REFERENCE_COMMIT`: `opengigaflow/ocean/cosim/carla/shadow_ego.py`,
@@ -7,7 +7,7 @@ policy server and shadow env (PufferDrive at `sim/REFERENCE_COMMIT`: `opengigafl
 because the leaderboards import it and CARLA's API is Python: `eval/cosim/carla_agent.py` (one file for Leaderboard
 1.0, CARLA 0.9.10.1, Python 3.7, and Leaderboard 2.0, CARLA 0.9.15, Python 3.10; `eval/cosim/README.md`) reads CARLA
 and starts one server per route through `eval/cosim/server_link.py`; it imports nothing of opengigaflow. nuPlan's
-planner: section "nuPlan" below. AlpaSim stays in Python (`eval/`). The reference's Python server and
+planner: section "nuPlan" below; AlpaSim's driver: section "AlpaSim". The reference's Python server and
 page renderer were removed from `eval/` on 2026-11-24; `tools/reference_cosim.py` puts them back from the reference
 checkout (git show at `eval/REFERENCE_COMMIT`, into a temporary copy of `eval/`) for the two tools that still run them:
 `tools/export_cosim_goldens.py` and `tools/replay_cosim_messages.py --python`.
@@ -144,10 +144,54 @@ What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `ev
   `obs_html/` after each render is the reference's. `eval/tests/spc/test_nuplan_page_data.py` writes that folder's
   `page_data.json` again byte for byte.
 
+## AlpaSim
+
+AlpaSim (NVIDIA's closed-loop simulator on NuRec scenes; the fork in `~/alpasim` with the actor states and the direct
+control in its protocol) calls its driver over gRPC, so nothing of AlpaSim imports this repository's code. The
+reference's evaluation used alpasim-training's host and its teacher, a Python driver over the reference's package;
+since 2026-11-24 `spc_alpasim` replaces both (`src/app/alpasim_main.cpp`; the protocol: `third_party/alpasim_grpc`,
+compiled with the toolchain's gRPC, `tools/setup_toolchain.sh grpc`). The job (`eval/scripts/slurm/eval_alpasim.sh`)
+starts AlpaSim's own wizard, which starts AlpaSim's services in containers and serves its runtime, then
+`spc_alpasim evaluate`:
+- `alpasim_driver.hpp`: the teacher (alpasim-training's `TeacherDriver` and `ShadowScene`): per rollout a replay env of
+  the scene's bin (`cosim_alpasim_env_setup`), each tick AlpaSim's rig pose and actors into the bin frame
+  (`alpasim_bridge.hpp`), every bin agent slot overwritten (slots by actor id, the nearest when too many,
+  pedestrian and two-wheeler boxes padded, seconds at standstill), the time goals along the logged drive
+  (`gt_time:5`), the policy's mean action, one step, steering and acceleration read back from the observation and
+  rescaled to AlpaSim's wheelbase; the observation replay with the logged ego as the ghost.
+- `alpasim_service.hpp`: the egodriver service without gRPC (alpasim-training's `EgodriverGrpcServicer`): sessions, the
+  step buffers, the records the evaluation keeps.
+- `alpasim_grpc.hpp`: the gRPC server and the runtime client (`closed_loop_evaluation.py`): the runtime's scenes in its
+  order, batches of the topology's capacity, failed rollouts recorded and scored 0, AlpaSim's own
+  `eval.aggregation.main` for the official score.
+- `alpasim_eval.hpp`: `evaluation.yaml`, `failed_rollouts.json`, the official score, `results.txt`, the scene selection
+  and the camera group, as the reference wrote them.
+- `alpasim_pages.hpp` (`spc_cosim_pages --alpasim`): the replay pages (the reference's `render_alpasim_obs_html.py`),
+  after `eval/scripts/eval/alpasim_page_data.py` read AlpaSim's per-step parquet metrics with AlpaSim's own pandas.
+
+What holds (`tests/cosim/test_alpasim_*.cpp`; goldens `tests/golden/alpasim/` from `tools/export_alpasim_goldens.py`,
+which runs alpasim-training's teacher, with the reference's `goals.py` and `obs_replay.py` put back, on four NuRec
+scenes closed loop through a stand-in AlpaSim with the evaluation's settings and run 1's model):
+- **Bit for bit with the teacher:** with the reference's policy outputs in the network's place, per tick the steering
+  angle and acceleration, the env action, every state, size and goal-window write into the shadow env, the slots, all
+  600 observation rows, the time goals and the replay files (`test_alpasim_driver`), also through the service's calls
+  (`test_alpasim_service`). One scene has more actors than slots.
+- CPython's `math.hypot`, `math.dist` and numpy's `arange`, which the teacher's arithmetic relies on (libm's `hypot`
+  differs in 0.5 % of cases), on 4,400 values of Python 3.12 (`test_alpasim_bridge`).
+- `results.txt` byte for byte as the reference job's snippet writes it, the official score's rounding, PyYAML's float
+  spellings, the scene selection as the reference job's, the camera group as the host's (`test_alpasim_eval`).
+- **The replay pages byte for byte** (`test_alpasim_pages`): `tools/export_alpasim_page_goldens.py` ran the reference's
+  `render_alpasim_obs_html.py` (put back from the reference checkout) three times on a synthetic tidied run
+  (`tests/golden/alpasim/pages_input`: scenes passing, colliding at fault, off-road with scoring stopped, failed,
+  slow, with steps before the handover, one whose replay is gone, one never scored); every file of `obs_html/` after
+  each render, every panel and the printed line are the reference's.
+- The job script itself with stand-ins for AlpaSim's wizard and the programs (`eval/tests/spc/test_alpasim_job.py`).
+- Not yet: a run in AlpaSim itself (the gRPC side needs the toolchain's gRPC; PLAN.md section 10 has the state).
+
 ## Not ported
 
-- AlpaSim's teacher (its evaluator imports the Python package) and its replay pages
-  (`eval/scripts/eval/render_alpasim_obs_html.py`).
+- AlpaSim's teacher BEV stream (`RENDER_VIDEO=1`) and `teacher_handover`; the reading of AlpaSim's parquet metrics for
+  the pages (`eval/scripts/eval/alpasim_page_data.py`, pandas, as for nuPlan).
 - The reading of nuPlan's parquet metric files for the pages (`eval/scripts/eval/nuplan_page_data.py`, pandas): C++
   has no parquet reader here, and the page data is a few hundred kilobytes.
 - The HTML report (`eval/scripts/eval/analyze_carla_cosim.py`, `REPORT=1`, off by default) stays Python and reads

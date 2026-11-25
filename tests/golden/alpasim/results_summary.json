@@ -1,0 +1,26 @@
+{
+ "rollouts": [
+  {
+   "score": 0.6348606582851885
+  },
+  {
+   "score": 0.8680453071432968
+  },
+  {
+   "score": 0.5231812103833013
+  },
+  {
+   "score": 0.7412518562014903
+  },
+  {
+   "score": 0.0
+  }
+ ],
+ "metrics_results": [
+  {
+   "run_name": "run",
+   "avg_dist_between_incidents": 12.3456789,
+   "avg_dist_between_incidents_at_fault": null
+  }
+ ]
+}

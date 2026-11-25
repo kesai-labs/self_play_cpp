@@ -26,9 +26,26 @@ struct CpuCore {
 std::vector<CpuCore> read_cpu_cores(std::span<const int> cpus,
                                     const std::string &sysfs_cpu_root = "/sys/devices/system/cpu");
 
+// Where the workers go that are left after the last whole pass over the hardware threads, when there are more
+// workers than hardware threads (128 workers on a rank's 60: two passes and 8 workers).
+enum class WorkerSpread {
+    // vector.py: they take the first hardware threads of the plan's order again. That order interleaves the cache
+    // domains core by core, so a small piece of a domain gets as many of them as a whole domain. A rank's CPUs are a
+    // contiguous slice of its NUMA node (rank_core_share) and rarely end on a domain boundary: on the cluster's nodes
+    // (15 domains of 8 cores per NUMA node, 4 ranks of 30 cores) the second rank has 2 + 8 + 8 + 8 + 4 cores, and its
+    // 2-core piece carries 10 of the 128 workers, 2.5 per hardware thread where the other pieces carry 2.1.
+    reference,
+    // Not in the reference (runtime.even_worker_spread). One after the other they go to the cache domain that then
+    // has the fewest workers per hardware thread (the first-seen domain among equals), onto that domain's hardware
+    // threads in the plan's order. The whole passes are the reference's, and so is every plan with at most as many
+    // workers as hardware threads.
+    even,
+};
+
 // One hardware thread per worker, siblings last, cores round-robin over cache domains (domains in first-seen
-// order); wraps around when there are more workers than hardware threads.
-std::vector<int> plan_worker_cpus(std::span<const CpuCore> cores, int worker_count);
+// order); wraps around when there are more workers than hardware threads (WorkerSpread).
+std::vector<int> plan_worker_cpus(std::span<const CpuCore> cores, int worker_count,
+                                  WorkerSpread worker_spread = WorkerSpread::reference);
 
 // Per worker, the [start, end) fraction of a resource its cache domain owns, in proportion to the domain's workers.
 std::vector<CacheDomainShare> cache_domain_shares(std::span<const std::string> worker_cache_domains);
@@ -80,7 +97,15 @@ struct WorkerPinningPlan {
 };
 WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count,
                                       DriverCore driver_core = DriverCore::reserved,
-                                      WorkerAffinity worker_affinity = WorkerAffinity::hardware_thread);
+                                      WorkerAffinity worker_affinity = WorkerAffinity::hardware_thread,
+                                      WorkerSpread worker_spread = WorkerSpread::reference);
+
+// For the log, the load of a plan per cache domain in the domains' first-seen order, as
+// "128 workers on 60 hardware threads; workers / threads per cache domain: 10 / 4, 34 / 16, 34 / 16, 33 / 16, 17 / 8
+// (at most 2.50 workers per thread)". A domain's threads are the hardware threads its workers were planned onto. A
+// batch of workers is as slow as its slowest worker, so the domain with the most workers per thread paces a rank
+// whose CPUs are busy.
+std::string describe_worker_plan(const WorkerPinningPlan &plan);
 
 // sysfs cpulist ("0-119,256-375") to sorted, distinct CPU ids. Malformed text fails a check.
 std::vector<int> parse_cpulist(std::string_view cpulist);

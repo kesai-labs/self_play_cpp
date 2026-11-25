@@ -1,7 +1,6 @@
 #include "env/drive_worker.hpp"
 
 #include "base/check.hpp"
-#include "env/float16.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -42,50 +41,26 @@ void create_env_batch(DriveWorker &worker) {
                                           worker.buffers, error, sizeof error);
     if (vec_env == nullptr) throw EnvError(std::format("worker sub-environment creation failed: {}", error));
     if (worker.observations_float16 != nullptr
-        && sim_vec_env_share_observations(vec_env, worker.observation_scratch, worker.env_config.num_agents, error,
-                                          sizeof error) != 0) {
+        && (sim_vec_env_share_observations(vec_env, worker.observation_scratch, worker.env_config.num_agents, error,
+                                           sizeof error) != 0
+            || sim_vec_env_publish_float16(vec_env, worker.observations_float16, error, sizeof error) != 0)) {
         sim_vec_env_destroy(vec_env);  // the worker does not own it yet
-        throw EnvError(std::format("worker observation scratch: {}", error));
+        throw EnvError(std::format("worker float16 observations: {}", error));
     }
     sim_vec_env_use_reference_observations(vec_env, worker.reference_observations ? 1 : 0);
     worker.vec_env = vec_env;
     worker.env_count = env_count;
 }
 
-// Float16 transport: the observations sub-environment env_idx has just written to the scratch, as IEEE half into
-// its rows of the transport buffer. Rows of the sub-environment beyond its active agents are never written by the
-// simulator and keep the zeros the caller put there, as they do in the float32 buffer.
-void publish_sub_env_observations(DriveWorker &worker, int env_idx) {
-    const size_t row_floats = static_cast<size_t>(worker.row_float_count);
-    const size_t first_row = static_cast<size_t>(worker.agent_offsets[static_cast<size_t>(env_idx)]);
-    const size_t rows = static_cast<size_t>(sim_vec_env_agent_count(worker.vec_env, env_idx));
-    convert_float32_to_float16_streaming(worker.observation_scratch,
-                                         worker.observations_float16 + first_row * row_floats, rows * row_floats);
-}
-
-// sim_vec_env_reset, publishing each sub-environment's observations with float16 transport.
+// sim_vec_env_reset; with float16 transport the simulator writes each sub-environment's rows to the transport buffer
+// itself (sim_vec_env_publish_float16). Rows of a sub-environment beyond its active agents are never written and keep
+// the zeros the caller put there, as they do in the float32 buffer.
 void reset_sub_envs(DriveWorker &worker, const uint64_t *seeds) {
-    if (worker.observations_float16 == nullptr) {
-        sim_vec_env_reset(worker.vec_env, seeds);
-        return;
-    }
-    if (seeds != nullptr) sim_vec_env_reseed(worker.vec_env, seeds);
-    for (int env_idx = 0; env_idx < worker.env_count; ++env_idx) {
-        sim_vec_env_reset_one(worker.vec_env, env_idx);
-        publish_sub_env_observations(worker, env_idx);
-    }
+    sim_vec_env_reset(worker.vec_env, seeds);
 }
 
-// sim_vec_env_step, publishing each sub-environment's observations with float16 transport.
 void step_sub_envs(DriveWorker &worker) {
-    if (worker.observations_float16 == nullptr) {
-        sim_vec_env_step(worker.vec_env);
-        return;
-    }
-    for (int env_idx = 0; env_idx < worker.env_count; ++env_idx) {
-        sim_vec_env_step_one(worker.vec_env, env_idx);
-        publish_sub_env_observations(worker, env_idx);
-    }
+    sim_vec_env_step(worker.vec_env);
 }
 
 }  // namespace

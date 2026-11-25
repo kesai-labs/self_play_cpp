@@ -14,9 +14,10 @@ only through `sim_api.h`; it never duplicates a simulator constant.
 | `sim_api.h` | The C API (opaque `SimVecEnv`, layout, action tables, validation, partition, map cache, logs). |
 | `sim.c` | The translation unit: includes `<drive.h>` once and implements `sim_api.h`. `<drive.h>` is the build tree's copy of `drive/drive.h` (next two rows). |
 | `override_drive_header.cmake` | Build step that writes that copy: the verbatim file with the definitions of the functions the fast paths replace renamed to `<name>_reference`, and a prototype of the name in front (same line, so line numbers stay). Stops the build when a definition is not found exactly once. The verbatim files are never edited. |
+| `inline_math.h` | `fminf` and `fmaxf` as inline functions that give libm's bits, included before `<drive.h>` so that the verbatim sources stop calling libm for them. See "Fast paths". |
 | `fast_map.h` | The fast paths' shared state: CPU check, switch to the reference, the per-map side table (compact copies of the road data the step reads), the per-sub-environment context `sim.c` sets around each call. See "Fast paths". |
-| `fast_observations.h` | Exact AVX-512 versions of the observation code (`compute_observations`, `write_road_obs_kind`; partner, road and traffic-control rows), with the reference's functions as the fallback. |
-| `fast_step.h` | Exact versions of `c_step`, `collision_check`, `update_agent_z` and `find_lane_and_offroad` on compact data, with the reference's functions as the fallback. |
+| `fast_observations.h` | Exact AVX-512 versions of the observation code (`compute_observations`, the road observation with its scan, dropout draw and rows, the partner and traffic-control rows), float16 rows straight from a per-agent row buffer, with the reference's functions as the fallback. |
+| `fast_step.h` | Exact versions of `c_step`, `collision_check`, `update_agent_z` (its points 16 at a time, the nearest ones' order from vector compares) and `find_lane_and_offroad` (road-edge tests and lane segment distances 16 at a time) on compact data, with the reference's functions as the fallback. |
 | `CMakeLists.txt` | `spc_sim_c` (the archive, gcc 16) and `spc_sim` (what consumers link; see "Linking"). |
 
 ## Mapping to the reference
@@ -49,9 +50,15 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 ## Invariants
 
 - **Floating point:** `sim.c` is compiled by the toolchain's gcc 16 (`toolchain/gcc-16.2.0/bin/gcc`; it was the
-  system gcc 15 until 2026-11-24) with `-O3 -fwrapv -ffp-contract=off` and no `-march` in every preset (the reference's
-  flags from `setup.py`). Without `-ffp-contract=off` trajectories stop being bit-identical. With contraction off and
-  no fast-math, neither the compiler version nor inlining can change results (the trace tests check it); no `-flto`. Values cross the API as the reference converts them: config doubles
+  system gcc 15 until 2026-11-24) with `-O3 -fwrapv -ffp-contract=off` in every preset (the reference's flags from
+  `setup.py`) plus `-march=x86-64-v4 -mtune=znver5` (`SPC_SIM_ARCH_FLAGS`; user decision of 2026-11-24, the reference
+  builds without `-march`). Without `-ffp-contract=off` trajectories stop being bit-identical. With contraction off and
+  no fast-math, neither the compiler version, the instruction set nor inlining can change results (the trace tests
+  check it); no `-flto`. **No fast-math flag, and none is worth it:** `-ffast-math` gave 14 % on the simulator of
+  2026-11-24 morning, but the exact changes of that night took what it gained (libm calls for `fminf`/`fmaxf`,
+  divisions one at a time), and on top of them it adds 1.3 % (`-ffinite-math-only` alone 1.6 %,
+  `-freciprocal-math` 0.2 %, `-fassociative-math` -0.5 %; dev PC, loaded) while every trajectory would leave the
+  reference's. Values cross the API as the reference converts them: config doubles
   become float exactly where `my_init` casts (`(float) unpack(...)`), derived values (`int(n * (1 - dropout))`, the
   `max_speed_mps` default, ...) are computed in double first, as Python does.
 - **Threads:** `drive/map_data.h` keeps a process-global map cache. Every function that can touch it takes one
@@ -80,37 +87,117 @@ changes.
   buffer in one pass (falling back to the reference's swap order when two are equally far), chooses the road rows
   that survive the YAML's road dropout before writing them instead of after (65 rows per agent instead of 120), and
   leaves every statement that writes an observation value as the reference has it. Since 2026-11-24 it also scans
-  the traffic controls 16 at a time, reads the road midpoints and the lanes of road rows from the side table and the
-  partners' row fields from a 40-byte copy per agent instead of the 800-byte `Agent`.
+  the traffic controls 16 at a time and reads the partners' row fields from a 40-byte copy per agent instead of the
+  800-byte `Agent`.
 - `fast_step.h` (2026-11-24): `c_step` is the reference's with one addition: after the agents moved, it copies what
   `collision_check` reads about every agent once (32 bytes per agent), and `collision_check` then pre-tests 16 agents
   at a time. `update_agent_z` and `find_lane_and_offroad` run the reference's statements on the side table's copies
-  of the grid points and of the road points (x, y, z and heading side by side), and `update_agent_z` computes depth
-  points only for the points it uses.
-- Measured 2026-11-24 on the dev PC (`env_throughput peak 32 30`, 128 maps, against the previous version built by
-  the same gcc 16): 5.91 -> 6.35 M agent steps per second with every hardware thread simulating (+7.5 %), 0.424 ->
-  0.465 M for one worker alone (+10 %). The loaded simulator waits for map data: under `perf` every hot line is the
-  first touch of a list entry, segment record or road point, so less arithmetic shows little there.
+  of the grid points and of the road points, and `update_agent_z` computes depth points only for the points it uses.
+- **The second pass of 2026-11-24 (evening; PLAN.md section 10, entries from 19:53):** a loaded simulator spent about
+  15,000 cycles and 25,000 instructions per agent and step with 95 second-level cache misses; what follows brought
+  it to about 11,300 cycles, every value still the reference's (`test_fast_observations`, the trace tests):
+  - **Float16 rows straight from the agent's row** (`sim_vec_env_publish_float16`, `sim_api.h`): the fast
+    `compute_observations` builds one agent's row in a thread-local buffer (3.3 KB, first-level cache) and converts it
+    there with non-temporal stores. Before, a sub-environment's float32 rows went through a shared scratch of up to
+    495 KB, half of a core's second-level cache (all of it with the SMT sibling's), which pushed the map data out.
+  - **`fminf` / `fmaxf` inline** (`inline_math.h`): the reference calls them 82 times, twelve per road-edge segment in
+    the off-road test; each was a libm call. The inline form is glibc's own instruction sequence as C and calls libm
+    only for a NaN (`the_inline_fminf_and_fmaxf_return_libms_bits` compares 8 M pairs).
+  - **The road dropout's draws** without `rng_below`'s division per draw (a low word of at least the range is
+    accepted without computing Lemire's rejection bound), with the generator's state in registers, and the draws
+    made before the swaps they decide.
+  - **Road-edge segments 16 at a time** (`sim_first_crossing_edge`): the reference's quick test (all four projected
+    end points beyond one face of the agent's box) on the side table's edge points; the 0.26 segments per agent it
+    does not rule out get the reference's function. The lanes in front of the first crossed edge are scored
+    afterwards, the same lanes in the same order.
+  - **Lane segment distances 16 at a time** (`sim_scan_lane_segment_range_avx512`), with the reference's first
+    smallest distance.
+  - **The road observation in two phases** (then `write_road_obs_avx512`; since the third pass
+    `select_road_obs_avx512` and `write_selected_road_obs_avx512`): both kinds' candidates are scanned and thinned
+    by the dropout (lanes first, as in the reference: the draws keep their order) before either kind's rows are
+    computed, 16 rows at a time (vector divisions, the rows' records and lane-graph distances by gathers), so the
+    data a selection names is in flight while the other kind is scanned. The scan reads an 8-byte midpoint per
+    segment (`SimSegmentMidpoint`, 40 KB per map) instead of the 32-byte record, and the next agent's lists are
+    prefetched.
+  - **Compiler flags:** `-march=x86-64-v4 -mtune=znver5` (under 2 % by themselves).
+  - **Tried and dropped (each measured):** counting instead of the sorted buffer for the partner selection (slower:
+    a bound from 32 samples keeps 60 % of the candidates), prefetching the next agents' grid cells and lane query
+    lists in `c_step` (1 % slower), the road scan on the 32-byte records with the rows vectorised (1 % slower than the
+    midpoint array).
+  - **What limits it now** (perf, dev PC, every hardware thread simulating): about 50 fills from the third-level
+    cache and 2 from memory per agent and step, spread over the lists, the rows' records, the agents' own structs
+    (800 bytes each) and the grid; no single function above 12 %. The agents of a worker are spread over a map and
+    each brings its neighbourhood in cold, so what is left is per-agent data that no table of the map can make
+    smaller.
+- **The third pass of 2026-11-25 (night; PLAN.md section 10, entry of 2026-11-25 01:03):** no single limit is left.
+  Counted on the dev PC with every hardware thread simulating (`perf stat -M PipelineL1,PipelineL2`): of a thread's
+  dispatch slots 24 % retire instructions, 30 % go to the core's other hardware thread, 22 % wait on the back end
+  (12 memory, 10 execution), 19 % on the front end (22 instruction-cache fills per agent and step: the two threads
+  of a core run different parts of a 250 KB unit, and the agents' data pushes code out of the second-level cache)
+  and 5 % are mispredicted. An agent step is about 20,000 instructions, 260 scalar divisions and 59 mispredicted
+  branches. What still helped, every value the reference's:
+  - **Partner rows:** their nine divisions per row (150 of the 260) run 16 values at a time over the block of rows,
+    after the reference's statements stored the dividends (`sim_divide_rows`): +0.8 %. So the divider was not a
+    limit either.
+  - **The road selection of both kinds in one function** (`select_two_road_kinds_avx512`): the dropout's draws made
+    from the generator's outputs 8 at a time and the two kinds' swaps taking turns
+    (`sim_subsample_two_road_kinds`), the traffic-control rows written between the selection and the road rows
+    (the rows' records are prefetched at the selection), and three helpers forced inline (`SIM_FORCE_INLINE`: the
+    candidate scan, the lane segment scan, the road-edge test): +2 % together (the inlining alone +1 %, the new
+    order alone nothing).
+  - **The height update** (`update_agent_z_fast`): the 3 x 3 cells' points 16 at a time from one block of x, y, z
+    and entity indices per cell (`SimFastMap::grid_blocks`), and the order of the nearest points from vector
+    compares (`sim_average_nearest_z`: each point's place is the number of nearer points plus the equally near
+    ones in front of it) instead of libc's `qsort`, which called the comparison through a pointer; `qsort` stays
+    for more than 32 points or a NaN distance. +1.3 % together with the vector draws.
+  - **Tried and dropped (each measured):** the traffic-control selection and its rows' divisions in vectors (1 %
+    slower: their few values are loaded as vectors right behind the scalar stores that wrote them, and such a load
+    waits until the stores have left the store buffer), and that selection as the reference's swaps in two
+    registers (1.1 % slower: 18 controls on average, and the scalar passes overlap with the work around them where
+    the register version is one chain); `-O2`, `-funroll-loops -fpeel-loops -ftracer`,
+    `-fno-tree-vectorize`, 64-byte alignment and `-fno-inline-functions` for the unit (0 to -1.5 %); a
+    profile-guided build (+3.4 % with one profile, +0.8 % with the next: what it gained was the inlining that is
+    now forced by hand, and it needs a profile file that goes stale with every change of the simulator); forcing
+    the partner selection or the road rows inline (-1 %); four arrays instead of one block per cell for the grid
+    points (the same speed).
+  - The per-kind fast path `write_road_obs_kind` (its own override of the reference's function) had no caller left
+    after the two-phase road observation and is gone; an ego without a cached neighbour list gets the reference's
+    `write_road_obs` whole.
+  - The unit still builds for the baseline x86-64 (`SPC_SIM_ARCH_FLAGS` empty): the fast paths carry their own
+    target attribute (`SIM_AVX512`, which now names F16C for the half-float conversion of the second pass, and
+    which the callers of the forced inlines need too). Checked by compiling it that way and running the simulator
+    tests on that build (2026-11-25); no preset builds it.
+- Measured on the dev PC (`env_throughput peak 32 15`, pinned, `SPC_DEDICATED_MAPS=0/16`: four maps per
+  third-level cache as on a training node): 9.61 M agent steps per second before the second pass of 2026-11-24,
+  12.8 M after it (+33 %), 13.35 M after the third (+4.7 %, +39 % in all). The first pass of 2026-11-24 had
+  given +7.5 % (5.91 -> 6.35 M with all 128 maps). On a cluster node (2 x EPYC 9755, 128 workers on 60 CPUs per
+  instance): the second pass +30 % (8 instances on an idle node, 10.2 -> 13.3 M each), the third +3.2 % (5
+  instances, both binaries in turns on the same cores, job 8566).
 - `fast_map.h`: the side table holds copies, built when the first sub-environment on a map is created and freed with
-  the last (`sim_fast_map_acquire` / `_release` in `sim.c`, under the map cache mutex): about 0.3 MB per map. A fast
-  function runs only when the calling thread's context names its sub-environment (`sim_enter` / `sim_leave` around
-  every call from `sim.c`, also the co-simulation setters); otherwise, for example from map loading, it runs the
-  reference's function.
+  the last (`sim_fast_map_acquire` / `_release` in `sim.c`, under the map cache mutex): about 1 MB per map (grid
+  points, segment records and midpoints, element headers, road points as records and as three arrays, the
+  road-edge points and each lane query entry's edge segment). A fast function runs only when the calling thread's
+  context names its sub-environment (`sim_enter` / `sim_leave` around every call from `sim.c`, also the
+  co-simulation setters); otherwise, for example from map loading, it runs the reference's function.
 
 - Measured on 2 x EPYC 9755 with every core simulating: 6.55 M -> 8.2 M agent steps per second per 68 hardware
   threads (+24 %); one worker alone on a Ryzen 9950X: 3.22 -> 2.29 ms per step of 1,024 agents (+40 %). The
   loaded node gains less because the simulator waits for memory there: what is left of the road rows' time is
   mostly the cache misses of fetching the candidates' midpoints.
-- They run when the CPU has AVX-512 F, BW, DQ, VL and BMI1/2 (`sim_fast_observations_available`); otherwise, and
+- They run when the CPU has AVX-512 F, BW, DQ, VL, BMI1/2 and F16C (`sim_fast_observations_available`); otherwise, and
   for a `SimVecEnv` that asked for it (`sim_vec_env_use_reference_observations`, which switches every fast path;
   trainer: `runtime.reference_observations`; `env_throughput`: `SPC_REFERENCE_OBSERVATIONS`), the reference's
   functions run. `sim_vec_env_fast_paths_active` tells whether all of them run for a `SimVecEnv`.
 - To replace another function of `drive.h`: add an `override_definition` call to `override_drive_header.cmake`,
   define the name in a `fast_*.h` as "fast version when `sim_fast_env_for(env)` gives a context, else
   `<name>_reference`", and extend `tests/env/test_fast_observations.cpp` so that a config reaches every branch of it.
+  A piece that no config reaches from outside (a rare fallback, a sort) gets a test hook in `sim_api.h`
+  (`sim_test_*`) and a case that compares it with the reference's function directly.
   Where the next candidates are: `perf record` on `env_throughput peak` with every hardware thread simulating
   (`perf_event_paranoid` is 2 on the dev PC since 2026-11-24; `tools/profile_sim_loaded.sh` on a cluster node); a
-  single worker's profile is dominated by the map preload and tells nothing.
+  single worker's profile is dominated by the map preload and tells nothing. To compare two versions: saved
+  binaries in alternating runs on the quiet dev PC, and on the cluster `tools/cluster_sim_ab.sbatch` (both
+  binaries in turns inside one allocation; separate jobs on a shared node differ by more than a few percent).
 
 ## Linking
 
@@ -129,8 +216,11 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
   run the fast paths on every machine of this project.
 - `tests/env/test_fast_observations.cpp`: every fast path against the reference's functions, bit for bit over every
   buffer and every step in eleven configs (among them collisions and offroad that do not stop the agents, 0.6 s
-  steps, and maps of the 128-map training set), each first checking that the fast worker runs all fast paths; and
-  the vector partner selection against the reference's loop on tie-heavy lists.
+  steps, and maps of the 128-map training set), each first checking that the fast worker runs all fast paths; and,
+  through test hooks of `sim_api.h`, the pieces no config reaches from outside against the reference's functions:
+  the vector partner selection on tie-heavy lists, the inline `fminf` / `fmaxf`, the height update's order of the
+  nearest points (ties, more than 32 points, NaN) and the road dropout's draws of both kinds (also the rare draw
+  that takes a second output of the generator).
 - Under the asan preset the reference C tests run with `tests/sim/ubsan_reference_suppressions.txt`: one known
   out-of-bounds read in the reference's `roll_goals` (`list_goal_lane[current_goal_idx - 1]` with index -1, rolling
   goals with route source) is suppressed; every other UBSan finding stays fatal.

@@ -1,11 +1,15 @@
-"""tidy_alpasim_run.py flattens an AlpaSim run; render_alpasim_obs_html.py pages its imperfect scenes, pruned or not."""
+"""tidy_alpasim_run.py flattens an AlpaSim run; alpasim_page_data.py reads its pages' scoring timelines.
+
+Adapted (eval/README.md): the reference's gallery tests rendered the pages with render_alpasim_obs_html.py, which
+spc_cosim_pages --alpasim replaced on 2026-11-24 (tests/cosim/test_alpasim_pages.cpp checks its pages against that
+script's); here the data step it now reads (scripts/eval/alpasim_page_data.py) is tested on the same run instead."""
 
 import json
 import sys
 
 import numpy as np
 import pandas as pd
-import render_alpasim_obs_html as render
+import alpasim_page_data as page_data
 import tidy_alpasim_run as tidy
 import yaml
 from replay_fixtures import blank_replay, relative_tree
@@ -75,7 +79,7 @@ def _summary():
 def _metrics_frame():
     rows = []
     for clipgt in SCENES:
-        for name in render.PER_STEP_SERIES:
+        for name in page_data.PER_STEP_SERIES:
             for step, t in enumerate(SERIES_SECONDS):
                 value = 0.0
                 if name == "eval_relevant" and step >= 2:
@@ -140,9 +144,10 @@ def _tidy(run, *args, monkeypatch):
     tidy.main()
 
 
-def _render(run, *args, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["render_alpasim_obs_html", str(run), *args])
-    render.main()
+def _page_data(run, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["alpasim_page_data", str(run)])
+    page_data.main()
+    return json.loads((run / "obs_html" / page_data.PAGE_DATA).read_text())
 
 
 def test_tidy_flattens_a_fresh_run(tmp_path, monkeypatch):
@@ -195,33 +200,17 @@ def test_tidy_keeps_the_wizard_tree_of_an_unaggregated_run(tmp_path, monkeypatch
     assert (run / "details" / "services.log").is_file() and not (run / "details" / "results-summary.json").exists()
 
 
-def test_gallery_pages_the_imperfect_scenes_and_prunes_the_replays(tmp_path, monkeypatch):
+def test_page_data_holds_each_scenes_scoring_timeline_in_the_tables_rows(tmp_path, monkeypatch):
     run = _write_fresh_run(tmp_path)
     _tidy(run, monkeypatch=monkeypatch)
-    _render(run, "--prune", monkeypatch=monkeypatch)
-    assert sorted(path.name for path in (run / "obs_html").iterdir()) == [
-        "index.html",
-        f"s0.00_COL_{FAIL}.html",
-        f"s0.50_PROG_{SLOW}.html",
-    ]
-    page = (run / "obs_html" / f"s0.00_COL_{FAIL}.html").read_text()
-    assert "AlpaSim score 0.00" in page and "page the run rendered" not in page
-    # a pruned run renders again from its pages
-    _render(run, monkeypatch=monkeypatch)
-    assert sorted(path.name for path in (run / "obs_html").iterdir()) == [
-        "index.html",
-        f"s0.00_COL_{FAIL}.html",
-        f"s0.50_PROG_{SLOW}.html",
-    ]
-
-
-def test_gallery_select_failed_and_all(tmp_path, monkeypatch):
-    run = _write_fresh_run(tmp_path)
-    _tidy(run, monkeypatch=monkeypatch)
-    _render(run, "--select", "failed", monkeypatch=monkeypatch)
-    assert sorted(path.name for path in (run / "obs_html").glob("s*.html")) == [f"s0.00_COL_{FAIL}.html"]
-    assert not list((run / "obs_html").glob("clipgt-*.html"))
-    other = _write_fresh_run(tmp_path / "other")
-    _tidy(other, monkeypatch=monkeypatch)
-    _render(other, "--select", "all", monkeypatch=monkeypatch)
-    assert len(list((other / "obs_html").glob("s*.html"))) == 3
+    data = _page_data(run, monkeypatch)
+    assert data["stop_gt_dist_m"] == 4.0
+    assert sorted(data["timelines"]) == sorted(SCENES)
+    failed = data["timelines"][FAIL]  # collisions from row 10 on: scoring stops there, at fault
+    assert failed["length"] == FRAMES and failed["start"] == 2
+    assert failed["stop"] == 10 and failed["stop_reasons"] == ["collision"]
+    assert failed["scored"] == {"collision_at_fault": 10, "collision_any": 10, "collision_front": 10}
+    assert failed["after"] == {"collision_at_fault": 11, "collision_any": 11, "collision_front": 11}  # it collides on
+    for clean in (SLOW, CLEAN):  # nothing stops scoring
+        assert data["timelines"][clean] == {"length": FRAMES, "start": 2, "stop": None, "stop_reasons": [],
+                                            "scored": {}, "after": {}}

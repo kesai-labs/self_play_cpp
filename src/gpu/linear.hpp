@@ -49,6 +49,10 @@ namespace spc::gpu {
 // out[rows][out_width] = in[rows][in_width] @ weight^T + bias   (out is overwritten)
 void linear_forward_bf16(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width, int out_width,
                          const uint16_t *in, uint16_t *out, int rows);
+// The same for an input whose rows lie in_row_stride values apart (in_width columns of a wider row-major buffer: one
+// of the shared network's two heads' hidden values, which lie side by side); in_row_stride >= in_width.
+void linear_forward_bf16_strided(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width,
+                                 int out_width, const uint16_t *in, int in_row_stride, uint16_t *out, int rows);
 void linear_forward_f32(Device &device, const float *weight, const float *bias, int in_width, int out_width,
                         const float *in, float *out, int rows);
 // out = max(in @ weight^T + bias, 0): the same call with the RELU_BIAS epilogue
@@ -56,6 +60,14 @@ void linear_forward_relu_f32(Device &device, const float *weight, const float *b
                              const float *in, float *out, int rows);
 void linear_forward_relu_bf16(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width, int out_width,
                               const uint16_t *in, uint16_t *out, int rows);
+// The same product from a plan that refuses cuBLASLt's algorithms which add partial sums in bf16 (like the plans of
+// the ReLU trunk's backward epilogues above). For shapes PyTorch never asks for, where the unrestricted heuristic
+// picks such an algorithm: the shared network's two heads' first layers as one product (1024 -> 256 + 256) at
+// 12,288 to 49,152 rows on an RTX PRO 6000, which includes the rollout's batches (2026-11-24, job 7772: 81 to 87 %
+// of the outputs exactly rounded and errors of up to 47 times the rounding allowance, where a head's own product
+// 1024 -> 256 is exact at every size).
+void linear_forward_relu_bf16_f32_sums(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width,
+                                       int out_width, const uint16_t *in, uint16_t *out, int rows);
 
 // out = max(in @ weight^T + bias, 0) in float32 for a float32 weight and an input whose values are bf16 values,
 // on the tensor cores: weight_high/middle/low are the weight's three bf16 pieces (spc_split_f32_bf16x3, their sum

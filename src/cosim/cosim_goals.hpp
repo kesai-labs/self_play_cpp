@@ -29,11 +29,12 @@ std::vector<RouteGoal> route_goals_from_target_points(
     const std::function<std::pair<double, double>(double, double)> &to_bin, std::pair<double, double> start_xy_bin,
     double skip_radius);
 
-// route_goals_from_xy: goal points (bin frame) as route goals at z 0, dir = previous goal -> goal, the first one's
-// from origin_xy (the ego; without it zero, and the simulator snaps that goal by distance alone, the wrong branch at
-// junctions). float64 differences, then float32.
+// route_goals_from_xy: goal points (bin frame) as route goals at goals_z (empty: z 0), dir = previous goal -> goal,
+// the first one's from origin_xy (the ego; without it zero, and the simulator snaps that goal by distance alone, the
+// wrong branch at junctions). float64 differences, then float32.
 std::vector<RouteGoal> route_goals_from_xy(const std::vector<std::array<double, 2>> &goals_xy,
-                                           std::optional<std::array<double, 2>> origin_xy);
+                                           std::optional<std::array<double, 2>> origin_xy,
+                                           std::span<const double> goals_z = {});
 
 // RouteGoalWindow: keeps the next num_goals route goals in the shadow env's goal slots of one agent.
 class RouteGoalWindow {

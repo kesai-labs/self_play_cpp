@@ -19,3 +19,7 @@ if(TARGET spc_cosim)
     # nuPlan's planner's server (src/cosim): CPU only, one process per scenario.
     spc_add_executable(spc_nuplan_server SOURCES nuplan_server_main.cpp LIBS spc_cosim spc_comm_single)
 endif()
+# AlpaSim's driver and evaluation client (src/cosim/alpasim_grpc.hpp): only with the toolchain's gRPC.
+if(TARGET spc_alpasim_grpc)
+    spc_add_executable(spc_alpasim SOURCES alpasim_main.cpp LIBS spc_alpasim_grpc spc_comm_single)
+endif()

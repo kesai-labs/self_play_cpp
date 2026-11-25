@@ -11,9 +11,15 @@
 //       eval/scripts/eval/nuplan_page_data.py has read its metric files. <group dir>: run_nuplan_planner.sh's GROUP;
 //       the pages of the scenarios scoring below --max-score (default 1.01), or below 1 in a --metric column, and of
 //       the --tokens scenarios go to <group dir>/obs_html. --prune deletes every replay afterwards.
+//   spc_cosim_pages --alpasim <run dir> [--select imperfect|failed|all] [--prune] [--workers <n>]
+//       an AlpaSim run (src/cosim/alpasim_pages.hpp; scripts/eval/render_alpasim_obs_html.py) once
+//       eval/scripts/eval/alpasim_page_data.py has read its metrics. <run dir>: the tidied output folder of
+//       eval_alpasim.sh (obs_html/, details/); the pages of the selected scenes (default imperfect: a score below 1)
+//       go to <run dir>/obs_html. --prune deletes every replay afterwards.
 //
 // --workers: render threads, default min(16, CPU count). Exit code 0 when every selected page was written, 1 on any
 // error (the message on stderr), 2 on a bad command line.
+#include "cosim/alpasim_pages.hpp"
 #include "cosim/cosim_pages.hpp"
 #include "cosim/nuplan_pages.hpp"
 #include "io/python_text.hpp"
@@ -33,9 +39,10 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: spc_cosim_pages <run dir> [--routes <routes xml>] [--select failures|all] [--workers <n>]\n"
     "       spc_cosim_pages --nuplan <group dir> [--max-score <x>] [--metric <column>]... [--tokens <token>...] "
-    "[--prune] [--workers <n>]";
+    "[--prune] [--workers <n>]\n"
+    "       spc_cosim_pages --alpasim <run dir> [--select imperfect|failed|all] [--prune] [--workers <n>]";
 
-using Options = std::variant<spc::CosimPagesOptions, spc::NuplanPagesOptions>;
+using Options = std::variant<spc::CosimPagesOptions, spc::NuplanPagesOptions, spc::AlpasimPagesOptions>;
 
 int default_workers() { return static_cast<int>(std::min(16u, std::max(1u, std::thread::hardware_concurrency()))); }
 
@@ -111,7 +118,43 @@ std::optional<spc::NuplanPagesOptions> parse_nuplan(int argc, char **argv) {
     return options;
 }
 
+// render_alpasim_obs_html.py's arguments
+std::optional<spc::AlpasimPagesOptions> parse_alpasim(int argc, char **argv) {
+    spc::AlpasimPagesOptions options;
+    options.workers = default_workers();
+    bool have_run_dir = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view argument = argv[i];
+        const bool has_value = i + 1 < argc;
+        if (argument == "--alpasim") {
+            continue;
+        } else if (argument == "--select" && has_value) {
+            const std::string_view mode = argv[++i];
+            if (mode != "imperfect" && mode != "failed" && mode != "all") return std::nullopt;
+            options.select = mode;
+        } else if (argument == "--prune") {
+            options.prune = true;
+        } else if (argument == "--workers" && has_value) {
+            const std::optional<int> workers = parse_workers(argv[++i]);
+            if (!workers) return std::nullopt;
+            options.workers = *workers;
+        } else if (!argument.starts_with("-") && !have_run_dir) {
+            options.run_dir = argument;
+            have_run_dir = true;
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (!have_run_dir) return std::nullopt;
+    return options;
+}
+
 std::optional<Options> parse_arguments(int argc, char **argv) {
+    const bool alpasim = std::any_of(argv + 1, argv + argc, [](const char *argument) { return std::string_view(argument) == "--alpasim"; });
+    if (alpasim) {
+        if (auto options = parse_alpasim(argc, argv)) return Options(std::move(*options));
+        return std::nullopt;
+    }
     const bool nuplan = std::any_of(argv + 1, argv + argc, [](const char *argument) { return std::string_view(argument) == "--nuplan"; });
     if (nuplan) {
         if (auto options = parse_nuplan(argc, argv)) return Options(std::move(*options));
@@ -133,6 +176,8 @@ int main(int argc, char **argv) {
         std::optional<std::string> error;
         if (const auto *carla = std::get_if<spc::CosimPagesOptions>(&*options)) {
             if (auto summary = spc::cosim_render_pages(*carla); !summary) error = summary.error();
+        } else if (const auto *alpasim = std::get_if<spc::AlpasimPagesOptions>(&*options)) {
+            if (auto summary = spc::alpasim_render_pages(*alpasim); !summary) error = summary.error();
         } else if (auto summary = spc::nuplan_render_pages(std::get<spc::NuplanPagesOptions>(*options)); !summary) {
             error = summary.error();
         }

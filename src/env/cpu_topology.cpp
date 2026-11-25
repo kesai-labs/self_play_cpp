@@ -49,7 +49,7 @@ std::vector<CpuCore> read_cpu_cores(std::span<const int> cpus, const std::string
     return cores;
 }
 
-std::vector<int> plan_worker_cpus(std::span<const CpuCore> cores, int worker_count) {
+std::vector<int> plan_worker_cpus(std::span<const CpuCore> cores, int worker_count, WorkerSpread worker_spread) {
     // domains.setdefault(cache_domain, []).append(core_threads), in first-seen order
     std::vector<std::string> domain_keys;
     std::vector<std::vector<const CpuCore *>> domains;
@@ -81,9 +81,44 @@ std::vector<int> plan_worker_cpus(std::span<const CpuCore> cores, int worker_cou
         }
     }
     SPC_CHECK(worker_count == 0 || !hardware_threads.empty(), "no CPU to pin {} workers to", worker_count);
+    // whole passes over the hardware threads; with WorkerSpread::reference the rest is the start of one more pass
+    const size_t thread_count = hardware_threads.size();
+    const size_t all_workers = static_cast<size_t>(std::max(worker_count, 0));
+    const size_t pass_workers = worker_spread == WorkerSpread::even && all_workers > thread_count
+                                    ? all_workers / thread_count * thread_count
+                                    : all_workers;
     std::vector<int> worker_cpus;
-    for (int worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-        worker_cpus.push_back(hardware_threads[static_cast<size_t>(worker_idx) % hardware_threads.size()]);
+    for (size_t worker_idx = 0; worker_idx < pass_workers; ++worker_idx) {
+        worker_cpus.push_back(hardware_threads[worker_idx % thread_count]);
+    }
+    if (pass_workers == all_workers) return worker_cpus;
+
+    // WorkerSpread::even: every domain has the same number of workers per hardware thread after the whole passes, so
+    // the domain with the fewest after one more worker is the one with the smallest (surplus + 1) / threads
+    std::vector<std::vector<int>> domain_threads(domains.size());  // per domain, in hardware_threads' order
+    for (int cpu : hardware_threads) {
+        for (size_t domain_idx = 0; domain_idx < domains.size(); ++domain_idx) {
+            const bool in_domain = std::any_of(domains[domain_idx].begin(), domains[domain_idx].end(), [cpu](const CpuCore *core) {
+                return std::find(core->cpus.begin(), core->cpus.end(), cpu) != core->cpus.end();
+            });
+            if (in_domain) {
+                domain_threads[domain_idx].push_back(cpu);
+                break;
+            }
+        }
+    }
+    std::vector<size_t> surplus(domains.size(), 0);
+    for (size_t worker_idx = pass_workers; worker_idx < all_workers; ++worker_idx) {
+        size_t lightest = 0;
+        for (size_t domain_idx = 1; domain_idx < domains.size(); ++domain_idx) {
+            // (surplus + 1) / threads of the two domains, compared without the divisions
+            if ((surplus[domain_idx] + 1) * domain_threads[lightest].size()
+                < (surplus[lightest] + 1) * domain_threads[domain_idx].size()) {
+                lightest = domain_idx;
+            }
+        }
+        worker_cpus.push_back(domain_threads[lightest][surplus[lightest] % domain_threads[lightest].size()]);
+        ++surplus[lightest];
     }
     return worker_cpus;
 }
@@ -153,7 +188,7 @@ std::vector<CacheDomainShare> dedicated_map_shares(std::span<const CacheDomainSh
 }
 
 WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count, DriverCore driver_core,
-                                      WorkerAffinity worker_affinity) {
+                                      WorkerAffinity worker_affinity, WorkerSpread worker_spread) {
     WorkerPinningPlan plan;
     if (driver_core == DriverCore::reserved && cores.size() > 1) {
         // a driver thread that shares a core with a worker slows that worker's whole buffer
@@ -161,7 +196,7 @@ WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_cou
         std::sort(plan.driver_cpus.begin(), plan.driver_cpus.end());
         cores.pop_back();
     }
-    plan.worker_cpus = plan_worker_cpus(cores, worker_count);
+    plan.worker_cpus = plan_worker_cpus(cores, worker_count, worker_spread);
     std::vector<std::string> worker_domains;
     for (int cpu : plan.worker_cpus) {
         for (const CpuCore &core : cores) {
@@ -191,6 +226,39 @@ WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_cou
         }
     }
     return plan;
+}
+
+std::string describe_worker_plan(const WorkerPinningPlan &plan) {
+    // the workers of a cache domain have the same share, and the shares' starts ascend in the domains' first-seen order
+    std::vector<double> domain_starts;
+    std::vector<int> domain_workers;
+    std::vector<std::vector<int>> domain_cpus;  // distinct, in the order of the plan
+    for (size_t worker_idx = 0; worker_idx < plan.worker_cpus.size(); ++worker_idx) {
+        const double start = plan.worker_shares[worker_idx].start;
+        const size_t domain_idx =
+            static_cast<size_t>(std::lower_bound(domain_starts.begin(), domain_starts.end(), start) - domain_starts.begin());
+        if (domain_idx == domain_starts.size() || domain_starts[domain_idx] != start) {
+            domain_starts.insert(domain_starts.begin() + static_cast<std::ptrdiff_t>(domain_idx), start);
+            domain_workers.insert(domain_workers.begin() + static_cast<std::ptrdiff_t>(domain_idx), 0);
+            domain_cpus.insert(domain_cpus.begin() + static_cast<std::ptrdiff_t>(domain_idx), std::vector<int>{});
+        }
+        ++domain_workers[domain_idx];
+        std::vector<int> &cpus = domain_cpus[domain_idx];
+        if (std::find(cpus.begin(), cpus.end(), plan.worker_cpus[worker_idx]) == cpus.end()) {
+            cpus.push_back(plan.worker_cpus[worker_idx]);
+        }
+    }
+    size_t thread_count = 0;
+    double most_per_thread = 0.0;
+    std::string per_domain;
+    for (size_t domain_idx = 0; domain_idx < domain_starts.size(); ++domain_idx) {
+        thread_count += domain_cpus[domain_idx].size();
+        most_per_thread = std::max(most_per_thread,
+                                   static_cast<double>(domain_workers[domain_idx]) / static_cast<double>(domain_cpus[domain_idx].size()));
+        per_domain += std::format("{}{} / {}", domain_idx == 0 ? "" : ", ", domain_workers[domain_idx], domain_cpus[domain_idx].size());
+    }
+    return std::format("{} workers on {} hardware threads; workers / threads per cache domain: {} (at most {:.2f} workers "
+                       "per thread)", plan.worker_cpus.size(), thread_count, per_domain, most_per_thread);
 }
 
 std::vector<int> parse_cpulist(std::string_view cpulist) {

@@ -31,10 +31,6 @@ override_definition(
     "\nstatic void compute_observations(Drive *env) {"
     "static void compute_observations(Drive *env);"
     "static void compute_observations_reference(Drive *env) {")
-override_definition(
-    "\nstatic int write_road_obs_kind(\n"
-    "static int write_road_obs_kind(Drive *env, Agent *ego, NeighborCursor *neighbor_cursor, float *dest, int slot_count, int kept_slot_count, int goal_graph_idx, float ego_dist_to_goal_m);"
-    "static int write_road_obs_kind_reference(\n")
 # sim/fast_step.h
 override_definition(
     "\nstatic void update_agent_z(Drive *env, Agent *agent) {"

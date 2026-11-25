@@ -159,13 +159,25 @@ int sim_vec_env_agent_count(const SimVecEnv *vec, int env_idx);
 void sim_vec_env_reseed(SimVecEnv *vec, const uint64_t *seeds);
 void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx);
 void sim_vec_env_step_one(SimVecEnv *vec, int env_idx);
+/* Float16 transport without a float32 pass over the scratch (after sim_vec_env_share_observations): from the next
+ * reset or step on, every reset and step leaves its sub-environment's observation rows in rows as IEEE half
+ * (VCVTPS2PH, round to nearest even), sub-environment i from row agent_offsets[i] on, [row][layout.row_float_count]:
+ * the values a conversion of its float32 rows gives. The fast observation code (sim/fast_observations.h) builds one
+ * agent's row at a time in a buffer of its own and converts it from the core's first-level cache with non-temporal
+ * stores, so no float32 row reaches the scratch, which until 2026-11-24 took up to half of the core's second-level
+ * cache per sub-environment and pushed the map data out of it; a sub-environment that runs the reference's functions
+ * has its scratch rows converted after the call. Either way the scratch's contents are unspecified afterwards. rows
+ * should be 16-byte aligned (any address works; aligned rows of a multiple of 8 values are written without being
+ * read). Rows of a sub-environment beyond its active agents are never written. Needs AVX-512; returns 0, or -1 with a
+ * message. */
+int sim_vec_env_publish_float16(SimVecEnv *vec, uint16_t *rows, char *error, size_t error_capacity);
 
 /* ---- Fast paths (not in the reference)
  *
  * sim/fast_observations.h replaces the scans of the reference's partner and road observation code by exact
  * AVX-512 versions, and sim/fast_step.h replaces c_step, collision_check, update_agent_z and find_lane_and_offroad by
  * versions that read compact copies of the same data (sim/fast_map.h): the same values bit for bit. They run on every
- * CPU with AVX-512 F, BW, DQ, VL and BMI1/2; other CPUs run the reference's functions. */
+ * CPU with AVX-512 F, BW, DQ, VL, BMI1/2 and F16C; other CPUs run the reference's functions. */
 /* 1 when this CPU runs the AVX-512 versions. */
 int sim_fast_observations_available(void);
 /* enabled != 0: this SimVecEnv runs the reference's functions in place of every fast path from its next reset or
@@ -184,6 +196,25 @@ int sim_vec_env_fast_paths_active(const SimVecEnv *vec);
  * -0 in dist_sq, and arrays of at least count + 16 entries (version 1 writes infinity behind the list). Returns 1
  * for versions 0 and 1. */
 int sim_test_select_nearest_partners(float *dist_sq, float *dz, int *index, int count, int to_write, int version);
+/* Test hooks: the inline fminf and fmaxf that the simulator unit uses in place of libm's (sim/inline_math.h); they
+ * must return libm's bits for every pair of operands. */
+float sim_test_fminf(float x, float y);
+float sim_test_fmaxf(float x, float y);
+/* Test hook: the end of the height update (drive.h update_agent_z from its qsort on) for `count` >= 1 neighbour
+ * points with the distances dist and the heights z, in list order: the mean of the heights of the nearest ones in
+ * the order of their distances. reference 0: sim/fast_step.h sim_average_nearest_z (places from vector compares for
+ * up to 32 points without a NaN distance); reference 1: the reference's qsort and sum. Both arrays must be readable
+ * for count entries. */
+float sim_test_average_nearest_z(int reference, const float *dist, const float *z, int count);
+/* Test hook: the road dropout's choice of rows for the lanes and the boundaries of one ego, on arrays that the call
+ * first sets to 0 .. found - 1, with a generator seeded by `seed` (drive/rng.h rng_seed). reference 0: the fast
+ * observations' sim_subsample_two_road_kinds (sim/fast_observations.h); reference 1: the reference's
+ * subsample_road_observation_rows for the lanes and then for the boundaries. kept is what the reference passes: the
+ * rows that stay, at most found. state_after gets the generator's state after the draws. Returns how often the fast
+ * version had to make its draws one by one (0 for the reference, and without AVX-512, where the reference runs for
+ * both). */
+int sim_test_subsample_road_rows(int reference, uint64_t seed, int *lane_order, int lanes_found, int lanes_kept,
+                                 int *edge_order, int edges_found, int edges_kept, uint64_t state_after[4]);
 
 /* Log keys of my_log, in its insertion order; the eval-only keys come last and are present only when
  * compute_eval_metrics is set. */
@@ -401,6 +432,8 @@ typedef struct SimCosimConstants {
     double agent_stopped_speed_threshold; /* AGENT_STOPPED_SPEED_THRESHOLD (m/s) */
     double accel_long_max;                /* ACCEL_LONG_MAX = ACCEL_LONG_LIMIT[1]: the positive acceleration cap at C_acc 1 */
     double max_backward_speed;            /* MAX_BACKWARD_SPEED (m/s, negative): the reversing speed floor */
+    double accel_lat_norm;                /* ACCEL_LAT_LIMIT[1]: obs[5] * it = the lateral acceleration (m/s^2); the
+                                           * binding does not export it (alpasim-training's ACCEL_LAT_NORM = 4.0) */
 } SimCosimConstants;
 void sim_cosim_constants(SimCosimConstants *constants);
 

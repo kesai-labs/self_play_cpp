@@ -67,4 +67,24 @@ struct CosimNuplanSettings {
 std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerConfig &run,
                                                                  const CosimNuplanSettings &settings);
 
+// alpasim-training's AlpaSim teacher (packages/distill/src/alpagym_distill/teacher/shadow_scene.py ShadowScene): the
+// replay env of one NuRec scene bin, the logged ego as its one policy agent and every logged agent a slot the teacher
+// overwrites each tick. The run's settings < CLEAN_EVAL_OVERRIDES < COSIM_EVAL_OVERRIDES < the teacher's keys (one
+// map, replay with only the ego controlled, gt_map or route goals, the run's trained top speed as max_speed_mps, the
+// force-GT handover as init_step, AlpaSim's control step as dt, no resampling, every infraction ignored, the partner
+// split). CosimEnvSetup.agent_slots stays 0: the slots are the bin's agents.
+struct CosimAlpasimSettings {
+    std::string scene_bin;                 // map_dir: the scene's bin (num_maps 1)
+    bool route_goals = false;              // goal_mode "route"; false: "gt" (gt_map goals; gt_time:<s> too)
+    std::optional<double> goal_radius;     // the teacher's goal_radius; nullopt: the mode's 6.0
+    int init_step = 0;                     // AlpaSim's force_gt_duration_us / control_timestep_us
+    int scenario_length = 20000;           // never truncate: sessions end from AlpaSim's side
+    double dt = 0.1;                       // ShadowScene's control_dt
+    double partner_split_length_m = 0.0;   // obs_partner_split_length_m when > 0
+};
+// shadow_scene.py teacher_max_speed_mps: base_max_speed_mps * conditioning_speed_scale of the run's env settings.
+double cosim_alpasim_max_speed_mps(const TrainerConfig &run);
+std::expected<CosimEnvSetup, std::string> cosim_alpasim_env_setup(const TrainerConfig &run,
+                                                                  const CosimAlpasimSettings &settings);
+
 }  // namespace spc

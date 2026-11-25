@@ -9,13 +9,23 @@
 // lists that fill them, road dropout on and off, the neighbour cache on and off, partners split into pieces, more
 // partners in range than slots, blind agents, resampling onto other maps, collisions and offroad driving that do not
 // stop the agents, steps long enough to leave the lane query window, and maps of the 128-map training set.
+//
+// Pieces that no config reaches from outside are compared with the reference's function directly, through test hooks
+// of sim_api.h: the inline fminf/fmaxf, the partner selection's orders of equal distances, the height update's sort
+// (ties, more points than its vector form takes, NaN) and the road dropout's draws (the rare draw that needs a
+// second output of the generator).
 #include "env/drive_worker.hpp"
 #include "tests/harness/test_harness.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <print>
 #include <random>
+#include <vector>
 
 namespace {
 
@@ -200,6 +210,118 @@ TEST_CASE(this_machine_runs_the_avx512_versions) {
     // Every machine of this project has AVX-512. Without it both workers of the cases below run the reference's
     // functions and the comparisons prove nothing, so say so loudly.
     CHECK_EQ(sim_fast_observations_available(), 1);
+}
+
+TEST_CASE(the_inline_fminf_and_fmaxf_return_libms_bits) {
+    // sim/inline_math.h replaces every fminf and fmaxf of the reference's sources; libm's functions are called here
+    // through volatile pointers, so the compiler cannot substitute anything for them.
+    float (*volatile libm_fminf)(float, float) = &::fminf;
+    float (*volatile libm_fmaxf)(float, float) = &::fmaxf;
+    const float infinity = std::numeric_limits<float>::infinity();
+    const float quiet_nan = std::numeric_limits<float>::quiet_NaN();
+    const float signaling_nan = std::numeric_limits<float>::signaling_NaN();
+    std::vector<float> values = {0.0f, -0.0f, 1.0f, -1.0f, 1.5f, -1.5f, 448.0f, 1e-45f, -1e-45f, 1.17549435e-38f,
+                                 3.4028235e38f, -3.4028235e38f, infinity, -infinity, quiet_nan, -quiet_nan,
+                                 signaling_nan, std::nextafter(1.0f, 2.0f), std::nextafter(1.0f, 0.0f)};
+    std::mt19937 generator(5);
+    for (int i = 0; i < 2000; ++i) {
+        // random bit patterns: every exponent, both signs, subnormals, NaN payloads
+        values.push_back(std::bit_cast<float>(static_cast<uint32_t>(generator())));
+    }
+    auto bits = [](float value) { return std::bit_cast<uint32_t>(value); };
+    int64_t differing = 0, compared = 0;
+    for (float x : values) {
+        for (float y : values) {
+            differing += bits(sim_test_fminf(x, y)) != bits(libm_fminf(x, y));
+            differing += bits(sim_test_fmaxf(x, y)) != bits(libm_fmaxf(x, y));
+            compared += 2;
+        }
+    }
+    std::println("inline fminf/fmaxf: {} results compared with libm's, {} differ", compared, differing);
+    CHECK_EQ(differing, 0);
+    // the cases a min/max instruction alone would get wrong or leave open
+    CHECK_EQ(bits(sim_test_fminf(-0.0f, 0.0f)), bits(libm_fminf(-0.0f, 0.0f)));
+    CHECK_EQ(bits(sim_test_fminf(0.0f, -0.0f)), bits(libm_fminf(0.0f, -0.0f)));
+    CHECK_EQ(sim_test_fminf(quiet_nan, 2.0f), 2.0f);
+    CHECK_EQ(sim_test_fmaxf(2.0f, quiet_nan), 2.0f);
+}
+
+TEST_CASE(the_height_updates_mean_of_the_nearest_points_is_the_references) {
+    // sim_average_nearest_z (each point's place among the distances from vector compares, the heights summed in
+    // that order) against the reference's qsort and sum, bit for bit. The heights span 40 binades, so a sum in any
+    // other order than the sort's has other bits. Lists of every length around the vector form's limit of 32 and
+    // the mean's limit of 30 points, distances drawn from a few values (ties: the order of equal distances is the
+    // list's, which only a stable sort keeps), from all floats, with infinities, and with a NaN (both then sort
+    // with qsort).
+    std::mt19937 generator(11);
+    auto bits = [](float value) { return std::bit_cast<uint32_t>(value); };
+    const float infinity = std::numeric_limits<float>::infinity();
+    int64_t compared = 0, differing = 0, with_ties = 0;
+    for (int round = 0; round < 40000; ++round) {
+        const int count = round < 2000 ? 1 + round % 100 : 1 + static_cast<int>(generator() % 40);
+        const int kind = round % 5;  // 0, 1: few distinct distances; 2: random; 3: with infinities; 4: with a NaN
+        std::vector<float> dist(count), z(count);
+        for (int i = 0; i < count; ++i) {
+            const uint32_t draw = generator();
+            if (kind <= 1) {
+                dist[i] = 0.25f * static_cast<float>(draw % (kind == 0 ? 4 : 12));
+            } else {
+                dist[i] = std::ldexp(static_cast<float>(draw % 4096), static_cast<int>(generator() % 12) - 6);
+                if (kind == 3 && draw % 5 == 0) dist[i] = infinity;
+                if (kind == 4 && draw % 7 == 0) dist[i] = std::numeric_limits<float>::quiet_NaN();
+            }
+            const float mantissa = 1.0f + static_cast<float>(generator() % 1024) / 1024.0f;
+            z[i] = std::ldexp((generator() & 1u) ? mantissa : -mantissa, static_cast<int>(generator() % 40) - 20);
+        }
+        std::vector<float> sorted_dist = dist;
+        std::sort(sorted_dist.begin(), sorted_dist.end());
+        with_ties += kind <= 3 && std::adjacent_find(sorted_dist.begin(), sorted_dist.end()) != sorted_dist.end();
+        const float fast = sim_test_average_nearest_z(0, dist.data(), z.data(), count);
+        const float reference = sim_test_average_nearest_z(1, dist.data(), z.data(), count);
+        differing += bits(fast) != bits(reference);
+        ++compared;
+    }
+    std::println("height update: {} means compared with the reference's, {} differ ({} lists with equal distances)",
+                 compared, differing, with_ties);
+    CHECK_EQ(differing, 0);
+    CHECK(with_ties > 1000);
+}
+
+TEST_CASE(the_road_dropout_of_both_kinds_makes_the_references_choice) {
+    // sim_subsample_two_road_kinds (the generator's outputs first, the draws 8 at a time, the two kinds' swaps taking
+    // turns) against two calls of the reference's subsample_road_observation_rows: the same arrays and the same
+    // generator state afterwards. The shapes: the trainer's counts (70 and 50 found, 35 and 30 kept) and fewer
+    // found, a kind that draws nothing (nothing to drop, or nothing kept), tiny lists, more draws than a vector
+    // holds, and lists so long that the low word of a draw's product falls below its range now and then: the draws
+    // are then made one by one, which must happen in this test.
+    struct Shape {
+        int lanes_found, lanes_kept, edges_found, edges_kept;
+    };
+    int64_t compared = 0, redrawn = 0;
+    for (Shape shape : {Shape{70, 35, 50, 30}, Shape{67, 35, 49, 30}, Shape{36, 35, 31, 30}, Shape{35, 35, 50, 30},
+                        Shape{70, 35, 30, 30}, Shape{12, 12, 7, 7}, Shape{70, 0, 50, 30}, Shape{70, 35, 0, 0},
+                        Shape{2, 1, 3, 1}, Shape{3, 2, 2, 1}, Shape{200, 150, 190, 9}, Shape{9, 8, 300, 299},
+                        Shape{3000000, 61, 2500000, 64}, Shape{4000000, 1, 5, 4}}) {
+        const int seed_count = shape.lanes_found > 100000 ? 150 : 400;
+        std::vector<int> fast_lanes(shape.lanes_found + 1), fast_edges(shape.edges_found + 1);
+        std::vector<int> reference_lanes(shape.lanes_found + 1), reference_edges(shape.edges_found + 1);
+        for (int seed = 0; seed < seed_count; ++seed) {
+            uint64_t fast_state[4], reference_state[4];
+            redrawn += sim_test_subsample_road_rows(0, 1000 + seed, fast_lanes.data(), shape.lanes_found,
+                                                    shape.lanes_kept, fast_edges.data(), shape.edges_found,
+                                                    shape.edges_kept, fast_state);
+            REQUIRE(sim_test_subsample_road_rows(1, 1000 + seed, reference_lanes.data(), shape.lanes_found,
+                                                 shape.lanes_kept, reference_edges.data(), shape.edges_found,
+                                                 shape.edges_kept, reference_state) == 0);
+            REQUIRE(fast_lanes == reference_lanes);
+            REQUIRE(fast_edges == reference_edges);
+            REQUIRE(std::memcmp(fast_state, reference_state, sizeof fast_state) == 0);
+            ++compared;
+        }
+    }
+    std::println("road dropout of both kinds: {} choices equal the reference's, {} of them with the draws made one "
+                 "by one", compared, redrawn);
+    CHECK(redrawn > 0);
 }
 
 TEST_CASE(the_vector_partner_selection_leaves_the_arrays_of_the_references_loop) {

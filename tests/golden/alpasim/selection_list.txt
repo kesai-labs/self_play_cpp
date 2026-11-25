@@ -1,0 +1,7 @@
+# held-out scenes
+
+  clipgt-8a365ac2-e5d5-4fd6-903d-497b2225151c  
+ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4
+clipgt-not-a-converted-scene
+clipgt-32be03e4-a072-4da5-b597-114cffa52af8
+#clipgt-7a824ffa-5404-478b-8f20-667d342cbc69

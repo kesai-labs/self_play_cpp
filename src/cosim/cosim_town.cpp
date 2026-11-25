@@ -68,7 +68,7 @@ constexpr int kAgentFloatColumns = 9;  // AGENT_FLOAT_COLUMNS: x, y, z, h, vx, v
 
 }  // namespace
 
-std::expected<TownMap, std::string> town_map_read(const std::string &path) {
+std::expected<TownMap, std::string> town_map_read(const std::string &path, bool with_agents) {
     std::ifstream file(path, std::ios::binary);
     if (!file) return std::unexpected(std::format("{}: cannot open the map file", path));
     const std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -80,16 +80,30 @@ std::expected<TownMap, std::string> town_map_read(const std::string &path) {
     if (agent_count < 0 || road_count < 0 || traffic_count < 0) {
         return std::unexpected(std::format("{}: negative record counts in the header", path));
     }
+    TownMap map;
+    if (with_agents) map.agents.resize(static_cast<size_t>(agent_count));
     for (int32_t i = 0; i < agent_count && reader.error.empty(); ++i) {
         const int32_t agent_id = reader.i32();
-        reader.i32();  // type
+        const int32_t type = reader.i32();
         if (agent_id != i) return std::unexpected(std::format("{}: agent id {} != idx {}", path, agent_id, i));
         const int32_t steps = reader.i32();
-        reader.skip(static_cast<int64_t>(steps) * (kAgentFloatColumns + 1) * 4);  // the float columns and valid
-        reader.skip(static_cast<int64_t>(reader.i32()) * 4);                     // route
+        if (!with_agents) {
+            reader.skip(static_cast<int64_t>(steps) * (kAgentFloatColumns + 1) * 4);  // the float columns and valid
+            reader.skip(static_cast<int64_t>(reader.i32()) * 4);                     // route
+            reader.skip(4 + 3 * 4 + 4);  // route_gt_len, goal, mark_as_expert
+            continue;
+        }
+        TownAgent &agent = map.agents[static_cast<size_t>(i)];
+        agent.type = type;
+        for (std::vector<float> *column : {&agent.x, &agent.y, &agent.z, &agent.h, &agent.vx, &agent.vy, &agent.len,
+                                           &agent.wid, &agent.hgt}) {
+            *column = reader.f32_array(steps);
+        }
+        agent.valid.resize(agent.x.size());
+        reader.take(agent.valid.data(), agent.valid.size() * sizeof(int));
+        agent.route = reader.i32_list();
         reader.skip(4 + 3 * 4 + 4);  // route_gt_len, goal, mark_as_expert
     }
-    TownMap map;
     map.roads.resize(static_cast<size_t>(road_count));
     for (int32_t i = 0; i < road_count && reader.error.empty(); ++i) {
         TownRoad &road = map.roads[static_cast<size_t>(i)];

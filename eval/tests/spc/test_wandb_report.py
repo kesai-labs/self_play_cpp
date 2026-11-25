@@ -154,7 +154,7 @@ def add_result(site, folder, result_file, run_info=None):
 
 
 def add_all_results(site):
-    """What five evaluation jobs leave behind, with the folder of a nuPlan job that was cut off (no overview.csv)."""
+    """What six evaluation jobs leave behind, with the folder of a nuPlan job that was cut off (no overview.csv)."""
     (site["run_dir"] / "eval" / "nuplan_val14_20261122_001900_6824" / "simulation").mkdir(parents=True)
     return {
         "nuplan_reactive": add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv"),
@@ -162,6 +162,7 @@ def add_all_results(site):
         "longest6_v2": add_result(site, "carla_longest6_v2_20261122_005726_6826", "results.csv", "seeds 0 1 2\nrepetitions 1\n"),
         "longest6_v1": add_result(site, "carla_longest6_v1_20261122_012205_6827", "aggregate/results.csv", "seeds 0 1 2\nrepetitions 1\n"),
         "selfplay": add_result(site, "selfplay_cpp_run/20261122_021500", "evaluation_summary.json"),
+        "alpasim": add_result(site, "alpasim_20261122_030000_6829", "results.txt", "checkpoint x\nscenes 405\nn_scenes 0\n"),
     }  # fmt: skip
 
 
@@ -216,6 +217,7 @@ def test_every_finished_evaluation_is_reported_once(site):
         f"{report} longest6_v2 {results['longest6_v2']} --run-dir {run_dir} {project} --expected-episode-count 108 | {environment}",
         f"{report} longest6_v1 {results['longest6_v1']} --run-dir {run_dir} {project} --expected-episode-count 108 | {environment}",
         f"{report} selfplay {results['selfplay']} --run-dir {run_dir} {project} | {environment}",
+        f"{report} alpasim {results['alpasim']} --run-dir {run_dir} {project} --expected-episode-count 405 | {environment}",
     ]  # fmt: skip
     # (no Python ran: its stand-in would have left a line)
     for result_file in results.values():
@@ -229,9 +231,9 @@ def test_every_finished_evaluation_is_reported_once(site):
     site["record"].unlink()
     again = run_report(site)
     assert again.returncode == 0 and calls(site) == []
-    assert again.stdout.count("already reported") == 5
+    assert again.stdout.count("already reported") == 6
     forced = run_report(site, FORCE=1)
-    assert forced.returncode == 0 and len(calls(site)) == 5
+    assert forced.returncode == 0 and len(calls(site)) == 6
 
 
 def test_the_checkout_is_the_scripts_own_whatever_job_calls_it(site):
@@ -342,7 +344,7 @@ def test_only_the_named_evaluations_are_reported(site):
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(calls(site)) == 1 and f" longest6_v2 {results['longest6_v2']} " in calls(site)[0]
     assert (results["longest6_v2"].parent / ".reported_to_wandb").exists()
-    for other in ("nuplan_reactive", "nuplan_nonreactive", "longest6_v1", "selfplay"):
+    for other in ("nuplan_reactive", "nuplan_nonreactive", "longest6_v1", "selfplay", "alpasim"):
         assert not (results[other].parent / ".reported_to_wandb").exists()
         assert f"{other}:" not in result.stdout  # not even looked for
     # several can be named; a later call without names reports what is left
@@ -351,7 +353,7 @@ def test_only_the_named_evaluations_are_reported(site):
     assert [line.split()[2] for line in calls(site)] == ["nuplan_reactive", "selfplay"]
     site["record"].unlink()
     assert run_report(site).returncode == 0
-    assert [line.split()[2] for line in calls(site)] == ["nuplan_nonreactive", "longest6_v1"]
+    assert [line.split()[2] for line in calls(site)] == ["nuplan_nonreactive", "longest6_v1", "alpasim"]
 
 
 def test_an_evaluation_the_script_does_not_know_is_refused(site):
@@ -512,3 +514,14 @@ def test_a_named_program_that_is_no_program_is_an_error(site):
     assert result.returncode == 1 and "is not a program" in result.stderr
     assert calls(site) == []
     assert not any((result_file.parent / ".reported_to_wandb").exists() for result_file in results.values())
+
+
+def test_an_alpasim_subset_or_an_ablation_is_not_reported(site):
+    """The reference reported only a complete AlpaSim evaluation with its default settings: a run of N_SCENES scenes
+    (n_scenes in run_info.txt) is left out, a tagged ablation (alpasim_r6_...) is not the evaluation's result."""
+    subset = add_result(site, "alpasim_20261122_030000_6829", "results.txt", "scenes 2\nn_scenes 2\n")
+    add_result(site, "alpasim_r6_20261123_030000_6830", "results.txt", "scenes 405\nn_scenes 0\n")
+    result = run_report(site, arguments=["alpasim"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls(site) == []
+    assert f"alpasim: {subset} is a subset of the scenes" in result.stdout

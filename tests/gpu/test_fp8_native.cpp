@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <print>
 #include <random>
 
 namespace {
@@ -472,6 +473,101 @@ TEST_CASE(products_that_write_codes_give_the_casts_codes_for_any_prediction) {
 // The weight and bias gradients of a dense layer from FP8 operands, at the trainer's layouts ([rows][width] row by
 // row, weight [out][in]), for both gradient formats, with rows that do not fill the last stage, several splits and
 // one split, against the exact sums and against the emulated product.
+TEST_CASE(gradient_products_with_scale_slack_keep_a_scale_that_is_large_enough) {
+    // extensions.fp8_scaling: tensor_sticky (gpu_api.h, spc_fp8_linear_backward_input_masked_codes_slack). For every
+    // prediction the shift that comes back is the prediction when it lies 0 to slack binades above the tensor's own
+    // shift, else the tensor's shift plus slack / 2, and the codes are the cast's codes of the bf16 product at that
+    // shift (the cast is given a largest magnitude that asks for exactly that shift).
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    const int rows = 100, in_width = 384, out_width = 256;
+    const size_t grad_count = (size_t) rows * in_width;
+    std::vector<uint8_t> input_mask((size_t) spc_relu_mask_bytes(rows, in_width));
+    std::mt19937 rng(41);
+    for (uint8_t &byte : input_mask) byte = (uint8_t) rng();
+    uint8_t *input_mask_device = gpu::device_alloc<uint8_t>(device, input_mask.size(), "input_mask");
+    gpu::device_upload(device, input_mask_device, input_mask);
+    uint16_t *grad_in = gpu::device_alloc<uint16_t>(device, grad_count, "grad_in");
+    uint16_t *scratch = gpu::device_alloc<uint16_t>(device, grad_count, "scratch");
+    uint8_t *expected_codes_device = gpu::device_alloc<uint8_t>(device, grad_count, "expected_codes");
+    uint8_t *codes = gpu::device_alloc<uint8_t>(device, grad_count, "codes");
+    uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "amax");
+    uint32_t *asked_amax = gpu::device_alloc<uint32_t>(device, 1, "asked_amax");
+    int32_t *shift = gpu::device_alloc<int32_t>(device, 2, "shift");
+    int32_t *cast_shift = gpu::device_alloc<int32_t>(device, 1, "cast_shift");
+    int kept = 0, recentred = 0;
+    for (int format : {SPC_FP8_E5M2, SPC_FP8_E4M3}) {
+        // the FP8 product (the trunk's inner gradients) and the sum of two bf16 products (the heads' gradient of the
+        // trunk's output), each with its bf16 reference
+        Fp8Tensor weight = make_fp8_tensor(device, random_bf16((size_t) out_width * in_width, -5, 3, 42), SPC_FP8_E4M3, "weight");
+        Fp8Tensor grad = make_fp8_tensor(device, random_bf16((size_t) rows * out_width, -12, 6, 43), format, "grad");
+        uint8_t *weight_transposed = gpu::device_alloc<uint8_t>(device, (size_t) out_width * in_width, "weight_t");
+        SPC_CUDA(spc_fp8_transpose_codes(device.stream, weight.codes, out_width, in_width, weight_transposed));
+        uint16_t *grad_a = gpu::device_alloc<uint16_t>(device, (size_t) rows * 64, "grad_a");
+        uint16_t *grad_b = gpu::device_alloc<uint16_t>(device, (size_t) rows * 96, "grad_b");
+        uint16_t *weight_a = gpu::device_alloc<uint16_t>(device, (size_t) in_width * 64, "weight_a");
+        uint16_t *weight_b = gpu::device_alloc<uint16_t>(device, (size_t) in_width * 96, "weight_b");
+        gpu::device_upload(device, grad_a, random_bf16((size_t) rows * 64, -9, 5, 44));
+        gpu::device_upload(device, grad_b, random_bf16((size_t) rows * 96, -10, 5, 45));
+        gpu::device_upload(device, weight_a, random_bf16((size_t) in_width * 64, -4, 3, 46));
+        gpu::device_upload(device, weight_b, random_bf16((size_t) in_width * 96, -4, 3, 47));
+        for (bool sum : {false, true}) {
+            auto product = [&](uint16_t *bf16_out, uint8_t *codes_out, int32_t *codes_shift, int slack) {
+                if (!sum) {
+                    if (codes_out == nullptr) {
+                        return spc_fp8_linear_backward_input_masked(device.stream, grad.codes, grad.shift, format,
+                                                                    weight_transposed, weight.shift, input_mask_device,
+                                                                    in_width, out_width, rows, bf16_out, amax);
+                    }
+                    return spc_fp8_linear_backward_input_masked_codes_slack(
+                        device.stream, grad.codes, grad.shift, format, weight_transposed, weight.shift, input_mask_device,
+                        in_width, out_width, rows, format, codes_out, codes_shift, amax, slack);
+                }
+                return spc_bf16_linear_backward_input_masked_sum_strided_slack(
+                    device.stream, grad_a, weight_a, 64, grad_b, weight_b, 96, 0, input_mask_device, in_width, rows,
+                    scratch, bf16_out, codes_out == nullptr ? 0 : format, codes_out, codes_shift,
+                    amax, slack);
+            };
+            gpu::device_upload(device, amax, std::vector<uint32_t>{0u});
+            SPC_CUDA(product(grad_in, nullptr, nullptr, 0));
+            const uint32_t true_amax = download(device, amax, 1)[0];
+            SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, grad_in, (int64_t) grad_count, format, amax,
+                                                 expected_codes_device, cast_shift));
+            const int own_shift = download(device, cast_shift, 1)[0];
+            for (int slack : {0, 2, 4}) {
+                for (int offset : {-40, -3, -1, 0, 1, 2, 3, 4, 5, 40}) {
+                    const int predicted = own_shift + offset;
+                    const bool keeps = offset >= 0 && offset <= slack;
+                    const int asked_shift = keeps ? predicted : own_shift + slack / 2;
+                    // the cast at the asked shift: the largest magnitude 1.75 * 2^(top + shift) is the largest value of
+                    // the format at that shift, so the cast's rule gives exactly that shift
+                    const int top = format == SPC_FP8_E4M3 ? 8 : 15;
+                    gpu::device_upload(device, asked_amax,
+                                       std::vector<uint32_t>{(uint32_t) (top + asked_shift + 127) << 7 | 0x60u});
+                    SPC_CUDA(spc_fp8_cast_bf16_with_amax(device.stream, grad_in, (int64_t) grad_count, format, asked_amax,
+                                                         expected_codes_device, cast_shift));
+                    REQUIRE(download(device, cast_shift, 1)[0] == asked_shift);
+                    const std::vector<uint8_t> expected_codes = download(device, expected_codes_device, grad_count);
+                    gpu::device_upload(device, shift, std::vector<int32_t>{predicted, 777});
+                    gpu::device_upload(device, amax, std::vector<uint32_t>{0u});
+                    gpu::device_upload(device, codes, std::vector<uint8_t>(grad_count, 0xAAu));
+                    SPC_CUDA(product(nullptr, codes, shift, slack));
+                    CHECK_EQ(download(device, shift, 1)[0], asked_shift);
+                    CHECK_EQ(download(device, amax, 1)[0], true_amax);
+                    CHECK_ARRAY_EQ(download(device, codes, grad_count), expected_codes);
+                    ++(keeps ? kept : recentred);
+                }
+            }
+            // a slack outside 0 .. SPC_FP8_SCALE_SLACK_MAX is refused
+            CHECK(product(nullptr, codes, shift, -1) == (int) cudaErrorInvalidValue);
+            CHECK(product(nullptr, codes, shift, SPC_FP8_SCALE_SLACK_MAX + 1) == (int) cudaErrorInvalidValue);
+        }
+    }
+    std::println("scale slack: {} predictions kept, {} written again", kept, recentred);
+    CHECK(kept > 0);
+    CHECK(recentred > 0);
+}
+
 TEST_CASE(the_fp8_weight_gradient_is_the_exact_sum_rounded_once_and_the_emulated_product_up_to_order) {
     DeviceFixture fixture;
     gpu::Device &device = fixture.device;

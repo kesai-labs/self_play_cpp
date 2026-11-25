@@ -66,6 +66,8 @@ print(f"   final model tensor data sha256 {hashlib.sha256(data[8 + header_bytes:
 PYTHON
     grep -E "^rollout:|bound to" "tmp/${run_name}.log" | head -2 | cut -c1-200
     grep -E "simulator peak" "tmp/${run_name}.log" | sort | cut -c1-200
+    # every rank's worker plan and its mean rollout time (the ranks' CPU slices differ, and an epoch waits for the slowest)
+    grep -E "workers / threads per cache domain|a rollout took" "tmp/${run_name}.log" | sort | cut -c1-200
     grep -E "fatal|check failed" "tmp/${run_name}.log" | head -5
     # means over the epochs after the first (start-up) one
     python3 - "runs/${run_name}/metrics.jsonl" <<'PYTHON'
@@ -81,7 +83,12 @@ def mean(key):
     return sum(values) / len(values) if values else float("nan")
 print(f"   epochs {len(rows)}  SPS {mean('SPS') / 1e6:.2f} M  MFU {mean('MFU'):.1f} %  "
       f"rollout {mean('MFU_rollout'):.1f} %  train {mean('MFU_train'):.1f} %")
-print(f"   rollout {mean('profile/rollout_seconds'):.3f} s (slowest rank {mean('profile/rollout_seconds_slowest_rank'):.3f} s)  "
+slowest_ranks = [int(row["profile/rollout_slowest_rank"]) for row in rows if "profile/rollout_slowest_rank" in row]
+slowest_note = ""
+if slowest_ranks:
+    most = max(set(slowest_ranks), key=slowest_ranks.count)
+    slowest_note = f", rank {most} in {slowest_ranks.count(most)} of {len(slowest_ranks)} epochs"
+print(f"   rollout {mean('profile/rollout_seconds'):.3f} s (slowest rank {mean('profile/rollout_seconds_slowest_rank'):.3f} s{slowest_note})  "
       f"CPU {100 * mean('profile/rollout_cpu_utilization'):.1f} %  GPU busy {100 * mean('profile/rollout_gpu_busy_fraction'):.1f} %  "
       f"simulator wait {mean('profile/rollout_env_wait_seconds'):.3f} s  update {mean('profile/update_seconds'):.3f} s")
 if any("profile/rollout_simulator_utilization" in row for row in rows):

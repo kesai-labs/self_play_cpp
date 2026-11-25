@@ -699,11 +699,44 @@ void check_shared_network_against_two_networks(const char *golden_path, double b
                            "tensor's peak, worst cosine {:.8f}",
                            golden_path, worst_peak_error, worst_cosine));
 
-    // the passes add to policy.grads: a second backward pass doubles every gradient exactly (float32 x + x)
-    policy_backward_shared(two.device, shared, train, rows);
+    // The passes add to policy.grads: a second backward pass doubles every gradient exactly (float32 x + x).
+    // This pass also reports where the trunk's and the heads' gradients are final (GradientsFinal, for the update's
+    // overlapped sum over the ranks): once, for the range from the first trunk tensor to the end of the buffer,
+    // whose values at that point are already the pass's results, while the encoders' in front of it are not yet.
+    struct FinalRange {
+        gpu::Device *device = nullptr;
+        Policy *policy = nullptr;
+        int calls = 0;
+        int64_t begin = -1, end = -1;
+        std::vector<float> grads_then;
+    } final_range;
+    final_range.device = &two.device;
+    final_range.policy = &shared;
+    const GradientsFinal gradients_final{
+        .call =
+            [](void *context, int64_t begin, int64_t end) {
+                FinalRange &range = *static_cast<FinalRange *>(context);
+                ++range.calls;
+                range.begin = begin;
+                range.end = end;
+                range.grads_then = gpu::device_download(*range.device, range.policy->grads, range.policy->layout.total_count);
+            },
+        .context = &final_range,
+    };
+    policy_backward_shared(two.device, shared, train, rows, gradients_final);
     std::vector<float> doubled = grads;
     for (float &value : doubled) value += value;
-    CHECK_ARRAY_EQ(gpu::device_download(two.device, shared.grads, layout.total_count), doubled);
+    const std::vector<float> grads_after = gpu::device_download(two.device, shared.grads, layout.total_count);
+    CHECK_ARRAY_EQ(grads_after, doubled);
+    CHECK_EQ(final_range.calls, 1);
+    CHECK_EQ(final_range.begin, shared_twin::tensor_named(layout, "actor_backbone.backbone.1.weight").offset);
+    CHECK_EQ(final_range.end, layout.total_count);
+    REQUIRE(final_range.grads_then.size() == grads_after.size() && final_range.begin > 0);
+    CHECK(std::equal(grads_after.begin() + final_range.begin, grads_after.end(),
+                     final_range.grads_then.begin() + final_range.begin));
+    // the encoders' gradients were still those of the first pass then (their backward pass comes last)
+    CHECK(std::equal(grads.begin(), grads.begin() + final_range.begin, final_range.grads_then.begin()));
+    CHECK(!std::equal(grads_after.begin(), grads_after.begin() + final_range.begin, final_range.grads_then.begin()));
     gpu::device_close(two.device);
 }
 

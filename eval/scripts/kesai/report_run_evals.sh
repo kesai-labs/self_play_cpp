@@ -4,7 +4,7 @@
 # the reference's report, opengigaflow/ocean/evaluation_utils/eval_wandb_report.py, in C++; no Python and no wandb
 # library are needed).
 #   RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh [evaluation ...]
-# evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, selfplay; none = all five.
+# evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, selfplay, alpasim; none = all six.
 #
 # Who calls it: every evaluation job of a run, as its last step and for its own evaluation
 # (scripts/kesai/eval_then_report.sh, with REPORT_TO_WANDB=1, which submit_run_evals.sh sets). wandb work is never
@@ -95,7 +95,7 @@ longest6_run_count() {
 }
 
 # The evaluations to report: the arguments, or all of them.
-KINDS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 selfplay"
+KINDS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 selfplay alpasim"
 if [ $# -gt 0 ]; then
     for kind in "$@"; do
         case " $KINDS " in
@@ -192,4 +192,20 @@ for version in v2 v1; do
     report "longest6_$version" "$result" "$count"
 done
 wanted selfplay && report selfplay "$(newest_result 'selfplay_*/*' evaluation_summary.json)" ""
+# AlpaSim: the newest evaluation with the default settings (no tag: alpasim_<date>_<job>), only a complete one (the
+# reference reported neither a subset nor a run with failed scenes): its scene count from its run_info.txt
+if wanted alpasim; then
+    result=$(newest_result 'alpasim_2[0-9]*' results.txt)
+    if [ -n "$result" ]; then
+        info=$(dirname "$result")/run_info.txt
+        count=$(awk '$1 == "n_scenes" && $2 != "0" {subset = 1} $1 == "scenes" {count = $2} END {if (!subset) print count}' "$info" 2>/dev/null)
+        if [ -z "$count" ]; then
+            echo "alpasim: $result is a subset of the scenes or has no usable run_info.txt: not reported"
+        else
+            report alpasim "$result" "$count"
+        fi
+    else
+        report alpasim "" ""
+    fi
+fi
 [ "$failures" -eq 0 ] || { echo "report_run_evals.sh: $failures report(s) failed" >&2; exit 1; }

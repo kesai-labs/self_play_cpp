@@ -211,6 +211,8 @@ runtime:
   collector_lead_steps: 1
   reserve_driver_core: false
   workers_float_in_cache_domain: false
+  even_worker_spread: false
+  worker_executors: false
   dedicated_maps: true
   reference_observations: false
   overlap_gradient_allreduce: true

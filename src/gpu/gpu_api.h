@@ -366,6 +366,14 @@ int spc_narrow_weight_gradient_bf16(spc_stream_t stream, const uint16_t *in, con
 int spc_head_output_backward_bf16(spc_stream_t stream, const uint16_t *in, const uint16_t *weight,
                                   const float *grad_out, int64_t row_count, int32_t in_width, int32_t out_width,
                                   float *partial_scratch, float *grad_weight, float *grad_bias, uint16_t *grad_in);
+// The same for rows that are columns of wider row-major buffers (the shared network's two heads, whose hidden values
+// and hidden gradients lie side by side in each row): row r of in starts at in + r * in_row_stride, row r of grad_in at
+// grad_in + r * grad_in_row_stride (strides in values, each >= in_width). The same sums in the same order.
+int spc_head_output_backward_bf16_strided(spc_stream_t stream, const uint16_t *in, int64_t in_row_stride,
+                                          const uint16_t *weight, const float *grad_out, int64_t row_count,
+                                          int32_t in_width, int32_t out_width, float *partial_scratch,
+                                          float *grad_weight, float *grad_bias, uint16_t *grad_in,
+                                          int64_t grad_in_row_stride);
 // GELU backward of a row-major [row_count][column_count] layer fused with the bias gradient of the layer in front
 // of the GELU: grad_in as spc_gelu_backward_bf16 / spc_gelu_backward_from_f32 compute it, and in the same pass
 // column_sum_out[c] += bf16(sum over rows of grad_in[r][c]), the result of spc_column_sum_bf16(grad_in, ...,
@@ -730,6 +738,17 @@ int spc_bf16_linear_backward_input_masked_sum(spc_stream_t stream, const uint16_
                                               int32_t row_count, uint16_t *first_scratch, uint16_t *grad_in,
                                               int32_t codes_format, uint8_t *codes_out, int32_t *codes_shift,
                                               uint32_t *amax_out);
+// The same for gradients whose rows lie grad_out_row_stride values apart in both buffers (the two heads' hidden
+// gradients side by side in each row of one buffer: grad_out_b = grad_out_a + out_width_a). grad_out_row_stride: 0 (rows
+// without gaps, as above) or a multiple of 8 that is at least both widths. The same bits.
+int spc_bf16_linear_backward_input_masked_sum_strided(spc_stream_t stream, const uint16_t *grad_out_a,
+                                                      const uint16_t *weight_transposed_a, int32_t out_width_a,
+                                                      const uint16_t *grad_out_b, const uint16_t *weight_transposed_b,
+                                                      int32_t out_width_b, int32_t grad_out_row_stride,
+                                                      const uint8_t *input_relu_mask, int32_t in_width,
+                                                      int32_t row_count, uint16_t *first_scratch, uint16_t *grad_in,
+                                                      int32_t codes_format, uint8_t *codes_out, int32_t *codes_shift,
+                                                      uint32_t *amax_out);
 // The two products above with their output written as FP8 codes instead of bf16 values: for a native FP8 trunk, whose
 // hidden activations and inner gradients are only ever read as codes, this saves the bf16 store and the cast pass.
 // codes_out[r][o] is the code spc_fp8_cast_bf16_with_amax would write for the bf16 value the product computes (out or
@@ -749,6 +768,32 @@ int spc_fp8_linear_backward_input_masked_codes(spc_stream_t stream, const uint8_
                                                const uint8_t *input_relu_mask, int32_t in_width, int32_t out_width,
                                                int32_t row_count, int32_t codes_format, uint8_t *codes_out,
                                                int32_t *codes_shift, uint32_t *amax_out);
+// The gradient products that write codes, with a scale that may stay (extensions.fp8_scaling: tensor_sticky; other
+// numbers than the emulation's, see PLAN.md, 2026-11-24 22:00). In training a gradient's largest magnitude crosses a
+// power of two between two minibatches in every third or fourth pass (measured: 22 to 44 % per tensor), and with the
+// rule above each crossing computes a product twice. scale_slack (0 to SPC_FP8_SCALE_SLACK_MAX; 0 is the rule above):
+// the prediction is also kept when it is up to scale_slack binades larger than the tensor's scale, and when the codes
+// are written again their scale is the tensor's plus scale_slack / 2 binades. So codes_shift[0] ends between the
+// tensor's shift and that plus scale_slack, and the codes are spc_fp8_cast_bf16_with_amax's for a largest magnitude
+// of the format's largest value * 2^codes_shift[0]: every value rounded to the format as before, at a scale up to
+// 2^scale_slack coarser at the small end (an e5m2 gradient has 30 binades of normal values, an e4m3 one 15).
+#define SPC_FP8_SCALE_SLACK_MAX 4
+int spc_fp8_linear_backward_input_masked_codes_slack(spc_stream_t stream, const uint8_t *grad_out,
+                                                     const int32_t *grad_out_shift, int32_t grad_out_format,
+                                                     const uint8_t *weight_transposed, const int32_t *weight_shift,
+                                                     const uint8_t *input_relu_mask, int32_t in_width,
+                                                     int32_t out_width, int32_t row_count, int32_t codes_format,
+                                                     uint8_t *codes_out, int32_t *codes_shift, uint32_t *amax_out,
+                                                     int32_t scale_slack);
+int spc_bf16_linear_backward_input_masked_sum_strided_slack(spc_stream_t stream, const uint16_t *grad_out_a,
+                                                            const uint16_t *weight_transposed_a, int32_t out_width_a,
+                                                            const uint16_t *grad_out_b,
+                                                            const uint16_t *weight_transposed_b, int32_t out_width_b,
+                                                            int32_t grad_out_row_stride, const uint8_t *input_relu_mask,
+                                                            int32_t in_width, int32_t row_count, uint16_t *first_scratch,
+                                                            uint16_t *grad_in, int32_t codes_format, uint8_t *codes_out,
+                                                            int32_t *codes_shift, uint32_t *amax_out,
+                                                            int32_t scale_slack);
 
 // A dense layer's weight and bias gradients from FP8 operands: the native form of linear_backward_weight_bias_bf16
 // (src/gpu/linear.hpp) on the emulation's tensors.

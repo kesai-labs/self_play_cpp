@@ -39,6 +39,8 @@ def golden_cases():
 
 @pytest.mark.parametrize("name, leaderboard, telemetry, camera", carla_stub.CASES)
 def test_the_agent_does_what_the_replaced_agents_did(tmp_path, name, leaderboard, telemetry, camera):
+    if leaderboard == 2 and telemetry:  # the red-light check (_poll_carla_red_light); CARLA's env has shapely, the
+        pytest.importorskip("shapely.geometry")  # cluster's .venv not (job 7807)
     camera_dir = tmp_path / "carla_view" if camera else None
     record = carla_stub.drive(AGENT, leaderboard, telemetry, camera_dir, environment={"COSIM_LEADERBOARD": str(leaderboard)})
     expected = golden_cases()[name]

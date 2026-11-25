@@ -7,6 +7,7 @@
 #include "tests/harness/test_harness.hpp"
 #include "tests/wandb/fake_wandb_server.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -286,6 +287,19 @@ TEST_CASE(every_collection_mode_trains_the_same_model) {
             std::string metrics = read_file(config.train.data_dir + "/metrics.jsonl");
             CHECK(metrics.find("\"profile/rollout_cpu_utilization\"") != std::string::npos);
             CHECK(metrics.find("\"profile/rollout_gpu_busy_fraction\"") != std::string::npos);
+            // one rank: it is the slowest and the fastest, with the mean's time
+            for (const char *line_start = metrics.c_str(); *line_start != '\0';) {
+                const std::string line(line_start, std::strcspn(line_start, "\n"));
+                line_start += line.size() + (line_start[line.size()] == '\n' ? 1 : 0);
+                auto number = [&](const char *key) {
+                    const size_t at = line.find(std::string("\"") + key + "\":");
+                    REQUIRE(at != std::string::npos);
+                    return std::stod(line.substr(at + std::strlen(key) + 3));
+                };
+                CHECK_EQ(number("profile/rollout_slowest_rank"), 0.0);
+                CHECK(std::fabs(number("profile/rollout_seconds_fastest_rank") - number("profile/rollout_seconds_slowest_rank")) < 1e-9);
+                CHECK(std::fabs(number("profile/rollout_seconds") - number("profile/rollout_seconds_slowest_rank")) < 2e-6);
+            }
         }
         for (size_t variant_idx = 1; variant_idx < variants.size(); ++variant_idx) {
             if (models[variant_idx] != models[0]) {
@@ -293,6 +307,28 @@ TEST_CASE(every_collection_mode_trains_the_same_model) {
             }
             CHECK(models[variant_idx] == models[0]);
         }
+    }
+}
+
+// Not in the reference (runtime.worker_executors): executor threads, one per hardware thread, run the workers' steps
+// instead of one thread per worker. The collected data is the same, so the trained model is the same byte for byte,
+// with the collectors and with the driver.
+TEST_CASE(worker_executors_train_the_model_of_worker_threads) {
+    for (Collection collection : {Collection::collectors, Collection::driver}) {
+        std::vector<std::string> models;
+        for (bool executors : {false, true}) {
+            TrainerConfig config = tiny_config(fresh_dir(executors ? "trainer_worker_executors" : "trainer_worker_threads"));
+            REQUIRE(config_apply_override(config, "vec.num_envs=4").has_value());
+            REQUIRE(config_apply_override(config, "vec.batch_size=2").has_value());
+            REQUIRE(config_apply_override(config, "runtime.pin_workers=true").has_value());
+            config.runtime.collection = collection;
+            config.runtime.worker_executors = executors;
+            REQUIRE(config_validate(config).has_value());
+            run(config, 3);
+            models.push_back(read_file(config.train.data_dir + "/final_model.safetensors"));
+            CHECK(models.back().size() > 100000);
+        }
+        CHECK(models[0] == models[1]);
     }
 }
 

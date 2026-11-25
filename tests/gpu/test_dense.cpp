@@ -689,7 +689,9 @@ void check_relu_epilogue(gpu::Device &device, LayerShape shape) {
 // rows are bit-identical). From 2,048 rows on it is exact. So exactness is required where the trainer runs these
 // products (expect_exact: rollout and update batch sizes), and below that only that the result is the product up
 // to bf16-precision sums; the notes record what this GPU does.
-void check_forward_against_float64(gpu::Device &device, LayerShape shape, bool relu, bool expect_exact) {
+// f32_sums: the product from the plan that refuses bf16 partial sums (linear_forward_relu_bf16_f32_sums; with ReLU).
+void check_forward_against_float64(gpu::Device &device, LayerShape shape, bool relu, bool expect_exact,
+                                   bool f32_sums = false) {
     const size_t rows = (size_t) shape.rows, in_width = (size_t) shape.in_width, out_width = (size_t) shape.out_width;
     const std::vector<uint16_t> input = random_bf16(rows * in_width, 1.0f, 101);
     const std::vector<uint16_t> weight = random_bf16(out_width * in_width, 0.05f, 102);
@@ -701,7 +703,11 @@ void check_forward_against_float64(gpu::Device &device, LayerShape shape, bool r
     gpu::device_upload(device, device_input, input);
     gpu::device_upload(device, device_weight, weight);
     gpu::device_upload(device, device_bias, bias);
-    if (relu) {
+    if (f32_sums) {
+        REQUIRE(relu);
+        gpu::linear_forward_relu_bf16_f32_sums(device, device_weight, device_bias, shape.in_width, shape.out_width,
+                                               device_input, device_out, shape.rows);
+    } else if (relu) {
         gpu::linear_forward_relu_bf16(device, device_weight, device_bias, shape.in_width, shape.out_width, device_input,
                                       device_out, shape.rows);
     } else {
@@ -736,10 +742,11 @@ void check_forward_against_float64(gpu::Device &device, LayerShape shape, bool r
     };
     for (size_t row = 0; row < rows; row += row_stride) check_row(row);
     check_row(rows - 1);
-    test::note(std::format("{} x {} -> {}{}: forward product exactly rounded in {} of {} sampled outputs, largest "
+    test::note(std::format("{} x {} -> {}{}{}: forward product exactly rounded in {} of {} sampled outputs, largest "
                            "error {:.2f} of the rounding allowance ({:.1e} of the sum of the terms' magnitudes){}",
-                           shape.rows, shape.in_width, shape.out_width, relu ? " with ReLU" : "", exact, sampled, worst,
-                           worst_over_magnitude, expect_exact ? "" : "; exactness not required at this size"));
+                           shape.rows, shape.in_width, shape.out_width, relu ? " with ReLU" : "",
+                           f32_sums ? " (float32 partial sums only)" : "", exact, sampled, worst, worst_over_magnitude,
+                           expect_exact ? "" : "; exactness not required at this size"));
     if (expect_exact) {
         CHECK(worst <= 1.0);
         CHECK(exact * 100 >= sampled * 95);
@@ -1334,6 +1341,330 @@ TEST_CASE(the_head_output_backward_pass_gives_the_separate_kernels_bits) {
     CHECK(spc_head_output_backward_bf16(device.stream, bits, bits, floats, 4, 8, 17, floats, floats, floats, bits) != 0);
 }
 
+// ---- The shared network's two heads side by side (src/policy/policy.cpp, shared_heads_side_by_side)
+//
+// Both heads' first layers are one product over the outputs of both (1024 -> 256 + 256), their weight and bias
+// gradients one product, and the kernels around them read and write the heads' columns of rows that hold both heads'
+// values. What must hold:
+//   - the kernels with a row stride (the output layer's backward pass, the sum of the two masked input gradients) and
+//     the output layer's product on strided rows give the bits they give on rows without gaps;
+//   - the product over both heads' outputs is as exact as a head's own product (the float64 checks above, which the
+//     test cases below run for the wider shapes; the forward product from the plan that keeps partial sums in
+//     float32, because cuBLASLt's first choice for 1024 -> 512 does not at 12,288 to 49,152 rows on an RTX PRO 6000,
+//     gpu/linear.hpp), and the two differ by no more than two such results may: cuBLASLt
+//     picks its algorithm by shape, so a sum's terms may be added in another order, which moves a result by the
+//     float32 accumulation's loss and then possibly across a rounding boundary. So the bound is one bf16 step of the
+//     larger value plus twice the accumulation allowance of bf16_error_over_allowed (a sum that cancels to a value
+//     far below its terms can differ by many of its own bf16 steps and still be the same sum to float32 accuracy:
+//     the RTX 5090 gave up to 436 steps on 0.2 % of the weight gradient's values, all inside this bound). The notes
+//     record how many values differ on this GPU.
+const LayerShape HEADS_SIDE_BY_SIDE_SHAPES[] = {{1, 1024, 512},     {7, 1024, 512},     {96, 1024, 512},
+                                                {4099, 1024, 512},  {12288, 1024, 512}, {16384, 1024, 512},
+                                                {24576, 1024, 512}, {32768, 1024, 512}, {40000, 1024, 512},
+                                                {49152, 1024, 512}};
+
+// bf16 steps between two values: 0 for equal values (the two zeros are equal), 1 for neighbours
+uint32_t bf16_steps_apart(uint16_t a, uint16_t b) {
+    const int32_t a_signed = (a & 0x8000u) ? -(int32_t) (a & 0x7FFFu) : (int32_t) (a & 0x7FFFu);
+    const int32_t b_signed = (b & 0x8000u) ? -(int32_t) (b & 0x7FFFu) : (int32_t) (b & 0x7FFFu);
+    return (uint32_t) std::abs(a_signed - b_signed);
+}
+
+// Columns [first_column, first_column + width) of a row-major [rows][row_width] host array, rows without gaps
+template <class Element>
+std::vector<Element> columns_of(const std::vector<Element> &values, size_t rows, size_t row_width, size_t first_column,
+                                size_t width) {
+    std::vector<Element> columns(rows * width);
+    for (size_t row = 0; row < rows; ++row) {
+        std::copy_n(values.begin() + (ptrdiff_t) (row * row_width + first_column), width,
+                    columns.begin() + (ptrdiff_t) (row * width));
+    }
+    return columns;
+}
+
+// |a - b| over what two results of one sum may differ by: one bf16 step of the larger plus 8e-6 of an upper bound of
+// the sum of the terms' magnitudes (each result within half a step and 4e-6 of the magnitudes, as above).
+double bf16_difference_over_allowed(uint16_t a, uint16_t b, double magnitude_bound) {
+    const double first = bf16_bits_to_f32(a), second = bf16_bits_to_f32(b);
+    const double largest = std::max({std::fabs(first), std::fabs(second), 1e-30});
+    const double step = std::ldexp(1.0, std::ilogb(largest) - 7);
+    return std::fabs(first - second) / (step + 8e-6 * magnitude_bound);
+}
+
+// Euclidean norms of the rows (by_rows) or of the columns of a row-major bf16 [rows][columns] array
+std::vector<double> bf16_norms(const std::vector<uint16_t> &values, size_t rows, size_t columns, bool by_rows) {
+    std::vector<double> squares(by_rows ? rows : columns, 0.0);
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t column = 0; column < columns; ++column) {
+            const double value = bf16_bits_to_f32(values[row * columns + column]);
+            squares[by_rows ? row : column] += value * value;
+        }
+    }
+    for (double &square : squares) square = std::sqrt(square);
+    return squares;
+}
+
+// The first layers' forward product (with bias and ReLU) and their weight and bias gradients over both heads'
+// outputs against the two heads' own products of the same operands: every difference inside
+// bf16_difference_over_allowed, with the product of the two operand vectors' norms as the bound of a sum's
+// magnitudes (Cauchy-Schwarz). Returns {values, differing forward values, differing weight-gradient values}.
+std::tuple<size_t, size_t, size_t> check_side_by_side_first_layers(gpu::Device &device, int rows, int in_width,
+                                                                   int width_a, int width_b) {
+    const size_t row_count = (size_t) rows, in = (size_t) in_width, both = (size_t) width_a + (size_t) width_b;
+    const std::vector<uint16_t> input = random_bf16(row_count * in, 1.0f, 141);
+    const std::vector<uint16_t> weight = random_bf16(both * in, 0.05f, 142);
+    const std::vector<uint16_t> bias = random_bf16(both, 0.2f, 143);
+    const std::vector<uint16_t> gradient = random_bf16(row_count * both, 0.01f, 144);
+    uint16_t *device_input = gpu::device_alloc<uint16_t>(device, input.size(), "side.input");
+    uint16_t *device_weight = gpu::device_alloc<uint16_t>(device, weight.size(), "side.weight");
+    uint16_t *device_bias = gpu::device_alloc<uint16_t>(device, bias.size(), "side.bias");
+    uint16_t *device_gradient = gpu::device_alloc<uint16_t>(device, gradient.size(), "side.gradient");
+    uint16_t *head_gradient = gpu::device_alloc<uint16_t>(device, gradient.size(), "side.head_gradient");
+    uint16_t *out_both = gpu::device_alloc<uint16_t>(device, row_count * both, "side.out_both");
+    uint16_t *out_head = gpu::device_alloc<uint16_t>(device, row_count * both, "side.out_head");
+    uint16_t *grad_weight_both = gpu::device_alloc<uint16_t>(device, both * in, "side.grad_weight_both");
+    uint16_t *grad_weight_head = gpu::device_alloc<uint16_t>(device, both * in, "side.grad_weight_head");
+    uint16_t *grad_bias_both = gpu::device_alloc<uint16_t>(device, both, "side.grad_bias_both");
+    uint16_t *grad_bias_head = gpu::device_alloc<uint16_t>(device, both, "side.grad_bias_head");
+    gpu::device_upload(device, device_input, input);
+    gpu::device_upload(device, device_weight, weight);
+    gpu::device_upload(device, device_bias, bias);
+    gpu::device_upload(device, device_gradient, gradient);
+
+    gpu::linear_forward_relu_bf16_f32_sums(device, device_weight, device_bias, in_width, (int) both, device_input,
+                                           out_both, rows);
+    gpu::linear_backward_weight_bias_bf16(device, device_input, in_width, (int) both, device_gradient, grad_weight_both,
+                                          grad_bias_both, rows);
+    const std::vector<uint16_t> out_both_host = gpu::device_download(device, out_both, row_count * both);
+    const std::vector<uint16_t> grad_weight_both_host = gpu::device_download(device, grad_weight_both, both * in);
+    const std::vector<uint16_t> grad_bias_both_host = gpu::device_download(device, grad_bias_both, both);
+
+    const std::vector<double> input_row_norms = bf16_norms(input, row_count, in, true);
+    const std::vector<double> input_column_norms = bf16_norms(input, row_count, in, false);
+    const std::vector<double> weight_row_norms = bf16_norms(weight, both, in, true);
+    const std::vector<double> gradient_column_norms = bf16_norms(gradient, row_count, both, false);
+    size_t forward_differing = 0, weight_differing = 0, first_choice_differing = 0;
+    uint32_t forward_steps = 0, weight_steps = 0, bias_steps = 0;
+    double forward_worst = 0.0, weight_worst = 0.0, bias_worst = 0.0;
+    for (int head = 0; head < 2; ++head) {
+        const size_t first = head == 0 ? 0 : (size_t) width_a, width = head == 0 ? (size_t) width_a : (size_t) width_b;
+        // The head's own products: its weight rows and bias, and its gradient columns without gaps. The forward
+        // product from the plan with float32 partial sums too: cuBLASLt's first choice for a head's own 1024 -> 256
+        // is not exactly rounded at 24,576 to 49,152 rows on an RTX PRO 6000 either (job 7776, 2026-11-24: 13 to
+        // 18 % of the values off; exact at the rollout's 16,384 and the update's 393,216 rows), so it cannot be the
+        // yardstick. How many of its values differ from the exact plan's is noted, not checked.
+        gpu::linear_forward_relu_bf16(device, device_weight + first * in, device_bias + first, in_width, (int) width,
+                                      device_input, out_head, rows);
+        const std::vector<uint16_t> first_choice_host = gpu::device_download(device, out_head, row_count * width);
+        gpu::linear_forward_relu_bf16_f32_sums(device, device_weight + first * in, device_bias + first, in_width,
+                                               (int) width, device_input, out_head, rows);
+        gpu::device_upload(device, head_gradient, columns_of(gradient, row_count, both, first, width));
+        gpu::linear_backward_weight_bias_bf16(device, device_input, in_width, (int) width, head_gradient,
+                                              grad_weight_head, grad_bias_head, rows);
+        const std::vector<uint16_t> out_head_host = gpu::device_download(device, out_head, row_count * width);
+        const std::vector<uint16_t> grad_weight_head_host = gpu::device_download(device, grad_weight_head, width * in);
+        const std::vector<uint16_t> grad_bias_head_host = gpu::device_download(device, grad_bias_head, width);
+        for (size_t index = 0; index < row_count * width; ++index) {
+            first_choice_differing += bf16_steps_apart(first_choice_host[index], out_head_host[index]) != 0;
+        }
+        for (size_t row = 0; row < row_count; ++row) {
+            for (size_t column = 0; column < width; ++column) {
+                const uint16_t joint = out_both_host[row * both + first + column], own = out_head_host[row * width + column];
+                if (bf16_steps_apart(joint, own) == 0) continue;
+                ++forward_differing;
+                forward_steps = std::max(forward_steps, bf16_steps_apart(joint, own));
+                const double magnitude = std::fabs(bf16_bits_to_f32(bias[first + column])) +
+                                         input_row_norms[row] * weight_row_norms[first + column];
+                forward_worst = std::max(forward_worst, bf16_difference_over_allowed(joint, own, magnitude));
+            }
+        }
+        for (size_t out = 0; out < width; ++out) {
+            for (size_t column = 0; column < in; ++column) {
+                const uint16_t joint = grad_weight_both_host[(first + out) * in + column];
+                const uint16_t own = grad_weight_head_host[out * in + column];
+                if (bf16_steps_apart(joint, own) == 0) continue;
+                ++weight_differing;
+                weight_steps = std::max(weight_steps, bf16_steps_apart(joint, own));
+                const double magnitude = gradient_column_norms[first + out] * input_column_norms[column];
+                weight_worst = std::max(weight_worst, bf16_difference_over_allowed(joint, own, magnitude));
+            }
+        }
+        for (size_t column = 0; column < width; ++column) {
+            const uint16_t joint = grad_bias_both_host[first + column], own = grad_bias_head_host[column];
+            bias_steps = std::max(bias_steps, bf16_steps_apart(joint, own));
+            // a bias gradient's terms: the gradient's column (the norm of ones is sqrt(rows))
+            const double magnitude = gradient_column_norms[first + column] * std::sqrt((double) row_count);
+            bias_worst = std::max(bias_worst, bf16_difference_over_allowed(joint, own, magnitude));
+        }
+    }
+    test::note(std::format("{} x {} -> {} + {}: the product over both heads differs from the heads' own in {} of {} "
+                           "forward values and {} of {} weight-gradient values (at most {} / {} bf16 steps, {:.2f} / "
+                           "{:.2f} of the allowed difference; bias gradient {} steps, {:.2f}); cuBLASLt's first "
+                           "choice for a head's own forward product differs from the exact plan's in {} values",
+                           rows, in_width, width_a, width_b, forward_differing, row_count * both, weight_differing,
+                           both * in, forward_steps, weight_steps, forward_worst, weight_worst, bias_steps, bias_worst,
+                           first_choice_differing));
+    CHECK(forward_worst <= 1.0);
+    CHECK(weight_worst <= 1.0);
+    CHECK(bias_worst <= 1.0);
+    return {row_count * both, forward_differing, weight_differing};
+}
+
+TEST_CASE(the_products_over_two_heads_are_as_exact_as_a_heads_own_and_differ_from_them_by_rounding_only) {
+    DeviceFixture fixture;
+    for (LayerShape shape : HEADS_SIDE_BY_SIDE_SHAPES) {
+        check_forward_against_float64(fixture.device, shape, true, true, true);
+        check_weight_and_bias_gradient(fixture.device, shape);
+        check_side_by_side_first_layers(fixture.device, shape.rows, shape.in_width, shape.out_width / 2,
+                                        shape.out_width / 2);
+    }
+    check_side_by_side_first_layers(fixture.device, 4099, 1024, 256, 64);  // heads of different widths
+}
+
+// The kernels and the output layer's product on the heads' columns of [rows][both widths] buffers against the same
+// calls on rows without gaps: the same bits.
+struct StridedHeads {
+    int rows, hidden, width_a, width_b;
+};
+void check_heads_kernels_on_strided_rows(gpu::Device &device, StridedHeads heads) {
+    {
+        const size_t rows = (size_t) heads.rows, both = (size_t) heads.width_a + (size_t) heads.width_b;
+        // both heads' hidden values (ReLU outputs: half of them +0) side by side, and the same at an address two
+        // bytes behind a 16-byte boundary (the output layer's one-value path)
+        std::vector<uint16_t> hidden = random_bf16(rows * both, 1.0f, 151);
+        for (uint16_t &value : hidden) {
+            if (!(bf16_bits_to_f32(value) > 0.0f)) value = 0;
+        }
+        uint16_t *device_hidden = gpu::device_alloc<uint16_t>(device, hidden.size(), "strided.hidden");
+        uint16_t *misaligned_hidden = alloc_with_offset<uint16_t>(device, hidden.size(), 1, "strided.misaligned_hidden");
+        uint16_t *head_hidden = gpu::device_alloc<uint16_t>(device, hidden.size(), "strided.head_hidden");
+        uint16_t *grad_hidden = gpu::device_alloc<uint16_t>(device, rows * both, "strided.grad_hidden");
+        uint16_t *head_grad_hidden = gpu::device_alloc<uint16_t>(device, rows * both, "strided.head_grad_hidden");
+        gpu::device_upload(device, device_hidden, hidden);
+        gpu::device_upload(device, misaligned_hidden, hidden);
+        SPC_CUDA(cudaMemsetAsync(grad_hidden, 0x5A, rows * both * sizeof(uint16_t), device.stream));
+        std::vector<uint16_t> expected_grad_hidden(rows * both);
+        for (int head = 0; head < 2; ++head) {
+            const size_t first = head == 0 ? 0 : (size_t) heads.width_a;
+            const int width = head == 0 ? heads.width_a : heads.width_b, out_width = head == 0 ? 12 : 1;
+            const size_t weight_count = (size_t) out_width * (size_t) width;
+            const std::vector<uint16_t> weight = random_bf16(weight_count, 0.05f, 152 + (uint32_t) head);
+            const std::vector<uint16_t> bias = random_bf16((size_t) out_width, 0.2f, 154 + (uint32_t) head);
+            const std::vector<float> gradient = random_f32(rows * (size_t) out_width, 0.01f, 156 + (uint32_t) head);
+            const size_t scratch_floats =
+                (size_t) spc_column_sum_partial_rows((int64_t) rows) * (size_t) out_width * ((size_t) width + 1);
+            uint16_t *device_weight = gpu::device_alloc<uint16_t>(device, weight_count, "strided.weight");
+            uint16_t *device_bias = gpu::device_alloc<uint16_t>(device, (size_t) out_width, "strided.bias");
+            float *device_gradient = gpu::device_alloc<float>(device, gradient.size(), "strided.gradient");
+            float *scratch = gpu::device_alloc<float>(device, scratch_floats, "strided.scratch");
+            float *grad_weight = gpu::device_alloc<float>(device, weight_count, "strided.grad_weight");
+            float *grad_bias = gpu::device_alloc<float>(device, (size_t) out_width, "strided.grad_bias");
+            uint16_t *out = gpu::device_alloc<uint16_t>(device, rows * (size_t) out_width, "strided.out");
+            gpu::device_upload(device, device_weight, weight);
+            gpu::device_upload(device, device_bias, bias);
+            gpu::device_upload(device, device_gradient, gradient);
+            gpu::device_upload(device, head_hidden, columns_of(hidden, rows, both, first, (size_t) width));
+
+            // the output layer's forward product
+            gpu::linear_forward_bf16(device, device_weight, device_bias, width, out_width, head_hidden, out, heads.rows);
+            const std::vector<uint16_t> expected_out = gpu::device_download(device, out, rows * (size_t) out_width);
+            gpu::linear_forward_bf16_strided(device, device_weight, device_bias, width, out_width, device_hidden + first,
+                                             (int) both, out, heads.rows);
+            CHECK_ARRAY_EQ(gpu::device_download(device, out, rows * (size_t) out_width), expected_out);
+
+            // the output layer's backward pass
+            SPC_CUDA(cudaMemsetAsync(grad_weight, 0, weight_count * sizeof(float), device.stream));
+            SPC_CUDA(cudaMemsetAsync(grad_bias, 0, (size_t) out_width * sizeof(float), device.stream));
+            SPC_CUDA(spc_head_output_backward_bf16(device.stream, head_hidden, device_weight, device_gradient, heads.rows,
+                                                   width, out_width, scratch, grad_weight, grad_bias, head_grad_hidden));
+            const std::vector<float> expected_grad_weight = gpu::device_download(device, grad_weight, weight_count);
+            const std::vector<float> expected_grad_bias = gpu::device_download(device, grad_bias, (size_t) out_width);
+            const std::vector<uint16_t> expected_grad_in = gpu::device_download(device, head_grad_hidden, rows * (size_t) width);
+            for (size_t row = 0; row < rows; ++row) {
+                std::copy_n(expected_grad_in.begin() + (ptrdiff_t) (row * (size_t) width), (size_t) width,
+                            expected_grad_hidden.begin() + (ptrdiff_t) (row * both + first));
+            }
+            for (const uint16_t *layer_input : {device_hidden, misaligned_hidden}) {
+                SPC_CUDA(cudaMemsetAsync(grad_weight, 0, weight_count * sizeof(float), device.stream));
+                SPC_CUDA(cudaMemsetAsync(grad_bias, 0, (size_t) out_width * sizeof(float), device.stream));
+                SPC_CUDA(spc_head_output_backward_bf16_strided(device.stream, layer_input + first, (int64_t) both,
+                                                               device_weight, device_gradient, heads.rows, width,
+                                                               out_width, scratch, grad_weight, grad_bias,
+                                                               grad_hidden + first, (int64_t) both));
+                CHECK_ARRAY_EQ(gpu::device_download(device, grad_weight, weight_count), expected_grad_weight);
+                CHECK_ARRAY_EQ(gpu::device_download(device, grad_bias, (size_t) out_width), expected_grad_bias);
+            }
+        }
+        // each head's kernel wrote its columns of the hidden gradients and nothing else
+        CHECK_ARRAY_EQ(gpu::device_download(device, grad_hidden, rows * both), expected_grad_hidden);
+
+        // the sum of the two heads' masked input gradients: the hidden gradients side by side against two buffers
+        const size_t count = rows * (size_t) heads.hidden;
+        const MaskedProductData a = masked_product_data(device, {heads.rows, heads.hidden, heads.width_a}, 161);
+        const MaskedProductData b = masked_product_data(device, {heads.rows, heads.hidden, heads.width_b}, 163);
+        uint8_t *mask = random_relu_mask(device, heads.rows, heads.hidden, 165);
+        const std::vector<uint16_t> gradient_a = gpu::device_download(device, a.gradient, rows * (size_t) heads.width_a);
+        const std::vector<uint16_t> gradient_b = gpu::device_download(device, b.gradient, rows * (size_t) heads.width_b);
+        std::vector<uint16_t> side_by_side(rows * both);
+        for (size_t row = 0; row < rows; ++row) {
+            std::copy_n(gradient_a.begin() + (ptrdiff_t) (row * (size_t) heads.width_a), (size_t) heads.width_a,
+                        side_by_side.begin() + (ptrdiff_t) (row * both));
+            std::copy_n(gradient_b.begin() + (ptrdiff_t) (row * (size_t) heads.width_b), (size_t) heads.width_b,
+                        side_by_side.begin() + (ptrdiff_t) (row * both + (size_t) heads.width_a));
+        }
+        gpu::device_upload(device, grad_hidden, side_by_side);
+        uint16_t *scratch = gpu::device_alloc<uint16_t>(device, count, "strided.sum_scratch");
+        uint16_t *sum = gpu::device_alloc<uint16_t>(device, count, "strided.sum");
+        uint8_t *codes = gpu::device_alloc<uint8_t>(device, count, "strided.codes");
+        int32_t *shift = gpu::device_alloc<int32_t>(device, 2, "strided.shift");
+        uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "strided.amax");
+        const std::vector<int32_t> zero_prediction = {0, 0};
+        auto run = [&](bool strided, bool as_codes) {
+            gpu::device_upload(device, shift, zero_prediction);
+            SPC_CUDA(cudaMemsetAsync(amax, 0, sizeof(uint32_t), device.stream));
+            const uint16_t *first_gradient = strided ? grad_hidden : a.gradient;
+            const uint16_t *second_gradient = strided ? grad_hidden + heads.width_a : b.gradient;
+            SPC_CUDA(spc_bf16_linear_backward_input_masked_sum_strided(
+                device.stream, first_gradient, a.weight_transposed_device, heads.width_a, second_gradient,
+                b.weight_transposed_device, heads.width_b, strided ? (int32_t) both : 0, mask, heads.hidden, heads.rows,
+                scratch, as_codes ? nullptr : sum, as_codes ? SPC_FP8_E5M2 : 0, as_codes ? codes : nullptr,
+                as_codes ? shift : nullptr, amax));
+            return std::tuple{as_codes ? std::vector<uint16_t>{} : gpu::device_download(device, sum, count),
+                              as_codes ? gpu::device_download(device, codes, count) : std::vector<uint8_t>{},
+                              gpu::device_download(device, shift, 1)[0], gpu::device_download(device, amax, 1)[0]};
+        };
+        for (bool as_codes : {false, true}) {
+            const auto expected = run(false, as_codes);
+            const auto strided = run(true, as_codes);
+            CHECK_ARRAY_EQ(std::get<0>(strided), std::get<0>(expected));
+            CHECK_ARRAY_EQ(std::get<1>(strided), std::get<1>(expected));
+            CHECK_EQ(std::get<2>(strided), std::get<2>(expected));
+            CHECK_EQ(std::get<3>(strided), std::get<3>(expected));
+        }
+    }
+}
+
+TEST_CASE(the_heads_kernels_on_strided_rows_give_the_bits_of_rows_without_gaps) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    for (StridedHeads heads : {StridedHeads{4099, 1024, 256, 256}, StridedHeads{130, 1024, 256, 64},
+                               StridedHeads{16384, 1024, 256, 256}, StridedHeads{1, 1024, 256, 256}}) {
+        check_heads_kernels_on_strided_rows(device, heads);
+    }
+    // rejected: strides below a width, and a stride of the sum that is not a multiple of 8 values
+    uint16_t *bits = gpu::device_alloc<uint16_t>(device, 1 << 16, "strided.bits");
+    float *floats = gpu::device_alloc<float>(device, 4096, "strided.floats");
+    uint8_t *bytes = gpu::device_alloc<uint8_t>(device, 1 << 16, "strided.bytes");
+    CHECK(spc_head_output_backward_bf16_strided(device.stream, bits, 7, bits, floats, 4, 8, 2, floats, floats, floats,
+                                                bits, 8) != 0);
+    CHECK(spc_head_output_backward_bf16_strided(device.stream, bits, 8, bits, floats, 4, 8, 2, floats, floats, floats,
+                                                bits, 7) != 0);
+    CHECK(spc_bf16_linear_backward_input_masked_sum_strided(device.stream, bits, bits, 64, bits, bits, 64, 100, bytes,
+                                                            64, 8, bits, bits, 0, nullptr, nullptr, nullptr) != 0);
+    CHECK(spc_bf16_linear_backward_input_masked_sum_strided(device.stream, bits, bits, 64, bits, bits, 64, 56, bytes,
+                                                            64, 8, bits, bits, 0, nullptr, nullptr, nullptr) != 0);
+}
+
 TEST_CASE(the_relu_trunk_products_hold_at_the_production_batch_size) {
     // 393,216 rows, the update's chunk of a production run, for both trunk layer shapes: cuBLASLt chooses its
     // algorithm by shape (here it splits the rows of the weight gradient into 7 or 13 parts), so the small shapes
@@ -1353,6 +1684,25 @@ TEST_CASE(the_relu_trunk_products_hold_at_the_production_batch_size) {
     // the head's second layer has no ReLU behind it
     const LayerShape production_shapes[] = {{393216, 1152, 1024}, {393216, 1024, 1024}, {393216, 1024, 256},
                                             {393216, 256, 12},    {393216, 256, 1}};
+    {
+        // the shared network's two heads side by side: the product over both heads' first layers, forward and
+        // weight gradient, against float64 and against the heads' own products
+        const LayerShape both_heads{393216, 1024, 512};
+        {
+            DeviceFixture fixture;
+            check_forward_against_float64(fixture.device, both_heads, true, true, true);
+        }
+        {
+            DeviceFixture fixture;
+            check_weight_and_bias_gradient(fixture.device, both_heads);
+        }
+        {
+            DeviceFixture fixture;
+            check_side_by_side_first_layers(fixture.device, both_heads.rows, both_heads.in_width, 256, 256);
+        }
+        DeviceFixture fixture;
+        check_heads_kernels_on_strided_rows(fixture.device, {both_heads.rows, both_heads.in_width, 256, 256});
+    }
     for (LayerShape shape : production_shapes) {
         if (shape.out_width >= 64) {
             DeviceFixture fixture;

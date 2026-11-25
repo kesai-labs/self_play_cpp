@@ -206,6 +206,11 @@ std::string resolve_map_dir(const SimEnvConfig &env_config) {
     return (std::filesystem::path(resource_root) / map_dir).string();
 }
 
+void set_resource_root(const std::string &resource_root) {
+    if (resource_root.empty()) return;
+    SPC_CHECK(setenv("SPC_RESOURCE_ROOT", resource_root.c_str(), 1) == 0, "setenv SPC_RESOURCE_ROOT={}", resource_root);
+}
+
 std::vector<std::string> list_map_files(const SimEnvConfig &env_config) {
     std::string map_dir = resolve_map_dir(env_config);
     if (map_dir.empty()) throw EnvError("Invalid OpenGigaFlow configuration at env.map_dir: must be a non-empty path");

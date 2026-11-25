@@ -26,12 +26,16 @@
  *     one. They are sorted by glibc's qsort with the reference's comparator from 3 points up, so the order among
  *     equal distances is the reference's; 2 points are ordered with the comparator directly, as any sort orders two.
  *   - find_lane_and_offroad and its helpers: the reference's statements on the side table's copies of the element
- *     header and the points (x, y, z, heading side by side).
+ *     header and the points. Since 2026-11-24 (evening) the road edges of the window are tested 16 at a time
+ *     (sim_first_crossing_edge) and the first crossed one found before the lanes in front of it are scored, and a
+ *     lane's segment distances are computed 16 at a time (sim_scan_lane_segment_range_avx512); both say why the
+ *     results are the reference's.
  *
  * Assumptions about the verbatim sources (re-check them when sim/drive changes; the drift check forces a look):
  *   1. drive.h c_step, collision_check, update_agent_z with get_neighbors_entities, and find_lane_and_offroad with
- *      lane_segment_distance_sq, scan_lane_segment_range, find_closest_lane_segment, road_edge_segment_crosses_agent
- *      and crosses_road_edge_in_window are what is transcribed below.
+ *      lane_segment_distance_sq, scan_lane_segment_range, find_closest_lane_segment, road_edge_segment_crosses_agent,
+ *      the first test of check_segment_crosses_moving_box (with project_point_to_local) and
+ *      crosses_road_edge_in_window are what is transcribed below.
  *   2. Within c_step's metrics loop no agent's sim_x, sim_y, prev_x, prev_y, radius, removed or sim_valid changes:
  *      compute_metrics changes its own agent's metrics, lane, goals, logs and `stopped` (the infraction behaviours
  *      are IGNORE and STOP), compute_rewards rewards and logs; and c_step reaches collision_check only through
@@ -125,11 +129,74 @@ static int collision_check(Drive *env, int agent_idx) {
 
 /* ---- update_agent_z --------------------------------------------------------------------------------------------- */
 
-static void update_agent_z_fast(Drive *env, Agent *agent, const SimFastMap *map) {
+/* The end of drive.h update_agent_z for the neighbours it found: their distances and heights in list order (count of
+ * them, at least 1; both arrays readable up to the next multiple of 16 entries). The reference sorts the neighbours
+ * by distance with qsort and averages the heights of the first Z_NUM_PT_AVG in that order, so the order decides the
+ * float sum. glibc's qsort is a merge sort here (stable), and for distances without a NaN a stable sort's result is
+ * given by each element's place: the number of smaller distances plus the number of equal ones in front of it. Up
+ * to 32 neighbours get their places from vector compares (16 distances per compare) and their heights are stored at
+ * those places; that replaces the sort's calls of the comparison function through a pointer, which mispredicted
+ * about ten branches per agent and step (perf, 2026-11-25). More neighbours, or a NaN among the distances (the
+ * comparison function calls it equal to everything, and what a merge sort makes of that is its own business), go
+ * through qsort as in the reference. tests/env/test_fast_observations.cpp compares the two on lists with ties, NaN
+ * and every length; it would fail with a C library whose qsort were not stable. */
+SIM_AVX512 static float sim_average_nearest_z(const float *dist, const float *z, int count) {
+    enum { VECTOR_SORT_MAX = 32 };
+    int check_count = (count < Z_NUM_PT_AVG) ? count : Z_NUM_PT_AVG;
+    float sorted_z[VECTOR_SORT_MAX];
+    int sorted = 0;
+    if (count <= VECTOR_SORT_MAX) {
+        __mmask16 in_low = count >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << count) - 1u);
+        __mmask16 in_high = count > 16 ? (__mmask16) ((1u << (count - 16)) - 1u) : (__mmask16) 0;
+        __m512 low = _mm512_maskz_loadu_ps(in_low, dist);
+        __m512 high = _mm512_maskz_loadu_ps(in_high, dist + 16);
+        __mmask16 unordered = _mm512_mask_cmp_ps_mask(in_low, low, low, _CMP_UNORD_Q)
+                              | _mm512_mask_cmp_ps_mask(in_high, high, high, _CMP_UNORD_Q);
+        if (unordered == 0) {
+            for (int i = 0; i < count; i++) {
+                __m512 own = _mm512_set1_ps(dist[i]);
+                unsigned int smaller = (unsigned int) _mm512_mask_cmp_ps_mask(in_low, low, own, _CMP_LT_OQ)
+                                       | ((unsigned int) _mm512_mask_cmp_ps_mask(in_high, high, own, _CMP_LT_OQ) << 16);
+                unsigned int equal = (unsigned int) _mm512_mask_cmp_ps_mask(in_low, low, own, _CMP_EQ_OQ)
+                                     | ((unsigned int) _mm512_mask_cmp_ps_mask(in_high, high, own, _CMP_EQ_OQ) << 16);
+                unsigned int in_front = i >= 32 ? 0xFFFFFFFFu : (1u << i) - 1u;
+                int place = __builtin_popcount(smaller) + __builtin_popcount(equal & in_front);
+                sorted_z[place] = z[i];
+            }
+            sorted = 1;
+        }
+    }
+    float sum_z = 0.0f;
+    if (sorted) {
+        for (int i = 0; i < check_count; i++) {
+            sum_z += sorted_z[i];
+        }
+    } else {
+        /* reference, unchanged (the comparison reads only euclidean_dis, the sum only z) */
+        DepthPoint neighbors[count];
+        for (int i = 0; i < count; i++) {
+            neighbors[i] = (DepthPoint) {0.0f, dist[i], z[i]};
+        }
+        qsort(neighbors, count, sizeof(DepthPoint), compare_depthpoint);
+        for (int i = 0; i < check_count; i++) {
+            sum_z += neighbors[i].z;
+        }
+    }
+    return sum_z / check_count;
+}
+
+/* drive.h update_agent_z on the side table's blocks of points (sim/fast_map.h grid_blocks): the entities of the
+ * 3 x 3 cells in the reference's list order (get_neighbors_entities: at most MAX_LISTED), 16 points at a time.
+ * The reference keeps the points within Z_BUFFER of the agent's height twice, all of them and those of the agent's
+ * current lane, and uses the lane's when there are any; here both lists are written by compressing each vector's
+ * kept lanes behind the list (the lanes stay in order). Each lane computes the reference's dz, dx, dy and
+ * sqrtf(dx * dx + dy * dy + dz * dz) with the same operations in the same order (a vector square root is the scalar
+ * one's result), and fabsf(dz) < Z_BUFFER is false for a NaN in both forms. The scalar loop had two data-dependent
+ * branches per point. */
+SIM_AVX512 static void update_agent_z_fast(Drive *env, Agent *agent, const SimFastMap *map) {
     static const int z_offsets[Z_QUERY_CELL_COUNT][2]
         = {{-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {0, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
     enum { MAX_LISTED = MAX_ENTITIES_PER_CELL * Z_QUERY_CELL_COUNT };
-    /* get_neighbors_entities: the entities of the 3 x 3 cells in this order, at most MAX_LISTED */
     int index = get_grid_index(env, agent->sim_x, agent->sim_y);
     if (index == -1) {
         return;
@@ -137,10 +204,20 @@ static void update_agent_z_fast(Drive *env, Agent *agent, const SimFastMap *map)
     const GridMap *grid = env->grid_map;
     int cell_x = index % grid->grid_cols;
     int cell_y = index / grid->grid_cols;
+    /* distance and height of the kept points: all of them, and the current lane's; 16 spare entries, because whole
+     * vectors are stored */
+    float all_dist[MAX_LISTED + 16];
+    float all_z[MAX_LISTED + 16];
+    float lane_dist[MAX_LISTED + 16];
+    float lane_z[MAX_LISTED + 16];
+    int all_count = 0;
+    int lane_count = 0;
     int listed = 0;
-    int within[MAX_LISTED]; /* grid point indices within Z_BUFFER of the agent, in list order */
-    int within_count = 0;
-    int lane_count = 0; /* of them on the agent's current lane */
+    const __m512 agent_x = _mm512_set1_ps(agent->sim_x);
+    const __m512 agent_y = _mm512_set1_ps(agent->sim_y);
+    const __m512 agent_z = _mm512_set1_ps(agent->sim_z);
+    const __m512 z_buffer = _mm512_set1_ps(Z_BUFFER);
+    const __m512i current_lane = _mm512_set1_epi32(agent->current_lane_idx);
     for (int i = 0; i < Z_QUERY_CELL_COUNT; i++) {
         int nx = cell_x + z_offsets[i][0];
         int ny = cell_y + z_offsets[i][1];
@@ -149,54 +226,44 @@ static void update_agent_z_fast(Drive *env, Agent *agent, const SimFastMap *map)
         }
         int neighbor_idx = ny * grid->grid_cols + nx;
         int count = grid->cell_entities_count[neighbor_idx];
-        if (count <= 0) {
+        int free_entries = MAX_LISTED - listed;
+        int take = count < free_entries ? count : free_entries; /* the reference's list holds at most MAX_LISTED */
+        if (take <= 0) {
             continue;
         }
-        int first = (int) (grid->cells[neighbor_idx] - grid->entity_pool);
-        for (int j = 0; j < count && listed < MAX_LISTED; j++) {
-            listed++;
-            const SimGridPoint *point = &map->grid_points[first + j];
-            float dz = agent->sim_z - point->z;
-            if (!(fabsf(dz) < Z_BUFFER)) {
-                continue;
-            }
-            within[within_count++] = first + j;
-            lane_count += point->entity_idx == agent->current_lane_idx;
+        listed += take;
+        /* the cell's block of the side table: its points' x, y, z and entity indices, `count` of each */
+        const float *block = map->grid_blocks + 4 * (size_t) (grid->cells[neighbor_idx] - grid->entity_pool);
+        for (int j = 0; j < take; j += 16) {
+            int remaining = take - j;
+            __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+            __m512 point_z = _mm512_loadu_ps(block + 2 * count + j);
+            __m512 dz = _mm512_sub_ps(agent_z, point_z);
+            __mmask16 within = _mm512_mask_cmp_ps_mask(in_list, _mm512_abs_ps(dz), z_buffer, _CMP_LT_OQ);
+            __m512 dx = _mm512_sub_ps(agent_x, _mm512_loadu_ps(block + j));
+            __m512 dy = _mm512_sub_ps(agent_y, _mm512_loadu_ps(block + count + j));
+            __m512 dist = _mm512_sqrt_ps(
+                _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy)), _mm512_mul_ps(dz, dz)));
+            __mmask16 on_lane = within & _mm512_cmpeq_epi32_mask(
+                                             _mm512_loadu_si512((const void *) (block + 3 * count + j)), current_lane);
+            _mm512_storeu_ps(all_dist + all_count, _mm512_maskz_compress_ps(within, dist));
+            _mm512_storeu_ps(all_z + all_count, _mm512_maskz_compress_ps(within, point_z));
+            all_count += __builtin_popcount(within);
+            _mm512_storeu_ps(lane_dist + lane_count, _mm512_maskz_compress_ps(on_lane, dist));
+            _mm512_storeu_ps(lane_z + lane_count, _mm512_maskz_compress_ps(on_lane, point_z));
+            lane_count += __builtin_popcount(on_lane);
         }
     }
     if (listed <= 0) {
         return;
     }
     /* the reference's neighbours: the current lane's points if it has any within Z_BUFFER, else all of them */
-    DepthPoint neighbors[MAX_LISTED];
-    int neighbor_count = 0;
-    for (int k = 0; k < within_count; k++) {
-        const SimGridPoint *point = &map->grid_points[within[k]];
-        if (lane_count > 0 && point->entity_idx != agent->current_lane_idx) {
-            continue;
-        }
-        float dz = agent->sim_z - point->z;
-        float dx = agent->sim_x - point->x;
-        float dy = agent->sim_y - point->y;
-        DepthPoint depth_point = {fabsf(dz), sqrtf(dx * dx + dy * dy + dz * dz), point->z};
-        neighbors[neighbor_count++] = depth_point;
-    }
+    int neighbor_count = lane_count > 0 ? lane_count : all_count;
     if (neighbor_count <= 0) {
         return;
     }
-    if (neighbor_count >= 3) {
-        qsort(neighbors, neighbor_count, sizeof(DepthPoint), compare_depthpoint);
-    } else if (neighbor_count == 2 && compare_depthpoint(&neighbors[0], &neighbors[1]) > 0) {
-        DepthPoint swap = neighbors[0];
-        neighbors[0] = neighbors[1];
-        neighbors[1] = swap;
-    }
-    int check_count = (neighbor_count < Z_NUM_PT_AVG) ? neighbor_count : Z_NUM_PT_AVG;
-    float sum_z = 0.0f;
-    for (int i = 0; i < check_count; i++) {
-        sum_z += neighbors[i].z;
-    }
-    agent->sim_z = sum_z / check_count;
+    agent->sim_z = lane_count > 0 ? sim_average_nearest_z(lane_dist, lane_z, neighbor_count)
+                                  : sim_average_nearest_z(all_dist, all_z, neighbor_count);
 }
 
 static void update_agent_z(Drive *env, Agent *agent) {
@@ -210,69 +277,93 @@ static void update_agent_z(Drive *env, Agent *agent) {
 
 /* ---- find_lane_and_offroad -------------------------------------------------------------------------------------- */
 
-/* drive.h lane_segment_distance_sq on the side table's points */
-static inline float sim_lane_segment_distance_sq(
-    const SimRoadPoint *points,
-    int seg_idx,
-    float agent_x,
-    float agent_y,
-    float *cross_out) {
-    float seg_start_x = points[seg_idx].x;
-    float seg_start_y = points[seg_idx].y;
-    float seg_end_x = points[seg_idx + 1].x;
-    float seg_end_y = points[seg_idx + 1].y;
-    float seg_dx = seg_end_x - seg_start_x;
-    float seg_dy = seg_end_y - seg_start_y;
-    float seg_length_sq = seg_dx * seg_dx + seg_dy * seg_dy;
-    float to_agent_x = agent_x - seg_start_x;
-    float to_agent_y = agent_y - seg_start_y;
-    float cross = seg_dx * to_agent_y - seg_dy * to_agent_x;
-    *cross_out = cross;
-    if (seg_length_sq <= 1e-6f) {
-        return to_agent_x * to_agent_x + to_agent_y * to_agent_y;
-    }
-    float t = (to_agent_x * seg_dx + to_agent_y * seg_dy) / seg_length_sq;
-    if (t <= 0.0f) {
-        return to_agent_x * to_agent_x + to_agent_y * to_agent_y;
-    }
-    if (t >= 1.0f) {
-        float dxe = agent_x - seg_end_x;
-        float dye = agent_y - seg_end_y;
-        return dxe * dxe + dye * dye;
-    }
-    return (cross * cross) / seg_length_sq;
-}
-
-/* drive.h scan_lane_segment_range on the side table's points */
-static void sim_scan_lane_segment_range(
-    const SimRoadPoint *points,
+/* drive.h scan_lane_segment_range, 16 segments at a time: lane_segment_distance_sq for the segments first .. last of the
+ * element whose point 0 is x[0], y[0], z[0] (the side table's point arrays, readable 32 entries past the element), then
+ * the reference's choice, the first segment with the smallest distance among those within Z_BUFFER of the agent's height.
+ * A lane lists 3 to 4 segments per window on average and a full scan has about 13 (counted 2026-11-24), so this is
+ * usually one vector step in place of a loop with a division and three hard-to-predict branches per segment.
+ * Each lane computes what the scalar function computes for its segment, with the same operations in the same order
+ * (no FMA in this unit), and the ordered comparisons choose the result as the function's ifs do, also for a NaN. A
+ * segment whose distance is a NaN is never chosen (the reference's `dist_sq < *min_dist_sq` is false for it). */
+SIM_AVX512 static SIM_FORCE_INLINE void sim_scan_lane_segment_range_avx512(
+    const float *x,
+    const float *y,
+    const float *z,
     const Agent *agent,
     int seg_first,
     int seg_last,
     int *closest_seg_idx,
     float *min_dist_sq,
     float *closest_cross) {
-    *closest_seg_idx = 0;
-    *min_dist_sq = 1e18f;
-    *closest_cross = 0.0f;
-    for (int seg_idx = seg_first; seg_idx <= seg_last; seg_idx++) {
-        if (fabsf(points[seg_idx].z - agent->sim_z) > Z_BUFFER) {
+    int best_idx = 0;
+    float best_dist_sq = 1e18f;
+    float best_cross = 0.0f;
+    const __m512 agent_x = _mm512_set1_ps(agent->sim_x);
+    const __m512 agent_y = _mm512_set1_ps(agent->sim_y);
+    const __m512 agent_z = _mm512_set1_ps(agent->sim_z);
+    const __m512 z_buffer = _mm512_set1_ps(Z_BUFFER);
+    const __m512 infinity_v = _mm512_set1_ps(INFINITY);
+    for (int seg = seg_first; seg <= seg_last; seg += 16) {
+        int remaining = seg_last - seg + 1;
+        __mmask16 in_range = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+        /* scan_lane_segment_range: fabsf(points[seg].z - agent->sim_z) > Z_BUFFER skips the segment */
+        __mmask16 near_z = in_range & _mm512_cmp_ps_mask(
+                                          _mm512_abs_ps(_mm512_sub_ps(_mm512_loadu_ps(z + seg), agent_z)), z_buffer,
+                                          _CMP_NGT_UQ);
+        if (near_z == 0) {
             continue;
         }
-        float cross;
-        float dist_sq = sim_lane_segment_distance_sq(points, seg_idx, agent->sim_x, agent->sim_y, &cross);
-        if (dist_sq < *min_dist_sq) {
-            *min_dist_sq = dist_sq;
-            *closest_seg_idx = seg_idx;
-            *closest_cross = cross;
+        __m512 start_x = _mm512_loadu_ps(x + seg);
+        __m512 start_y = _mm512_loadu_ps(y + seg);
+        __m512 end_x = _mm512_loadu_ps(x + seg + 1);
+        __m512 end_y = _mm512_loadu_ps(y + seg + 1);
+        __m512 seg_dx = _mm512_sub_ps(end_x, start_x);
+        __m512 seg_dy = _mm512_sub_ps(end_y, start_y);
+        __m512 seg_length_sq = _mm512_add_ps(_mm512_mul_ps(seg_dx, seg_dx), _mm512_mul_ps(seg_dy, seg_dy));
+        __m512 to_agent_x = _mm512_sub_ps(agent_x, start_x);
+        __m512 to_agent_y = _mm512_sub_ps(agent_y, start_y);
+        __m512 cross = _mm512_sub_ps(_mm512_mul_ps(seg_dx, to_agent_y), _mm512_mul_ps(seg_dy, to_agent_x));
+        __m512 from_start_sq
+            = _mm512_add_ps(_mm512_mul_ps(to_agent_x, to_agent_x), _mm512_mul_ps(to_agent_y, to_agent_y));
+        __m512 t = _mm512_div_ps(
+            _mm512_add_ps(_mm512_mul_ps(to_agent_x, seg_dx), _mm512_mul_ps(to_agent_y, seg_dy)), seg_length_sq);
+        __m512 dxe = _mm512_sub_ps(agent_x, end_x);
+        __m512 dye = _mm512_sub_ps(agent_y, end_y);
+        __m512 from_end_sq = _mm512_add_ps(_mm512_mul_ps(dxe, dxe), _mm512_mul_ps(dye, dye));
+        __m512 on_segment_sq = _mm512_div_ps(_mm512_mul_ps(cross, cross), seg_length_sq);
+        /* seg_length_sq <= 1e-6f or t <= 0: the start point; t >= 1: the end point; else the foot of the perpendicular */
+        __mmask16 at_start = _mm512_cmp_ps_mask(seg_length_sq, _mm512_set1_ps(1e-6f), _CMP_LE_OQ)
+                             | _mm512_cmp_ps_mask(t, _mm512_setzero_ps(), _CMP_LE_OQ);
+        __mmask16 at_end = _mm512_cmp_ps_mask(t, _mm512_set1_ps(1.0f), _CMP_GE_OQ);
+        __m512 dist_sq = _mm512_mask_mov_ps(_mm512_mask_mov_ps(on_segment_sq, at_end, from_end_sq), at_start,
+                                            from_start_sq);
+        /* the first segment of the vector with its smallest distance; segments out of range, skipped, or with a
+         * NaN distance never win */
+        __mmask16 candidates = near_z & _mm512_cmp_ps_mask(dist_sq, dist_sq, _CMP_ORD_Q);
+        __m512 considered = _mm512_mask_mov_ps(infinity_v, candidates, dist_sq);
+        float vector_min = _mm512_reduce_min_ps(considered);
+        if (vector_min < best_dist_sq) {
+            __mmask16 holds_min = candidates & _mm512_cmp_ps_mask(considered, _mm512_set1_ps(vector_min), _CMP_EQ_OQ);
+            int lane = __builtin_ctz((unsigned int) holds_min);
+            float cross_values[16];
+            _mm512_storeu_ps(cross_values, cross);
+            best_dist_sq = vector_min;
+            best_idx = seg + lane;
+            best_cross = cross_values[lane];
         }
     }
+    *closest_seg_idx = best_idx;
+    *min_dist_sq = best_dist_sq;
+    *closest_cross = best_cross;
 }
 
-/* drive.h find_closest_lane_segment on the side table's element and points */
-static bool sim_find_closest_lane_segment(
+/* drive.h find_closest_lane_segment on the side table's element and points (x, y, z: the element's points in the side
+ * table's three arrays) */
+SIM_AVX512 static SIM_FORCE_INLINE bool sim_find_closest_lane_segment(
     const SimRoadElement *element,
-    const SimRoadPoint *points,
+    const float *x,
+    const float *y,
+    const float *z,
     const Agent *agent,
     const LaneQueryEntry *entry,
     float window_margin_m,
@@ -280,8 +371,10 @@ static bool sim_find_closest_lane_segment(
     int *closest_seg_idx,
     float *min_dist_sq,
     float *closest_cross) {
-    sim_scan_lane_segment_range(
-        points,
+    sim_scan_lane_segment_range_avx512(
+        x,
+        y,
+        z,
         agent,
         entry->seg_first,
         entry->seg_last,
@@ -296,14 +389,8 @@ static bool sim_find_closest_lane_segment(
     if (unlisted_reach_m > max_distance_m && listed_dist_m > max_distance_m) {
         return false;
     }
-    sim_scan_lane_segment_range(
-        points,
-        agent,
-        0,
-        element->segment_size - 2,
-        closest_seg_idx,
-        min_dist_sq,
-        closest_cross);
+    sim_scan_lane_segment_range_avx512(
+        x, y, z, agent, 0, element->segment_size - 2, closest_seg_idx, min_dist_sq, closest_cross);
     return true;
 }
 
@@ -320,23 +407,157 @@ static bool sim_road_edge_segment_crosses_agent(const SimRoadPoint *points, int 
         agent);
 }
 
-/* drive.h crosses_road_edge_in_window on the side table */
-static bool sim_crosses_road_edge_in_window(Drive *env, const SimFastMap *map, Agent *agent, int cell_idx) {
-    GridMap *grid = env->grid_map;
-    const LaneQueryEntry *entries = &grid->lane_query_pool[grid->lane_query_offset[cell_idx]];
-    int entry_count = grid->lane_query_offset[cell_idx + 1] - grid->lane_query_offset[cell_idx];
+/* The first entry of a cell's lane query list whose road-edge segment the agent's sweep crosses
+ * (road_edge_segment_crosses_agent), or entry_count: where the reference's loops over the list stop. first_query is
+ * the list's position in grid->lane_query_pool (and in map->query_edge).
+ *
+ * The reference tests one segment at a time: its height against the agent's, then check_segment_crosses_moving_box,
+ * which first projects the segment's two end points into the agent's previous and current frame and returns false
+ * when all four lie beyond one face of its box. Nearly every segment of a window ends there (the window is 25 m wide,
+ * the box a car). Here that part runs for 16 entries at a time, with the reference's operations in its order (see
+ * the file comment), and only the segments it does not rule out get the reference's function, in list order. The
+ * vector minimum and maximum differ from fminf and fmaxf only for a NaN and in the sign of a zero; a zero's sign
+ * does not change a comparison, and an entry with a NaN among its eight coordinates is not ruled out here, so the
+ * reference's function decides it. */
+SIM_AVX512 static SIM_FORCE_INLINE int sim_first_crossing_edge(
+    const SimFastMap *map,
+    const LaneQueryEntry *entries,
+    int first_query,
+    int entry_count,
+    Agent *agent) {
+    const uint32_t *query_edge = map->query_edge + first_query;
+    float half_length = agent->sim_length / 2.0f, half_width = agent->sim_width / 2.0f;
+    const __m512 prev_x = _mm512_set1_ps(agent->prev_x);
+    const __m512 prev_y = _mm512_set1_ps(agent->prev_y);
+    const __m512 prev_cos = _mm512_set1_ps(agent->prev_cos_heading);
+    const __m512 prev_sin = _mm512_set1_ps(agent->prev_sin_heading);
+    const __m512 cur_x = _mm512_set1_ps(agent->sim_x);
+    const __m512 cur_y = _mm512_set1_ps(agent->sim_y);
+    const __m512 cur_cos = _mm512_set1_ps(agent->cos_heading);
+    const __m512 cur_sin = _mm512_set1_ps(agent->sin_heading);
+    const __m512 agent_z = _mm512_set1_ps(agent->sim_z);
+    const __m512 z_buffer = _mm512_set1_ps(Z_BUFFER);
+    const __m512 half_length_v = _mm512_set1_ps(half_length);
+    const __m512 half_width_v = _mm512_set1_ps(half_width);
+    const __m512 minus_half_length = _mm512_set1_ps(-half_length);
+    const __m512 minus_half_width = _mm512_set1_ps(-half_width);
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512i not_an_edge = _mm512_set1_epi32((int) SIM_QUERY_NOT_AN_EDGE);
+    const __m512i one = _mm512_set1_epi32(1);
+    /* floats 0, 2, .. 14 of the first operand, then of the second: the x of 16 (x, y) pairs; the odd ones: the y */
+    const __m512i even_floats = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i odd_floats = _mm512_set_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    for (int base = 0; base < entry_count; base += 16) {
+        int remaining = entry_count - base;
+        __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+        __m512i point = _mm512_maskz_loadu_epi32(in_list, query_edge + base);
+        __mmask16 edges = in_list & _mm512_cmpneq_epi32_mask(point, not_an_edge);
+        if (edges == 0) {
+            continue;
+        }
+        /* road_edge_segment_crosses_agent: fabsf(points[seg].z - agent->sim_z) > Z_BUFFER rules the segment out */
+        __m512 z = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), edges, point, map->edge_z, 4);
+        __mmask16 near_z
+            = edges & _mm512_cmp_ps_mask(_mm512_abs_ps(_mm512_sub_ps(z, agent_z)), z_buffer, _CMP_NGT_UQ);
+        if (near_z == 0) {
+            continue;
+        }
+        /* the end points a = point seg and b = point seg + 1: x and y as one 64-bit gather element each */
+        __m512i next_point = _mm512_add_epi32(point, one);
+        __m512 a_low = _mm512_castsi512_ps(_mm512_mask_i32gather_epi64(
+            _mm512_setzero_si512(), (__mmask8) near_z, _mm512_castsi512_si256(point), map->edge_xy, 8));
+        __m512 a_high = _mm512_castsi512_ps(_mm512_mask_i32gather_epi64(
+            _mm512_setzero_si512(), (__mmask8) (near_z >> 8), _mm512_extracti64x4_epi64(point, 1), map->edge_xy, 8));
+        __m512 b_low = _mm512_castsi512_ps(_mm512_mask_i32gather_epi64(
+            _mm512_setzero_si512(), (__mmask8) near_z, _mm512_castsi512_si256(next_point), map->edge_xy, 8));
+        __m512 b_high = _mm512_castsi512_ps(_mm512_mask_i32gather_epi64(
+            _mm512_setzero_si512(), (__mmask8) (near_z >> 8), _mm512_extracti64x4_epi64(next_point, 1), map->edge_xy,
+            8));
+        __m512 ax = _mm512_permutex2var_ps(a_low, even_floats, a_high);
+        __m512 ay = _mm512_permutex2var_ps(a_low, odd_floats, a_high);
+        __m512 bx = _mm512_permutex2var_ps(b_low, even_floats, b_high);
+        __m512 by = _mm512_permutex2var_ps(b_low, odd_floats, b_high);
+        /* project_point_to_local: dx = x - centre_x, dy = y - centre_y; local_x = dx * cos + dy * sin;
+         * local_y = -dx * sin + dy * cos */
+#define SIM_PROJECT(px, py, centre_x, centre_y, cos_v, sin_v, out_x, out_y)                                          \
+    do {                                                                                                               \
+        __m512 dx_ = _mm512_sub_ps(px, centre_x);                                                                      \
+        __m512 dy_ = _mm512_sub_ps(py, centre_y);                                                                      \
+        out_x = _mm512_add_ps(_mm512_mul_ps(dx_, cos_v), _mm512_mul_ps(dy_, sin_v));                                   \
+        out_y = _mm512_add_ps(_mm512_mul_ps(_mm512_xor_ps(dx_, sign_bit), sin_v), _mm512_mul_ps(dy_, cos_v));          \
+    } while (0)
+        __m512 a_prev_x, a_prev_y, b_prev_x, b_prev_y, a_cur_x, a_cur_y, b_cur_x, b_cur_y;
+        SIM_PROJECT(ax, ay, prev_x, prev_y, prev_cos, prev_sin, a_prev_x, a_prev_y);
+        SIM_PROJECT(bx, by, prev_x, prev_y, prev_cos, prev_sin, b_prev_x, b_prev_y);
+        SIM_PROJECT(ax, ay, cur_x, cur_y, cur_cos, cur_sin, a_cur_x, a_cur_y);
+        SIM_PROJECT(bx, by, cur_x, cur_y, cur_cos, cur_sin, b_cur_x, b_cur_y);
+#undef SIM_PROJECT
+        /* "all four endpoint positions beyond one face of the box" */
+        __m512 min_x = _mm512_min_ps(_mm512_min_ps(a_prev_x, b_prev_x), _mm512_min_ps(a_cur_x, b_cur_x));
+        __m512 max_x = _mm512_max_ps(_mm512_max_ps(a_prev_x, b_prev_x), _mm512_max_ps(a_cur_x, b_cur_x));
+        __m512 min_y = _mm512_min_ps(_mm512_min_ps(a_prev_y, b_prev_y), _mm512_min_ps(a_cur_y, b_cur_y));
+        __m512 max_y = _mm512_max_ps(_mm512_max_ps(a_prev_y, b_prev_y), _mm512_max_ps(a_cur_y, b_cur_y));
+        __mmask16 ruled_out = _mm512_cmp_ps_mask(min_x, half_length_v, _CMP_GT_OQ)
+                              | _mm512_cmp_ps_mask(max_x, minus_half_length, _CMP_LT_OQ)
+                              | _mm512_cmp_ps_mask(min_y, half_width_v, _CMP_GT_OQ)
+                              | _mm512_cmp_ps_mask(max_y, minus_half_width, _CMP_LT_OQ);
+        __mmask16 has_nan = _mm512_cmp_ps_mask(a_prev_x, b_prev_x, _CMP_UNORD_Q)
+                            | _mm512_cmp_ps_mask(a_cur_x, b_cur_x, _CMP_UNORD_Q)
+                            | _mm512_cmp_ps_mask(a_prev_y, b_prev_y, _CMP_UNORD_Q)
+                            | _mm512_cmp_ps_mask(a_cur_y, b_cur_y, _CMP_UNORD_Q);
+        unsigned int open = (unsigned int) (near_z & ((__mmask16) ~ruled_out | has_nan));
+        while (open != 0) {
+            int i = base + __builtin_ctz(open);
+            open &= open - 1;
+            const SimRoadElement *element = &map->elements[entries[i].entity_idx];
+            if (sim_road_edge_segment_crosses_agent(&map->points[element->first_point], entries[i].seg_first, agent)) {
+                return i;
+            }
+        }
+    }
+    return entry_count;
+}
+
+/* The same, one entry at a time, for a map without the edge tables: the reference's loop. */
+static int sim_first_crossing_edge_scalar(
+    const SimFastMap *map,
+    const LaneQueryEntry *entries,
+    int entry_count,
+    Agent *agent) {
     for (int i = 0; i < entry_count; i++) {
         const SimRoadElement *element = &map->elements[entries[i].entity_idx];
         if (is_road_edge(element->type)
             && sim_road_edge_segment_crosses_agent(&map->points[element->first_point], entries[i].seg_first, agent)) {
-            return true;
+            return i;
         }
     }
-    return false;
+    return entry_count;
+}
+
+/* (SIM_AVX512 on this and the next two functions: they inline SIM_FORCE_INLINE helpers, which a function without
+ * the target attribute cannot when the unit is built for the baseline x86-64, SPC_SIM_ARCH_FLAGS empty. They run only
+ * with a fast-path context, which exists only on a CPU with AVX-512: sim_fast_env_for.) */
+SIM_AVX512 static inline int sim_first_crossing(
+    const SimFastMap *map,
+    const GridMap *grid,
+    int cell_idx,
+    Agent *agent) {
+    int first_query = grid->lane_query_offset[cell_idx];
+    int entry_count = grid->lane_query_offset[cell_idx + 1] - first_query;
+    const LaneQueryEntry *entries = &grid->lane_query_pool[first_query];
+    return map->query_edge != NULL ? sim_first_crossing_edge(map, entries, first_query, entry_count, agent)
+                                   : sim_first_crossing_edge_scalar(map, entries, entry_count, agent);
+}
+
+/* drive.h crosses_road_edge_in_window on the side table */
+SIM_AVX512 static bool sim_crosses_road_edge_in_window(Drive *env, const SimFastMap *map, Agent *agent, int cell_idx) {
+    GridMap *grid = env->grid_map;
+    int entry_count = grid->lane_query_offset[cell_idx + 1] - grid->lane_query_offset[cell_idx];
+    return sim_first_crossing(map, grid, cell_idx, agent) < entry_count;
 }
 
 /* drive.h find_lane_and_offroad on the side table, statement by statement */
-static void find_lane_and_offroad_fast(
+SIM_AVX512 static void find_lane_and_offroad_fast(
     Drive *env,
     const SimFastMap *map,
     Agent *agent,
@@ -367,18 +588,22 @@ static void find_lane_and_offroad_fast(
 
     float max_distance_threshold = 3.0f * agent->sim_width;
 
-    // Window candidates in grid order: road edges (offroad crossing) and drivable lanes (association)
-    for (int i = 0; i < entry_count; i++) {
+    /* The reference walks the window's candidates in grid order: a road edge is tested for the off-road crossing and
+     * ends the walk when it is crossed, a drivable lane is scored for the association. The edges' tests do not depend
+     * on the lanes, so the first crossed edge is found first (16 entries at a time) and the lanes in front of it are
+     * scored afterwards: the same lanes in the same order. */
+    int lanes_end = entry_count;
+    if (entry_count > 0) {
+        lanes_end = sim_first_crossing(map, grid, cell_idx, agent);
+        is_offroad = lanes_end < entry_count;
+    }
+    for (int i = 0; i < lanes_end; i++) {
         const LaneQueryEntry *entry = &entries[i];
         int entity_idx = entry->entity_idx;
         const SimRoadElement *element = &map->elements[entity_idx];
         const SimRoadPoint *points = &map->points[element->first_point];
 
         if (is_road_edge(element->type)) {
-            is_offroad = sim_road_edge_segment_crosses_agent(points, entry->seg_first, agent);
-            if (is_offroad) {
-                break;
-            }
             continue;
         }
 
@@ -386,7 +611,9 @@ static void find_lane_and_offroad_fast(
         float min_dist_sq, closest_cross;
         if (!sim_find_closest_lane_segment(
                 element,
-                points,
+                &map->point_x[element->first_point],
+                &map->point_y[element->first_point],
+                &map->point_z[element->first_point],
                 agent,
                 entry,
                 window_margin_m,

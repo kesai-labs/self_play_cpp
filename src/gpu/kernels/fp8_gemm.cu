@@ -434,11 +434,18 @@ constexpr int BF16_OPERANDS = 2;
 // first launch reported in *amax_out, writes its shift to shift[0], and returns at once in every block when it is the
 // predicted one; otherwise it computes the product again and writes the codes at that scale. The codes are then
 // spc_fp8_cast_bf16_with_amax's codes of the bf16 output, bit for bit.
+// slack (gpu_api.h, spc_fp8_linear_backward_input_masked_codes_slack): 0 is the rule above. With slack > 0 the
+// resolving launch also keeps a predicted scale that is up to `slack` binades larger than the tensor's, and when it
+// must write the codes again it takes the tensor's scale plus slack / 2 binades, so that the next passes' largest
+// magnitudes may move by a binade either way without another product. The codes are then
+// spc_fp8_cast_bf16_with_amax's codes for a largest magnitude that is up to 2^slack times the true one: other
+// numbers than the emulation's.
 struct CodesOut {
     uint8_t *codes = nullptr;  // [rows][n_width], or NULL: the output is bf16 (out)
     int32_t *shift = nullptr;  // [2]
     int format = SPC_FP8_E4M3;
     int resolve = 0;
+    int slack = 0;
 };
 
 // Byte offset of (row, column) in a tile of 64-byte rows: the four 16-byte chunks of a row are permuted by bits 1-2
@@ -465,6 +472,9 @@ struct SecondProduct {
     const uint8_t *b = nullptr;  // [n_width][k_width bytes]
     int k_width = 0;             // bytes
     uint16_t *first_out = nullptr;
+    // bytes from one row of a to the next, for both products of the sum (their a operands may be columns of one wider
+    // buffer); 0: each product's k_width, rows without gaps
+    int a_row_bytes = 0;
 };
 
 
@@ -499,8 +509,16 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
     if (codes_out.codes != nullptr) {
         if (codes_out.resolve) {
             code_scale = fp8_tensor_scale(*amax_out, codes_out.format);
-            if (first_block) codes_out.shift[0] = code_scale.shift;
-            if (!code_scale.not_finite && code_scale.shift == codes_out.shift[1]) return;  // the predicted scale
+            const int predicted = codes_out.shift[1];
+            // the predicted scale stays when it is the tensor's, or (slack) up to slack binades larger
+            const bool keep = !code_scale.not_finite && predicted >= code_scale.shift &&
+                              predicted <= code_scale.shift + codes_out.slack;
+            if (!keep && codes_out.slack > 0 && !code_scale.not_finite && *amax_out != 0u) {
+                const int centred = min(code_scale.shift + codes_out.slack / 2, FP8_SHIFT_MAX);
+                code_scale = Fp8TensorScale{fp8_scale(centred), centred, false};
+            }
+            if (first_block) codes_out.shift[0] = keep ? predicted : code_scale.shift;
+            if (keep) return;
         } else {
             const int predicted = codes_out.shift[0];
             if (first_block) codes_out.shift[1] = predicted;
@@ -537,7 +555,11 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
         for (int q = tid; q < BM * (BK / 16); q += THREADS) {
             const int row = q >> 2, chunk = q & 3;
             const bool a_valid = m0 + row < row_count;  // zeros past the end
-            const uint8_t *a_src = a_valid ? a_rows + (int64_t) (m0 + row) * k_bytes + k0 + chunk * 16 : a_rows;
+            int a_row_bytes = k_bytes;
+            if constexpr (EPILOGUE == INPUT_GRADIENT_SUM) {
+                if (second.a_row_bytes != 0) a_row_bytes = second.a_row_bytes;
+            }
+            const uint8_t *a_src = a_valid ? a_rows + (int64_t) (m0 + row) * a_row_bytes + k0 + chunk * 16 : a_rows;
             cp_async16_or_zero(smem_u32(a_tile + tile_offset(row, chunk * 16)), a_src, a_valid);
         }
         #pragma unroll
@@ -954,12 +976,47 @@ int spc_bf16_linear_backward_input_masked_sum(spc_stream_t stream, const uint16_
                                               int32_t row_count, uint16_t *first_scratch, uint16_t *grad_in,
                                               int32_t codes_format, uint8_t *codes_out, int32_t *codes_shift,
                                               uint32_t *amax_out) {
+    return spc_bf16_linear_backward_input_masked_sum_strided(
+        stream, grad_out_a, weight_transposed_a, out_width_a, grad_out_b, weight_transposed_b, out_width_b, 0,
+        input_relu_mask, in_width, row_count, first_scratch, grad_in, codes_format, codes_out, codes_shift, amax_out);
+}
+
+int spc_bf16_linear_backward_input_masked_sum_strided(spc_stream_t stream, const uint16_t *grad_out_a,
+                                                      const uint16_t *weight_transposed_a, int32_t out_width_a,
+                                                      const uint16_t *grad_out_b, const uint16_t *weight_transposed_b,
+                                                      int32_t out_width_b, int32_t grad_out_row_stride,
+                                                      const uint8_t *input_relu_mask, int32_t in_width,
+                                                      int32_t row_count, uint16_t *first_scratch, uint16_t *grad_in,
+                                                      int32_t codes_format, uint8_t *codes_out, int32_t *codes_shift,
+                                                      uint32_t *amax_out) {
+    return spc_bf16_linear_backward_input_masked_sum_strided_slack(
+        stream, grad_out_a, weight_transposed_a, out_width_a, grad_out_b, weight_transposed_b, out_width_b,
+        grad_out_row_stride, input_relu_mask, in_width, row_count, first_scratch, grad_in, codes_format, codes_out,
+        codes_shift, amax_out, 0);
+}
+
+int spc_bf16_linear_backward_input_masked_sum_strided_slack(spc_stream_t stream, const uint16_t *grad_out_a,
+                                                            const uint16_t *weight_transposed_a, int32_t out_width_a,
+                                                            const uint16_t *grad_out_b,
+                                                            const uint16_t *weight_transposed_b, int32_t out_width_b,
+                                                            int32_t grad_out_row_stride, const uint8_t *input_relu_mask,
+                                                            int32_t in_width, int32_t row_count, uint16_t *first_scratch,
+                                                            uint16_t *grad_in, int32_t codes_format, uint8_t *codes_out,
+                                                            int32_t *codes_shift, uint32_t *amax_out,
+                                                            int32_t scale_slack) {
     if (input_relu_mask == nullptr || first_scratch == nullptr || out_width_a <= 0 || out_width_a % 32 != 0 ||
-        out_width_b <= 0 || out_width_b % 32 != 0) {
+        out_width_b <= 0 || out_width_b % 32 != 0 || scale_slack < 0 || scale_slack > SPC_FP8_SCALE_SLACK_MAX) {
+        return (int) cudaErrorInvalidValue;
+    }
+    // a stride: both layers' gradient rows are read in 16-byte pieces, so it is a multiple of 8 values, and no row
+    // is shorter than the wider layer
+    if (grad_out_row_stride != 0 &&
+        (grad_out_row_stride % 8 != 0 || grad_out_row_stride < out_width_a || grad_out_row_stride < out_width_b)) {
         return (int) cudaErrorInvalidValue;
     }
     const tn::SecondProduct second{.a = (const uint8_t *) grad_out_b, .b = (const uint8_t *) weight_transposed_b,
-                                   .k_width = out_width_b * 2, .first_out = first_scratch};
+                                   .k_width = out_width_b * 2, .first_out = first_scratch,
+                                   .a_row_bytes = grad_out_row_stride * 2};
     if (codes_out == nullptr) {
         if (grad_in == nullptr) return (int) cudaErrorInvalidValue;
         return tn::launch_linear<tn::INPUT_GRADIENT_SUM>(
@@ -971,7 +1028,8 @@ int spc_bf16_linear_backward_input_masked_sum(spc_stream_t stream, const uint16_
         return (int) cudaErrorInvalidValue;
     }
     for (int resolve = 0; resolve < 2; ++resolve) {
-        const tn::CodesOut codes{.codes = codes_out, .shift = codes_shift, .format = codes_format, .resolve = resolve};
+        const tn::CodesOut codes{.codes = codes_out, .shift = codes_shift, .format = codes_format, .resolve = resolve,
+                                 .slack = scale_slack};
         const int error = tn::launch_linear<tn::INPUT_GRADIENT_SUM>(
             stream, (const uint8_t *) grad_out_a, nullptr, nullptr, tn::BF16_OPERANDS,
             (const uint8_t *) weight_transposed_a, nullptr, nullptr, nullptr, input_relu_mask, out_width_a * 2,
@@ -1005,13 +1063,27 @@ int spc_fp8_linear_backward_input_masked_codes(spc_stream_t stream, const uint8_
                                                const uint8_t *input_relu_mask, int32_t in_width, int32_t out_width,
                                                int32_t row_count, int32_t codes_format, uint8_t *codes_out,
                                                int32_t *codes_shift, uint32_t *amax_out) {
+    return spc_fp8_linear_backward_input_masked_codes_slack(
+        stream, grad_out, grad_out_shift, grad_out_format, weight_transposed, weight_shift, input_relu_mask, in_width,
+        out_width, row_count, codes_format, codes_out, codes_shift, amax_out, 0);
+}
+
+int spc_fp8_linear_backward_input_masked_codes_slack(spc_stream_t stream, const uint8_t *grad_out,
+                                                     const int32_t *grad_out_shift, int32_t grad_out_format,
+                                                     const uint8_t *weight_transposed, const int32_t *weight_shift,
+                                                     const uint8_t *input_relu_mask, int32_t in_width,
+                                                     int32_t out_width, int32_t row_count, int32_t codes_format,
+                                                     uint8_t *codes_out, int32_t *codes_shift, uint32_t *amax_out,
+                                                     int32_t scale_slack) {
     if (input_relu_mask == nullptr || grad_out_shift == nullptr || weight_shift == nullptr || codes_out == nullptr ||
         codes_shift == nullptr || amax_out == nullptr ||
-        (codes_format != SPC_FP8_E4M3 && codes_format != SPC_FP8_E5M2)) {
+        (codes_format != SPC_FP8_E4M3 && codes_format != SPC_FP8_E5M2) || scale_slack < 0 ||
+        scale_slack > SPC_FP8_SCALE_SLACK_MAX) {
         return (int) cudaErrorInvalidValue;
     }
     for (int resolve = 0; resolve < 2; ++resolve) {
-        const tn::CodesOut codes{.codes = codes_out, .shift = codes_shift, .format = codes_format, .resolve = resolve};
+        const tn::CodesOut codes{.codes = codes_out, .shift = codes_shift, .format = codes_format, .resolve = resolve,
+                                 .slack = scale_slack};
         const int error = tn::launch_linear<tn::INPUT_GRADIENT>(
             stream, grad_out, grad_out_shift, nullptr, grad_out_format, weight_transposed, weight_shift, nullptr,
             nullptr, input_relu_mask, out_width, in_width, row_count, nullptr, nullptr, amax_out, codes);

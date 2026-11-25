@@ -143,7 +143,16 @@ struct Fp8Options {
     // its operands in blocks of 32 values along the summed dimension, each block with its own scale (MXFP8), instead of
     // one scale per tensor. Other numbers than the emulation's. Needs native with Fp8Emulation::all.
     bool block_scaling = false;
+    // Gradient scales that may stay (extensions.fp8_scaling: tensor_sticky; gpu_api.h,
+    // spc_fp8_linear_backward_input_masked_codes_slack): the trunk's inner gradients and the gradient of its output
+    // keep the scale of the pass before while it is at most two binades larger than their largest magnitude asks
+    // for, instead of computing their product again whenever that magnitude crosses a power of two. Per-tensor
+    // scales otherwise. Other numbers than the emulation's. Needs native with Fp8Emulation::all.
+    bool sticky_gradient_scale = false;
 };
+// scale_slack of the gradient products with sticky_gradient_scale: a kept scale is 0 to 2 binades above the tensor's,
+// a new one 1 above
+inline constexpr int FP8_STICKY_GRADIENT_SLACK = 2;
 // The trunk's products run natively: native with Fp8Emulation::all. ("forward" keeps an emulated trunk: its backward
 // pass reads the rounded inputs as bf16, which the native forward pass does not write.)
 bool fp8_native_trunk(const Fp8Options &fp8);
@@ -251,10 +260,13 @@ struct NetworkWeights {
     std::array<uint16_t *, 3> head_w1_pieces = {nullptr, nullptr, nullptr};
     // bf16 copies of the head's weights and biases, PyTorch (out, in) layout, for PolicyDesign::fp32_heads == false
     // (null otherwise): head_w1 [head width][hidden], head_b1 [head width], head_w2 [outputs][head width],
-    // head_b2 [outputs]
+    // head_b2 [outputs]. Shared network whose heads compute side by side (policy.cpp shared_heads_side_by_side): the
+    // critic's head_w1 and head_b1 lie right behind the actor's in the actor's buffers, so the actor's pointers are
+    // also the weight [actor + critic head width][hidden] and the bias of the one product that computes both heads'
+    // first layers.
     uint16_t *head_w1 = nullptr, *head_b1 = nullptr, *head_w2 = nullptr, *head_b2 = nullptr;
-    // shared network whose heads' input gradients run in one kernel (policy.cpp shared_heads_in_one_kernel; null
-    // otherwise): head_w1 transposed, [hidden][head width]
+    // shared network whose heads compute side by side (null otherwise): head_w1 transposed, [hidden][head width],
+    // for the kernel that gives both heads' gradient of the trunk's output
     uint16_t *head_w1_transposed = nullptr;
     // slot encoder buffers that are written by policy_refresh_weights (the pointers above are const views)
     struct EncoderBuffers {
@@ -380,21 +392,25 @@ struct TrainWorkspace {
     float *grad_head_hidden = nullptr;      // f32 [rows][head width]
     float *grad_head_in = nullptr;          // f32 [rows][hidden]
     // bf16 heads (null otherwise). The head reads trunk_in[layer count], the trunk's output, directly.
-    uint16_t *head_hidden_bf16 = nullptr;   // bf16 [rows][head width], after ReLU (the backward's ReLU mask too)
+    // head_hidden_bf16: bf16 [rows][head width], after ReLU (the backward's ReLU mask too). Shared network whose
+    // heads compute side by side (policy.cpp shared_heads_side_by_side): [rows][actor + critic head width], each
+    // row the actor's hidden values and then the critic's, and critic_head_hidden_bf16 points at the critic's
+    // columns of row 0 (rows actor + critic head width values apart, no buffer of its own).
+    uint16_t *head_hidden_bf16 = nullptr;
     uint16_t *head_out_bf16 = nullptr;      // bf16 [rows][outputs]; head_out is its cast
     // Shared network (PolicyDesign::shared_network; null otherwise): the critic head's buffers. The fields above are
     // then the actor head's, and both heads read trunk_in[layer count].
     float *critic_head_out = nullptr;              // f32 [rows][1]: the values
     float *critic_grad_head_out = nullptr;         // f32 [rows][1]: the value loss gradient, set by the caller
-    uint16_t *critic_head_hidden_bf16 = nullptr;   // bf16 [rows][critic head width], after ReLU
+    uint16_t *critic_head_hidden_bf16 = nullptr;   // bf16 [rows][critic head width], after ReLU (see head_hidden_bf16)
     uint16_t *critic_head_out_bf16 = nullptr;      // bf16 [rows][1]
     uint16_t *grad_c = nullptr;                    // bf16, like grad_a: the critic head's gradient of the trunk's output
     uint16_t *grad_a = nullptr;             // bf16 [rows][widest bf16 activation row]: max(concat, hidden), with bf16
     uint16_t *grad_b = nullptr;             // heads also the head widths
     uint16_t *grad_weight = nullptr;        // bf16: one weight gradient at a time, a trunk or head layer's [out][in]
                                             // or an encoder's second layer [D][D]
-    uint16_t *grad_bias = nullptr;          // bf16 [max(hidden, head width, outputs)]: one bias gradient at a time
-                                            // (ReLU trunk)
+    uint16_t *grad_bias = nullptr;          // bf16 [max(hidden, both head widths, outputs)]: one bias gradient at a
+                                            // time, or both heads' first layers' (ReLU trunk)
     float *column_sum_scratch = nullptr;    // f32 scratch of the bias gradients
     SpcSlotEncoderScratch encoder_scratch{};
     uint32_t *fp8_amax = nullptr;           // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
@@ -446,7 +462,17 @@ void policy_backward(gpu::Device &device, Policy &policy, Network network, Train
 // workspace.head_out and the values in workspace.critic_head_out. Backward: reads workspace.grad_head_out (the
 // logits' gradient) and workspace.critic_grad_head_out (the values' gradient), adds both heads' parameter gradients
 // and, from the bf16 sum of the heads' gradients of the trunk's output, the backbone's to policy.grads.
+// gradients_final (optional): called once inside the backward pass, when everything queued on the device's stream so
+// far leaves the gradients of policy.grads[begin, end) final for this pass and nothing after it in the pass reads or
+// writes them. It is the range of the trunk and both heads (the encoders' tensors come first in the buffer and their
+// backward pass, about two fifths of the pass's time, comes last), so a caller with several ranks can start that
+// range's sum over the ranks there and let it travel while the encoders compute (ppo_update.cpp).
+struct GradientsFinal {
+    void (*call)(void *context, int64_t begin, int64_t end) = nullptr;
+    void *context = nullptr;
+};
 void policy_forward_train_shared(gpu::Device &device, const Policy &policy, TrainWorkspace &workspace, int row_count);
-void policy_backward_shared(gpu::Device &device, Policy &policy, TrainWorkspace &workspace, int row_count);
+void policy_backward_shared(gpu::Device &device, Policy &policy, TrainWorkspace &workspace, int row_count,
+                            const GradientsFinal &gradients_final = {});
 
 }  // namespace spc

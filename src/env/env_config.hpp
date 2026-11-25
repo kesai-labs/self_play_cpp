@@ -46,6 +46,11 @@ std::string env_config_error(const SimEnvConfig &env_config);
 // non-empty, else they stay relative to the current directory (like the reference, which runs from its root).
 std::string resolve_map_dir(const SimEnvConfig &env_config);
 
+// runtime.resource_root for this process: a non-empty root becomes $SPC_RESOURCE_ROOT (and so what resolve_map_dir
+// and spc_eval's benchmark file resolve against, in place of a value from the environment); an empty one changes
+// nothing. spc_train and spc_eval call it once, before they validate the env section.
+void set_resource_root(const std::string &resource_root);
+
 // The sorted .bin files of the resolved map_dir (or the one .bin file it names), validated like
 // _validate_map_resources: at least one map, num_maps <= available, and num_maps == available unless
 // allow_map_subset. Throws EnvError.

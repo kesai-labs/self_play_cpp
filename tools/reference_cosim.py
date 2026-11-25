@@ -13,20 +13,30 @@ temporary copy of eval/, which then runs as eval/ did before the removal:
     tools/export_nuplan_page_goldens.py     the nuPlan pages' goldens (tests/golden/nuplan/pages_*), with
                                             NUPLAN_PAGES_REFERENCE_FILES: the reference's
                                             scripts/eval/render_obs_html.py
+    tools/export_alpasim_goldens.py         the AlpaSim driver's goldens (tests/golden/alpasim), with
+                                            ALPASIM_REFERENCE_FILES: what alpasim-training's teacher imports
+    tools/export_alpasim_page_goldens.py    the AlpaSim pages' goldens (tests/golden/alpasim/pages_*), with
+                                            ALPASIM_PAGES_REFERENCE_FILES: the reference's render_alpasim_obs_html.py
 
     tree = materialize(reference_root, destination)      # destination/: opengigaflow, data_utils, scripts/eval
     server = write_server_wrapper(tree, python, path)     # an executable for COSIM_SERVER_BINARY
 
 The rest of the tree is eval/'s own (its adapted arch.py and torch.py load this trainer's runs), with the simulator
-binding as eval/ has it built (cd eval && <python> setup.py build_ext --inplace, or tools/run_eval_tests.sh).
+binding as eval/ has it built (cd eval && <python> setup.py build_ext --inplace, or tools/run_eval_tests.sh), or
+built for another Python inside the copy (build_binding). The exporters' shared helpers are here too: the golden run
+with a .pt model (run_dir_with_pt) and the text forms of the goldens (hex_double, hex_float32, replay_lines).
 Standard library only, any Python 3.7+ (tools/replay_cosim_messages.py imports it).
 """
 
+import json
 import os
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
+import sys
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +78,16 @@ NUPLAN_REFERENCE_FILES = (
 # the reference's nuPlan replay pages, which eval/ replaced on 2026-11-24 (eval/scripts/eval/nuplan_page_data.py, then
 # spc_cosim_pages --nuplan): tools/export_nuplan_page_goldens.py runs it
 NUPLAN_PAGES_REFERENCE_FILES = ("scripts/eval/render_obs_html.py",)
+# the reference's AlpaSim replay pages, which eval/ replaced on 2026-11-24 (eval/scripts/eval/alpasim_page_data.py, then
+# spc_cosim_pages --alpasim; the script imports render_page from render_obs_html.py): tools/export_alpasim_page_goldens.py
+ALPASIM_PAGES_REFERENCE_FILES = ("scripts/eval/render_obs_html.py", "scripts/eval/render_alpasim_obs_html.py")
+# what alpasim-training's AlpaSim teacher (alpagym_distill/teacher: shadow_scene.py, driver.py) imports from the
+# reference that eval/ no longer holds (the C++ co-sims replaced them): tools/export_alpasim_goldens.py runs it
+ALPASIM_REFERENCE_FILES = (
+    "opengigaflow/ocean/cosim/goals.py",
+    "opengigaflow/ocean/cosim/obs_replay.py",
+)
+GOLDEN_RUN_DIR = REPO_ROOT / "tests" / "golden" / "cosim" / "run_reference"  # a small run of the reference design
 COPIED_PARTS = ("opengigaflow", "data_utils", "scripts/eval")  # what of eval/ those files import or read
 POLICY_SERVER = "opengigaflow/ocean/cosim/carla/lb1/policy_server.py"
 
@@ -128,3 +148,55 @@ def write_server_wrapper(tree, python, path):
     )
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+def build_binding(tree, python):
+    """The reference's simulator binding for this Python, built inside the temporary tree (materialize)."""
+    for name in ("setup.py", "pyproject.toml", "MANIFEST.in"):
+        if (EVAL_ROOT / name).is_file():
+            shutil.copy(str(EVAL_ROOT / name), str(Path(tree) / name))
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", CC="gcc", NO_TRAIN="1")
+    built = subprocess.run(
+        [python, "-B", "setup.py", "build_ext", "--inplace", "--force"], cwd=str(tree), env=env,
+        capture_output=True, text=True, check=False,
+    )
+    if built.returncode != 0:
+        raise RuntimeError(f"building the binding failed:\n{built.stdout[-3000:]}\n{built.stderr[-3000:]}")
+
+
+def run_dir_with_pt(work, run_dir=GOLDEN_RUN_DIR, python=sys.executable):
+    """work/run: run_dir's settings with its model as final_model.pt (tools/convert_checkpoint.py to-pt, run by
+    python, which needs torch). Returns the .pt path."""
+    run = Path(work) / "run"
+    run.mkdir()
+    for name in ("config.yaml", "config_full.yaml"):
+        shutil.copy(str(Path(run_dir) / name), str(run / name))
+    subprocess.run(
+        [python, "-B", str(REPO_ROOT / "tools" / "convert_checkpoint.py"), "to-pt",
+         str(Path(run_dir) / "final_model.safetensors"), str(run / "final_model.pt")],
+        check=True, capture_output=True,
+    )
+    return run / "final_model.pt"
+
+
+def hex_double(value):
+    return float(value).hex()
+
+
+def hex_float32(value):
+    """A float32 value's bits, 8 hex digits."""
+    return f"{struct.unpack('<I', struct.pack('<f', float(value)))[0]:08x}"
+
+
+def replay_lines(replay_path, map_bin, placeholder):
+    """A co-sim replay (.replay.zlib) as golden lines: its data size, its header (map_bin's path as placeholder) and
+    every chunk's size and CRC32."""
+    raw = zlib.decompress(Path(replay_path).read_bytes())
+    header_length = struct.unpack("<I", raw[:4])[0]
+    header = raw[4 : 4 + header_length].decode("utf-8")
+    data_start = 4 + header_length + ((-(4 + header_length)) % 4)
+    out = [f"replay_data {len(raw) - data_start}", "replay_header " + header.replace(str(map_bin), placeholder)]
+    for name, meta in json.loads(header)["chunks"].items():
+        chunk = raw[data_start + meta["offset"] : data_start + meta["offset"] + meta["nbytes"]]
+        out.append(f"replay_chunk {name} {meta['nbytes']} {zlib.crc32(chunk):08x}")
+    return out

@@ -6,13 +6,17 @@
 #include "env/futex_sequence.hpp"
 #include "env/seed_chain.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -43,10 +47,13 @@ void page_buffer_free(PageBuffer &buffer) {
     buffer = PageBuffer{};
 }
 
-// One worker thread's mailbox. The driver writes command/reset_seed, then publishes them by advancing
-// command_sequence; the worker writes its results, then publishes them by setting done_sequence to the command's
-// sequence number. Both go through futex_sequence.hpp (release store + futex wake, acquire load + futex wait), so each
-// side reads the other's fields only after seeing the matching sequence.
+struct ExecutorGroup;
+
+// One worker's mailbox. The driver writes command/reset_seed, then publishes them by advancing command_sequence
+// (worker threads) or by queueing the command with its sequence number in the worker's ExecutorGroup (executors);
+// whoever runs the command writes the results, then publishes them by setting done_sequence to the command's
+// sequence number. Publishing goes through futex_sequence.hpp (release store + futex wake, acquire load + futex
+// wait) or through the group's mutex, so each side reads the other's fields only after seeing the matching sequence.
 struct alignas(64) WorkerSlot {
     // fixed before the thread starts
     int worker_idx = 0;
@@ -64,12 +71,54 @@ struct alignas(64) WorkerSlot {
     bool failed = false;   // sticky: a failed worker runs no further command
     std::string failure;
     std::vector<int> affinity;
-    // worker thread only
+    // the thread that runs the worker's command only (one command of a worker is in flight at a time)
     DriveWorker *drive_worker = nullptr;
+    bool rows_touched = false;  // executors: the worker's rows have had their first touch (a worker thread does it at start)
     // driver thread only
     uint32_t posted_sequence = 0;
     bool pending = false;
-    std::thread thread;
+    std::thread thread;                        // worker threads: the worker's own thread
+    ExecutorGroup *executor_group = nullptr;   // executors: where the worker's commands go; fixed before the first one
+};
+
+// A piece's executors help another piece only if that one was planned with this many times their own piece's workers
+// per hardware thread, or more. Measured on the cluster (2026-11-25, 4 ranks of 60 CPUs on one socket; jobs 10600,
+// 10687, 10731, 10752): a step that runs in another cache domain finds neither its worker's state nor its map in
+// that domain's cache, so help between pieces of the same load made every rank's rollouts 3 to 5 % longer (7 to
+// 12 % of the steps moved), while without any help the reference's plan lets its fullest piece pace the rank (10
+// workers on 4 hardware threads where the others have 2.1 per thread: 1.53 s per rollout against 1.33 to 1.41 s).
+// With this bar the fuller pieces of that plan are helped (ratios 1.18 for the piece at 2.5 workers per thread, 1.06
+// to 1.09 for the pieces at 2.25): 2 % of those ranks' steps move and all four ranks take 1.35 to 1.39 s. A bar of
+// 1.1 left the pieces at 2.25 out and their rank at 1.42 s. On the even plan (WorkerSpread::even) only its emptiest
+// piece helps its fullest (2.0 against 2.19), under 1 % of the steps, with no measurable effect.
+constexpr double EXECUTOR_HELP_LOAD_RATIO = 1.05;
+
+// Executors (EnvPoolConfig::worker_executors): one cache-domain piece of the pool's CPUs. The commands of its workers
+// wait here in the order in which they were posted, and one thread per hardware thread of the piece runs them, each
+// from start to end. An executor whose piece has nothing queued runs a command that waits in a clearly fuller piece
+// (take_waiting_command_elsewhere, EXECUTOR_HELP_LOAD_RATIO), so a crowded piece does not pace the pool while
+// hardware threads idle next to it. Locks: one group's mutex at a time, never two.
+struct ExecutorGroup {
+    struct PostedCommand {
+        WorkerSlot *slot;
+        uint32_t sequence;
+    };
+    std::vector<int> cpus;  // the piece's hardware threads, sorted; executor i is pinned to cpus[i]
+    int worker_count = 0;   // the workers planned into the piece
+    // fixed before the executors start: the fuller pieces this piece's executors help, and the pieces that help it
+    std::vector<ExecutorGroup *> helped_pieces;
+    std::vector<ExecutorGroup *> helping_pieces;
+    std::mutex mutex;
+    std::condition_variable changed;    // a command was posted, help was called for, or stop was set
+    std::condition_variable started;    // an executor has pinned itself
+    std::deque<PostedCommand> posted;   // guarded by mutex
+    int waiting_count = 0;              // guarded by mutex: executors of the piece that wait in `changed`
+    int help_calls = 0;                 // guarded by mutex: another piece asked a waiting executor to look around
+    bool stop = false;                  // guarded by mutex
+    size_t started_count = 0;           // guarded by mutex
+    std::atomic<int64_t> helped_count{0};  // commands of other pieces that this piece's executors ran
+    std::vector<std::vector<int>> executor_affinities;  // [cpus.size()]: what executor i may run on, as it recorded it
+    std::vector<std::thread> executors;
 };
 
 }  // namespace
@@ -104,6 +153,7 @@ struct EnvPool {
     PageBuffer truncations;           // [agent_count] uint8
     PageBuffer masks;                 // [agent_count] uint8
     std::vector<std::unique_ptr<WorkerSlot>> slots;
+    std::vector<std::unique_ptr<ExecutorGroup>> executor_groups;  // empty with worker threads
     WorkerPinningPlan pinning;
     std::vector<CacheDomainShare> worker_shares;
     std::vector<std::vector<int>> worker_affinities;
@@ -194,6 +244,25 @@ void run_worker_command(const EnvPool &pool, WorkerSlot &slot, WorkerCommand com
     }
 }
 
+// Runs the command the driver posted to the slot and publishes its end under the command's sequence number: the body
+// of a worker thread's loop and of an executor's.
+void run_posted_command(const EnvPool &pool, WorkerSlot &slot, uint32_t sequence) {
+    const WorkerCommand command = slot.command;
+    slot.log_emitted = false;
+    if (command == WorkerCommand::exit) {
+        drive_worker_destroy(slot.drive_worker);
+        slot.drive_worker = nullptr;
+    } else if (!slot.failed) {
+        try {
+            run_worker_command(pool, slot, command);
+        } catch (const std::exception &error) {
+            slot.failed = true;
+            slot.failure = error.what();
+        }
+    }
+    futex_sequence_publish(slot.done_sequence, sequence);
+}
+
 void worker_main(const EnvPool *pool, WorkerSlot *slot) {
     if (!slot->allowed_cpus.empty()) set_current_thread_affinity(slot->allowed_cpus);
     slot->affinity = current_thread_affinity();
@@ -201,21 +270,98 @@ void worker_main(const EnvPool *pool, WorkerSlot *slot) {
     uint32_t seen_sequence = 0;
     while (true) {
         seen_sequence = futex_sequence_wait_change(slot->command_sequence, seen_sequence);
-        WorkerCommand command = slot->command;
-        slot->log_emitted = false;
-        if (command == WorkerCommand::exit) {
-            drive_worker_destroy(slot->drive_worker);
-            slot->drive_worker = nullptr;
-        } else if (!slot->failed) {
-            try {
-                run_worker_command(*pool, *slot, command);
-            } catch (const std::exception &error) {
-                slot->failed = true;
-                slot->failure = error.what();
+        const bool last_command = slot->command == WorkerCommand::exit;  // read before the driver may post again
+        run_posted_command(*pool, *slot, seen_sequence);
+        if (last_command) return;
+    }
+}
+
+// For an executor whose own piece has nothing queued: a command that waits in one of the fuller pieces it helps
+// without an executor of that piece free for it, the oldest one of the piece where the most wait. A step leaves its
+// cache domain only in exchange for a hardware thread that would have been idle; its worker's later steps are queued
+// at home again.
+bool take_waiting_command_elsewhere(ExecutorGroup &group, ExecutorGroup::PostedCommand &posted) {
+    while (true) {
+        ExecutorGroup *fullest = nullptr;
+        int most_waiting = 0;
+        for (ExecutorGroup *other : group.helped_pieces) {
+            std::lock_guard lock(other->mutex);
+            const int waiting = static_cast<int>(other->posted.size()) - other->waiting_count;
+            if (waiting > most_waiting) {
+                most_waiting = waiting;
+                fullest = other;
             }
         }
-        futex_sequence_publish(slot->done_sequence, seen_sequence);
-        if (command == WorkerCommand::exit) return;
+        if (fullest == nullptr) return false;
+        std::lock_guard lock(fullest->mutex);
+        if (static_cast<int>(fullest->posted.size()) <= fullest->waiting_count) continue;  // taken meanwhile: look again
+        posted = fullest->posted.front();
+        fullest->posted.pop_front();
+        group.helped_count.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+}
+
+// A command was posted to `group` and none of its executors is free for it: wakes one waiting executor of a piece
+// that helps this one, if there is one that neither a command of its own piece nor an earlier call will take.
+void call_for_help(ExecutorGroup &group) {
+    for (ExecutorGroup *other : group.helping_pieces) {
+        {
+            std::lock_guard lock(other->mutex);
+            if (other->waiting_count <= other->help_calls + static_cast<int>(other->posted.size())) continue;
+            other->help_calls += 1;
+        }
+        other->changed.notify_one();
+        return;
+    }
+}
+
+// The executor of one hardware thread of a cache-domain piece: takes the piece's oldest posted command and runs it to
+// its end, whichever of the piece's workers it belongs to; with nothing queued for its piece, a command that waits in
+// another piece. No two commands of one worker are in flight, so a worker's state is only ever used by one thread at
+// a time; the simulator keeps nothing per thread between calls (sim.c sets its thread-local context around every
+// call).
+void executor_main(const EnvPool *pool, ExecutorGroup *group, size_t executor_idx) {
+    const int cpu[1] = {group->cpus[executor_idx]};
+    set_current_thread_affinity(cpu);
+    {
+        std::lock_guard lock(group->mutex);
+        group->executor_affinities[executor_idx] = current_thread_affinity();
+        group->started_count += 1;
+    }
+    group->started.notify_all();
+    while (true) {
+        ExecutorGroup::PostedCommand posted{};
+        bool have_command = false;
+        bool pass_call_on = false;
+        {
+            std::lock_guard lock(group->mutex);
+            if (!group->posted.empty()) {
+                posted = group->posted.front();
+                group->posted.pop_front();
+                have_command = true;
+                // a call for help may have woken this executor instead of one without work
+                pass_call_on = group->help_calls > 0 && group->waiting_count > 0;
+            } else if (group->stop) {
+                return;  // every command posted to the piece has run
+            } else if (group->help_calls > 0) {
+                group->help_calls -= 1;  // this executor is the one that looks around
+            }
+        }
+        if (pass_call_on) group->changed.notify_one();
+        if (!have_command) have_command = take_waiting_command_elsewhere(*group, posted);
+        if (!have_command) {
+            std::unique_lock lock(group->mutex);
+            group->waiting_count += 1;
+            group->changed.wait(lock, [&] { return group->stop || !group->posted.empty() || group->help_calls > 0; });
+            group->waiting_count -= 1;
+            continue;
+        }
+        if (!posted.slot->rows_touched) {
+            initialize_worker_rows(*pool, posted.slot->worker_idx);
+            posted.slot->rows_touched = true;
+        }
+        run_posted_command(*pool, *posted.slot, posted.sequence);
     }
 }
 
@@ -225,6 +371,18 @@ void post_command(WorkerSlot &slot, WorkerCommand command, std::optional<uint64_
     slot.reset_seed = reset_seed;
     slot.posted_sequence += 1;
     slot.pending = true;
+    if (slot.executor_group != nullptr) {
+        ExecutorGroup &group = *slot.executor_group;
+        bool no_executor_free = false;
+        {
+            std::lock_guard lock(group.mutex);
+            group.posted.push_back({&slot, slot.posted_sequence});
+            no_executor_free = static_cast<int>(group.posted.size()) > group.waiting_count;
+        }
+        group.changed.notify_one();
+        if (no_executor_free && !group.helping_pieces.empty()) call_for_help(group);
+        return;
+    }
     futex_sequence_publish(slot.command_sequence, slot.posted_sequence);
 }
 
@@ -256,6 +414,23 @@ void teardown(EnvPool *pool) {
     for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
         if (slot->thread.joinable()) slot->thread.join();
     }
+    // Executors: every worker that was given a command ends it and gives up its simulator, then the executors end.
+    for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
+        if (slot->executor_group == nullptr || slot->posted_sequence == 0) continue;
+        wait_command_done(*slot);
+        post_command(*slot, WorkerCommand::exit, std::nullopt);
+    }
+    for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
+        if (slot->executor_group != nullptr) wait_command_done(*slot);
+    }
+    for (std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+        {
+            std::lock_guard lock(group->mutex);
+            group->stop = true;
+        }
+        group->changed.notify_all();
+        for (std::thread &executor : group->executors) executor.join();
+    }
     if (pool->driver_bound) env_pool_release_driver_thread(pool);
     if (pool->map_cache_preloaded) {
         try {
@@ -284,13 +459,59 @@ void start_workers(EnvPool *pool) {
         if (!pool->worker_shares.empty()) slot->share = pool->worker_shares[static_cast<size_t>(worker_idx)];
         pool->slots.push_back(std::move(slot));
     }
-    for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
-        post_command(*slot, WorkerCommand::create, std::nullopt);  // published before the thread exists
-        slot->thread = std::thread(worker_main, pool, slot.get());
+    if (pool->pool_config.worker_executors) {
+        // one group per cache-domain piece (the workers of a piece have the same allowed CPUs), in the order in
+        // which the workers name them
+        for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
+            SPC_CHECK(!slot->allowed_cpus.empty(), "worker {} has no CPUs for its executors", slot->worker_idx);
+            for (std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+                if (group->cpus == slot->allowed_cpus) slot->executor_group = group.get();
+            }
+            if (slot->executor_group != nullptr) continue;
+            pool->executor_groups.push_back(std::make_unique<ExecutorGroup>());
+            slot->executor_group = pool->executor_groups.back().get();
+            slot->executor_group->cpus = slot->allowed_cpus;
+            slot->executor_group->executor_affinities.resize(slot->allowed_cpus.size());
+        }
+        for (std::unique_ptr<WorkerSlot> &slot : pool->slots) slot->executor_group->worker_count += 1;
+        // who helps whom: only a piece that is clearly fuller gets help (EXECUTOR_HELP_LOAD_RATIO)
+        for (std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+            for (std::unique_ptr<ExecutorGroup> &other : pool->executor_groups) {
+                // workers per hardware thread of `other` >= ratio * those of `group`, without the divisions
+                const double other_load = static_cast<double>(other->worker_count) * static_cast<double>(group->cpus.size());
+                const double own_load = static_cast<double>(group->worker_count) * static_cast<double>(other->cpus.size());
+                if (other != group && other_load >= EXECUTOR_HELP_LOAD_RATIO * own_load) {
+                    group->helped_pieces.push_back(other.get());
+                    other->helping_pieces.push_back(group.get());
+                }
+            }
+        }
+        for (std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+            for (size_t executor_idx = 0; executor_idx < group->cpus.size(); ++executor_idx) {
+                group->executors.emplace_back(executor_main, pool, group.get(), executor_idx);
+            }
+        }
+        for (std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+            std::unique_lock lock(group->mutex);
+            group->started.wait(lock, [&] { return group->started_count == group->cpus.size(); });
+        }
+        for (std::unique_ptr<WorkerSlot> &slot : pool->slots) post_command(*slot, WorkerCommand::create, std::nullopt);
+    } else {
+        for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
+            post_command(*slot, WorkerCommand::create, std::nullopt);  // published before the thread exists
+            slot->thread = std::thread(worker_main, pool, slot.get());
+        }
     }
     int failed_worker = -1;
     for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
         if (!wait_command_done(*slot) && failed_worker < 0) failed_worker = slot->worker_idx;
+        if (slot->executor_group != nullptr) {
+            // a worker runs wherever one of its piece's executors runs
+            for (const std::vector<int> &executor_affinity : slot->executor_group->executor_affinities) {
+                slot->affinity.insert(slot->affinity.end(), executor_affinity.begin(), executor_affinity.end());
+            }
+            std::sort(slot->affinity.begin(), slot->affinity.end());
+        }
         pool->worker_affinities.push_back(slot->affinity);
     }
     if (failed_worker >= 0) throw_worker_failure(*pool->slots[static_cast<size_t>(failed_worker)]);
@@ -306,6 +527,9 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
     SPC_CHECK(pool_config.cache_domain_shares_override.empty()
                   || pool_config.cache_domain_shares_override.size() == static_cast<size_t>(pool_config.worker_count),
               "cache_domain_shares_override needs one share per worker");
+    if (pool_config.worker_executors && !pool_config.pin_workers) {
+        throw EnvError("worker_executors needs pin_workers: an executor belongs to one hardware thread");
+    }
     std::string config_error = env_config_error(env_config);
     if (!config_error.empty()) throw EnvError(config_error);
 
@@ -342,8 +566,12 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
             pool->pinning =
                 plan_worker_pinning(read_cpu_cores(current_thread_affinity()), pool_config.worker_count,
                                     pool_config.reserve_driver_core ? DriverCore::reserved : DriverCore::shared,
-                                    pool_config.workers_float_in_cache_domain ? WorkerAffinity::cache_domain
-                                                                              : WorkerAffinity::hardware_thread);
+                                    // executors: a worker's CPUs are its cache-domain piece, served by the
+                                    // piece's executors
+                                    pool_config.workers_float_in_cache_domain || pool_config.worker_executors
+                                        ? WorkerAffinity::cache_domain
+                                        : WorkerAffinity::hardware_thread,
+                                    pool_config.even_worker_spread ? WorkerSpread::even : WorkerSpread::reference);
             pool->worker_shares = pool->pinning.worker_shares;
         }
         if (!pool_config.cache_domain_shares_override.empty()) {
@@ -567,6 +795,28 @@ EnvPoolObservationBuffer env_pool_observation_buffer(EnvPool *pool) {
 
 const std::vector<int> &env_pool_worker_cpus(const EnvPool *pool) {
     return pool->pinning.worker_cpus;
+}
+
+std::string env_pool_worker_plan_text(const EnvPool *pool) {
+    return pool->pinning.worker_cpus.empty() ? std::string() : describe_worker_plan(pool->pinning);
+}
+
+int64_t env_pool_helped_command_count(const EnvPool *pool) {
+    int64_t count = 0;
+    for (const std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+        count += group->helped_count.load(std::memory_order_relaxed);
+    }
+    return count;
+}
+
+std::vector<int> env_pool_executor_cpus(const EnvPool *pool) {
+    std::vector<int> cpus;
+    for (const std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+        for (const std::vector<int> &executor_affinity : group->executor_affinities) {
+            cpus.insert(cpus.end(), executor_affinity.begin(), executor_affinity.end());
+        }
+    }
+    return cpus;
 }
 
 const std::vector<int> &env_pool_driver_cpus(const EnvPool *pool) {

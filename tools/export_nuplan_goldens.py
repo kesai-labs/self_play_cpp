@@ -34,7 +34,6 @@ import gzip
 import json
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -49,6 +48,13 @@ EVAL_ROOT = REPO_ROOT / "eval"
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 import convert_checkpoint  # noqa: E402  (tools/convert_checkpoint.py: the trainer's model file -> .pt)
 import reference_cosim  # noqa: E402  (tools/reference_cosim.py: eval/ with the reference's files put back)
+from reference_cosim import (  # noqa: E402  (the exporters' shared helpers)
+    build_binding,
+    hex_double,
+    hex_float32,
+    replay_lines,
+    run_dir_with_pt,
+)
 
 CITY = "us-pa-pittsburgh-hazelwood"
 SCENARIO_TYPES = (
@@ -170,54 +176,6 @@ class RecordingPlanner(OpenGigaFlowPlanner):
 '''
 
 
-def hex_double(value):
-    return float(value).hex()
-
-
-def hex_float32(value):
-    """A float32 value's bits, 8 hex digits."""
-    return f"{struct.unpack('<I', struct.pack('<f', float(value)))[0]:08x}"
-
-
-def replay_lines(replay_path, city_bin):
-    raw = zlib.decompress(replay_path.read_bytes())
-    header_length = struct.unpack("<I", raw[:4])[0]
-    header = raw[4 : 4 + header_length].decode("utf-8")
-    data_start = 4 + header_length + ((-(4 + header_length)) % 4)
-    out = [f"replay_data {len(raw) - data_start}", "replay_header " + header.replace(str(city_bin), CITY_BIN_PLACEHOLDER)]
-    for name, meta in json.loads(header)["chunks"].items():
-        chunk = raw[data_start + meta["offset"] : data_start + meta["offset"] + meta["nbytes"]]
-        out.append(f"replay_chunk {name} {meta['nbytes']} {zlib.crc32(chunk):08x}")
-    return out
-
-
-def build_binding(tree, python):
-    """The reference's simulator binding for this Python, built inside the temporary tree."""
-    for name in ("setup.py", "pyproject.toml", "MANIFEST.in"):
-        if (EVAL_ROOT / name).is_file():
-            shutil.copy(EVAL_ROOT / name, tree / name)
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", CC="gcc", NO_TRAIN="1")
-    built = subprocess.run(
-        [python, "-B", "setup.py", "build_ext", "--inplace", "--force"], cwd=tree, env=env, capture_output=True,
-        text=True, check=False,
-    )
-    if built.returncode != 0:
-        raise RuntimeError(f"building the binding failed:\n{built.stdout[-3000:]}\n{built.stderr[-3000:]}")
-
-
-def run_dir_with_pt(work):
-    run = work / "run"
-    run.mkdir()
-    for name in ("config.yaml", "config_full.yaml"):
-        shutil.copy(RUN_DIR / name, run / name)
-    subprocess.run(
-        [sys.executable, "-B", str(REPO_ROOT / "tools" / "convert_checkpoint.py"), "to-pt",
-         str(RUN_DIR / "final_model.safetensors"), str(run / "final_model.pt")],
-        check=True, capture_output=True,
-    )
-    return run / "final_model.pt"
-
-
 def write_scenario(out, record_dir, token, city_bin, obs_html_dir):
     record = torch.load(record_dir / f"{token}.record.pt", weights_only=False)
     once, steps = record["once"], record["steps"]
@@ -257,7 +215,7 @@ def write_scenario(out, record_dir, token, city_bin, obs_html_dir):
         )
     replay = obs_html_dir / f"{token}.replay.zlib"
     if replay.is_file():
-        lines.extend(replay_lines(replay, city_bin))
+        lines.extend(replay_lines(replay, city_bin, CITY_BIN_PLACEHOLDER))
     (out / f"{token}.expected.txt").write_text("\n".join(lines) + "\n")
 
     policies = [step["policy"] for step in steps]

@@ -1,0 +1,135 @@
+{
+ "scenes": [
+  {
+   "scene_id": "clipgt-00000000-aaaa-bbbb-cccc-dddddddddddd",
+   "session_uuid": "00000000000000000000000000000000",
+   "num_steps": 140,
+   "num_executed_poses": 160,
+   "metrics": [
+    [
+     "collision_any",
+     "0x1.6345785d8a000p+54"
+    ],
+    [
+     "collision_at_fault",
+     "0x1.5555555555555p-2"
+    ],
+    [
+     "offroad",
+     "0x1.c000000000000p+2"
+    ],
+    [
+     "progress",
+     "0x1.4f8b588e368f1p-17"
+    ],
+    [
+     "dist_to_gt_trajectory",
+     "0x1.edd2f1a9fbe77p+6"
+    ],
+    [
+     "wrong_lane",
+     "0x1.5555555555555p-2"
+    ]
+   ]
+  },
+  {
+   "scene_id": "clipgt-00000001-aaaa-bbbb-cccc-dddddddddddd",
+   "session_uuid": "00000000000000000000000000000001",
+   "num_steps": 141,
+   "num_executed_poses": 161,
+   "metrics": [
+    [
+     "collision_any",
+     "0x1.56e1fc2f8f359p-997"
+    ],
+    [
+     "collision_at_fault",
+     "0x1.5555555555555p-2"
+    ],
+    [
+     "offroad",
+     "0x1.0000000000000p+0"
+    ],
+    [
+     "progress",
+     "0x1.5555555555555p-2"
+    ],
+    [
+     "dist_to_gt_trajectory",
+     "0x0.0p+0"
+    ],
+    [
+     "wrong_lane",
+     "0x1.56e1fc2f8f359p-997"
+    ]
+   ]
+  },
+  {
+   "scene_id": "clipgt-00000002-aaaa-bbbb-cccc-dddddddddddd",
+   "session_uuid": "00000000000000000000000000000002",
+   "num_steps": 142,
+   "num_executed_poses": 162,
+   "metrics": [
+    [
+     "collision_any",
+     "0x1.999999999999ap-4"
+    ],
+    [
+     "collision_at_fault",
+     "0x1.c000000000000p+2"
+    ],
+    [
+     "progress",
+     "0x1.6345785d8a000p+54"
+    ],
+    [
+     "dist_to_gt_trajectory",
+     "0x1.6345785d8a000p+54"
+    ],
+    [
+     "wrong_lane",
+     "0x1.56e1fc2f8f359p-997"
+    ]
+   ]
+  },
+  {
+   "scene_id": "clipgt-00000003-aaaa-bbbb-cccc-dddddddddddd",
+   "session_uuid": "00000000000000000000000000000003",
+   "num_steps": 143,
+   "num_executed_poses": 163,
+   "metrics": [
+    [
+     "collision_any",
+     "0x1.c000000000000p+2"
+    ],
+    [
+     "collision_at_fault",
+     "0x1.c000000000000p+2"
+    ],
+    [
+     "offroad",
+     "0x1.56e1fc2f8f359p-997"
+    ],
+    [
+     "progress",
+     "-0x1.8000000000000p-1"
+    ],
+    [
+     "dist_to_gt_trajectory",
+     "0x1.4f8b588e368f1p-17"
+    ],
+    [
+     "wrong_lane",
+     "0x1.6345785d8a000p+54"
+    ]
+   ]
+  }
+ ],
+ "failed_scenes": [
+  {
+   "scene_id": "clipgt-ffffffff-aaaa-bbbb-cccc-dddddddddddd",
+   "session_uuid": "ffffffffffffffffffffffffffffffff",
+   "error": "Traceback: 'renderer' said \"no\": timeout\nsecond line"
+  }
+ ]
+}

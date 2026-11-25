@@ -18,7 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SIM_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,bmi,bmi2")))
+#define SIM_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,bmi,bmi2,f16c")))
+/* For the few fast-path helpers that gcc 16 leaves as calls although their callers' loops hold every argument in
+ * registers (the road candidate scan, the lane segment scan, the road-edge test): inlining them was worth 1 % of a
+ * loaded simulator by itself and 2 % with the road selection of both kinds in one function (dev PC, 2026-11-25;
+ * forcing others inline, the partner selection or the road rows, lost about 1 %). Written behind `static`. */
+#define SIM_FORCE_INLINE inline __attribute__((always_inline))
 
 /* Set by sim.c on entry to every function that can reach a fast path: 1 = the calling SimVecEnv wants the reference's
  * functions (sim_vec_env_use_reference_observations; the name predates the fast paths outside the observations). */
@@ -30,7 +35,8 @@ __attribute__((constructor)) static void sim_detect_avx512(void) {
     __builtin_cpu_init();
     g_sim_avx512_available = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")
                              && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl")
-                             && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2");
+                             && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2")
+                             && __builtin_cpu_supports("f16c");
 }
 
 /* 64-byte aligned memory of at least bytes (rounded up to whole cache lines), or NULL. */
@@ -40,14 +46,6 @@ static void *sim_alloc_lines(size_t bytes) {
 }
 
 /* ---- Per-map side table -------------------------------------------------------------------------------------- */
-
-/* A grid entity's road point (update_agent_z): road_elements[entity_idx].{x,y,z}[geometry_idx]. */
-typedef struct SimGridPoint {
-    float x;
-    float y;
-    float z;
-    int entity_idx;
-} SimGridPoint;
 
 /* One point of a road element (find_lane_and_offroad): x[i], y[i], z[i], headings[i] side by side, so a segment's two
  * end points and its height and heading share a cache line instead of coming from four arrays. */
@@ -82,25 +80,141 @@ typedef struct SimRoadSegment {
 } SimRoadSegment;
 _Static_assert(sizeof(SimRoadSegment) == sizeof(RoadObservationSegment), "a segment record stays 32 bytes");
 
+/* A grid entity's observation midpoint alone, for the road scan: 8 bytes per entity, so a whole map's midpoints are
+ * about 40 KB and stay in the core's first two cache levels, where the 32-byte records (160 KB per map) did not: the
+ * scan's gathers were 36 % of a loaded simulator's second-level cache misses (perf, 2026-11-24). The scan tests about
+ * 200 candidates per agent and keeps 65; only those rows read the records. */
+typedef struct SimSegmentMidpoint {
+    float x;
+    float y;
+} SimSegmentMidpoint;
+
+#define SIM_QUERY_NOT_AN_EDGE 0xFFFFFFFFu
+
 typedef struct SimFastMap {
     const GridMap *grid;           /* the map this table copies (its identity in sim.c's registry) */
     int entity_count;              /* grid->total_entities */
-    SimGridPoint *grid_points;     /* [entity_count], entity_pool order */
+    /* The grid entities' road points (update_agent_z): road_elements[entity_idx].{x,y,z}[geometry_idx] and
+     * entity_idx of every entity_pool entry, one block per grid cell. A cell's `count` entities are neighbours in
+     * the pool (entity_pool[first .. first + count)), and its block is the 4 * count values at 4 * first: all x,
+     * then all y, all z, and the entity indices (int bits). So a cell's points are one or two cache lines, as with
+     * a record per point, and each of the four is a run that the height update loads 16 at a time
+     * (sim/fast_step.h). 16 spare values (zeros) follow the last block. */
+    float *grid_blocks;            /* [4 * entity_count + 16] */
     SimRoadSegment *segments;      /* [entity_count], pool order */
+    SimSegmentMidpoint *midpoints; /* [entity_count], pool order: segments[i].mid_x_m, mid_y_m */
+    /* The road-edge segments of the lane query lists (find_lane_and_offroad), for testing 16 at a time: every point
+     * of every road-edge element, numbered element after element, so that segment s of element r is points
+     * edge_first[r] + s and + 1; and for every entry of grid->lane_query_pool its segment's number, or
+     * SIM_QUERY_NOT_AN_EDGE for a lane entry. NULL when a map breaks the layout (the reference's loop runs then). */
+    int edge_point_count;
+    SimSegmentMidpoint *edge_xy;   /* [edge_point_count + 1]: x, y of the point (one spare entry) */
+    float *edge_z;                 /* [edge_point_count + 1] */
+    int query_count;               /* grid->lane_query_offset[cell count] */
+    uint32_t *query_edge;          /* [query_count + 16] */
     int element_count;             /* num_road_elements */
     SimRoadElement *elements;      /* [element_count] */
     SimRoadPoint *points;          /* [sum of segment_size] */
+    /* the points' x, y and z again as three arrays, each with 32 spare entries: the lane search computes the distance
+     * to 16 consecutive segments of a lane at a time and loads whole vectors (sim/fast_step.h) */
+    float *point_x;
+    float *point_y;
+    float *point_z;
 } SimFastMap;
 
 static void sim_fast_map_free(SimFastMap *map) {
     if (map == NULL) {
         return;
     }
-    free(map->grid_points);
+    free(map->grid_blocks);
     free(map->segments);
+    free(map->midpoints);
+    free(map->edge_xy);
+    free(map->edge_z);
+    free(map->query_edge);
     free(map->elements);
     free(map->points);
+    free(map->point_x);
+    free(map->point_y);
+    free(map->point_z);
     free(map);
+}
+
+/* The road-edge tables of the lane query lists. On any surprise (no lists, an entry outside its element, no memory)
+ * they stay NULL and find_lane_and_offroad runs the reference's loop. */
+static void sim_fast_map_build_edges(SimFastMap *map) {
+    const GridMap *grid = map->grid;
+    if (grid->lane_query_pool == NULL || grid->lane_query_offset == NULL || grid->grid_cols <= 0
+        || grid->grid_rows <= 0) {
+        return;
+    }
+    long long cell_count = (long long) grid->grid_cols * grid->grid_rows;
+    int query_count = grid->lane_query_offset[cell_count];
+    int *edge_first = (int *) malloc((size_t) (map->element_count > 0 ? map->element_count : 1) * sizeof(int));
+    if (query_count < 0 || edge_first == NULL) {
+        free(edge_first);
+        return;
+    }
+    long long edge_points = 0;
+    for (int r = 0; r < map->element_count; r++) {
+        const SimRoadElement *element = &map->elements[r];
+        edge_first[r] = -1;
+        if (is_road_edge(element->type) && element->segment_size > 0) {
+            edge_first[r] = (int) edge_points;
+            edge_points += element->segment_size;
+        }
+        if (edge_points >= INT32_MAX - 16) {
+            free(edge_first);
+            return;
+        }
+    }
+    SimSegmentMidpoint *edge_xy
+        = (SimSegmentMidpoint *) sim_alloc_lines((size_t) (edge_points + 1) * sizeof(SimSegmentMidpoint));
+    float *edge_z = (float *) sim_alloc_lines((size_t) (edge_points + 1) * sizeof(float));
+    uint32_t *query_edge = (uint32_t *) sim_alloc_lines(((size_t) query_count + 16) * sizeof(uint32_t));
+    int usable = edge_xy != NULL && edge_z != NULL && query_edge != NULL;
+    if (usable) {
+        for (int r = 0; r < map->element_count; r++) {
+            if (edge_first[r] < 0) {
+                continue;
+            }
+            const SimRoadPoint *points = &map->points[map->elements[r].first_point];
+            for (int p = 0; p < map->elements[r].segment_size; p++) {
+                edge_xy[edge_first[r] + p] = (SimSegmentMidpoint) {points[p].x, points[p].y};
+                edge_z[edge_first[r] + p] = points[p].z;
+            }
+        }
+        edge_xy[edge_points] = (SimSegmentMidpoint) {0.0f, 0.0f};
+        edge_z[edge_points] = 0.0f;
+        for (int q = 0; q < query_count + 16; q++) {
+            query_edge[q] = SIM_QUERY_NOT_AN_EDGE;
+        }
+        for (int q = 0; q < query_count && usable; q++) {
+            const LaneQueryEntry *entry = &grid->lane_query_pool[q];
+            if (entry->entity_idx < 0 || entry->entity_idx >= map->element_count) {
+                usable = 0;
+            } else if (is_road_edge(map->elements[entry->entity_idx].type)) {
+                /* the reference reads points seg_first and seg_first + 1 of the element */
+                if (entry->seg_first < 0 || entry->seg_first + 1 >= map->elements[entry->entity_idx].segment_size) {
+                    usable = 0;
+                } else {
+                    query_edge[q] = (uint32_t) (edge_first[entry->entity_idx] + entry->seg_first);
+                }
+            }
+        }
+    }
+    free(edge_first);
+    if (!usable) {
+        free(edge_xy);
+        free(edge_z);
+        free(query_edge);
+        return;
+    }
+    map->edge_point_count = (int) edge_points;
+    map->edge_xy = edge_xy;
+    map->edge_z = edge_z;
+    map->query_count = query_count;
+    map->query_edge = query_edge;
 }
 
 /* The side table of env's map, or NULL when memory runs out or the map breaks an assumption the fast paths rely on
@@ -126,11 +240,16 @@ static SimFastMap *sim_fast_map_build(const Drive *env) {
         return NULL;
     }
     size_t entities = (size_t) map->entity_count;
-    map->grid_points = (SimGridPoint *) sim_alloc_lines(entities * sizeof(SimGridPoint));
+    map->grid_blocks = (float *) sim_alloc_lines((4 * entities + 16) * sizeof(float));
     map->segments = (SimRoadSegment *) sim_alloc_lines(entities * sizeof(SimRoadSegment));
+    map->midpoints = (SimSegmentMidpoint *) sim_alloc_lines(entities * sizeof(SimSegmentMidpoint));
     map->elements = (SimRoadElement *) sim_alloc_lines((size_t) map->element_count * sizeof(SimRoadElement));
     map->points = (SimRoadPoint *) sim_alloc_lines((size_t) point_count * sizeof(SimRoadPoint));
-    if (map->grid_points == NULL || map->segments == NULL || map->elements == NULL || map->points == NULL) {
+    map->point_x = (float *) sim_alloc_lines(((size_t) point_count + 32) * sizeof(float));
+    map->point_y = (float *) sim_alloc_lines(((size_t) point_count + 32) * sizeof(float));
+    map->point_z = (float *) sim_alloc_lines(((size_t) point_count + 32) * sizeof(float));
+    if (map->grid_blocks == NULL || map->segments == NULL || map->midpoints == NULL || map->elements == NULL
+        || map->points == NULL || map->point_x == NULL || map->point_y == NULL || map->point_z == NULL) {
         sim_fast_map_free(map);
         return NULL;
     }
@@ -142,8 +261,16 @@ static SimFastMap *sim_fast_map_build(const Drive *env) {
             = (SimRoadElement) {road->type, road->segment_size, next_point, road->max_segment_half_length_m};
         for (int p = 0; p < size; p++) {
             map->points[next_point + p] = (SimRoadPoint) {road->x[p], road->y[p], road->z[p], road->headings[p]};
+            map->point_x[next_point + p] = road->x[p];
+            map->point_y[next_point + p] = road->y[p];
+            map->point_z[next_point + p] = road->z[p];
         }
         next_point += size;
+    }
+    for (int p = 0; p < 32; p++) {
+        map->point_x[next_point + p] = 0.0f;
+        map->point_y[next_point + p] = 0.0f;
+        map->point_z[next_point + p] = 0.0f;
     }
     const struct LaneGraph *graph = &env->lane_graph;
     for (int i = 0; i < map->entity_count; i++) {
@@ -161,7 +288,6 @@ static SimFastMap *sim_fast_map_build(const Drive *env) {
             sim_fast_map_free(map);
             return NULL;
         }
-        map->grid_points[i] = (SimGridPoint) {road->x[g], road->y[g], road->z[g], entity->entity_idx};
         /* lane_graph_distance_to_goal_m's lookups up to the distance itself */
         int lane_graph_idx = -1;
         if (graph->lane_to_graph_idx != NULL) {
@@ -177,7 +303,43 @@ static SimFastMap *sim_fast_map_build(const Drive *env) {
                                              segment->half_length_m, segment->direction_x, segment->direction_y,
                                              segment->width_m, (uint16_t) entity->entity_idx,
                                              (uint16_t) (lane_graph_idx + 1)};
+        map->midpoints[i] = (SimSegmentMidpoint) {segment->mid_x_m, segment->mid_y_m};
     }
+    /* grid_blocks: the cells' entities must lie in the pool cell after cell (map_data.h init_grid_map lays them out
+     * so); every entity's indices were checked above */
+    long long cell_count = (long long) grid->grid_cols * (long long) grid->grid_rows;
+    long long next_entity = 0;
+    for (long long cell = 0; cell < cell_count; cell++) {
+        int count = grid->cell_entities_count[cell];
+        if (count <= 0) {
+            continue;
+        }
+        long long first = grid->cells[cell] - grid->entity_pool;
+        if (first != next_entity || count > map->entity_count - first) {
+            sim_fast_map_free(map);
+            return NULL;
+        }
+        float *block = map->grid_blocks + 4 * first;
+        for (int k = 0; k < count; k++) {
+            const GridMapEntity *entity = &grid->entity_pool[first + k];
+            const RoadMapElement *road = &env->road_elements[entity->entity_idx];
+            int g = entity->geometry_idx;
+            int entity_idx = entity->entity_idx;
+            block[k] = road->x[g];
+            block[count + k] = road->y[g];
+            block[2 * count + k] = road->z[g];
+            memcpy(&block[3 * count + k], &entity_idx, sizeof entity_idx);
+        }
+        next_entity = first + count;
+    }
+    if (next_entity != map->entity_count) {
+        sim_fast_map_free(map);
+        return NULL;
+    }
+    for (int p = 0; p < 16; p++) {
+        map->grid_blocks[4 * (size_t) map->entity_count + p] = 0.0f;
+    }
+    sim_fast_map_build_edges(map);
     return map;
 }
 
@@ -197,10 +359,23 @@ typedef struct SimCollisionSnapshot {
     int *valid;  /* 1: sim_x != INVALID_POSITION, not removed, sim_valid == 1 */
 } SimCollisionSnapshot;
 
+/* What the last compute_observations call of a sub-environment left, for float16 transport (sim.c
+ * sim_vec_env_publish_float16): sim.c clears it before a step or reset and reads it afterwards. */
+enum {
+    SIM_OBSERVATIONS_NOT_WRITTEN = 0,
+    SIM_OBSERVATIONS_FLOAT32 = 1, /* float32 rows in env->observations */
+    SIM_OBSERVATIONS_FLOAT16 = 2  /* IEEE half rows at observations_float16; env->observations untouched */
+};
+
 typedef struct SimFastEnv {
     const Drive *env;
     const SimFastMap *map; /* NULL: no side table for this map; the functions that need one run the reference's */
     SimCollisionSnapshot collision;
+    /* Float16 transport: where this sub-environment's observation rows go as IEEE half, or NULL (sim.c sets it around
+     * each step and reset). The fast compute_observations then converts each agent's row while it is in the core's
+     * first-level cache and writes no float32 row at all. */
+    uint16_t *observations_float16;
+    int observations_written; /* SIM_OBSERVATIONS_* */
 } SimFastEnv;
 
 /* The sub-environment the calling thread is in, set by sim.c around each call into the simulator. */

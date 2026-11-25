@@ -10,11 +10,12 @@
 // Not thread-safe: one thread at a time per worker (different workers may run concurrently). Creation, resampling
 // and destruction touch the simulator's map cache, which sim.c serialises internally.
 //
-// Float16 transport: a worker created with a float16 destination writes its observations there itself, one
-// sub-environment at a time, straight from a scratch that the sub-environments share (sim_api.h
-// sim_vec_env_share_observations). The values are the ones vector.py's worker casts from the float32 buffer after
-// a command, but the float32 rows never leave the core's cache, which is what limits the simulator when every
-// core of a node simulates.
+// Float16 transport: a worker created with a float16 destination has the simulator write its observations there
+// itself (sim_api.h sim_vec_env_share_observations and sim_vec_env_publish_float16): the fast observation code
+// converts each agent's row from a buffer in the core's first-level cache; sub-environments that run the reference's
+// functions go through a float32 scratch that they share. The values are the ones vector.py's worker casts from the
+// float32 buffer after a command, but no float32 row reaches main memory, which is what limits the simulator when
+// every core of a node simulates.
 #pragma once
 
 #include "env/env_config.hpp"

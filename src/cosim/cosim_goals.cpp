@@ -56,14 +56,19 @@ std::vector<RouteGoal> route_goals_from_target_points(
 }
 
 std::vector<RouteGoal> route_goals_from_xy(const std::vector<std::array<double, 2>> &goals_xy,
-                                           std::optional<std::array<double, 2>> origin_xy) {
+                                           std::optional<std::array<double, 2>> origin_xy,
+                                           std::span<const double> goals_z) {
+    if (!goals_z.empty() && goals_z.size() != goals_xy.size()) {
+        throw std::invalid_argument("route_goals_from_xy: goals_z needs one value per goal");
+    }
     std::vector<RouteGoal> goals;
     goals.reserve(goals_xy.size());
     for (size_t k = 0; k < goals_xy.size(); ++k) {
         // prev = vstack([origin_xy or xy[:1], xy[:-1]])
         const std::array<double, 2> &previous = k > 0 ? goals_xy[k - 1] : (origin_xy ? *origin_xy : goals_xy[0]);
         const auto &xy = goals_xy[k];
-        goals.push_back({static_cast<float>(xy[0]), static_cast<float>(xy[1]), 0.0f,
+        const float z = goals_z.empty() ? 0.0f : static_cast<float>(goals_z[k]);
+        goals.push_back({static_cast<float>(xy[0]), static_cast<float>(xy[1]), z,
                          static_cast<float>(xy[0] - previous[0]), static_cast<float>(xy[1] - previous[1])});
     }
     return goals;

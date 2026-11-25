@@ -1,0 +1,17 @@
+case n_scenes 0 list no
+note 4 of 4 converted scenes passed the conversion checks
+scene clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4
+scene clipgt-7a824ffa-5404-478b-8f20-667d342cbc69
+scene clipgt-8a365ac2-e5d5-4fd6-903d-497b2225151c
+scene clipgt-32be03e4-a072-4da5-b597-114cffa52af8
+case n_scenes 0 list yes
+note 4 of 4 converted scenes passed the conversion checks
+note 3 of 4 scenes in ${GOLDEN}/selection_list.txt usable
+scene clipgt-8a365ac2-e5d5-4fd6-903d-497b2225151c
+scene clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4
+scene clipgt-32be03e4-a072-4da5-b597-114cffa52af8
+case n_scenes 2 list yes
+note 4 of 4 converted scenes passed the conversion checks
+note 3 of 4 scenes in ${GOLDEN}/selection_list.txt usable
+scene clipgt-8a365ac2-e5d5-4fd6-903d-497b2225151c
+scene clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4

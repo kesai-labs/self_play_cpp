@@ -24,7 +24,12 @@ One process per GPU ("rank"), started by `mpirun -n <gpus>` or `srun --mpi=pmix`
 - Every NCCL call of a communicator runs on a stream of the backend's own, ordered against the trainer's stream by
   events: `comm_allreduce_sum_device_f32_start` enqueues an all-reduce that then runs beside whatever the trainer's
   stream computes next, `comm_allreduce_join` makes the trainer's stream wait for all started ones. The plain
-  `comm_allreduce_sum_device_*` calls are start + join. The PPO update uses this to reduce the actor's gradients
-  while the critic's passes compute (`runtime.overlap_gradient_allreduce`, 0.9 ms per optimizer step on 7 GPUs).
+  `comm_allreduce_sum_device_*` calls are start + join. The PPO update uses this to reduce the gradients that are
+  final early in an optimizer step's last backward pass while the rest of that pass computes
+  (`runtime.overlap_gradient_allreduce`): with two networks the actor's while the critic's passes compute (0.9 ms
+  per optimizer step on 7 GPUs), with a shared network the trunk's and the heads' while the encoders' backward pass
+  computes (`GradientsFinal` in `policy.hpp`; two ranks on RTX PRO 6000s, jobs 7774 and 7778 of 2026-11-24: the
+  stage "optimizer step", which waits for the reduction, 0.95 to 1.12 ms -> 0.44 ms per step, the encoders'
+  backward pass 0.15 ms longer beside it).
   NCCL sums a buffer in an order that depends on how it is split into calls, so a run with the overlap and one
   without differ in the last bits of the reduced gradient; each is deterministic.

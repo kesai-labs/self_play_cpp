@@ -55,6 +55,72 @@ inline double median(std::vector<double> values) {
     return (lower + upper) / 2.0;
 }
 
+// CPython's math.hypot(x, y) (Modules/mathmodule.c vector_norm, 3.10 and later): not libm's hypot, which differs from
+// it in the last bit for about 0.5 % of inputs. The largest magnitude scales both values into [0.5, 1) by a power of
+// two, the squares and their sum are kept exactly as double-double values (fma for the products' low parts), and one
+// Newton step corrects the square root. Checked against Python 3.12 on 300,006 pairs (tests/cosim/test_alpasim_bridge).
+namespace detail {
+struct DoubleLength {
+    double hi, lo;
+};
+inline DoubleLength dl_fast_sum(double a, double b) {  // |a| >= |b|
+    const double x = a + b;
+    const double z = x - a;
+    return {x, b - z};
+}
+inline DoubleLength dl_mul(double x, double y) {
+    const double z = x * y;
+    return {z, std::fma(x, y, -z)};
+}
+inline double vector_norm2(double a, double b, double max) {
+    if (std::isinf(max)) return max;
+    if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<double>::quiet_NaN();
+    if (max == 0.0) return max;
+    int max_e = 0;
+    std::frexp(max, &max_e);
+    if (max_e < -1023) {  // subnormal: ldexp(1, -max_e) would overflow
+        constexpr double kMin = std::numeric_limits<double>::min();
+        return kMin * vector_norm2(a / kMin, b / kMin, max / kMin);
+    }
+    const double scale = std::ldexp(1.0, -max_e);
+    double csum = 1.0, frac1 = 0.0, frac2 = 0.0;
+    for (const double value : {a, b}) {
+        const double x = value * scale;  // lossless
+        const DoubleLength pr = dl_mul(x, x);
+        const DoubleLength sm = dl_fast_sum(csum, pr.hi);
+        csum = sm.hi;
+        frac1 += pr.lo;
+        frac2 += sm.lo;
+    }
+    double h = std::sqrt(csum - 1.0 + (frac1 + frac2));
+    const DoubleLength pr = dl_mul(-h, h);
+    const DoubleLength sm = dl_fast_sum(csum, pr.hi);
+    csum = sm.hi;
+    frac1 += pr.lo;
+    frac2 += sm.lo;
+    const double x = csum - 1.0 + (frac1 + frac2);
+    h += x / (2.0 * h);  // the differential correction
+    return h / scale;
+}
+}  // namespace detail
+inline double hypot(double x, double y) {
+    const double a = std::fabs(x), b = std::fabs(y);
+    return detail::vector_norm2(a, b, std::isnan(a) || a < b ? b : a);
+}
+// math.dist(p, q) for two points in the plane: vector_norm of |p - q| per coordinate (math.hypot of the differences).
+inline double dist(double px, double py, double qx, double qy) { return hypot(px - qx, py - qy); }
+// np.arange(start, stop, step) of doubles: ceil((stop - start) / step) values, start, start + step, then the fill loop
+// start + i * delta with delta = (start + step) - start (numpy's DOUBLE_fill), not start + i * step.
+inline std::vector<double> arange(double start, double stop, double step) {
+    const double count = std::ceil((stop - start) / step);
+    if (!(count > 0.0)) return {};
+    std::vector<double> values(static_cast<size_t>(count));
+    values[0] = start;
+    if (values.size() > 1) values[1] = start + step;
+    const double delta = values.size() > 1 ? values[1] - start : 0.0;
+    for (size_t i = 2; i < values.size(); ++i) values[i] = start + static_cast<double>(i) * delta;
+    return values;
+}
 // Python's float % for a positive divisor: the result has the divisor's sign.
 inline double mod(double value, double divisor) {
     double result = std::fmod(value, divisor);

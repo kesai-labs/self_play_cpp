@@ -122,7 +122,8 @@ TRAINER_POLICY_EXTENSIONS = ("encoder_norm", "shared_network")
 # apply them. fp8_emulation ("disabled", "forward", "all") and fp8_gradient_format: the trainer's FP8 emulation rounds
 # the operands of the backbone's matrix products to 8-bit float values (src/policy/policy.hpp of the trainer);
 # fp8_kernels ("emulated", "native"): whether some of those products ran on the FP8 tensor cores, with the same
-# numbers; fp8_scaling ("tensor", "block"): one scale per tensor, or one per block of 32 values (MXFP8). The model's
+# numbers; fp8_scaling ("tensor", "block", "tensor_sticky"): one scale per tensor, one per block of 32 values (MXFP8),
+# or one per tensor with gradient scales that may stay a binade or two too coarse. The model's
 # tensors are the float32 master weights either way, and an evaluation runs them with bf16 products: a model
 # trained with FP8 is evaluated as a network that computes more exactly than it was trained to.
 TRAINER_NUMERICS_EXTENSIONS = ("fp8_emulation", "fp8_gradient_format", "fp8_kernels", "fp8_scaling")

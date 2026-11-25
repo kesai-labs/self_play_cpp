@@ -114,6 +114,16 @@ before the epilogue. Which products are native:
   golden files every output is bit-identical to the emulation and at least 97 % of the gradients
   (`tests/policy/test_fp8_emulation.cpp`); a three-epoch training with 64-wide encoders, which only the first kernels
   serve, trains the emulated run's model bit for bit (`tests/ppo/test_trainer.cpp`).
+- **Gradient scales that may stay** (`extensions.fp8_scaling: tensor_sticky`, `Fp8Options::sticky_gradient_scale`,
+  off by default; PLAN.md, 2026-11-24 23:12). A gradient's largest magnitude moves between minibatches, so the scale
+  its codes were written at (the pass before's) is wrong in 22 to 44 % of the passes per tensor in a training, and
+  each miss computes the product a second time. With this option the three gradients that the backward products
+  write as codes (the two inner trunk gradients, the gradient of the trunk's output) keep a predicted scale that is
+  0 to `FP8_STICKY_GRADIENT_SLACK` = 2 binades larger than the tensor's own, and a new scale is the tensor's plus one
+  binade (`gpu_api.h`, `spc_fp8_linear_backward_input_masked_codes_slack`). The update is 3.8 % faster per minibatch
+  on an RTX PRO 6000 (job 7806). Other numbers than the emulation's: values more than 2^27 times smaller than an e5m2
+  gradient's largest are rounded on a grid up to 4 times coarser, all others are the same. The forward inputs keep
+  the exact rule (they miss in 1 to 4 % of the passes).
 - The kernels take widths that are multiples of 64 (the trunk's 1152 and 1024, the tests' 384 and 64).
 - MFU counts the native products against the measured FP8 peak (`policy_matmul_flops_per_transition(shape, fp8)`).
 
@@ -186,15 +196,34 @@ before the epilogue. Which products are native:
   the host's rounding of the bf16 working copies, that the rollout's pass equals the training pass, that the modes
   differ where they should and `disabled` restores the plain pass, and that outputs and gradients stay near the bf16
   ones (logits cosine 0.996; the least gradient cosine over the backbone's tensors 0.92 at the production sizes).
-- A shared network's two heads give the gradient of the trunk's output in one kernel
-  (`spc_bf16_linear_backward_input_masked_sum`, when `shared_heads_in_one_kernel`: hidden width a multiple of 64,
-  head widths multiples of 32): each block computes its tile of the actor head's masked product (bf16 operands on
-  the FP8 product kernel's tiles, `mma.m16n8k16`, the summed dimension in order), stores it, computes the critic's,
-  and adds the two bf16 values with `spc_add_bf16`'s rounding, writing bf16 or, for a native FP8 trunk, the codes at
-  the predicted scale. Its bits are those of the two cuBLASLt products and the sum it replaced (`test_dense`: cuBLASLt
-  adds the k steps in order too, 0 of 85 million values differ on an RTX 5090); the heads keep transposed bf16 copies
-  of their first weights for it (`NetworkWeights::head_w1_transposed`). The two products' writes and the sum's pass
-  (2.6 + 1.5 ms on an RTX PRO 6000) become one write.
+- A shared network's two heads compute side by side (`shared_heads_side_by_side`: hidden width a multiple of 64,
+  head widths multiples of 32; user, 2026-11-24: the changed bits are "just numerics"). The critic's first-layer
+  weight rows and bias lie behind the actor's in one buffer, each row of the hidden values and of their gradients
+  holds the actor's columns and then the critic's, and the kernels around them take a row stride
+  (`spc_head_output_backward_bf16_strided`, `linear_forward_bf16_strided`):
+  - **Forward:** both first layers are one cuBLASLt product, 1024 -> 256 + 256, which reads the trunk's output
+    (805 MB at 393,216 rows) once instead of twice. Its plan refuses algorithms that add partial sums in bf16
+    (`linear_forward_relu_bf16_f32_sums`): cuBLASLt's first choice for that shape is such an algorithm at 12,288 to
+    49,152 rows on an RTX PRO 6000, which includes the rollout's batches of 16,384 (81 to 87 % of the outputs
+    exactly rounded; job 7772). With the plan it is exactly rounded at every size tried, and at 16,384 and 393,216
+    rows it gives the bits of the heads' own products. (cuBLASLt's first choice for a head's own 1024 -> 256 has
+    the same weakness at 24,576 to 49,152 rows, where the two-network designs still use it: PyTorch's call.)
+    The rollout's pass computes the same product, so the old and the new policy of the PPO ratio stay one function.
+  - **Weight and bias gradients of the first layers:** one cuBLASLt product over both heads' gradient columns
+    (rows 0 .. actor width - 1 of the result are the actor's). The float32 sums of the row groups can come out in
+    another order than in a head's own product: 0.2 to 1.3 % of the values differ, each by rounding only
+    (`test_dense`).
+  - **Gradient of the trunk's output:** one kernel (`spc_bf16_linear_backward_input_masked_sum_strided`): each
+    block computes its tile of the actor head's masked product (bf16 operands on the FP8 product kernel's tiles,
+    `mma.m16n8k16`, the summed dimension in order), stores it, computes the critic's, and adds the two bf16 values
+    with `spc_add_bf16`'s rounding, writing bf16 or, for a native FP8 trunk, the codes at the predicted scale. Its
+    bits are those of the two cuBLASLt products and the sum it replaced (`test_dense`: cuBLASLt adds the k steps in
+    order too, 0 of 85 million values differ on an RTX 5090), with or without the stride; the heads keep transposed
+    bf16 copies of their first weights for it (`NetworkWeights::head_w1_transposed`).
+  - Measured on an RTX PRO 6000 (job 7777, 393,216 rows, three alternating rounds): update step 52.53 -> 51.80 ms;
+    forward head 1.43 -> 1.12 ms, first layers' weight gradients 1.54 -> 1.16 ms, the output layers' backward
+    0.89 -> 0.73 ms (their strided rows), the input-gradient kernel 1.85 -> 1.90 ms; rollout inference of 16,384
+    rows 0.770 -> 0.760 ms.
 - The weight gradient of a bf16 head's output layer (12 or 1 columns) is not a matrix product: cuBLASLt's
   product with the bias gradient takes 23 ms of a 192 ms step for it, and `cublasGemmEx`, which PyTorch calls,
   adds partial sums in bf16 there (up to fifteen bf16 steps off on small entries). The kernel

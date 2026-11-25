@@ -143,6 +143,10 @@ struct Trainer {
     int64_t last_log_step = 0;
     Clock::time_point last_log_time;
     double window_rollout_seconds = 0.0, window_update_seconds = 0.0;
+    // this rank's rollouts after the first of this process, for its line at the end of the run
+    double later_rollout_seconds = 0.0;
+    int64_t later_rollout_count = 0;
+    bool first_rollout_done = false;
     int64_t window_trained_transitions = 0;
     RolloutTimings window_rollout_timings;
     EnvMetricSums window_env_sums;
@@ -407,9 +411,15 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     static_assert(sizeof(RankLogPayload) % sizeof(double) == 0);
     comm_allreduce_sum_f64(comm, reinterpret_cast<double *>(&payload), (int) (sizeof(RankLogPayload) / sizeof(double)));
     // The slowest rank's rollout sets the pace of all ranks (the others wait for it at the first all-reduce of the
-    // update), so it is logged next to the mean. Maximum = -min(-x), in microseconds.
-    const double slowest_rollout_seconds =
-        -1e-6 * (double) comm_allreduce_min_i64(comm, -(int64_t) std::llround(1e6 * trainer.window_rollout_seconds));
+    // update), so it is logged next to the mean. Maximum = -min(-x), in microseconds. Also which rank that was (the
+    // lowest index among equals) and the fastest rank's time: whether one rank is always the slowest or the ranks
+    // take turns decides what could shorten the wait (PLAN.md, 2026-11-25 02:25: 0.15 s of a 4.06 s epoch with 8 ranks).
+    const int64_t own_rollout_microseconds = (int64_t) std::llround(1e6 * trainer.window_rollout_seconds);
+    const int64_t slowest_rollout_microseconds = -comm_allreduce_min_i64(comm, -own_rollout_microseconds);
+    const double slowest_rollout_seconds = 1e-6 * (double) slowest_rollout_microseconds;
+    const double fastest_rollout_seconds = 1e-6 * (double) comm_allreduce_min_i64(comm, own_rollout_microseconds);
+    const int64_t slowest_rollout_rank = comm_allreduce_min_i64(
+        comm, own_rollout_microseconds == slowest_rollout_microseconds ? (int64_t) comm.rank : (int64_t) comm.world_size);
 
     // start the next window on every rank
     trainer.last_log_time = now;
@@ -452,6 +462,8 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     const double ranks = (double) comm.world_size;
     metrics.push_back({"profile/rollout_seconds", payload.profile[0] / ranks});
     metrics.push_back({"profile/rollout_seconds_slowest_rank", slowest_rollout_seconds});
+    metrics.push_back({"profile/rollout_seconds_fastest_rank", fastest_rollout_seconds});
+    metrics.push_back({"profile/rollout_slowest_rank", (double) slowest_rollout_rank});
     metrics.push_back({"profile/update_seconds", payload.profile[1] / ranks});
     metrics.push_back({"profile/rollout_env_wait_seconds", payload.profile[2] / ranks});
     metrics.push_back({"profile/rollout_gpu_seconds", payload.profile[3] / ranks});
@@ -582,6 +594,10 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     comm_attach_device(comm, trainer.device);
     bool cpus_bound = bind_process_to_gpu_numa_node(device_index, std::min(comm.local_size, visible_device_count));
     bool pin_workers = config.runtime.pin_workers.is_auto ? cpus_bound : config.runtime.pin_workers.value;
+    if (config.runtime.worker_executors && !pin_workers) {
+        fail(trainer, "runtime.worker_executors needs pinned workers, and runtime.pin_workers=auto pins only when the "
+                      "rank's CPUs were bound to its GPU's NUMA node: set runtime.pin_workers=true");
+    }
     trainer.sizes.workers_per_batch = choose_workers_per_batch(config, pin_workers);
 
     int64_t train_seed = train.seed ? *train.seed
@@ -600,6 +616,8 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     pool_config.pin_workers = pin_workers;
     pool_config.reserve_driver_core = config.runtime.reserve_driver_core;
     pool_config.workers_float_in_cache_domain = config.runtime.workers_float_in_cache_domain;
+    pool_config.even_worker_spread = config.runtime.even_worker_spread;
+    pool_config.worker_executors = config.runtime.worker_executors;
     pool_config.reference_observations = config.runtime.reference_observations;
     pool_config.dedicated_maps = config.runtime.dedicated_maps;
     pool_config.map_shard_index = comm.rank;
@@ -628,6 +646,11 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         trainer.pool = env_pool_create(config.env, pool_config);
     } catch (const EnvError &error) {
         fail(trainer, std::format("creating the environments: {}", error.what()));
+    }
+    // Every rank's own line: the ranks' CPU slices differ in shape, and the plan follows the shape.
+    if (const std::string plan_text = env_pool_worker_plan_text(trainer.pool); !plan_text.empty()) {
+        std::println("rank {}: {}{}", comm.rank, plan_text,
+                     config.runtime.worker_executors ? "; an executor thread per hardware thread runs the workers' steps" : "");
     }
 
     // ---- policy and buffers
@@ -685,10 +708,14 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                                  ? ", their second-layer input gradient and the trunk's three products"
                                  : "");
             }
-            std::println("FP8 scales: {}", trainer.policy.fp8.block_scaling
-                                               ? "one per block of 32 values along the summed dimension (MXFP8; other "
-                                                 "numbers than the emulation's)"
-                                               : "one per tensor");
+            std::println("FP8 scales: {}",
+                         trainer.policy.fp8.block_scaling
+                             ? "one per block of 32 values along the summed dimension (MXFP8; other numbers than the "
+                               "emulation's)"
+                             : trainer.policy.fp8.sticky_gradient_scale
+                                   ? "one per tensor; the trunk's gradient scales stay while they are at most two "
+                                     "binades larger than needed (other numbers than the emulation's)"
+                                   : "one per tensor");
         }
         std::println("rollout: {} workers x {} agents x {} steps = {} transitions per epoch and rank, env batches of {}"
                      " workers; minibatch {} x {} accumulated, update chunks of {} rows",
@@ -835,6 +862,11 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             fail(trainer, std::format("stepping the environments: {}", error.what()));
         }
         trainer.window_rollout_seconds += timings.total;
+        if (trainer.first_rollout_done) {
+            trainer.later_rollout_seconds += timings.total;
+            trainer.later_rollout_count += 1;
+        }
+        trainer.first_rollout_done = true;
         trainer.window_rollout_timings.env_wait += timings.env_wait;
         trainer.window_rollout_timings.gpu += timings.gpu;
         trainer.window_rollout_timings.cpu += timings.cpu;
@@ -892,6 +924,19 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     }
 
     // ---- end of the run (PPOTrainer.close)
+    // Every rank's own line. An epoch lasts as long as its slowest rank's rollout, and the metrics carry only the
+    // mean, the fastest and the slowest rank's time: these lines show every rank's.
+    if (trainer.later_rollout_count > 0) {
+        std::println("rank {}: a rollout took {:.4f} s on average ({} rollouts, the first one not counted)", comm.rank,
+                     trainer.later_rollout_seconds / (double) trainer.later_rollout_count, trainer.later_rollout_count);
+    }
+    if (config.runtime.worker_executors && trainer.first_rollout_done) {
+        // how often an executor without work of its own cache domain ran another domain's step (env_pool.hpp)
+        const double worker_steps = (double) (trainer.later_rollout_count + 1) * (double) trainer.sizes.horizon *
+                                    (double) trainer.sizes.worker_count;
+        std::println("rank {}: {:.1f} % of the worker steps ran on an executor of another cache domain", comm.rank,
+                     100.0 * (double) env_pool_helped_command_count(trainer.pool) / worker_steps);
+    }
     rollout_collectors_destroy(trainer.collectors);
     rollout_buffer_release_host(trainer.device, trainer.rollout);
     env_pool_destroy(trainer.pool);

@@ -1,0 +1,189 @@
+scene clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4 bin nurec__ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4__5150c33d-fb9c-5e89-b57d-fe7a70dcbdc5.bin slots 20 init_step 17 num_goals 3
+goal 0 4180a731 bf1c1c23 bf6de9c1 3f7c3d21 be2ee328
+goal 1 421cc183 c12fa645 c01d1c66 3fe5eb44 bf5690c7
+goal 2 427cebff c1a81ade c076e27d 3fec3eeb bf453854
+goal 3 42ada9f4 c1fe92a9 c0a96508 3fe1a2b2 bf71dd4f
+goal 4 42d8fd47 c237fd87 c0d06928 3fc521ad bfa35347
+goal 5 43002c19 c27c40bb c0eba47f 3fbccac8 bface5c1
+goal 6 43132721 c2a1cea8 c10527b5 3fb6b378 bfb35265
+goal 7 4325c1e2 c2c63e93 c11b268d 3fb6fd09 bfb30752
+goal 8 43388d98 c2ea5236 c1345a69 3fb995eb bfb055b8
+goal 9 434b7892 c307125b c14c2347 3fb9eebd bfaff80f
+tick 0 time 16545260060 steering -0x1.c078a880af18bp-5 accel 0x1.97f25d8000000p-2 action 3f7ef77b be67043b index 9 window 0 0 states d971dbf3 sizes 639f196b goals 0:3:b806efc6 obs eb7c3f96 slots 0eb5f666 actors 9
+tick 1 time 16545360060 steering -0x1.c0bde2cdb8581p-4 accel 0x1.94b8110000000p-1 action 3f7aee9a be58fce4 index 9 window 0 0 states c6c2d1e4 sizes 6b888e79 goals - obs 2e9bcfae slots 0eb5f666 actors 9
+tick 2 time 16545460060 steering -0x1.50e4b25be6dabp-3 accel 0x1.2b4c2bc000000p+0 action 3f72585a be42eba4 index 9 window 0 0 states 14ca6143 sizes 639f196b goals - obs 4736720e slots 0eb5f666 actors 9
+tick 3 time 16545560060 steering -0x1.a3111e0145d5cp-3 accel 0x1.880c970000000p+0 action 3f67e10e be3211ef index 9 window 0 0 states 3fb3ea86 sizes 6b888e79 goals - obs 62ed7eab slots 0eb5f666 actors 9
+tick 4 time 16545660060 steering -0x1.5f7724d1a8492p-3 accel 0x1.d22e5d0000000p+0 action 3f39546e bdfe77a8 index 9 window 0 0 states 2fb00af0 sizes 639f196b goals - obs ebf02aee slots 0eb5f666 actors 9
+tick 5 time 16545760060 steering -0x1.867f5ed9d3992p-3 accel 0x1.01480d8000000p+1 action 3ef1e8c6 bdf4aadc index 9 window 0 0 states 219db2d6 sizes 6b888e79 goals - obs 0c48b5dd slots 0eb5f666 actors 9
+tick 6 time 16545860060 steering -0x1.8771729c5296bp-3 accel 0x1.13133f8000000p+1 action 3eb1eff6 bd8b8d44 index 9 window 0 0 states 0ce9b415 sizes 639f196b goals - obs 94203ebc slots 0eb5f666 actors 9
+tick 7 time 16545960060 steering -0x1.16be25701b0dap-3 accel 0x1.1ffa8a0000000p+1 action 3e8108e0 3e2892b8 index 10 window 0 0 states 271725c8 sizes 6b888e79 goals - obs 011b834b slots 0eb5f666 actors 9
+tick 8 time 16546060060 steering -0x1.1b97ca06f2e50p-3 accel 0x1.2d51878000000p+1 action 3e8565e9 bd9f8824 index 6 window 0 0 states 18bd027f sizes 639f196b goals - obs 5b17df60 slots 0eb5f666 actors 9
+tick 9 time 16546160060 steering -0x1.566ddf366b87ep-4 accel 0x1.3756864000000p+1 action 3e4863db 3e679569 index 10 window 0 0 states ce1232aa sizes 6b888e79 goals - obs 2cbb35a8 slots 0eb5f666 actors 9
+tick 10 time 16546260060 steering -0x1.47303c8823ceap-4 accel 0x1.4000000000000p+1 action 3e47144c bd5ae9ce index 7 window 0 0 states 0492c987 sizes 639f196b goals - obs 450a64aa slots 0eb5f666 actors 9
+tick 11 time 16546360060 steering -0x1.aa20981d46720p-6 accel 0x1.4000000000000p+1 action 3df36c36 3e1ec434 index 7 window 0 0 states 92091a8f sizes 6b888e79 goals - obs 984d5056 slots 0eb5f666 actors 9
+tick 12 time 16546460060 steering -0x1.931edfe0ecebbp-5 accel 0x1.4000000000000p+1 action 3dcc1497 be175eea index 6 window 0 0 states e7e3d2f4 sizes 639f196b goals - obs c91237ef slots 0eb5f666 actors 9
+tick 13 time 16546560060 steering 0x0.0p+0 accel 0x1.4000000000000p+1 action 3c25b230 3e8dd040 index 10 window 0 0 states 7ee429a9 sizes 6b888e79 goals - obs 42d75f8f slots 0eb5f666 actors 9
+tick 14 time 16546660060 steering -0x1.7e03bc085c8ffp-6 accel 0x1.3f594e4000000p+1 action bb5e422b be351da4 index 6 window 0 0 states 40fd3c6a sizes 639f196b goals - obs 268e760b slots 0eb5f666 actors 9
+tick 15 time 16546760060 steering 0x0.0p+0 accel 0x1.3b02378000000p+1 action bcb92e52 3e834e98 index 4 window 0 0 states 94a68377 sizes 6b888e79 goals - obs 1976a715 slots 0eb5f666 actors 9
+tick 16 time 16546860060 steering -0x1.8c1fd97bf7944p-8 accel 0x1.35133e0000000p+1 action bcfd298e bd7f818a index 4 window 0 0 states 48f4c9e8 sizes 639f196b goals - obs 26151116 slots 0eb5f666 actors 9
+tick 17 time 16546960060 steering 0x0.0p+0 accel 0x1.2ae7f24000000p+1 action bd58f10b 3e5ed018 index 4 window 0 0 states 251919bf sizes 6b888e79 goals - obs 7fca1ad6 slots 0eb5f666 actors 9
+tick 18 time 16547060060 steering 0x1.94fd2a2fcbc75p-7 accel 0x1.1a5d1a4000000p+1 action bdb073ad 3e27dcc6 index 4 window 0 0 states ceb64676 sizes 639f196b goals - obs 3998577b slots 0eb5f666 actors 9
+tick 19 time 16547160060 steering 0x1.b0ca13b800f93p-11 accel 0x1.fdd22e0000000p+0 action be126aba be1ae25b index 4 window 0 0 states 54906632 sizes 6b888e79 goals - obs c284761e slots 0eb5f666 actors 9
+tick 20 time 16547260060 steering 0x1.d181e5878adacp-8 accel 0x1.b5c3d28000000p+0 action be40264c 3dcf943f index 4 window 0 0 states 1f3e735f sizes 639f196b goals - obs bbfc25ba slots 0eb5f666 actors 9
+tick 21 time 16547360060 steering 0x0.0p+0 accel 0x1.6e5fab8000000p+0 action be3e6063 be0b7ac0 index 4 window 0 0 states 50de3bfd sizes 6b888e79 goals - obs 2e8e9878 slots 0eb5f666 actors 9
+tick 22 time 16547460060 steering -0x1.74a0130c703aap-7 accel 0x1.ab5fcb0000000p-1 action becb950a be4fb1fa index 4 window 0 0 states 0a265de6 sizes 639f196b goals - obs f4491a8b slots 0eb5f666 actors 9
+tick 23 time 16547560060 steering 0x0.0p+0 accel 0x1.04a24b8000000p-2 action bec609c3 3eb51064 index 1 window 0 0 states afbaab15 sizes 6b888e79 goals - obs 39db0bf6 slots 0eb5f666 actors 9
+tick 24 time 16547660060 steering 0x1.439fdeea558fdp-6 accel 0x1.8f32f38000000p-3 action bd22c22f 3eb5dba3 index 7 window 0 0 states e1ebf639 sizes 639f196b goals - obs 8e66d1c6 slots 0eb5f666 actors 9
+tick 25 time 16547760060 steering 0x1.a2c6efd10592bp-6 accel 0x1.b3d3ef0000000p-3 action 3d3724ec 3dde1ad8 index 7 window 0 0 states 86603be8 sizes 6b888e79 goals - obs 81cce3c7 slots 0eb5f666 actors 9
+tick 26 time 16547860060 steering 0x1.d629c0950ae89p-7 accel 0x1.bcf3b98000000p-3 action 3c367bd4 be4d9469 index 7 window 0 0 states 9ffda1cc sizes 639f196b goals - obs 16e45bb6 slots 0eb5f666 actors 9
+tick 27 time 16547960060 steering 0x1.34996252eed25p-6 accel 0x1.a8afd30000000p-3 action bbd829af 3daebb8e index 7 window 0 0 states 19e7768a sizes 6b888e79 goals - obs c919fc2b slots 0eb5f666 actors 9
+tick 28 time 16548060060 steering 0x1.9d7f4f688596bp-7 accel 0x1.9381238000000p-3 action bbe1f1f5 bde6d8b4 index 7 window 0 0 states f13b847a sizes 639f196b goals - obs cca480b1 slots 0eb5f666 actors 9
+tick 29 time 16548160060 steering 0x1.f4d1b5bbd4c08p-7 accel 0x1.809ea80000000p-3 action bbc96fd3 3d5502c9 index 7 window 0 0 states 15f1354c sizes 6b888e79 goals - obs 4a001fbd slots 0eb5f666 actors 9
+tick 30 time 16548260060 steering 0x1.3a6d6576c391bp-7 accel 0x0.0p+0 action be377bb7 bdd930e5 index 4 window 0 0 states b757fd8d sizes beda50c4 goals - obs 81d4297a slots 3d73f3f6 actors 21
+tick 31 time 16548360060 steering 0x1.5a319982fdce5p-7 accel -0x1.fc407b0000000p-3 action be296ad3 3c8c5f58 index 4 window 0 0 states a35aabab sizes beda50c4 goals - obs f78faf47 slots 3d73f3f6 actors 21
+tick 32 time 16548460060 steering 0x1.882d09d16e4adp-8 accel -0x1.d9d5b58000000p-2 action be1278fb bdb1ba99 index 4 window 0 0 states 24f28e64 sizes beda50c4 goals - obs 27ddf4ab slots 3d73f3f6 actors 21
+tick 33 time 16548560060 steering 0x1.410e38684b52fp-9 accel -0x1.4dd20e8000000p-1 action be013443 bd85f664 index 4 window 0 0 states 59b8a415 sizes beda50c4 goals - obs 1a19e063 slots 3d73f3f6 actors 21
+tick 34 time 16548660060 steering 0x1.f017cabfd7f9bp-10 accel -0x1.a1cfab0000000p-1 action bddff9a0 bc3325e7 index 4 window 0 0 states 2352a788 sizes beda50c4 goals - obs f7022afb slots 3d73f3f6 actors 21
+tick 35 time 16548760060 steering 0x1.772d92af5822fp-9 accel -0x1.e166020000000p-1 action bda990e4 3c6f5bca index 4 window 0 0 states dac1e6c8 sizes 524c651c goals - obs d6f2ebea slots 3d73f3f6 actors 20
+tick 36 time 16548860060 steering 0x1.a44cd2c018d22p-9 accel -0x1.06e9280000000p+0 action bd6cec51 3b55b648 index 7 window 0 0 states cc6d2be1 sizes 524c651c goals - obs eece481c slots 3d73f3f6 actors 20
+tick 37 time 16548960060 steering 0x1.9052e3a64a751p-9 accel -0x1.155d578000000p+0 action bd1a2caf bb9ac6ac index 7 window 0 0 states e06a40de sizes d09fa6dd goals - obs 4b50e171 slots 3d73f3f6 actors 20
+tick 38 time 16549060060 steering 0x1.1c4f2df132055p-9 accel -0x1.1db2ca0000000p+0 action bcb1c98c bc71fb00 index 7 window 0 0 states ef302c95 sizes d09fa6dd goals - obs 8dab24bb slots 3d73f3f6 actors 20
+tick 39 time 16549160060 steering 0x1.7428358951b36p-10 accel -0x1.21fd65c000000p+0 action bc3719f3 bc3db540 index 7 window 0 0 states 52fead41 sizes d09fa6dd goals - obs 5f8ddf8f slots 3d73f3f6 actors 20
+tick 40 time 16549260060 steering 0x0.0p+0 accel -0x1.2434de4000000p+0 action bbbd27c4 bd0b8f50 index 7 window 0 0 states bd6af064 sizes d09fa6dd goals - obs 2ec273fa slots 3d73f3f6 actors 20
+tick 41 time 16549360060 steering -0x1.73464a4d1a046p-9 accel -0x1.2595abc000000p+0 action bb6b33d1 bd07969d index 7 window 0 0 states f20684a9 sizes d09fa6dd goals - obs 462accb3 slots 3d73f3f6 actors 20
+tick 42 time 16549460060 steering -0x1.f62e35f94e980p-9 accel -0x1.26e9e7c000000p+0 action bb62d237 bc11b528 index 7 window 0 0 states a29e01bd sizes d09fa6dd goals - obs f51e09d9 slots 3d73f3f6 actors 20
+tick 43 time 16549560060 steering -0x1.e3295891c5855p-8 accel -0x1.28b51fc000000p+0 action bb9912eb bd09a326 index 7 window 0 0 states 31b88d54 sizes c8a8b21c goals - obs eeaeaf87 slots 3d73f3f6 actors 20
+tick 44 time 16549660060 steering -0x1.eb698ae834890p-8 accel -0x1.2c62b24000000p+0 action bc1cedbd 3b7d3cb0 index 7 window 0 0 states 81721953 sizes c8a8b21c goals - obs 87717bd2 slots 3d73f3f6 actors 20
+tick 45 time 16549760060 steering -0x1.2be3275798337p-7 accel -0x1.31c7ac4000000p+0 action bc6629a2 bc1df318 index 7 window 0 0 states 95840774 sizes a7d316ee goals - obs 144310c3 slots 3d73f3f6 actors 20
+tick 46 time 16549860060 steering -0x1.37f2178af70e7p-8 accel -0x1.322cd84000000p+0 action ba86e5de 3d2c75bf index 7 window 0 0 states 04067b32 sizes a7d316ee goals - obs 615d327a slots 3d73f3f6 actors 20
+tick 47 time 16549960060 steering -0x1.cf14f680b0a90p-9 accel -0x1.2f69638000000p+0 action 3cdd1460 3c4992ec index 7 window 0 0 states d0849f58 sizes 4124a0d8 goals - obs 7e3ddefe slots 3d73f3f6 actors 20
+tick 48 time 16550060060 steering 0x0.0p+0 accel -0x1.2a3d5c4000000p+0 action 3d4ee148 3d0f06da index 7 window 0 0 states e3b89e6b sizes 339a33ec goals - obs 6a82a028 slots 3d73f3f6 actors 20
+tick 49 time 16550160060 steering 0x1.54b4d81064fc3p-8 accel -0x1.23de688000000p+0 action 3d7ed5fa 3d0951e3 index 7 window 0 0 states a08fb6d2 sizes 339a33ec goals - obs 540e80c7 slots 3d73f3f6 actors 20
+tick 50 time 16550260060 steering 0x1.a7f307cbb888dp-8 accel -0x1.1d04e98000000p+0 action 3d88fde2 3b9d5b60 index 7 window 0 0 states 27f5f721 sizes 339a33ec goals - obs 3a6d8547 slots 3d73f3f6 actors 20
+tick 51 time 16550360060 steering 0x1.17debbd89b77bp-7 accel -0x1.1557ca4000000p+0 action 3d998678 3c04db80 index 7 window 0 0 states cd498b89 sizes 339a33ec goals - obs 23bf0fca slots 3d73f3f6 actors 20
+tick 52 time 16550460060 steering 0x1.324bfc58080fap-8 accel -0x1.0d56e38000000p+0 action 3da01203 bcbe39cc index 7 window 0 0 states 5e242d01 sizes 339a33ec goals - obs f8817d1a slots 3d73f3f6 actors 20
+tick 53 time 16550560060 steering 0x1.c5d18c17dd8d8p-8 accel -0x1.0521ec0000000p+0 action 3da42374 3c084e30 index 7 window 0 0 states fbd2b2e2 sizes 339a33ec goals - obs d1d47a37 slots 3d73f3f6 actors 20
+tick 54 time 16550660060 steering 0x1.5846e3375fefep-10 accel -0x1.fb54db0000000p-1 action 3d9555e7 bcd6f4dc index 7 window 0 0 states e09c42f3 sizes 339a33ec goals - obs ba6c1132 slots 3d73f3f6 actors 20
+tick 55 time 16550760060 steering 0x1.dd15538a0f1e3p-8 accel -0x1.efc9a90000000p-1 action 3d66dfe8 3cb726a0 index 7 window 0 0 states 83fd7cc2 sizes 61164b88 goals - obs a585d1f2 slots 3d73f3f6 actors 20
+tick 56 time 16550860060 steering 0x0.0p+0 accel -0x1.e70b2c8000000p-1 action 3d2ee1a1 bd3f6527 index 7 window 0 0 states 4d83fd40 sizes 61164b88 goals - obs ec5c01fc slots 3d73f3f6 actors 20
+tick 57 time 16550960060 steering 0x1.16436f66b35a1p-8 accel -0x1.deac410000000p-1 action 3d276a5c 3c5c6fe8 index 7 window 0 0 states f4a48878 sizes 61164b88 goals - obs 4f61f56c slots 3d73f3f6 actors 20
+tick 58 time 16551060060 steering 0x0.0p+0 accel -0x1.ffaa450000000p-1 action bd2ff57a bd895cfc index 7 window 0 0 states 138368b7 sizes 96971bcc goals - obs d72ff900 slots 3d73f3f6 actors 20
+tick 59 time 16551160060 steering -0x1.74e59dafe8a42p-8 accel -0x1.ee1a438000000p-1 action 3dafa000 bc6d33d8 index 7 window 0 0 states 2f089635 sizes 0db0e61b goals - obs 15b400bd slots 3d73f3f6 actors 19
+tick 60 time 16551260060 steering 0x0.0p+0 accel -0x1.dba7b98000000p-1 action 3db8795e 3d38ccb3 index 7 window 0 0 states 1f5bb053 sizes 6d646165 goals - obs d9c27ecf slots 3d73f3f6 actors 19
+tick 61 time 16551360060 steering 0x1.7b14fd619378bp-7 accel -0x1.cb86cf0000000p-1 action 3da1493e 3cc03270 index 7 window 0 0 states 88b0c2f3 sizes 0db0e61b goals - obs 856ed1c8 slots 3d73f3f6 actors 19
+tick 62 time 16551460060 steering 0x0.0p+0 accel -0x1.be057c0000000p-1 action 3d870d3f bd3b4c0c index 7 window 0 0 states 0e034c7a sizes 6d646165 goals - obs 171117ff slots 3d73f3f6 actors 19
+tick 63 time 16551560060 steering 0x1.ee13f81705decp-6 accel -0x1.aeafeb0000000p-1 action 3d9957b8 3d455161 index 7 window 0 0 states 74d13716 sizes 0db0e61b goals - obs 6475a6c8 slots 3d73f3f6 actors 19
+tick 64 time 16551660060 steering 0x0.0p+0 accel -0x1.a7b8df0000000p-1 action 3d0b4d25 be2bda3a index 7 window 0 0 states 23e4468c sizes 6d646165 goals - obs 0c0a90cf slots 3d73f3f6 actors 19
+tick 65 time 16551760060 steering 0x1.98bd6e0481288p-7 accel -0x1.976a908000000p-1 action 3da30f1b 3c7c8ee4 index 7 window 0 0 states 50701577 sizes 0db0e61b goals - obs 94f4e079 slots 3d73f3f6 actors 19
+tick 66 time 16551860060 steering 0x0.0p+0 accel -0x1.892bef0000000p-1 action 3d8e7237 bd8b993f index 7 window 0 0 states ad96f49d sizes 6d646165 goals - obs 75c9b4f8 slots 3d73f3f6 actors 19
+tick 67 time 16551960060 steering 0x1.c078a880af18bp-5 accel -0x1.4bf9000000000p-1 action 3e98ff5a 3e157e4c index 11 window 0 0 states a54ee1d8 sizes 0db0e61b goals - obs c045f6b0 slots 3d73f3f6 actors 19
+tick 68 time 16552060060 steering 0x0.0p+0 accel -0x1.14380bc000000p-1 action 3e8b6264 be019a3c index 7 window 0 0 states a460aaa2 sizes 6d646165 goals - obs 28f78e5e slots 3d73f3f6 actors 19
+tick 69 time 16552160060 steering 0x1.c078a880af18bp-5 accel -0x1.c75d7a0000000p-2 action 3e72ae8a 3e3ef808 index 11 window 0 0 states f5aa0f28 sizes 0db0e61b goals - obs ee7daabb slots 3d73f3f6 actors 19
+tick 70 time 16552260060 steering 0x0.0p+0 accel -0x1.7b65b68000000p-2 action 3e3deb68 bd51b62e index 7 window 0 0 states 57ac3ba6 sizes 6d646165 goals - obs e7d0d5f9 slots 3d73f3f6 actors 19
+tick 71 time 16552360060 steering 0x1.c078a880af18bp-5 accel -0x1.339df9c000000p-2 action 3e337354 3e2bf0b2 index 8 window 0 0 states e72b86cf sizes 0db0e61b goals - obs dc697f3a slots 3d73f3f6 actors 19
+tick 72 time 16552460060 steering 0x1.23f8c4f6a6af8p-12 accel -0x1.e4aa588000000p-3 action 3e233602 bd1845f2 index 7 window 0 0 states e82ea962 sizes 6d646165 goals - obs f846d4eb slots 3d73f3f6 actors 19
+tick 73 time 16552560060 steering 0x1.c2c0f67f64240p-5 accel -0x1.2aa5200000000p-3 action 3e688684 3e02f288 index 11 window 0 0 states c27a71a8 sizes 0db0e61b goals - obs 719659a3 slots 3d73f3f6 actors 19
+tick 74 time 16552660060 steering 0x1.23f9ae9caeda1p-12 accel -0x1.8c1fd50000000p-5 action 3e798476 bd6fde7e index 7 window 0 0 states c8a01bb4 sizes 6d646165 goals - obs 68538ef5 slots 3d73f3f6 actors 19
+tick 75 time 16552760060 steering 0x1.c2c0f67f64240p-5 accel 0x0.0p+0 action 3ea0acdb 3dd3a140 index 11 window 0 0 states 26c24c2c sizes 0db0e61b goals - obs c4383a54 slots 3d73f3f6 actors 19
+tick 76 time 16552860060 steering 0x1.23f9ae9caeda1p-12 accel 0x1.1e72348000000p-3 action 3eb30760 be1389d0 index 10 window 0 0 states ab9a067d sizes 6d646165 goals - obs 82a86588 slots 3d73f3f6 actors 19
+tick 77 time 16552960060 steering 0x1.cde39b9c04f22p-7 accel 0x1.0cbe87c000000p-2 action 3e9ce6c8 3c47b098 index 7 window 0 0 states e5f53b1c sizes 80453c6c goals - obs c9524175 slots 3d73f3f6 actors 20
+tick 78 time 16553060060 steering 0x0.0p+0 accel 0x1.58eda90000000p-2 action 3e3e75d1 bda38359 index 7 window 0 0 states c9988d09 sizes f3e9d8ab goals - obs a8535fc1 slots 3d73f3f6 actors 20
+tick 79 time 16553160060 steering -0x1.777fa49489471p-6 accel 0x1.84200f0000000p-2 action 3dd7fbfe bca4b8a0 index 7 window 0 0 states a99cfe4b sizes f3e9d8ab goals - obs 3fefe98b slots 3d73f3f6 actors 20
+tick 80 time 16553260060 steering 0x0.0p+0 accel 0x1.303a4b8000000p-2 action bd5fba0a 3df45c7a index 7 window 0 0 states 7edd7160 sizes f3e9d8ab goals - obs 74357c3e slots 3d73f3f6 actors 20
+tick 81 time 16553360060 steering -0x1.1f4038012b369p-6 accel 0x1.b063310000000p-2 action 3ea0331e bc8200ec index 7 window 0 0 states 404940a1 sizes f3e9d8ab goals - obs 24f98d5a slots 3d73f3f6 actors 20
+tick 82 time 16553460060 steering 0x0.0p+0 accel 0x1.008c11c000000p-2 action bdea7427 3d992d86 index 7 window 0 0 states d7f9e99e sizes f3e9d8ab goals - obs 35b12b63 slots 3d73f3f6 actors 20
+tick 83 time 16553560060 steering -0x1.052bfb729a522p-6 accel 0x1.848acc0000000p-2 action 3ea4fe67 bc8549f0 index 7 window 0 0 states f495a12a sizes f3e9d8ab goals - obs 7268a390 slots 3d73f3f6 actors 20
+tick 84 time 16553660060 steering 0x0.0p+0 accel 0x1.bc17710000000p-4 action be39034b 3d51b3cb index 7 window 0 0 states facbac7d sizes f3e9d8ab goals - obs 67305dc8 slots 3d73f3f6 actors 20
+tick 85 time 16553760060 steering -0x1.a7abc9a828b2ap-5 accel 0x1.773c0c8000000p-3 action 3e3f7c6a bd6566e0 index 7 window 0 0 states a05d6c97 sizes f3e9d8ab goals - obs fab90494 slots 3d73f3f6 actors 20
+tick 86 time 16553860060 steering 0x0.0p+0 accel 0x1.79c9930000000p-3 action 3b4c3a80 3e989eb0 index 8 window 0 0 states c6663031 sizes f3e9d8ab goals - obs 0fb530b9 slots 3d73f3f6 actors 20
+tick 87 time 16553960060 steering -0x1.e41d1aa76e5c1p-6 accel 0x1.2e21460000000p-3 action bcc9c0d1 bd0c4cb9 index 7 window 0 0 states 4b80d4be sizes f3e9d8ab goals - obs 5244afe4 slots 3d73f3f6 actors 20
+tick 88 time 16554060060 steering 0x0.0p+0 accel 0x1.ccd37c0000000p-5 action bd793b34 3e2a7899 index 7 window 0 0 states e0a99ee9 sizes f3e9d8ab goals - obs 8a7a7690 slots 3d73f3f6 actors 20
+tick 89 time 16554160060 steering -0x1.c078a880af18bp-5 accel 0x0.0p+0 action bd98a8b6 bdc283ee index 7 window 0 0 states 20065f42 sizes f3e9d8ab goals - obs 4982756a slots 3d73f3f6 actors 20
+tick 90 time 16554260060 steering 0x0.0p+0 accel 0x1.74e9ff0000000p-2 action 3f69123e 3efcd053 index 11 window 0 0 states b6343bda sizes 613295cb goals - obs 9c11b1e1 slots 3d73f3f6 actors 8
+tick 91 time 16554360060 steering 0x1.c078a880af18bp-5 accel 0x1.635ac08000000p-1 action 3f531f2e 3e7f4842 index 10 window 0 0 states b2be7e45 sizes bfd86bf7 goals - obs 05a6a549 slots 3d73f3f6 actors 8
+tick 92 time 16554460060 steering 0x0.0p+0 accel 0x1.ef65680000000p-1 action 3f2f0d52 bea61e6e index 10 window 0 0 states abdd24c8 sizes 613295cb goals - obs 18ddbfc5 slots 3d73f3f6 actors 8
+tick 93 time 16554560060 steering -0x1.c078a880af18bp-5 accel 0x1.3469480000000p+0 action 3f17c873 be326524 index 10 window 0 0 states d096f630 sizes bfd86bf7 goals - obs f95396fc slots 3d73f3f6 actors 8
+tick 94 time 16554660060 steering 0x0.0p+0 accel 0x1.623f990000000p+0 action 3ee52f8d 3ea57285 index 10 window 0 0 states 0dc802b7 sizes 613295cb goals - obs c5c22765 slots 3d73f3f6 actors 8
+tick 95 time 16554760060 steering -0x1.c078a880af18bp-5 accel 0x1.87ff1a8000000p+0 action 3ebcbd8a be910f72 index 10 window 0 0 states 78708d92 sizes bfd86bf7 goals - obs de296e99 slots 3d73f3f6 actors 8
+tick 96 time 16554860060 steering 0x0.0p+0 accel 0x1.acdec30000000p+0 action 3eb85e45 3e801abd index 10 window 0 0 states 8e72b7ac sizes 613295cb goals - obs 30c4aeae slots 3d73f3f6 actors 8
+tick 97 time 16554960060 steering -0x1.c078a880af18bp-5 accel 0x1.c14bf88000000p+0 action 3e4c440b bed7e435 index 10 window 0 0 states 91a4e847 sizes bfd86bf7 goals - obs 3cd6eba1 slots 3d73f3f6 actors 8
+tick 98 time 16555060060 steering -0x1.d0b4322618ea0p-7 accel 0x1.c5740d8000000p+0 action 3d26437a 3e18ac18 index 10 window 0 0 states e42d1fd4 sizes 613295cb goals - obs de492014 slots 3d73f3f6 actors 8
+tick 99 time 16555160060 steering -0x1.1a5e29b491b77p-4 accel 0x1.c513b70000000p+0 action ba8073e3 bee41b91 index 7 window 0 0 states f5450875 sizes bfd86bf7 goals - obs 7275bb68 slots 3d73f3f6 actors 8
+tick 100 time 16555260060 steering -0x1.b52be0005bd46p-6 accel 0x1.b8e06a0000000p+0 action bd022339 3e51d33d index 4 window 0 0 states 5059e13c sizes 613295cb goals - obs 4df40e1d slots 3d73f3f6 actors 8
+tick 101 time 16555360060 steering -0x1.210c866e22338p-4 accel 0x1.a9aa7d0000000p+0 action bd223f47 bea6a4f6 index 7 window 0 0 states 0d1e74b5 sizes bfd86bf7 goals - obs 4de6aadf slots 3d73f3f6 actors 8
+tick 102 time 16555460060 steering -0x1.89ee6d4138976p-5 accel 0x1.7fc5910000000p+0 action bddf6f8b 3defc5c2 index 4 window 0 0 states 72ad60f2 sizes 613295cb goals - obs 1c032d2d slots 3d73f3f6 actors 8
+tick 103 time 16555560060 steering -0x1.af1b96f2651a6p-5 accel 0x1.68ac210000000p+0 action bd76649c bd9a8b0a index 7 window 0 0 states 2297b468 sizes bfd86bf7 goals - obs e71fb5b4 slots 3d73f3f6 actors 8
+tick 104 time 16555660060 steering -0x1.f5829b0f8ef39p-5 accel 0x1.392b838000000p+0 action bdfd589b bdefdf8b index 7 window 0 0 states 4979110e sizes 424a99a6 goals - obs 27f4d496 slots 3d73f3f6 actors 9
+tick 105 time 16555760060 steering -0x1.db4f99add43d5p-4 accel 0x1.96a1530000000p-1 action be927922 bf269906 index 6 window 0 0 states 9f5cac27 sizes aa06c528 goals - obs 38cc192e slots 3d73f3f6 actors 9
+tick 106 time 16555860060 steering -0x1.910b664052a21p-4 accel 0x1.6436d20000000p-2 action be985947 3e11c998 index 7 window 1 1 states 03ea673d sizes 424a99a6 goals 0:3:0c9f9f16 obs 5a0a13bf slots 3d73f3f6 actors 9
+tick 107 time 16555960060 steering -0x1.6ebbdcfe2e8b9p-4 accel 0x1.20cb1f8000000p-3 action be0d362c 3d8e485d index 7 window 1 1 states a1f3abbd sizes aa06c528 goals - obs 32c0ab91 slots 3d73f3f6 actors 9
+tick 108 time 16556060060 steering -0x1.62a45511f22e6p-4 accel 0x1.7be72d0000000p-2 action 3f133101 3c84358c index 10 window 1 1 states 9c295f3c sizes 424a99a6 goals - obs 122b7821 slots 3d73f3f6 actors 9
+tick 109 time 16556160060 steering -0x1.4db6617155b65p-4 accel 0x1.4076c00000000p-7 action be7697a3 3d2de183 index 7 window 1 1 states 20a65c75 sizes 63b3ad05 goals - obs d9f0e5cd slots 3d73f3f6 actors 10
+tick 110 time 16556260060 steering -0x1.496b1e92538f5p-4 accel 0x1.eddf9c8000000p-3 action 3f14138f 3b9680dc index 10 window 1 1 states 5ca94768 sizes 06577709 goals - obs 085d28ad slots 3d73f3f6 actors 10
+tick 111 time 16556360060 steering -0x1.c16c165f040c1p-4 accel 0x1.05f511c000000p-2 action 3d1634a1 bea2daf8 index 7 window 1 1 states 53445b85 sizes 63b3ad05 goals - obs f9b3a73c slots 3d73f3f6 actors 10
+tick 112 time 16556460060 steering -0x1.cca80a1bb7b04p-4 accel 0x0.0p+0 action be7325b0 bd19ceb1 index 7 window 1 1 states 8121eaa5 sizes 06577709 goals - obs 12e3038a slots 3d73f3f6 actors 10
+tick 113 time 16556560060 steering -0x1.c65adc0610788p-4 accel 0x1.8bfaff0000000p-3 action 3ef77cde 3c1e6640 index 10 window 1 1 states 1f8fb0e7 sizes 63b3ad05 goals - obs 82091f29 slots 3d73f3f6 actors 10
+tick 114 time 16556660060 steering -0x1.aa2380751b1dap-4 accel 0x1.ad733d0000000p-3 action 3d27592e 3d7762e3 index 7 window 1 1 states 04f1d07e sizes 06577709 goals - obs 3a11125a slots 3d73f3f6 actors 10
+tick 115 time 16556760060 steering -0x1.884e29068f236p-4 accel 0x1.1564c38000000p-3 action bd4abdf3 3da0ddc6 index 7 window 1 1 states 7993870d sizes 63b3ad05 goals - obs 80635145 slots 3d73f3f6 actors 10
+tick 116 time 16556860060 steering -0x1.7820e704fcd62p-4 accel 0x1.1d80700000000p-2 action 3eb78190 3cfd8622 index 10 window 1 1 states 83cd47c2 sizes 06577709 goals - obs 5edaeffc slots 3d73f3f6 actors 10
+tick 117 time 16556960060 steering -0x1.71be9dbe17dc4p-4 accel 0x0.0p+0 action be82e1c6 3c182dc2 index 7 window 1 1 states 2199336f sizes 942c4a60 goals - obs 3b3e6d96 slots 3d73f3f6 actors 11
+tick 118 time 16557060060 steering -0x1.6e91e836ea555p-4 accel 0x1.71122b0000000p-3 action 3ee6ab5b 3b65524c index 10 window 1 1 states 18edaf61 sizes 52c2d8b6 goals - obs 648bb90a slots 3d73f3f6 actors 11
+tick 119 time 16557160060 steering -0x1.68b7884233eedp-4 accel 0x1.8d939c0000000p-3 action 3d0e8731 3bb58982 index 7 window 1 1 states d36c0e89 sizes 942c4a60 goals - obs f5693d7f slots 3d73f3f6 actors 11
+tick 120 time 16557260060 steering -0x1.6321684354ac4p-4 accel 0x1.7678470000000p-3 action bbf678dd 3ba43a71 index 7 window 1 1 states 327a3a41 sizes 52c2d8b6 goals - obs 6a35f3e9 slots 3d73f3f6 actors 11
+tick 121 time 16557360060 steering -0x1.5e63f737322c5p-4 accel 0x1.d3a99a0000000p-3 action 3de8fb4e 3b023437 index 7 window 1 1 states 71057120 sizes 942c4a60 goals - obs 4bf8dd4e slots 3d73f3f6 actors 11
+tick 122 time 16557460060 steering -0x1.5be6b5cb4f782p-4 accel 0x0.0p+0 action be2a9a6e 3a53856a index 7 window 1 1 states 824e6328 sizes 52c2d8b6 goals - obs 35479253 slots 3d73f3f6 actors 11
+tick 123 time 16557560060 steering -0x1.59c3c356caca4p-4 accel 0x1.bcd2858000000p-3 action 3f0b01ca 39243226 index 10 window 1 1 states cebebb25 sizes 942c4a60 goals - obs 18b288d2 slots 3d73f3f6 actors 11
+tick 124 time 16557660060 steering -0x1.54c19a2da3944p-4 accel 0x1.3e32444000000p-2 action 3e6f7683 38fd37a0 index 10 window 1 1 states 7d5e789e sizes 52c2d8b6 goals - obs 3cd738f3 slots 3d73f3f6 actors 11
+tick 125 time 16557760060 steering -0x1.4eb2cf94277a5p-4 accel 0x1.610c9d8000000p-2 action 3dae43c3 390ae741 index 10 window 1 1 states 135df491 sizes 942c4a60 goals - obs 82b04e54 slots 3d73f3f6 actors 11
+tick 126 time 16557860060 steering -0x1.479a01b03711ep-4 accel 0x1.c69f890000000p-2 action 3e7def4f 3964974e index 10 window 1 1 states 26c2059c sizes 52c2d8b6 goals - obs 66b4f484 slots 3d73f3f6 actors 11
+tick 127 time 16557960060 steering -0x1.3eec83b94d3a3p-4 accel 0x1.1b8e460000000p-1 action 3e8c9c47 39b902fb index 10 window 1 1 states a1e77d0a sizes 23be21cb goals - obs 0bb0a5a2 slots 3d73f3f6 actors 12
+tick 128 time 16558060060 steering -0x1.3494cd1f783eep-4 accel 0x1.5b9ba08000000p-1 action 3ea0215e 3a430412 index 10 window 1 1 states 918ea776 sizes d7657be8 goals - obs 0c019e6a slots 3d73f3f6 actors 12
+tick 129 time 16558160060 steering -0x1.2d9d2f19c9587p-4 accel 0x1.eaaae88000000p-2 action be085d8f bbdfea98 index 10 window 1 1 states 58ec7d7a sizes 63a90385 goals - obs 007ab881 slots 3d73f3f6 actors 14
+tick 130 time 16558260060 steering -0x1.35b704689857ep-4 accel 0x1.0a9e588000000p-2 action be155db5 bd3b4d88 index 10 window 1 1 states 479a0963 sizes a6c63294 goals - obs 928f62a1 slots 3d73f3f6 actors 14
+tick 131 time 16558360060 steering -0x1.501cf14e2b7b6p-4 accel 0x1.40a4088000000p-2 action 3e070e3a bdd49b9b index 10 window 1 1 states 4764ee1c sizes 63a90385 goals - obs 9a43e5b8 slots 3d73f3f6 actors 14
+tick 132 time 16558460060 steering -0x1.405416ace0548p-4 accel 0x1.fcdcbb0000000p-4 action be00f33b 3d29091d index 10 window 1 1 states ca756f28 sizes 1befa02a goals - obs 5aec0822 slots 3d73f3f6 actors 15
+tick 133 time 16558560060 steering -0x1.3bf497471a9d6p-4 accel 0x1.29f90e0000000p-2 action 3ed57257 3b6da500 index 10 window 1 1 states 090ceee3 sizes 6b2170be goals - obs 12594364 slots 3d73f3f6 actors 15
+tick 134 time 16558660060 steering -0x1.bdd3461634745p-5 accel 0x1.ec4cb10000000p-4 action bde93282 3e9f860b index 10 window 1 1 states bac350b4 sizes 1befa02a goals - obs 87186d4b slots 3d73f3f6 actors 15
+tick 135 time 16558760060 steering -0x1.c28dfe0956431p-5 accel 0x1.2f664c4000000p-2 action 3ee167e8 bc84fb48 index 10 window 1 1 states 8fb900e0 sizes 6b2170be goals - obs 8061e975 slots 3d73f3f6 actors 15
+tick 136 time 16558860060 steering -0x1.17767ceec73d0p-5 accel 0x1.affcfc0000000p-4 action be0244b3 3e96a1cf index 10 window 1 1 states 6316cbe2 sizes 1befa02a goals - obs c5e99869 slots 3d73f3f6 actors 15
+tick 137 time 16558960060 steering -0x1.fb67e4d266366p-6 accel 0x1.33cdddc000000p-2 action 3ef9c246 3d26de24 index 10 window 1 1 states 9bbf9782 sizes 6b2170be goals - obs a8507425 slots 3d73f3f6 actors 15
+tick 138 time 16559060060 steering -0x1.e5b36cafbb1bdp-7 accel 0x1.26e6b64000000p-3 action bdd5ce03 3e6ec22e index 10 window 1 1 states f6873dce sizes 1befa02a goals - obs 29da66ec slots 3d73f3f6 actors 15
+tick 139 time 16559160060 steering -0x1.922ea808a0f92p-7 accel 0x1.55f6be8000000p-2 action 3ef3243c 3d10a65a index 10 window 1 1 states 1465cb5f sizes 6b2170be goals - obs e23e6ed9 slots 3d73f3f6 actors 15
+tick 140 time 16559260060 steering -0x1.3e82351590c5cp-9 accel 0x1.4a056b8000000p-3 action bdebf00b 3e15f901 index 10 window 1 1 states eb4dfcce sizes 1befa02a goals - obs 52233be7 slots 3d73f3f6 actors 15
+tick 141 time 16559360060 steering -0x1.2dd79a810f1bap-8 accel 0x1.5ee8580000000p-2 action 3ee85f0b bd097c4c index 10 window 1 1 states 65992bad sizes 6b2170be goals - obs 3a59dabd slots 3d73f3f6 actors 15
+tick 142 time 16559460060 steering -0x1.2e69f83edf03ap-9 accel 0x1.4a7d208000000p-3 action bdf78d0b 3d0e3197 index 10 window 1 1 states 3a927240 sizes 1befa02a goals - obs b4a0d9a8 slots 3d73f3f6 actors 15
+tick 143 time 16559560060 steering -0x1.55b0383052228p-7 accel 0x1.503baf0000000p-2 action 3ed5bc66 be020dbc index 10 window 1 1 states 75c9180d sizes 6b2170be goals - obs 1130218a slots 3d73f3f6 actors 15
+tick 144 time 16559660060 steering -0x1.25ba4bc59c2eap-6 accel 0x1.f41b5f8000000p-4 action be0ccde5 bdf6a26a index 10 window 1 1 states e28d7937 sizes 1befa02a goals - obs da9e23d9 slots 3d73f3f6 actors 15
+tick 145 time 16559760060 steering -0x1.01041792263eap-5 accel 0x1.16061c8000000p-2 action 3ebf3f16 be5daeac index 10 window 1 1 states 29d9710e sizes d1abdfda goals - obs 7c0ddb18 slots 3d73f3f6 actors 16
+tick 146 time 16559860060 steering -0x1.4fb5882b3bf09p-5 accel 0x1.1e90fdc000000p-3 action bdb3a77c be23ab20 index 10 window 1 1 states 237e12ed sizes 1ccee567 goals - obs 76a7390d slots 3d73f3f6 actors 16
+tick 147 time 16559960060 steering -0x1.85166c7689805p-5 accel 0x1.d855cb0000000p-3 action 3e683600 bde477e4 index 10 window 1 1 states 452b0509 sizes abbdcd1c goals - obs 95f27b72 slots 3d73f3f6 actors 17
+tick 148 time 16560060060 steering -0x1.01c8205641730p-4 accel 0x1.03b9844000000p-2 action 3d6b922c be86c797 index 6 window 1 1 states 9da7c766 sizes fdbac949 goals - obs 92943a56 slots 3d73f3f6 actors 17
+tick 149 time 16560160060 steering -0x1.2de35c7b5be36p-5 accel 0x1.a160b88000000p-3 action bd08186a 3ed90fa2 index 7 window 1 1 states d002b724 sizes abbdcd1c goals - obs 600f4dc7 slots 3d73f3f6 actors 17
+replay_data 1400876
+replay_header {"map_name":"${SCENE_BIN}","scenario_id":"ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4","expert_indices":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19],"total_agents":20,"frames":150,"agent_cap":20,"agent_goal_radius_field":12,"default_goal_radius_meters":2.0,"traffic_cap":2,"active_count":1,"obs_dim":1294,"obs_layout":"agent_dim_frame_delta","obs_agents":null,"action_type":"discrete","num_goals":3,"reward_conditioning":true,"obs_slots_partners_n":20,"ego_dim":11,"reward_coef_count":18,"partner_features":11,"lane_features":10,"lane_speed_limit_idx":9,"boundary_features":6,"traffic_features":8,"lane_count":70,"boundary_count":50,"traffic_obs_count":4,"goal_features":3,"scales":{"meters_to_position":0.005,"veh_width_to_position":0.025,"veh_len_to_position":0.05,"goal_to_position":3.0,"road_length_to_position":0.05,"road_width_to_position":0.025,"speed_to_mps":60.0},"road_polyline_count":192,"traffic_static_count":2,"chunks":{"road_points":{"dtype":"float32","shape":[844,3],"offset":0,"nbytes":10128},"road_lengths":{"dtype":"int32","shape":[192],"offset":10128,"nbytes":768},"road_types":{"dtype":"int16","shape":[192],"offset":10896,"nbytes":384},"road_ids":{"dtype":"int32","shape":[192],"offset":11280,"nbytes":768},"traffic_stop_lines":{"dtype":"float32","shape":[2,6],"offset":12048,"nbytes":48},"traffic_types":{"dtype":"int16","shape":[2],"offset":12096,"nbytes":4},"agent_f32":{"dtype":"float32","shape":[150,20,13],"offset":12100,"nbytes":156000},"agent_i32":{"dtype":"int32","shape":[150,20,10],"offset":168100,"nbytes":120000},"metrics_f32":{"dtype":"float32","shape":[150,20,18],"offset":288100,"nbytes":216000},"traffic_i16":{"dtype":"int16","shape":[150,2,3],"offset":504100,"nbytes":1800},"raw_action":{"dtype":"float32","shape":[150,1,2],"offset":505900,"nbytes":1200},"clipped_action":{"dtype":"float32","shape":[150,1,2],"offset":507100,"nbytes":1200},"value":{"dtype":"float32","shape":[150,1],"offset":508300,"nbytes":600},"entropy":{"dtype":"float32","shape":[150,1],"offset":508900,"nbytes":600},"goals_f32":{"dtype":"float32","shape":[150,20,6],"offset":509500,"nbytes":72000},"rewards_f32":{"dtype":"float32","shape":[150,20,13],"offset":581500,"nbytes":156000},"coefs_f32":{"dtype":"float32","shape":[150,20,18],"offset":737500,"nbytes":216000},"obs":{"dtype":"int16","shape":[1,1294,150],"offset":953500,"nbytes":388200},"obs_scale":{"dtype":"float32","shape":[1294],"offset":1341700,"nbytes":5176},"policy_probs":{"dtype":"float32","shape":[150,1,12],"offset":1346876,"nbytes":7200},"action_index":{"dtype":"int32","shape":[150,1],"offset":1354076,"nbytes":600},"pool_partner":{"dtype":"int16","shape":[150,1,20],"offset":1354676,"nbytes":6000},"pool_lane":{"dtype":"int16","shape":[150,1,70],"offset":1360676,"nbytes":21000},"pool_boundary":{"dtype":"int16","shape":[150,1,50],"offset":1381676,"nbytes":15000},"pool_traffic":{"dtype":"int16","shape":[150,1,4],"offset":1396676,"nbytes":1200},"ghost_f32":{"dtype":"float32","shape":[150,1,5],"offset":1397876,"nbytes":3000}}}
+replay_chunk road_points 10128 1a72974a
+replay_chunk road_lengths 768 68e68340
+replay_chunk road_types 384 00c8ae22
+replay_chunk road_ids 768 866252fb
+replay_chunk traffic_stop_lines 48 c8c4fa92
+replay_chunk traffic_types 4 abcedafb
+replay_chunk agent_f32 156000 3f59e614
+replay_chunk agent_i32 120000 91f7d384
+replay_chunk metrics_f32 216000 616f4452
+replay_chunk traffic_i16 1800 a3a5cc6f
+replay_chunk raw_action 1200 f89385ca
+replay_chunk clipped_action 1200 f89385ca
+replay_chunk value 600 9e94d21d
+replay_chunk entropy 600 3a5d5443
+replay_chunk goals_f32 72000 b5b27d61
+replay_chunk rewards_f32 156000 c05b275e
+replay_chunk coefs_f32 216000 315af929
+replay_chunk obs 388200 21ec63cc
+replay_chunk obs_scale 5176 bc7f182f
+replay_chunk policy_probs 7200 c881641e
+replay_chunk action_index 600 c9e549a2
+replay_chunk pool_partner 6000 3c34e59b
+replay_chunk pool_lane 21000 6df56199
+replay_chunk pool_boundary 15000 795626fb
+replay_chunk pool_traffic 1200 70c030b6
+replay_chunk ghost_f32 3000 2b857cbe

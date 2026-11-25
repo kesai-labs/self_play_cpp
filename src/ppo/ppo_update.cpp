@@ -89,9 +89,10 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
                 // reads or writes them until the optimizer step: their sum over the ranks travels while the critic
                 // computes. (A shared network has one backward pass for everything: nothing is final before it.)
                 const NetworkParamOffsets &actor = policy.layout.networks[(int) Network::actor];
-                SPC_CHECK(actor.begin == 0 && workspace.grads_reduce_started_count == 0);
+                SPC_CHECK(actor.begin == 0 && workspace.grads_reduce_started_end == 0);
                 comm_allreduce_sum_device_f32_start(comm, device, policy.grads, actor.end);
-                workspace.grads_reduce_started_count = actor.end;
+                workspace.grads_reduce_started_begin = 0;
+                workspace.grads_reduce_started_end = actor.end;
             }
             policy_forward_train(device, policy, Network::critic, workspace.train, chunk_row_count);
         }
@@ -112,7 +113,30 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
         gpu::device_stage(device, "loss");
         SPC_CUDA(spc_ppo_value_loss(stream, &value_loss));
         if (shared) {
-            policy_backward_shared(device, policy, workspace.train, chunk_row_count);
+            // The trunk's and the heads' gradients (94 % of the buffer with the default sizes) are final once the
+            // backward pass has left the trunk, and the encoders' pass that follows (about two fifths of the
+            // backward's time) touches neither: in an optimizer step's last pass their sum over the ranks travels
+            // meanwhile, as DistributedDataParallel sends its gradient buckets during backward().
+            struct ReduceStart {
+                Comm &comm;
+                gpu::Device &device;
+                Policy &policy;
+                UpdateWorkspace &workspace;
+            } start{comm, device, policy, workspace};
+            GradientsFinal gradients_final{};
+            const bool last_chunk = chunk_begin + workspace.chunk_rows >= row_count;
+            if (completes_optimizer_step && last_chunk && settings.overlap_gradient_allreduce && comm.world_size > 1) {
+                gradients_final.context = &start;
+                gradients_final.call = [](void *context, int64_t begin, int64_t end) {
+                    ReduceStart &reduce = *static_cast<ReduceStart *>(context);
+                    SPC_CHECK(reduce.workspace.grads_reduce_started_end == 0 && begin < end);
+                    comm_allreduce_sum_device_f32_start(reduce.comm, reduce.device, reduce.policy.grads + begin,
+                                                        end - begin);
+                    reduce.workspace.grads_reduce_started_begin = begin;
+                    reduce.workspace.grads_reduce_started_end = end;
+                };
+            }
+            policy_backward_shared(device, policy, workspace.train, chunk_row_count, gradients_final);
         } else {
             policy_backward(device, policy, Network::critic, workspace.train, chunk_row_count);
         }
@@ -124,11 +148,15 @@ void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateW
     const cudaStream_t stream = device.stream;
     const ParamLayout &layout = policy.layout;
     gpu::device_stage(device, "optimizer step");
-    // the gradients whose all-reduce has not been started yet (all of them, or the critic's), then wait for all
-    const int64_t started = workspace.grads_reduce_started_count;
-    comm_allreduce_sum_device_f32_start(comm, device, policy.grads + started, layout.total_count - started);
+    // the gradients whose all-reduce has not been started yet (all of them, or what lies in front of and behind the
+    // started range), then wait for all
+    const int64_t started_begin = workspace.grads_reduce_started_begin, started_end = workspace.grads_reduce_started_end;
+    if (started_begin > 0) comm_allreduce_sum_device_f32_start(comm, device, policy.grads, started_begin);
+    if (started_end < layout.total_count) {
+        comm_allreduce_sum_device_f32_start(comm, device, policy.grads + started_end, layout.total_count - started_end);
+    }
     comm_allreduce_join(comm, device);
-    workspace.grads_reduce_started_count = 0;
+    workspace.grads_reduce_started_begin = workspace.grads_reduce_started_end = 0;
 
     // clip_grad_norm_ over the actor's and the critic's parameters (rl.py:542-549). The parameter buffer holds the
     // actor's tensors first, then the critic's, so each group is one contiguous range. With a shared network the

@@ -225,6 +225,34 @@ TEST_CASE(the_config_files_of_a_run_are_the_golden_files) {
     }
 }
 
+// runtime.even_worker_spread is not in the reference: off by default, and only config_full.yaml carries it.
+TEST_CASE(the_even_worker_spread_is_off_by_default_and_an_own_setting) {
+    TrainerConfig config;
+    CHECK(!config.runtime.even_worker_spread);
+    CHECK(config_to_yaml(config, true).find("  even_worker_spread: false\n") != std::string::npos);
+    REQUIRE(config_apply_override(config, "runtime.even_worker_spread=true").has_value());
+    CHECK(config.runtime.even_worker_spread);
+    CHECK(config_to_yaml(config, true).find("  even_worker_spread: true\n") != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("even_worker_spread") == std::string::npos);
+}
+
+// runtime.worker_executors is not in the reference: off by default, only config_full.yaml carries it, and it needs
+// workers that may be pinned.
+TEST_CASE(worker_executors_are_off_by_default_an_own_setting_and_need_pinned_workers) {
+    TrainerConfig config = small_valid_config();
+    CHECK(!config.runtime.worker_executors);
+    CHECK(config_to_yaml(config, true).find("  worker_executors: false\n") != std::string::npos);
+    REQUIRE(config_apply_override(config, "runtime.worker_executors=true").has_value());
+    CHECK(config.runtime.worker_executors);
+    CHECK(config_to_yaml(config, true).find("  worker_executors: true\n") != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("worker_executors") == std::string::npos);
+    CHECK(config_validate(config).has_value());  // runtime.pin_workers is auto
+    REQUIRE(config_apply_override(config, "runtime.pin_workers=true").has_value());
+    CHECK(config_validate(config).has_value());
+    REQUIRE(config_apply_override(config, "runtime.pin_workers=false").has_value());
+    CHECK(error_mentions(config_validate(config), "runtime.worker_executors: true needs pinned workers"));
+}
+
 TEST_CASE(loading_reports_unknown_keys_and_bad_values_with_the_line) {
     TrainerConfig config;
     CHECK(error_mentions(config_load_yaml_text(config, "train:\n  learning_rat: 1\n", "f.yaml"),
@@ -459,8 +487,8 @@ TEST_CASE(native_fp8_kernels_are_a_third_key_and_need_an_emulation_mode) {
 }
 
 TEST_CASE(per_block_fp8_scaling_is_a_fourth_key_and_needs_native_kernels_with_all) {
-    const char *requirement = "extensions.fp8_scaling: block is implemented for extensions.fp8_kernels=native with "
-                              "extensions.fp8_emulation=all only";
+    const char *requirement = "extensions.fp8_scaling: block and tensor_sticky are implemented for "
+                              "extensions.fp8_kernels=native with extensions.fp8_emulation=all only";
     TrainerConfig config = small_valid_config();
     CHECK(config.extensions.fp8_scaling == Fp8ScalingKind::tensor);
     for (const char *assignment : {"policy.backbone_activation=relu", "policy.fp32_heads=false", "train.tf32=true",
@@ -491,6 +519,21 @@ TEST_CASE(per_block_fp8_scaling_is_a_fourth_key_and_needs_native_kernels_with_al
     TrainerConfig older;
     REQUIRE(config_load_yaml_text(older, "extensions:\n  fp8_kernels: native\n", "f.yaml").has_value());
     CHECK(older.extensions.fp8_scaling == Fp8ScalingKind::tensor);
+
+    // tensor_sticky (gradient scales that may stay): the same requirement, the same round trip
+    TrainerConfig sticky = small_valid_config();
+    for (const char *assignment : {"policy.backbone_activation=relu", "policy.fp32_heads=false", "train.tf32=true",
+                                   "extensions.fp8_scaling=tensor_sticky", "extensions.fp8_emulation=all"}) {
+        REQUIRE(config_apply_override(sticky, assignment).has_value());
+    }
+    CHECK(error_mentions(config_validate(sticky), requirement));  // emulated kernels
+    REQUIRE(config_apply_override(sticky, "extensions.fp8_kernels=native").has_value());
+    CHECK(config_validate(sticky).has_value());
+    const std::string sticky_yaml = config_to_yaml(sticky, true);
+    CHECK(sticky_yaml.find("  fp8_scaling: tensor_sticky\n") != std::string::npos);
+    TrainerConfig sticky_reloaded;
+    REQUIRE(config_load_yaml_text(sticky_reloaded, sticky_yaml, "round trip").has_value());
+    CHECK(sticky_reloaded.extensions.fp8_scaling == Fp8ScalingKind::tensor_sticky);
 }
 
 TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {

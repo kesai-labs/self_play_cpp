@@ -56,6 +56,12 @@ def test_the_golden_groups_page_data_is_written_again_byte_for_byte(tmp_path):
     assert written.read_bytes() == expected
 
 
+def test_the_table_is_read_as_written():
+    """Whichever pandas runs: its default parser reads the table's 0.9500000000000001 as 0.95 in pandas 3.0.3 (the
+    dev PC) and exactly in 3.1.0 (the cluster), which made the test above fail there (job 7807)."""
+    assert nuplan_page_data.scenario_rows(GOLDEN_GROUP)["1f00a7c3e5b20003"]["score"] == 0.9500000000000001
+
+
 def test_rows_hold_every_column_as_text_or_number(tmp_path):
     data = json.loads((GOLDEN_GROUP / "obs_html" / nuplan_page_data.PAGE_DATA_FILE).read_text())
     rows = data["rows"]

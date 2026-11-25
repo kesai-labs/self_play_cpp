@@ -1,9 +1,9 @@
 /* Exact AVX-512 versions of the simulator's observation code (not in the reference).
  *
  * Included by sim.c after <drive.h> and sim/fast_map.h. <drive.h> is the build tree's copy of the verbatim
- * sim/drive/drive.h with the definitions of compute_observations and write_road_obs_kind renamed to *_reference
- * (sim/CMakeLists.txt, sim/override_drive_header.cmake). This file defines the two names again: each runs the version
- * below or the reference's function. Every caller inside drive.h (c_step, c_reset, write_road_obs) reaches them.
+ * sim/drive/drive.h with the definition of compute_observations renamed to compute_observations_reference
+ * (sim/CMakeLists.txt, sim/override_drive_header.cmake). This file defines the name again: it runs the version
+ * below or the reference's function. Every caller inside drive.h (c_step, c_reset) reaches it.
  *
  * Why: with all cores of a node simulating, building observations is 60 % of the simulator's time (perf on a
  * 2 x EPYC 9755 node, 2026-11-21; 53.5 % on the dev PC on 2026-11-24 after the first version of this file): the road
@@ -17,34 +17,53 @@
  *     with the same IEEE operations in the same order (subtract, multiply, add, compare; no FMA: this translation
  *     unit is compiled with -ffp-contract=off, and nothing here may be compiled without it). A vector lane of
  *     these operations gives the bits the scalar instruction gives.
- *   - The data they read: the road segments from the side table's copy of segment_pool, whose records carry a lane
- *     row's lane and lane-graph index in place of a flag the rows do not read (sim/fast_map.h SimRoadSegment), the
- *     other agents' partner-row fields and the traffic controls' stop-line midpoints from arrays filled once per
- *     compute_observations call with the same values (the midpoints with the reference's own expression).
+ *   - The data they read: the road scan the segments' midpoints from the side table's 8-byte copies, the road rows
+ *     the side table's copy of segment_pool, whose records carry a lane row's lane and lane-graph index in place of
+ *     a flag the rows do not read (sim/fast_map.h SimSegmentMidpoint, SimRoadSegment), the other agents' partner-row
+ *     fields and the traffic controls' stop-line midpoints from arrays filled once per compute_observations call
+ *     with the same values (the midpoints with the reference's own expression).
  *   - Everything that writes an observation value is the reference's code, statement by statement, on the
- *     candidates the scans kept. The road rows take the projected midpoint (rel_x, rel_y) from the scan's
- *     vectors instead of projecting it again, and a lane row its lane and lane-graph index from the side table:
- *     the same operations on the same values.
+ *     candidates the scans kept; the road rows run those statements for 16 rows at a time (write_road_rows_avx512
+ *     says why each lane gives the scalar statement's bits). They take the projected midpoint (rel_x, rel_y) from
+ *     the scan's vectors instead of projecting it again, and a lane row its lane and lane-graph index from the side
+ *     table: the same operations on the same values.
+ *   - The road observation's order of work (select_road_obs_avx512, write_selected_road_obs_avx512): both kinds
+ *     are scanned and thinned by the road dropout, then the traffic-control rows are written, then both kinds'
+ *     rows. The draws stay in the reference's order (lanes, then boundaries; neither the rows nor the traffic
+ *     controls draw anything, and none of the three reads what another writes).
+ *   - A partner row's nine divisions and its fminf run 16 values at a time over the block of rows, after the
+ *     reference's statements have stored the dividends (sim_divide_rows). With partner splitting on, the
+ *     reference's row loop runs.
+ *   - Float16 transport: an agent's row is built in a buffer of its own and converted from there
+ *     (compute_observations_avx512, sim.c sim_vec_env_publish_float16); the values are the conversion of the
+ *     float32 row the reference writes.
  *   - The partner selection (the 20 nearest of the candidates in range) keeps the nearest in a sorted buffer in
  *     one pass. Without equal distances that is what the reference's selection sort leaves; with equal distances
  *     (which decide the order by the sort's swaps) each minimum is found with a vector scan and the reference's
  *     swap is done. The traffic-control selection is the reference's loop.
  *   - Road dropout: the reference writes a row for every candidate found and then copies a random subset to the
  *     observation; here the subset is chosen first, with the same draws, and only its rows are written
- *     (write_road_obs_kind_avx512 says why that is the same).
+ *     (select_two_road_kinds_avx512 says why that is the same). The draws come from a transcription of
+ *     subsample_road_observation_rows and rng_below for both kinds (sim_subsample_two_road_kinds) that leaves out
+ *     the division of every draw and makes the draws from the generator's outputs 8 at a time: the same outputs
+ *     consumed, the same values drawn.
  *   - The random draws (partner blindness, road dropout) happen at the same points with the same arguments, so
  *     the simulator's state evolves identically.
  * tests/env/test_fast_observations.cpp steps two workers with the same seeds, one with the fast paths and one with
  * the reference's functions, and compares every observation, reward and flag bit for bit; the trace tests against
- * the Python reference run with the fast paths.
+ * the Python reference run with the fast paths. An ego without a cached neighbour list gets the reference's
+ * write_road_obs, which reaches the reference's write_road_obs_kind (until 2026-11-25 that name was overridden here
+ * too, for a per-kind fast path that the two-step road observation left without a caller).
  *
  * Assumptions about the verbatim sources (re-check them when sim/drive changes; the drift check forces a look):
  *   1. map_data.h add_entity_to_grid: entity_pool[i].pool_idx == i, so a cached neighbour index is also the
  *      index into segment_pool and the side table. Checked when the side table is built (sim_fast_map_build): a map
  *      that breaks it gets no side table, so its observations are the reference's functions'.
- *   2. drive.h compute_observations, write_partner_obs, write_road_obs_kind, write_road_obs_rows,
- *      lane_graph_distance_to_goal_m and write_traffic_control_obs are what is transcribed below;
- *      subsample_road_observation_rows draws depend only on its two counts.
+ *   2. drive.h compute_observations, write_partner_obs, write_road_obs, write_road_obs_kind, write_road_obs_rows,
+ *      lane_graph_distance_to_goal_m, write_lane_goal_distance_obs, clip, write_traffic_control_obs,
+ *      subsample_road_observation_rows and drive/rng.h rng_below are what is transcribed below;
+ *      subsample_road_observation_rows draws depend only on its two counts, and write_road_obs_kind's rows draw
+ *      nothing.
  *   3. neighbor_cursor_next with pool_indices != NULL returns the candidates in list order without filtering.
  *   4. compute_observations changes no agent's partner-row fields and no traffic element (it changes the ego's
  *      partner_blindness_counter and the random state only).
@@ -62,9 +81,9 @@
 /* SIM_AVX512, the CPU check, the switch to the reference, the side table and the context (sim_fast_env_for) come
  * from sim/fast_map.h, which sim.c includes first. */
 
-_Static_assert(sizeof(RoadObservationSegment) == 32, "the road scan gathers segments with a stride of 32 bytes");
-_Static_assert(offsetof(RoadObservationSegment, mid_x_m) == 0 && offsetof(RoadObservationSegment, mid_y_m) == 4,
-               "the road scan gathers mid_x_m and mid_y_m as one 64-bit element");
+_Static_assert(sizeof(SimSegmentMidpoint) == 8 && offsetof(SimSegmentMidpoint, x) == 0
+                   && offsetof(SimSegmentMidpoint, y) == 4,
+               "the road scan gathers a midpoint's x and y as one 64-bit element");
 _Static_assert(sizeof(GridMapEntity) == 16, "GridMapEntity layout");
 
 /* ---- Partner rows: drive.h write_partner_obs with a vector scan and a vector selection ---------------------- */
@@ -261,6 +280,68 @@ typedef struct SimPartnerRow {
     float seconds_stopped;
 } SimPartnerRow;
 
+/* ---- Rows whose divisions run 16 values at a time ---------------------------------------------------------------
+ *
+ * The reference divides nearly every value of a partner row by a normalisation constant, one scalar division per
+ * value: 150 of an agent's 260 scalar divisions per step (perf, 2026-11-24). write_partner_obs_avx512 writes a
+ * row's dividends first (the reference's operations in the reference's order, without the last division) and divides
+ * the whole block of rows afterwards, 16 values per instruction. A division gives the same bits alone or in a vector.
+ * Worth 0.8 % of a loaded simulator. (The same for the four traffic-control rows was slower: their 28 values are
+ * loaded as vectors right behind the scalar stores that wrote them, and such a load waits for the stores to leave
+ * the store buffer.)
+ *
+ * sim_fill_row_divisors: divisors[v] = feature_divisor[v % feature_count] for the value_capacity (a multiple of 16)
+ * values of a block of rows. A feature the reference stores as it is has the divisor 1.0f: x / 1.0f is x for every x
+ * that an arithmetic result or an int converted to float can be.
+ * sim_divide_rows: rows[v] /= divisors[v] for v < value_count; where bit v % 16 of capped[v / 16] is set (capped may
+ * be NULL) the quotient q then becomes fminf(1.0f, q). Values behind value_count are not written. */
+static void sim_fill_row_divisors(
+    const float *feature_divisor,
+    int feature_count,
+    float *divisors,
+    int value_capacity) {
+    for (int v = 0; v < value_capacity; v++) {
+        divisors[v] = feature_divisor[v % feature_count];
+    }
+}
+
+SIM_AVX512 static inline void sim_divide_rows(
+    float *rows,
+    const float *divisors,
+    const uint16_t *capped,
+    int value_count) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    for (int first = 0; first < value_count; first += 16) {
+        int remaining = value_count - first;
+        __mmask16 in_rows = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+        __m512 quotient
+            = _mm512_div_ps(_mm512_maskz_loadu_ps(in_rows, rows + first), _mm512_loadu_ps(divisors + first));
+        if (capped != NULL) {
+            /* fminf(1.0f, q) is q where q < 1, else 1, and 1 for a NaN (sim/inline_math.h): min_ps(q, 1) */
+            quotient = _mm512_mask_min_ps(quotient, capped[first / 16], quotient, one);
+        }
+        _mm512_mask_storeu_ps(rows + first, in_rows, quotient);
+    }
+}
+
+/* The divisors of a block of partner rows (drive.h write_partner_obs), and which of its values go through
+ * fminf(1.0f, .): capped has one entry per 16 values. */
+static void sim_partner_row_divisors(const Drive *env, float *divisors, uint16_t *capped, int value_capacity) {
+    _Static_assert(PARTNER_ROW_FEATURES == 11, "the eleven features of drive.h write_partner_obs, in its order");
+    enum { SECONDS_STOPPED_FEATURE = 8 };
+    const float feature_divisor[PARTNER_ROW_FEATURES] = {
+        env->obs_norm_xy_offset_m, env->obs_norm_xy_offset_m, env->obs_norm_z_m, env->obs_norm_veh_length_m,
+        env->obs_norm_veh_width_m, 1.0f,                      1.0f,              env->obs_norm_speed_mps,
+        MAX_STOPPED_SECONDS,       env->obs_norm_speed_mps,   env->obs_norm_speed_mps};
+    sim_fill_row_divisors(feature_divisor, PARTNER_ROW_FEATURES, divisors, value_capacity);
+    for (int v = 0; v < value_capacity; v += 16) {
+        capped[v / 16] = 0;
+    }
+    for (int v = SECONDS_STOPPED_FEATURE; v < value_capacity; v += PARTNER_ROW_FEATURES) {
+        capped[v / 16] |= (uint16_t) (1u << (v % 16));
+    }
+}
+
 /* scan_x/y/z/index: position and agent index of every agent of the sub-environment in the reference's scan order
  * (compute_observations: active agents, then static ones), readable up to the next multiple of 16 entries;
  * partner_rows: their row fields in the same order. */
@@ -273,6 +354,8 @@ SIM_AVX512 static int write_partner_obs_avx512(
     const float *scan_z,
     const int *scan_index,
     const SimPartnerRow *partner_rows,
+    const float *row_divisors,
+    const uint16_t *row_capped,
     float *obs,
     int obs_idx,
     int *partner_count) {
@@ -334,6 +417,47 @@ SIM_AVX512 static int write_partner_obs_avx512(
     } else if (!select_nearest_partners_sorted_avx512(
                    nearby_dist_sq, nearby_dz, nearby_position, nearby_count, partners_to_write)) {
         select_nearest_partners_avx512(nearby_dist_sq, nearby_dz, nearby_position, nearby_count, partners_to_write);
+    }
+
+    if (!(env->obs_partner_split_length_m > 0.0f)) {
+        /* No partner is split into pieces (the reference's piece_count is 1.0f for every one), so partner j has
+         * exactly row j. The reference's row statements with their nine divisions and the fminf left out: each row
+         * gets its dividends, and sim_divide_rows finishes all rows ("Rows whose divisions run 16 values at a
+         * time" above). */
+        float *rows = &obs[obs_idx];
+        for (int j = 0; j < partners_to_write; j++) {
+            const SimPartnerRow *other = &partner_rows[nearby_position[j]];
+            float rel_x, rel_y, rel_heading_x, rel_heading_y, rel_vx, rel_vy;
+            project_point_to_ego_frame(ego, other->sim_x, other->sim_y, &rel_x, &rel_y);
+            project_point_to_local(
+                other->sim_vx,
+                other->sim_vy,
+                ego->sim_vx,
+                ego->sim_vy,
+                ego->cos_heading,
+                ego->sin_heading,
+                &rel_vx,
+                &rel_vy);
+            project_vector_to_ego_frame(ego, other->cos_heading, other->sin_heading, &rel_heading_x, &rel_heading_y);
+            float piece_count = 1.0f;
+            float piece_length_m = other->sim_length / piece_count;
+            float rear_piece_offset_m = 0.5f * (piece_length_m - other->sim_length);
+            float *row = rows + j * PARTNER_ROW_FEATURES;
+            row[0] = rel_x + rear_piece_offset_m * rel_heading_x; /* / obs_norm_xy_offset_m */
+            row[1] = rel_y + rear_piece_offset_m * rel_heading_y; /* / obs_norm_xy_offset_m */
+            row[2] = nearby_dz[j];                                /* / obs_norm_z_m */
+            row[3] = piece_length_m;                              /* / obs_norm_veh_length_m */
+            row[4] = other->sim_width;                            /* / obs_norm_veh_width_m */
+            row[5] = rel_heading_x;
+            row[6] = rel_heading_y;
+            row[7] = other->sim_speed_signed;                     /* / obs_norm_speed_mps */
+            row[8] = other->seconds_stopped;                      /* fminf(1.0f, . / MAX_STOPPED_SECONDS) */
+            row[9] = rel_vx;                                      /* / obs_norm_speed_mps */
+            row[10] = rel_vy;                                     /* / obs_norm_speed_mps */
+        }
+        sim_divide_rows(rows, row_divisors, row_capped, partners_to_write * PARTNER_ROW_FEATURES);
+        *partner_count = partners_to_write;
+        return obs_idx + env->obs_slots_partners_n * PARTNER_ROW_FEATURES;
     }
 
     /* reference, unchanged but for where the other agent's fields come from: the rows */
@@ -493,9 +617,119 @@ SIM_AVX512 static int write_traffic_control_obs_avx512(
 
 /* ---- drive.h compute_observations with the partner scan list as arrays -------------------------------------- */
 
-SIM_AVX512 static void compute_observations_avx512(Drive *env) {
+/* Float16 transport (SimFastEnv.observations_float16): one agent's observation row is built here, in the core's
+ * first-level cache, and converted from here. Rows longer than this take the float32 path. Whole vectors of 16 are
+ * read, so the buffer has one vector of padding. */
+enum { SIM_ROW_BUFFER_FLOATS = 2048 };
+static _Thread_local float t_sim_row_buffer[SIM_ROW_BUFFER_FLOATS + 16] __attribute__((aligned(64)));
+
+/* count float32 values as IEEE half to destination (VCVTPS2PH, round to nearest even: what
+ * spc::convert_float32_to_float16_streaming stores for the same values). Non-temporal stores of 16 bytes, so a row of
+ * a multiple of 8 values at a 16-byte aligned address is written without reading its cache lines; the values in front
+ * of the first 16-byte boundary and behind the last one go by ordinary stores. source must be readable up to the next
+ * multiple of 16 values. The caller issues the sfence. */
+SIM_AVX512 static inline void sim_stream_row_float16(const float *source, uint16_t *destination, int count) {
+    enum { ROUNDING = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC };
+    int index = 0;
+    int misaligned_bytes = (int) ((uintptr_t) destination & 15u);
+    if (misaligned_bytes != 0) {
+        int head = (16 - misaligned_bytes) / (int) sizeof(uint16_t);
+        if (head > count) {
+            head = count;
+        }
+        __mmask16 mask = (__mmask16) ((1u << head) - 1u);
+        _mm256_mask_storeu_epi16(destination, mask, _mm512_cvtps_ph(_mm512_maskz_loadu_ps(mask, source), ROUNDING));
+        index = head;
+    }
+    for (; index + 16 <= count; index += 16) {
+        __m256i halves = _mm512_cvtps_ph(_mm512_loadu_ps(source + index), ROUNDING);
+        _mm_stream_si128((__m128i *) (destination + index), _mm256_castsi256_si128(halves));
+        _mm_stream_si128((__m128i *) (destination + index + 8), _mm256_extracti128_si256(halves, 1));
+    }
+    if (index + 8 <= count) {
+        _mm_stream_si128((__m128i *) (destination + index), _mm256_cvtps_ph(_mm256_loadu_ps(source + index), ROUNDING));
+        index += 8;
+    }
+    if (index < count) {
+        __mmask16 mask = (__mmask16) ((1u << (count - index)) - 1u);
+        _mm256_mask_storeu_epi16(
+            destination + index, mask, _mm512_cvtps_ph(_mm512_maskz_loadu_ps(mask, source + index), ROUNDING));
+    }
+}
+
+/* The chosen road candidates of one ego between their selection and their rows (select_road_obs_avx512 and
+ * write_selected_road_obs_avx512 below): segment_pool index and midpoint in the ego frame, in row order. The caller
+ * owns the arrays: obs_slots_lane_n + 16 and obs_slots_boundary_n + 16 entries. */
+typedef struct SimRoadSelection {
+    int *lane_pool_index;
+    float *lane_rel_x;
+    float *lane_rel_y;
+    int *edge_pool_index;
+    float *edge_rel_x;
+    float *edge_rel_y;
+    int lanes; /* rows written or to write: the observation's valid counts */
+    int edges;
+    int written_by_reference; /* the ego has no cached neighbour list: write_road_obs wrote its rows already */
+} SimRoadSelection;
+
+SIM_AVX512 static void select_road_obs_avx512(
+    const SimFastMap *map,
+    Drive *env,
+    Agent *ego,
+    float *obs,
+    int obs_idx,
+    SimRoadSelection *selection);
+SIM_AVX512 static void write_selected_road_obs_avx512(
+    const SimFastMap *map,
+    Drive *env,
+    Agent *ego,
+    float *obs,
+    int obs_idx,
+    const SimRoadSelection *selection);
+
+/* Prefetches for the road observation of an agent that comes two (stage 0) and one (stage 1) agents later: the cell's
+ * entries in the neighbour cache's three per-cell arrays, then, once those have arrived, the head of its two lists
+ * (the scan reads about 140 lane and 60 boundary entries from their starts). The lists are 35 MB per map and the
+ * agents' cells are spread over it, so an agent's lists come from the third-level cache or from memory, and the scan
+ * stood still for them. A prefetch changes no value. */
+static inline void sim_prefetch_road_lists(const Drive *env, const Agent *agent, int stage) {
+    if (!env->use_neighbor_cache) {
+        return;
+    }
+    int grid_idx = get_grid_index((Drive *) env, agent->sim_x, agent->sim_y);
+    if (grid_idx < 0) {
+        return;
+    }
+    const GridMap *grid = env->grid_map;
+    if (grid->neighbor_cache_pool_idx == NULL || grid->neighbor_cache_lane_count == NULL) {
+        return;
+    }
+    if (stage == 0) {
+        __builtin_prefetch(&grid->neighbor_cache_pool_idx[grid_idx]);
+        __builtin_prefetch(&grid->neighbor_cache_lane_count[grid_idx]);
+        return;
+    }
+    const uint16_t *list = grid->neighbor_cache_pool_idx[grid_idx];
+    if (list == NULL) {
+        return;
+    }
+    const uint16_t *boundaries = list + grid->neighbor_cache_lane_count[grid_idx];
+    for (int line = 0; line < 5; line++) {
+        __builtin_prefetch((const char *) list + 64 * line);
+    }
+    for (int line = 0; line < 3; line++) {
+        __builtin_prefetch((const char *) boundaries + 64 * line);
+    }
+}
+
+/* half_rows: NULL (the rows go to env->observations as float32, as in the reference), or where they go as IEEE half:
+ * each agent's row is then built in t_sim_row_buffer and converted from there, and env->observations is not written.
+ * The values are the same: the half rows are the conversion of the float32 rows the other mode writes. */
+SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap *map, uint16_t *half_rows) {
     int obs_per_agent = compute_observation_size(env);
-    memset(env->observations, 0, obs_per_agent * env->active_agent_count * sizeof(float));
+    if (half_rows == NULL) {
+        memset(env->observations, 0, obs_per_agent * env->active_agent_count * sizeof(float));
+    }
     /* The reference's partner_scan (x, y, z, agent index per agent) as four arrays, padded to whole vectors; the
      * scan masks the padding by position, its values only have to be readable. */
     int scan_capacity = (env->num_agents + 15) / 16 * 16 + 16;
@@ -522,6 +756,12 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env) {
         scan_z[j] = 0.0f;
         scan_index[j] = -1;
     }
+    /* the divisors of the partner rows' values (write_partner_obs_avx512) */
+    int partner_value_capacity = ((env->obs_slots_partners_n > 0 ? env->obs_slots_partners_n : 0) * PARTNER_ROW_FEATURES
+                                  + 15) / 16 * 16 + 16;
+    float partner_row_divisors[partner_value_capacity];
+    uint16_t partner_row_capped[partner_value_capacity / 16];
+    sim_partner_row_divisors(env, partner_row_divisors, partner_row_capped, partner_value_capacity);
     /* The traffic elements' stop-line midpoints as write_traffic_control_obs computes them, and whether it considers
      * their type at all, padded to whole vectors. */
     int tc_capacity = (env->num_traffic_elements + 15) / 16 * 16 + 16;
@@ -545,11 +785,31 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env) {
         tc_mid_y[j] = (tc->stop_line[1] + tc->stop_line[4]) * 0.5f;
         tc_mid_z[j] = (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
     }
-    /* reference, unchanged except for the partner and traffic-control calls */
+    /* where an ego's chosen road candidates wait between their selection and their rows */
+    int lane_selection_capacity = (env->obs_slots_lane_n > 0 ? env->obs_slots_lane_n : 0) + 16;
+    int edge_selection_capacity = (env->obs_slots_boundary_n > 0 ? env->obs_slots_boundary_n : 0) + 16;
+    int lane_pool_index[lane_selection_capacity];
+    float lane_rel_x[lane_selection_capacity];
+    float lane_rel_y[lane_selection_capacity];
+    int edge_pool_index[edge_selection_capacity];
+    float edge_rel_x[edge_selection_capacity];
+    float edge_rel_y[edge_selection_capacity];
+    SimRoadSelection road_selection
+        = {lane_pool_index, lane_rel_x, lane_rel_y, edge_pool_index, edge_rel_x, edge_rel_y, 0, 0, 0};
+    /* reference, unchanged except for the partner, road and traffic-control calls */
     for (int i = 0; i < env->active_agent_count; i++) {
-        float *obs = &env->observations[i * obs_per_agent];
+        float *obs = half_rows == NULL ? &env->observations[i * obs_per_agent] : t_sim_row_buffer;
+        if (half_rows != NULL) {
+            memset(obs, 0, (size_t) obs_per_agent * sizeof(float)); /* the reference clears every row first */
+        }
         int agent_idx = env->active_agent_indices[i];
         Agent *ego = &env->agents[agent_idx];
+        if (i + 2 < env->active_agent_count) {
+            sim_prefetch_road_lists(env, &env->agents[env->active_agent_indices[i + 2]], 0);
+        }
+        if (i + 1 < env->active_agent_count) {
+            sim_prefetch_road_lists(env, &env->agents[env->active_agent_indices[i + 1]], 1);
+        }
         int partner_count = 0;
         int lane_count = 0;
         int boundary_count = 0;
@@ -557,37 +817,50 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env) {
         int obs_idx = write_ego_obs(env, ego, obs, 0);
         obs_idx = write_reward_target_obs(env, ego, obs, obs_idx);
         obs_idx = write_partner_obs_avx512(
-            env, ego, agent_idx, scan_x, scan_y, scan_z, scan_index, partner_rows, obs, obs_idx, &partner_count);
-        obs_idx = write_road_obs(env, ego, obs, obs_idx, &lane_count, &boundary_count);
+            env, ego, agent_idx, scan_x, scan_y, scan_z, scan_index, partner_rows, partner_row_divisors,
+            partner_row_capped, obs, obs_idx, &partner_count);
+        /* the road rows in two steps around the traffic-control rows (select_road_obs_avx512) */
+        int road_obs_idx = obs_idx;
+        select_road_obs_avx512(map, env, ego, obs, road_obs_idx, &road_selection);
+        obs_idx = road_obs_idx + env->obs_slots_lane_kept * LANE_ROW_FEATURES
+                  + env->obs_slots_boundary_kept * BOUNDARY_FEATURES;
         obs_idx = write_traffic_control_obs_avx512(
             env, ego, obs, obs_idx, &traffic_control_count, tc_mid_x, tc_mid_y, tc_mid_z, tc_considered);
+        write_selected_road_obs_avx512(map, env, ego, obs, road_obs_idx, &road_selection);
+        lane_count = road_selection.lanes;
+        boundary_count = road_selection.edges;
         obs[obs_idx++] = (float) lane_count;
         obs[obs_idx++] = (float) boundary_count;
         obs[obs_idx++] = (float) partner_count;
         obs[obs_idx++] = (float) traffic_control_count;
         assert(obs_idx == obs_per_agent);
+        if (half_rows != NULL) {
+            sim_stream_row_float16(obs, half_rows + (size_t) i * (size_t) obs_per_agent, obs_per_agent);
+        }
+    }
+    if (half_rows != NULL) {
+        _mm_sfence();
     }
 }
 
 static void compute_observations(Drive *env) {
     SimFastEnv *fast = sim_fast_env_for(env);
+    /* sim.c's context of this sub-environment, also when the fast paths are off for it: it records what was written */
+    SimFastEnv *context = (t_sim_fast_env != NULL && t_sim_fast_env->env == env) ? t_sim_fast_env : NULL;
     if (fast != NULL && fast->map != NULL) {
-        compute_observations_avx512(env);
+        uint16_t *half_rows
+            = compute_observation_size(env) <= SIM_ROW_BUFFER_FLOATS ? fast->observations_float16 : NULL;
+        compute_observations_avx512(env, fast->map, half_rows);
+        fast->observations_written = half_rows != NULL ? SIM_OBSERVATIONS_FLOAT16 : SIM_OBSERVATIONS_FLOAT32;
     } else {
         compute_observations_reference(env);
+        if (context != NULL) {
+            context->observations_written = SIM_OBSERVATIONS_FLOAT32;
+        }
     }
 }
 
 /* ---- Road rows: drive.h write_road_obs_kind and write_road_obs_rows -------------------------------------------- */
-
-/* The road segments the reference's loop would write rows for, in its order: index in segment_pool and
- * entity_pool, and midpoint in the ego frame. Each array has 16 entries more than the slot count, because the scan
- * stores whole vectors. */
-typedef struct SimRoadCandidates {
-    int *pool_index;
-    float *rel_x;
-    float *rel_y;
-} SimRoadCandidates;
 
 /* The scan of write_road_obs_rows without the row writes, for a cursor over cached neighbour indices
  * (pool_indices != NULL): the first slot_cap candidates of the list, in list order, that pass the reference's
@@ -595,13 +868,15 @@ typedef struct SimRoadCandidates {
  * Candidate c of the list is segment segment_pool[pool_indices[c]] (assumption 1 in the file comment). The
  * midpoint's projection and the three tests are the reference's operations in vector form (see the file comment),
  * and the projected midpoints that the rows need are taken from the same vectors. */
-SIM_AVX512 static int collect_road_candidates_avx512(
+SIM_AVX512 static SIM_FORCE_INLINE int collect_road_candidates_avx512(
     const SimFastMap *map,
     Drive *env,
     const Agent *ego,
     NeighborCursor *neighbor_cursor,
     int slot_cap,
-    SimRoadCandidates kept) {
+    int *kept_pool_index,
+    float *kept_rel_x,
+    float *kept_rel_y) {
     const uint16_t *pool_indices = neighbor_cursor->pool_indices;
     const int candidate_count = neighbor_cursor->count;
     const int first_candidate = neighbor_cursor->pos;
@@ -629,17 +904,16 @@ SIM_AVX512 static int collect_road_candidates_avx512(
          chunk_start += 16) {
         int remaining = candidate_count - chunk_start;
         __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
-        /* A segment record's midpoint is its first 8 bytes (x, y), so one 64-bit gather element fetches both: two
-         * gathers of 8 elements for the 16 candidates instead of two of 16, then x and y are separated again. Byte
-         * offset of record i is 32 * i: gather index 4 * i with scale 8. The records are the side table's
-         * (sim/fast_map.h SimRoadSegment), whose cache line the row of a kept candidate reads again. */
+        /* A midpoint is 8 bytes (x, y), so one 64-bit gather element fetches both: two gathers of 8 elements for the
+         * 16 candidates instead of two of 16 (which take twice as long on Zen 5), then x and y are separated again.
+         * They come from the side table's midpoint array (sim/fast_map.h SimSegmentMidpoint: the values of
+         * segment_pool's records, 8 bytes each instead of 32, so that a map's midpoints stay in the cache). */
         __m512i pool_index = _mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(in_list, pool_indices + chunk_start));
-        __m512i gather_index = _mm512_slli_epi32(pool_index, 2);
         __m512 xy_low = _mm512_castsi512_ps(_mm512_mask_i32gather_epi64(
-            _mm512_setzero_si512(), (__mmask8) in_list, _mm512_castsi512_si256(gather_index), map->segments, 8));
+            _mm512_setzero_si512(), (__mmask8) in_list, _mm512_castsi512_si256(pool_index), map->midpoints, 8));
         __m512 xy_high = _mm512_castsi512_ps(_mm512_mask_i32gather_epi64(
-            _mm512_setzero_si512(), (__mmask8) (in_list >> 8), _mm512_extracti64x4_epi64(gather_index, 1),
-            map->segments, 8));
+            _mm512_setzero_si512(), (__mmask8) (in_list >> 8), _mm512_extracti64x4_epi64(pool_index, 1),
+            map->midpoints, 8));
         __m512 mid_x = _mm512_permutex2var_ps(xy_low, even_floats, xy_high);
         __m512 mid_y = _mm512_permutex2var_ps(xy_low, odd_floats, xy_high);
         /* project_point_to_ego_frame: local_x = dx * cos + dy * sin, local_y = -dx * sin + dy * cos. The second is
@@ -667,9 +941,9 @@ SIM_AVX512 static int collect_road_candidates_avx512(
             passing = _pdep_u32((1u << free_slots) - 1u, passing);
             passing_count = free_slots;
         }
-        _mm512_storeu_si512(kept.pool_index + rows_found, _mm512_maskz_compress_epi32((__mmask16) passing, pool_index));
-        _mm512_storeu_ps(kept.rel_x + rows_found, _mm512_maskz_compress_ps((__mmask16) passing, local_x));
-        _mm512_storeu_ps(kept.rel_y + rows_found, _mm512_maskz_compress_ps((__mmask16) passing, local_y));
+        _mm512_storeu_si512(kept_pool_index + rows_found, _mm512_maskz_compress_epi32((__mmask16) passing, pool_index));
+        _mm512_storeu_ps(kept_rel_x + rows_found, _mm512_maskz_compress_ps((__mmask16) passing, local_x));
+        _mm512_storeu_ps(kept_rel_y + rows_found, _mm512_maskz_compress_ps((__mmask16) passing, local_y));
         rows_found += passing_count;
         last_candidate_kept = chunk_start + 31 - __builtin_clz(passing);
     }
@@ -684,147 +958,446 @@ SIM_AVX512 static int collect_road_candidates_avx512(
     return rows_found;
 }
 
-/* drive.h lane_graph_distance_to_goal_m after its two index lookups, whose result the side table holds
- * (SimRoadSegment.lane_graph_idx_plus - 1: -1 where the reference returns -1 before reading a distance). */
-static inline float sim_lane_graph_distance_to_goal_m(const Drive *env, int lane_graph_idx, int goal_graph_idx) {
-    if (lane_graph_idx < 0) {
-        return -1.0f;
+/* ---- Road rows, 16 at a time ----------------------------------------------------------------------------------
+ *
+ * The reference writes one row per kept candidate with scalar code: four to eight divisions by the observation norms,
+ * a projection, and for a lane two lookups (its distance to the goal in the lane graph, its speed limit). With 65 rows
+ * per agent that was a third of the road observation's time. Below the same statements run for 16 rows at a time: a
+ * vector lane computes what the scalar statement computes (IEEE operations in the reference's order, no FMA in this
+ * unit; vdivps is the correctly rounded division that divss is), every `if` and `?:` of the reference becomes a mask
+ * from an ordered comparison (false for a NaN, as in C) that selects between the same values, and a value the
+ * reference would not compute for a row (the distance of a lane without a graph entry, a quotient of an unreachable
+ * lane) is computed and then not selected. The rows' records are fetched by gathers, 16 loads in flight at a time
+ * instead of one row waiting for its record. */
+
+/* Stores count (<= 16) rows of `width` floats (6 or 10) to dest: row r is columns[0][r], columns[1][r], ... The
+ * columns are transposed in registers (unpack and shuffle inside the 128-bit lanes: afterwards lane L of quad[j] is
+ * columns 0-3 of row 4 L + j, of quad[4 + j] columns 4-7, and pair[h] holds the last two columns of rows 4 L + 2 h
+ * and 4 L + 2 h + 1), then each row's pieces are stored; nothing is written outside the count rows. */
+SIM_AVX512 static inline void sim_store_road_rows(float *dest, int count, int width, const __m512 *columns) {
+    __m512 quad[8];
+    __m512 pair[2];
+    {
+        __m512 t0 = _mm512_unpacklo_ps(columns[0], columns[1]);
+        __m512 t1 = _mm512_unpackhi_ps(columns[0], columns[1]);
+        __m512 t2 = _mm512_unpacklo_ps(columns[2], columns[3]);
+        __m512 t3 = _mm512_unpackhi_ps(columns[2], columns[3]);
+        quad[0] = _mm512_shuffle_ps(t0, t2, 0x44);
+        quad[1] = _mm512_shuffle_ps(t0, t2, 0xEE);
+        quad[2] = _mm512_shuffle_ps(t1, t3, 0x44);
+        quad[3] = _mm512_shuffle_ps(t1, t3, 0xEE);
     }
-    float distance_m = env->lane_graph.distances[goal_graph_idx * env->lane_graph.n_lanes + lane_graph_idx];
-    return (isfinite(distance_m) && distance_m >= 0.0f) ? distance_m : INFINITY;
+    if (width == 6) {
+        pair[0] = _mm512_unpacklo_ps(columns[4], columns[5]);
+        pair[1] = _mm512_unpackhi_ps(columns[4], columns[5]);
+    } else {
+        __m512 t0 = _mm512_unpacklo_ps(columns[4], columns[5]);
+        __m512 t1 = _mm512_unpackhi_ps(columns[4], columns[5]);
+        __m512 t2 = _mm512_unpacklo_ps(columns[6], columns[7]);
+        __m512 t3 = _mm512_unpackhi_ps(columns[6], columns[7]);
+        quad[4] = _mm512_shuffle_ps(t0, t2, 0x44);
+        quad[5] = _mm512_shuffle_ps(t0, t2, 0xEE);
+        quad[6] = _mm512_shuffle_ps(t1, t3, 0x44);
+        quad[7] = _mm512_shuffle_ps(t1, t3, 0xEE);
+        pair[0] = _mm512_unpacklo_ps(columns[8], columns[9]);
+        pair[1] = _mm512_unpackhi_ps(columns[8], columns[9]);
+    }
+    float quads[8][16];
+    float pairs[2][16];
+    for (int j = 0; j < (width == 6 ? 4 : 8); j++) {
+        _mm512_storeu_ps(quads[j], quad[j]);
+    }
+    _mm512_storeu_ps(pairs[0], pair[0]);
+    _mm512_storeu_ps(pairs[1], pair[1]);
+    for (int r = 0; r < count; r++) {
+        int lane = r >> 2;
+        int j = r & 3;
+        float *row = dest + r * width;
+        memcpy(row, &quads[j][4 * lane], 4 * sizeof(float));
+        if (width == 6) {
+            memcpy(row + 4, &pairs[j >> 1][4 * lane + 2 * (j & 1)], 2 * sizeof(float));
+        } else {
+            memcpy(row + 4, &quads[4 + j][4 * lane], 4 * sizeof(float));
+            memcpy(row + 8, &pairs[j >> 1][4 * lane + 2 * (j & 1)], 2 * sizeof(float));
+        }
+    }
 }
 
-/* One row of write_road_obs_rows for kept candidate k: the reference's statements after its range tests. */
-static inline void write_road_row(
+/* drive.h clip(value, min, max) = value < min ? min : (value > max ? max : value) */
+SIM_AVX512 static inline __m512 sim_clip_ps(__m512 value, __m512 min, __m512 max) {
+    __mmask16 below = _mm512_cmp_ps_mask(value, min, _CMP_LT_OQ);
+    __mmask16 above = _mm512_cmp_ps_mask(value, max, _CMP_GT_OQ);
+    return _mm512_mask_mov_ps(_mm512_mask_mov_ps(value, above, max), below, min);
+}
+
+/* The rows of write_road_obs_rows for count selected candidates (their indices in segment_pool and their midpoints
+ * in the ego frame, in the order of the rows; the three arrays readable up to the next multiple of 16 entries, the
+ * indices there valid ones): the reference's statements after its range tests, see above. */
+SIM_AVX512 static void write_road_rows_avx512(
     const SimFastMap *map,
     Drive *env,
     const Agent *ego,
     int is_lane,
-    SimRoadCandidates kept,
-    int k,
+    const int *pool_index,
+    const float *rel_x,
+    const float *rel_y,
+    int count,
     float width_clip_min_m,
     float width_clip_max_m,
     int goal_graph_idx,
     float ego_dist_to_goal_m,
-    float *row) {
-    const int pool_index = kept.pool_index[k];
-    const SimRoadSegment *segment = &map->segments[pool_index]; /* segment_pool's values, see sim/fast_map.h */
-    float rel_x = kept.rel_x[k];
-    float rel_y = kept.rel_y[k];
-    float rel_z = segment->mid_z_m - ego->sim_z;
-
-    float rel_seg_dir_x, rel_seg_dir_y;
-    project_vector_to_ego_frame(ego, segment->direction_x, segment->direction_y, &rel_seg_dir_x, &rel_seg_dir_y);
-
-    row[0] = rel_x / env->obs_norm_xy_offset_m;
-    row[1] = rel_y / env->obs_norm_xy_offset_m;
-    row[2] = rel_z / env->obs_norm_z_m;
-    row[3] = segment->half_length_m / env->obs_norm_road_seg_length_m;
-    row[4] = rel_seg_dir_x;
-    row[5] = rel_seg_dir_y;
-    // Goal-distance features: absolute and relative to ego's lane->goal distance.
-    if (is_lane) {
-        /* entity_pool[pool_index].entity_idx and its lane-graph index from the side table's record, which checks
-         * assumption 1 when it is built */
-        int entity_idx = segment->entity_idx;
-        int lane_graph_idx = (int) segment->lane_graph_idx_plus - 1;
-        row[6] = clip(segment->width_m, width_clip_min_m, width_clip_max_m) / env->obs_norm_road_seg_width_m;
-        float lane_dist_m
-            = goal_graph_idx >= 0 ? sim_lane_graph_distance_to_goal_m(env, lane_graph_idx, goal_graph_idx) : -1.0f;
-        write_lane_goal_distance_obs(lane_dist_m, ego_dist_to_goal_m, &row[7]);
-        row[LANE_FEATURES] = env->lane_speed_limit_mps[entity_idx] / env->obs_norm_speed_mps;
+    float *dest) {
+    const __m512 norm_xy = _mm512_set1_ps(env->obs_norm_xy_offset_m);
+    const __m512 norm_z = _mm512_set1_ps(env->obs_norm_z_m);
+    const __m512 norm_length = _mm512_set1_ps(env->obs_norm_road_seg_length_m);
+    const __m512 ego_z = _mm512_set1_ps(ego->sim_z);
+    const __m512 cos_heading = _mm512_set1_ps(ego->cos_heading);
+    const __m512 sin_heading = _mm512_set1_ps(ego->sin_heading);
+    const __m512 sign_bit = _mm512_set1_ps(-0.0f);
+    const __m512 infinity_v = _mm512_set1_ps(INFINITY);
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 minus_one = _mm512_set1_ps(-1.0f);
+    /* floats 0, 2, .. 14 of the first operand, then of the second: the first float of 16 pairs; the odd ones: the second */
+    const __m512i even_floats = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i odd_floats = _mm512_set_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    /* a record is 32 bytes: (mid_x, mid_y) (mid_z, half_length) (direction_x, direction_y) (width, entity and lane
+     * graph index), each pair one 64-bit gather element at 32 * index + 8, + 16, + 24 */
+    const char *records = (const char *) map->segments;
+    int width = is_lane ? LANE_ROW_FEATURES : BOUNDARY_FEATURES;
+    for (int first = 0; first < count; first += 16) {
+        int rows = count - first < 16 ? count - first : 16;
+        __m512i index = _mm512_loadu_si512(pool_index + first);
+        __m256i offset_low = _mm256_slli_epi32(_mm512_castsi512_si256(index), 2);
+        __m256i offset_high = _mm256_slli_epi32(_mm512_extracti64x4_epi64(index, 1), 2);
+#define SIM_GATHER_PAIRS(byte_offset, first_out, second_out)                                                          \
+    do {                                                                                                               \
+        __m512 low_ = _mm512_castsi512_ps(_mm512_i32gather_epi64(offset_low, records + (byte_offset), 8));            \
+        __m512 high_ = _mm512_castsi512_ps(_mm512_i32gather_epi64(offset_high, records + (byte_offset), 8));          \
+        first_out = _mm512_permutex2var_ps(low_, even_floats, high_);                                                  \
+        second_out = _mm512_permutex2var_ps(low_, odd_floats, high_);                                                  \
+    } while (0)
+        __m512 mid_z, half_length, direction_x, direction_y;
+        SIM_GATHER_PAIRS(8, mid_z, half_length);
+        SIM_GATHER_PAIRS(16, direction_x, direction_y);
+        __m512 columns[10] = {zero, zero, zero, zero, zero, zero, zero, zero, zero, zero};
+        /* row[0] = rel_x / norm_xy; row[1] = rel_y / norm_xy; row[2] = (mid_z - ego->sim_z) / norm_z;
+         * row[3] = half_length / norm_length; row[4], row[5] = project_vector_to_ego_frame(direction) */
+        columns[0] = _mm512_div_ps(_mm512_loadu_ps(rel_x + first), norm_xy);
+        columns[1] = _mm512_div_ps(_mm512_loadu_ps(rel_y + first), norm_xy);
+        columns[2] = _mm512_div_ps(_mm512_sub_ps(mid_z, ego_z), norm_z);
+        columns[3] = _mm512_div_ps(half_length, norm_length);
+        columns[4] = _mm512_add_ps(_mm512_mul_ps(direction_x, cos_heading), _mm512_mul_ps(direction_y, sin_heading));
+        columns[5] = _mm512_add_ps(
+            _mm512_mul_ps(_mm512_xor_ps(direction_x, sign_bit), sin_heading), _mm512_mul_ps(direction_y, cos_heading));
+        if (is_lane) {
+            __m512 lane_width, ids_as_float;
+            SIM_GATHER_PAIRS(24, lane_width, ids_as_float);
+            __m512i ids = _mm512_castps_si512(ids_as_float);
+            __m512i entity_idx = _mm512_and_si512(ids, _mm512_set1_epi32(0xFFFF));
+            __m512i lane_graph_idx = _mm512_sub_epi32(_mm512_srli_epi32(ids, 16), _mm512_set1_epi32(1));
+            /* row[6] = clip(width_m, clip_min, clip_max) / norm_width */
+            columns[6] = _mm512_div_ps(
+                sim_clip_ps(lane_width, _mm512_set1_ps(width_clip_min_m), _mm512_set1_ps(width_clip_max_m)),
+                _mm512_set1_ps(env->obs_norm_road_seg_width_m));
+            /* lane_dist_m = goal_graph_idx >= 0 ? lane_graph_distance_to_goal_m(...) : -1: -1 without a graph index,
+             * else the matrix entry when it is finite and not negative, else infinity */
+            __m512 lane_dist = minus_one;
+            if (goal_graph_idx >= 0) {
+                __mmask16 in_graph = _mm512_cmpge_epi32_mask(lane_graph_idx, _mm512_setzero_si512());
+                const float *goal_row = env->lane_graph.distances + (size_t) goal_graph_idx * (size_t) env->lane_graph.n_lanes;
+                __m512 distance = _mm512_mask_i32gather_ps(zero, in_graph, lane_graph_idx, goal_row, 4);
+                __mmask16 usable = _mm512_cmp_ps_mask(_mm512_abs_ps(distance), infinity_v, _CMP_LT_OQ)
+                                   & _mm512_cmp_ps_mask(distance, zero, _CMP_GE_OQ);
+                lane_dist = _mm512_mask_mov_ps(minus_one, in_graph, _mm512_mask_mov_ps(infinity_v, usable, distance));
+            }
+            /* write_lane_goal_distance_obs(lane_dist_m, ego_dist_to_goal_m, &row[7]) */
+            const __m512 distance_norm = _mm512_set1_ps(LANE_GRAPH_DISTANCE_NORM_M);
+            __mmask16 no_lane_dist = _mm512_cmp_ps_mask(lane_dist, zero, _CMP_LT_OQ);
+            __mmask16 lane_reachable = _mm512_cmp_ps_mask(_mm512_abs_ps(lane_dist), infinity_v, _CMP_LT_OQ);
+            __m512 absolute = _mm512_mask_mov_ps(one, lane_reachable,
+                                                 sim_clip_ps(_mm512_div_ps(lane_dist, distance_norm), zero, one));
+            columns[7] = _mm512_mask_mov_ps(absolute, no_lane_dist, zero);
+            __m512 relative = zero;
+            if (!(ego_dist_to_goal_m < 0.0f)) {
+                bool ego_reachable = isfinite(ego_dist_to_goal_m);
+                if (ego_reachable) {
+                    /* reachable lane: the clipped difference; unreachable lane: 1 */
+                    relative = _mm512_mask_mov_ps(
+                        one, lane_reachable,
+                        sim_clip_ps(
+                            _mm512_div_ps(_mm512_sub_ps(lane_dist, _mm512_set1_ps(ego_dist_to_goal_m)), distance_norm),
+                            minus_one, one));
+                } else {
+                    /* reachable lane: -1; neither reachable: stays 0 */
+                    relative = _mm512_mask_mov_ps(zero, lane_reachable, minus_one);
+                }
+            }
+            columns[8] = _mm512_mask_mov_ps(relative, no_lane_dist, zero);
+            /* row[LANE_FEATURES] = lane_speed_limit_mps[entity_idx] / norm_speed */
+            columns[9] = _mm512_div_ps(
+                _mm512_i32gather_ps(entity_idx, env->lane_speed_limit_mps, 4), _mm512_set1_ps(env->obs_norm_speed_mps));
+        }
+#undef SIM_GATHER_PAIRS
+        sim_store_road_rows(dest + first * width, rows, width, columns);
     }
 }
 
-/* write_road_obs_kind for a cursor over cached neighbour indices. The reference writes a row for every candidate
- * it finds (up to slot_count) and, with road dropout, then copies a random kept_slot_count of them to the
- * observation. A row depends only on its candidate and the ego, and the random choice only on the two counts, so
- * this version finds the candidates, makes the same choice with the same draws, and writes only the chosen rows:
- * with the YAML defaults 65 rows per agent instead of 120. */
-SIM_AVX512 static int write_road_obs_kind_avx512(
+/* drive/rng.h rng_below without its division: Lemire's method accepts a draw whose low word is at least
+ * reject_below = (2^32 - range) % range. reject_below is below range, so a low word of at least range is accepted
+ * without computing it (all draws but about range in 2^32). The same draws are consumed and the same values returned.
+ * The division was 65 times per agent and step in the road dropout below: about 4 % of a loaded simulator's time
+ * (perf, 2026-11-24). */
+static inline int sim_rng_below(Rng *rng, int upper_exclusive) {
+    uint32_t range = (uint32_t) upper_exclusive;
+    while (1) {
+        uint64_t m = (uint64_t) (uint32_t) (rng_next(rng) >> 32) * (uint64_t) range;
+        uint32_t low = (uint32_t) m;
+        if (low >= range || low >= (uint32_t) (0u - range) % range) {
+            return (int) (m >> 32);
+        }
+    }
+}
+
+/* drive.h subsample_road_observation_rows for the lanes and then for the boundaries of one ego: the reference's
+ * draws in the reference's order (all of the lanes' before the first of the boundaries'), then each kind's swaps in
+ * its order on its own array of 0 .. found - 1, so both arrays end as two calls of the reference's function leave
+ * them (kept is what the reference passes: the rows that stay, at most found). What is done differently:
+ *   - The generator works on a copy of its state that is written back at the end: in the caller's struct every draw
+ *     read the four words the draw before had just stored, a chain through memory of about 9 cycles per draw (65
+ *     draws per agent and step); in registers it is the generator's own 3 to 4.
+ *   - All draws are made before the first swap, so a swap's addresses are known long before it runs.
+ *   - The draws are made from the generator's outputs 8 at a time (see inside).
+ *   - The two kinds' swaps take turns. A swap reads two entries of its array and writes them back, and the next swap
+ *     of the same array may read what this one wrote; the two arrays are independent.
+ * Measured together with the selection of both kinds in one function: 2 % of a loaded simulator (dev PC,
+ * 2026-11-25). tests/env/test_fast_observations.cpp compares it with the reference's function. */
+/* how often this thread's sim_subsample_two_road_kinds made its draws one by one (sim.c's test hook reads it) */
+static _Thread_local int t_sim_subsample_redraws;
+
+SIM_AVX512 static void sim_subsample_two_road_kinds(
+    Rng *rng_state,
+    int *lane_order,
+    int lanes_found,
+    int lanes_kept,
+    int *edge_order,
+    int edges_found,
+    int edges_kept) {
+    /* the reference returns without a draw when nothing has to go (found <= kept) or nothing may stay */
+    int lane_steps = (lanes_found <= lanes_kept || lanes_kept <= 0) ? 0 : lanes_kept;
+    int edge_steps = (edges_found <= edges_kept || edges_kept <= 0) ? 0 : edges_kept;
+    if (lane_steps + edge_steps == 0) {
+        return;
+    }
+    int lane_swap[lane_steps + 8];
+    int edge_swap[edge_steps + 8];
+    /* The draws. sim_rng_below takes one output of the generator per draw unless the low word of its product is
+     * below the range (about one draw in 10^8 at these ranges). So the generator's outputs are produced first, one
+     * per draw, and turned into the draws 8 at a time; if any low word is below its range, the draws are made again
+     * one by one from the saved state, as sim_rng_below makes them (it may take further outputs then). */
+    int draw_count = lane_steps + edge_steps;
+    uint64_t outputs[draw_count + 8];
+    Rng rng = *rng_state;
+    for (int draw = 0; draw < draw_count; draw++) {
+        outputs[draw] = rng_next(&rng);
+    }
+    const __m512i low_word = _mm512_set1_epi64(0xFFFFFFFFll);
+    const __m512i lane_ids = _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0);
+    __mmask8 below_range = 0;
+    for (int kind = 0; kind < 2; kind++) {
+        int steps = kind == 0 ? lane_steps : edge_steps;
+        int found = kind == 0 ? lanes_found : edges_found;
+        int *swap_with = kind == 0 ? lane_swap : edge_swap;
+        const uint64_t *kind_outputs = kind == 0 ? outputs : outputs + lane_steps;
+        for (int first = 0; first < steps; first += 8) {
+            int remaining = steps - first;
+            __mmask8 in_steps = remaining >= 8 ? (__mmask8) 0xFF : (__mmask8) ((1u << remaining) - 1u);
+            __m512i sample_idx = _mm512_add_epi64(_mm512_set1_epi64(first), lane_ids);
+            /* range = collected_count - sample_idx; m = (output >> 32) * range, both factors below 2^32 */
+            __m512i range = _mm512_sub_epi64(_mm512_set1_epi64(found), sample_idx);
+            __m512i product = _mm512_mul_epu32(
+                _mm512_srli_epi64(_mm512_maskz_loadu_epi64(in_steps, kind_outputs + first), 32), range);
+            below_range |= _mm512_mask_cmplt_epu64_mask(in_steps, _mm512_and_si512(product, low_word), range);
+            /* swap_with = sample_idx + (m >> 32) */
+            _mm256_storeu_si256((__m256i *) (swap_with + first),
+                                _mm512_cvtepi64_epi32(_mm512_add_epi64(sample_idx, _mm512_srli_epi64(product, 32))));
+        }
+    }
+    if (__builtin_expect(below_range != 0, 0)) {
+        t_sim_subsample_redraws++;
+        rng = *rng_state;
+        for (int sample_idx = 0; sample_idx < lane_steps; sample_idx++) {
+            lane_swap[sample_idx] = sample_idx + sim_rng_below(&rng, lanes_found - sample_idx);
+        }
+        for (int sample_idx = 0; sample_idx < edge_steps; sample_idx++) {
+            edge_swap[sample_idx] = sample_idx + sim_rng_below(&rng, edges_found - sample_idx);
+        }
+    }
+    *rng_state = rng;
+    int both_steps = lane_steps < edge_steps ? lane_steps : edge_steps;
+    for (int sample_idx = 0; sample_idx < both_steps; sample_idx++) {
+        int lane_swap_idx = lane_swap[sample_idx];
+        int edge_swap_idx = edge_swap[sample_idx];
+        int lane_sampled_row = lane_order[sample_idx];
+        int edge_sampled_row = edge_order[sample_idx];
+        lane_order[sample_idx] = lane_order[lane_swap_idx];
+        edge_order[sample_idx] = edge_order[edge_swap_idx];
+        lane_order[lane_swap_idx] = lane_sampled_row;
+        edge_order[edge_swap_idx] = edge_sampled_row;
+    }
+    for (int sample_idx = both_steps; sample_idx < lane_steps; sample_idx++) {
+        int swap_idx = lane_swap[sample_idx];
+        int sampled_row = lane_order[sample_idx];
+        lane_order[sample_idx] = lane_order[swap_idx];
+        lane_order[swap_idx] = sampled_row;
+    }
+    for (int sample_idx = both_steps; sample_idx < edge_steps; sample_idx++) {
+        int swap_idx = edge_swap[sample_idx];
+        int sampled_row = edge_order[sample_idx];
+        edge_order[sample_idx] = edge_order[swap_idx];
+        edge_order[swap_idx] = sampled_row;
+    }
+}
+
+/* The road candidates whose rows are written for one ego, lanes and boundaries: index in segment_pool and midpoint in
+ * the ego frame, in the order of their rows (SimRoadSelection; behind each count the arrays hold a valid index and
+ * zeros up to the next multiple of 16, because the rows are computed 16 at a time).
+ * The reference (write_road_obs_kind) writes a row for every candidate it finds, up to obs_slots_*_n, and with road
+ * dropout then copies a random obs_slots_*_kept of them to the observation. A row depends only on its candidate and
+ * the ego, and the random choice only on the two counts, so the candidates are found first, the same choice is made
+ * with the same draws, and only the chosen rows are written: with the YAML defaults 65 rows per agent instead of
+ * 120. Both kinds' lists are scanned before the first draw (a scan draws nothing, so the lanes' draws still come
+ * before the boundaries'), which lets sim_subsample_two_road_kinds choose for both at once. The chosen rows'
+ * records are prefetched: the scan read only their midpoints. */
+SIM_AVX512 static void select_two_road_kinds_avx512(
+    const SimFastMap *map,
+    Drive *env,
+    const Agent *ego,
+    NeighborCursor *lane_cursor,
+    NeighborCursor *edge_cursor,
+    SimRoadSelection *selection) {
+    int lane_slots = env->obs_slots_lane_n;
+    int edge_slots = env->obs_slots_boundary_n;
+    int lanes;
+    int edges;
+    if (!env->road_dropout_enabled) {
+        lanes = collect_road_candidates_avx512(
+            map, env, ego, lane_cursor, lane_slots, selection->lane_pool_index, selection->lane_rel_x,
+            selection->lane_rel_y);
+        edges = collect_road_candidates_avx512(
+            map, env, ego, edge_cursor, edge_slots, selection->edge_pool_index, selection->edge_rel_x,
+            selection->edge_rel_y);
+    } else {
+        int lane_capacity = (lane_slots > 0 ? lane_slots : 0) + 16;
+        int edge_capacity = (edge_slots > 0 ? edge_slots : 0) + 16;
+        int lane_kept_pool_index[lane_capacity];
+        float lane_kept_rel_x[lane_capacity];
+        float lane_kept_rel_y[lane_capacity];
+        int edge_kept_pool_index[edge_capacity];
+        float edge_kept_rel_x[edge_capacity];
+        float edge_kept_rel_y[edge_capacity];
+        int lanes_found = collect_road_candidates_avx512(
+            map, env, ego, lane_cursor, lane_slots, lane_kept_pool_index, lane_kept_rel_x, lane_kept_rel_y);
+        int edges_found = collect_road_candidates_avx512(
+            map, env, ego, edge_cursor, edge_slots, edge_kept_pool_index, edge_kept_rel_x, edge_kept_rel_y);
+        /* reference, unchanged: the choice of the rows that stay */
+        lanes = (lanes_found < env->obs_slots_lane_kept) ? lanes_found : env->obs_slots_lane_kept;
+        edges = (edges_found < env->obs_slots_boundary_kept) ? edges_found : env->obs_slots_boundary_kept;
+        int lane_order[lane_capacity];
+        int edge_order[edge_capacity];
+        for (int k = 0; k < lanes_found; k++) {
+            lane_order[k] = k;
+        }
+        for (int k = 0; k < edges_found; k++) {
+            edge_order[k] = k;
+        }
+        sim_subsample_two_road_kinds(
+            &env->rng_state, lane_order, lanes_found, lanes, edge_order, edges_found, edges);
+        for (int k = 0; k < lanes; k++) {
+            selection->lane_pool_index[k] = lane_kept_pool_index[lane_order[k]];
+            selection->lane_rel_x[k] = lane_kept_rel_x[lane_order[k]];
+            selection->lane_rel_y[k] = lane_kept_rel_y[lane_order[k]];
+        }
+        for (int k = 0; k < edges; k++) {
+            selection->edge_pool_index[k] = edge_kept_pool_index[edge_order[k]];
+            selection->edge_rel_x[k] = edge_kept_rel_x[edge_order[k]];
+            selection->edge_rel_y[k] = edge_kept_rel_y[edge_order[k]];
+        }
+    }
+    /* whole vectors of 16 behind the rows, and the chosen records on their way */
+    for (int k = lanes; k < ((lanes + 15) & ~15); k++) {
+        selection->lane_pool_index[k] = 0;
+        selection->lane_rel_x[k] = 0.0f;
+        selection->lane_rel_y[k] = 0.0f;
+    }
+    for (int k = edges; k < ((edges + 15) & ~15); k++) {
+        selection->edge_pool_index[k] = 0;
+        selection->edge_rel_x[k] = 0.0f;
+        selection->edge_rel_y[k] = 0.0f;
+    }
+    for (int k = 0; k < lanes; k++) {
+        __builtin_prefetch(&map->segments[selection->lane_pool_index[k]]);
+    }
+    for (int k = 0; k < edges; k++) {
+        __builtin_prefetch(&map->segments[selection->edge_pool_index[k]]);
+    }
+    selection->lanes = lanes;
+    selection->edges = edges;
+}
+
+/* drive.h write_road_obs in two steps, for compute_observations_avx512. The first selects both kinds' rows with the
+ * reference's draws (select_two_road_kinds_avx512) and prefetches their records; the second writes the rows. The
+ * rows draw nothing and change nothing that another part of the observation reads, so the caller may write the
+ * traffic-control rows (which draw nothing either) between the two: the records arrive in that time instead of the
+ * row functions waiting for the data the selection just named. An ego whose cell has no cached neighbour list (the
+ * cache is off, or the ego is outside the grid) gets the reference's function in the first step, rows and all. */
+SIM_AVX512 static void select_road_obs_avx512(
     const SimFastMap *map,
     Drive *env,
     Agent *ego,
-    NeighborCursor *neighbor_cursor,
-    float *dest,
-    int slot_count,
-    int kept_slot_count,
-    int goal_graph_idx,
-    float ego_dist_to_goal_m) {
-    int is_lane = neighbor_cursor->obs_kind == OBS_ENTITY_LANE;
-    int row_features = is_lane ? LANE_ROW_FEATURES : BOUNDARY_FEATURES;
-    float width_clip_min_m = env->obs_lane_width_clip_max_m > 0.0f ? env->obs_lane_width_clip_min_m : 0.0f;
-    float width_clip_max_m = env->obs_lane_width_clip_max_m > 0.0f ? env->obs_lane_width_clip_max_m : INFINITY;
-
-    int kept_capacity = (slot_count > 0 ? slot_count : 0) + 16;
-    int kept_pool_index[kept_capacity];
-    float kept_rel_x[kept_capacity];
-    float kept_rel_y[kept_capacity];
-    SimRoadCandidates kept = {kept_pool_index, kept_rel_x, kept_rel_y};
-    int rows_found = collect_road_candidates_avx512(map, env, ego, neighbor_cursor, slot_count, kept);
-    if (!env->road_dropout_enabled) {
-        for (int k = 0; k < rows_found; k++) {
-            write_road_row(
-                map,
-                env,
-                ego,
-                is_lane,
-                kept,
-                k,
-                width_clip_min_m,
-                width_clip_max_m,
-                goal_graph_idx,
-                ego_dist_to_goal_m,
-                &dest[k * row_features]);
-        }
-        return rows_found;
+    float *obs,
+    int obs_idx,
+    SimRoadSelection *selection) {
+    NeighborCursor lane_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_LANE, 0);
+    NeighborCursor edge_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_EDGE, 0);
+    if (!env->use_neighbor_cache || lane_cursor.pool_indices == NULL || edge_cursor.pool_indices == NULL) {
+        write_road_obs(env, ego, obs, obs_idx, &selection->lanes, &selection->edges);
+        selection->written_by_reference = 1;
+        return;
     }
-    /* reference, unchanged: the choice of the rows that stay */
-    int rows_kept = (rows_found < kept_slot_count) ? rows_found : kept_slot_count;
-    int row_order[slot_count > 0 ? slot_count : 1];
-    for (int k = 0; k < rows_found; k++) {
-        row_order[k] = k;
-    }
-    subsample_road_observation_rows(&env->rng_state, row_order, rows_found, rows_kept);
-    for (int k = 0; k < rows_kept; k++) {
-        write_road_row(
-            map,
-            env,
-            ego,
-            is_lane,
-            kept,
-            row_order[k],
-            width_clip_min_m,
-            width_clip_max_m,
-            goal_graph_idx,
-            ego_dist_to_goal_m,
-            &dest[k * row_features]);
-    }
-    return rows_kept;
+    selection->written_by_reference = 0;
+    select_two_road_kinds_avx512(map, env, ego, &lane_cursor, &edge_cursor, selection);
 }
 
-static int write_road_obs_kind(
+SIM_AVX512 static void write_selected_road_obs_avx512(
+    const SimFastMap *map,
     Drive *env,
     Agent *ego,
-    NeighborCursor *neighbor_cursor,
-    float *dest,
-    int slot_count,
-    int kept_slot_count,
-    int goal_graph_idx,
-    float ego_dist_to_goal_m) {
-    SimFastEnv *fast = sim_fast_env_for(env);
-    if (fast != NULL && fast->map != NULL && neighbor_cursor->pool_indices != NULL) {
-        return write_road_obs_kind_avx512(
-            fast->map,
-            env,
-            ego,
-            neighbor_cursor,
-            dest,
-            slot_count,
-            kept_slot_count,
-            goal_graph_idx,
-            ego_dist_to_goal_m);
+    float *obs,
+    int obs_idx,
+    const SimRoadSelection *selection) {
+    if (selection->written_by_reference) {
+        return;
     }
-    return write_road_obs_kind_reference(
-        env, ego, neighbor_cursor, dest, slot_count, kept_slot_count, goal_graph_idx, ego_dist_to_goal_m);
+    /* reference (write_road_obs), unchanged: the goal's distances and where the boundaries' rows start */
+    int goal_graph_idx = -1;
+    if (env->lane_graph.lane_to_graph_idx != NULL && ego->current_goal_idx < ego->goal_count) {
+        int goal_lane = ego->list_goal_lane[ego->current_goal_idx];
+        if (goal_lane >= 0) {
+            goal_graph_idx = env->lane_graph.lane_to_graph_idx[goal_lane];
+        }
+    }
+    float ego_dist_to_goal_m = -1.0f; // <0 = no valid reference -> relative column stays 0
+    if (goal_graph_idx >= 0) {
+        ego_dist_to_goal_m = lane_graph_distance_to_goal_m(env, ego->current_lane_idx, goal_graph_idx);
+    }
+    int boundary_obs_idx = obs_idx + env->obs_slots_lane_kept * LANE_ROW_FEATURES;
+    float width_clip_min_m = env->obs_lane_width_clip_max_m > 0.0f ? env->obs_lane_width_clip_min_m : 0.0f;
+    float width_clip_max_m = env->obs_lane_width_clip_max_m > 0.0f ? env->obs_lane_width_clip_max_m : INFINITY;
+    write_road_rows_avx512(
+        map, env, ego, 1, selection->lane_pool_index, selection->lane_rel_x, selection->lane_rel_y, selection->lanes,
+        width_clip_min_m, width_clip_max_m, goal_graph_idx, ego_dist_to_goal_m, &obs[obs_idx]);
+    write_road_rows_avx512(
+        map, env, ego, 0, selection->edge_pool_index, selection->edge_rel_x, selection->edge_rel_y, selection->edges,
+        width_clip_min_m, width_clip_max_m, goal_graph_idx, ego_dist_to_goal_m, &obs[boundary_obs_idx]);
 }

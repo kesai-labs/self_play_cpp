@@ -1,0 +1,333 @@
+"""scripts/slurm/eval_alpasim.sh: AlpaSim's evaluation by AlpaSim's own wizard and this repository's spc_alpasim.
+
+The job runs for real in a stand-in checkout, with stand-ins for AlpaSim's interpreter (for `-m alpasim_wizard` it
+records its arguments, working folder and environment, writes generated-runtime-server.yaml and serves a port until
+told to shut down; anything else runs in this Python), for spc_alpasim (it records its calls, selects two scenes,
+writes the camera group and, for `evaluate`, the evaluation's files, then shuts the stand-in runtime down) and for
+nvidia-smi, srun (pyxis), enroot and Slurm's tools. What is checked: the wizard gets the reference's settings and
+this repository's (Hydra output, scene cache, no file discovery, read-only mounts of AlpaSim's source and the scenes,
+the run's folder as its log folder), runs from AlpaSim's checkout without venv variables and without bytecode;
+spc_alpasim gets the runtime's port and the evaluation's settings; nothing outside the run changes (AlpaSim's
+checkout, the bins, scenes and images); a missing image, scenes given as links, FUSE tools that the wizard would
+download again, a wizard that dies before its runtime is up and an unknown container runtime stop the job before
+spc_alpasim evaluates. And scripts/eval/alpasim_fuse_tools_ready.py, the job's fuse check, with the wizard's own code
+where an AlpaSim checkout is at hand.
+"""
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+EVAL_ROOT = Path(__file__).resolve().parents[2]
+SCENES = ("clipgt-00000000-1111-2222-3333-444444444444", "clipgt-55555555-6666-7777-8888-999999999999")
+NOT_INHERITED = {"PD", "SLURM_SUBMIT_DIR", "SLURM_CPUS_PER_TASK", "SLURM_JOB_ID", "RUN_DIR", "ALPASIM_ROOT", "BINS",
+                 "USDZ_DIR", "SQSH_DIR", "FUSE_DIR", "CONTAINER_RUNTIME", "SCENE_LIST", "N_SCENES", "TOPOLOGY",
+                 "GOAL_MODE", "GOAL_RADIUS_M", "VRU_SIZE_PAD_M", "PARTNER_SPLIT_LENGTH_M", "OBS_REPLAY", "CAM_W",
+                 "CAM_H", "SIM_TIMEOUT_S", "ALPASIM_LOG_LEVEL", "PROMETHEUS", "KEEP_ROLLOUT_LOGS", "SPC_ALPASIM",
+                 "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "JOB_ENV_PRINTED_FOR"}
+
+# AlpaSim's interpreter: the wizard serves a stand-in runtime; everything else (the tidy) runs in this Python
+ALPASIM_PYTHON = f"""#!/bin/bash
+if [ "$1" = "-B" ] && [ "$2" = "-m" ] && [ "$3" = "alpasim_wizard" ]; then
+    shift 3
+    printf '%s\\n' "$@" > "$WIZARD_RECORD"
+    {{ echo "CWD $PWD"; echo "PYTHONDONTWRITEBYTECODE=${{PYTHONDONTWRITEBYTECODE:-}}"; echo "VIRTUAL_ENV=${{VIRTUAL_ENV:-<unset>}}"; }} > "$WIZARD_RECORD.env"
+    [ "${{WIZARD_DIES:-0}}" = 1 ] && {{ echo "wizard: stand-in failure"; exit 3; }}
+    log_dir=$(printf '%s\\n' "$@" | sed -n 's/^wizard.log_dir=//p')
+    exec {sys.executable} -c '
+import socket, sys
+from pathlib import Path
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(8)
+Path(sys.argv[1], "generated-runtime-server.yaml").write_text("host: localhost\\nport: %d\\n" % server.getsockname()[1])
+while True:
+    connection, _ = server.accept()
+    if connection.recv(64).startswith(b"shutdown"):
+        break
+' "$log_dir"
+fi
+case "${2:-}" in
+    *alpasim_page_data.py) echo "PAGE_DATA $3" >> "$PROGRAM_RECORD"; exit 0 ;;
+    *alpasim_fuse_tools_ready.py) echo "FUSE_CHECK $3" >> "$PROGRAM_RECORD"; [ -e "$3/.fuse-tools-manifest.json" ]; exit $? ;;
+esac
+exec {sys.executable} "$@"
+"""
+
+SPC_ALPASIM = """#!/bin/bash
+echo "SPC_ALPASIM $*" >> "$PROGRAM_RECORD"
+value() { local name=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "--$name" ] && { echo "$2"; return; }; shift; done; }
+case "$1" in
+    select) echo "2 of 2 converted scenes passed the conversion checks" >&2; printf '%s\\n' """ + " ".join(SCENES) + """ ;;
+    cameras) mkdir -p "$(dirname "$(value out "$@")")" && echo "# cameras" > "$(value out "$@")" ;;
+    evaluate)
+        run=$(value run-dir "$@"); runtime=$(value runtime "$@"); wiz=$(value wizard-dir "$@")
+        echo "complete: true" > "$run/evaluation.yaml"
+        mkdir -p "$wiz/aggregate" && echo '{"rollouts": [], "metrics_results": []}' > "$wiz/aggregate/results-summary.json"
+        replays=$(value obs-replay-dir "$@")
+        [ -n "$replays" ] && mkdir -p "$replays" && echo replay > "$replays/clipgt-00000000-1111-2222-3333-444444444444.replay.zlib"
+        printf 'official_score 0.5000  scenes 2  failed 0\\n' > "$(value results "$@")"
+        [ "$(value shut-down-runtime "$@")" = 1 ] && echo shutdown > "/dev/tcp/${runtime%:*}/${runtime##*:}"
+        exit "${EVALUATE_EXIT_CODE:-0}"
+        ;;
+esac
+"""
+
+
+def make_executable(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def snapshot(folder):
+    return sorted((str(path.relative_to(folder)), path.stat().st_mtime_ns) for path in folder.rglob("*"))
+
+
+@pytest.fixture
+def job(tmp_path):
+    root = tmp_path / "checkout" / "eval"
+    shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
+    (root / "setup.py").write_text("")
+    bin_dir = tmp_path / "bin"
+    make_executable(bin_dir / "nvidia-smi", "#!/bin/bash\necho 'GPU 0: stand-in'\n")
+    make_executable(bin_dir / "srun", "#!/bin/bash\necho '  --container-image=NAME'\n")
+    make_executable(bin_dir / "enroot", "#!/bin/bash\necho 'enroot stand-in'\n")
+    for tool in ("scontrol", "squeue", "scancel"):
+        make_executable(bin_dir / tool, "#!/bin/bash\nexit 0\n")
+    alpasim = tmp_path / "alpasim"
+    make_executable(alpasim / ".venv" / "bin" / "python", ALPASIM_PYTHON)
+    (alpasim / "pyproject.toml").write_text('[project]\nname = "alpasim"\nversion = "0.55.0"\n')
+    (alpasim / "src" / "wizard" / "configs").mkdir(parents=True)
+    (alpasim / "src" / "wizard" / "configs" / "base_config.yaml").write_text("image: nvcr.io/nvidia/nre/nre-ga:26.04\n")
+    (alpasim / "plugins").mkdir()
+    (alpasim / "data" / "nre-artifacts" / "ego-hoods").mkdir(parents=True)
+    shared = tmp_path / "shared"
+    for name in ("bins", "usdz", "sqsh"):
+        (shared / name).mkdir(parents=True)
+    (shared / "bins" / "scene_manifest.jsonl").write_text("{}\n")
+    (shared / "usdz" / "scene.usdz").write_bytes(b"usdz")
+    (shared / "sqsh" / "alpasim_base_0.55.0.sqsh").write_bytes(b"base")
+    (shared / "sqsh" / "nre_ga_26.04.sqsh").write_bytes(b"nre")
+    fuse = tmp_path / "fuse"
+    for tool in ("squashfuse", "fuse-overlayfs"):
+        make_executable(fuse / "bin" / tool, "#!/bin/bash\n")
+    (fuse / ".fuse-tools-manifest.json").write_text("{}\n")  # the stand-in fuse check's sign of a complete copy
+    scene_list = tmp_path / "scene_list.txt"
+    scene_list.write_text("\n".join(SCENES) + "\n")
+    program = tmp_path / "spc_alpasim"
+    make_executable(program, SPC_ALPASIM)
+    run_dir = tmp_path / "runs" / "a_run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "final_model.safetensors").write_bytes(b"model")
+    (run_dir / "config.yaml").write_text("env: {}\n")
+    return {"root": root, "bin": bin_dir, "alpasim": alpasim, "shared": shared, "fuse": fuse, "scene_list": scene_list,
+            "program": program, "run_dir": run_dir, "wizard_record": tmp_path / "wizard_args.txt",
+            "program_record": tmp_path / "program_calls.txt"}
+
+
+def run_job(job, **settings):
+    environment = {key: value for key, value in os.environ.items() if key not in NOT_INHERITED}
+    environment.update(
+        PATH=f"{job['bin']}:{environment.get('PATH', '/usr/bin:/bin')}", VENV=sys.prefix, SLURM_JOB_ID="7777",
+        SLURM_CPUS_PER_TASK="8", RUN_DIR=str(job["run_dir"]), ALPASIM_ROOT=str(job["alpasim"]),
+        BINS=str(job["shared"] / "bins"), USDZ_DIR=str(job["shared"] / "usdz"), SQSH_DIR=str(job["shared"] / "sqsh"),
+        FUSE_DIR=str(job["fuse"]), CONTAINER_RUNTIME="pyxis", SCENE_LIST=str(job["scene_list"]), OBS_REPLAY="0",
+        SPC_ALPASIM=str(job["program"]), WIZARD_RECORD=str(job["wizard_record"]),
+        PROGRAM_RECORD=str(job["program_record"]), PYTHONDONTWRITEBYTECODE="1",
+    )
+    environment.update({name: str(value) for name, value in settings.items() if value is not None})
+    for name, value in settings.items():
+        if value is None:
+            environment.pop(name, None)
+    return subprocess.run(["bash", "scripts/slurm/eval_alpasim.sh"], cwd=job["root"], env=environment,
+                          capture_output=True, text=True, timeout=300, check=False)
+
+
+def program_calls(job):
+    record = job["program_record"]
+    lines = record.read_text().splitlines() if record.exists() else []
+    return [line.split()[1:] for line in lines if line.startswith("SPC_ALPASIM ")]
+
+
+def output_folder(job):
+    folders = sorted((job["run_dir"] / "eval").glob("alpasim_*_7777"))
+    assert len(folders) == 1, folders
+    return folders[0]
+
+
+def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
+    untouched = {name: snapshot(job[name]) for name in ("alpasim", "shared", "fuse")}
+    result = run_job(job)
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = output_folder(job)
+    wiz = out / "alpagym" / "alpasim" / "wizard_0"
+    usdz = (job["shared"] / "usdz").resolve()
+    alpasim = job["alpasim"]
+    arguments = job["wizard_record"].read_text().splitlines()
+    for expected in (
+        f"hydra.searchpath=[file://{wiz}/configs]", "deploy=local", "topology=1gpu", "driver_source=external_dynamic",
+        "wizard.run_method=SLURM", "wizard.run_mode=SERVER", "wizard.debug_flags.use_localhost=true",
+        "runtime.simulation_config.send_recording_ground_truth=true",
+        "runtime.simulation_config.skip_driver_during_force_gt=true",
+        "runtime.simulation_config.force_gt_duration_us=1700000", "runtime.simulation_config.control_timestep_us=100000",
+        "runtime.simulation_config.n_sim_steps=4294967295", "+cameras=student", f"scenes.local_usdz_dir={usdz}",
+        "runtime.endpoints.driver.skip=true", "wizard.log_level=WARNING", "wizard.prometheus.start_prometheus=false",
+        "runtime.simulation_config.save_rollout_log=false", "defines.base_image=alpasim-base:0.55.0",
+        f"wizard.sqshcaches=[{job['shared'] / 'sqsh'}]", "wizard.slurm_cpu_bind_none=true",
+        # this repository's: nothing written outside the run
+        f"hydra.run.dir={wiz}/hydra", f"scenes.scene_cache={usdz}", "wizard.prometheus.file_sd_dir=null",
+        f'services.physics.volumes=["{usdz}:/mnt/nre-data:ro","{alpasim}/src:/repo/src:ro","{alpasim}/plugins:/repo/plugins:ro"]',
+        (f'services.controller.volumes=["{wiz}/controller:/mnt/output","{wiz}:/mnt/config","{alpasim}/src:/repo/src:ro",'
+         f'"{alpasim}/plugins:/repo/plugins:ro"]'),
+        (f'services.runtime.volumes=["{usdz}:/mnt/nre-data:ro","{wiz}:/mnt/log_dir","{wiz}:/mnt/array_job_dir",'
+         f'"{alpasim}/src:/repo/src:ro","{alpasim}/plugins:/repo/plugins:ro"]'),
+        f'services.renderer.volumes=["{usdz}:/mnt/nre-data:ro","{alpasim}/data/nre-artifacts/ego-hoods:/mnt/ego-hoods:ro"]',
+        f"wizard.log_dir={wiz}", f'scenes.scene_ids=["{SCENES[0]}","{SCENES[1]}"]',
+    ):
+        assert expected in arguments, expected
+    assert not any(argument.startswith("wizard.fuse_dir=") for argument in arguments)  # pyxis: no fuse tools
+    environment = job["wizard_record"].with_name("wizard_args.txt.env").read_text().splitlines()
+    assert f"CWD {alpasim}" in environment
+    assert "PYTHONDONTWRITEBYTECODE=1" in environment and "VIRTUAL_ENV=<unset>" in environment
+    calls = program_calls(job)
+    assert [call[0] for call in calls] == ["select", "cameras", "evaluate"]
+    assert calls[0] == ["select", "--bins", str(job["shared"] / "bins"), "--scene-list", str(job["scene_list"]),
+                        "--n-scenes", "0"]
+    assert calls[1] == ["cameras", "--out", f"{wiz}/configs/cameras/student.yaml", "--width", "640", "--height", "360",
+                        "--render-video", "0"]
+    evaluate = calls[2]
+    options = dict(zip(evaluate[1::2], evaluate[2::2]))
+    assert options["--checkpoint"] == str(job["run_dir"] / "final_model.safetensors")
+    assert options["--runtime"].startswith("127.0.0.1:")
+    assert options["--run-dir"] == str(out / "alpagym") and options["--wizard-dir"] == str(wiz)
+    assert options["--scene-file"] == str(out / "scenes.txt")
+    assert (options["--parallel"], options["--init-step"], options["--goal-mode"], options["--goal-radius"]) == (
+        "4", "17", "gt_time:5", "2")
+    assert (options["--vru-size-pad-m"], options["--partner-split-length-m"]) == ("0.8", "7")
+    assert options["--aggregation-python"] == str(alpasim / ".venv" / "bin" / "python")
+    assert options["--results"] == str(out / "results.txt") and options["--shut-down-runtime"] == "1"
+    assert "--obs-replay-dir" not in options  # OBS_REPLAY=0
+    assert (out / "results.txt").read_text().startswith("official_score 0.5000  scenes 2  failed 0")
+    run_info = (out / "run_info.txt").read_text().splitlines()
+    assert "scenes 2" in run_info and "n_scenes 0" in run_info
+    assert (out / "scenes.txt").read_text().split() == list(SCENES)
+    for name, before in untouched.items():
+        assert snapshot(job[name]) == before, name
+
+
+def test_enroot_mounts_the_renderers_rc_local_read_only_and_names_the_fuse_tools(job):
+    if not Path("/usr/bin/fusermount").exists():
+        pytest.skip("the job checks for /usr/bin/fusermount, which this machine lacks")
+    result = run_job(job, CONTAINER_RUNTIME="enroot")
+    assert result.returncode == 0, result.stdout + result.stderr
+    arguments = job["wizard_record"].read_text().splitlines()
+    out = output_folder(job)
+    assert "wizard.run_method=SLURM_ENROOT" in arguments and f"wizard.fuse_dir={job['fuse']}" in arguments
+    renderer = next(argument for argument in arguments if argument.startswith("services.renderer.volumes="))
+    assert renderer.endswith(f',"{out}/nre_rc.local:/etc/rc.local:ro"]')
+    assert f"FUSE_CHECK {job['fuse']}" in job["program_record"].read_text().splitlines()  # the wizard's own test
+
+
+def test_the_pages_are_alpasims_pandas_then_spc_cosim_pages(job):
+    pages = job["program"].with_name("spc_cosim_pages")
+    make_executable(pages, '#!/bin/bash\necho "PAGES $*" >> "$PROGRAM_RECORD"\n')
+    result = run_job(job, OBS_REPLAY="imperfect", SPC_COSIM_PAGES=pages)
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = output_folder(job)
+    evaluate = program_calls(job)[2]
+    options = dict(zip(evaluate[1::2], evaluate[2::2]))
+    assert options["--obs-replay-dir"] == str(out / "alpagym" / "obs_replays")
+    lines = job["program_record"].read_text().splitlines()
+    page_data, render = f"PAGE_DATA {out}", f"PAGES --alpasim {out} --select imperfect --prune"
+    assert page_data in lines and render in lines and lines.index(page_data) < lines.index(render)
+    assert (out / "obs_html").is_dir() and (out / "details" / "results-summary.json").is_file()  # the tidy ran first
+
+
+@pytest.mark.parametrize(
+    ("breakage", "message"),
+    [
+        ("image", "missing image"),
+        ("link", "holds symlinks"),
+        ("docker", "CONTAINER_RUNTIME must be enroot or pyxis"),
+        ("fuse", "is no complete copy of the FUSE tools"),
+    ],
+)
+def test_the_job_stops_before_anything_runs(job, breakage, message):
+    settings = {}
+    if breakage == "image":
+        (job["shared"] / "sqsh" / "nre_ga_26.04.sqsh").unlink()
+    elif breakage == "link":
+        (job["shared"] / "usdz" / "linked.usdz").symlink_to(job["shared"] / "usdz" / "scene.usdz")
+    elif breakage == "fuse":  # the wizard would download into FUSE_DIR, outside the project
+        if not Path("/usr/bin/fusermount").exists():
+            pytest.skip("the job checks for /usr/bin/fusermount, which this machine lacks")
+        (job["fuse"] / ".fuse-tools-manifest.json").unlink()
+        settings["CONTAINER_RUNTIME"] = "enroot"
+    else:
+        settings["CONTAINER_RUNTIME"] = "docker"
+    result = run_job(job, **settings)
+    assert result.returncode != 0 and message in result.stdout + result.stderr, result.stdout + result.stderr
+    assert not job["wizard_record"].exists()
+    assert "evaluate" not in [call[0] for call in program_calls(job)]
+
+
+def test_a_wizard_that_dies_before_its_runtime_is_up_ends_the_job(job):
+    result = run_job(job, WIZARD_DIES="1")
+    assert result.returncode == 1
+    assert "exited before its runtime was ready" in result.stdout
+    assert "wizard: stand-in failure" in result.stdout  # the end of services.log
+    assert "evaluate" not in [call[0] for call in program_calls(job)]
+
+
+def test_a_failed_evaluation_fails_the_job_after_the_tidy(job):
+    result = run_job(job, EVALUATE_EXIT_CODE="1")
+    assert result.returncode == 1
+    assert "AlpaSim evaluation failed (exit 1)" in result.stdout
+    assert (output_folder(job) / "results.txt").exists()
+
+
+# AlpaSim checkouts with their .venv: the dev PC's beside this repository, the cluster's in the home
+ALPASIM_CHECKOUTS = (EVAL_ROOT.parents[1] / "alpasim", Path.home() / "alpasim")
+
+
+def alpasim_python():
+    pythons = (root / ".venv" / "bin" / "python" for root in ALPASIM_CHECKOUTS)
+    return next((python for python in pythons if python.exists()), None)
+
+
+@pytest.mark.skipif(alpasim_python() is None, reason="no AlpaSim checkout with a .venv beside the repository or in ~")
+def test_the_fuse_check_is_the_wizards_own_test(tmp_path):
+    python = alpasim_python()
+    script = EVAL_ROOT / "scripts" / "eval" / "alpasim_fuse_tools_ready.py"
+    environment = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "VIRTUAL_ENV"}}
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"  # AlpaSim's checkout is only read
+
+    def ready(*arguments):
+        return subprocess.run([str(python), "-B", str(script), *map(str, arguments)], env=environment,
+                              capture_output=True, text=True, timeout=120, check=False).returncode
+
+    fuse = tmp_path / "fuse"
+    assert ready() == 2
+    assert ready(fuse) == 1  # nothing there: the wizard would download
+    if not Path("/usr/bin/fusermount").exists():
+        pytest.skip("a complete copy links fusermount3 to /usr/bin/fusermount, which this machine lacks")
+    # the copy the wizard leaves after its download: the tools, the libraries, fusermount3's link, and the manifest the
+    # wizard's own writer makes of them
+    for tool in ("fuse-overlayfs", "squashfuse"):
+        make_executable(fuse / "bin" / tool, f"#!/bin/sh\necho {tool}\n")
+    (fuse / "lib").mkdir()
+    for library in ("libsquashfuse.so.0", "libfuseprivate.so.0"):
+        (fuse / "lib" / library).write_bytes(library.encode())
+    (fuse / "bin" / "fusermount3").symlink_to("/usr/bin/fusermount")
+    write_manifest = ("import sys\nfrom pathlib import Path\n"
+                      "from alpasim_wizard.deployment.fuse_tools import _write_manifest\n_write_manifest(Path(sys.argv[1]))\n")
+    subprocess.run([str(python), "-B", "-c", write_manifest, str(fuse)], env=environment, check=True, timeout=120)
+    assert ready(fuse) == 0
+    (fuse / "lib" / "libfuseprivate.so.0").write_bytes(b"another build")  # no longer the file the manifest names
+    assert ready(fuse) == 1

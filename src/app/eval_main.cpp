@@ -180,8 +180,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> overrides(argv + 2, argv + argc);
     std::expected<EvalArguments, std::string> arguments = eval_parse_arguments(overrides);
     if (!arguments) comm_abort(comm, arguments.error());
-    const std::string &resource_root = arguments->trainer.runtime.resource_root;
-    if (!resource_root.empty()) setenv("SPC_RESOURCE_ROOT", resource_root.c_str(), 1);
+    set_resource_root(arguments->trainer.runtime.resource_root);
     std::filesystem::path benchmark_path = arguments->eval.benchmark_config;
     if (benchmark_path.is_relative() && std::getenv("SPC_RESOURCE_ROOT") != nullptr && *std::getenv("SPC_RESOURCE_ROOT")) {
         benchmark_path = std::filesystem::path(std::getenv("SPC_RESOURCE_ROOT")) / benchmark_path;

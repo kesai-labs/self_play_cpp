@@ -50,6 +50,8 @@ int main(int argc, char **argv) {
         if (!result) spc::comm_abort(comm, result.error());
     }
     if (spc::ConfigResult valid = spc::config_validate(config); !valid) spc::comm_abort(comm, valid.error());
+    // before anything resolves env.map_dir (until 2026-11-25 the trainer read the option and did not apply it)
+    spc::set_resource_root(config.runtime.resource_root);
     if (std::string env_error = spc::env_config_error(config.env); !env_error.empty()) spc::comm_abort(comm, env_error);
     if (print_config) {
         if (spc::comm_is_root(comm)) std::print("{}", spc::config_to_yaml(config, true));

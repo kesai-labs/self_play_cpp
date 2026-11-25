@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Installs the pinned build toolchain into <repo>/toolchain. Needs no root and touches nothing outside the repo.
 #
-#   tools/setup_toolchain.sh cmake|ninja|cuda|gcc|all|check|versions
+#   tools/setup_toolchain.sh cmake|ninja|cuda|gcc|grpc|all|check|versions
 #
 # Every install step is skipped when its directory already carries the marker file, so re-running is safe.
 # "check" builds and runs the programs in tools/toolchain_checks/ against the installed toolchain.
 # The GCC bootstrap takes about half an hour and several GB of RAM. On the dev PC (which is also a desktop) run it as
 #   systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 nice -n 10 tools/setup_toolchain.sh gcc
+# and gRPC (built with that GCC) as
+#   systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 nice -n 10 tools/setup_toolchain.sh grpc
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,6 +62,16 @@ readonly NINJA_ARCHIVE="ninja-linux.zip"
 readonly NINJA_URL="https://github.com/ninja-build/ninja/releases/download/v$NINJA_VERSION/$NINJA_ARCHIVE"
 readonly NINJA_SHA256="5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6"
 readonly NINJA_DIR="$TOOLCHAIN_DIR/ninja-$NINJA_VERSION"
+
+# gRPC 1.84.4 for C++ (AlpaSim's driver and runtime services, src/cosim/README.md): the release tag's commit, cloned
+# with its pinned submodules (protobuf, abseil, BoringSSL, c-ares, re2, zlib); git checks every object against the
+# commit hash. Built with GCC 16 as static libraries, so programs that link it need no gRPC on the machine they run on.
+# AlpaSim's own Python side runs grpcio 1.84.x. About 15 minutes and up to ~2 GB per compile job.
+readonly GRPC_VERSION="1.84.4"
+readonly GRPC_URL="https://github.com/grpc/grpc"
+readonly GRPC_COMMIT="b384384b8153f21c299fca557be8e59b69bd70d1"
+readonly GRPC_DIR="$TOOLCHAIN_DIR/grpc-$GRPC_VERSION"
+readonly GRPC_BUILD_JOBS="${GRPC_BUILD_JOBS:-12}"
 
 # Host compiler that nvcc drives for .cu files. CUDA 13.0 accepts GCC 6 to 15, not 16.
 readonly NVCC_HOST_COMPILER="${NVCC_HOST_COMPILER:-g++-15}"
@@ -191,6 +203,52 @@ install_gcc() {
     rm -rf -- "$build_dir" "$source_dir"
 }
 
+install_grpc() {
+    is_installed "$GRPC_DIR" && return 0
+    is_installed "$GCC_DIR" || die "gRPC is built with the toolchain's GCC: run the gcc step first"
+    is_installed "$CMAKE_DIR" && is_installed "$NINJA_DIR" || die "gRPC needs the cmake and ninja steps first"
+    local source_dir="$WORK_DIR/src/grpc-$GRPC_VERSION"
+    local build_dir="$WORK_DIR/build/grpc-$GRPC_VERSION"
+    if [[ ! -d "$source_dir/.git" ]] || [[ "$(git -C "$source_dir" rev-parse HEAD)" != "$GRPC_COMMIT" ]]; then
+        rm -rf -- "$source_dir"
+        mkdir -p "$(dirname "$source_dir")"
+        git clone --quiet --depth 1 --branch "v$GRPC_VERSION" --recurse-submodules --shallow-submodules --jobs 8 \
+            "$GRPC_URL" "$source_dir"
+    fi
+    local commit
+    commit="$(git -C "$source_dir" rev-parse HEAD)"
+    [[ "$commit" == "$GRPC_COMMIT" ]] || die "gRPC tag v$GRPC_VERSION is commit $commit, expected $GRPC_COMMIT"
+    local submodule_state  # not piped into grep: grep -q exiting early would SIGPIPE git and pipefail hide the match
+    submodule_state="$(git -C "$source_dir" submodule status --recursive)"
+    grep -q '^[-+U]' <<<"$submodule_state" && die "gRPC submodules are not at their pinned commits"
+    reset_install_dir "$GRPC_DIR"
+    # Static libraries with position-independent code; protoc and grpc_cpp_plugin link libstdc++ statically so they
+    # run without GCC 16's runtime. CMAKE_POLICY_VERSION_MINIMUM: some vendored libraries still ask for CMake < 3.5,
+    # which CMake 4 refuses otherwise.
+    "$CMAKE_DIR/bin/cmake" -G Ninja -S "$source_dir" -B "$build_dir" \
+        -DCMAKE_MAKE_PROGRAM="$NINJA_DIR/ninja" \
+        -DCMAKE_C_COMPILER="$GCC_DIR/bin/gcc" -DCMAKE_CXX_COMPILER="$GCC_DIR/bin/g++" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX="$GRPC_DIR" \
+        -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+        -DBUILD_SHARED_LIBS=OFF -DgRPC_INSTALL=ON -DgRPC_BUILD_TESTS=OFF -DABSL_PROPAGATE_CXX_STD=ON \
+        -DgRPC_BUILD_CSHARP_EXT=OFF -DgRPC_BUILD_GRPC_CSHARP_PLUGIN=OFF -DgRPC_BUILD_GRPC_NODE_PLUGIN=OFF \
+        -DgRPC_BUILD_GRPC_OBJECTIVE_C_PLUGIN=OFF -DgRPC_BUILD_GRPC_PHP_PLUGIN=OFF \
+        -DgRPC_BUILD_GRPC_PYTHON_PLUGIN=OFF -DgRPC_BUILD_GRPC_RUBY_PLUGIN=OFF
+    "$CMAKE_DIR/bin/cmake" --build "$build_dir" --parallel "$GRPC_BUILD_JOBS"
+    "$CMAKE_DIR/bin/cmake" --install "$build_dir"
+    local required_file
+    for required_file in bin/protoc bin/grpc_cpp_plugin include/grpcpp/grpcpp.h lib/cmake/grpc/gRPCConfig.cmake \
+        lib/cmake/protobuf/protobuf-config.cmake lib/libgrpc++.a lib/libprotobuf.a; do
+        [[ -e "$GRPC_DIR/$required_file" ]] || die "gRPC install is missing $required_file"
+    done
+    "$GRPC_DIR/bin/protoc" --version
+    mark_installed "$GRPC_DIR"
+    # The build tree and the sources (about 2 GB together) can be recreated from the pinned commit.
+    cd "$TOOLCHAIN_DIR"
+    rm -rf -- "$build_dir" "$source_dir"
+}
+
 # Builds and runs three small programs that prove the installed toolchain works end to end on this machine:
 # nvcc with inline-PTX tensor-core code, C++26 reflection, and a GCC 15 (.cu) object linked with a GCC 16 object.
 check_toolchain() {
@@ -221,6 +279,7 @@ print_versions() {
     if is_installed "$NINJA_DIR"; then echo "ninja $("$NINJA_DIR/ninja" --version)"; else echo "ninja: not installed"; fi
     if is_installed "$CUDA_DIR"; then "$CUDA_DIR/bin/nvcc" --version | tail -2 | head -1; else echo "cuda: not installed"; fi
     if is_installed "$GCC_DIR"; then "$GCC_DIR/bin/g++" --version | head -1; else echo "gcc: not installed"; fi
+    if is_installed "$GRPC_DIR"; then echo "grpc $GRPC_VERSION ($("$GRPC_DIR/bin/protoc" --version))"; else echo "grpc: not installed"; fi
 }
 
 case "${1:-}" in
@@ -228,14 +287,16 @@ case "${1:-}" in
     ninja) install_ninja ;;
     cuda) install_cuda ;;
     gcc) install_gcc ;;
+    grpc) install_grpc ;;
     all)
         install_cmake
         install_ninja
         install_cuda
         install_gcc
+        install_grpc
         ;;
     check) check_toolchain ;;
     versions) ;;
-    *) die "usage: $0 cmake|ninja|cuda|gcc|all|check|versions" ;;
+    *) die "usage: $0 cmake|ninja|cuda|gcc|grpc|all|check|versions" ;;
 esac
 print_versions

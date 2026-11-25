@@ -110,6 +110,16 @@ TEST_CASE(relative_map_dirs_resolve_against_the_resource_root) {
     CHECK_EQ(spc::resolve_map_dir(config), carla_dir());
     set_map_dir(config, "/absolute/maps");
     CHECK_EQ(spc::resolve_map_dir(config), std::string("/absolute/maps"));
+    // runtime.resource_root (set_resource_root): a non-empty root replaces the environment's, an empty one keeps it
+    set_map_dir(config, "maps/town");
+    setenv("SPC_RESOURCE_ROOT", "/from/environment", 1);
+    spc::set_resource_root("");
+    CHECK_EQ(spc::resolve_map_dir(config), std::string("/from/environment/maps/town"));
+    spc::set_resource_root("/from/the/option");
+    CHECK_EQ(spc::resolve_map_dir(config), std::string("/from/the/option/maps/town"));
+    unsetenv("SPC_RESOURCE_ROOT");
+    spc::set_resource_root("");
+    CHECK_EQ(spc::resolve_map_dir(config), std::string("maps/town"));
     unsetenv("SPC_RESOURCE_ROOT");
 }
 

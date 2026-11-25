@@ -2,7 +2,7 @@
  * C binding layer behind sim/sim_api.h. Reference line numbers below are for PufferDrive at sim/REFERENCE_COMMIT.
  *
  * Built by the toolchain's gcc 16 (the system gcc 15 until 2026-11-24) with the reference's floating-point flags
- * (-O3 -fwrapv -ffp-contract=off, no -march): bit-identical trajectories depend on them. See sim/CMakeLists.txt.
+ * (-O3 -fwrapv -ffp-contract=off): bit-identical trajectories depend on them. See sim/CMakeLists.txt.
  */
 #include <math.h>
 #include <pthread.h>
@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* fminf and fmaxf of the verbatim sources become inline functions that give libm's results (see the header). */
+#include "sim/inline_math.h"
 
 /* Exactly one translation unit may include the simulator: its headers define non-static functions and have no
  * include guards. sim/drive is a system include directory, so the reference's own warnings stay out of ours. */
@@ -868,6 +871,10 @@ struct SimVecEnv {
     Drive **envs;               /* [env_count], each calloc'ed, owned */
     SimFastEnv *fast;           /* [env_count]: each sub-environment's fast-path context (sim/fast_map.h) */
     int reference_observations; /* sim_vec_env_use_reference_observations */
+    int *first_rows;            /* [env_count]: agent_offsets[i], the sub-environment's first row of the buffers */
+    int row_floats;             /* layout.row_float_count */
+    int shares_observations;    /* sim_vec_env_share_observations succeeded */
+    uint16_t *float16_rows;     /* sim_vec_env_publish_float16: [rows][row_floats] IEEE half, or NULL */
 };
 
 /* ---- Side tables of the fast paths (sim/fast_map.h): one per map, shared by its sub-environments ---- */
@@ -957,15 +964,19 @@ static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, const SimC
     SimVecEnv *vec = (SimVecEnv *) calloc(1, sizeof(SimVecEnv));
     Drive **envs = (Drive **) calloc((size_t) env_count, sizeof(Drive *));
     SimFastEnv *fast = (SimFastEnv *) calloc((size_t) env_count, sizeof(SimFastEnv));
-    if (vec == NULL || envs == NULL || fast == NULL) {
+    int *first_rows = (int *) calloc((size_t) env_count, sizeof(int));
+    if (vec == NULL || envs == NULL || fast == NULL || first_rows == NULL) {
         free(vec);
         free(envs);
         free(fast);
+        free(first_rows);
         sim_fail(error, error_capacity, "out of memory allocating %d sub-environments", env_count);
         return NULL;
     }
     vec->envs = envs;
     vec->fast = fast;
+    vec->first_rows = first_rows;
+    vec->row_floats = layout.row_float_count;
     for (int env_idx = 0; env_idx < env_count; env_idx++) {
         int agent_start = agent_offsets[env_idx];
         int agent_end = agent_offsets[env_idx + 1];
@@ -977,6 +988,7 @@ static SimVecEnv *sim_vec_env_create_mode(const SimEnvConfig *config, const SimC
                      env_idx, agent_start, agent_end);
             return NULL;
         }
+        first_rows[env_idx] = agent_start;
         /* env_binding.h:89-94: the sub-env's slice of the worker's buffers */
         /* NULL: the caller shares a scratch (sim_vec_env_share_observations) before the first reset */
         env->observations = buffers.observations == NULL
@@ -1100,6 +1112,63 @@ int sim_vec_env_fast_paths_active(const SimVecEnv *vec) {
     return 1;
 }
 
+float sim_test_fminf(float x, float y) {
+    return sim_fminf(x, y);
+}
+
+float sim_test_average_nearest_z(int reference, const float *dist, const float *z, int count) {
+    if (!reference && g_sim_avx512_available) {
+        return sim_average_nearest_z(dist, z, count);
+    }
+    /* drive.h update_agent_z from its qsort on */
+    DepthPoint neighbors[count];
+    for (int i = 0; i < count; i++) {
+        neighbors[i] = (DepthPoint) {0.0f, dist[i], z[i]};
+    }
+    qsort(neighbors, count, sizeof(DepthPoint), compare_depthpoint);
+    int check_count = (count < Z_NUM_PT_AVG) ? count : Z_NUM_PT_AVG;
+    float sum_z = 0.0f;
+    for (int i = 0; i < check_count; i++) {
+        sum_z += neighbors[i].z;
+    }
+    return sum_z / check_count;
+}
+
+int sim_test_subsample_road_rows(
+    int reference,
+    uint64_t seed,
+    int *lane_order,
+    int lanes_found,
+    int lanes_kept,
+    int *edge_order,
+    int edges_found,
+    int edges_kept,
+    uint64_t state_after[4]) {
+    Rng rng;
+    rng_seed(&rng, seed);
+    for (int k = 0; k < lanes_found; k++) {
+        lane_order[k] = k;
+    }
+    for (int k = 0; k < edges_found; k++) {
+        edge_order[k] = k;
+    }
+    int redraws = 0;
+    if (reference || !g_sim_avx512_available) {
+        subsample_road_observation_rows(&rng, lane_order, lanes_found, lanes_kept);
+        subsample_road_observation_rows(&rng, edge_order, edges_found, edges_kept);
+    } else {
+        int redraws_before = t_sim_subsample_redraws;
+        sim_subsample_two_road_kinds(&rng, lane_order, lanes_found, lanes_kept, edge_order, edges_found, edges_kept);
+        redraws = t_sim_subsample_redraws - redraws_before;
+    }
+    memcpy(state_after, rng.s, sizeof rng.s);
+    return redraws;
+}
+
+float sim_test_fmaxf(float x, float y) {
+    return sim_fmaxf(x, y);
+}
+
 int sim_test_select_nearest_partners(float *dist_sq, float *dz, int *index, int count, int to_write, int version) {
     if (version == 2) {
         return select_nearest_partners_sorted_avx512(dist_sq, dz, index, count, to_write);
@@ -1117,17 +1186,13 @@ void sim_vec_env_reset(SimVecEnv *vec, const uint64_t *seeds) {
         sim_vec_env_reseed(vec, seeds);
     }
     for (int i = 0; i < vec->env_count; i++) {
-        sim_enter(vec, i);
-        c_reset(vec->envs[i]);
-        sim_leave();
+        sim_vec_env_reset_one(vec, i);
     }
 }
 
 void sim_vec_env_step(SimVecEnv *vec) {
     for (int i = 0; i < vec->env_count; i++) {
-        sim_enter(vec, i);
-        c_step(vec->envs[i]);
-        sim_leave();
+        sim_vec_env_step_one(vec, i);
     }
 }
 
@@ -1148,7 +1213,62 @@ int sim_vec_env_share_observations(SimVecEnv *vec, float *scratch, int scratch_r
     for (int i = 0; i < vec->env_count; i++) {
         vec->envs[i]->observations = scratch;
     }
+    vec->shares_observations = 1;
     return 0;
+}
+
+int sim_vec_env_publish_float16(SimVecEnv *vec, uint16_t *rows, char *error, size_t error_capacity) {
+    if (!vec->shares_observations) {
+        return sim_fail(error, error_capacity,
+                        "float16 rows need the shared observation scratch first (sim_vec_env_share_observations)");
+    }
+    if (!g_sim_avx512_available) {
+        return sim_fail(error, error_capacity, "float16 rows need a CPU with AVX-512 (F, BW, DQ, VL)");
+    }
+    vec->float16_rows = rows;
+    return 0;
+}
+
+/* Float16 transport, before c_step or c_reset of sub-environment env_idx: where its rows go, and nothing written yet. */
+static void sim_publish_begin(SimVecEnv *vec, int env_idx) {
+    SimFastEnv *fast = &vec->fast[env_idx];
+    fast->observations_written = SIM_OBSERVATIONS_NOT_WRITTEN;
+    fast->observations_float16 = vec->float16_rows == NULL
+                                     ? NULL
+                                     : vec->float16_rows + (size_t) vec->first_rows[env_idx] * (size_t) vec->row_floats;
+}
+
+/* Float16 transport, after the call: rows the reference's compute_observations left in the scratch as float32 are
+ * converted here; the fast one wrote them as IEEE half already. A step or reset that computed no observations would
+ * leave another sub-environment's rows in the scratch: in training mode there is none (c_step and c_reset end in
+ * compute_observations on every path), so that is a broken invariant and stops the program. */
+SIM_AVX512 static void sim_publish_end(SimVecEnv *vec, int env_idx) {
+    if (vec->float16_rows == NULL) {
+        return;
+    }
+    SimFastEnv *fast = &vec->fast[env_idx];
+    const Drive *env = vec->envs[env_idx];
+    if (fast->observations_written == SIM_OBSERVATIONS_FLOAT32) {
+        for (int row = 0; row < env->active_agent_count; row++) {
+            /* a row is copied to the row buffer first: the scratch's last row has no padding to read whole vectors */
+            const float *source = env->observations + (size_t) row * (size_t) vec->row_floats;
+            uint16_t *destination = fast->observations_float16 + (size_t) row * (size_t) vec->row_floats;
+            int done = 0;
+            while (done < vec->row_floats) {
+                int piece = vec->row_floats - done < SIM_ROW_BUFFER_FLOATS ? vec->row_floats - done
+                                                                           : SIM_ROW_BUFFER_FLOATS;
+                memcpy(t_sim_row_buffer, source + done, (size_t) piece * sizeof(float));
+                sim_stream_row_float16(t_sim_row_buffer, destination + done, piece);
+                done += piece;
+            }
+        }
+        _mm_sfence();
+    } else if (fast->observations_written != SIM_OBSERVATIONS_FLOAT16) {
+        fprintf(stderr, "sim: sub-environment %d computed no observations in a step or reset with float16 rows\n",
+                env_idx);
+        abort();
+    }
+    fast->observations_float16 = NULL;
 }
 
 int sim_vec_env_agent_count(const SimVecEnv *vec, int env_idx) {
@@ -1156,15 +1276,19 @@ int sim_vec_env_agent_count(const SimVecEnv *vec, int env_idx) {
 }
 
 void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx) {
+    sim_publish_begin(vec, env_idx);
     sim_enter(vec, env_idx);
     c_reset(vec->envs[env_idx]);
     sim_leave();
+    sim_publish_end(vec, env_idx);
 }
 
 void sim_vec_env_step_one(SimVecEnv *vec, int env_idx) {
+    sim_publish_begin(vec, env_idx);
     sim_enter(vec, env_idx);
     c_step(vec->envs[env_idx]);
     sim_leave();
+    sim_publish_end(vec, env_idx);
 }
 
 void sim_vec_env_destroy(SimVecEnv *vec) {
@@ -1181,6 +1305,7 @@ void sim_vec_env_destroy(SimVecEnv *vec) {
     }
     free(vec->envs);
     free(vec->fast);
+    free(vec->first_rows);
     free(vec);
 }
 
@@ -1655,4 +1780,5 @@ void sim_cosim_constants(SimCosimConstants *constants) {
     constants->agent_stopped_speed_threshold = AGENT_STOPPED_SPEED_THRESHOLD;
     constants->accel_long_max = ACCEL_LONG_LIMIT[1];
     constants->max_backward_speed = MAX_BACKWARD_SPEED;
+    constants->accel_lat_norm = ACCEL_LAT_LIMIT[1];
 }

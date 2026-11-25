@@ -19,6 +19,8 @@ struct LtPlan {
     cudaDataType result_type;  // of C and of the bias
     cublasOperation_t op_a, op_b;
     int m, n, k;
+    int b_ld;                     // leading dimension of the stored B (its rows when the columns are contiguous)
+    bool f32_reduction;           // only algorithms that add partial products in float32 (or do not split at all)
     cublasLtEpilogue_t epilogue;  // CUBLASLT_EPILOGUE_DEFAULT, _BIAS, _RELU, _RELU_BIAS, _DRELU or _BGRADB
     cublasLtMatmulDesc_t operation;
     cublasLtMatrixLayout_t a_layout, b_layout, c_layout;
@@ -79,12 +81,23 @@ bool epilogue_needs_f32_reduction(cublasLtEpilogue_t epilogue) {
     return epilogue == CUBLASLT_EPILOGUE_DRELU || epilogue == CUBLASLT_EPILOGUE_BGRADB;
 }
 
+// b_ld: the leading dimension of the stored B, at least its row count (0: its row count). f32_reduction: refuse
+// algorithms that add partial products in the output type (always so for the epilogues of
+// epilogue_needs_f32_reduction).
 const LtPlan &lt_plan(Device &device, cudaDataType data_type, cudaDataType result_type, cublasOperation_t op_a,
-                      cublasOperation_t op_b, int m, int n, int k, cublasLtEpilogue_t epilogue) {
+                      cublasOperation_t op_b, int m, int n, int k, cublasLtEpilogue_t epilogue, int b_ld,
+                      bool f32_reduction) {
     LtState &state = lt_state(device);
+    f32_reduction = f32_reduction || epilogue_needs_f32_reduction(epilogue);
+    // stored (untransposed) shapes of A and B
+    const int a_rows = op_a == CUBLAS_OP_N ? m : k, a_cols = op_a == CUBLAS_OP_N ? k : m;
+    const int b_rows = op_b == CUBLAS_OP_N ? k : n, b_cols = op_b == CUBLAS_OP_N ? n : k;
+    if (b_ld == 0) b_ld = b_rows;
+    SPC_CHECK(b_ld >= b_rows, "leading dimension {} is below the {} rows of B", b_ld, b_rows);
     for (const LtPlan &plan : state.plans) {
         if (plan.data_type == data_type && plan.result_type == result_type && plan.op_a == op_a &&
-            plan.op_b == op_b && plan.m == m && plan.n == n && plan.k == k && plan.epilogue == epilogue) {
+            plan.op_b == op_b && plan.m == m && plan.n == n && plan.k == k && plan.b_ld == b_ld &&
+            plan.f32_reduction == f32_reduction && plan.epilogue == epilogue) {
             return plan;
         }
     }
@@ -96,6 +109,8 @@ const LtPlan &lt_plan(Device &device, cudaDataType data_type, cudaDataType resul
     plan.m = m;
     plan.n = n;
     plan.k = k;
+    plan.b_ld = b_ld;
+    plan.f32_reduction = f32_reduction;
     plan.epilogue = epilogue;
     SPC_CUBLAS(cublasLtMatmulDescCreate(&plan.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     SPC_CUBLAS(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof op_a));
@@ -115,11 +130,8 @@ const LtPlan &lt_plan(Device &device, cudaDataType data_type, cudaDataType resul
         SPC_CUBLAS(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &no_mask, sizeof no_mask));
         SPC_CUBLAS(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &mask_row_bits, sizeof mask_row_bits));
     }
-    // stored (untransposed) shapes of A and B
-    const int a_rows = op_a == CUBLAS_OP_N ? m : k, a_cols = op_a == CUBLAS_OP_N ? k : m;
-    const int b_rows = op_b == CUBLAS_OP_N ? k : n, b_cols = op_b == CUBLAS_OP_N ? n : k;
     SPC_CUBLAS(cublasLtMatrixLayoutCreate(&plan.a_layout, data_type, a_rows, a_cols, a_rows));
-    SPC_CUBLAS(cublasLtMatrixLayoutCreate(&plan.b_layout, data_type, b_rows, b_cols, b_rows));
+    SPC_CUBLAS(cublasLtMatrixLayoutCreate(&plan.b_layout, data_type, b_rows, b_cols, b_ld));
     SPC_CUBLAS(cublasLtMatrixLayoutCreate(&plan.c_layout, result_type, m, n, m));
     cublasLtMatmulPreference_t preference;
     SPC_CUBLAS(cublasLtMatmulPreferenceCreate(&preference));
@@ -131,7 +143,7 @@ const LtPlan &lt_plan(Device &device, cudaDataType data_type, cudaDataType resul
     const size_t workspace_bytes = plan.workspace_bytes;
     SPC_CUBLAS(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                     &workspace_bytes, sizeof workspace_bytes));
-    if (epilogue_needs_f32_reduction(epilogue)) {
+    if (f32_reduction) {
         // the mask filters the split-K algorithms; an algorithm without a reduction (NONE) passes any mask
         const uint32_t allowed_schemes = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
         SPC_CUBLAS(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
@@ -142,7 +154,7 @@ const LtPlan &lt_plan(Device &device, cudaDataType data_type, cudaDataType resul
                                               plan.c_layout, preference, 1, &plan.heuristic, &result_count));
     SPC_CHECK(result_count == 1, "cuBLASLt found no algorithm for a {} x {} x {} product", m, n, k);
     SPC_CHECK(plan.heuristic.workspaceSize <= workspace_bytes);
-    if (epilogue_needs_f32_reduction(epilogue)) {
+    if (f32_reduction) {
         uint32_t reduction_scheme = 0;
         size_t written = 0;
         SPC_CUBLAS(cublasLtMatmulAlgoConfigGetAttribute(&plan.heuristic.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
@@ -164,10 +176,11 @@ const LtPlan &lt_plan(Device &device, cudaDataType data_type, cudaDataType resul
 // result_type.
 void lt_matmul(Device &device, cudaDataType data_type, cudaDataType result_type, cublasOperation_t op_a,
                cublasOperation_t op_b, int m, int n, int k, const void *a, const void *b, void *c, const void *bias,
-               float beta, cublasLtEpilogue_t epilogue, const void *relu_mask = nullptr) {
+               float beta, cublasLtEpilogue_t epilogue, const void *relu_mask = nullptr, int b_ld = 0,
+               bool f32_reduction = false) {
     SPC_CHECK((bias != nullptr) == epilogue_has_bias(epilogue));
     SPC_CHECK((relu_mask != nullptr) == epilogue_reads_relu_mask(epilogue));
-    const LtPlan &plan = lt_plan(device, data_type, result_type, op_a, op_b, m, n, k, epilogue);
+    const LtPlan &plan = lt_plan(device, data_type, result_type, op_a, op_b, m, n, k, epilogue, b_ld, f32_reduction);
     LtState &state = *device.lt_state;
     if (bias != nullptr) {
         SPC_CUBLAS(cublasLtMatmulDescSetAttribute(plan.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias));
@@ -204,10 +217,23 @@ void linear_forward_bf16(Device &device, const uint16_t *weight, const uint16_t 
               bias, 0.0f, CUBLASLT_EPILOGUE_BIAS);
 }
 
+void linear_forward_bf16_strided(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width,
+                                 int out_width, const uint16_t *in, int in_row_stride, uint16_t *out, int rows) {
+    SPC_CHECK(in_row_stride >= in_width, "row stride {} is below the width {}", in_row_stride, in_width);
+    lt_matmul(device, CUDA_R_16BF, CUDA_R_16BF, CUBLAS_OP_T, CUBLAS_OP_N, out_width, rows, in_width, weight, in, out,
+              bias, 0.0f, CUBLASLT_EPILOGUE_BIAS, nullptr, in_row_stride);
+}
+
 void linear_forward_relu_bf16(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width, int out_width,
                               const uint16_t *in, uint16_t *out, int rows) {
     lt_matmul(device, CUDA_R_16BF, CUDA_R_16BF, CUBLAS_OP_T, CUBLAS_OP_N, out_width, rows, in_width, weight, in, out,
               bias, 0.0f, CUBLASLT_EPILOGUE_RELU_BIAS);
+}
+
+void linear_forward_relu_bf16_f32_sums(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width,
+                                       int out_width, const uint16_t *in, uint16_t *out, int rows) {
+    lt_matmul(device, CUDA_R_16BF, CUDA_R_16BF, CUBLAS_OP_T, CUBLAS_OP_N, out_width, rows, in_width, weight, in, out,
+              bias, 0.0f, CUBLASLT_EPILOGUE_RELU_BIAS, nullptr, 0, true);
 }
 
 void linear_forward_f32(Device &device, const float *weight, const float *bias, int in_width, int out_width,

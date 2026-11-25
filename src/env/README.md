@@ -31,10 +31,13 @@ the throughput (4.78 M agent steps per second and instance with it, 6.31 M witho
 was 51 % faster than with its six neighbours, and one worker per core delivered more than two workers per hardware
 thread. A worker's float32 observations are 3.4 MB per step, three times a core's L2 cache.
 
-So with float16 transport no float32 observation ever goes to main memory: the sub-environments of a worker share
-one scratch buffer (`sim_vec_env_share_observations`; it holds the largest sub-environment, at most 0.5 MB), and
-the worker converts each sub-environment's rows into the transport buffer right after that sub-environment's step
-or reset, with non-temporal stores (`drive_worker.cpp` `publish_sub_env_observations`). This is exact, because every
+So with float16 transport no float32 observation ever goes to main memory. Since 2026-11-24 (evening) none goes
+further than the first-level cache: the simulator writes the float16 rows into the transport buffer itself
+(`sim_vec_env_publish_float16`), its fast observation code building one agent's row at a time in a 3.3 KB buffer
+and converting it there with non-temporal stores. Before that the sub-environments of a worker shared one float32
+scratch that held the largest sub-environment (`sim_vec_env_share_observations`, at most 0.5 MB, half of a core's
+second-level cache) and the worker converted each sub-environment's rows after its step; a sub-environment that
+runs the reference's functions still goes that way, converted inside `sim.c`. Both are exact, because every
 `c_step` and `c_reset` of training mode rewrites all observation rows of its sub-environment and the simulator
 never reads them; the float16 trace parity tests compare the result with the Python reference bit for bit.
 
@@ -92,6 +95,52 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
   its slowest worker, so two stepping workers on one core (or worse, on one hardware thread) set the pace of the
   rollout: 64 workers on 64 CPUs wait 0.43 s per epoch for the simulator with the reference's layout and 0.20 s
   with the shared one (RTX PRO 6000 node, 2026-11-20).
+- **More workers than hardware threads (`WorkerSpread`, `even_worker_spread`):** the plan makes whole passes over
+  the hardware threads and then places the rest. The reference's order starts one more pass, and because that order
+  interleaves the cache domains core by core, a small piece of a domain gets as many of the rest as a whole
+  domain. A rank's CPUs are a contiguous slice of its NUMA node (`rank_core_share`), so pieces are the rule: on the
+  cluster (15 domains of 8 cores per NUMA node, 4 ranks of 30 cores, 128 workers) the slices are 8+8+8+6,
+  2+8+8+8+4, 4+8+8+8+2 and 6+8+8+8 cores, and the second rank's 2-core piece carries 10 workers on 4 hardware
+  threads (2.5 per thread; the other pieces 2.1). `WorkerSpread::even` gives each of the rest to the domain that
+  then has the fewest workers per thread (8 workers on that piece, at most 2.19 per thread anywhere). Off by
+  default: a worker's domain decides its maps, so the setting changes a seed's numbers. `describe_worker_plan` is
+  the line every rank prints at start ("workers / threads per cache domain"). Measured on the cluster (job 9569,
+  the four slices of one socket with run 7630's final model, PLAN.md 2026-11-25 04:20): with the reference's spread
+  the ranks take 1.48, 1.58, 1.52 and 1.48 s per rollout, in the order of their fullest piece (2.17, 2.50, 2.25,
+  2.17 workers per thread); with the even spread 1.51, 1.50, 1.51 and 1.50 s. Every rank waits for the slowest, so
+  the epoch gains the difference of the slowest (-4 % rollout, +2 % SPS).
+- **Executors (`worker_executors`, not in the reference):** with one thread per worker and more workers than
+  hardware threads, two or three workers of different env batches share a hardware thread in whatever phase their
+  batches arrive. The kernel time-slices them, a step then takes one to two step times, and every batch waits for
+  its slowest worker: on the dev PC (64 workers on 32 threads, batches of 16) a worker waits 3.1 ms of a 10.3 ms
+  cycle for its batch's last worker, and the hardware threads are 77 % busy. With `worker_executors` the pool
+  starts one thread per hardware thread instead (`ExecutorGroup`, `executor_main`): the workers of a cache-domain
+  piece queue their commands, and the piece's executors run them oldest first, each from start to end, on whichever
+  hardware thread is free. No step is interrupted by another, and a free hardware thread always takes the next
+  queued step of its piece. An executor that finds nothing queued for its piece runs the oldest command that waits
+  in a piece that was planned clearly fuller than its own (`take_waiting_command_elsewhere`; a command posted to
+  such a piece while its executors are busy wakes one waiting executor of a helping piece, `call_for_help`).
+  "Clearly fuller" is `EXECUTOR_HELP_LOAD_RATIO`, 1.05 times the workers per hardware thread: with the reference's
+  spread those are a rank's pieces at 2.5 and 2.25 workers per thread (the rest has 2.1), which then no longer pace
+  the rank; with `even_worker_spread` only the emptiest piece helps the fullest. The bar is there because a step
+  in another cache domain is dear (its worker's state and its map are not in that domain's cache): on the cluster,
+  help between pieces of equal load made rollouts 3 to 5 % longer, while help for the fuller pieces alone moves
+  2 % of those ranks' steps and brings all ranks of a socket to 1.35 to 1.39 s per rollout where the crowded rank
+  took 1.53 s without help (jobs 10600, 10687, 10731, 10752; PLAN.md 2026-11-25). The trainer prints the share at
+  the end ("x % of the worker steps ran on an executor of another cache domain"). A worker's state is
+  then used by different threads over time, never by two at once (a worker has one command in flight), and the
+  simulator keeps nothing per thread between calls. Every worker sees
+  the same command sequence as before, so the data and the trained model are the same byte for byte
+  (`worker_executors_give_the_streams_of_worker_threads`,
+  `executors_without_work_help_a_fuller_cache_domain_and_only_a_fuller_one`,
+  `worker_executors_train_the_model_of_worker_threads`).
+  Measured on the dev PC: threads 94 % busy, rollouts 8 % shorter (0.327 to 0.301 s; 86.5 % of the simulator's
+  ceiling against 80.6 %). Measured on the cluster (4 ranks on one socket with run 7630's final model, the default
+  plan; jobs 10731 and 10752, PLAN.md 2026-11-25): 21.5 M SPS against 20.2 M with worker threads (+6 %), the
+  slowest rank's rollout 1.39 s against 1.59 s, 93 % of the simulator's ceiling against 86 %, the same model. With
+  executors `even_worker_spread` adds nothing (21.5 M with either plan). Needs `pin_workers`; a worker's maps and
+  cache domain are those of the plan above. Off by default: new code in the collection path, for the user to switch
+  on (PLAN.md section 12, item 20).
 - **One batch ahead (not in the reference):** a second batch may be received while the first still waits for its
   actions; `send` then serves the batch received first. `env_pool_next_batch_ready` says whether a recv would
   return at once. The trainer uses it to copy the next batch's observations to the GPU during the current batch's

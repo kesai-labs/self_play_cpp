@@ -1,0 +1,9 @@
+official_score 0.5535  scenes 5  failed 1
+avg_dist_between_incidents            12.3457 km  (0.0810 incidents/km)
+avg_dist_between_incidents_at_fault n/a  (no incidents)
+collision_any                       mean 6250000000000002.0000  n 4
+collision_at_fault                  mean    3.6667  n 4
+dist_to_gt_trajectory               mean 6250000000000031.0000  n 4
+offroad                             mean    2.6667  n 3
+progress                            mean 6250000000000000.0000  n 4
+wrong_lane                          mean 6250000000000000.0000  n 4

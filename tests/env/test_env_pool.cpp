@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <set>
 #include <span>
@@ -410,6 +411,240 @@ TEST_CASE(dedicated_maps_give_fewer_workers_than_maps_a_block_each) {
     spc::env_pool_destroy(pool);
 }
 
+// EnvPoolConfig::even_worker_spread reaches the plan: on one core of one cache domain and two cores of another (any
+// three cores on a machine with a single domain), 2 whole passes over the hardware threads and 2 workers more.
+TEST_CASE(the_even_worker_spread_is_the_plan_of_a_pool_that_asks_for_it) {
+    const std::vector<int> process_cpus = spc::current_thread_affinity();
+    const std::vector<spc::CpuCore> all_cores = spc::read_cpu_cores(process_cpus);
+    if (all_cores.size() < 3) {
+        test::note("fewer than three cores: not checked");
+        return;
+    }
+    std::vector<spc::CpuCore> cores = {all_cores[0]};
+    for (const spc::CpuCore &core : all_cores) {
+        if (cores.size() < 3 && core.cache_domain != all_cores[0].cache_domain) cores.push_back(core);
+    }
+    for (size_t core = 1; core < all_cores.size() && cores.size() < 3; ++core) cores.push_back(all_cores[core]);
+    std::vector<int> cpus;
+    for (const spc::CpuCore &core : cores) cpus.insert(cpus.end(), core.cpus.begin(), core.cpus.end());
+    const int worker_count = 2 * static_cast<int>(cpus.size()) + 2;
+
+    spc::set_current_thread_affinity(cpus);
+    cores = spc::read_cpu_cores(spc::current_thread_affinity());  // in CPU order, as the pool reads them
+    std::vector<std::vector<int>> pool_plans;
+    std::vector<std::string> pool_texts;
+    for (bool even : {false, true}) {
+        spc::EnvPoolConfig config = pool_config(worker_count, worker_count / 2, false);
+        config.pin_workers = true;
+        config.reserve_driver_core = false;
+        config.even_worker_spread = even;
+        spc::EnvPool *pool = spc::env_pool_create(small_config(), config);
+        pool_plans.push_back(spc::env_pool_worker_cpus(pool));
+        pool_texts.push_back(spc::env_pool_worker_plan_text(pool));
+        spc::env_pool_destroy(pool);
+    }
+    spc::set_current_thread_affinity(process_cpus);
+
+    const spc::WorkerPinningPlan reference = spc::plan_worker_pinning(cores, worker_count, spc::DriverCore::shared);
+    const spc::WorkerPinningPlan even = spc::plan_worker_pinning(cores, worker_count, spc::DriverCore::shared,
+                                                                 spc::WorkerAffinity::hardware_thread, spc::WorkerSpread::even);
+    CHECK_EQ(pool_plans[0], reference.worker_cpus);
+    CHECK_EQ(pool_plans[1], even.worker_cpus);
+    CHECK_EQ(pool_texts[0], spc::describe_worker_plan(reference));
+    CHECK_EQ(pool_texts[1], spc::describe_worker_plan(even));
+    if (cores[0].cache_domain != cores[1].cache_domain || cores[1].cache_domain != cores[2].cache_domain) {
+        CHECK(pool_plans[0] != pool_plans[1]);  // with two domains of unequal size the two spreads differ
+    } else {
+        test::note("one cache domain: the two spreads are the same plan here");
+    }
+    // a pool that does not pin has no plan to describe
+    spc::EnvPool *unpinned = spc::env_pool_create(small_config(), pool_config(2, 2, false));
+    CHECK(spc::env_pool_worker_plan_text(unpinned).empty());
+    spc::env_pool_destroy(unpinned);
+}
+
+// A pinned pool with one thread per worker or with executors (EnvPoolConfig::worker_executors).
+spc::EnvPoolConfig pinned_pool_config(int worker_count, int workers_per_batch, bool float16, bool executors) {
+    spc::EnvPoolConfig config = pool_config(worker_count, workers_per_batch, float16);
+    config.pin_workers = true;
+    config.reserve_driver_core = false;
+    config.worker_executors = executors;
+    return config;
+}
+
+// Not in the reference (EnvPoolConfig::worker_executors): one executor thread per hardware thread runs the workers'
+// commands, whichever worker of its cache domain is next, instead of one thread per worker. Every worker still sees
+// its own command sequence, so every recv shows the data of the pool with worker threads, also after a second reset.
+TEST_CASE(worker_executors_give_the_streams_of_worker_threads) {
+    SimEnvConfig env_config = small_config();
+    std::vector<std::vector<RecvDigest>> runs;
+    for (bool executors : {false, true}) {
+        spc::EnvPool *pool = spc::env_pool_create(env_config, pinned_pool_config(6, 2, true, executors));
+        CHECK_EQ(spc::env_pool_executor_cpus(pool).empty(), !executors);
+        spc::env_pool_async_reset(pool, 9);
+        std::vector<RecvDigest> digests = run_steps(pool, 90);
+        spc::env_pool_async_reset(pool, 10);
+        std::vector<RecvDigest> after_reset = run_steps(pool, 30);
+        digests.insert(digests.end(), after_reset.begin(), after_reset.end());
+        runs.push_back(std::move(digests));
+        spc::env_pool_destroy(pool);
+    }
+    CHECK(runs[0] == runs[1]);
+    int logs = 0;
+    for (const RecvDigest &recv : runs[1]) logs += recv.log_count;
+    CHECK(logs > 0);  // episodes finished and were logged
+    CHECK_EQ(sim_map_cache_live_count(), 0);  // the executors gave every worker's simulator back
+}
+
+// With executors the batches may be served by threads of their own, as the trainer's collectors do: several threads
+// post commands to the same executor groups at the same time, and every batch still sees the round-robin run's data.
+TEST_CASE(worker_executors_serve_independent_batches_with_the_same_streams) {
+    SimEnvConfig env_config = small_config();
+    const int batch_count = 3, steps_per_batch = 30;
+    spc::EnvPool *reference_pool = spc::env_pool_create(env_config, pinned_pool_config(6, 2, true, false));
+    spc::env_pool_async_reset(reference_pool, 9);
+    std::vector<RecvDigest> expected = run_steps(reference_pool, batch_count * steps_per_batch);
+    spc::env_pool_destroy(reference_pool);
+
+    spc::EnvPool *pool = spc::env_pool_create(env_config, pinned_pool_config(6, 2, true, true));
+    spc::env_pool_async_reset(pool, 9);
+    spc::ObservationLayout layout = spc::env_pool_observation_layout(pool);
+    std::vector<std::vector<RecvDigest>> digests(batch_count);
+    std::vector<std::thread> threads;
+    for (int batch_index = 0; batch_index < batch_count; ++batch_index) {
+        threads.emplace_back([&, batch_index] {
+            std::vector<float> actions;
+            for (int step = 0; step < steps_per_batch; ++step) {
+                spc::EnvBatch batch = spc::env_pool_recv_batch(pool, batch_index);
+                digests[static_cast<size_t>(batch_index)].push_back(digest(batch, layout));
+                if (batch_index == 1) usleep(300);  // one batch is slower than the others
+                fill_actions(actions, step * batch_count + batch_index, batch.agent_row_count);
+                spc::env_pool_send_batch(pool, batch_index, actions.data());
+            }
+        });
+    }
+    for (std::thread &thread : threads) thread.join();
+    for (int batch_index = 0; batch_index < batch_count; ++batch_index) {
+        REQUIRE(digests[static_cast<size_t>(batch_index)].size() == static_cast<size_t>(steps_per_batch));
+        for (int step = 0; step < steps_per_batch; ++step) {
+            CHECK(digests[static_cast<size_t>(batch_index)][static_cast<size_t>(step)]
+                  == expected[static_cast<size_t>(step * batch_count + batch_index)]);
+        }
+    }
+    spc::env_pool_destroy(pool);
+}
+
+// One executor per hardware thread of every cache domain that has a worker, each pinned to its own; a worker may
+// run wherever its domain's executors run; the driver thread keeps its CPUs.
+TEST_CASE(worker_executors_take_every_hardware_thread_of_the_workers_cache_domains) {
+    const std::vector<int> process_cpus = spc::current_thread_affinity();
+    spc::EnvPool *pool = spc::env_pool_create(small_config(), pinned_pool_config(4, 2, false, true));
+    const spc::WorkerPinningPlan plan =
+        spc::plan_worker_pinning(spc::read_cpu_cores(process_cpus), 4, spc::DriverCore::shared, spc::WorkerAffinity::cache_domain);
+    std::vector<int> expected_executor_cpus;
+    std::vector<std::vector<int>> domains_seen;
+    const std::vector<std::vector<int>> &worker_affinities = spc::env_pool_worker_affinities(pool);
+    REQUIRE(worker_affinities.size() == size_t{4});
+    for (size_t worker = 0; worker < 4; ++worker) {
+        CHECK_EQ(worker_affinities[worker], plan.worker_affinities[worker]);  // its cache domain's CPUs, sorted
+        if (std::find(domains_seen.begin(), domains_seen.end(), plan.worker_affinities[worker]) != domains_seen.end()) continue;
+        domains_seen.push_back(plan.worker_affinities[worker]);
+        expected_executor_cpus.insert(expected_executor_cpus.end(), plan.worker_affinities[worker].begin(),
+                                      plan.worker_affinities[worker].end());
+    }
+    CHECK_EQ(spc::env_pool_executor_cpus(pool), expected_executor_cpus);
+    CHECK_EQ(spc::current_thread_affinity(), process_cpus);
+    spc::env_pool_async_reset(pool, 3);
+    CHECK_EQ(run_steps(pool, 8).size(), size_t{8});
+    spc::env_pool_destroy(pool);
+
+    // an executor belongs to one hardware thread: without pinning there is nothing to give it
+    spc::EnvPoolConfig unpinned = pool_config(2, 1, false);
+    unpinned.worker_executors = true;
+    CHECK(create_error(small_config(), unpinned).find("worker_executors needs pin_workers") != std::string::npos);
+}
+
+// An executor whose cache-domain piece has nothing queued runs a command that waits in a piece that was planned
+// clearly fuller than its own, and only there. Twice a pool on cores of two cache domains, of which only the first
+// piece's workers are stepped, all at once and more of them than the piece has hardware threads:
+//   one core and two cores, 2 passes over the hardware threads and 1 worker more: the one-core piece has 2.5
+//     workers per hardware thread, the other 2.0, so the other piece's executors take what waits;
+//   two cores and two cores, with 2 workers more: both pieces have 2.25, and nothing leaves its piece.
+// The stepped workers show the data they show with worker threads either way.
+TEST_CASE(executors_without_work_help_a_fuller_cache_domain_and_only_a_fuller_one) {
+    const std::vector<int> process_cpus = spc::current_thread_affinity();
+    const std::vector<spc::CpuCore> all_cores = spc::read_cpu_cores(process_cpus);
+    std::vector<spc::CpuCore> first_domain, second_domain;
+    for (const spc::CpuCore &core : all_cores) {
+        if (core.cache_domain == all_cores[0].cache_domain) first_domain.push_back(core);
+        else if (second_domain.empty() || core.cache_domain == second_domain[0].cache_domain) second_domain.push_back(core);
+    }
+    if (first_domain.size() < 2 || second_domain.size() < 2) {
+        test::note("fewer than two cache domains of two cores: not checked");
+        return;
+    }
+    SimEnvConfig env_config = small_config();
+    env_config.num_agents = 512;  // a step of some tenths of a millisecond, so that commands do wait
+    env_config.max_agents_per_env = 64;
+    struct Layout {
+        size_t first_domain_cores;
+        int surplus_workers;
+        bool help_expected;
+    };
+    for (const Layout &layout_case : {Layout{1, 1, true}, Layout{2, 2, false}}) {
+        std::vector<int> cpus;
+        for (size_t core = 0; core < layout_case.first_domain_cores; ++core) {
+            cpus.insert(cpus.end(), first_domain[core].cpus.begin(), first_domain[core].cpus.end());
+        }
+        for (size_t core = 0; core < 2; ++core) {
+            cpus.insert(cpus.end(), second_domain[core].cpus.begin(), second_domain[core].cpus.end());
+        }
+        const int worker_count = 2 * static_cast<int>(cpus.size()) + layout_case.surplus_workers;
+        spc::set_current_thread_affinity(cpus);
+        const spc::WorkerPinningPlan plan =
+            spc::plan_worker_pinning(spc::read_cpu_cores(spc::current_thread_affinity()), worker_count,
+                                     spc::DriverCore::shared, spc::WorkerAffinity::cache_domain);
+        std::vector<int> stepped_workers;  // the workers of the first piece
+        for (int worker = 0; worker < worker_count; ++worker) {
+            if (plan.worker_affinities[static_cast<size_t>(worker)] == plan.worker_affinities[0]) stepped_workers.push_back(worker);
+        }
+        REQUIRE(stepped_workers.size() > plan.worker_affinities[0].size());
+
+        const int rounds = 25;
+        std::vector<std::vector<RecvDigest>> runs;
+        int64_t helped_with_executors = 0;
+        for (bool executors : {false, true}) {
+            spc::EnvPool *pool = spc::env_pool_create(env_config, pinned_pool_config(worker_count, 1, true, executors));
+            spc::env_pool_async_reset(pool, 21);
+            spc::ObservationLayout layout = spc::env_pool_observation_layout(pool);
+            std::vector<RecvDigest> digests;
+            std::vector<float> actions;
+            for (int round = 0; round < rounds; ++round) {
+                for (int worker : stepped_workers) {  // every stepped worker has finished its command
+                    spc::EnvBatch batch = spc::env_pool_recv_batch(pool, worker);
+                    digests.push_back(digest(batch, layout));
+                }
+                for (int worker : stepped_workers) {  // and all get their next one at once
+                    fill_actions(actions, round * worker_count + worker, env_config.num_agents);
+                    spc::env_pool_send_batch(pool, worker, actions.data());
+                }
+            }
+            if (executors) helped_with_executors = spc::env_pool_helped_command_count(pool);
+            else CHECK_EQ(spc::env_pool_helped_command_count(pool), int64_t{0});
+            runs.push_back(std::move(digests));
+            spc::env_pool_destroy(pool);
+        }
+        spc::set_current_thread_affinity(process_cpus);
+        CHECK(runs[0] == runs[1]);
+        test::note(std::format("{} + 2 cores: {} commands ran on the other piece's executors ({} steps of the first piece)",
+                               layout_case.first_domain_cores, helped_with_executors,
+                               rounds * static_cast<int>(stepped_workers.size())));
+        if (layout_case.help_expected) CHECK(helped_with_executors > 0);
+        else CHECK_EQ(helped_with_executors, int64_t{0});
+    }
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}
+
 TEST_CASE(without_a_reserved_driver_core_the_driver_thread_keeps_its_cpus) {
     SimEnvConfig env_config = small_config();
     spc::EnvPoolConfig config = pool_config(2, 2, false);
@@ -472,6 +707,10 @@ TEST_CASE(a_worker_failing_at_creation_fails_the_pool) {
     std::string error = create_error(env_config, pool_config(3, 1, false));
     CHECK(error.find("env worker 0 failed") != std::string::npos);
     CHECK(error.find("b_bad.bin") != std::string::npos);
+    // the same with executors in place of worker threads
+    error = create_error(env_config, pinned_pool_config(3, 1, false, true));
+    CHECK(error.find("env worker 0 failed") != std::string::npos);
+    CHECK(error.find("b_bad.bin") != std::string::npos);
     env_config.preload_map_cache = true;  // the preload meets the bad map first
     CHECK(create_error(env_config, pool_config(3, 1, false)).find("map_cache_preload failed") != std::string::npos);
     CHECK_EQ(sim_map_cache_live_count(), 0);
@@ -489,29 +728,31 @@ TEST_CASE(a_worker_failing_mid_run_fails_recv) {
     env_config.max_agents_per_env = 2;  // one sub-env per worker: each (re)sample picks one of the two maps
     env_config.preload_map_cache = false;
     env_config.resample_frequency = 2;
-    bool saw_mid_run_failure = false;
-    for (uint64_t seed = 0; seed < 32 && !saw_mid_run_failure; ++seed) {
-        spc::EnvPoolConfig config = pool_config(1, 1, false);
-        config.seed = seed;
-        spc::EnvPool *pool = nullptr;
-        try {
-            pool = spc::env_pool_create(env_config, config);
-        } catch (const spc::EnvError &) {
-            continue;  // this seed already picked the corrupt map at creation
-        }
-        spc::env_pool_async_reset(pool, seed);
-        std::vector<float> actions(4, 0.0f);
-        try {
-            for (int step = 0; step < 60; ++step) {
-                spc::env_pool_recv(pool);
-                spc::env_pool_send(pool, actions.data());
+    for (bool executors : {false, true}) {  // one thread per worker, then executors: the same behaviour
+        bool saw_mid_run_failure = false;
+        for (uint64_t seed = 0; seed < 32 && !saw_mid_run_failure; ++seed) {
+            spc::EnvPoolConfig config = executors ? pinned_pool_config(1, 1, false, true) : pool_config(1, 1, false);
+            config.seed = seed;
+            spc::EnvPool *pool = nullptr;
+            try {
+                pool = spc::env_pool_create(env_config, config);
+            } catch (const spc::EnvError &) {
+                continue;  // this seed already picked the corrupt map at creation
             }
-        } catch (const spc::EnvError &error) {
-            saw_mid_run_failure = true;
-            CHECK(std::string(error.what()).find("env worker 0 failed") != std::string::npos);
+            spc::env_pool_async_reset(pool, seed);
+            std::vector<float> actions(4, 0.0f);
+            try {
+                for (int step = 0; step < 60; ++step) {
+                    spc::env_pool_recv(pool);
+                    spc::env_pool_send(pool, actions.data());
+                }
+            } catch (const spc::EnvError &error) {
+                saw_mid_run_failure = true;
+                CHECK(std::string(error.what()).find("env worker 0 failed") != std::string::npos);
+            }
+            spc::env_pool_destroy(pool);
         }
-        spc::env_pool_destroy(pool);
+        CHECK(saw_mid_run_failure);
+        CHECK_EQ(sim_map_cache_live_count(), 0);
     }
-    CHECK(saw_mid_run_failure);
-    CHECK_EQ(sim_map_cache_live_count(), 0);
 }

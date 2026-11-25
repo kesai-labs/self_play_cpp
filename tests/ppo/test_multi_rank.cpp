@@ -64,6 +64,13 @@ TEST_CASE(two_ranks_train_and_stay_in_sync) {
     if (result.exit_code != 0) test::note(result.output);
     REQUIRE(result.exit_code == 0);
     CHECK(result.output.find("epoch      3") != std::string::npos);
+    // every rank reports its own mean rollout time at the end (three epochs: two rollouts after the first)
+    for (const char *rank : {"rank 0", "rank 1"}) {
+        const size_t line = result.output.find(std::string(rank) + ": a rollout took ");
+        CHECK(line != std::string::npos);
+        if (line == std::string::npos) continue;
+        CHECK(result.output.find("s on average (2 rollouts, the first one not counted)", line) != std::string::npos);
+    }
     fs::path run = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "multi_rank_ok" / "run";
     CHECK(fs::exists(run / "final_model.safetensors"));
     CHECK(fs::exists(run / "trainer_state.safetensors"));
@@ -101,9 +108,11 @@ TEST_CASE(two_ranks_train_the_second_design_with_bf16_heads_and_stay_in_sync) {
 }
 
 TEST_CASE(two_ranks_train_a_shared_network_and_stay_in_sync) {
-    // extensions.shared_network=true on top of it: one backbone pass per rank for both heads, and one reduction of
-    // all gradients between the ranks after it (nothing is final earlier, so there is no overlapped reduction of the
-    // actor's part as with two networks). With and without the overlap setting the model must be the same file.
+    // extensions.shared_network=true on top of it: one backbone pass per rank for both heads. The reduction of the
+    // trunk's and the heads' gradients between the ranks starts inside the backward pass, as soon as the pass has
+    // left the trunk, and that of the encoders' follows at the optimizer step (ppo_update.cpp); with the overlap
+    // setting off everything is reduced at once there. The host reduction adds the ranks' values in one order
+    // whatever the split, so with and without the setting the model must be the same file.
     const std::string design = "policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false "
                                "train.tf32=true extensions.shared_network=true";
     RunResult result = run_two_ranks("multi_rank_shared", "", 3, design);
@@ -118,6 +127,25 @@ TEST_CASE(two_ranks_train_a_shared_network_and_stay_in_sync) {
     const std::string model = read_file(run / "final_model.safetensors");
     CHECK(model.find("actor_backbone.") != std::string::npos);
     CHECK(model.find("critic_backbone.") == std::string::npos);  // the file's header names every tensor
+    // the rollout times over the ranks: fastest <= mean <= slowest, and the slowest rank is one of the two
+    std::istringstream metric_lines(read_file(run / "metrics.jsonl"));
+    int metric_line_count = 0;
+    for (std::string line; std::getline(metric_lines, line); ++metric_line_count) {
+        auto number = [&](const std::string &key) {
+            const size_t at = line.find("\"" + key + "\":");
+            REQUIRE(at != std::string::npos);
+            return std::stod(line.substr(at + key.size() + 3));
+        };
+        const double mean = number("profile/rollout_seconds");
+        const double slowest = number("profile/rollout_seconds_slowest_rank");
+        const double fastest = number("profile/rollout_seconds_fastest_rank");
+        const double slowest_rank = number("profile/rollout_slowest_rank");
+        CHECK(fastest > 0.0);
+        CHECK(fastest <= mean + 2e-6);  // the two extremes are rounded to microseconds
+        CHECK(mean <= slowest + 2e-6);
+        CHECK(slowest_rank == 0.0 || slowest_rank == 1.0);
+    }
+    CHECK_EQ(metric_line_count, 3);
     CHECK(model.find("\"design.shared_network\":\"true\"") != std::string::npos);
 
     RunResult single = run_two_ranks("multi_rank_shared_single_reduce", "", 3,

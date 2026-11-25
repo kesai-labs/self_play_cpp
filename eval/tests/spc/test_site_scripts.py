@@ -26,7 +26,8 @@ REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
 ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # as cluster_env.sh decides it
 REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES "
-    "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME"
+    "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
+    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -50,6 +51,7 @@ SITE_SCRIPTS_WITH_A_RUN = (
     "4_eval_nuplan_nonreactive.sh",
     "5_eval_longest6_v1.sh",
     "6_eval_longest6_v2.sh",
+    "7_eval_alpasim.sh",
 )
 # the name under which each site script's evaluation is reported to wandb (scripts/kesai/report_run_evals.sh)
 REPORT_KINDS = {
@@ -58,6 +60,7 @@ REPORT_KINDS = {
     "4_eval_nuplan_nonreactive.sh": "nuplan_nonreactive",
     "5_eval_longest6_v1.sh": "longest6_v1",
     "6_eval_longest6_v2.sh": "longest6_v2",
+    "7_eval_alpasim.sh": "alpasim",
 }
 
 
@@ -271,11 +274,19 @@ def test_a_job_home_without_a_carla_cache_to_copy_stays_as_it_is(site):
     assert not (Path(reported(result)["HOME"]) / "carlaCache").exists()
 
 
-def test_alpasim_does_not_run(site):
-    result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=make_run(site["inside"]))
-    assert result.returncode == 1 and "not cleared" in result.stderr
-    assert result.stdout == ""
-    assert not (site["root"] / "experiments").exists()  # refused before anything was set up
+def test_alpasim_reads_alpasim_the_scenes_and_the_tools_where_they_are(site):
+    """AlpaSim's checkout and the fuse tools come from the real home, the scenes and images from shared data: the
+    generic job only reads them (alpasim-training is no longer used); enroot containers by default."""
+    settings = reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=make_run(site["inside"]),
+                                        EXTERNAL_HOME=site["outside"], HOME=site["outside"]))
+    assert settings["ALPASIM_ROOT"] == f"{REAL_HOME}/alpasim"
+    assert settings["FUSE_DIR"] == f"{REAL_HOME}/.cache/alpasim-fuse-tools"
+    shared = "/cephfs/data" if ON_KESAI else ""
+    assert settings["BINS"] == f"{shared}/nurec/bins/eval405_130kmh_ndshoulders"
+    assert settings["USDZ_DIR"] == f"{shared}/nurec/usdz"
+    assert settings["SQSH_DIR"] == f"{shared}/nurec/sqsh"
+    assert settings["CONTAINER_RUNTIME"] == "enroot"
+    assert not any(site["outside"].iterdir())
 
 
 def test_nuplan_reads_the_city_bins_from_a_copy_inside_the_project(site):

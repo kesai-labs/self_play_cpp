@@ -1,0 +1,113 @@
+# @package _global_
+
+runtime:
+  simulation_config:
+    cameras:
+    - logical_id: camera_cross_left_120fov
+      height: 360
+      width: 640
+      frame_interval_us: 100000
+      shutter_duration_us: 30000
+    - logical_id: camera_front_wide_120fov
+      height: 360
+      width: 640
+      frame_interval_us: 100000
+      shutter_duration_us: 30000
+    - logical_id: camera_cross_right_120fov
+      height: 360
+      width: 640
+      frame_interval_us: 100000
+      shutter_duration_us: 30000
+  extra_cameras:
+  - logical_id: camera_cross_left_120fov
+    resolution_hw:
+    - 360
+    - 640
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 184.7520861406803
+        - 184.7520861406803
+        principal_point:
+        - 320.0
+        - 180.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+  - logical_id: camera_front_wide_120fov
+    resolution_hw:
+    - 360
+    - 640
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 184.7520861406803
+        - 184.7520861406803
+        principal_point:
+        - 320.0
+        - 180.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+  - logical_id: camera_cross_right_120fov
+    resolution_hw:
+    - 360
+    - 640
+    intrinsics:
+      model: opencv_pinhole
+      opencv_pinhole:
+        focal_length:
+        - 184.7520861406803
+        - 184.7520861406803
+        principal_point:
+        - 320.0
+        - 180.0
+        radial:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+        tangential:
+        - 0.0
+        - 0.0
+        thin_prism:
+        - 0.0
+        - 0.0
+        - 0.0
+        - 0.0
+eval:
+  video:
+    render_video: false
+    camera_ids_to_render:
+    - camera_cross_left_120fov
+    - camera_front_wide_120fov
+    - camera_cross_right_120fov
+    render_driver_bev: true

@@ -10,7 +10,8 @@
 // observation block. `pool` and `peak` pin the workers when SPC_PIN_WORKERS is set (no reserved driver core), and
 // `peak` lets them float in their cache domain when SPC_FLOAT_WORKERS is set as well and transports float32
 // observations (no float16 pass) when SPC_FLOAT32_TRANSPORT is set. SPC_MAP_DIR replaces the config's map
-// directory in every mode, and SPC_REFERENCE_OBSERVATIONS makes the workers of every mode compute observations
+// directory in every mode, SPC_NUM_MAPS=n takes the first n maps of it instead of 128 (with a directory of one map
+// and n = 1: the cost of that map), and SPC_REFERENCE_OBSERVATIONS makes the workers of every mode compute observations
 // with the reference's functions instead of sim/fast_observations.h. SPC_DEDICATED_MAPS=r/R makes the workers of
 // `pool` and `peak` run with dedicated maps as rank r of R would (runtime.dedicated_maps). Needs SPC_RESOURCE_ROOT or
 // runs with the reference maps via SPC_REFERENCE_ROOT.
@@ -41,6 +42,10 @@ SimEnvConfig benchmark_config() {
     SimEnvConfig config{};
     if (const char *map_dir = std::getenv("SPC_MAP_DIR")) {
         std::snprintf(config.map_dir, sizeof config.map_dir, "%s", map_dir);
+    }
+    if (const char *num_maps = std::getenv("SPC_NUM_MAPS")) {
+        config.num_maps = std::atoi(num_maps);
+        config.allow_map_subset = true;
     }
     return config;
 }

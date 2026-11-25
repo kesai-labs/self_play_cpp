@@ -28,7 +28,7 @@ enum class EncoderNormKind { layer_norm, rms_norm };
 enum class Fp8EmulationKind { disabled, forward, all };
 enum class Fp8GradientFormat { e5m2, e4m3 };
 enum class Fp8KernelsKind { emulated, native };
-enum class Fp8ScalingKind { tensor, block };
+enum class Fp8ScalingKind { tensor, block, tensor_sticky };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -198,6 +198,12 @@ struct ExtensionConfig {
     //   block   one power-of-two scale per block of 32 values along the dimension a product sums over (MXFP8), applied
     //           by the FP8 tensor cores. Other numbers than the emulation's: an ablation of its own (PLAN.md,
     //           2026-11-23). Needs fp8_kernels=native and fp8_emulation=all.
+    //   tensor_sticky  tensor, but the three gradients that the native trunk's backward products write as codes keep
+    //           the scale of the pass before while it is at most two binades larger than their largest magnitude asks
+    //           for (policy.hpp, Fp8Options::sticky_gradient_scale). With tensor those products are computed a second
+    //           time whenever that magnitude crosses a power of two, in 22 to 44 % of the passes per tensor (PLAN.md,
+    //           2026-11-24 22:00). Other numbers than the emulation's: the same rounding at a scale up to 4 times
+    //           coarser at the small end. Needs fp8_kernels=native and fp8_emulation=all.
     Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor;
 };
 
@@ -230,6 +236,21 @@ struct RuntimeConfig {
     // With pinned workers: false = one hardware thread per worker, as the reference pins its worker processes;
     // true = a worker may run on any hardware thread of its L3 cache domain.
     bool workers_float_in_cache_domain = false;
+    // Not in the reference. With pinned workers and more workers than hardware threads (128 on a rank's 60): false =
+    // the workers beyond the last whole pass over the hardware threads take the first threads of the reference's
+    // order again, which puts 2.5 workers on each hardware thread of a small piece of a cache domain where the other
+    // pieces have 2.1 (the second of four ranks on a NUMA node of the cluster); true = they go to the cache domains
+    // with the fewest workers per hardware thread. Which worker sits in which domain decides its maps (dedicated_maps
+    // and the reference's shares), so the two settings train on the same maps in another order: other numbers for a
+    // seed. The start-up line "rank r: ... workers / threads per cache domain" shows the plan.
+    bool even_worker_spread = false;
+    // Not in the reference. With pinned workers: false = one thread per simulator worker, as the reference has one
+    // process per worker; true = one executor thread per hardware thread, which runs the queued steps of its cache
+    // domain's workers one after the other, each from start to end (EnvPoolConfig::worker_executors). With more
+    // workers than hardware threads (128 on a rank's 60) the kernel otherwise time-slices two or three workers of
+    // different env batches on a hardware thread, and every batch waits for its slowest worker. The collected data
+    // is the same either way (a seed gives the same model); only the rollout's time differs.
+    bool worker_executors = false;
     // Not in the reference (default on since 2026-11-24: +34 % simulator throughput on the dev PC). Every env worker
     // simulates one map instead of drawing its sub-environments' maps from all maps (or its cache domain's share of
     // them). Each rank takes an equal slice of the maps (rank r of R: the slice r / R in the maps' spread order), and
@@ -244,8 +265,10 @@ struct RuntimeConfig {
     // of their scans (sim/fast_observations.h). Both give the same values bit for bit; true is slower and exists
     // to measure the difference and to rule the fast versions out when chasing a problem.
     bool reference_observations = false;
-    // With several ranks: the all-reduce of the actor's gradients runs while the critic's forward and backward
-    // passes compute, as the reference's DistributedDataParallel overlaps its gradient buckets with backward().
+    // With several ranks: the all-reduce of the gradients that are final early in an optimizer step's last backward
+    // pass runs while the rest of that pass computes, as the reference's DistributedDataParallel overlaps its
+    // gradient buckets with backward(): with two networks the actor's while the critic's passes compute, with a
+    // shared network the trunk's and the heads' (94 % of the parameters) while the encoders' backward pass computes.
     // false: one all-reduce of all gradients before the optimizer step.
     bool overlap_gradient_allreduce = true;
     // The rollout's forward pass computes the first layer of the two float32 heads as three bf16 tensor-core
