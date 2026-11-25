@@ -3,6 +3,7 @@
 #include "comm/comm.hpp"
 #include "io/safetensors.hpp"
 #include "ppo/checkpoint.hpp"
+#include "ppo/policy_config.hpp"
 #include "ppo/trainer.hpp"
 #include "tests/harness/test_harness.hpp"
 #include "tests/wandb/fake_wandb_server.hpp"
@@ -310,9 +311,9 @@ TEST_CASE(every_collection_mode_trains_the_same_model) {
     }
 }
 
-// Not in the reference (runtime.worker_executors): executor threads, one per hardware thread, run the workers' steps
-// instead of one thread per worker. The collected data is the same, so the trained model is the same byte for byte,
-// with the collectors and with the driver.
+// Not in the reference (runtime.worker_executors, on by default): with pinned workers, executor threads, one per
+// hardware thread, run the workers' steps instead of one thread per worker. The collected data is the same, so the
+// trained model is the same byte for byte, with the collectors and with the driver.
 TEST_CASE(worker_executors_train_the_model_of_worker_threads) {
     for (Collection collection : {Collection::collectors, Collection::driver}) {
         std::vector<std::string> models;
@@ -322,7 +323,8 @@ TEST_CASE(worker_executors_train_the_model_of_worker_threads) {
             REQUIRE(config_apply_override(config, "vec.batch_size=2").has_value());
             REQUIRE(config_apply_override(config, "runtime.pin_workers=true").has_value());
             config.runtime.collection = collection;
-            config.runtime.worker_executors = executors;
+            if (!executors) REQUIRE(config_apply_override(config, "runtime.worker_executors=false").has_value());
+            CHECK_EQ(config.runtime.worker_executors, executors);  // executors are the default
             REQUIRE(config_validate(config).has_value());
             run(config, 3);
             models.push_back(read_file(config.train.data_dir + "/final_model.safetensors"));
@@ -663,18 +665,61 @@ TEST_CASE(the_fp8_emulation_trains_reproducibly_in_every_mode_and_keeps_the_mode
         run(fastest_design(dir, "disabled", "e4m3"), 3);
         CHECK(read_file(dir + "/final_model.safetensors") == models[0]);
     }
-    // native FP8 (extensions.fp8_kernels=native): the emulation's numbers on the FP8 tensor cores. At these sizes
-    // every native product gives the emulation's bits (tests/policy/test_fp8_emulation.cpp), so the run trains the
-    // emulated run's model bit for bit: "forward" with the encoders' forward product native, "all" with the trunk too.
+    // The scales (extensions.fp8_scaling). All runs above had the default, tensor_sticky, which is tensor wherever no
+    // native trunk runs: the emulation with tensor trains the same model.
+    {
+        const std::string dir = fresh_dir("trainer_fp8emu_all_e5m2_tensor");
+        TrainerConfig tensor = fastest_design(dir, "all");
+        CHECK(tensor.extensions.fp8_scaling == Fp8ScalingKind::tensor_sticky);
+        REQUIRE(config_apply_override(tensor, "extensions.fp8_scaling=tensor").has_value());
+        REQUIRE(config_validate(tensor).has_value());
+        run(tensor, 3);
+        CHECK(read_file(dir + "/final_model.safetensors") == models[2]);
+    }
+    // native FP8 (extensions.fp8_kernels=native) on the FP8 tensor cores. With fp8_scaling=tensor it computes the
+    // emulation's numbers: at these sizes every native product gives the emulation's bits
+    // (tests/policy/test_fp8_emulation.cpp), so the run trains the emulated run's model bit for bit, "forward" with
+    // the encoders' forward product native, "all" with the trunk too. The default scaling changes the native trunk's
+    // gradient products only (their scales may stay, tests/gpu/test_fp8_native.cpp): "forward" has none and still
+    // trains the emulated run's model; "all" trains reproducibly, and its model is the emulated run's only as long
+    // as no gradient value lay at the small end of its scale, which this test does not ask for.
     for (const char *emulation : {"forward", "all"}) {
-        const std::string native_dir = fresh_dir(std::format("trainer_fp8emu_native_{}", emulation).c_str());
-        TrainerConfig native = fastest_design(native_dir, emulation);
-        REQUIRE(config_apply_override(native, "extensions.fp8_kernels=native").has_value());
-        REQUIRE(config_validate(native).has_value());
-        run(native, 3);
-        const std::string &emulated_model = std::string_view(emulation) == "forward" ? models[1] : models[2];
-        CHECK(read_file(native_dir + "/final_model.safetensors") == emulated_model);
-        CHECK(read_file(native_dir + "/config_full.yaml").find("  fp8_kernels: native\n") != std::string::npos);
+        const bool native_trunk = std::string_view(emulation) == "all";
+        const std::string &emulated_model = native_trunk ? models[2] : models[1];
+        for (const char *scaling : {"tensor", "tensor_sticky"}) {
+            const std::string native_dir = fresh_dir(std::format("trainer_fp8emu_native_{}_{}", emulation, scaling).c_str());
+            auto native_config = [&](const std::string &dir) {
+                TrainerConfig native = fastest_design(dir, emulation);
+                REQUIRE(config_apply_override(native, "extensions.fp8_kernels=native").has_value());
+                // tensor_sticky is the default: only tensor is set
+                if (std::string_view(scaling) == "tensor") {
+                    REQUIRE(config_apply_override(native, "extensions.fp8_scaling=tensor").has_value());
+                }
+                REQUIRE(config_validate(native).has_value());
+                return native;
+            };
+            const TrainerConfig native = native_config(native_dir);
+            const bool sticky = std::string_view(scaling) == "tensor_sticky";
+            CHECK_EQ(trainer_fp8_options(native).sticky_gradient_scale, sticky && native_trunk);
+            run(native, 3);
+            const std::string native_model = read_file(native_dir + "/final_model.safetensors");
+            CHECK(native_model.size() > 100000);
+            CHECK(read_file(native_dir + "/config_full.yaml")
+                      .find(std::format("  fp8_kernels: native\n  fp8_scaling: {}\n", scaling))
+                  != std::string::npos);
+            if (!(sticky && native_trunk)) {
+                CHECK(native_model == emulated_model);
+                continue;
+            }
+            const std::string second_dir = fresh_dir("trainer_fp8emu_native_all_tensor_sticky_second");
+            run(native_config(second_dir), 3);
+            CHECK(read_file(second_dir + "/final_model.safetensors") == native_model);
+            const std::string metrics = read_file(native_dir + "/metrics.jsonl");
+            CHECK_EQ(line_count(metrics), 3);
+            for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
+                CHECK(metrics.find(not_a_number) == std::string::npos);
+            }
+        }
     }
     // The model file holds the float32 master weights and the design, nothing of the emulation: the tensors of the
     // run without it, and it starts a run without the emulation.
@@ -695,6 +740,92 @@ TEST_CASE(the_fp8_emulation_trains_reproducibly_in_every_mode_and_keeps_the_mode
     REQUIRE(state.has_value());
     CHECK_EQ(metadata_value(*state, "epoch"), "4");
 }
+
+// extensions.* as the policy's FP8 options (ppo/policy_config.hpp). extensions.fp8_scaling=tensor_sticky, the default,
+// lets gradient scales stay only where the products it is about exist, with a native trunk (fp8_kernels=native and
+// fp8_emulation=all); with every other setting the options are those of tensor.
+TEST_CASE(the_default_fp8_scaling_lets_gradient_scales_stay_with_a_native_trunk_only) {
+    struct Setting {
+        const char *emulation, *kernels, *scaling;  // scaling nullptr: the default
+        bool sticky, block;
+    };
+    for (const Setting &setting :
+         {Setting{"disabled", "emulated", nullptr, false, false}, Setting{"forward", "emulated", nullptr, false, false},
+          Setting{"all", "emulated", nullptr, false, false}, Setting{"forward", "native", nullptr, false, false},
+          Setting{"all", "native", nullptr, true, false}, Setting{"all", "native", "tensor_sticky", true, false},
+          Setting{"all", "native", "tensor", false, false}, Setting{"all", "emulated", "tensor", false, false},
+          Setting{"all", "native", "block", false, true}}) {
+        TrainerConfig config;
+        REQUIRE(config_apply_override(config, std::format("extensions.fp8_emulation={}", setting.emulation)).has_value());
+        REQUIRE(config_apply_override(config, std::format("extensions.fp8_kernels={}", setting.kernels)).has_value());
+        if (setting.scaling != nullptr) {
+            REQUIRE(config_apply_override(config, std::format("extensions.fp8_scaling={}", setting.scaling)).has_value());
+        }
+        const Fp8Options options = trainer_fp8_options(config);
+        test::note(std::format("fp8_emulation={} fp8_kernels={} fp8_scaling={}", setting.emulation, setting.kernels,
+                               setting.scaling != nullptr ? setting.scaling : "(default)"));
+        CHECK_EQ(options.sticky_gradient_scale, setting.sticky);
+        CHECK_EQ(options.block_scaling, setting.block);
+        CHECK_EQ(options.native, std::string_view(setting.kernels) == "native");
+        CHECK_EQ(fp8_emulation_name(options.emulation), std::string_view(setting.emulation));
+    }
+}
+
+#ifdef SPC_TRAIN_BINARY
+// What a run says about the two settings that are on by default (the lines an agent reads in a job's log to know
+// what ran): with pinned workers the rank's plan line names the executors and the run ends with their help count,
+// without pinned workers the rank says that every worker has its own thread; a native FP8 run names its scales.
+TEST_CASE(a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_uses) {
+    const char *executor_text = "; an executor thread per hardware thread runs the workers' steps";
+    const char *help_text = " % of the worker steps ran on an executor of another cache domain";
+    const char *unpinned_text = "rank 0: the env workers are not pinned, so each of the 2 runs on a thread of its own";
+    auto finished = [](const BinaryRun &binary_run) {
+        if (binary_run.exit_code != 0) test::note(binary_run.output);
+        return binary_run.exit_code == 0;
+    };
+    auto has = [](const BinaryRun &binary_run, std::string_view text) {
+        return binary_run.output.find(text) != std::string::npos;
+    };
+    // the tiny configuration does not pin its workers
+    const BinaryRun unpinned = run_trainer_binary(fresh_dir("trainer_says_unpinned"), "");
+    REQUIRE(finished(unpinned));
+    CHECK(has(unpinned, unpinned_text));
+    CHECK(!has(unpinned, executor_text));
+    CHECK(!has(unpinned, help_text));
+    const BinaryRun unpinned_threads = run_trainer_binary(fresh_dir("trainer_says_unpinned_threads"),
+                                                          "runtime.worker_executors=false");
+    REQUIRE(finished(unpinned_threads));
+    CHECK(!has(unpinned_threads, unpinned_text));  // nothing was asked for that the rank does not do
+    const BinaryRun pinned = run_trainer_binary(fresh_dir("trainer_says_executors"), "runtime.pin_workers=true");
+    REQUIRE(finished(pinned));
+    CHECK(has(pinned, "rank 0: 2 workers on "));
+    CHECK(has(pinned, executor_text));
+    CHECK(has(pinned, help_text));
+    CHECK(!has(pinned, unpinned_text));
+    const BinaryRun pinned_threads = run_trainer_binary(fresh_dir("trainer_says_threads"),
+                                                        "runtime.pin_workers=true runtime.worker_executors=false");
+    REQUIRE(finished(pinned_threads));
+    CHECK(has(pinned_threads, "rank 0: 2 workers on "));
+    CHECK(!has(pinned_threads, executor_text));
+    CHECK(!has(pinned_threads, help_text));
+
+    const std::string fp8_design = "policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false "
+                                   "train.tf32=true extensions.shared_network=true extensions.fp8_emulation=all";
+    const char *sticky_text = "FP8 scales: one per tensor; the trunk's gradient scales stay while they are at most two "
+                              "binades larger than needed (other numbers than the emulation's)\n";
+    const char *tensor_text = "FP8 scales: one per tensor\n";
+    const BinaryRun native = run_trainer_binary(fresh_dir("trainer_says_sticky"), fp8_design + " extensions.fp8_kernels=native");
+    REQUIRE(finished(native));
+    CHECK(has(native, sticky_text));
+    const BinaryRun native_tensor = run_trainer_binary(
+        fresh_dir("trainer_says_tensor"), fp8_design + " extensions.fp8_kernels=native extensions.fp8_scaling=tensor");
+    REQUIRE(finished(native_tensor));
+    CHECK(has(native_tensor, tensor_text));
+    const BinaryRun emulated = run_trainer_binary(fresh_dir("trainer_says_emulated_scales"), fp8_design);
+    REQUIRE(finished(emulated));
+    CHECK(has(emulated, tensor_text));  // the default is tensor where no native trunk runs
+}
+#endif
 
 TEST_CASE(a_model_file_starts_a_new_run_from_its_weights) {
     std::string source_dir = fresh_dir("trainer_source");

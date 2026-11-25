@@ -147,7 +147,8 @@ struct Fp8Options {
     // spc_fp8_linear_backward_input_masked_codes_slack): the trunk's inner gradients and the gradient of its output
     // keep the scale of the pass before while it is at most two binades larger than their largest magnitude asks
     // for, instead of computing their product again whenever that magnitude crosses a power of two. Per-tensor
-    // scales otherwise. Other numbers than the emulation's. Needs native with Fp8Emulation::all.
+    // scales otherwise. Other numbers than the emulation's. Read by the native trunk's backward pass only (native
+    // with Fp8Emulation::all); the trainer sets it there by default (ppo/policy_config.hpp, trainer_fp8_options).
     bool sticky_gradient_scale = false;
 };
 // scale_slack of the gradient products with sticky_gradient_scale: a kept scale is 0 to 2 binades above the tensor's,

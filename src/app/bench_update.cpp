@@ -1,8 +1,9 @@
 // spc_bench: times the GPU side of the trainer on synthetic data, stage by stage.
 //
 //   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8]
-//     fp8: disabled (the default), emulated (extensions.fp8_emulation=all) or native (and fp8_kernels=native);
-//     the FP8 modes need a design with the ReLU trunk and bf16 heads
+//     fp8: disabled (the default), emulated (extensions.fp8_emulation=all), native (and fp8_kernels=native, with
+//     the trainer's default scales, fp8_scaling=tensor_sticky) or native_tensor (native with fp8_scaling=tensor:
+//     the emulation's numbers); the FP8 modes need a design with the ReLU trunk and bf16 heads
 //   spc_bench peak [seconds]       the tensor-core peak measurements repeated back to back (see run_peak)
 //   spc_bench fp8 [rows] [repeats] the trunk's weight gradients: bf16, native FP8, cuBLASLt FP8 (bench_fp8.cpp)
 //
@@ -19,6 +20,7 @@
 #include "base/float_formats.hpp"
 #include "gpu/tensor_core_peak.hpp"
 #include "policy/policy_init.hpp"
+#include "ppo/policy_config.hpp"
 #include "ppo/ppo_update.hpp"
 
 #include <algorithm>
@@ -137,16 +139,21 @@ int main(int argc, char **argv) {
                      design_name);
         return 2;
     }
-    // FP8: disabled, emulated (extensions.fp8_emulation=all) or native (and extensions.fp8_kernels=native)
+    // FP8: disabled, emulated (extensions.fp8_emulation=all), native (and extensions.fp8_kernels=native) or
+    // native_tensor (native with extensions.fp8_scaling=tensor). The options are the trainer's for these settings
+    // (trainer_fp8_options), so every setting that is not named has the trainer's default and the benchmark times
+    // what a training runs: native lets the trunk's gradient scales stay, as fp8_scaling=tensor_sticky does.
     const std::string_view fp8_name = argc > 6 ? argv[6] : "disabled";
-    Fp8Options fp8;
-    if (fp8_name == "emulated" || fp8_name == "native") {
-        fp8.emulation = Fp8Emulation::all;
-        fp8.native = fp8_name == "native";
+    TrainerConfig fp8_config;
+    if (fp8_name == "emulated" || fp8_name == "native" || fp8_name == "native_tensor") {
+        fp8_config.extensions.fp8_emulation = Fp8EmulationKind::all;
+        if (fp8_name != "emulated") fp8_config.extensions.fp8_kernels = Fp8KernelsKind::native;
+        if (fp8_name == "native_tensor") fp8_config.extensions.fp8_scaling = Fp8ScalingKind::tensor;
     } else if (fp8_name != "disabled") {
-        std::println(stderr, "unknown FP8 mode '{}': disabled, emulated or native", fp8_name);
+        std::println(stderr, "unknown FP8 mode '{}': disabled, emulated, native or native_tensor", fp8_name);
         return 2;
     }
+    const Fp8Options fp8 = trainer_fp8_options(fp8_config);
     const int64_t transition_count = std::max<int64_t>(minibatch_rows * 2, inference_rows);
 
     gpu::Device device;

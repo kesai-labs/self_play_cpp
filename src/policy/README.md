@@ -67,7 +67,9 @@ kernel is written.
 
 ### Native FP8
 `extensions.fp8_kernels: native` (`Fp8Options::native`; PLAN.md from 2026-11-23 19:25) computes the same numbers on
-the FP8 tensor cores (`gpu/gpu_api.h`, "Native FP8"): the operands are stored as e4m3/e5m2 codes with the tensor's
+the FP8 tensor cores (`gpu/gpu_api.h`, "Native FP8"; "the same numbers" holds with `extensions.fp8_scaling: tensor`,
+the trainer's default `tensor_sticky` changes the trunk's gradient scales, see "Gradient scales that may stay"
+below): the operands are stored as e4m3/e5m2 codes with the tensor's
 shift, the products are `mma.m16n8k32` with float32 sums, and the two scales (powers of two) multiply the sums
 before the epilogue. Which products are native:
 
@@ -105,7 +107,7 @@ before the epilogue. Which products are native:
   observation layout). Not the ego and context encoders: their weight gradient is a cuBLAS product of bf16 values.
   The workspace's format follows the FP8 options it is made with; `backbone_forward_train` checks that the policy's
   are the same.
-- The numbers are the emulation's: the encoder products and the trunk's forward and input-gradient products give the
+- With `fp8_scaling: tensor` the numbers are the emulation's: the encoder products and the trunk's forward and input-gradient products give the
   emulated bits (`tests/gpu/test_fp8.cpp`, `tests/gpu/test_fp8_native.cpp`); the weight gradient adds its float32 sums
   in another order (row parts added in order, reproducible), at the trainer's sizes 98 % of its values bit-identical
   to cuBLASLt's and the rest one bf16 step apart. The second encoder backward kernel (the production encoders: width
@@ -114,14 +116,18 @@ before the epilogue. Which products are native:
   golden files every output is bit-identical to the emulation and at least 97 % of the gradients
   (`tests/policy/test_fp8_emulation.cpp`); a three-epoch training with 64-wide encoders, which only the first kernels
   serve, trains the emulated run's model bit for bit (`tests/ppo/test_trainer.cpp`).
-- **Gradient scales that may stay** (`extensions.fp8_scaling: tensor_sticky`, `Fp8Options::sticky_gradient_scale`,
-  off by default; PLAN.md, 2026-11-24 23:12). A gradient's largest magnitude moves between minibatches, so the scale
+- **Gradient scales that may stay** (`extensions.fp8_scaling: tensor_sticky`, `Fp8Options::sticky_gradient_scale`;
+  PLAN.md, 2026-11-24 23:12). The trainer's default since 2026-11-25 (user decision), in effect where these products
+  exist, with a native trunk (`trainer_fp8_options`); with emulated kernels the default is `tensor`, and
+  `fp8_scaling: tensor` gives a native trunk the emulation's numbers. A gradient's largest magnitude moves between
+  minibatches, so the scale
   its codes were written at (the pass before's) is wrong in 22 to 44 % of the passes per tensor in a training, and
   each miss computes the product a second time. With this option the three gradients that the backward products
   write as codes (the two inner trunk gradients, the gradient of the trunk's output) keep a predicted scale that is
   0 to `FP8_STICKY_GRADIENT_SLACK` = 2 binades larger than the tensor's own, and a new scale is the tensor's plus one
   binade (`gpu_api.h`, `spc_fp8_linear_backward_input_masked_codes_slack`). The update is 3.8 % faster per minibatch
-  on an RTX PRO 6000 (job 7806). Other numbers than the emulation's: values more than 2^27 times smaller than an e5m2
+  on an RTX PRO 6000 (job 7806), and 3.8 to 4.2 % per optimizer step with 2 and with 4 ranks on run 7630's final
+  model (PLAN.md, 2026-11-25 04:04). Other numbers than the emulation's: values more than 2^27 times smaller than an e5m2
   gradient's largest are rounded on a grid up to 4 times coarser, all others are the same. The forward inputs keep
   the exact rule (they miss in 1 to 4 % of the passes).
 - The kernels take widths that are multiples of 64 (the trunk's 1152 and 1024, the tests' 384 and 64).

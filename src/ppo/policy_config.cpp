@@ -45,6 +45,10 @@ PolicyShape trainer_policy_shape(const TrainerConfig &config, const ObservationL
 
 Fp8Options trainer_fp8_options(const TrainerConfig &config) {
     const ExtensionConfig &extensions = config.extensions;
+    // The gradient products whose scale may stay exist with a native trunk only (policy.hpp, fp8_native_trunk), so
+    // only there is extensions.fp8_scaling=tensor_sticky, the default, something else than tensor.
+    const bool native_trunk = extensions.fp8_kernels == Fp8KernelsKind::native &&
+                              extensions.fp8_emulation == Fp8EmulationKind::all;
     return Fp8Options{
         .emulation = extensions.fp8_emulation == Fp8EmulationKind::all       ? Fp8Emulation::all
                      : extensions.fp8_emulation == Fp8EmulationKind::forward ? Fp8Emulation::forward
@@ -52,7 +56,7 @@ Fp8Options trainer_fp8_options(const TrainerConfig &config) {
         .gradient_format = extensions.fp8_gradient_format == Fp8GradientFormat::e4m3 ? SPC_FP8_E4M3 : SPC_FP8_E5M2,
         .native = extensions.fp8_kernels == Fp8KernelsKind::native,
         .block_scaling = extensions.fp8_scaling == Fp8ScalingKind::block,
-        .sticky_gradient_scale = extensions.fp8_scaling == Fp8ScalingKind::tensor_sticky,
+        .sticky_gradient_scale = extensions.fp8_scaling == Fp8ScalingKind::tensor_sticky && native_trunk,
     };
 }
 

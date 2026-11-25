@@ -594,10 +594,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     comm_attach_device(comm, trainer.device);
     bool cpus_bound = bind_process_to_gpu_numa_node(device_index, std::min(comm.local_size, visible_device_count));
     bool pin_workers = config.runtime.pin_workers.is_auto ? cpus_bound : config.runtime.pin_workers.value;
-    if (config.runtime.worker_executors && !pin_workers) {
-        fail(trainer, "runtime.worker_executors needs pinned workers, and runtime.pin_workers=auto pins only when the "
-                      "rank's CPUs were bound to its GPU's NUMA node: set runtime.pin_workers=true");
-    }
+    // An executor belongs to one hardware thread: a rank whose workers are not pinned keeps one thread per worker,
+    // whatever runtime.worker_executors says (its line below says so).
+    const bool worker_executors = config.runtime.worker_executors && pin_workers;
     trainer.sizes.workers_per_batch = choose_workers_per_batch(config, pin_workers);
 
     int64_t train_seed = train.seed ? *train.seed
@@ -617,7 +616,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     pool_config.reserve_driver_core = config.runtime.reserve_driver_core;
     pool_config.workers_float_in_cache_domain = config.runtime.workers_float_in_cache_domain;
     pool_config.even_worker_spread = config.runtime.even_worker_spread;
-    pool_config.worker_executors = config.runtime.worker_executors;
+    pool_config.worker_executors = worker_executors;
     pool_config.reference_observations = config.runtime.reference_observations;
     pool_config.dedicated_maps = config.runtime.dedicated_maps;
     pool_config.map_shard_index = comm.rank;
@@ -650,7 +649,11 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     // Every rank's own line: the ranks' CPU slices differ in shape, and the plan follows the shape.
     if (const std::string plan_text = env_pool_worker_plan_text(trainer.pool); !plan_text.empty()) {
         std::println("rank {}: {}{}", comm.rank, plan_text,
-                     config.runtime.worker_executors ? "; an executor thread per hardware thread runs the workers' steps" : "");
+                     worker_executors ? "; an executor thread per hardware thread runs the workers' steps" : "");
+    } else if (config.runtime.worker_executors) {
+        std::println("rank {}: the env workers are not pinned, so each of the {} runs on a thread of its own "
+                     "(runtime.worker_executors needs pinned workers, runtime.pin_workers)",
+                     comm.rank, trainer.sizes.worker_count);
     }
 
     // ---- policy and buffers
@@ -930,7 +933,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         std::println("rank {}: a rollout took {:.4f} s on average ({} rollouts, the first one not counted)", comm.rank,
                      trainer.later_rollout_seconds / (double) trainer.later_rollout_count, trainer.later_rollout_count);
     }
-    if (config.runtime.worker_executors && trainer.first_rollout_done) {
+    if (worker_executors && trainer.first_rollout_done) {
         // how often an executor without work of its own cache domain ran another domain's step (env_pool.hpp)
         const double worker_steps = (double) (trainer.later_rollout_count + 1) * (double) trainer.sizes.horizon *
                                     (double) trainer.sizes.worker_count;

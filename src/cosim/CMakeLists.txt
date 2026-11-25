@@ -37,6 +37,9 @@ spc_add_library(spc_cosim
 set(SPC_GRPC_ROOT "${PROJECT_SOURCE_DIR}/toolchain/grpc-1.84.4" CACHE PATH "gRPC install prefix (spc_alpasim)")
 if(EXISTS "${SPC_GRPC_ROOT}/lib/cmake/grpc/gRPCConfig.cmake")
     list(PREPEND CMAKE_PREFIX_PATH "${SPC_GRPC_ROOT}")
+    # protobuf first: gRPC was built with its own copy of it, so gRPC's package refers to protobuf's targets without
+    # finding the package itself ("imported targets are referenced, but are missing: protobuf::libprotobuf")
+    find_package(protobuf CONFIG REQUIRED)
     find_package(gRPC CONFIG REQUIRED)
     set(alpasim_proto_root "${PROJECT_SOURCE_DIR}/third_party/alpasim_grpc")
     set(alpasim_generated "${CMAKE_CURRENT_BINARY_DIR}/alpasim_grpc_generated")

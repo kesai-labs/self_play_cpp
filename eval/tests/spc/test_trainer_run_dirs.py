@@ -220,8 +220,8 @@ def test_the_trainers_own_config_files_read_as_the_reference_reads_its_own(desig
     full_config = yaml.safe_load((GOLDEN_CONFIG_ROOT / design / "config_full.yaml").read_text())
     assert set(full_config) - set(config) == {"extensions", "runtime"}
     # the trainer writes every extension: the model's, each a policy setting of the same name and value, and those
-    # that say how it computed, which no golden design changes (PyYAML must read "disabled" as that word: "off"
-    # would be a boolean)
+    # that say how it computed, which no golden design changes: the trainer's defaults (PyYAML must read "disabled"
+    # as that word: "off" would be a boolean; fp8_scaling's default is tensor_sticky since 2026-11-25)
     extensions = full_config["extensions"]
     assert set(extensions) == set(arch.TRAINER_POLICY_EXTENSIONS) | set(arch.TRAINER_NUMERICS_EXTENSIONS)
     assert {name: extensions[name] for name in arch.TRAINER_POLICY_EXTENSIONS} == {
@@ -231,7 +231,7 @@ def test_the_trainers_own_config_files_read_as_the_reference_reads_its_own(desig
         "fp8_emulation": "disabled",
         "fp8_gradient_format": "e5m2",
         "fp8_kernels": "emulated",
-        "fp8_scaling": "tensor",
+        "fp8_scaling": "tensor_sticky",
     }
     assert config["policy"]["shared_network"] is policy_settings["shared_network"]
     merged = copy.deepcopy(reference_config)

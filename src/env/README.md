@@ -103,7 +103,8 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
   2+8+8+8+4, 4+8+8+8+2 and 6+8+8+8 cores, and the second rank's 2-core piece carries 10 workers on 4 hardware
   threads (2.5 per thread; the other pieces 2.1). `WorkerSpread::even` gives each of the rest to the domain that
   then has the fewest workers per thread (8 workers on that piece, at most 2.19 per thread anywhere). Off by
-  default: a worker's domain decides its maps, so the setting changes a seed's numbers. `describe_worker_plan` is
+  default: a worker's domain decides its maps, so the setting changes a seed's numbers, and with executors (below,
+  the trainer's default) it gains nothing. `describe_worker_plan` is
   the line every rank prints at start ("workers / threads per cache domain"). Measured on the cluster (job 9569,
   the four slices of one socket with run 7630's final model, PLAN.md 2026-11-25 04:20): with the reference's spread
   the ranks take 1.48, 1.58, 1.52 and 1.48 s per rollout, in the order of their fullest piece (2.17, 2.50, 2.25,
@@ -138,9 +139,11 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
   ceiling against 80.6 %). Measured on the cluster (4 ranks on one socket with run 7630's final model, the default
   plan; jobs 10731 and 10752, PLAN.md 2026-11-25): 21.5 M SPS against 20.2 M with worker threads (+6 %), the
   slowest rank's rollout 1.39 s against 1.59 s, 93 % of the simulator's ceiling against 86 %, the same model. With
-  executors `even_worker_spread` adds nothing (21.5 M with either plan). Needs `pin_workers`; a worker's maps and
-  cache domain are those of the plan above. Off by default: new code in the collection path, for the user to switch
-  on (PLAN.md section 12, item 20).
+  executors `even_worker_spread` adds nothing (21.5 M with either plan). Needs `pin_workers` (the pool refuses
+  executors without it); a worker's maps and cache domain are those of the plan above. The pool's own default is
+  off. The trainer's `runtime.worker_executors` is on by default (user decision of 2026-11-25): it asks the pool
+  for executors when its workers are pinned, and a rank whose workers are not pinned keeps one thread per worker
+  and says so in its log (`src/ppo/README.md`).
 - **One batch ahead (not in the reference):** a second batch may be received while the first still waits for its
   actions; `send` then serves the batch received first. `env_pool_next_batch_ready` says whether a recv would
   return at once. The trainer uses it to copy the next batch's observations to the GPU during the current batch's

@@ -66,7 +66,7 @@ readonly NINJA_DIR="$TOOLCHAIN_DIR/ninja-$NINJA_VERSION"
 # gRPC 1.84.4 for C++ (AlpaSim's driver and runtime services, src/cosim/README.md): the release tag's commit, cloned
 # with its pinned submodules (protobuf, abseil, BoringSSL, c-ares, re2, zlib); git checks every object against the
 # commit hash. Built with GCC 16 as static libraries, so programs that link it need no gRPC on the machine they run on.
-# AlpaSim's own Python side runs grpcio 1.84.x. About 15 minutes and up to ~2 GB per compile job.
+# AlpaSim's own Python side runs grpcio 1.84.x. 6 minutes on the dev PC with 12 jobs, each up to ~2 GB.
 readonly GRPC_VERSION="1.84.4"
 readonly GRPC_URL="https://github.com/grpc/grpc"
 readonly GRPC_COMMIT="b384384b8153f21c299fca557be8e59b69bd70d1"

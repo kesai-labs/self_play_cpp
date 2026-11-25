@@ -12,7 +12,7 @@ names, order or defaults differ from `opengigaflow/config/opengigaflow.yaml`. Pa
 into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
 what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
-`extensions.fp8_gradient_format` and `extensions.fp8_kernels`).
+`extensions.fp8_gradient_format`, `extensions.fp8_kernels` and `extensions.fp8_scaling`).
 Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
 `config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
 
@@ -31,8 +31,13 @@ there before a run of it can be evaluated.
 (`e5m2`, `e4m3`) is read with `all`. They change no tensor and no file format, and the evaluation's copy knows them
 and does not apply them. The value for no emulation is `disabled`, not `off` or `none`: PyYAML reads `off` as a
 boolean, and this module's own reader takes `none` for null. `extensions.fp8_kernels` (`emulated`, `native`) says
-whether the products that have an FP8 kernel run on the FP8 tensor cores with the same numbers (`src/policy/README.md`,
-"Native FP8"); `native` needs `fp8_emulation` `forward` or `all`. The evaluation's copy knows it too.
+whether the products that have an FP8 kernel run on the FP8 tensor cores (`src/policy/README.md`,
+"Native FP8"); `native` needs `fp8_emulation` `forward` or `all`. `extensions.fp8_scaling` (`tensor_sticky`,
+`tensor`, `block`) picks the scales of the FP8 operands. `tensor_sticky` is the default (user decision of
+2026-11-25) and valid with every setting, like `tensor`: it differs from `tensor` only where a native trunk runs
+(`fp8_kernels=native` with `fp8_emulation=all`), whose gradient scales may then stay, and only with `tensor` do
+native kernels give the emulation's numbers bit for bit. `block` needs `fp8_kernels=native` with
+`fp8_emulation=all`. The evaluation's copy knows both keys too.
 
 **The written files are read by other code.** `config.yaml` is loaded by the reference's Python tooling with
 PyYAML, which follows YAML 1.1: a float needs a point in its mantissa (`1.0e-08`; `1e-08` is a string there, and the

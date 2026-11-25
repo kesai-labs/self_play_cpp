@@ -81,9 +81,13 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   threads; workers / threads per cache domain: ..." (the pinning plan, `describe_worker_plan`), and at the end
   "rank r: a rollout took ... s on average" (all rollouts of the process but the first). The lines of ranks other
   than 0 reach the log when the job ends. `runtime.even_worker_spread` changes the plan (`src/env/README.md`).
-  With `runtime.worker_executors` (one thread per hardware thread runs the workers' steps, `src/env/README.md`
-  "Executors") a third line follows at the end: "rank r: x % of the worker steps ran on an executor of another
-  cache domain".
+  With `runtime.worker_executors` (on by default; one thread per hardware thread runs the workers' steps,
+  `src/env/README.md` "Executors") the plan line ends with "; an executor thread per hardware thread runs the
+  workers' steps" and a third line follows at the end: "rank r: x % of the worker steps ran on an executor of
+  another cache domain". Executors need pinned workers. A rank whose workers are not pinned (`runtime.pin_workers`
+  false, or auto on a machine without a NUMA node for its GPU, as the dev PC) has no plan line and no executors,
+  whatever the setting says, and prints "rank r: the env workers are not pinned, so each of the N runs on a thread
+  of its own" instead (`a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_uses`).
 - Comparing a run with a reference run: `tools/compare_with_reference_run.py --ours <run dir> --reference <run
   dirs>` prints the metrics at equal agent steps and splits each run's epoch time into a fixed part (collection)
   and a part per minibatch step (update); it needs only Python's standard library.

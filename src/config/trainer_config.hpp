@@ -191,20 +191,26 @@ struct ExtensionConfig {
     //   native    the same numbers from 8-bit operands on the FP8 tensor cores, where a native kernel exists (so
     //             far the encoders' second-layer product in the forward pass, and with fp8_emulation=all the
     //             trunk's three products); the rest stays emulated. Needs fp8_emulation forward or all. MFU counts
-    //             the native products against the FP8 peak.
+    //             the native products against the FP8 peak. "The same numbers" holds with fp8_scaling=tensor: the
+    //             default scaling, tensor_sticky, lets the native trunk's gradient scales stay (below).
     Fp8KernelsKind fp8_kernels = Fp8KernelsKind::emulated;
     // The scales of the FP8 operands (gpu/gpu_api.h, "Per-block scaling"):
     //   tensor  one power-of-two scale per tensor: the emulation's rule (and, with native kernels, its numbers)
     //   block   one power-of-two scale per block of 32 values along the dimension a product sums over (MXFP8), applied
     //           by the FP8 tensor cores. Other numbers than the emulation's: an ablation of its own (PLAN.md,
     //           2026-11-23). Needs fp8_kernels=native and fp8_emulation=all.
-    //   tensor_sticky  tensor, but the three gradients that the native trunk's backward products write as codes keep
-    //           the scale of the pass before while it is at most two binades larger than their largest magnitude asks
-    //           for (policy.hpp, Fp8Options::sticky_gradient_scale). With tensor those products are computed a second
-    //           time whenever that magnitude crosses a power of two, in 22 to 44 % of the passes per tensor (PLAN.md,
-    //           2026-11-24 22:00). Other numbers than the emulation's: the same rounding at a scale up to 4 times
-    //           coarser at the small end. Needs fp8_kernels=native and fp8_emulation=all.
-    Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor;
+    //   tensor_sticky  the default (user decision of 2026-11-25: 3.8 to 4.2 % less time per optimizer step of a full
+    //           run's ranks, PLAN.md, 2026-11-25 04:04). tensor, but the three gradients that the native trunk's
+    //           backward products write as codes keep the scale of the pass before while it is at most two binades
+    //           larger than their largest magnitude asks for (policy.hpp, Fp8Options::sticky_gradient_scale). With
+    //           tensor those products are computed a second time whenever that magnitude crosses a power of two, in
+    //           22 to 44 % of the passes per tensor (PLAN.md, 2026-11-24 22:00). Other numbers than the emulation's:
+    //           the same rounding at a scale up to 4 times coarser at the small end. It applies where those products
+    //           exist, that is with fp8_kernels=native and fp8_emulation=all (ppo/policy_config.hpp,
+    //           trainer_fp8_options); everywhere else it is tensor: the emulation has no such rule, and without FP8
+    //           there are no scales. So native kernels give the emulation's numbers bit for bit with
+    //           fp8_scaling=tensor only.
+    Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor_sticky;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the
@@ -242,15 +248,20 @@ struct RuntimeConfig {
     // pieces have 2.1 (the second of four ranks on a NUMA node of the cluster); true = they go to the cache domains
     // with the fewest workers per hardware thread. Which worker sits in which domain decides its maps (dedicated_maps
     // and the reference's shares), so the two settings train on the same maps in another order: other numbers for a
-    // seed. The start-up line "rank r: ... workers / threads per cache domain" shows the plan.
+    // seed. The start-up line "rank r: ... workers / threads per cache domain" shows the plan. Stays off (user
+    // decision of 2026-11-25): with worker_executors the executors of the emptier pieces help the fullest one, and
+    // the ranks' rollouts take the same time with either plan (PLAN.md, 2026-11-25 06:50).
     bool even_worker_spread = false;
-    // Not in the reference. With pinned workers: false = one thread per simulator worker, as the reference has one
-    // process per worker; true = one executor thread per hardware thread, which runs the queued steps of its cache
-    // domain's workers one after the other, each from start to end (EnvPoolConfig::worker_executors). With more
-    // workers than hardware threads (128 on a rank's 60) the kernel otherwise time-slices two or three workers of
-    // different env batches on a hardware thread, and every batch waits for its slowest worker. The collected data
-    // is the same either way (a seed gives the same model); only the rollout's time differs.
-    bool worker_executors = false;
+    // Not in the reference (default on since 2026-11-25, user decision: +6 % SPS on a half-scale copy of a full run,
+    // with the same model; PLAN.md, 2026-11-25 06:50). With pinned workers: true = one executor thread per hardware
+    // thread, which runs the queued steps of its cache domain's workers one after the other, each from start to end
+    // (EnvPoolConfig::worker_executors); false = one thread per simulator worker, as the reference has one process
+    // per worker. With more workers than hardware threads (128 on a rank's 60) the kernel time-slices two or three
+    // worker threads of different env batches on a hardware thread, and every batch waits for its slowest worker.
+    // The collected data is the same either way (a seed gives the same model); only the rollout's time differs.
+    // Without pinned workers (pin_workers false, or auto on a machine where it does not pin) there are no executors,
+    // whatever this says: an executor belongs to one hardware thread. A rank's start-up line says which it runs.
+    bool worker_executors = true;
     // Not in the reference (default on since 2026-11-24: +34 % simulator throughput on the dev PC). Every env worker
     // simulates one map instead of drawing its sub-environments' maps from all maps (or its cache domain's share of
     // them). Each rank takes an equal slice of the maps (rank r of R: the slice r / R in the maps' spread order), and

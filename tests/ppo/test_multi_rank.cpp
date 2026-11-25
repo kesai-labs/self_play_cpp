@@ -70,6 +70,9 @@ TEST_CASE(two_ranks_train_and_stay_in_sync) {
         CHECK(line != std::string::npos);
         if (line == std::string::npos) continue;
         CHECK(result.output.find("s on average (2 rollouts, the first one not counted)", line) != std::string::npos);
+        // runtime.worker_executors is on by default and these workers are not pinned: every rank says what it runs
+        CHECK(result.output.find(std::string(rank) + ": the env workers are not pinned, so each of the 2 runs on a "
+                                                     "thread of its own") != std::string::npos);
     }
     fs::path run = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "multi_rank_ok" / "run";
     CHECK(fs::exists(run / "final_model.safetensors"));
