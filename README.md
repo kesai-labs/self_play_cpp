@@ -700,10 +700,11 @@ Measured on RTX PRO 6000 nodes on 2026-11-25 with the fastest configuration (16,
   (`test_chunking` prints these estimates and checks them against what a workspace allocates).
 - **The card holds 7 GiB more than the table:** the collectors' buffers (2.1 GiB), CUDA's context and libraries (0.6
   to 0.9 GiB), and 4.0 GiB that the driver takes at the first launch of the native trunk's weight-gradient kernel and
-  keeps until the process ends. That kernel is the only one that reads through a tensor map; the amount does not
-  depend on the row count and does not exist with bf16; why the driver takes it is not known. The trainer launches
-  the kernel once at start-up (`policy_prime_training`), before it sizes the chunks, and prints what the card holds
-  ("GiB in use and ... GiB free after start-up").
+  keeps until the process ends (3.4 GiB on an RTX 5090). That kernel is the only one that reads through a tensor
+  map; the amount does not depend on the row count and does not exist with bf16; why the driver takes it is not
+  known. The trainer launches the kernel once at start-up (`policy_prime_training`), before it sizes the chunks, and
+  prints what the card holds ("GiB in use and ... GiB free after start-up"). Before that (until 2026-11-25) the
+  sizing accepted 1,310,720 rows in one chunk and the first update ran out of memory.
 - **Device memory in use per GPU against the minibatch size** (nvidia-smi, which counts 95.6 GiB on the card):
 
   | Rows per minibatch and GPU | Chunks | In use |
@@ -906,9 +907,12 @@ the update, and the rollout is the simulator-bound half of an epoch.
 - The same binary, settings, seed and CPU layout give a byte-identical model. A whole-node 8-GPU job always has the
   same layout.
 - **A pinned run's model depends on the CPUs its ranks get,** because the maps are dealt along the L3 cache domains of
-  a rank's CPU set. A small job on a shared node gets whatever CPUs are free. For checks that compare models set
-  `runtime.deterministic=true` (pinned, 3 % slower) or `runtime.pin_workers=false`: both give the same model on any
-  CPUs. Neither covers the number of ranks, which always changes the model.
+  a rank's CPU set. A small job on a shared node gets whatever CPUs are free. (It is the unpinned run's model exactly
+  where that deal is the deal along the worker index: on one domain, or with a domain per worker, as for 4 workers on
+  the 8 domains of a 2-rank cluster job. `deterministic_trains_the_model_of_unpinned_workers` computes which it is.)
+  For checks that compare models set `runtime.deterministic=true` (pinned, 3 % slower) or
+  `runtime.pin_workers=false`: both give the same model on any CPUs. Neither covers the number of ranks, which always
+  changes the model.
 - These change last bits and nothing else: the env batch size and the update chunk size (rounding);
   `runtime.overlap_gradient_allreduce` (NCCL sums a buffer in an order that depends on how it is split into calls);
   `runtime.inference_head_on_tensor_cores`.
@@ -1074,6 +1078,11 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 - **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
   requeued job resumes with fresh simulator states. A check job therefore gets `--no-requeue` and one training per
   job, and the epoch count is read before any conclusion. `low` jobs lived 1 to 9 minutes on a busy night.
+- **The dev PC's suite does not cover a cluster node:** 2 cache domains against 15 per NUMA node, 32 against 95 GiB of
+  GPU memory, another GPU model for cuBLAS. A test that expected "another model with pinned workers on more than one
+  cache domain" passed on the dev PC and failed on a node. After a change to worker placement, memory sizing or a
+  test whose expectation depends on the machine, run the whole suite in a cluster job too
+  (`tools/cluster_build_test.sbatch`).
 - **A small job gets whatever CPUs are free.** Read every rank's "bound to N CPUs" and worker-plan lines before
   trusting a timing; name an idle node with `-w` when the layout matters (`sinfo -N -n rtx-01,rtx-06 -o "%N %C %t"`).
 - **A pending small job may be waiting for memory,** not GPUs: another user's CPU-only array held 896 GB of a node's 1
@@ -1177,20 +1186,42 @@ only read.
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **Job 10770** (the new defaults, seed 3000) finished training on 2026-11-25 at 19:46 (section 1.1). Its evaluation
-  jobs 10771 to 10775 started behind it. Its data is still in `run10/` of the project folder, the layout before
-  `experiments/`: when its evaluations have ended, move it to `experiments/<run name>` with `slurm_logs/` and
-  `checkout/`, delete `run10/`, and fill in section 1.2.
+- **Job 10770** (the new defaults, seed 3000) finished training on 2026-11-25 at 19:46 (section 1.1). Of its
+  evaluation jobs 10771 (nuPlan) started at once and 10772 to 10775 wait for free 8-GPU nodes. Its data is still in
+  `run10/` of the project folder, the layout before `experiments/`: when its evaluations have ended, move it to
+  `experiments/<run name>` with `slurm_logs/` and `checkout/`, delete `run10/`, and fill in section 1.2.
 - **A full run with minibatches of 1,048,576 rows and learning rate 0.001** (job 11043,
   `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000`): job 10770's settings and seed with
   `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001`, so 8.39 M rows per
-  optimizer step. For scale: the reference's multi-node script runs 12.6 M rows per step at 0.0015. Its evaluation
-  jobs 11047 to 11051 are the first from a tree after the maps moved into the repository and on a run directory of the
-  new layout. It trains from the tree `experiments/scratch/trees/run_mb1m` (commit 277ff0e), which has to stay until
-  its evaluations have ended.
-- **Minibatch size per GPU** (user: "Could you check by how much we can increase the mini-batch size per GPU now on
-  the Pro 6000 GPU?"): jobs 11035 to 11041 and 11046; the results were not written yet. Known: one chunk of 1,048,576
-  rows gives the gradient of small chunks, and a fix of the chunk sizing was being verified.
+  optimizer step. For scale: the reference's multi-node script runs 12.6 M rows per step at 0.0015 (the user: at
+  12 M rows the policy did not converge with the default rate).
+  - Started 2026-11-25 19:17 on `rtx-04`; it should end between 00:30 and 01:30 on 2026-11-26 (5.3 to 6.1 h). It is
+    stable (at epoch 624, 84 B samples: explained variance 0.95, KL 0.009, clip fraction 0.09, as in job 10770 at
+    those epochs) and it learns later than job 10770: over epochs 575 to 624 its return is 0.53 against 1.86 and it
+    reaches 0.95 goals per episode against 2.44, values job 10770 had about 150 epochs earlier. Whether the gap
+    closes is what the run is for. Seeds differ at that stage too: 1.34 to 2.02 at the 100 B mark (section 1.4).
+  - It takes 10 to 16 optimizer steps per epoch where job 10770 took 30 to 40, and trains on about 7 % fewer
+    transitions per epoch (section 6.8), so its SPS is not like for like with job 10770's.
+  - Its evaluation jobs 11047 to 11051 wait behind it (`afterok:11043`), submitted from the run's tree with
+    `SPC_WANDB_BINARY=<run directory>/programs/spc_wandb` so that they report with the run's own program. They are
+    the first from a tree after the maps moved into the repository and on a run directory of the new layout: if one
+    fails on a path, resubmit it from a corrected tree; the model is not affected.
+  - It trains from the tree `experiments/scratch/trees/run_mb1m` (commit 277ff0e), which has to stay until its
+    evaluations have ended (a requeued job changes into it) and is deleted then. When they have ended, fill in
+    sections 1.1 and 1.2 and give the run directory `slurm_logs/` and `checkout/` like the other runs. The log of its
+    first start, which wandb refused for a tag of 76 characters, is
+    `experiments/logs/train_11042_cancelled_wandb_tag_too_long.log`.
+- **The chunk-sizing fix** (sections 6.8 and 2.4; found by the minibatch-size check, jobs 11035 to 11041) was in the
+  working tree and not committed when this was written: `src/config/trainer_config.{cpp,hpp}`, `src/gpu/device.hpp`,
+  `src/policy/policy.{cpp,hpp}`, `src/ppo/README.md`, `src/ppo/trainer.cpp`, `tests/config/test_trainer_config.cpp`,
+  `tests/ppo/test_chunking.cpp`, and two tests whose expectation was wrong on a cluster node (section 9.3):
+  `tests/ppo/test_trainer.cpp`, `tests/env/test_env_pool.cpp`.
+  - On a PRO 6000 (job 11046) the trainer of commit 277ff0e and the fixed one end 3 epochs of seed 1000 in the same
+    model, and 1,310,720 rows are split into two chunks and train.
+  - Whole suite on the dev PC: 91 passed, 1 skipped (`eval_python_tests`). On `rtx-06` (job 11062, before the second
+    test was corrected): 90 passed, `test_env_pool` failed on that expectation, 1 skipped. The rerun with the final
+    files is job 11077 (`low`, `rtx-06`, 2 GPUs, tree `experiments/scratch/trees/mbfix`); remove this item when it has
+    passed, and delete the trees `mb` and `mbfix` under `experiments/scratch/trees/`.
 - **A full run with the CaRL hyperparameters** (job 11061 on `rtx-05`,
   `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000`, running since 2026-11-25 19:36 on the user's word;
   values from arXiv 2504.17838, table 9, and from the code at github.com/autonomousvision/CaRL for what the table
@@ -1228,7 +1259,6 @@ item here when it is settled.
   when this was written.
 - **`toolchain/python`** does not exist yet on either machine (`tools/setup_toolchain.sh python`; on the cluster
   `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`), so CTest skips `eval_python_tests`.
-- The trainer does not check the length of a wandb tag (section 2.4).
 - A stray folder `~/alpasim/outputs/2026-11-25` on the cluster, written by an AlpaSim try-out before its fix, is the
   user's to delete.
 

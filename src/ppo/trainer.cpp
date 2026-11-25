@@ -209,7 +209,7 @@ int choose_workers_per_batch(const TrainerConfig &config, bool pin_workers) {
 // device memory, and then into the fewest equal chunks that fit.
 // The free memory is read after everything else of the trainer is allocated and after policy_prime_training, so
 // what is still to come is the update's workspace and what the reserve below is for. Measured on an RTX PRO 6000
-// (94.97 GiB) with the production network and native FP8 (2026-11-25, PLAN.md, entry of 18:46): 50.7 kB per row; a
+// (94.97 GiB) with the production network and native FP8 (2026-11-25, README.md section 6.8): 50.7 kB per row; a
 // rank holds 52.5 GiB with chunks of 393,216 rows and 83.5 GiB with 1,048,576, of which 7.0 GiB are not in its
 // allocation table (the collectors' buffers 2.1, the driver's memory for the FP8 weight gradient 4.0, CUDA's context
 // and libraries 0.9); 1,179,648 rows in one chunk run (89.7 GiB).

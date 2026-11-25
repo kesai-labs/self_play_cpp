@@ -24,8 +24,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   reference's gradient accumulation and is implemented as there: a larger minibatch needs both
   `train.minibatch_size` and `train.max_minibatch_size` raised, or it is accumulated from pieces of the smaller.
 - GPU memory of a rank, measured on an RTX PRO 6000 (94.97 GiB for CUDA) with the production rollout (16,777,216
-  transitions) and network (second design, bf16 heads, shared backbone, native FP8) on 2026-11-25 (PLAN.md, entry
-  of 18:46): the update's workspace takes 50.7 kB per row (67.7 kB in bf16; the reference design 80.3 kB),
+  transitions) and network (second design, bf16 heads, shared backbone, native FP8) on 2026-11-25 (the root
+  `README.md`, section 6.8): the update's workspace takes 50.7 kB per row (67.7 kB in bf16; the reference design 80.3 kB),
   everything else 33.9 GiB: the rollout's observations 25.75 GiB, the other buffers of the allocation table 1.1,
   the collectors' buffers 2.1, CUDA's context and libraries 0.9, and 4.03 GiB that the driver takes at the first
   launch of the native FP8 weight-gradient kernel. The last three are not in the table the trainer prints; the

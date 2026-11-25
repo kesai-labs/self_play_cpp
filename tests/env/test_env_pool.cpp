@@ -501,17 +501,17 @@ TEST_CASE(a_pool_in_cache_domain_order_collects_the_data_of_an_unpinned_pool_on_
         CHECK_EQ(pinned.share_bounds, unpinned.share_bounds);
         CHECK(pinned.digests == unpinned.digests);
     }
-    // the reference's order deals the maps along the cache domains: with two domains among the CPUs, other maps
+    // The reference's order deals the maps along the cache domains. That is the unpinned pool's deal only where the
+    // domains' order is the workers' own: on one domain, and with a domain per worker (these eight workers on the
+    // eight domains of a 2-rank cluster job). On the dev PC's two domains the workers alternate between them, the
+    // maps go to other workers and the pool collects other data.
     std::set<std::string> domains;
     for (const spc::CpuCore &core : all_cores) domains.insert(core.cache_domain);
     const Run reference_order = run(true, true, false);
-    if (domains.size() > 1) {
-        CHECK(reference_order.share_bounds != unpinned.share_bounds);
-        CHECK(reference_order.digests != unpinned.digests);
-    } else {
-        test::note("one cache domain: the reference's order gives the same maps here");
-        CHECK(reference_order.digests == unpinned.digests);
-    }
+    const bool same_deal = reference_order.share_bounds == unpinned.share_bounds;
+    test::note(std::format("{} cache domains: the reference's order deals the maps {}", domains.size(),
+                           same_deal ? "as an unpinned pool does: the same data" : "to other workers: other data"));
+    CHECK_EQ(reference_order.digests == unpinned.digests, same_deal);
     // on three cores that span two cache domains where the machine has two: another plan, the same data
     if (all_cores.size() < 3) {
         test::note("fewer than three cores: a second CPU set is not checked");

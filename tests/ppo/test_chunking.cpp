@@ -328,7 +328,7 @@ TEST_CASE(a_native_fp8_chunk_of_the_production_network_matches_small_chunks_at_t
     // The network of the full runs (second design, bf16 heads, one backbone for actor and critic) with native FP8
     // products and the trainer's default scales: its encoders store codes, its trunk runs the FP8 product kernels
     // and its weight gradients read their tiles through a tensor map, none of which the bf16 case above launches.
-    // Measured on an RTX PRO 6000 (2026-11-25, PLAN.md, entry of 18:46): one chunk against chunks of 32,768 rows
+    // Measured on an RTX PRO 6000 (2026-11-25, README.md section 6.8): one chunk against chunks of 32,768 rows
     // differs by 0.17 % of the gradient's norm (cosine 0.9999985) at 131,072, 393,216, 1,048,576 and 1,179,648 rows
     // alike, the worst tensor by 0.5 % of its peak; that is the one bf16 rounding of a chunk's weight gradient.
     PolicySizes sizes;
