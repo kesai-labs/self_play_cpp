@@ -72,6 +72,13 @@ struct EnvPoolConfig {
     // map_shard_index / map_shard_count of the first env.num_maps maps, handed out along the workers' cache domains
     // (dedicated_map_shares in cpu_topology.hpp). Replaces the cache-domain shares above.
     bool dedicated_maps = false;
+    // Not in the reference (runtime.deterministic). A pinned pool deals its hardware threads to the workers cache
+    // domain after cache domain (WorkerOrder::by_cache_domain) instead of in the reference's order. With dedicated
+    // maps the maps then go to the same workers as in a pool that does not pin, so the pool collects the same data
+    // pinned or not and on whichever CPUs it runs: the worker's index alone decides its map. It costs speed: an env
+    // batch then lies in one cache domain or two instead of in all (cpu_topology.hpp). Without dedicated maps the
+    // reference's shares still follow the cache domains, and the data still depends on the CPUs.
+    bool worker_order_by_cache_domain = false;
     int map_shard_index = 0;
     int map_shard_count = 1;
 };

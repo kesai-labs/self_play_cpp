@@ -38,7 +38,7 @@ void set_map_dir(SimEnvConfig &config, const std::string &path) {
 }
 
 std::string carla_dir() {
-    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla";
+    return std::string(SPC_REPO_ROOT) + "/maps/carla";
 }
 
 }  // namespace
@@ -101,15 +101,23 @@ TEST_CASE(map_files_are_the_sorted_bins_and_are_validated) {
     CHECK(contains(list_error(config), "contains no .bin maps"));
 }
 
-TEST_CASE(relative_map_dirs_resolve_against_the_resource_root) {
+TEST_CASE(relative_map_dirs_resolve_against_the_resource_root_else_the_repository) {
     SimEnvConfig config{};
-    set_map_dir(config, "opengigaflow/resources/carla");
+    set_map_dir(config, "maps/carla");
+    // no resource root: this repository's root, whatever the working directory (maps/ lives there)
     unsetenv("SPC_RESOURCE_ROOT");
-    CHECK_EQ(spc::resolve_map_dir(config), std::string("opengigaflow/resources/carla"));
-    setenv("SPC_RESOURCE_ROOT", SPC_REFERENCE_ROOT, 1);
     CHECK_EQ(spc::resolve_map_dir(config), carla_dir());
+    setenv("SPC_RESOURCE_ROOT", "", 1);  // empty counts as unset
+    CHECK_EQ(spc::resolve_map_dir(config), carla_dir());
+    setenv("SPC_RESOURCE_ROOT", SPC_REPO_ROOT, 1);
+    CHECK_EQ(spc::resolve_map_dir(config), carla_dir());
+    CHECK_EQ(std::string(SimEnvConfig{}.map_dir), std::string("maps/carla_128_affine_aug"));  // maps/README.md
     set_map_dir(config, "/absolute/maps");
     CHECK_EQ(spc::resolve_map_dir(config), std::string("/absolute/maps"));
+    // the same rule for spc_eval's benchmark file
+    unsetenv("SPC_RESOURCE_ROOT");
+    CHECK_EQ(spc::resolve_resource_path("src/eval/benchmark.yaml"), std::string(SPC_REPO_ROOT) + "/src/eval/benchmark.yaml");
+    CHECK_EQ(spc::resolve_resource_path(""), std::string());
     // runtime.resource_root (set_resource_root): a non-empty root replaces the environment's, an empty one keeps it
     set_map_dir(config, "maps/town");
     setenv("SPC_RESOURCE_ROOT", "/from/environment", 1);
@@ -119,7 +127,7 @@ TEST_CASE(relative_map_dirs_resolve_against_the_resource_root) {
     CHECK_EQ(spc::resolve_map_dir(config), std::string("/from/the/option/maps/town"));
     unsetenv("SPC_RESOURCE_ROOT");
     spc::set_resource_root("");
-    CHECK_EQ(spc::resolve_map_dir(config), std::string("maps/town"));
+    CHECK_EQ(spc::resolve_map_dir(config), std::string(SPC_REPO_ROOT) + "/maps/town");
     unsetenv("SPC_RESOURCE_ROOT");
 }
 

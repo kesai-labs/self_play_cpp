@@ -185,9 +185,8 @@ inline std::string compare_batch(const TraceRecv &expected, const BatchView &bat
     return mismatches;
 }
 
-// Relative map_dir values of the goldens resolve against the reference checkout.
-inline void use_reference_resources() {
-    setenv("SPC_RESOURCE_ROOT", SPC_REFERENCE_ROOT, 1);
-}
+// Relative map_dir values of the goldens (maps/carla, or the default maps/carla_128_affine_aug) resolve against this
+// repository's root, also when the test's environment names another resource root.
+inline void use_repository_maps() { setenv("SPC_RESOURCE_ROOT", SPC_REPO_ROOT, 1); }
 
 }  // namespace golden

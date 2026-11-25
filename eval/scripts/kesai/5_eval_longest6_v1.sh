@@ -23,7 +23,7 @@ SERVER_PY=${SERVER_PY:-$EXTERNAL_HOME/miniconda3/envs/carl/bin/python}     # hel
 CARLA_ROOT=${CARLA_ROOT:-$EXTERNAL_HOME/CARLA_0.9.10}
 GARAGE_WORK_DIR=${GARAGE_WORK_DIR:-$EXTERNAL_HOME/carla_garage_1}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
-WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job's own report (it wants the key in the job's environment): off
+WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job refuses a report of its own: REPORT_TO_WANDB=1 reports
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 set +a
 require_inside_project "$RUN_DIR" RUN_DIR || exit 1

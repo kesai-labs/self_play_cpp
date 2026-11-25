@@ -20,12 +20,12 @@ inline std::string eval_golden_path(std::string_view name) {
     return std::string(SPC_REPO_ROOT) + "/tests/golden/eval/" + std::string(name);
 }
 
-// A recorded path under the exporting checkout's eval/ folder, "${EVAL_ROOT}/...", as a path under this checkout's
-// (export_eval_goldens.py portable); any other text as it is.
+// A recorded path under the repository's root, "${REPO_ROOT}/..." (the maps: "${REPO_ROOT}/maps/carla/..."), as a
+// path under this checkout; any other text as it is.
 inline std::string eval_portable_text(std::string_view text) {
-    constexpr std::string_view placeholder = "${EVAL_ROOT}";
+    constexpr std::string_view placeholder = "${REPO_ROOT}";
     if (!text.starts_with(placeholder)) return std::string(text);
-    return std::string(SPC_REPO_ROOT) + "/eval" + std::string(text.substr(placeholder.size()));
+    return std::string(SPC_REPO_ROOT) + std::string(text.substr(placeholder.size()));
 }
 
 struct EvalTraceStep {
@@ -141,10 +141,9 @@ inline EvalTraceCase load_eval_trace_case(const std::string &name) {
     return trace;
 }
 
-// The reference's eval resolves the benchmark's map_dir against eval/ (its working directory).
-inline void use_eval_resources() {
-    setenv("SPC_RESOURCE_ROOT", (std::string(SPC_REPO_ROOT) + "/eval").c_str(), 1);
-}
+// The benchmark's map_dir (maps/carla) resolves against this repository's root, also when the test's environment
+// names another resource root.
+inline void use_eval_resources() { setenv("SPC_RESOURCE_ROOT", SPC_REPO_ROOT, 1); }
 
 // The scripted actions of step `step` for all rows of all workers (export_eval_goldens.py: trace_actions(case_seed,
 // step, 0, agents_per_batch)).

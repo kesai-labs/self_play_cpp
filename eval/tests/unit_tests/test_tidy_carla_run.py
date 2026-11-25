@@ -11,9 +11,7 @@ import sys
 import carla_run_layout as layout
 import numpy as np
 import tidy_carla_run as tidy
-from replay_fixtures import blank_replay, relative_tree
-
-from opengigaflow import viz
+from replay_fixtures import relative_tree
 
 
 # the policy server's telemetry columns (src/cosim/cosim_shadow.cpp; the reference's shadow_ego.TELEMETRY_HEADER)
@@ -27,7 +25,7 @@ TELEMETRY_HEADER = (
 GALLERY_PAGES = ("ds000.0_Town01_route07_s1.html", "ds050.0_COL_Town01_route03_s0.html", "index.html")
 
 
-FRAMES, AGENT_CAP = 40, 2
+FRAMES = 40
 # route run -> (status, infractions): a collision, a perfect route, a min-speed-only route, a crashed route
 ROUTE_RUNS = {
     "route_03_s0": (
@@ -57,12 +55,6 @@ def _record(route_run):
     }
 
 
-def _replay():
-    replay = blank_replay(FRAMES, AGENT_CAP)
-    replay["agent_f32"][:, 0, 0] = np.arange(FRAMES)
-    return replay
-
-
 def _write_attempt(route_dir, stamp, with_replay=True):
     """The files one evaluator attempt leaves: telemetry, world log, replay (unless it crashed first) and logs."""
     for sub in ("telemetry", "world_log", "obs_html"):
@@ -73,7 +65,7 @@ def _write_attempt(route_dir, stamp, with_replay=True):
         route_dir / "world_log" / f"route_{stamp}.npz", ego=np.zeros((FRAMES, 7), np.float32), meta=meta
     )
     if with_replay:
-        viz.save_interactive_replay_zlib({}, _replay(), str(route_dir / "obs_html" / f"route_{stamp}.replay.zlib"))
+        (route_dir / "obs_html" / f"route_{stamp}.replay.zlib").write_bytes(b"replay the route recorded")  # never read
 
 
 def _write_run(root):

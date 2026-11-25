@@ -1,4 +1,4 @@
-# The C++ co-simulation (src/cosim). Goldens: tests/golden/cosim/, written by tools/export_cosim_goldens.py.
+# The C++ co-simulation (src/cosim). Goldens: tests/golden/cosim/, written by tools/export_cosim_goldens.py (removed 2026-11-25; git history).
 if(NOT TARGET spc_cosim)
     return()
 endif()

@@ -168,8 +168,10 @@ typedef struct SimEnvConfig {
     double reward_timestep SIM_DEFAULT(2.5e-05);
     double reward_overspeed SIM_DEFAULT(0.005);
     /* --- Map --- */
-    /* directory of .bin maps (or one .bin file); relative paths resolve against $SPC_RESOURCE_ROOT, else the cwd */
-    char map_dir[SIM_PATH_CAPACITY] SIM_DEFAULT("opengigaflow/resources/carla_128_affine_aug");
+    /* directory of .bin maps (or one .bin file); relative paths resolve against $SPC_RESOURCE_ROOT, else this
+       repository's root (src/env/env_config.hpp: resolve_resource_path); the default is maps/README.md's
+       training set (the reference: opengigaflow/resources/carla_128_affine_aug, the same files) */
+    char map_dir[SIM_PATH_CAPACITY] SIM_DEFAULT("maps/carla_128_affine_aug");
     int num_maps SIM_DEFAULT(128);           /* maps used from map_dir, in sorted file order */
     bool allow_map_subset SIM_DEFAULT(false); /* allow num_maps below the number of maps in map_dir */
     /* --- Observation slot counts --- */

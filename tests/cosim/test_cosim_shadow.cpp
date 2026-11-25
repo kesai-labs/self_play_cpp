@@ -57,11 +57,11 @@ std::vector<std::string> tokens_of(const std::string &line) {
 // float.hex() text -> the double
 double hex(const std::string &text) { return std::strtod(text.c_str(), nullptr); }
 
-// "${EVAL_ROOT}/..." -> this checkout's eval/
+// "${REPO_ROOT}/..." -> this checkout's root (the town maps: "${REPO_ROOT}/maps/carla/...")
 std::string portable(std::string text) {
-    const std::string placeholder = "${EVAL_ROOT}";
+    const std::string placeholder = "${REPO_ROOT}";
     for (size_t at = text.find(placeholder); at != std::string::npos; at = text.find(placeholder, at)) {
-        text.replace(at, placeholder.size(), std::string(SPC_REPO_ROOT) + "/eval");
+        text.replace(at, placeholder.size(), std::string(SPC_REPO_ROOT));
     }
     return text;
 }
@@ -154,7 +154,7 @@ std::vector<spc::JsonValue> stream_messages() {
 spc::CosimSettings settings_in(const std::string &folder) {
     fs::remove_all(folder);
     spc::CosimSettings settings;
-    settings.town_bin_dir = std::string(SPC_REPO_ROOT) + "/eval/opengigaflow/resources/carla";
+    settings.town_bin_dir = std::string(SPC_REPO_ROOT) + "/maps/carla";
     settings.telemetry_dir = folder + "/telemetry";
     settings.world_log_dir = folder + "/world_log";
     settings.obs_html_dir = folder + "/obs_html";
@@ -450,7 +450,7 @@ TEST_CASE(python_and_numpy_arithmetic_helpers) {
 }
 
 TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
-    const std::string towns = std::string(SPC_REPO_ROOT) + "/eval/opengigaflow/resources/carla";
+    const std::string towns = std::string(SPC_REPO_ROOT) + "/maps/carla";
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",

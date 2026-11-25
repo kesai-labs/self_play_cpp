@@ -28,7 +28,7 @@ source scripts/kesai/cluster_env.sh || exit 1
 
 set -a  # every assignment up to "set +a" reaches scripts/slurm/eval_selfplay_cpp.sh
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
-MAP_DIR=${MAP_DIR:-$PD/opengigaflow/resources/carla}  # the 8 towns: the benchmark reads only the folder's first 8 sorted maps
+MAP_DIR=${MAP_DIR:-$(dirname "$PD")/maps/carla}  # the 8 towns: the benchmark reads only the folder's first 8 sorted maps
 EVAL_OUTPUT_DIR_NAME=${EVAL_OUTPUT_DIR_NAME:-}
 TOTAL_SCENARIOS=${TOTAL_SCENARIOS:-}
 SCENARIO_LENGTH=${SCENARIO_LENGTH:-}

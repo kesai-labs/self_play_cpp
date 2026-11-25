@@ -1,8 +1,6 @@
 """Reporting evaluation results to the wandb runs of this repository's trainer.
 
-Two things are not in the reference: WANDB_PROJECT overrides the project a run's config.yaml names
-(eval_wandb_report.py, and its C++ port `spc_wandb report`, tested in tests/wandb/test_wandb_report.cpp of the
-repository), and scripts/kesai/report_run_evals.sh, which an evaluation job runs as its last step
+Not in the reference: scripts/kesai/report_run_evals.sh, which an evaluation job runs as its last step
 (scripts/kesai/eval_then_report.sh): it brings the run up to date on wandb with the repository's `spc_wandb upload`
 and reports the job's evaluation with `spc_wandb report`, under a lock, because the evaluation jobs of a run end
 side by side. The script runs here in a stand-in checkout whose spc_wandb only records how it was called; no
@@ -19,8 +17,6 @@ import time
 from pathlib import Path
 
 import pytest
-
-from opengigaflow.ocean.evaluation_utils import eval_wandb_report
 
 
 EVAL_ROOT = Path(__file__).resolve().parents[2]
@@ -67,34 +63,6 @@ NOT_INHERITED = {
 }  # fmt: skip
 
 
-def test_the_project_of_a_run_comes_from_its_config(tmp_path, monkeypatch):
-    monkeypatch.delenv("WANDB_PROJECT", raising=False)
-    config = tmp_path / "config.yaml"
-    config.write_text("run_name: cpp_k_scaled_0085_1000\nwandb: false\nwandb_project: opengigaflow\n")
-    assert eval_wandb_report.load_run_identity(str(config)) == {
-        "run_name": "cpp_k_scaled_0085_1000",
-        "wandb_project": "opengigaflow",
-    }
-
-
-def test_wandb_project_names_the_project_of_a_run_that_was_uploaded_later(tmp_path, monkeypatch):
-    config = tmp_path / "config.yaml"
-    config.write_text("run_name: cpp_k_scaled_0085_1000\nwandb: false\nwandb_project: opengigaflow\n")
-    monkeypatch.setenv("WANDB_PROJECT", "self_play_cpp")
-    assert eval_wandb_report.load_run_identity(str(config)) == {
-        "run_name": "cpp_k_scaled_0085_1000",
-        "wandb_project": "self_play_cpp",
-    }
-    # an empty setting is no setting
-    monkeypatch.setenv("WANDB_PROJECT", "  ")
-    assert eval_wandb_report.load_run_identity(str(config))["wandb_project"] == "opengigaflow"
-    # the config must still be a run's config
-    config.write_text("wandb_project: opengigaflow\n")
-    monkeypatch.setenv("WANDB_PROJECT", "self_play_cpp")
-    with pytest.raises(eval_wandb_report.EvalReportError, match="missing a usable run_name"):
-        eval_wandb_report.load_run_identity(str(config))
-
-
 @pytest.fixture
 def site(tmp_path):
     """A stand-in checkout with the real site scripts, a recording stand-in for spc_wandb (named by SPC_WANDB_BINARY
@@ -112,7 +80,7 @@ def site(tmp_path):
         project_root_setting = project_part
     root = project_part / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "setup.py").write_text("")
+    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     program = project_part / "bin" / "spc_wandb"
     put_program(program)
     venv = project_part / "venv"

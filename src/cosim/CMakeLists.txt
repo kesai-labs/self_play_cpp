@@ -1,6 +1,6 @@
 # cosim: the co-simulations in C++: the CARLA agents' policy server (spc_cosim_server), the nuPlan planner's server
 # (spc_nuplan_server), the replay pages of both (spc_cosim_pages) and AlpaSim's driver (alpasim_driver.hpp). See
-# README.md for the map to the reference's Python (eval/opengigaflow/ocean/cosim). Runs the policy on the CPU; the
+# README.md for the map to the reference's Python (its opengigaflow/ocean/cosim). Runs the policy on the CPU; the
 # GPU libraries come in through the parameter layout of src/policy only.
 if(NOT TARGET spc_ppo OR NOT TARGET spc_eval_replay OR NOT TARGET spc_eval_config)
     return()

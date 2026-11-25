@@ -95,6 +95,27 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
   its slowest worker, so two stepping workers on one core (or worse, on one hardware thread) set the pace of the
   rollout: 64 workers on 64 CPUs wait 0.43 s per epoch for the simulator with the reference's layout and 0.20 s
   with the shared one (RTX PRO 6000 node, 2026-11-20).
+- **Which worker gets which place (`WorkerOrder`, `runtime.deterministic`):** in the reference's order worker `w`
+  takes the `w`-th place of that list, so neighbouring workers sit in different cache domains and the workers of an
+  env batch spread over all of them. Dedicated maps (`runtime.dedicated_maps`, the trainer's default) are then dealt
+  out along the cache domains, so that a domain works on few maps: which worker simulates which map depends on the
+  CPUs a rank happens to get, and the same seed on other CPUs trains another model (2 ranks, 3 epochs: one model on
+  the regular 60-CPU slices, another on 44-CPU ranks). With `runtime.deterministic` (off by default) the pool takes
+  `WorkerOrder::by_cache_domain`: the same places with the same number of workers each, dealt out domain after domain
+  (the domains in first-seen order, a domain's places in the list's order). A block of neighbouring workers then
+  shares a domain, the maps dealt along the domains are the maps dealt along the worker index, and the pool collects
+  the data of a pool that does not pin, with worker threads or executors, with either worker spread, on any CPUs
+  (`a_pool_in_cache_domain_order_collects_the_data_of_an_unpinned_pool_on_any_cpus`,
+  `the_order_by_cache_domain_deals_the_references_places_domain_after_domain`,
+  `deterministic_trains_the_model_of_unpinned_workers`; on the cluster the same model pinned, unpinned, without
+  executors, with the even spread and on another CPU shape). It is opt-in because it costs speed: an env batch
+  (16 neighbouring workers) then lies in one cache domain or two instead of in all, a domain's hardware threads serve
+  two whole batches in turn and idle while those wait for the GPU, and the rollout's CPU utilisation falls from 92.5
+  to 82 %. Half-scale copy of a full run (4 ranks on one socket, a trained model, 2026-11-25): 22.07 against
+  21.40 M SPS (-3.0 %), rollouts 6.8 % longer; without executors 20.72 against 19.44 M (-6.2 %). Every cache domain
+  needs a share of every batch; with the maps dealt in blocks of the worker index a batch has two maps, so it cannot
+  lie in more than two domains without the maps' data spreading over the domains too. For a check that only compares
+  models, `runtime.pin_workers=false` gives the same model without the setting.
 - **More workers than hardware threads (`WorkerSpread`, `even_worker_spread`):** the plan makes whole passes over
   the hardware threads and then places the rest. The reference's order starts one more pass, and because that order
   interleaves the cache domains core by core, a small piece of a domain gets as many of the rest as a whole
@@ -186,7 +207,7 @@ release only). Each trace case runs twice: through `DriveWorker` + `sim_api.h` o
 protocol) and through the threaded `EnvPool`, and compares every recv's CRC32 of every stream plus the final metrics
 (bitwise).
 
-Trace cases (tools/export_sim_goldens.py `TRACE_CASES`): float32 transport with a mid-run reset to a new seed; float16
+Trace cases (tools/export_sim_goldens.py ` (removed 2026-11-25; git history)TRACE_CASES`): float32 transport with a mid-run reset to a new seed; float16
 with pinned workers and cache-domain shares (derived from the topology when the machine's CPU affinity matches the
 recording, else replayed from the golden) and a reset without seed; one worker; six workers in three batches;
 resampling every 25 ticks without preload; the YAML default with 96 agents and short scenarios (128 maps, float16,
@@ -196,8 +217,8 @@ restarts itself) for 1,350 steps, so that every sub-environment passes the end o
 scenario and the early ones the end of a full-length one. It is the only case at the full runs' size and the only one
 that runs past a full-length scenario.
 
-Regenerate (reference venv, from the reference root; writes only into this repo, and Python must not write
-bytecode into the reference checkout):
+Regenerate (the exporter was removed on 2026-11-25; git history keeps it. It ran with the reference venv, from the
+reference root; wrote only into this repo, and Python must not write bytecode into the reference checkout):
 
 ```
 cd /home/jaeger/ordnung/internal/PufferDrive && PYTHONDONTWRITEBYTECODE=1 systemd-run --user --scope \
@@ -208,14 +229,14 @@ cd /home/jaeger/ordnung/internal/PufferDrive && PYTHONDONTWRITEBYTECODE=1 system
 `--dump-raw` also writes the raw arrays to the gitignored `tests/golden_large/sim/` for debugging a mismatch;
 `--binding <so>` replays with another build of `binding.c` (the installed one and a rebuild from the commit's
 sources give identical traces); `--output-dir` writes elsewhere. `tests/env/env_throughput.cpp` and
-`tools/measure_reference_env_throughput.py` measure agent steps per second of this pool and of the reference.
+`tools/measure_reference_env_throughput.py` (removed 2026-11-25; git history) measure agent steps per second of this pool and of the reference.
 
 ## Known limitations
 
 - The training pool is training mode only. The self-play evaluation has its own worker and pool (`eval_worker.hpp`,
   `eval_pool.hpp`, gigaflow benchmarks only), bit-identical to the reference's eval loop for equal actions
   (`tests/env/test_eval_trace_parity.cpp`, goldens `tests/golden/eval/trace_*.txt` from
-  `tools/export_eval_goldens.py trace`: every stream at every step and every episode summary, through the workers
+  `tools/export_eval_goldens.py trace` (removed 2026-11-25; git history): every stream at every step and every episode summary, through the workers
   directly and through the pool with one batch and with a batch per worker). The replay capture of the failure
   re-runs is checked against the reference's capture in `tests/eval/test_eval_replay.cpp`. Co-simulation is not
   ported.

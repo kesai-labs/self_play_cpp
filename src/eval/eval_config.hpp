@@ -36,13 +36,14 @@ namespace spc {
 enum class EvalActionSelection { sample, mode, mean };
 
 // The eval: section of the reference's opengigaflow.yaml: every key with its default (tests/eval/test_eval_config.cpp
-// asserts that against eval/opengigaflow/config/opengigaflow.yaml). Keys that only the Python tooling uses (the
-// replay pages, the failure re-runs) are declared so that the reference's files and command lines load, and refused
-// by eval_setup when they ask for something spc_eval does not do.
+// asserts that against the reference checkout's opengigaflow/config/opengigaflow.yaml), except benchmark_config: the
+// reference's benchmark file lives in this repository as src/eval/benchmark.yaml. Keys that only the Python tooling
+// uses (the replay pages, the failure re-runs) are declared so that the reference's files and command lines load, and
+// refused by eval_setup when they ask for something spc_eval does not do.
 struct EvalConfig {
     [[=cfg::positive]] int num_agents = 256;              // rows of a worker (scenarios of max_agents_per_env each)
     [[=cfg::positive]] int max_sdc_replay_workers = 4;    // replay benchmarks only
-    [[=cfg::nonempty]] std::string benchmark_config = "opengigaflow/config/evaluation/benchmark.yaml";
+    [[=cfg::nonempty]] std::string benchmark_config = "src/eval/benchmark.yaml";  // resolve_resource_path
     std::optional<std::string> benchmarks;               // the command line names the benchmark instead
     std::optional<std::string> map_dir;                  // replaces env.map_dir of the benchmark
     [[=cfg::positive]] std::optional<int64_t> num_scenarios;  // replaces the benchmark's num_scenarios
@@ -75,7 +76,7 @@ struct EvalConfig {
     EvalActionSelection action_selection = EvalActionSelection::mean;
 };
 
-// The benchmark file (eval/opengigaflow/config/evaluation/benchmark.yaml): an env section and a list of
+// The benchmark file (src/eval/benchmark.yaml, the reference's): an env section and a list of
 // benchmarks, each with a name, a seed, a scenario count and an env section of its own. Values stay text until
 // they are applied to a config.
 struct BenchmarkDefinition {

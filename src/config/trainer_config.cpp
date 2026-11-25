@@ -148,6 +148,9 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
                 || config.extensions.fp8_emulation != Fp8EmulationKind::disabled,
             "extensions.fp8_kernels: native computes the FP8 emulation's numbers natively: it needs "
             "extensions.fp8_emulation forward or all");
+    require(violations, !config.runtime.deterministic || config.runtime.dedicated_maps,
+            "runtime.deterministic: needs runtime.dedicated_maps=true (the reference's map shares follow the cache "
+            "domains of the CPUs a rank gets)");
     // tensor_sticky, the default, asks for nothing: it applies where the native trunk's gradient products exist and
     // is tensor everywhere else (trainer_config.hpp)
     require(violations,

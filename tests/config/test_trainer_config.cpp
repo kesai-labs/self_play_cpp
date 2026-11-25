@@ -58,9 +58,13 @@ TEST_CASE(defaults_equal_the_reference_yaml) {
     if (!load_result) test::note(load_result.error());
     REQUIRE(load_result.has_value());
 
-    // every value the YAML sets equals our compiled-in default
+    // every value the YAML sets equals our compiled-in default, except env.map_dir: the reference's training set is
+    // this repository's maps/carla_128_affine_aug (the same files, maps/README.md)
     std::map<std::string, std::string> default_values = key_values_of(defaults);
     std::map<std::string, std::string> loaded_values = key_values_of(loaded);
+    CHECK_EQ(loaded_values["env.map_dir"], std::string("opengigaflow/resources/carla_128_affine_aug"));
+    CHECK_EQ(default_values["env.map_dir"], std::string("maps/carla_128_affine_aug"));
+    loaded_values["env.map_dir"] = default_values["env.map_dir"];
     for (const auto &[path, default_text] : default_values) {
         if (loaded_values[path] != default_text) {
             test::note(std::format("{}: default {} but the reference YAML says {}", path, default_text, loaded_values[path]));
@@ -259,6 +263,36 @@ TEST_CASE(worker_executors_are_on_by_default_an_own_setting_and_valid_with_every
     TrainerConfig older;
     REQUIRE(config_load_yaml_text(older, "runtime:\n  pin_workers: false\n", "f.yaml").has_value());
     CHECK(older.runtime.worker_executors);
+}
+
+// runtime.deterministic is not in the reference: off by default (user decision of 2026-11-25: it costs speed), only
+// config_full.yaml carries it, and it needs runtime.dedicated_maps, whose maps it makes independent of the CPUs
+// (tests/env/test_env_pool.cpp, tests/ppo/test_trainer.cpp).
+TEST_CASE(deterministic_is_off_by_default_an_own_setting_and_needs_dedicated_maps) {
+    TrainerConfig config = small_valid_config();
+    CHECK(!config.runtime.deterministic);
+    CHECK(config_to_yaml(config, true).find("  dedicated_maps: true\n  deterministic: false\n") != std::string::npos);
+    // the reference's own key train.torch_deterministic is another thing and stays in both files
+    CHECK(config_to_yaml(config, false).find("\n  deterministic:") == std::string::npos);
+    REQUIRE(config_apply_override(config, "runtime.deterministic=true").has_value());
+    CHECK(config.runtime.deterministic);
+    CHECK(config_to_yaml(config, true).find("  deterministic: true\n") != std::string::npos);
+    for (const char *pinning : {"runtime.pin_workers=auto", "runtime.pin_workers=true", "runtime.pin_workers=false"}) {
+        REQUIRE(config_apply_override(config, pinning).has_value());
+        ConfigResult valid = config_validate(config);
+        if (!valid) test::note(valid.error());
+        CHECK(valid.has_value());
+    }
+    REQUIRE(config_apply_override(config, "runtime.dedicated_maps=false").has_value());
+    ConfigResult without_maps = config_validate(config);
+    REQUIRE(!without_maps.has_value());
+    CHECK(without_maps.error().find("runtime.deterministic: needs runtime.dedicated_maps=true") != std::string::npos);
+    REQUIRE(config_apply_override(config, "runtime.deterministic=false").has_value());
+    CHECK(config_validate(config).has_value());
+    // the config file of a run from before the setting: the default
+    TrainerConfig older;
+    REQUIRE(config_load_yaml_text(older, "runtime:\n  dedicated_maps: true\n", "f.yaml").has_value());
+    CHECK(!older.runtime.deterministic);
 }
 
 TEST_CASE(loading_reports_unknown_keys_and_bad_values_with_the_line) {

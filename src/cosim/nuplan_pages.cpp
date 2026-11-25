@@ -1,5 +1,5 @@
 // The replay pages of a nuPlan run; the rules are in nuplan_pages.hpp. Each function names the Python it mirrors (the
-// reference's scripts/eval/render_obs_html.py, eval/opengigaflow/viz.py).
+// reference's scripts/eval/render_obs_html.py, opengigaflow/viz.py).
 // A page data file nuplan_page_data.py would not write (a row that is not an object, a step that is not a whole
 // number) is an error here, and so is a row the reference's script could not read (a column it reads that is missing,
 // or text where it compares a number): the script stops there with a KeyError or a TypeError.

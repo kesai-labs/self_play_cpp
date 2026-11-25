@@ -53,7 +53,9 @@ std::vector<CacheDomainShare> cache_domain_shares(std::span<const std::string> w
 // Not in the reference (runtime.dedicated_maps). Per worker, a share for cache_domain_map_files: this rank's slice of
 // the map_count maps, [shard_index, shard_index + 1) / shard_count of them in the maps' golden-ratio spread order,
 // dealt to the workers in contiguous blocks in the order of their cache domains (by the domain's share, then worker
-// index). With at least as many workers as maps in the slice, every worker gets one map and every map floor or ceil
+// index). With a plan in WorkerOrder::by_cache_domain that order is the workers' own (the domains' shares ascend with
+// the worker index), so the result is the one for no shares at all: the pool's, pinned or not. With at least as many
+// workers as maps in the slice, every worker gets one map and every map floor or ceil
 // of worker_count / slice workers; with fewer workers, every worker gets floor or ceil of slice / worker_count maps
 // and every map one worker. The workers of a domain then share few maps, whose data stays in the domain's L3 cache.
 // worker_domain_shares: the workers' cache-domain shares (cache_domain_shares; one per worker), empty = all workers in
@@ -85,6 +87,26 @@ enum class WorkerAffinity {
     cache_domain,
 };
 
+// Which worker gets which of the planned hardware threads.
+enum class WorkerOrder {
+    // vector.py: worker i takes the i-th hardware thread of the plan's order, which goes round the cache domains core
+    // by core. Neighbouring workers sit in different domains, and the workers of an env batch (neighbours) spread
+    // over all of them. What is then dealt out along the cache domains (cache_domain_shares: the reference's map
+    // shares) depends on the CPUs a pool happens to get.
+    reference,
+    // Not in the reference (EnvPoolConfig::worker_order_by_cache_domain, the trainer's runtime.deterministic). The
+    // same hardware threads, each with as many workers as in the reference's order, but dealt out domain after
+    // domain: the domains in first-seen order, a domain's places in the plan's order. The first n0 workers sit in the
+    // first domain, the next n1 in the second, and so on. A block of neighbouring workers then shares a cache domain
+    // whatever the CPUs are, so the maps can be dealt to blocks of neighbouring workers (dedicated_map_shares) and
+    // still stay in one domain's cache: a worker's index alone decides its map, and a pool's numbers do not depend on
+    // the CPUs it runs on, pinned or not. The price: an env batch (neighbours) then lies in one domain or two instead
+    // of in all, a domain's hardware threads serve whole batches in turn and idle while those wait for the GPU, and
+    // with one thread per worker (WorkerAffinity::hardware_thread) a batch takes both hardware threads of the
+    // domain's cores. Rollouts 7 % longer with executors, 12 % without (PLAN.md, 2026-11-25 17:04).
+    by_cache_domain,
+};
+
 struct WorkerPinningPlan {
     std::vector<int> worker_cpus;                 // [worker_count]: the hardware thread of the worker's place
     // [worker_count]: the CPUs the worker's thread is restricted to. Its hardware thread alone, except with
@@ -98,7 +120,8 @@ struct WorkerPinningPlan {
 WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count,
                                       DriverCore driver_core = DriverCore::reserved,
                                       WorkerAffinity worker_affinity = WorkerAffinity::hardware_thread,
-                                      WorkerSpread worker_spread = WorkerSpread::reference);
+                                      WorkerSpread worker_spread = WorkerSpread::reference,
+                                      WorkerOrder worker_order = WorkerOrder::reference);
 
 // For the log, the load of a plan per cache domain in the domains' first-seen order, as
 // "128 workers on 60 hardware threads; workers / threads per cache domain: 10 / 4, 34 / 16, 34 / 16, 33 / 16, 17 / 8

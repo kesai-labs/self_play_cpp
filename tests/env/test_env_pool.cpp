@@ -20,7 +20,7 @@
 namespace {
 
 std::string carla_dir() {
-    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla";
+    return std::string(SPC_REPO_ROOT) + "/maps/carla";
 }
 
 SimEnvConfig small_config() {
@@ -461,6 +461,75 @@ TEST_CASE(the_even_worker_spread_is_the_plan_of_a_pool_that_asks_for_it) {
     spc::EnvPool *unpinned = spc::env_pool_create(small_config(), pool_config(2, 2, false));
     CHECK(spc::env_pool_worker_plan_text(unpinned).empty());
     spc::env_pool_destroy(unpinned);
+}
+
+// Not in the reference (EnvPoolConfig::worker_order_by_cache_domain, the trainer's runtime.deterministic): a pinned
+// pool with dedicated maps then gives the maps to the workers an unpinned pool gives them to, so it collects the
+// same data whether it pins or not, with worker threads or executors, and on whichever CPUs it runs.
+TEST_CASE(a_pool_in_cache_domain_order_collects_the_data_of_an_unpinned_pool_on_any_cpus) {
+    const std::vector<int> process_cpus = spc::current_thread_affinity();
+    const std::vector<spc::CpuCore> all_cores = spc::read_cpu_cores(process_cpus);
+    struct Run {
+        std::vector<double> share_bounds;
+        std::vector<RecvDigest> digests;
+        std::string plan;
+    };
+    auto run = [&](bool pin, bool executors, bool by_cache_domain) {
+        spc::EnvPoolConfig config = pool_config(8, 2, false);
+        config.dedicated_maps = true;  // the 8 maps, one per worker
+        config.pin_workers = pin;
+        config.reserve_driver_core = false;
+        config.worker_executors = executors;
+        config.worker_order_by_cache_domain = by_cache_domain;
+        spc::EnvPool *pool = spc::env_pool_create(small_config(), config);
+        Run result;
+        for (const spc::CacheDomainShare &share : spc::env_pool_worker_shares(pool)) {
+            result.share_bounds.push_back(share.start);
+            result.share_bounds.push_back(share.end);
+        }
+        result.plan = spc::env_pool_worker_plan_text(pool);
+        spc::env_pool_async_reset(pool, 11);
+        result.digests = run_steps(pool, 60);
+        spc::env_pool_destroy(pool);
+        return result;
+    };
+    const Run unpinned = run(false, false, false);
+    REQUIRE(unpinned.share_bounds.size() == size_t{16});
+    CHECK(run(false, false, true).digests == unpinned.digests);  // without pinning the order has nothing to deal out
+    for (bool executors : {false, true}) {
+        const Run pinned = run(true, executors, true);
+        CHECK_EQ(pinned.share_bounds, unpinned.share_bounds);
+        CHECK(pinned.digests == unpinned.digests);
+    }
+    // the reference's order deals the maps along the cache domains: with two domains among the CPUs, other maps
+    std::set<std::string> domains;
+    for (const spc::CpuCore &core : all_cores) domains.insert(core.cache_domain);
+    const Run reference_order = run(true, true, false);
+    if (domains.size() > 1) {
+        CHECK(reference_order.share_bounds != unpinned.share_bounds);
+        CHECK(reference_order.digests != unpinned.digests);
+    } else {
+        test::note("one cache domain: the reference's order gives the same maps here");
+        CHECK(reference_order.digests == unpinned.digests);
+    }
+    // on three cores that span two cache domains where the machine has two: another plan, the same data
+    if (all_cores.size() < 3) {
+        test::note("fewer than three cores: a second CPU set is not checked");
+        return;
+    }
+    std::vector<spc::CpuCore> cores = {all_cores[0]};
+    for (const spc::CpuCore &core : all_cores) {
+        if (cores.size() < 3 && core.cache_domain != all_cores[0].cache_domain) cores.push_back(core);
+    }
+    for (size_t core = 1; core < all_cores.size() && cores.size() < 3; ++core) cores.push_back(all_cores[core]);
+    std::vector<int> cpus;
+    for (const spc::CpuCore &core : cores) cpus.insert(cpus.end(), core.cpus.begin(), core.cpus.end());
+    spc::set_current_thread_affinity(cpus);
+    const Run on_few_cpus = run(true, true, true);
+    spc::set_current_thread_affinity(process_cpus);
+    CHECK_EQ(on_few_cpus.share_bounds, unpinned.share_bounds);
+    CHECK(on_few_cpus.digests == unpinned.digests);
+    CHECK(on_few_cpus.plan != run(true, true, true).plan);  // the plan itself is another one
 }
 
 // A pinned pool with one thread per worker or with executors (EnvPoolConfig::worker_executors).

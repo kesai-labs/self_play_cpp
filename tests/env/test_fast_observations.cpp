@@ -30,7 +30,7 @@
 namespace {
 
 std::string carla_dir() {
-    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla";
+    return std::string(SPC_REPO_ROOT) + "/maps/carla";
 }
 
 // One worker's buffers.
@@ -518,7 +518,7 @@ TEST_CASE(training_maps_equal_the_references) {
     // 8 of the 128 maps the training runs on (affine-augmented CARLA towns), at the training's 1,024 agents
     SimEnvConfig config = base_config();
     std::snprintf(config.map_dir, sizeof config.map_dir, "%s",
-                  (std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla_128_affine_aug").c_str());
+                  (std::string(SPC_REPO_ROOT) + "/maps/carla_128_affine_aug").c_str());
     config.num_maps = 8;
     config.allow_map_subset = true;
     config.num_agents = 1024;

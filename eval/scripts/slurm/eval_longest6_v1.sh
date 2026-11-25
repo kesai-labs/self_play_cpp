@@ -28,7 +28,7 @@
 #                              C++); default: the repository's build, as SPC_COSIM_SERVER
 #   CARLA_ROOT, GARAGE_WORK_DIR  the CARLA 0.9.10.1 install and the carla_garage checkout
 #   GARAGE_PY, SERVER_PY       python of the `garage` conda env; python of the job's own helper steps and of the HTML
-#                              report of REPORT=1, which imports opengigaflow ($VENV, job_env.sh)
+#                              report of REPORT=1 ($VENV, job_env.sh)
 #   ROUTE_DIR, ROUTES_XML      the split route xmls; the combined longest6.xml for the parser and the gallery
 #   SCENARIOS (1)              1 = eval_scenarios.json, 0 = no_scenarios.json
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; empty = seed 100, legacy layout
@@ -43,13 +43,13 @@
 #   OBS_HTML (1 = failures)    replay pages of the route runs with a flagged infraction or failed status; all; 0 = none
 #   REPORT (0)                 1 = scripts/eval/analyze_carla_cosim.py's HTML report in $OUT/report (needs LOGGING=1)
 #   TIDY (1)                   0 = keep every file
-#   WANDB_REPORT (0)           1: results.csv's DS becomes the run's final_eval/longest6_v1_DS in wandb
+#   WANDB_REPORT               refused: no report of its own since 2026-11-25 (the kesai scripts' REPORT_TO_WANDB=1)
 #   LIBTIFF5_COMPAT (1)        no libtiff.so.5 for the egg: the garage env's, else a link to the system .so.6; 0 = never link
 #   COSIM_MAX_SPEED_MPS, COSIM_ZERO_PARTNER_STOPPED_TIME, COSIM_VRU_SIZE_PAD_M, COSIM_OBS_SLOTS_PARTNERS_N,
 #   COSIM_PEDAL_YELLOW_MARGIN  the shadow env's eval settings (spc_cosim_server --print-settings, the reference's
 #                              COSIM_EVAL_DEFAULTS); set one only for an ablation
 #   COSIM_TOWN_BIN_DIR         folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
-#                              trained on another map version than opengigaflow/resources/carla (empty: that folder)
+#                              trained on another map version than the repository's maps/carla (empty: that folder)
 #   COMPLETE_RUN               an existing $OUT: reruns in place its route runs without a valid record with the settings
 #                              of its run_info.txt (CKPT must match); a requeued job completes its own folder this way
 set -u
@@ -59,7 +59,7 @@ RUN_DIR=${RUN_DIR:-experiments/my_run}
 export CARLA_ROOT=${CARLA_ROOT:-/path/to/CARLA_0.9.10.1}
 export GARAGE_WORK_DIR=${GARAGE_WORK_DIR:-/path/to/carla_garage}
 export GARAGE_PY=${GARAGE_PY:-/path/to/envs/garage/bin/python}   # cp37: the CARLA 0.9.10 egg
-export SERVER_PY=${SERVER_PY:-$VENV/bin/python}                  # helper steps; REPORT=1 imports opengigaflow with it
+export SERVER_PY=${SERVER_PY:-$VENV/bin/python}                  # helper steps and the HTML report of REPORT=1
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
 # not in the reference: the policy server in C++, on the run's own model file. The reference's Python server
 # (POLICY_SERVER=python up to 2026-11-24) is no longer in this checkout.
@@ -133,7 +133,11 @@ OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; a
 case "$OBS_HTML" in 1) OBS_HTML=failures ;; 0|failures|all) ;; *) echo "OBS_HTML=\"$OBS_HTML\" must be 0, 1, failures or all"; exit 1 ;; esac
 REPORT=${REPORT:-0}
 TIDY=${TIDY:-1}
-WANDB_REPORT=${WANDB_REPORT:-0}
+if [ "${WANDB_REPORT:-0}" != 0 ]; then  # the job's own report (the reference's eval_wandb_report.py) went on 2026-11-25
+    echo "WANDB_REPORT=$WANDB_REPORT: this job has no wandb report of its own; the kesai scripts report its result at" \
+         "the end of the job with REPORT_TO_WANDB=1 (scripts/kesai/eval_then_report.sh)" >&2
+    exit 1
+fi
 case "${COSIM_TOWN_BIN_DIR:-}" in "") unset COSIM_TOWN_BIN_DIR ;; /*) ;; *) COSIM_TOWN_BIN_DIR=$PD/$COSIM_TOWN_BIN_DIR ;; esac
 # a COSIM_* setting assigned above reaches the policy servers only when exported
 for setting_name in "${!COSIM_@}"; do export "$setting_name"; done
@@ -165,7 +169,7 @@ case "$SEEDS" in "0 1 2") ;; "") TAG=${TAG}_legacyseed ;; *) TAG=${TAG}_seeds$(e
 TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}${COSIM_ZERO_PARTNER_STOPPED_TIME+_zerostopped$COSIM_ZERO_PARTNER_STOPPED_TIME}
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N+_partners${COSIM_OBS_SLOTS_PARTNERS_N:-trained}}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
-case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$PD/opengigaflow/resources/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
+case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=${COMPLETE_RUN:-$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}
 mkdir -p "$OUT/routes" "$OUT/aggregate"
@@ -222,10 +226,6 @@ export COSIM_DEVICE=${COSIM_DEVICE:-cpu}
 export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-20000}
 export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; the job renders all pages into $OUT/obs_html at its end
 
-# the simulator binding for SERVER_PY: only the HTML report imports opengigaflow (analyze_carla_cosim.py)
-if [ "$REPORT" = "1" ]; then
-    PATH="$(dirname "$SERVER_PY"):$PATH" bash "$PD/scripts/slurm/build_ext_if_changed.sh" "$PD" || exit 1
-fi
 export COSIM_SERVER_BINARY=$SPC_COSIM_SERVER
 echo "policy server: $SPC_COSIM_SERVER"
 # the shadow env's eval settings of this run: the defaults unless set, validated against the checkpoint's run
@@ -476,13 +476,6 @@ if rows:
         print(f"over seeds: DS {statistics.mean(ds.values()):.2f} +- {statistics.pstdev(ds.values()):.2f}  "
               f"RC {statistics.mean(rc.values()):.2f} +- {statistics.pstdev(rc.values()):.2f}  (population std over {len(by_seed)} seeds, as in results.csv)")
 EOF
-# VENV holds wandb; the script reads results.csv and the route records and never imports opengigaflow
-if [ "$WANDB_REPORT" = "1" ] && [ "$SCENARIOS" = "1" ]; then
-    env -u PYTHONPATH "$VENV/bin/python" "$PD/opengigaflow/ocean/evaluation_utils/eval_wandb_report.py" \
-        longest6_v1 "$OUT/aggregate/results.csv" --run-dir "$(dirname "$CKPT")" --expected-episode-count $((TOTAL_UNITS * REPETITIONS)) \
-        || echo "wandb report failed (results above are unaffected)"
-fi
-
 REPORT_ARGS=()
 [ "$OBS_HTML" != "0" ] && REPORT_ARGS+=(--obs-html-dir "$OUT/obs_html")
 if [ "$REPORT" = "1" ] && [ "$LOGGING" = "1" ]; then

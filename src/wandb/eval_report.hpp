@@ -1,5 +1,5 @@
 // The report of one evaluation result into the wandb run that trained the checkpoint: `spc_wandb report`. It leaves
-// on the server what the reference's Python report leaves there (eval/opengigaflow/ocean/evaluation_utils/
+// on the server what the reference's Python report leaves there (its opengigaflow/ocean/evaluation_utils/
 // eval_wandb_report.py: wandb.init(resume="must"), log(metrics), summary.update(sources), finish()), with the
 // requests of wandb_api.hpp and without wandb's library.
 //

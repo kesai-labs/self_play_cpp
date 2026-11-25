@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
         replies.push_back({control->array_items[0].number_value, control->array_items[1].number_value,
                            control->array_items[2].number_value});
     }
-    auto settings = spc::cosim_settings_from_environment(std::string(SPC_REPO_ROOT) + "/eval/opengigaflow/resources/carla");
+    auto settings = spc::cosim_settings_from_environment(std::string(SPC_REPO_ROOT) + "/maps/carla");
     if (!settings) {
         std::println(stderr, "{}", settings.error());
         return 2;

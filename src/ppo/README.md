@@ -81,6 +81,9 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   threads; workers / threads per cache domain: ..." (the pinning plan, `describe_worker_plan`), and at the end
   "rank r: a rollout took ... s on average" (all rollouts of the process but the first). The lines of ranks other
   than 0 reach the log when the job ends. `runtime.even_worker_spread` changes the plan (`src/env/README.md`).
+  With `runtime.deterministic` (off by default: it costs 3 % SPS) the plan line ends with "; the workers take their
+  places cache domain after cache domain (runtime.deterministic)", and a seed trains the same model on any CPUs,
+  the one of a run whose workers are not pinned (`src/env/README.md`, "Which worker gets which place").
   With `runtime.worker_executors` (on by default; one thread per hardware thread runs the workers' steps,
   `src/env/README.md` "Executors") the plan line ends with "; an executor thread per hardware thread runs the
   workers' steps" and a third line follows at the end: "rank r: x % of the worker steps ran on an executor of

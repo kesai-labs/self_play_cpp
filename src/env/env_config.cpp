@@ -197,14 +197,14 @@ std::string env_config_error(const SimEnvConfig &env_config) {
     return {};
 }
 
-std::string resolve_map_dir(const SimEnvConfig &env_config) {
-    std::string map_dir(env_config.map_dir);
+std::string resolve_resource_path(const std::string &path) {
+    if (path.empty() || path.front() == '/') return path;
     const char *resource_root = std::getenv("SPC_RESOURCE_ROOT");
-    if (map_dir.empty() || map_dir.front() == '/' || resource_root == nullptr || resource_root[0] == '\0') {
-        return map_dir;
-    }
-    return (std::filesystem::path(resource_root) / map_dir).string();
+    const std::string root = resource_root != nullptr && resource_root[0] != '\0' ? resource_root : SPC_REPO_ROOT;
+    return (std::filesystem::path(root) / path).string();
 }
+
+std::string resolve_map_dir(const SimEnvConfig &env_config) { return resolve_resource_path(env_config.map_dir); }
 
 void set_resource_root(const std::string &resource_root) {
     if (resource_root.empty()) return;

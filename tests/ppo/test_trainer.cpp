@@ -1,6 +1,7 @@
 // The trainer end to end on a tiny configuration with the real simulator: the run directory it writes, bit-exact
 // reproducibility of a run (worker threads, GPU reductions and random draws included), and resuming.
 #include "comm/comm.hpp"
+#include "env/cpu_topology.hpp"
 #include "io/safetensors.hpp"
 #include "ppo/checkpoint.hpp"
 #include "ppo/policy_config.hpp"
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <sys/wait.h>
 
@@ -24,7 +26,7 @@ namespace fs = std::filesystem;
 // 2 workers x 64 agents x 16 steps = 2048 transitions per epoch, minibatches of 512, a 64-wide policy, the eight
 // evaluation maps (the 128 training maps take half a minute to load).
 constexpr const char *TINY_OVERRIDES[] = {
-    "vec.num_envs=2", "env.num_agents=64", "env.map_dir=opengigaflow/resources/carla", "env.num_maps=8",
+    "vec.num_envs=2", "env.num_agents=64", "env.map_dir=maps/carla", "env.num_maps=8",
     "env.scenario_length=40", "env.init_step_min_horizon=20", "train.bptt_horizon=16",
     "train.minibatch_size=512", "train.max_minibatch_size=512", "train.checkpoint_interval=2",
     "policy.ego_input_size=64", "policy.partner_input_size=64", "policy.lane_input_size=64",
@@ -62,8 +64,8 @@ std::string read_file(const std::string &path) {
 int line_count(const std::string &text) { return (int) std::count(text.begin(), text.end(), '\n'); }
 
 void run(TrainerConfig config, int epochs) {
-    // maps are addressed relative to the reference checkout
-    setenv("SPC_RESOURCE_ROOT", SPC_REFERENCE_ROOT, 1);
+    // maps are addressed relative to this repository (maps/carla)
+    setenv("SPC_RESOURCE_ROOT", SPC_REPO_ROOT, 1);
     config.train.stop_after_epochs = epochs;
     Comm comm;
     CHECK_EQ(trainer_run(config, comm), 0);
@@ -78,7 +80,7 @@ struct BinaryRun {
 // Starts the trainer binary on the tiny configuration for one epoch: for runs that must end with an error, which
 // ends the process. extra_overrides: further "section.key=value" arguments.
 BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &extra_overrides) {
-    std::string command = std::format("SPC_RESOURCE_ROOT='{}' '{}' train", SPC_REFERENCE_ROOT, SPC_TRAIN_BINARY);
+    std::string command = std::format("SPC_RESOURCE_ROOT='{}' '{}' train", SPC_REPO_ROOT, SPC_TRAIN_BINARY);
     for (const char *override_text : TINY_OVERRIDES) command += std::format(" {}", override_text);
     const std::string log_path = data_dir + "_binary.log";
     command += std::format(" train.data_dir='{}' run_name={} train.stop_after_epochs=1 {} > '{}' 2>&1", data_dir,
@@ -340,6 +342,45 @@ TEST_CASE(worker_executors_train_the_model_of_worker_threads) {
             CHECK(models.back().size() > 100000);
         }
         CHECK(models[0] == models[1]);
+    }
+}
+
+// runtime.deterministic: pinned workers take their places cache domain after cache domain, and the model is the one
+// of a run whose workers are not pinned, whatever the CPUs are. Without it the maps follow the cache domains, so on a
+// machine with two domains among its CPUs the pinned default trains another model.
+TEST_CASE(deterministic_trains_the_model_of_unpinned_workers) {
+    struct Variant {
+        const char *name;
+        std::vector<const char *> overrides;
+    };
+    const Variant variants[] = {
+        {"trainer_unpinned", {"runtime.pin_workers=false"}},
+        {"trainer_deterministic", {"runtime.pin_workers=true", "runtime.deterministic=true"}},
+        {"trainer_deterministic_threads",
+         {"runtime.pin_workers=true", "runtime.deterministic=true", "runtime.worker_executors=false"}},
+        {"trainer_pinned_default", {"runtime.pin_workers=true"}},
+    };
+    std::vector<std::string> models;
+    for (const Variant &variant : variants) {
+        TrainerConfig config = tiny_config(fresh_dir(variant.name));
+        REQUIRE(config_apply_override(config, "vec.num_envs=4").has_value());
+        REQUIRE(config_apply_override(config, "vec.batch_size=2").has_value());
+        for (const char *override_text : variant.overrides) REQUIRE(config_apply_override(config, override_text).has_value());
+        REQUIRE(config.runtime.dedicated_maps);
+        REQUIRE(config_validate(config).has_value());
+        run(config, 3);
+        models.push_back(read_file(config.train.data_dir + "/final_model.safetensors"));
+        CHECK(models.back().size() > 100000);
+    }
+    CHECK(models[1] == models[0]);
+    CHECK(models[2] == models[0]);
+    std::set<std::string> domains;
+    for (const spc::CpuCore &core : spc::read_cpu_cores(spc::current_thread_affinity())) domains.insert(core.cache_domain);
+    if (domains.size() > 1) {
+        CHECK(models[3] != models[0]);
+    } else {
+        test::note("one cache domain: the pinned default trains the same model here");
+        CHECK(models[3] == models[0]);
     }
 }
 

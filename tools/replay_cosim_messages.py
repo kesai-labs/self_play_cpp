@@ -1,6 +1,5 @@
-"""Replays a CARLA route's recorded policy-server messages into a policy server and compares its replies with the
-recorded ones: the offline check of the C++ server (spc_cosim_server) against the reference's (policy_server.py) on
-routes that CARLA really drove.
+"""Replays a CARLA route's recorded policy-server messages into the C++ policy server (spc_cosim_server) and compares
+its replies with the recorded ones: the offline check of the server on routes that CARLA really drove.
 
 The leaderboard agent records a route with COSIM_RECORD_DIR=<dir> (eval/cosim/server_link.py):
 <tag>.messages.jsonl (init, every tick, finish) and <tag>.replies.jsonl (config, ready, every
@@ -8,32 +7,23 @@ control, done). Replay them with the same COSIM_* settings as the recorded run (
 
     python tools/replay_cosim_messages.py <dir>/<tag>.messages.jsonl --checkpoint <run>/final_model.safetensors \\
         --server build/release/src/app/spc_cosim_server
-    PYTHONDONTWRITEBYTECODE=1 python tools/replay_cosim_messages.py <dir>/<tag>.messages.jsonl \\
-        --checkpoint <run>/final_model.pt --python <reference checkout>/.venv/bin/python [--reference <checkout>]
 
---python runs the reference's policy_server.py, which eval/ no longer holds: from a temporary copy of eval/ with the
-reference's server files put back from the reference checkout (tools/reference_cosim.py; the simulator binding as
-eval/ has it built for that Python), started through the agents' link like spc_cosim_server. Its model file is the
-run's .pt file (tools/convert_checkpoint.py to-pt, next to the run's config.yaml and config_full.yaml).
+(Until 2026-11-25 a --python option replayed into the reference's Python server too; it went with eval/opengigaflow.
+No recorded route exists any more: the cluster's were deleted on 2026-11-25, so record a new one first.)
 
 Prints the largest difference of steer, throttle and brake and the ticks beyond --tolerance (as bursts of consecutive
 ticks with the largest difference of each); exit code 1 if there are
-any. Standard library only (any Python 3.7+); writes nothing but what the server writes (COSIM_TELEMETRY, ...) and,
-with --python, the temporary copy, which it removes at the end.
+any. Standard library only (any Python 3.7+); writes nothing but what the server writes (COSIM_TELEMETRY, ...).
 """
 
 import argparse
 import json
 import os
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "eval" / "cosim"))
-sys.path.insert(0, str(REPO_ROOT / "tools"))
-import reference_cosim  # noqa: E402  (tools/reference_cosim.py: the reference's server from the reference checkout)
 from server_link import PolicyServerLink  # noqa: E402  (eval/cosim/server_link.py: the agent's link)
 
 
@@ -41,14 +31,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("messages", help="<tag>.messages.jsonl of a recorded route")
     parser.add_argument("--checkpoint", required=True, help="the model file the server loads")
-    server = parser.add_mutually_exclusive_group(required=True)
-    server.add_argument("--server", help="spc_cosim_server")
-    server.add_argument("--python", help="a Python that runs the reference's policy_server.py (its .venv's)")
-    parser.add_argument(
-        "--reference",
-        default=str(reference_cosim.DEFAULT_REFERENCE_ROOT),
-        help="--python: the reference checkout the server's files are read from (default: %(default)s)",
-    )
+    parser.add_argument("--server", required=True, help="spc_cosim_server")
     parser.add_argument("--replies", help="the recorded replies (default: <tag>.replies.jsonl next to the messages)")
     parser.add_argument("--tolerance", type=float, default=1e-4, help="largest pedal difference that counts as equal")
     parser.add_argument("--route-tag", default="replayed", help="the server's file stem for its outputs")
@@ -61,23 +44,8 @@ def main():
     recorded = [json.loads(line) for line in replies_path.read_text().splitlines() if line]
     recorded_controls = [reply["control"] for reply in recorded if reply.get("type") == "control"]
     os.environ.pop("COSIM_RECORD_DIR", None)
-    work_dir = None
-    if args.server:
-        os.environ["COSIM_SERVER_BINARY"] = args.server
-    else:
-        work_dir = Path(tempfile.mkdtemp(prefix="replay_reference_server_")).resolve()
-        try:
-            tree = reference_cosim.materialize(args.reference, work_dir / "eval")
-            server_path = work_dir / "reference_policy_server"
-            os.environ["COSIM_SERVER_BINARY"] = str(reference_cosim.write_server_wrapper(tree, args.python, server_path))
-        except BaseException:
-            shutil.rmtree(str(work_dir))
-            raise
-    try:
-        replay(args, messages_path, recorded_controls)
-    finally:
-        if work_dir is not None:
-            shutil.rmtree(str(work_dir))
+    os.environ["COSIM_SERVER_BINARY"] = args.server
+    replay(args, messages_path, recorded_controls)
 
 
 def replay(args, messages_path, recorded_controls):

@@ -1,8 +1,8 @@
 // The headline number of a finished evaluation, read from its result file, and the run the result belongs to.
 // Files only, no network: the report that sends the number is eval_report.hpp.
 //
-// This is the reading half of the reference's report, eval/opengigaflow/ocean/evaluation_utils/eval_wandb_report.py
-// (copied from PufferDrive), with the same evaluation types, files, checks and refusals:
+// This is the reading half of the reference's report, opengigaflow/ocean/evaluation_utils/eval_wandb_report.py
+// (PufferDrive; this repository's copy went with eval/opengigaflow on 2026-11-25), with the same evaluation types, files, checks and refusals:
 //
 //   type                 result file                headline metric (on the run's page)          refused when
 //   longest6_v1, _v2     results.csv                final_eval/longest6_<v>_DS                   not exactly one

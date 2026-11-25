@@ -12,7 +12,7 @@
 namespace {
 
 std::string carla_dir() {
-    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla";
+    return std::string(SPC_REPO_ROOT) + "/maps/carla";
 }
 
 // One worker's buffers.

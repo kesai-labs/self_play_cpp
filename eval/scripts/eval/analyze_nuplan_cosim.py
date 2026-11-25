@@ -20,10 +20,7 @@ from nuplan.common.maps.maps_datatypes import SemanticMapLayer  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nuplan_log_remap  # noqa: E402  logs written on another machine (cluster paths, planner classes)
 import nuplan_run_layout  # noqa: E402
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT))
-from opengigaflow.ocean.cosim.mp4 import write_mp4  # noqa: E402
+from mp4 import write_mp4  # noqa: E402  (scripts/eval/mp4.py)
 
 SCORE_COLS = [
     "score",

@@ -15,7 +15,7 @@
 namespace {
 
 std::string reference_map(const char *name) {
-    return std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/resources/carla/" + name;
+    return std::string(SPC_REPO_ROOT) + "/maps/carla/" + name;
 }
 
 bool contains(const std::string &text, const std::string &part) {
@@ -154,7 +154,8 @@ bool same_field(const Field &a, const Field &b) {
 
 }  // namespace
 
-// sim_env_config.h rule: one field per YAML key, same order, YAML default.
+// sim_env_config.h rule: one field per YAML key, same order, YAML default; except map_dir, whose default is the same
+// training set in this repository (maps/carla_128_affine_aug, maps/README.md) instead of the reference's folder.
 TEST_CASE(env_config_fields_match_the_yaml_keys_order_and_defaults) {
     std::vector<std::vector<std::string>> yaml = golden::read_token_lines(golden::sim_golden_path("env_yaml_defaults.txt"));
     const SimEnvConfig defaults{};
@@ -166,6 +167,10 @@ TEST_CASE(env_config_fields_match_the_yaml_keys_order_and_defaults) {
         CHECK_EQ(std::string(std::meta::identifier_of(member)), line[0]);
         SimEnvConfig expected{};
         golden::set_env_field(expected, line[0], line[1], line.size() > 2 ? line[2] : std::string());
+        if (line[0] == "map_dir") {
+            CHECK_EQ(line.size() > 2 ? line[2] : std::string(), std::string("opengigaflow/resources/carla_128_affine_aug"));
+            golden::set_env_field(expected, "map_dir", line[1], "maps/carla_128_affine_aug");
+        }
         if (!CHECK(same_field(defaults.[:member:], expected.[:member:]))) test::note("default differs: " + line[0]);
         ++field_idx;
     }

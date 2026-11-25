@@ -35,7 +35,7 @@
 #   COSIM_OBS_HTML_MAX_SCORE (0.9)  failures: the scenarios scoring below this
 #   CALLBACKS           + carl_visualization_callback: ground-truth videos of every scenario (14 GB; set OPENCV_FOR_THREADS_NUM=1)
 #   TIDY (1)            scripts/eval/tidy_nuplan_run.py flattens the results; 0 keeps nuPlan's tree
-#   WANDB_REPORT (0)    1: the CLS -> the run's final_eval/nuplan_{reactive,nonreactive}_CLS in wandb
+#   WANDB_REPORT        refused: no report of its own since 2026-11-25 (the kesai scripts' REPORT_TO_WANDB=1)
 #   EVAL_TAG            appended to the result folder's name
 #   EXTRA_HYDRA         further Hydra overrides, space-separated
 # The planner's eval settings are cosim/nuplan_config/planner/opengigaflow_planner.yaml's; each of these overrides one
@@ -59,7 +59,11 @@ THREADS_PER_NODE=${THREADS_PER_NODE:-}
 COSIM_OBS_HTML=${COSIM_OBS_HTML:-infractions}
 CALLBACKS=${CALLBACKS:-"[simulation_log_callback]"}
 WORKER=${WORKER:-ray_distributed}
-WANDB_REPORT=${WANDB_REPORT:-0}
+if [ "${WANDB_REPORT:-0}" != 0 ]; then  # the job's own report (the reference's eval_wandb_report.py) went on 2026-11-25
+    echo "WANDB_REPORT=$WANDB_REPORT: this job has no wandb report of its own; the kesai scripts report its result at" \
+         "the end of the job with REPORT_TO_WANDB=1 (scripts/kesai/eval_then_report.sh)" >&2
+    exit 1
+fi
 EVAL_TAG=${EVAL_TAG:-}
 
 source scripts/slurm/job_env.sh || exit 1
@@ -87,11 +91,10 @@ for path in "$CKPT" "$PY" "$NUPLAN_DEVKIT_ROOT" "$CARL_DEVKIT_ROOT" "$NUPLAN_DAT
     [ -e "$path" ] || { echo "missing $path (the settings are listed at the top of scripts/slurm/eval_nuplan.sh)"; exit 1; }
 done
 case "$CHALLENGES" in
-    closed_loop_reactive_agents_opengigaflow) CHALLENGE_TAG=""; WANDB_EVAL_TYPE=nuplan_reactive ;;
-    closed_loop_nonreactive_agents_opengigaflow) CHALLENGE_TAG="_nonreactive"; WANDB_EVAL_TYPE=nuplan_nonreactive ;;
+    closed_loop_reactive_agents_opengigaflow) CHALLENGE_TAG="" ;;
+    closed_loop_nonreactive_agents_opengigaflow) CHALLENGE_TAG="_nonreactive" ;;
     *) echo "CHALLENGES must be closed_loop_reactive_agents_opengigaflow or closed_loop_nonreactive_agents_opengigaflow"; exit 1 ;;
 esac
-VAL14_SCENARIO_COUNT=1118  # a run that scored fewer scenarios (LIMIT_TOTAL_SCENARIOS, failed simulations) is not reported
 echo "Evaluating checkpoint: $CKPT"
 export NUPLAN_DATA_ROOT NUPLAN_MAPS_ROOT NUPLAN_EXP_ROOT NUPLAN_DEVKIT_ROOT
 mkdir -p "$NUPLAN_EXP_ROOT"
@@ -193,12 +196,6 @@ echo "group -> $GROUP"
 [ -f "$GROUP/obs_html/index.html" ] && echo "obs replays -> $GROUP/obs_html/index.html"
 [ -f "$GROUP/overview.csv" ] && echo "overview -> $GROUP/overview.csv"
 
-# VENV holds wandb; the script reads overview.csv and never imports opengigaflow
-if [ "$WANDB_REPORT" = "1" ] && [ $RUNNER_STATUS -eq 0 ]; then
-    env -u PYTHONPATH "$VENV/bin/python" "$PD/opengigaflow/ocean/evaluation_utils/eval_wandb_report.py" \
-        "$WANDB_EVAL_TYPE" "$GROUP/overview.csv" --run-dir "$RUN_DIR" --expected-episode-count "$VAL14_SCENARIO_COUNT" \
-        || echo "wandb report failed (results above are unaffected)"
-fi
 # the job's own log next to the results
 JOB_LOGS=(experiments/logs/*_"${SLURM_JOB_ID:-none}".out experiments/logs/*_"${SLURM_JOB_ID:-none}".err)
 for job_log in "${JOB_LOGS[@]}"; do

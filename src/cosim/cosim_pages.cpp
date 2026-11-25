@@ -1,6 +1,6 @@
 // The replay pages of a CARLA longest6 run; the rules are in cosim_pages.hpp. Each function names the Python it
 // mirrors (the reference's scripts/eval/render_carla_obs_html.py, eval/scripts/eval/carla_run_layout.py,
-// eval/opengigaflow/viz.py).
+// opengigaflow/viz.py).
 // A record the leaderboard would not write (a score that is not a number, infractions that are not lists of text) is
 // an error here, where the Python would stop with an exception or render something else.
 #include "cosim/cosim_pages.hpp"

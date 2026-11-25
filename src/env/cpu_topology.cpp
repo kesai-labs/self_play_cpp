@@ -188,7 +188,8 @@ std::vector<CacheDomainShare> dedicated_map_shares(std::span<const CacheDomainSh
 }
 
 WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_count, DriverCore driver_core,
-                                      WorkerAffinity worker_affinity, WorkerSpread worker_spread) {
+                                      WorkerAffinity worker_affinity, WorkerSpread worker_spread,
+                                      WorkerOrder worker_order) {
     WorkerPinningPlan plan;
     if (driver_core == DriverCore::reserved && cores.size() > 1) {
         // a driver thread that shares a core with a worker slows that worker's whole buffer
@@ -205,6 +206,29 @@ WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_cou
                 break;
             }
         }
+    }
+    if (worker_order == WorkerOrder::by_cache_domain) {
+        // the same places, dealt out domain after domain: a stable sort of the places by the rank of their domain in
+        // first-seen order
+        std::vector<std::string> domain_keys;
+        std::vector<size_t> domain_ranks;
+        for (const std::string &domain : worker_domains) {
+            size_t rank = static_cast<size_t>(std::find(domain_keys.begin(), domain_keys.end(), domain) - domain_keys.begin());
+            if (rank == domain_keys.size()) domain_keys.push_back(domain);
+            domain_ranks.push_back(rank);
+        }
+        std::vector<size_t> places(worker_domains.size());
+        std::iota(places.begin(), places.end(), size_t{0});
+        std::stable_sort(places.begin(), places.end(),
+                         [&](size_t a, size_t b) { return domain_ranks[a] < domain_ranks[b]; });
+        std::vector<int> ordered_cpus;
+        std::vector<std::string> ordered_domains;
+        for (size_t place : places) {
+            ordered_cpus.push_back(plan.worker_cpus[place]);
+            ordered_domains.push_back(worker_domains[place]);
+        }
+        plan.worker_cpus = std::move(ordered_cpus);
+        worker_domains = std::move(ordered_domains);
     }
     plan.worker_shares = cache_domain_shares(worker_domains);
 

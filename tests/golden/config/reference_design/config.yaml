@@ -85,7 +85,7 @@ env:
   reward_reverse: 0.005
   reward_timestep: 2.5e-05
   reward_overspeed: 0.005
-  map_dir: opengigaflow/resources/carla_128_affine_aug
+  map_dir: maps/carla_128_affine_aug
   num_maps: 128
   allow_map_subset: false
   obs_slots_lane_n: 70

@@ -18,7 +18,8 @@
 #SBATCH --output experiments/logs/sim_ab_%j.log
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
-export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
+# maps/ of this checkout for relative map paths
+export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-$PWD}"
 if [ "$#" -ne 3 ]; then
     echo "usage: sbatch ... tools/cluster_sim_ab.sbatch <rounds> <base checkout> <new checkout>" >&2
     exit 2

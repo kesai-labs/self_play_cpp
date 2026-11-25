@@ -1,7 +1,7 @@
 # reference trace: tools/export_sim_goldens.py trace, case carla8_one_worker
 case carla8_one_worker
 labels cpu
-env map_dir str opengigaflow/resources/carla
+env map_dir str maps/carla
 env num_maps int 8
 env num_agents int 64
 env scenario_length int 40

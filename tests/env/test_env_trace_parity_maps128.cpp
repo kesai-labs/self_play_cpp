@@ -9,7 +9,7 @@ namespace {
 void hold_map_cache_for_this_process(const std::string &case_name) {
     static bool held = false;
     if (held) return;
-    golden::use_reference_resources();
+    golden::use_repository_maps();
     golden::TraceCase trace = golden::load_trace_case(case_name);
     std::vector<std::string> map_files = spc::list_map_files(trace.env_config);
     spc::preload_map_cache(trace.env_config, map_files);  // released by process exit

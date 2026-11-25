@@ -26,8 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import carla_run_layout as layout
 
 import data_utils.mirror_map_bin as mbin
-import opengigaflow
-from opengigaflow.ocean.cosim.mp4 import write_mp4
+from mp4 import write_mp4
 
 
 # Not in the reference: POSITION_PATTERN, page_key and page_name came from render_carla_obs_html.py, which is gone
@@ -110,7 +109,7 @@ class RouteLog:
         self.t = self.ego[:, 0] * self.tick_dt
         town_bin = Path(self.meta["town_bin"])
         if not town_bin.exists():  # log written on another machine: this checkout's copy of the same town bin
-            town_bin = Path(opengigaflow.__file__).resolve().parent / "resources" / "carla" / town_bin.name
+            town_bin = REPO_ROOT.parent / "maps" / "carla" / town_bin.name  # the repository's maps/carla
         bin_data = mbin.read_bin(town_bin)
         lo = self.ego[:, 1:3].min(axis=0) - MAP_CROP_MARGIN_M
         hi = self.ego[:, 1:3].max(axis=0) + MAP_CROP_MARGIN_M

@@ -335,9 +335,8 @@ def design_requirements(metadata):
         requirements.append("policy.backbone_activation=relu")
     if metadata.get("design.encoder_norm") == "rms_norm":
         requirements.append(
-            "RMSNorm encoders (extensions.encoder_norm=rms_norm), which the reference cannot build. The evaluation "
-            "code in eval/ of this repository builds them when the run's config_full.yaml lies next to its "
-            "config.yaml (eval/opengigaflow/ocean/cosim/arch.py, apply_trainer_extensions)")
+            "RMSNorm encoders (extensions.encoder_norm=rms_norm), which the reference cannot build. This "
+            "repository's C++ evaluations build them from the run's config_full.yaml")
     return requirements
 
 

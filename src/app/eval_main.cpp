@@ -2,10 +2,11 @@
 //
 //   spc_eval <benchmark> load_model_path=<run>/final_model.safetensors [section.key=value]...
 //
-// The command line of the reference's `python -m opengigaflow.rl eval <benchmark> ...`: the same benchmark file
-// (eval.benchmark_config, relative to the working directory or to runtime.resource_root), the same settings and
-// defaults, the same scenarios. Run it from this repository's eval/ folder, which holds the benchmark file and the
-// maps, or set runtime.resource_root to it.
+// The command line of the reference's `python -m opengigaflow.rl eval <benchmark> ...`: the same benchmarks (the
+// reference's benchmark file, now src/eval/benchmark.yaml: eval.benchmark_config), the same settings and defaults,
+// the same scenarios. The benchmark file and the maps it names (maps/) are relative paths: they resolve against
+// runtime.resource_root or $SPC_RESOURCE_ROOT when set, else against this repository's root
+// (src/env/env_config.hpp, resolve_resource_path), from any working directory.
 //
 // Several GPUs: start one process per GPU (`srun --mpi=pmix -n <gpus> spc_eval ...`); rank k evaluates shard k of
 // the reference's parallel_eval.py plan (its scenarios and its seed), rank 0 collects the episodes and writes the
@@ -181,11 +182,8 @@ int main(int argc, char **argv) {
     std::expected<EvalArguments, std::string> arguments = eval_parse_arguments(overrides);
     if (!arguments) comm_abort(comm, arguments.error());
     set_resource_root(arguments->trainer.runtime.resource_root);
-    std::filesystem::path benchmark_path = arguments->eval.benchmark_config;
-    if (benchmark_path.is_relative() && std::getenv("SPC_RESOURCE_ROOT") != nullptr && *std::getenv("SPC_RESOURCE_ROOT")) {
-        benchmark_path = std::filesystem::path(std::getenv("SPC_RESOURCE_ROOT")) / benchmark_path;
-    }
-    std::expected<BenchmarkFile, std::string> benchmark_file = load_benchmark_file(benchmark_path.string());
+    const std::string benchmark_path = resolve_resource_path(arguments->eval.benchmark_config);
+    std::expected<BenchmarkFile, std::string> benchmark_file = load_benchmark_file(benchmark_path);
     if (!benchmark_file) comm_abort(comm, benchmark_file.error());
 
     // the whole evaluation, then this rank's shard of it (parallel_eval.py: plan_shards over the processes)

@@ -13,8 +13,8 @@
 // directory in every mode, SPC_NUM_MAPS=n takes the first n maps of it instead of 128 (with a directory of one map
 // and n = 1: the cost of that map), and SPC_REFERENCE_OBSERVATIONS makes the workers of every mode compute observations
 // with the reference's functions instead of sim/fast_observations.h. SPC_DEDICATED_MAPS=r/R makes the workers of
-// `pool` and `peak` run with dedicated maps as rank r of R would (runtime.dedicated_maps). Needs SPC_RESOURCE_ROOT or
-// runs with the reference maps via SPC_REFERENCE_ROOT.
+// `pool` and `peak` run with dedicated maps as rank r of R would (runtime.dedicated_maps). The maps are this
+// repository's maps/ unless SPC_RESOURCE_ROOT names another root (resolve_resource_path).
 // Memory: about 5 GB for the map cache plus 5 MB per worker.
 #include "env/drive_worker.hpp"
 #include "env/env_pool.hpp"
@@ -191,7 +191,6 @@ int run_peak(int worker_count, double seconds) {
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (std::getenv("SPC_RESOURCE_ROOT") == nullptr) setenv("SPC_RESOURCE_ROOT", SPC_REFERENCE_ROOT, 1);
     bool zero_actions = argc > 1 && std::strcmp(argv[argc - 1], "zero") == 0;
     if (argc >= 3 && std::strcmp(argv[1], "single") == 0) return run_single(std::atoi(argv[2]), zero_actions);
     if (argc >= 4 && std::strcmp(argv[1], "pool") == 0) {

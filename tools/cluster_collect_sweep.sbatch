@@ -23,7 +23,10 @@
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
-export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
+# maps/ of this checkout for relative map paths; the reference checkout only for the build (CMake's
+# SPC_REFERENCE_ROOT: the reference's C tests of tests/sim)
+export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-$PWD}"
+REFERENCE_ROOT="${SPC_CLUSTER_REFERENCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
 # NCCL on this cluster, as in tools/cluster_train.sbatch
 cluster_interface=$(ip -o -4 addr show to 192.168.20.0/24 2>/dev/null | head -n 1 | cut -d' ' -f2)
 [ -n "$cluster_interface" ] && export NCCL_SOCKET_IFNAME="$cluster_interface"
@@ -32,7 +35,7 @@ export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 
 echo "== node $(hostname): ${SLURM_NTASKS} rank(s), ${SLURM_CPUS_PER_TASK:-?} CPUs per rank"
 # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
-tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/sweep_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
+tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/sweep_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$REFERENCE_ROOT" || exit 1
 tools/with_build_lock.sh cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target spc_train 2>&1 | tail -2 || exit 1
 
 common_overrides="$1"

@@ -42,7 +42,7 @@ def make_executable(path, text):
 def job(tmp_path):
     root = tmp_path / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "setup.py").write_text("")
+    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     make_executable(bin_dir / "srun", SRUN_STAND_IN)

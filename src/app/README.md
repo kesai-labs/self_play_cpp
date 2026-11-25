@@ -1,8 +1,8 @@
 # app: executables
 
 - `spc_train` (`main.cpp`): the trainer. `spc_train [train] [--config file.yaml]... [section.key=value]...`
-  Environment: `SPC_RESOURCE_ROOT` (directory that a relative `env.map_dir` is resolved against; the reference
-  checkout), `SPC_NUMA_BIND=0` (no NUMA binding), `SPC_COMM_GPU_REDUCE`, `SPC_MPI_INIT_TIMEOUT_SECONDS` (see
+  Environment: `SPC_RESOURCE_ROOT` (directory that a relative `env.map_dir` is resolved against; unset: this
+  repository, whose `maps/` holds the default training set, `maps/README.md`), `SPC_NUMA_BIND=0` (no NUMA binding), `SPC_COMM_GPU_REDUCE`, `SPC_MPI_INIT_TIMEOUT_SECONDS` (see
   `src/comm/README.md`). SIGINT or SIGTERM ends the run after the current epoch with a checkpoint.
 - `spc_bench` (`bench_update.cpp`): stage-by-stage GPU timing of the update and of the inference pass on synthetic
   data. `spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design]`, design = `reference`
@@ -20,8 +20,9 @@
   FP8 plan, PLAN.md 2026-11-23).
 
 - `spc_eval` (`eval_main.cpp`): the self-play evaluation of a trained run, without Python:
-  `spc_eval <benchmark> load_model_path=<run>/final_model.safetensors [section.key=value]...`, run from `eval/` (or
-  with `runtime.resource_root`). One MPI rank per GPU (`srun --mpi=pmix`), each a shard of the benchmark as the
+  `spc_eval <benchmark> load_model_path=<run>/final_model.safetensors [section.key=value]...`, from any working
+  directory (the benchmark file `src/eval/benchmark.yaml` and its maps resolve against the repository, or
+  `runtime.resource_root`). One MPI rank per GPU (`srun --mpi=pmix`), each a shard of the benchmark as the
   reference's `parallel_eval.py` plans it; with `eval.render_filter` each rank then writes the replay pages of its
   shard's failed episodes; rank 0 writes the results into the run. `src/eval/README.md`.
 - `spc_wandb` (`wandb_main.cpp`): uploads a run folder to a Weights & Biases server: `spc_wandb check`,
@@ -48,7 +49,6 @@ uploads the run itself: there are no wandb jobs, `src/wandb/README.md`).
 
 Example (dev PC, 32 GB GPU):
 
-    SPC_RESOURCE_ROOT=/home/jaeger/ordnung/internal/PufferDrive \
     systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 \
     build/release/src/app/spc_train vec.num_envs=16 train.minibatch_size=65536 train.max_minibatch_size=65536 \
         train.data_dir=experiments/example run_name=example tb=true

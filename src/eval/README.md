@@ -4,7 +4,7 @@ The self-play benchmark of a trained run without Python: the port of the referen
 <benchmark>` (PufferDrive at `sim/REFERENCE_COMMIT`: `rl.py eval` and `_run_eval_rollout`,
 `ocean/evaluation_utils/evaluation_utils.py`, `utils.py reduce_environment_metrics`, `scripts/parallel_eval.py`) for
 the benchmarks whose code path is self-play in gigaflow simulation (`selfplay`, `selfplay_fast` of
-`eval/opengigaflow/config/evaluation/benchmark.yaml`). It reads the run directory as the trainer wrote it
+`src/eval/benchmark.yaml`, the reference's benchmark file, with its maps in `maps/`). It reads the run directory as the trainer wrote it
 (`config.yaml`, `config_full.yaml`, `final_model.safetensors`) and writes the results in the layout of the Python
 path's tidied output (the reference's `scripts/eval/tidy_selfplay_eval.py`), which the wandb report reads, with the replay pages of the
 failed episodes (`rl.py _render_eval_failures`, `eval_replay.py`, `viz.py`). The nuPlan, CARLA and AlpaSim evaluations
@@ -48,7 +48,7 @@ re-run repeats its episode bit for bit; `spc_eval` checks that and prints how ma
 ## Running it
 
 ```
-cd eval   # the benchmark file and the maps are relative to it (or: runtime.resource_root=<repository>/eval)
+# from any directory: src/eval/benchmark.yaml and maps/ resolve against the repository (or runtime.resource_root)
 spc_eval selfplay load_model_path=<run>/final_model.safetensors vec.num_envs=60 eval.output_name=<run name>
 srun --mpi=pmix --cpu-bind=none -n 8 --cpus-per-task=60 --gres=gpu:8 spc_eval selfplay ...   # 8 shards
 ```
@@ -103,7 +103,7 @@ and `runtime.pin_workers` (auto: pin when the rank was bound to its GPU's socket
 
 ## Regenerating the goldens
 
-`tools/export_eval_goldens.py` (header comment), run from `eval/` with the reference's venv:
+`tools/export_eval_goldens.py` (removed 2026-11-25; git history) (header comment), run from `eval/` with the reference's venv:
 `trace` (the eval traces and the reference's reports of them), `actions` (PyTorch's mean and mode actions and the
 replay outputs, needs the GPU), `numbers` (Python's repr and numpy's sums), `replay` (a re-run with the reference's
 capture, the page and the gallery), `tidy` (the tidy step's failure tables and gallery, from the trace goldens).

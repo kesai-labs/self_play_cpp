@@ -33,7 +33,7 @@ env inactive_agent_threshold float 0x1.999999999999ap-2
 env init_mode str create_all_valid
 env init_step int 0
 env init_step_min_horizon int 20
-env map_dir str ${EVAL_ROOT}/opengigaflow/resources/carla
+env map_dir str ${REPO_ROOT}/maps/carla
 env max_agents_per_env int 50
 env max_goal_spacing float 0x1.9000000000000p+7
 env max_scenarios_per_batch null null
@@ -211,7 +211,7 @@ episode step 39 index 0
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 2395910830582153215
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town01.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town01.bin
   scenario_id str Town01
   env_slot float 0x0.0p+0
   summary_type str evaluation_episode
@@ -260,7 +260,7 @@ episode step 39 index 1
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 2697707746544725425
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town02.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town02.bin
   scenario_id str Town02
   env_slot float 0x1.0000000000000p+0
   summary_type str evaluation_episode
@@ -309,7 +309,7 @@ episode step 39 index 2
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 1502242848791957986
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town06.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town06.bin
   scenario_id str Town06
   env_slot float 0x0.0p+0
   summary_type str evaluation_episode
@@ -358,7 +358,7 @@ episode step 39 index 3
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 459464820082669032
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town07.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town07.bin
   scenario_id str Town07
   env_slot float 0x1.0000000000000p+0
   summary_type str evaluation_episode
@@ -407,7 +407,7 @@ episode step 39 index 4
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 1328183955676429366
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town02.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town02.bin
   scenario_id str Town02
   env_slot float 0x0.0p+0
   summary_type str evaluation_episode
@@ -456,7 +456,7 @@ episode step 39 index 5
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 7273299834246422308
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town03.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town03.bin
   scenario_id str Town03
   env_slot float 0x1.0000000000000p+0
   summary_type str evaluation_episode
@@ -545,7 +545,7 @@ episode step 79 index 0
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 1053425824103820755
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town03.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town03.bin
   scenario_id str Town03
   env_slot float 0x0.0p+0
   summary_type str evaluation_episode
@@ -594,7 +594,7 @@ episode step 79 index 1
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 5948445862241850452
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town04.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town04.bin
   scenario_id str Town04
   env_slot float 0x1.0000000000000p+0
   summary_type str evaluation_episode
@@ -643,7 +643,7 @@ episode step 79 index 2
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 3898236064140522736
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town10HD.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town10HD.bin
   scenario_id str Town10HD
   env_slot float 0x0.0p+0
   summary_type str evaluation_episode
@@ -692,7 +692,7 @@ episode step 79 index 3
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 1952997659915667342
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town01.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town01.bin
   scenario_id str Town01
   env_slot float 0x1.0000000000000p+0
   summary_type str evaluation_episode
@@ -741,7 +741,7 @@ episode step 79 index 4
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 2891776226542038867
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town04.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town04.bin
   scenario_id str Town04
   env_slot float 0x0.0p+0
   summary_type str evaluation_episode
@@ -790,7 +790,7 @@ episode step 79 index 5
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 2754957038736823200
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town05.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town05.bin
   scenario_id str Town05
   env_slot float 0x1.0000000000000p+0
   summary_type str evaluation_episode
@@ -879,7 +879,7 @@ episode step 119 index 0
   active_agent_count float 0x1.9000000000000p+5
   episode_timestep float 0x1.4000000000000p+5
   seed int 7774227763374891642
-  map_name str ${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town05.bin
+  map_name str ${REPO_ROOT}/maps/carla/opendrive__Town05.bin
   scenario_id str Town05
   env_slot float 0x0.0p+0
   summary_type str evaluation_episode

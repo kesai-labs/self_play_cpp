@@ -8,9 +8,9 @@ because the leaderboards import it and CARLA's API is Python: `eval/cosim/carla_
 1.0, CARLA 0.9.10.1, Python 3.7, and Leaderboard 2.0, CARLA 0.9.15, Python 3.10; `eval/cosim/README.md`) reads CARLA
 and starts one server per route through `eval/cosim/server_link.py`; it imports nothing of opengigaflow. nuPlan's
 planner: section "nuPlan" below; AlpaSim's driver: section "AlpaSim". The reference's Python server and
-page renderer were removed from `eval/` on 2026-11-24; `tools/reference_cosim.py` puts them back from the reference
+page renderer were removed from `eval/` on 2026-11-24; `tools/reference_cosim.py` (removed 2026-11-25; git history) puts them back from the reference
 checkout (git show at `eval/REFERENCE_COMMIT`, into a temporary copy of `eval/`) for the two tools that still run them:
-`tools/export_cosim_goldens.py` and `tools/replay_cosim_messages.py --python`.
+`tools/export_cosim_goldens.py` (removed 2026-11-25; git history) and `tools/replay_cosim_messages.py --python`.
 
 Every CARLA tick the agent sends a snapshot of the ego and its nearest actors (CARLA frame); the server writes it into
 a shadow env (the simulator in co-sim mode: one policy agent, every other agent slot a partner CARLA moves, CARLA's
@@ -55,7 +55,7 @@ is the run's `final_model.safetensors`, next to its `config.yaml` / `config_full
 `models/*`); no `.pt` file is needed. The options are the reference's environment variables (`CosimSettings` in `cosim_shadow.hpp`):
 `COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1), `COSIM_VRU_SIZE_PAD_M` (0.8),
 `COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_TOWN_BIN_DIR`
-(`eval/opengigaflow/resources/carla` of the repository it was built in), the outputs `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`,
+(`maps/carla` of the repository, `resolve_resource_path`), the outputs `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`,
 `COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`); `COSIM_DEVICE` must be `cpu` or unset. On Leaderboard
 2.0 the agent sends its CaRL-criteria flags with each tick (`"carla_flags"`), on Leaderboard 1.0 its observations, from
 which the server computes them (`cosim_server.hpp`).
@@ -69,7 +69,7 @@ nothing of opengigaflow unless `REPORT=1` asks for the HTML report.
 
 ## What holds (tests in `tests/cosim/`, `eval/tests/cosim/`)
 
-The goldens (`tests/golden/cosim/`, `tools/export_cosim_goldens.py`, which runs the reference's files from the reference
+The goldens (`tests/golden/cosim/`, `tools/export_cosim_goldens.py` (removed 2026-11-25; git history), which runs the reference's files from the reference
 checkout) are the reference's own server on a synthetic Leaderboard 1.0 route through a Town01 junction (300 ticks; a CARLA frame shifted against the stored town offset; all
 36 lights, one light's walk-back off the lanes, one pole far off its junction; two stop signs; five partners incl. a
 walker and a bicycle; the ego runs a red light, passes a stop sign, leaves the road, stops in a queue, starts again,
@@ -124,7 +124,7 @@ scenario. A server holds one city bin: Las Vegas (87 MB) peaks at 646 MB per ser
 and its shared libraries.
 
 What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `eval/tests/cosim/test_nuplan_planner.py`):
-- **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` ran the reference's
+- **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` (removed 2026-11-25; git history) ran the reference's
   planner (put back from the reference checkout) in nuPlan's `run_simulation.py` on three Pittsburgh scenarios of
   nuPlan's mini split (`tests/golden/nuplan/`, with the whole city bin) and recorded the thin planner's messages next
   to what the reference computed. With the reference's policy outputs in the network's place, every observation row,
@@ -137,7 +137,7 @@ What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `ev
 - **In nuPlan, closed loop** (this machine, the golden scenarios): the thin planner's first messages are the
   export's, and its commands stay within 2.2e-6 of the reference planner's over whole scenarios. Val14 on the cluster:
   PLAN.md section 10.
-- **The replay pages byte for byte** (`test_nuplan_pages`): `tools/export_nuplan_page_goldens.py` ran the reference's
+- **The replay pages byte for byte** (`test_nuplan_pages`): `tools/export_nuplan_page_goldens.py` (removed 2026-11-25; git history) ran the reference's
   `render_obs_html.py` (put back from the reference checkout) three times on a synthetic group folder
   (`tests/golden/nuplan/pages_input`: the aggregator's table with the real one's columns, the metric files, replays,
   an older page as the only source of a scenario, a scenario without a score, one nuPlan never scored); every file of
@@ -169,7 +169,7 @@ starts AlpaSim's own wizard, which starts AlpaSim's services in containers and s
 - `alpasim_pages.hpp` (`spc_cosim_pages --alpasim`): the replay pages (the reference's `render_alpasim_obs_html.py`),
   after `eval/scripts/eval/alpasim_page_data.py` read AlpaSim's per-step parquet metrics with AlpaSim's own pandas.
 
-What holds (`tests/cosim/test_alpasim_*.cpp`; goldens `tests/golden/alpasim/` from `tools/export_alpasim_goldens.py`,
+What holds (`tests/cosim/test_alpasim_*.cpp`; goldens `tests/golden/alpasim/` from `tools/export_alpasim_goldens.py` (removed 2026-11-25; git history),
 which runs alpasim-training's teacher, with the reference's `goals.py` and `obs_replay.py` put back, on four NuRec
 scenes closed loop through a stand-in AlpaSim with the evaluation's settings and run 1's model):
 - **Bit for bit with the teacher:** with the reference's policy outputs in the network's place, per tick the steering
@@ -180,7 +180,7 @@ scenes closed loop through a stand-in AlpaSim with the evaluation's settings and
   differs in 0.5 % of cases), on 4,400 values of Python 3.12 (`test_alpasim_bridge`).
 - `results.txt` byte for byte as the reference job's snippet writes it, the official score's rounding, PyYAML's float
   spellings, the scene selection as the reference job's, the camera group as the host's (`test_alpasim_eval`).
-- **The replay pages byte for byte** (`test_alpasim_pages`): `tools/export_alpasim_page_goldens.py` ran the reference's
+- **The replay pages byte for byte** (`test_alpasim_pages`): `tools/export_alpasim_page_goldens.py` (removed 2026-11-25; git history) ran the reference's
   `render_alpasim_obs_html.py` (put back from the reference checkout) three times on a synthetic tidied run
   (`tests/golden/alpasim/pages_input`: scenes passing, colliding at fault, off-road with scoring stopped, failed,
   slow, with steps before the handover, one whose replay is gone, one never scored); every file of `obs_html/` after

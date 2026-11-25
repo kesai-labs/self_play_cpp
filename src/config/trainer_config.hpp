@@ -255,7 +255,8 @@ struct RuntimeConfig {
     // pieces have 2.1 (the second of four ranks on a NUMA node of the cluster); true = they go to the cache domains
     // with the fewest workers per hardware thread. Which worker sits in which domain decides its maps (dedicated_maps
     // and the reference's shares), so the two settings train on the same maps in another order: other numbers for a
-    // seed. The start-up line "rank r: ... workers / threads per cache domain" shows the plan. Stays off (user
+    // seed (not with deterministic, where the worker's index decides its map and the two settings differ only in
+    // time). The start-up line "rank r: ... workers / threads per cache domain" shows the plan. Stays off (user
     // decision of 2026-11-25): with worker_executors the executors of the emptier pieces help the fullest one, and
     // the ranks' rollouts take the same time with either plan (PLAN.md, 2026-11-25 06:50).
     bool even_worker_spread = false;
@@ -279,6 +280,21 @@ struct RuntimeConfig {
     // block then outnumber those of a map in a larger one by that ratio). Changes which maps a rank trains on: the
     // reference draws every sub-environment's map from all maps. Needs at least as many maps as ranks.
     bool dedicated_maps = true;
+    // Not in the reference (user decision of 2026-11-25). true = a seed trains the same model wherever the run
+    // executes, at the price of speed: what makes the model depend on the machine is replaced by its slower form that
+    // does not. Today that is one thing. The workers of a pinned rank take their hardware threads cache domain after
+    // cache domain instead of in the reference's order, so that the worker's index alone decides its map
+    // (dedicated_maps); by default the maps follow the cache domains of the CPUs a rank happens to get, and the same
+    // seed on other CPUs (a job on a shared node, other CPUs per rank) trains another model. The model is then the
+    // one of a run whose workers are not pinned (pin_workers=false), with either worker spread and with or without
+    // executors. It costs 3 % SPS: rollouts take 7 % longer, because an env batch then lies in one cache domain
+    // instead of in all, and a domain's hardware threads idle while its batches wait for the GPU (half-scale copy of
+    // a full run, PLAN.md, 2026-11-25 17:04). Needs dedicated_maps: the reference's map shares follow the cache
+    // domains by construction. Not covered: a model also depends on the number of ranks, and a requeued run does not
+    // continue bit for bit (the FP8 scales kept from earlier steps are not in a checkpoint). Not the reference's
+    // train.torch_deterministic, a PyTorch switch that this trainer only carries in its config files: the same
+    // binary, settings, seed and CPUs give the same model here in any case.
+    bool deterministic = false;
     // The simulator computes observations with the reference's own functions instead of the exact AVX-512 versions
     // of their scans (sim/fast_observations.h). Both give the same values bit for bit; true is slower and exists
     // to measure the difference and to rule the fast versions out when chasing a problem.

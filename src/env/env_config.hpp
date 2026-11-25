@@ -42,8 +42,14 @@ ObservationLayout observation_layout(const SimEnvConfig &env_config);
 // ..." for schema rules, the reference's ValueError text for constructor rules). Training mode: eval_mode is 0.
 std::string env_config_error(const SimEnvConfig &env_config);
 
-// env.map_dir as a path: absolute paths stay; relative ones resolve against $SPC_RESOURCE_ROOT when it is set and
-// non-empty, else they stay relative to the current directory (like the reference, which runs from its root).
+// A resource path (a map folder or file, spc_eval's benchmark file): absolute and empty paths stay; relative ones
+// resolve against $SPC_RESOURCE_ROOT when it is set and non-empty, else against this repository's root (SPC_REPO_ROOT,
+// where maps/ and src/eval/benchmark.yaml are), whatever the working directory. A program copied elsewhere (the
+// cluster's experiments/<run>/programs/spc_train) still names its source tree; the cluster scripts set
+// SPC_RESOURCE_ROOT to the checkout they run from.
+std::string resolve_resource_path(const std::string &path);
+
+// env.map_dir as a path (resolve_resource_path).
 std::string resolve_map_dir(const SimEnvConfig &env_config);
 
 // runtime.resource_root for this process: a non-empty root becomes $SPC_RESOURCE_ROOT (and so what resolve_map_dir

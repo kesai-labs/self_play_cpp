@@ -2,8 +2,8 @@
 // encode_interactive_replay, _pack_replay_binary, render_interactive_replay_zlib, build_gallery_index, and the
 // assembly of eval_replay.py EvalReplayCapture.queue_replay).
 //
-// A page is the reference's viewer (HTML and JavaScript, taken verbatim from eval/opengigaflow/viz.py at build time,
-// extract_viz_templates.cmake) with the replay embedded as base64 chunks of its zlib stream. The replay is a JSON
+// A page is the reference's viewer (HTML and JavaScript, the reference's viz.py templates byte for byte:
+// src/eval/viz_*.html, embedded at build time by embed_viz_templates.cmake) with the replay embedded as base64 chunks of its zlib stream. The replay is a JSON
 // header (the scenario's metadata and where each chunk lies) followed by the chunks: the scenario's roads and traffic
 // controls, the simulator's frames (src/env/eval_worker.hpp EvalReplayCapture), the policy's per-step outputs
 // (EvalReplayPolicy), the observations quantised to int16, the logged trajectories ("ghosts"). The viewer decodes all

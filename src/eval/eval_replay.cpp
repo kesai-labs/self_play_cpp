@@ -3,7 +3,7 @@
 #include "base/check.hpp"
 #include "base/float_formats.hpp"
 #include "eval/eval_report.hpp"
-#include "eval/eval_viz_templates.hpp"  // generated from eval/opengigaflow/viz.py (extract_viz_templates.cmake)
+#include "eval/eval_viz_templates.hpp"  // generated from src/eval/viz_*.html (embed_viz_templates.cmake)
 #include "io/file_util.hpp"
 
 #include <algorithm>

@@ -130,7 +130,7 @@ def test_the_cpp_server_drives_the_golden_route_like_the_reference(tmp_path, mon
     for name in [k for k in os.environ if k.startswith("COSIM_")]:
         monkeypatch.delenv(name)
     monkeypatch.setenv("COSIM_SERVER_BINARY", os.environ["SPC_COSIM_SERVER"])
-    monkeypatch.setenv("COSIM_TOWN_BIN_DIR", str(EVAL_ROOT / "opengigaflow" / "resources" / "carla"))
+    monkeypatch.setenv("COSIM_TOWN_BIN_DIR", str(EVAL_ROOT.parent / "maps" / "carla"))  # the repository's maps/
     monkeypatch.setenv("COSIM_TELEMETRY", str(tmp_path / "telemetry"))
     expected = {}
     for line in (GOLDEN_DIR / "lb1_expected.txt").read_text().splitlines():

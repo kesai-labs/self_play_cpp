@@ -252,7 +252,7 @@ inline TraceReport run_with_env_pool(const golden::TraceCase &trace) {
 }
 
 inline void check_trace_case(const std::string &name, bool through_env_pool) {
-    use_reference_resources();
+    use_repository_maps();
     TraceCase trace = load_trace_case(name);
     if (through_env_pool) {
         check_report(trace, run_with_env_pool(trace), "env_pool");

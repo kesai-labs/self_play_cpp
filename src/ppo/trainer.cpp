@@ -622,6 +622,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     pool_config.worker_executors = worker_executors;
     pool_config.reference_observations = config.runtime.reference_observations;
     pool_config.dedicated_maps = config.runtime.dedicated_maps;
+    pool_config.worker_order_by_cache_domain = config.runtime.deterministic;
     pool_config.map_shard_index = comm.rank;
     pool_config.map_shard_count = comm.world_size;
     pool_config.observations_float16 = true;
@@ -651,8 +652,11 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     }
     // Every rank's own line: the ranks' CPU slices differ in shape, and the plan follows the shape.
     if (const std::string plan_text = env_pool_worker_plan_text(trainer.pool); !plan_text.empty()) {
-        std::println("rank {}: {}{}", comm.rank, plan_text,
-                     worker_executors ? "; an executor thread per hardware thread runs the workers' steps" : "");
+        std::println("rank {}: {}{}{}", comm.rank, plan_text,
+                     worker_executors ? "; an executor thread per hardware thread runs the workers' steps" : "",
+                     config.runtime.deterministic
+                         ? "; the workers take their places cache domain after cache domain (runtime.deterministic)"
+                         : "");
     } else if (config.runtime.worker_executors) {
         std::println("rank {}: the env workers are not pinned, so each of the {} runs on a thread of its own "
                      "(runtime.worker_executors needs pinned workers, runtime.pin_workers)",

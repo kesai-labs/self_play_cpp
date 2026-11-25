@@ -12,12 +12,10 @@ import pandas as pd
 import alpasim_page_data as page_data
 import tidy_alpasim_run as tidy
 import yaml
-from replay_fixtures import blank_replay, relative_tree
-
-from opengigaflow import viz
+from replay_fixtures import relative_tree
 
 
-FRAMES, AGENT_CAP = 20, 2
+FRAMES = 20
 FAIL, SLOW, CLEAN = (
     "clipgt-aaaaaaaa-0000-0000-0000-000000000001",
     "clipgt-aaaaaaaa-0000-0000-0000-000000000002",
@@ -29,12 +27,6 @@ SESSION = {FAIL: "a" * 32, SLOW: "b" * 32, CLEAN: "c" * 32}
 SERIES_SECONDS = np.arange(FRAMES) * 0.1
 INFO_LINE = b"runtime-0-1  | 2026-11-08 08:30:00 INFO: sim event\n"
 HOST_LINE = b"[2026-11-08 08:29:11][alpasim_wizard][WARNING] - host line\n"
-
-
-def _replay():
-    replay = blank_replay(FRAMES, AGENT_CAP)
-    replay["agent_f32"][:, 0, 0] = np.arange(FRAMES)
-    return replay
 
 
 def _row(clipgt):
@@ -103,7 +95,7 @@ def _write_fresh_run(root, aggregated=True, source_exists=True):
     obs = alpagym / "obs_replays"
     obs.mkdir()
     for clipgt in SCENES:
-        viz.save_interactive_replay_zlib({}, _replay(), str(obs / f"{clipgt}.replay.zlib"))
+        (obs / f"{clipgt}.replay.zlib").write_bytes(b"replay the run recorded")  # moved, never read
         (obs / f"{clipgt}.html").write_text("page the run rendered")
     for clipgt in SCENES:
         rollout = wizard / "rollouts" / clipgt / SESSION[clipgt]

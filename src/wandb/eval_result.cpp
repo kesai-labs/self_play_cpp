@@ -1,5 +1,5 @@
 // Reading evaluation results the way the reference's Python report reads them; the rules are in eval_result.hpp,
-// the Python this mirrors is eval/opengigaflow/ocean/evaluation_utils/eval_wandb_report.py.
+// the Python this mirrors is the reference's opengigaflow/ocean/evaluation_utils/eval_wandb_report.py.
 #include "wandb/eval_result.hpp"
 
 #include "base/check.hpp"

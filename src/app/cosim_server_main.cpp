@@ -11,6 +11,7 @@
 // COSIM_* environment variables (src/cosim/cosim_shadow.hpp CosimSettings). Exit code 0 when the route finished or
 // the agent closed the connection, 1 on any error (the message on stderr).
 #include "cosim/cosim_server.hpp"
+#include "env/env_config.hpp"
 
 #include <cctype>
 #include <cstdlib>
@@ -28,7 +29,8 @@ struct Arguments {
     bool print_settings = false;
 };
 
-std::string default_town_bin_dir() { return std::string(SPC_REPO_ROOT) + "/eval/opengigaflow/resources/carla"; }
+// the 8 CARLA towns of this repository (maps/carla, resolve_resource_path)
+std::string default_town_bin_dir() { return spc::resolve_resource_path("maps/carla"); }
 
 std::expected<Arguments, std::string> parse_arguments(int argc, char **argv) {
     Arguments arguments;

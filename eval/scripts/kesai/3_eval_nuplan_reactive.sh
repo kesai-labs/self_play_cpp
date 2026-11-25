@@ -31,7 +31,7 @@ NUPLAN_MAPS_ROOT=$SHARED_DATA/nuplan/maps
 NUPLAN_EXP_ROOT=$PD/experiments/nuplan_exp  # never the login shell's, which lies outside the project folder
 # CPU-bound; a worker plateaus at ~2 GB with every city map cached: 384 stay under ~770 GB of a kesai node's 1 TB
 THREADS_PER_NODE=${THREADS_PER_NODE:-$([ "$CLUSTER" = kesai ] && echo 384 || echo 128)}
-WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job's own report (it wants the key in the job's environment): off
+WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job refuses a report of its own: REPORT_TO_WANDB=1 reports
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 [ "$CITY_BIN_DIR" != "$SHARED_DATA/nuplan/PufferDrive" ] && EVAL_TAG=_bins$(basename "$CITY_BIN_DIR")
 set +a

@@ -1,7 +1,9 @@
 // The configuration of the C++ self-play evaluation (src/eval/eval_config.hpp) against the reference:
-//   - EvalConfig has exactly the keys and defaults of the eval: section of opengigaflow.yaml (eval/ copy);
-//   - the benchmark file (eval/opengigaflow/config/evaluation/benchmark.yaml) reads as the reference reads it, and
-//     malformed files are refused with the line;
+//   - EvalConfig has exactly the keys and defaults of the eval: section of the reference checkout's
+//     opengigaflow.yaml, except benchmark_config (the reference's benchmark file is this repository's
+//     src/eval/benchmark.yaml);
+//   - the benchmark file (src/eval/benchmark.yaml) reads as the reference reads it, and malformed files are refused
+//     with the line;
 //   - eval_setup resolves the env, the seeds, the scenario count and the worker windows exactly as the reference's
 //     eval did for the eval traces (tests/golden/eval/trace_*.txt: every env kwarg of the workers);
 //   - the shard and worker plans of parallel_eval.py and evaluation_utils.
@@ -18,7 +20,8 @@ namespace {
 
 using namespace spc;
 
-const std::string kEvalRoot = std::string(SPC_REPO_ROOT) + "/eval";
+const std::string kBenchmarkFile = std::string(SPC_REPO_ROOT) + "/src/eval/benchmark.yaml";
+const std::string kReferenceYaml = std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/config/opengigaflow.yaml";
 
 std::string read_file(const std::string &path) {
     std::ifstream file(path);
@@ -47,7 +50,7 @@ bool same_settings(const std::vector<cfg::KeyValue> &actual, const std::vector<c
 }
 
 BenchmarkFile reference_benchmark_file() {
-    auto file = load_benchmark_file(kEvalRoot + "/opengigaflow/config/evaluation/benchmark.yaml");
+    auto file = load_benchmark_file(kBenchmarkFile);
     SPC_CHECK(file.has_value(), "{}", file.error());
     return *file;
 }
@@ -66,7 +69,7 @@ std::string make_default_run_dir(const std::string &name) {
 }  // namespace
 
 TEST_CASE(eval_config_has_the_reference_keys_and_defaults) {
-    auto entries = cfg::parse_yaml_subset(read_file(kEvalRoot + "/opengigaflow/config/opengigaflow.yaml"), {});
+    auto entries = cfg::parse_yaml_subset(read_file(kReferenceYaml), {});
     REQUIRE(entries.has_value());
     EvalConfig from_yaml;
     int eval_keys = 0;
@@ -78,6 +81,10 @@ TEST_CASE(eval_config_has_the_reference_keys_and_defaults) {
         if (result.status != cfg::SetStatus::applied) std::print(stderr, "  {}: {}\n", entry.path, result.message);
     }
     CHECK_EQ(eval_keys, (int) key_values(EvalConfig{}).size());  // no key of the YAML is missing here, none extra
+    // the one intended difference: the reference's benchmark file is this repository's src/eval/benchmark.yaml
+    CHECK_EQ(from_yaml.benchmark_config, std::string("opengigaflow/config/evaluation/benchmark.yaml"));
+    CHECK_EQ(EvalConfig{}.benchmark_config, std::string("src/eval/benchmark.yaml"));
+    from_yaml.benchmark_config = EvalConfig{}.benchmark_config;
     CHECK(same_settings(key_values(from_yaml), key_values(EvalConfig{})));
 }
 

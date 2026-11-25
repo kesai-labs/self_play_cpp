@@ -93,7 +93,7 @@ def snapshot(folder):
 def job(tmp_path):
     root = tmp_path / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "setup.py").write_text("")
+    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     bin_dir = tmp_path / "bin"
     make_executable(bin_dir / "nvidia-smi", "#!/bin/bash\necho 'GPU 0: stand-in'\n")
     make_executable(bin_dir / "srun", "#!/bin/bash\necho '  --container-image=NAME'\n")

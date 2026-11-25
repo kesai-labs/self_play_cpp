@@ -309,7 +309,7 @@ tick 297 obs d46a0877 control 0x1.8c19940a675d3p-3 0x0.0p+0 0x1.47ae147ae147bp-1
 tick 298 obs 41ca3470 control 0x1.82245a7497247p-3 0x0.0p+0 0x1.47ae147ae147bp-1 pd 0000 carla 0000 target_speed 0x1.e999990000000p+2 goal 1 1 intent -0x1.4000000000000p+2 -0x1.9644e722fe2c0p-3 held 0 gear 3 lights bbc86fc0 0760a898
 tick 299 obs 47df8ebb control 0x1.78903cc6d55cdp-3 0x0.0p+0 0x1.47ae147ae147bp-1 pd 0000 carla 0000 target_speed 0x1.efffff0000000p+2 goal 1 1 intent -0x1.4000000000000p+2 -0x1.8c1d15326cd40p-3 held 0 gear 3 lights 0da062ab ba059e70
 controller_stats {"accel_abs_err_mps2": 4.714491854824974, "accel_bias_brake_mps2": 4.738889878595385, "accel_bias_by_gear_mps2": {"0": [15, 3.81], "1": [50, 3.89], "2": [63, 4.56], "3": [140, 5.03]}, "accel_bias_throttle_mps2": 2.32628285285096, "ticks": 268, "yaw_rate_gain": 5.1278900514921975e-05}
-world_log_meta {"dt": 0.05, "offset": [-203.99064871042594, 148.50043641424475], "tick_dt": 0.05, "town": "Town01", "town_bin": "${EVAL_ROOT}/opengigaflow/resources/carla/opendrive__Town01.bin", "z_offset": 0.6000000238418579}
+world_log_meta {"dt": 0.05, "offset": [-203.99064871042594, 148.50043641424475], "tick_dt": 0.05, "town": "Town01", "town_bin": "${REPO_ROOT}/maps/carla/opendrive__Town01.bin", "z_offset": 0.6000000238418579}
 world_log dense_route float32 [151, 2] 8de06feb
 world_log ego float32 [300, 7] a18d5811
 world_log light_yellow_s float32 [300, 38] f33e7f6c

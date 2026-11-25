@@ -56,7 +56,7 @@ EvalSetup trace_setup(const golden::EvalTraceCase &trace, const std::string &run
     overrides.insert(overrides.end(), extra_overrides.begin(), extra_overrides.end());
     auto arguments = eval_parse_arguments(overrides);
     SPC_CHECK(arguments.has_value(), "{}", arguments.error());
-    auto file = load_benchmark_file(std::string(SPC_REPO_ROOT) + "/eval/opengigaflow/config/evaluation/benchmark.yaml");
+    auto file = load_benchmark_file(std::string(SPC_REPO_ROOT) + "/src/eval/benchmark.yaml");
     SPC_CHECK(file.has_value(), "{}", file.error());
     golden::use_eval_resources();
     auto setup = eval_setup(*arguments, trace.benchmark, *file, std::nullopt, std::nullopt);

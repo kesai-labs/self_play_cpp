@@ -2,11 +2,11 @@
 
     <python> scripts/check_import_origin.py <checkout root> [<module> ...]   (with the PYTHONPATH of the run that follows)
 
-Imports the modules (default: opengigaflow, its compiled simulator binding and data_utils; the nuPlan launcher names
-its planner, whose process needs no binding any more), then checks where every loaded module of these packages comes
-from. The environments the evaluations run in belong to other checkouts; where one of them is
-installed there in editable mode, its import hook serves every module this checkout lacks (a missing package, or a
-binding that was never built for this interpreter) from that other checkout, without an error.
+Imports the modules (default: data_utils's map helpers; the nuPlan launcher names its planner), then checks where
+every loaded module of the reference's packages (opengigaflow, data_utils) comes from. The environments the
+evaluations run in belong to other checkouts; where one of them is installed there in editable mode, its import hook
+serves every module this checkout lacks from that other checkout, without an error. opengigaflow is no longer in this
+checkout at all (2026-11-25), so any module of it that gets loaded is reported.
 
 Run by every launcher under the interpreter that then runs the policy (scripts/slurm/eval_*.sh), so it must stay
 valid for the oldest of them (Python 3.9, the nuPlan environment). Not in the reference.
@@ -17,8 +17,7 @@ import os
 import sys
 
 REFERENCE_PACKAGES = ("opengigaflow", "data_utils")
-DEFAULT_MODULES = ("data_utils.mirror_map_bin", "opengigaflow", "opengigaflow.ocean.drive.binding")
-BINDING_MODULE = "opengigaflow.ocean.drive.binding"
+DEFAULT_MODULES = ("data_utils.mirror_map_bin",)
 
 
 def is_inside(root, path):
@@ -51,10 +50,7 @@ def main():
     checked_count, foreign = foreign_locations(root, sys.modules)
     if foreign:
         sys.exit("ERROR: imported from outside %s:\n  %s" % (root, "\n  ".join(foreign)))
-    binding = sys.modules.get(BINDING_MODULE)
-    print("imports: %d modules of %s, all from %s (%s)"
-          % (checked_count, " and ".join(REFERENCE_PACKAGES), root,
-             "binding: " + os.path.basename(binding.__file__) if binding is not None else "no simulator binding"))
+    print("imports: %d modules of %s, all from %s" % (checked_count, " and ".join(REFERENCE_PACKAGES), root))
 
 
 if __name__ == "__main__":

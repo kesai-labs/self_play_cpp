@@ -230,7 +230,7 @@ the FP8 instruction's at the same instruction rate, 1,968 against 972 TFLOP/s on
   reference's encoders as PyTorch modules, which are themselves a bf16 step away from its fused kernels in 6 to 8 %
   of the encoder outputs; the file comment has the measured distances and why the tolerances are what they are.
 - `tests/policy/test_policy_init.cpp`, `tests/policy/test_row_independence.cpp` (both designs).
-- Goldens: `tools/export_policy_goldens.py <mode>`, run from the reference checkout with its venv. `small` (in git)
+- Goldens: `tools/export_policy_goldens.py <mode>` (removed 2026-11-25; git history), run from the reference checkout with its venv. `small` (in git)
   is a random 64-wide policy, `full` (gitignored, 184 MB) the released checkpoint; `small_relu`, `small_dense`,
   `small_rms`, `small_design2`, `small_design2_bf16_heads` (in git, 1.6 MB each) and `full_dense`, `full_design2`,
   `full_design2_bf16_heads` (gitignored, 67 MB each) are the design modes described in the script, and

@@ -37,14 +37,14 @@ RunResult run_two_ranks(const std::string &name, const std::string &extra_enviro
     fs::path log_path = directory / "mpirun.log";
     std::string command = std::format(
         "{}SPC_COMM_GPU_REDUCE=host SPC_RESOURCE_ROOT='{}' SPC_MPI_INIT_TIMEOUT_SECONDS=60 '{}' -n 2 --bind-to none --oversubscribe "
-        "'{}' train vec.num_envs=2 env.num_agents=64 env.map_dir=opengigaflow/resources/carla env.num_maps=8 "
+        "'{}' train vec.num_envs=2 env.num_agents=64 env.map_dir=maps/carla env.num_maps=8 "
         "env.scenario_length=40 env.init_step_min_horizon=20 train.bptt_horizon=16 train.minibatch_size=512 "
         "train.max_minibatch_size=512 train.checkpoint_interval=2 policy.ego_input_size=64 "
         "policy.partner_input_size=64 policy.lane_input_size=64 policy.boundary_input_size=64 "
         "policy.traffic_control_input_size=64 policy.context_input_size=64 policy.backbone_hidden_size=64 "
         "policy.actor_hidden_size=64 policy.critic_hidden_size=64 runtime.measure_tensor_core_peak=false "
         "runtime.pin_workers=false train.stop_after_epochs={} train.data_dir='{}' run_name={} {} > '{}' 2>&1",
-        extra_environment, SPC_REFERENCE_ROOT, SPC_MPIEXEC, SPC_TRAIN_BINARY, epochs, (directory / "run").string(), name,
+        extra_environment, SPC_REPO_ROOT, SPC_MPIEXEC, SPC_TRAIN_BINARY, epochs, (directory / "run").string(), name,
         extra_overrides, log_path.string());
     RunResult result{};
     // exit code 75: Open MPI's start-up did not finish in time (src/comm/README.md); it is safe to try again

@@ -79,7 +79,7 @@ def site(tmp_path):
         project_root_setting = project_part
     root = project_part / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "setup.py").write_text("")
+    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     for generic_job in (root / "scripts" / "slurm").glob("eval_*.sh"):
         generic_job.write_text(GENERIC_JOB_STAND_IN)
     inside = project_part / "runs"

@@ -571,7 +571,9 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
                                     pool_config.workers_float_in_cache_domain || pool_config.worker_executors
                                         ? WorkerAffinity::cache_domain
                                         : WorkerAffinity::hardware_thread,
-                                    pool_config.even_worker_spread ? WorkerSpread::even : WorkerSpread::reference);
+                                    pool_config.even_worker_spread ? WorkerSpread::even : WorkerSpread::reference,
+                                    pool_config.worker_order_by_cache_domain ? WorkerOrder::by_cache_domain
+                                                                             : WorkerOrder::reference);
             pool->worker_shares = pool->pinning.worker_shares;
         }
         if (!pool_config.cache_domain_shares_override.empty()) {

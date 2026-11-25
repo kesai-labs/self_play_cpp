@@ -18,8 +18,8 @@
 # reference run k_scaled_0085 on an 8-GPU node, for example
 #   sbatch -w rtx-02 --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:00 --requeue \
 #          --open-mode=append tools/cluster_train.sbatch \
-#          env.map_dir=/cephfs/home/bjaeger/PufferDrive/opengigaflow/resources/carla_128_affine_aug_v21 \
 #          train.seed=1000 train.data_dir=experiments/<name> run_name=<name> tb=true
+# (the maps: the default env.map_dir, maps/carla_128_affine_aug of this checkout, maps/README.md)
 # A requeued or restarted job resumes from experiments/<name>/trainer_state.safetensors.
 # With `wandb=true wandb_project=self_play_cpp wandb_group=<group> tag=<tag>` among the settings the run is uploaded
 # to wandb while it trains (src/wandb/README.md); a requeued job continues the same wandb run. Give every full run
@@ -47,7 +47,10 @@
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
-export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
+# maps/ of this checkout for relative map paths (also for a run's copied programs); the reference checkout only for
+# the build (CMake's SPC_REFERENCE_ROOT: the reference's C tests of tests/sim)
+export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-$PWD}"
+REFERENCE_ROOT="${SPC_CLUSTER_REFERENCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
 # Where a run with wandb=true is uploaded to (server, team, key file). The trainer starts spc_wandb for it, which
 # is built below together with the trainer; a run without wandb=true ignores all of it.
 source tools/wandb_env.sh
@@ -76,7 +79,7 @@ if [ -n "$run_dir" ] && [ -x "$run_dir/programs/spc_train" ] && [ -x "$run_dir/p
     echo "== the run's own programs: $programs ($(head -n 1 "$programs/built_from.txt" 2>/dev/null)), no build"
 else
     # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
-    tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/train_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
+    tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/train_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$REFERENCE_ROOT" || exit 1
     tools/with_build_lock.sh cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target spc_train spc_wandb 2>&1 | tail -3 || exit 1
     if [ -n "$run_dir" ]; then
         mkdir -p "$run_dir/programs" || exit 1

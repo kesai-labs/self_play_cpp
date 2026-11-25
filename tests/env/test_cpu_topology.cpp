@@ -442,6 +442,114 @@ TEST_CASE(the_even_spread_leaves_no_cache_domain_with_a_worker_another_domain_co
     }
 }
 
+// Not in the reference (WorkerOrder::by_cache_domain, the order of a pool with dedicated maps): the reference's places,
+// dealt out domain after domain, so that a worker's index decides its map on any CPUs.
+TEST_CASE(the_order_by_cache_domain_deals_the_references_places_domain_after_domain) {
+    const std::vector<spc::CpuCore> node = synthetic_cores(120);
+    std::vector<std::vector<spc::CpuCore>> layouts;
+    for (int rank = 0; rank < 4; ++rank) layouts.push_back(spc::rank_core_share(node, 4, rank));  // the cluster's slices
+    layouts.push_back(synthetic_cores(16));                         // two whole domains
+    layouts.push_back(synthetic_cores(8));                          // one domain
+    layouts.push_back({{"", {0, 1}}, {"", {2, 3}}, {"", {4, 5}}});  // no cache information: one domain ""
+    {
+        // as a job on a shared node gets its CPUs: pieces of 1, 5 and 3 cores of three domains, one without sibling
+        std::vector<spc::CpuCore> irregular;
+        for (int core : {7, 8, 9, 10, 11, 12, 21, 22, 23}) irregular.push_back(node[static_cast<size_t>(core)]);
+        irregular.back().cpus.pop_back();
+        layouts.push_back(irregular);
+    }
+    auto domain_of = [](const std::vector<spc::CpuCore> &cores, int cpu) {
+        for (const spc::CpuCore &core : cores) {
+            if (std::find(core.cpus.begin(), core.cpus.end(), cpu) != core.cpus.end()) return core.cache_domain;
+        }
+        return std::string("not a CPU of the plan");
+    };
+    int plans = 0, plans_that_differ = 0;
+    for (const std::vector<spc::CpuCore> &cores : layouts) {
+        for (int worker_count : {1, 5, 16, 64, 128}) {
+            for (spc::DriverCore driver : {spc::DriverCore::shared, spc::DriverCore::reserved}) {
+                for (spc::WorkerAffinity affinity : {spc::WorkerAffinity::hardware_thread, spc::WorkerAffinity::cache_domain}) {
+                    for (spc::WorkerSpread spread : {spc::WorkerSpread::reference, spc::WorkerSpread::even}) {
+                        const spc::WorkerPinningPlan reference =
+                            spc::plan_worker_pinning(cores, worker_count, driver, affinity, spread);
+                        const spc::WorkerPinningPlan grouped = spc::plan_worker_pinning(
+                            cores, worker_count, driver, affinity, spread, spc::WorkerOrder::by_cache_domain);
+                        ++plans;
+                        if (grouped.worker_cpus != reference.worker_cpus) ++plans_that_differ;
+                        REQUIRE(grouped.worker_cpus.size() == static_cast<size_t>(worker_count));
+                        REQUIRE(grouped.worker_affinities.size() == static_cast<size_t>(worker_count));
+                        REQUIRE(grouped.worker_shares.size() == static_cast<size_t>(worker_count));
+                        // the same places with the same number of workers each, the same driver core, the same load
+                        CHECK_EQ(sorted(grouped.worker_cpus), sorted(reference.worker_cpus));
+                        CHECK_EQ(grouped.driver_cpus, reference.driver_cpus);
+                        CHECK_EQ(spc::describe_worker_plan(grouped), spc::describe_worker_plan(reference));
+                        // domain after domain, in the order in which the reference's plan first uses the domains
+                        std::vector<std::string> reference_domains, grouped_domains;
+                        for (int cpu : reference.worker_cpus) {
+                            const std::string domain = domain_of(cores, cpu);
+                            if (std::find(reference_domains.begin(), reference_domains.end(), domain) == reference_domains.end()) {
+                                reference_domains.push_back(domain);
+                            }
+                        }
+                        for (int cpu : grouped.worker_cpus) {
+                            const std::string domain = domain_of(cores, cpu);
+                            if (grouped_domains.empty() || grouped_domains.back() != domain) grouped_domains.push_back(domain);
+                        }
+                        CHECK_EQ(grouped_domains, reference_domains);  // no domain comes twice
+                        // a domain's places in the reference's order
+                        for (const std::string &domain : reference_domains) {
+                            std::vector<int> reference_places, grouped_places;
+                            for (int cpu : reference.worker_cpus) if (domain_of(cores, cpu) == domain) reference_places.push_back(cpu);
+                            for (int cpu : grouped.worker_cpus) if (domain_of(cores, cpu) == domain) grouped_places.push_back(cpu);
+                            CHECK_EQ(grouped_places, reference_places);
+                        }
+                        // every worker may run on its place, and with cache-domain affinity on its whole domain
+                        for (int worker = 0; worker < worker_count; ++worker) {
+                            const std::vector<int> &allowed = grouped.worker_affinities[static_cast<size_t>(worker)];
+                            const int cpu = grouped.worker_cpus[static_cast<size_t>(worker)];
+                            CHECK(std::find(allowed.begin(), allowed.end(), cpu) != allowed.end());
+                            for (int other : allowed) CHECK_EQ(domain_of(cores, other), domain_of(cores, cpu));
+                        }
+                        // the domains' shares ascend with the worker index, so the maps dealt along the domains are
+                        // the maps dealt along the worker index: those of a pool that does not pin
+                        for (int worker = 1; worker < worker_count; ++worker) {
+                            CHECK(grouped.worker_shares[static_cast<size_t>(worker - 1)].start
+                                  <= grouped.worker_shares[static_cast<size_t>(worker)].start);
+                        }
+                        struct Maps {
+                            int map_count, shard, shard_count;
+                        };
+                        for (const Maps &maps : {Maps{128, 3, 8}, Maps{16, 0, 1}, Maps{7, 0, 1}}) {
+                            const std::vector<spc::CacheDomainShare> along_domains = spc::dedicated_map_shares(
+                                grouped.worker_shares, worker_count, maps.map_count, maps.shard, maps.shard_count);
+                            const std::vector<spc::CacheDomainShare> along_index =
+                                spc::dedicated_map_shares({}, worker_count, maps.map_count, maps.shard, maps.shard_count);
+                            REQUIRE(along_domains.size() == along_index.size());
+                            for (size_t worker = 0; worker < along_index.size(); ++worker) {
+                                CHECK_EQ(along_domains[worker].start, along_index[worker].start);
+                                CHECK_EQ(along_domains[worker].end, along_index[worker].end);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(plans_that_differ > plans / 4);  // with more than one domain and more than one worker the order is another
+    // the second rank of a cluster node: the first 10 workers in its 2-core piece, then 34, 34, 33 and 17
+    const std::vector<spc::CpuCore> second = spc::rank_core_share(node, 4, 1);
+    const spc::WorkerPinningPlan plan = spc::plan_worker_pinning(second, 128, spc::DriverCore::shared, spc::WorkerAffinity::cache_domain,
+                                                                 spc::WorkerSpread::reference, spc::WorkerOrder::by_cache_domain);
+    std::vector<int> run_lengths;
+    for (size_t worker = 0; worker < plan.worker_cpus.size(); ++worker) {
+        if (worker == 0 || domain_of(second, plan.worker_cpus[worker]) != domain_of(second, plan.worker_cpus[worker - 1])) {
+            run_lengths.push_back(0);
+        }
+        ++run_lengths.back();
+    }
+    CHECK_EQ(run_lengths, (std::vector<int>{10, 34, 34, 33, 17}));
+}
+
 TEST_CASE(read_cpu_cores_groups_siblings_and_cache_domains) {
     std::filesystem::path root = std::filesystem::path(SPC_TEST_OUTPUT_DIR) / "sysfs_cpu";
     std::filesystem::remove_all(root);

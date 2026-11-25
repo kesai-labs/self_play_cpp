@@ -24,7 +24,7 @@ spc::TrainerConfig run_config(const std::string &run) {
 // The shadow env's observation layout (the clean-eval profile keeps every lane and boundary slot; 40 partner slots).
 spc::ObservationLayout shadow_layout(const spc::TrainerConfig &config) {
     auto setup = spc::cosim_carla_env_setup(
-        config, {.town_bin = "eval/opengigaflow/resources/carla/opendrive__Town01.bin", .tick_dt = 0.05,
+        config, {.town_bin = "maps/carla/opendrive__Town01.bin", .tick_dt = 0.05,
                  .max_speed_mps = 30.0, .obs_slots_partners_n = 40});
     REQUIRE(setup.has_value());
     return spc::observation_layout(setup->env);

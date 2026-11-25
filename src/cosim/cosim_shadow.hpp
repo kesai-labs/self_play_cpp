@@ -55,7 +55,7 @@ struct CosimSettings {
 };
 
 // The settings from the process environment, with the reference's checks and messages. default_town_bin_dir: the
-// folder COSIM_TOWN_BIN_DIR stands for when it is unset or empty (the reference: opengigaflow/resources/carla).
+// folder COSIM_TOWN_BIN_DIR stands for when it is unset or empty (spc_cosim_server: maps/carla of this repository).
 std::expected<CosimSettings, std::string> cosim_settings_from_environment(const std::string &default_town_bin_dir);
 
 // shadow_ego.py ACTOR_STATE (CarlaActorState) plus box z, extent x y z, is walker, is two-wheeler, actor id.

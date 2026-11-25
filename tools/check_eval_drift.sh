@@ -4,8 +4,8 @@
 #   tools/check_eval_drift.sh [reference_checkout]     (default: ../PufferDrive next to this repo)
 #
 # Checks, in this order:
-#   1. the inventory's commit is the commit of sim/REFERENCE_COMMIT, and the simulator headers of eval/ are byte
-#      for byte the ones in sim/drive/ (training and evaluation must run the same simulator);
+#   1. the inventory's commit is the commit of sim/REFERENCE_COMMIT (eval/ holds no simulator sources since
+#      2026-11-25, when its copy of the reference's package and simulator binding went);
 #   2. every file under eval/ is listed, every listed file exists, and nothing under eval/ is a symbolic link
 #      (build products and run outputs excepted, see IGNORED below);
 #   3. against the reference checkout at that commit (git show <commit>:<path>, read-only):
@@ -23,7 +23,6 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 reference_root="${1:-${repo_root}/../PufferDrive}"
 eval_root="${repo_root}/eval"
 manifest="${eval_root}/REFERENCE_COMMIT"
-SIM_HEADER_DIR="opengigaflow/ocean/drive"
 
 commit="$(awk '$1 == "commit" { print $2 }' "${manifest}")"
 sim_commit="$(awk '$1 == "commit" { print $2 }' "${repo_root}/sim/REFERENCE_COMMIT")"
@@ -47,19 +46,10 @@ report() {
     drift_count=$((drift_count + 1))
 }
 
-# ---- 1. the same simulator as the trainer
+# ---- 1. the same reference commit as the simulator
 if [[ "${commit}" != "${sim_commit}" ]]; then
     report "COMMIT   eval/REFERENCE_COMMIT names ${commit}, sim/REFERENCE_COMMIT names ${sim_commit}"
 fi
-mapfile -t sim_headers < <(awk '$1 == "file" { print $2 }' "${repo_root}/sim/REFERENCE_COMMIT")
-for header in "${sim_headers[@]}"; do
-    if ! cmp -s "${repo_root}/sim/drive/${header}" "${eval_root}/${SIM_HEADER_DIR}/${header}"; then
-        report "DIFFERS  eval/${SIM_HEADER_DIR}/${header} from sim/drive/${header}"
-    fi
-    if ! printf '%s\n' "${verbatim_files[@]}" | grep -qxF "${SIM_HEADER_DIR}/${header}"; then
-        report "STATUS   eval/${SIM_HEADER_DIR}/${header} must be listed as file (verbatim), like sim/drive/${header}"
-    fi
-done
 
 # ---- 2. the inventory is complete
 # IGNORED: what building and running the evaluation leaves behind (also in .gitignore).
