@@ -9,7 +9,7 @@
 # Run it from a checkout with a built spc_wandb (build/release/src/app/spc_wandb, or SPC_WANDB=<program>), on a
 # compute node, at the end of or as a step inside a job that runs anyway (`srun --jobid=<job> --overlap ...`): wandb
 # work is never a Slurm job of its own (CLAUDE.md). Everything it and the library write stays under
-# tmp/wandb_report_oracle/<tag> of the checkout; the reference's venv is only read (no bytecode). The two runs,
+# experiments/scratch/wandb_report_oracle/<tag> of the checkout; the reference's venv is only read (no bytecode). The two runs,
 # report_<tag>_py and report_<tag>_cpp, stay in the scratch project (self_play_cpp_scratch of the team; never
 # emerge_); nothing is deleted on the server.
 #
@@ -36,7 +36,7 @@ SETTLE_SECONDS=${SETTLE_SECONDS:-60}
 REPORT_SCRIPT=$PWD/eval/opengigaflow/ocean/evaluation_utils/eval_wandb_report.py
 [ -x "$SPC_WANDB" ] || { echo "wandb_report_oracle.sh: no spc_wandb at $SPC_WANDB" >&2; exit 1; }
 [ -f "$REPORT_SCRIPT" ] || { echo "wandb_report_oracle.sh: run it from the repository's root ($REPORT_SCRIPT is missing)" >&2; exit 1; }
-WORK=$PWD/tmp/wandb_report_oracle/$TAG
+WORK=$PWD/experiments/scratch/wandb_report_oracle/$TAG
 mkdir -p "$WORK/home" || exit 1
 ADDRESS=$WANDB_ENTITY/$PROJECT/report_$TAG
 

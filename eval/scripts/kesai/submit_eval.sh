@@ -1,7 +1,7 @@
 #!/bin/bash
 # Submits one of this folder's evaluation jobs from the directory the jobs expect, wherever it is called from:
 #   RUN_DIR=<absolute run directory> [settings] bash scripts/kesai/submit_eval.sh <site script> [sbatch options]
-#   RUN_DIR=/.../runs/my_run bash scripts/kesai/submit_eval.sh 2_eval_selfplay.sh -w rtx-02
+#   RUN_DIR=/.../experiments/my_run bash scripts/kesai/submit_eval.sh 2_eval_selfplay.sh -w rtx-02
 # The jobs' log paths (#SBATCH --output experiments/logs/...) and the scripts they source are relative to the
 # directory sbatch is called in. Called anywhere else, sbatch would put the logs under that directory. sbatch
 # options given here come before the script and override its #SBATCH lines. SBATCH names another submit command

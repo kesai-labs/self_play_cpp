@@ -10,7 +10,7 @@ The trainer never talks to the network. With `wandb=true` its rank 0 starts `spc
 
 ```bash
 source tools/wandb_env.sh        # server, team and key file of this project (the cluster batch scripts do this)
-spc_train ... wandb=true wandb_project=self_play_cpp wandb_group=<group> run_name=<name> train.data_dir=runs/<name>
+spc_train ... wandb=true wandb_project=self_play_cpp wandb_group=<group> run_name=<name> train.data_dir=experiments/<name>
 ```
 
 - The run id on the server is `run_name`. A job that is requeued or started again with the same `run_name` and `train.data_dir` continues the same wandb run.
@@ -23,15 +23,15 @@ spc_train ... wandb=true wandb_project=self_play_cpp wandb_group=<group> run_nam
 
 ```bash
 spc_wandb check                                              # logs in, prints the user and the teams of the key
-spc_wandb upload runs/<name> --project self_play_cpp         # a finished or stopped run; repeatable
-spc_wandb follow runs/<name> --project self_play_cpp         # a training that is running without wandb=true
-spc_wandb config runs/<name>                                 # prints the settings as they would be uploaded
+spc_wandb upload experiments/<name> --project self_play_cpp         # a finished or stopped run; repeatable
+spc_wandb follow experiments/<name> --project self_play_cpp         # a training that is running without wandb=true
+spc_wandb config experiments/<name>                                 # prints the settings as they would be uploaded
 ```
 
 **An evaluation result** (the reference's `eval_wandb_report.py`, in C++; see "Evaluation results" below):
 
 ```bash
-spc_wandb report <evaluation> <result file> --run-dir runs/<name> [--expected-episode-count N] [--project NAME]
+spc_wandb report <evaluation> <result file> --run-dir experiments/<name> [--expected-episode-count N] [--project NAME]
 #   evaluation: longest6_v1, longest6_v2 (results.csv), nuplan_reactive, nuplan_nonreactive (overview.csv),
 #               selfplay (evaluation_summary.json), alpasim (results.txt)
 ```

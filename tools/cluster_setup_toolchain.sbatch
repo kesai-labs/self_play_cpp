@@ -13,7 +13,7 @@
 #SBATCH --cpus-per-task 64
 #SBATCH --mem 96G
 #SBATCH --time 90
-#SBATCH --output tmp/toolchain_%j.log
+#SBATCH --output experiments/logs/toolchain_%j.log
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export SPC_TOOLCHAIN_WORK_DIR="/tmp/spcpp_toolchain_$SLURM_JOB_ID"

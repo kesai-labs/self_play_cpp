@@ -11,7 +11,7 @@
 #SBATCH --mem 64G
 #SBATCH --gres gpu:1
 #SBATCH --time 45
-#SBATCH --output tmp/build_test_%j.log
+#SBATCH --output experiments/logs/build_test_%j.log
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
@@ -21,10 +21,10 @@ nvidia-smi --query-gpu=index,name,driver_version,memory.total --format=csv
 echo "== toolchain check"
 tools/setup_toolchain.sh check || exit 1
 echo "== configure and build"
-cmake --preset release -DSPC_REFERENCE_ROOT="$REFERENCE_ROOT" || exit 1
+tools/with_build_lock.sh cmake --preset release -DSPC_REFERENCE_ROOT="$REFERENCE_ROOT" || exit 1
 # pipefail: a pipeline fails when one of its commands fails. A build or test failure ends the job with a
 # non-zero exit code after the benchmarks, so that a job chained with --dependency=afterok does not start.
-cmake --build --preset release -j "$SLURM_CPUS_PER_TASK" 2>&1 | tail -25 || { echo "== build failed"; exit 1; }
+tools/with_build_lock.sh cmake --build --preset release -j "$SLURM_CPUS_PER_TASK" 2>&1 | tail -25 || { echo "== build failed"; exit 1; }
 echo "== tests"
 ctest --preset release -j 4 2>&1 | tail -40
 test_status=$?

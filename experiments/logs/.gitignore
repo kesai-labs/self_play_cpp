@@ -1,0 +1,2 @@
+# Slurm writes its log files here (#SBATCH --output experiments/logs/...); this file only keeps the folder in git.
+# The folder's contents are ignored by ../.gitignore.

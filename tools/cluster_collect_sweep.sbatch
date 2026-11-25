@@ -11,13 +11,15 @@
 # the script prints the SHA-256 of every run's final model file and of its tensor data alone, and equal seeds must
 # give equal tensor data; the file hash also covers the metadata, which gained the design keys on 2026-11-21).
 #
-# Submit it from a checkout of its own (for example <project folder>/exp with a link to ../toolchain) while a
-# long training runs from the project folder: this script builds in the checkout it is submitted from, and a
-# requeued training job rebuilds from the sources of its own checkout.
+# The runs go to experiments/sweep_<job>_<n> of the checkout this is submitted from, their output to
+# experiments/logs/sweep_<job>_<n>.log. The script builds in that checkout, and a requeued training job rebuilds from
+# the sources of the checkout it was submitted from: while a long training runs from a checkout, submit this from
+# another copy of the tree (for example under experiments/scratch/, with links to the toolchain and to
+# tests/golden_large), not from the training's.
 #SBATCH --job-name spcpp_sweep
 #SBATCH --partition dev
 #SBATCH --nodes 1
-#SBATCH --output tmp/sweep_%j.log
+#SBATCH --output experiments/logs/sweep_%j.log
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
@@ -30,8 +32,8 @@ export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 
 echo "== node $(hostname): ${SLURM_NTASKS} rank(s), ${SLURM_CPUS_PER_TASK:-?} CPUs per rank"
 # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
-tools/configure_release.sh "tmp/sweep_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
-cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target spc_train 2>&1 | tail -2 || exit 1
+tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/sweep_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
+tools/with_build_lock.sh cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target spc_train 2>&1 | tail -2 || exit 1
 
 common_overrides="$1"
 shift
@@ -53,24 +55,24 @@ for run_overrides in "$@"; do
     done
     # shellcheck disable=SC2086
     env "${run_environment[@]}" srun --mpi=pmix --cpu-bind=none -n "${SLURM_NTASKS}" "$run_binary" \
-        $common_overrides "${run_arguments[@]}" train.data_dir="runs/${run_name}" run_name="${run_name}" \
-        > "tmp/${run_name}.log" 2>&1
+        $common_overrides "${run_arguments[@]}" train.data_dir="experiments/${run_name}" run_name="${run_name}" \
+        > "experiments/logs/${run_name}.log" 2>&1
     echo "exit code $?"
-    [ -f "runs/${run_name}/final_model.safetensors" ] && echo "   final model sha256 $(sha256sum "runs/${run_name}/final_model.safetensors" | cut -c1-16)"
+    [ -f "experiments/${run_name}/final_model.safetensors" ] && echo "   final model sha256 $(sha256sum "experiments/${run_name}/final_model.safetensors" | cut -c1-16)"
     # the same without the file's header: what to compare across trainer versions (the metadata keys can change)
-    [ -f "runs/${run_name}/final_model.safetensors" ] && python3 - "runs/${run_name}/final_model.safetensors" <<'PYTHON'
+    [ -f "experiments/${run_name}/final_model.safetensors" ] && python3 - "experiments/${run_name}/final_model.safetensors" <<'PYTHON'
 import hashlib, struct, sys
 data = open(sys.argv[1], "rb").read()
 header_bytes = struct.unpack("<Q", data[:8])[0]
 print(f"   final model tensor data sha256 {hashlib.sha256(data[8 + header_bytes:]).hexdigest()[:16]}")
 PYTHON
-    grep -E "^rollout:|bound to" "tmp/${run_name}.log" | head -2 | cut -c1-200
-    grep -E "simulator peak" "tmp/${run_name}.log" | sort | cut -c1-200
+    grep -E "^rollout:|bound to" "experiments/logs/${run_name}.log" | head -2 | cut -c1-200
+    grep -E "simulator peak" "experiments/logs/${run_name}.log" | sort | cut -c1-200
     # every rank's worker plan and its mean rollout time (the ranks' CPU slices differ, and an epoch waits for the slowest)
-    grep -E "workers / threads per cache domain|a rollout took" "tmp/${run_name}.log" | sort | cut -c1-200
-    grep -E "fatal|check failed" "tmp/${run_name}.log" | head -5
+    grep -E "workers / threads per cache domain|a rollout took" "experiments/logs/${run_name}.log" | sort | cut -c1-200
+    grep -E "fatal|check failed" "experiments/logs/${run_name}.log" | head -5
     # means over the epochs after the first (start-up) one
-    python3 - "runs/${run_name}/metrics.jsonl" <<'PYTHON'
+    python3 - "experiments/${run_name}/metrics.jsonl" <<'PYTHON'
 import json, sys
 try:
     rows = [json.loads(line) for line in open(sys.argv[1])][1:]

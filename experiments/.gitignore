@@ -1,0 +1,7 @@
+# Everything a run or a job writes lives in this folder and stays out of git (user, 2026-11-25):
+#   <run_name>/   run directories (train.data_dir=experiments/<run_name>)
+#   logs/         Slurm logs of the jobs in tools/ (the folder must exist when a job is submitted, so it is tracked)
+#   scratch/      other job output that is not a run (profiles, oracle checks)
+*
+!.gitignore
+!logs/

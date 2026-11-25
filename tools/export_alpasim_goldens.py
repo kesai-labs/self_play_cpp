@@ -40,7 +40,7 @@ temporary copy of eval/; about a minute per scene):
     <alpasim-training>/.venv/bin/python -I -B tools/export_alpasim_goldens.py --bins <folder with
         scene_manifest.jsonl and the scenes' bins> --run-dir <a trained run: final_model.safetensors, config.yaml,
         config_full.yaml>
-The goldens of 2026-11-24 come from run 1 (runs/cpp_k_scaled_0085_1000 in the cluster's project folder): a trained
+The goldens of 2026-11-24 come from run 1 (experiments/cpp_k_scaled_0085_1000 in the cluster's project folder): a trained
 model drives, turns and moves along its goals, where the small tests/golden/cosim/run_reference only brakes.
 alpasim-training is only imported (its own environment); nothing is written outside the temporary folder and --out.
 """

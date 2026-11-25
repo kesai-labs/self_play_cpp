@@ -15,7 +15,7 @@
 #SBATCH --job-name spcpp_sim_ab
 #SBATCH --partition low
 #SBATCH --nodes 1
-#SBATCH --output tmp/sim_ab_%j.log
+#SBATCH --output experiments/logs/sim_ab_%j.log
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
@@ -31,7 +31,7 @@ echo "== node $(hostname): ${SLURM_NTASKS} task(s), ${SLURM_CPUS_PER_TASK:-?} CP
 for round in $(seq "$rounds"); do
     for name in base new; do
         checkout="$base"; [ "$name" = new ] && checkout="$new"
-        output="tmp/sim_ab_${SLURM_JOB_ID}_${round}_${name}.log"
+        output="experiments/logs/sim_ab_${SLURM_JOB_ID}_${round}_${name}.log"
         srun -n "$SLURM_NTASKS" -c "${SLURM_CPUS_PER_TASK:-1}" --cpu-bind=cores --label \
             env SPC_PIN_WORKERS=1 SPC_DEDICATED_MAPS=0/8 "$checkout/build/release/tests/env/env_throughput" peak 128 20 \
             > "$output" 2>&1

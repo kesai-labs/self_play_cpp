@@ -12,6 +12,12 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
   Exception: a full 8-GPU training run that the user has approved, and the evaluations of a finished one (PLAN.md section 11 lists them). Those go to the `dev` partition and need no particular node (user, 2026-11-22: "you dont have to pick a specific node for doing 8 gpu runs on dev. just the debugging and dev should happen on the 7 gpu nodes as to not block an 8 gpu node"). `dev` allows this account 32 GPUs and 1,920 CPUs, which four 8-GPU jobs of 480 CPUs fill completely: small jobs go to `low`.
 - On the cluster this project lives in its own new folder. Work only inside it. Never delete data from any existing folder there; treat everything outside the project folder as read-only.
 - The cluster project folder is `/cephfs/home/bjaeger/self_play_cpp`. A user hook blocks every command that writes to a remote machine unless it starts with `APPROVED_NETWORK_WRITE=1`; that prefix means the user approved it, so use it only for what PLAN.md says the user approved.
+- Everything a run or a job writes goes into `experiments/` in the repository's root, whose contents git ignores
+  (user, 2026-11-25: "We should have a folder called experiments in the root of the repo whose contents are
+  gitignored and all the experiments / runs should be in there"): run directories as `experiments/<run_name>`
+  (`train.data_dir`), Slurm logs in `experiments/logs/`, other job output in `experiments/scratch/`. On the cluster
+  the code is a git clone of this repository in the project folder, which the user sets up and updates; no further
+  checkout folders next to it.
 - Cluster access from the dev PC is `ssh kesai-00 '<command>'` (host first, no client options). Use no other host over SSH, never read `~/.ssh`, and never route SSH through another session.
 - This PC is the user's desktop: size every heavy run first and cap it with `systemd-run --user --scope -p MemoryMax=<n>G -p MemorySwapMax=0`.
 - Priorities: correct > fast > memory-efficient > short. Procedural style preferred. Zero compiler warnings.

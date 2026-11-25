@@ -12,7 +12,7 @@
 # Environment: SPC_PIN_WORKERS=1 is set for every instance; SPC_FLOAT32_TRANSPORT, SPC_REFERENCE_OBSERVATIONS etc.
 # are passed through.
 # perf record normally copies every binary it saw into ~/.debug (its build-id cache): here it is told not to (-N),
-# and the cache directory is moved to tmp/perf_buildid, so nothing is written outside the checkout.
+# and the cache directory is moved to experiments/scratch/perf_buildid, so nothing is written outside the checkout.
 set -euo pipefail
 instances="$1"
 workers="$2"
@@ -47,12 +47,13 @@ done
 sleep 12  # the others have created their workers by now (map preload and reset)
 measured_cpus="${cpu_lists[$((instances - 1))]}"
 if [ "$mode" = "record" ]; then
-    data="tmp/perf_loaded_${SLURM_JOB_ID:-local}.data"
-    taskset -c "$measured_cpus" perf --buildid-dir "$PWD/tmp/perf_buildid" record -N -F 1499 -o "$data" "$@" -- "$binary" peak "$workers" "$seconds" 2>&1 | grep -E "simulator peak|Captured" || true
+    mkdir -p experiments/scratch || exit 1
+    data="experiments/scratch/perf_loaded_${SLURM_JOB_ID:-local}.data"
+    taskset -c "$measured_cpus" perf --buildid-dir "$PWD/experiments/scratch/perf_buildid" record -N -F 1499 -o "$data" "$@" -- "$binary" peak "$workers" "$seconds" 2>&1 | grep -E "simulator peak|Captured" || true
     echo "== hottest symbols"
-    perf --buildid-dir "$PWD/tmp/perf_buildid" report -i "$data" --stdio --sort symbol --percent-limit 0.7 2>/dev/null | grep -v "^#" | grep -v "^$" | head -45
+    perf --buildid-dir "$PWD/experiments/scratch/perf_buildid" report -i "$data" --stdio --sort symbol --percent-limit 0.7 2>/dev/null | grep -v "^#" | grep -v "^$" | head -45
     echo "== hottest source lines"
-    perf --buildid-dir "$PWD/tmp/perf_buildid" report -i "$data" --stdio --sort srcline --percent-limit 0.5 2>/dev/null | grep -v "^#" | grep -v "^$" | head -70
+    perf --buildid-dir "$PWD/experiments/scratch/perf_buildid" report -i "$data" --stdio --sort srcline --percent-limit 0.5 2>/dev/null | grep -v "^#" | grep -v "^$" | head -70
 else
     taskset -c "$measured_cpus" perf stat -d -d "$@" -- "$binary" peak "$workers" "$seconds" 2>&1 | grep -v "^$" | tail -45
 fi

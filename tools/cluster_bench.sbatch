@@ -19,24 +19,24 @@
 #SBATCH --mem 64G
 #SBATCH --gres gpu:1
 #SBATCH --time 20
-#SBATCH --output tmp/bench_%j.log
+#SBATCH --output experiments/logs/bench_%j.log
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
 echo "== node $(hostname)"
 export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
 # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
-tools/configure_release.sh "tmp/bench_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
-cmake --build --preset release -j "$SLURM_CPUS_PER_TASK" --target spc_bench 2>&1 | tail -3 || exit 1
+tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/bench_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" || exit 1
+tools/with_build_lock.sh cmake --build --preset release -j "$SLURM_CPUS_PER_TASK" --target spc_bench 2>&1 | tail -3 || exit 1
 trees=(build/release)
 if [ -n "${SPC_BENCH_VARIANT_FLAGS:-}" ]; then
     IFS=';' read -r -a variant_flags <<< "${SPC_BENCH_VARIANT_FLAGS}"
     for variant_index in "${!variant_flags[@]}"; do
         tree="build/bench_variant_$((variant_index + 1))"
         echo "== variant tree ${tree} with CUDA flags: ${variant_flags[$variant_index]}"
-        cmake --preset release -B "$tree" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" \
-            -DCMAKE_CUDA_FLAGS="${variant_flags[$variant_index]}" > "tmp/bench_${SLURM_JOB_ID}_variant_$((variant_index + 1))_configure.log" 2>&1 || exit 1
-        cmake --build "$tree" -j "$SLURM_CPUS_PER_TASK" --target spc_bench 2>&1 | tail -3 || exit 1
+        tools/with_build_lock.sh cmake --preset release -B "$tree" -DSPC_REFERENCE_ROOT="$SPC_RESOURCE_ROOT" \
+            -DCMAKE_CUDA_FLAGS="${variant_flags[$variant_index]}" > "experiments/logs/bench_${SLURM_JOB_ID}_variant_$((variant_index + 1))_configure.log" 2>&1 || exit 1
+        tools/with_build_lock.sh cmake --build "$tree" -j "$SLURM_CPUS_PER_TASK" --target spc_bench 2>&1 | tail -3 || exit 1
         trees+=("$tree")
     done
     trees+=("${trees[@]}")  # every tree twice, alternating

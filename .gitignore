@@ -1,6 +1,6 @@
 /toolchain/
 /build/
-/runs/
+# runs, Slurm logs and every other job output: experiments/ (its own .gitignore ignores its contents)
 /tests/golden_large/
 # a wandb API key never belongs in the repository (the cluster checkout keeps one in a file of this name)
 .wandb_key

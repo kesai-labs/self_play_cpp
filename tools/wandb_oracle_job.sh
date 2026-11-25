@@ -16,7 +16,7 @@
 #
 # Run it from a checkout with a built spc_wandb, on a compute node, at the end of or as a step inside a job that runs
 # anyway (`srun --jobid=<job> --overlap ...`): wandb work is never a Slurm job of its own (CLAUDE.md). Everything it and
-# the library write stays under tmp/wandb_oracle of the checkout; the reference's venv is only read. The runs stay
+# the library write stays under experiments/scratch/wandb_oracle of the checkout; the reference's venv is only read. The runs stay
 # in the scratch project.
 set -uo pipefail
 RUN_DIR=${1:?usage: wandb_oracle_job.sh <run folder> [tag]}
@@ -25,7 +25,7 @@ TAG=${2:-$(date +%m%d%H%M%S)}
 PROJECT=${WANDB_SCRATCH_PROJECT:-self_play_cpp_scratch}
 PYTHON=${SPC_REFERENCE_PYTHON:-/cephfs/home/bjaeger/PufferDrive/.venv/bin/python}
 SPC_WANDB=build/release/src/app/spc_wandb
-WORK=$PWD/tmp/wandb_oracle/$TAG
+WORK=$PWD/experiments/scratch/wandb_oracle/$TAG
 mkdir -p "$WORK/home" "$WORK/pieces" || exit 1
 ADDRESS=$WANDB_ENTITY/$PROJECT/oracle_$TAG
 COMPARE_ONLY=${3:-}

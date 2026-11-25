@@ -51,4 +51,4 @@ Example (dev PC, 32 GB GPU):
     SPC_RESOURCE_ROOT=/home/jaeger/ordnung/internal/PufferDrive \
     systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 \
     build/release/src/app/spc_train vec.num_envs=16 train.minibatch_size=65536 train.max_minibatch_size=65536 \
-        train.data_dir=runs/example run_name=example tb=true
+        train.data_dir=experiments/example run_name=example tb=true

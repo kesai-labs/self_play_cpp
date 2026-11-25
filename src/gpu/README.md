@@ -59,6 +59,42 @@ wrote a second copy in the backward kernels' order (`x_by_row`); without it (job
 preparation takes 1.50 instead of 2.33 ms and the backward kernels gather (lane 4.69 against 4.41 ms, boundary 4.02
 against 3.79, partner 2.69 against 2.54): about 0.15 ms faster in all, and 1.2 GB less workspace.
 
+## Measured (2026-11-25): the production update, part by part
+One RTX PRO 6000, one job (10992): `spc_bench 393216 393216 16384 5 second_bf16_heads_shared` without a mode (bf16),
+with `native` (the default of a training) and with `nvfp4`: the shared second design with bf16 heads, which is what
+a full run trains. Stage times in ms; they include about 1 ms of profiling waits per update.
+
+| Part | bf16 | native FP8 | NVFP4 trunk | The multiplies alone (FP8) |
+|---|---|---|---|---|
+| Trunk products | 24.6 | 13.6 | 11.7 | 8.3 |
+| Lane, boundary and partner encoders: forward kernels | 17.6 | 9.6 | 9.7 | 5.0 |
+| The same encoders: backward kernels | 23.1 | 11.7 | 11.7 | 5.3 |
+| The same encoders: second-layer weight gradients (`slot_encoder_w2_kernel`) | 8.9 | 7.1 | 7.1 | 0 |
+| Ego, context and traffic-control encoders, input preparation, reductions | 6.3 | 5.1 | 5.5 | 0.2 |
+| Heads (bf16 in all three) | 5.2 | 5.3 | 5.5 | 2.7 |
+| Optimizer step, loss, rest | 0.4 | 0.6 | 0.8 | 0 |
+| **Update (without the profiling waits)** | **85.66** | **51.96** | **51.09** | 21.5 |
+| Inference of 16,384 rows | 1.151 | 0.774 | 0.724 | |
+
+- **"The multiplies alone"** is the time the products of a part would take at the tensor cores' measured peak rate
+  (bf16 466.8, FP8 933.5 TFLOP/s; FLOPs as `policy_matmul_flops_per_transition` counts them). The encoders'
+  second-layer weight gradient is left out: it is a sparse float32 sum on the CUDA cores (one 256-vector of the
+  winning slot per row and feature), and its counted FLOPs are the dense product's.
+- **What is not the multiply stays when the format gets narrower.** One forward pass of the trunk (three products)
+  takes 7.56 / 4.82 / 3.85 ms in bf16 / FP8 / NVFP4 (bf16 plus a mask pass of 1.83 ms); the multiply at the peak rate
+  is 5.52 / 2.76 / 1.38 ms of that and everything else 2.04 / 2.06 / 2.47 ms (reading the operand, bias, ReLU, mask,
+  rounding to the next operand's codes, writing them). FP8 was 1.65 times faster than bf16 because it also halved
+  the bytes and allowed other kernels (W2's codes fit into shared memory, fused outputs, no mask pass); a format
+  of 4 bits halves only a multiply that is 41 % of the update.
+- **A narrower format in the 256-wide encoders has a measured ceiling of 4.0 % of the update** (PRO 6000; 8.3 % on
+  an RTX 5090): their second-layer product loops with every second k32 step, numbers wrong on purpose (job 10989,
+  PLAN.md section 10, 2026-11-25 15:25). The forward kernels gain 4 % from it, the backward kernels 15 %.
+- **The 128-wide encoders run the first kernels** (`fwd::slot_encoder_forward_kernel`, `bwd::...`): 2.4 to 7.9 ps
+  per output value in the forward pass against 1.1 ps in the 256-wide encoders' second kernels, 77 against 26
+  instructions per output value. Bringing them to the second kernels' design was estimated at 1.5 ms of the update
+  for 1 to 2 days and declined by the user on 2026-11-25, as were the other candidates of that day (PLAN.md,
+  section 10, entries of 15:54 and after).
+
 ## Measured (2026-11-21)
 `build/<preset>/src/app/spc_bench <minibatch rows> <chunk rows> <inference rows> <repeats>` prints the stage table
 and times inference with both heads. Its synthetic observation rows have half-empty slot blocks; real rows are

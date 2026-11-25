@@ -112,7 +112,7 @@ co-simulations run the policy on the CPU in float32 in any case.
   `evaluation_summary.json` from this copy and from the reference checkout (2026-11-21, run 1's model of epoch 4,950;
   with the Python job that was removed on 2026-11-23).
 - **nuPlan Val14 of the reference's own run 85 (seed 1000), evaluated on the cluster with this folder's launchers
-  from a copy of its checkpoint (`reference_runs/k_scaled_0085_1000` in the project folder): `overview.csv` is
+  from a copy of its checkpoint (`experiments/reference_runs/k_scaled_0085_1000` in the project folder): `overview.csv` is
   byte for byte the one of the reference's evaluation of 2026-11-19, and all 1,118 rows of `scenarios.csv` are
   equal, for the reactive challenge (CLS 0.9176055657612284) and the non-reactive one (0.8762581996476405).**
 - `tests/spc/test_trainer_designs.py`: the policy class, built from the settings a run hands over, takes the

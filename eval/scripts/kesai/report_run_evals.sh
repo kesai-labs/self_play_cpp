@@ -17,7 +17,7 @@
 # completed on wandb first.
 #
 # The program: SPC_WANDB_BINARY, else build/release/src/app/spc_wandb of the checkout the run directory lies in
-# (<checkout>/runs/<run>), else of this checkout's repository; a program built before `spc_wandb report` existed
+# (<checkout>/experiments/<run>), else of this checkout's repository; a program built before `spc_wandb report` existed
 # (2026-11-23: the checkouts of the runs trained until then) is passed over in that search, and is an error when
 # SPC_WANDB_BINARY names it. Without a program nothing is reported (an error): nothing else can report.
 #
