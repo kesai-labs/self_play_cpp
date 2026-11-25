@@ -93,7 +93,6 @@ def snapshot(folder):
 def job(tmp_path):
     root = tmp_path / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     bin_dir = tmp_path / "bin"
     make_executable(bin_dir / "nvidia-smi", "#!/bin/bash\necho 'GPU 0: stand-in'\n")
     make_executable(bin_dir / "srun", "#!/bin/bash\necho '  --container-image=NAME'\n")
@@ -134,7 +133,7 @@ def job(tmp_path):
 def run_job(job, **settings):
     environment = {key: value for key, value in os.environ.items() if key not in NOT_INHERITED}
     environment.update(
-        PATH=f"{job['bin']}:{environment.get('PATH', '/usr/bin:/bin')}", VENV=sys.prefix, SLURM_JOB_ID="7777",
+        PATH=f"{job['bin']}:{environment.get('PATH', '/usr/bin:/bin')}", SLURM_JOB_ID="7777",
         SLURM_CPUS_PER_TASK="8", RUN_DIR=str(job["run_dir"]), ALPASIM_ROOT=str(job["alpasim"]),
         BINS=str(job["shared"] / "bins"), USDZ_DIR=str(job["shared"] / "usdz"), SQSH_DIR=str(job["shared"] / "sqsh"),
         FUSE_DIR=str(job["fuse"]), CONTAINER_RUNTIME="pyxis", SCENE_LIST=str(job["scene_list"]), OBS_REPLAY="0",

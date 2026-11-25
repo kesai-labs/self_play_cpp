@@ -1,7 +1,7 @@
 // Checkpoints of a run directory (train.data_dir), in safetensors files:
 //
 //   models/model_opengigaflow_<epoch, 6 digits>.safetensors   the policy's parameters under their PyTorch
-//       state_dict names; tools/convert_checkpoint.py turns it into the .pt file the reference's tooling loads.
+//       state_dict names.
 //       Only the newest model file is kept, as in the reference.
 //   trainer_state.safetensors   everything needed to continue the run: the parameters (policy/<name>), the AdamW
 //       moments (adam_first_moment/<name>, adam_second_moment/<name>) and, as metadata, the counters.

@@ -1,5 +1,5 @@
-/* The `env:` section of the reference config (PufferDrive opengigaflow/config/opengigaflow.yaml at the commit in
- * sim/REFERENCE_COMMIT) as one plain struct, shared by the simulator translation unit (C) and the host code (C++).
+/* The `env:` section of the reference config (PufferDrive opengigaflow/config/opengigaflow.yaml at commit
+ * c36636c5) as one plain struct, shared by the simulator translation unit (C) and the host code (C++).
  *
  * Rules (the C++ config system reflects over this struct, so keep them exact):
  *   - one field per YAML key, same name, same order as the YAML, YAML default in SIM_DEFAULT(...);

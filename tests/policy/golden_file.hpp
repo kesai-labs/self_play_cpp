@@ -51,13 +51,14 @@ struct GoldenFile {
     std::string path;
 };
 
-// Opens a golden file; a missing or unreadable file fails the test with the command that regenerates it.
+// Opens a golden file; a missing or unreadable file fails the test with where the file comes from.
 inline GoldenFile open(const char *path) {
     auto file = spc::safetensors_read(path);
     if (!file) {
-        test::note(std::format("{}\n    regenerate with: cd <reference checkout> && .venv/bin/python "
-                               "{}/tools/export_policy_goldens.py <mode>   (modes: the script's file comment)",
-                               file.error(), SPC_REPO_ROOT));
+        test::note(std::format("{}\n    the policy goldens are fixed data: tests/golden/policy/ is in git, tests/golden_large/ "
+                               "is not (copy it from the dev PC or the cluster project folder; its exporter, "
+                               "tools/export_policy_goldens.py, went on 2026-11-25)",
+                               file.error()));
     }
     REQUIRE(file.has_value());
     return GoldenFile{std::move(*file), path};

@@ -1,23 +1,17 @@
-# eval/: the evaluation code of the reference (a Python package with its launchers), copied and adapted for this
-# trainer's models. Nothing is compiled here; the two tests check the copy.
+# eval/: the evaluation jobs' scripts, the co-simulation agents and their Python helpers (eval/README.md), and the
+# C++ self-play evaluation's tests (src/eval).
 
-# ---- eval/ is what its inventory says: verbatim files byte-identical to the reference commit, the simulator headers
-# byte-identical to sim/drive (tools/check_eval_drift.sh, read-only git calls).
-add_test(NAME eval_drift_check COMMAND "${CMAKE_SOURCE_DIR}/tools/check_eval_drift.sh" "${SPC_REFERENCE_ROOT}")
-set_tests_properties(eval_drift_check PROPERTIES LABELS "cpu;parity" TIMEOUT 120)
-
-# ---- The copy's own tests (pytest): the reference's tests of the copied modules and the tests of what was changed
-# for this trainer (eval/tests/spc). They need a Python environment that can run the package: the reference's
-# .venv, used as it is (tools/run_eval_tests.sh; exit code 77 = no such environment, the test is skipped). Not in
-# sanitizer builds: no code of this build runs in them.
+# ---- eval/'s own tests (pytest): the tests of the tidy scripts and of what this repository changed (eval/tests/spc,
+# eval/tests/cosim), in the toolchain's Python environment (tools/run_eval_tests.sh, tools/setup_toolchain.sh python;
+# exit code 77 = no such environment, the test is skipped). Not in sanitizer builds: no code of this build runs in
+# them.
 if(NOT SPC_SANITIZER)
     add_test(NAME eval_python_tests
-             COMMAND "${CMAKE_SOURCE_DIR}/tools/run_eval_tests.sh" "${SPC_REFERENCE_ROOT}/.venv/bin/python")
+             COMMAND "${CMAKE_SOURCE_DIR}/tools/run_eval_tests.sh")
     set_tests_properties(eval_python_tests PROPERTIES
         LABELS "gpu;parity" TIMEOUT 900 SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-    # the reference checkout, from which tests/spc/test_reference_cosim.py (removed 2026-11-25; git history) puts the reference's CARLA server back
-    set(eval_test_environment "SPC_REFERENCE_ROOT=${SPC_REFERENCE_ROOT}")
+    set(eval_test_environment "")
     # the C++ policy server of the CARLA agent, driven through its link (eval/tests/cosim/test_server_link.py)
     if(TARGET spc_cosim_server)
         list(APPEND eval_test_environment "SPC_COSIM_SERVER=$<TARGET_FILE:spc_cosim_server>")

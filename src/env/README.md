@@ -7,7 +7,7 @@ and the final `environment/*` metrics are bit-identical to the reference (tests/
 
 ## Files
 
-| File | Port of (PufferDrive at sim/REFERENCE_COMMIT) | What it does |
+| File | Port of (PufferDrive at commit c36636c5) | What it does |
 |---|---|---|
 | `numpy_rng.{hpp,cpp}` | numpy 2.5.1 `SeedSequence`, `PCG64`, `Generator.integers` (int64, ranges > 2^32) | Exact numpy streams. |
 | `seed_chain.{hpp,cpp}` | `vector.py:18-21` `spawn_child_seeds`, `rl.py:1214-1220` `derive_rank_seeds` | Worker and rank seeds. |

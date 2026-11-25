@@ -1,6 +1,6 @@
 /* C API of the simulator translation unit sim/sim.c (toolchain gcc 16, reference flags). No Python, no C++ types.
  *
- * What it ports (reference: PufferDrive at sim/REFERENCE_COMMIT):
+ * What it ports (reference: PufferDrive at commit c36636c5):
  *   - opengigaflow/ocean/drive/binding.c: my_shared (sub-env partition and map sampling), env_init + my_init
  *     (one sub-environment from the config), my_log, map_cache_preload / map_cache_release;
  *   - opengigaflow/ocean/env_binding.h: vectorize, vec_reset, vec_step, vec_log, vec_close, vec_per_episode_log;

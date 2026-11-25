@@ -1,6 +1,6 @@
 /* fminf and fmaxf inline for the whole simulator unit (not in the reference).
  *
- * Included by sim.c before <drive.h>, so every fminf and fmaxf of the verbatim sources becomes the function below.
+ * Included by sim.c before <drive.h>, so every fminf and fmaxf of sim/drive becomes the function below.
  *
  * Why: without -ffinite-math-only the compiler calls libm for both (x86 has no instruction with their NaN rule), and
  * the reference calls them in its innermost tests: twelve times per road-edge segment in

@@ -21,10 +21,8 @@
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:/usr/local/cuda-13.4/bin:$PATH"
-# maps/ of this checkout for relative map paths (also for a run's copied programs); the reference checkout only for
-# the build (CMake's SPC_REFERENCE_ROOT: the reference's C tests of tests/sim)
+# maps/ of this checkout for relative map paths (also for a run's copied programs)
 export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-$PWD}"
-REFERENCE_ROOT="${SPC_CLUSTER_REFERENCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
 export SPC_MAP_DIR="${SPC_MAP_DIR:-$PWD/maps/carla_128_affine_aug}"
 
 echo "== node $(hostname): ${SLURM_CPUS_PER_TASK:-?} CPUs, GPUs ${CUDA_VISIBLE_DEVICES:-none}"
@@ -32,7 +30,7 @@ targets="$1"
 shift
 if [ -n "$targets" ]; then
     # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
-    tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/run_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$REFERENCE_ROOT" || exit 1
+    tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/run_${SLURM_JOB_ID}_configure.log" || exit 1
     # shellcheck disable=SC2086  # the target list is split into words on purpose
     tools/with_build_lock.sh cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target $targets 2>&1 | tail -2 || exit 1
 fi

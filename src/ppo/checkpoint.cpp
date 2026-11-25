@@ -182,9 +182,8 @@ std::expected<std::vector<float>, std::string> checkpoint_load_model(const std::
     }
     auto params = policy_params_from_file(layout, *file, "");
     if (!params) {
-        return std::unexpected(std::format("{}: {} (is this a policy for the configured network sizes? a .pt file "
-                                           "must first go through tools/convert_checkpoint.py)",
-                                           path, params.error()));
+        return std::unexpected(std::format("{}: {} (is this a policy for the configured network sizes?)", path,
+                                           params.error()));
     }
     // every tensor of the layout was found by name, so an equal count means the file has no other tensor
     if (file->tensors.size() != layout.tensors.size()) {

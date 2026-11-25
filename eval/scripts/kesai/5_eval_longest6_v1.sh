@@ -19,7 +19,7 @@ source scripts/kesai/cluster_env.sh || exit 1
 
 set -a  # every assignment up to "set +a" reaches scripts/slurm/eval_longest6_v1.sh
 GARAGE_PY=${GARAGE_PY:-$EXTERNAL_HOME/miniconda3/envs/garage/bin/python}   # cp37: the CARLA 0.9.10 egg
-SERVER_PY=${SERVER_PY:-$EXTERNAL_HOME/miniconda3/envs/carl/bin/python}     # helper steps; REPORT=1 imports opengigaflow
+SERVER_PY=${SERVER_PY:-$EXTERNAL_HOME/miniconda3/envs/carl/bin/python}     # helper steps and REPORT=1's HTML report
 CARLA_ROOT=${CARLA_ROOT:-$EXTERNAL_HOME/CARLA_0.9.10}
 GARAGE_WORK_DIR=${GARAGE_WORK_DIR:-$EXTERNAL_HOME/carla_garage_1}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}

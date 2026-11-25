@@ -1,6 +1,6 @@
 /* Exact AVX-512 versions of the simulator's observation code (not in the reference).
  *
- * Included by sim.c after <drive.h> and sim/fast_map.h. <drive.h> is the build tree's copy of the verbatim
+ * Included by sim.c after <drive.h> and sim/fast_map.h. <drive.h> is the build tree's copy of
  * sim/drive/drive.h with the definition of compute_observations renamed to compute_observations_reference
  * (sim/CMakeLists.txt, sim/override_drive_header.cmake). This file defines the name again: it runs the version
  * below or the reference's function. Every caller inside drive.h (c_step, c_reset) reaches it.
@@ -55,7 +55,7 @@
  * write_road_obs, which reaches the reference's write_road_obs_kind (until 2026-11-25 that name was overridden here
  * too, for a per-kind fast path that the two-step road observation left without a caller).
  *
- * Assumptions about the verbatim sources (re-check them when sim/drive changes; the drift check forces a look):
+ * Assumptions about sim/drive's sources (re-check them whenever sim/drive changes):
  *   1. map_data.h add_entity_to_grid: entity_pool[i].pool_idx == i, so a cached neighbour index is also the
  *      index into segment_pool and the side table. Checked when the side table is built (sim_fast_map_build): a map
  *      that breaks it gets no side table, so its observations are the reference's functions'.

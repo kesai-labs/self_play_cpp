@@ -108,7 +108,7 @@ Measured on that server on 2026-11-22 (PLAN.md section 10 has the transcripts):
 - wandb's library attaches to a run of this uploader (`resume="must"`) and adds lines to it; an upload of the folder afterwards finds more lines on the server than in the folder and sends nothing.
 - `run.scan_history` of wandb's public API cannot read these runs, nor the reference's: it pages by step number with 32-bit bounds, and the steps are agent steps ("could not unmarshal ... into int32"). `run.history` and the charts work.
 
-If wandb changes these requests, the uploads fail with the server's answer in the error; the trainings do not. The files of every run stay complete, and `tools/wandb_oracle_check.py upload` sends a folder with wandb's own library instead.
+If wandb changes these requests, the uploads fail with the server's answer in the error; the trainings do not. The files of every run stay complete and can be uploaded again once `spc_wandb` is fixed.
 
 ## Tests
 
@@ -129,9 +129,7 @@ If wandb changes these requests, the uploads fail with the server's answer in th
 
 `stand_in_server.hpp` is a small HTTP server on 127.0.0.1; `fake_wandb_server.hpp` puts a wandb server on it that answers as the real one was seen to answer, with failures that can be ordered in advance.
 
-**Against the real server** (not a unit test; it leaves runs in the scratch project): `tools/wandb_oracle_job.sh <run folder>` uploads one folder with `spc_wandb` (at once, and in three pieces) and with wandb's Python library using the reference trainer's calls, reads all three runs back through wandb's public API and compares them value by value (`tools/wandb_oracle_check.py`), then lets the library attach to the uploader's run and add a line, and uploads the folder once more, which must send nothing. Last run: 2026-11-22, job 6927: 18,269 values (300 history lines with every metric, the summary, the settings), no difference; the one listed exception is `train.adam_eps: 1e-08` of old run folders, a number here and text for PyYAML.
-
-**The report against the real server** (prepared on 2026-11-23, **not run yet**): `tools/wandb_report_oracle.sh [tag]` (removed 2026-11-25; git history), as a step inside a job that runs anyway (`srun --jobid=<job> --overlap bash tools/wandb_report_oracle.sh`, from a checkout with a built `spc_wandb`, with `source tools/wandb_env.sh`). It uploads two identical five-epoch runs `report_<tag>_py` and `report_<tag>_cpp` into `self_play_cpp_scratch` (it refuses `emerge_` and any project that is not a scratch project), reports the same four results into each (self-play, nuPlan, AlpaSim with two values, self-play again from another folder), one run with `eval_wandb_report.py` and wandb's library of the reference venv, the other with `spc_wandb report`, waiting 60 s between steps so that the server's placeholder tail does not mislead the library, and compares both runs through the public API (`tools/wandb_oracle_check.py report-compare`): every line's step, names and values, the summary with the `_source` entries and `_step`, the state and the settings must be equal; the reports' `_runtime` and `_timestamp` must lie after the run's last time and within the check. It leaves the two runs and nothing else; nothing is deleted.
+**Against the real server:** `spc_wandb` was compared value by value with wandb's own Python library using the reference trainer's calls (job 6927, 2026-11-22: 18,269 values, no difference; the one listed exception is `train.adam_eps: 1e-08` of old run folders, a number here and text for PyYAML). The tools of that check (`tools/wandb_oracle_check.py`, `tools/wandb_oracle_job.sh`) and the prepared, never run report comparison (`tools/wandb_report_oracle.sh`) went with the reference tools on 2026-11-25 (git history).
 
 ## Evaluation results
 

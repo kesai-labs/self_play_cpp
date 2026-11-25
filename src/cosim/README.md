@@ -1,16 +1,16 @@
 # cosim: the co-simulations' policy servers in C++: CARLA's (spc_cosim_server), nuPlan's (spc_nuplan_server), the replay pages of both (spc_cosim_pages), and AlpaSim's driver (spc_alpasim)
 
 The policy behind the CARLA longest6 evaluations (Leaderboard 1.0 and 2.0) without Python: the port of the reference's
-policy server and shadow env (PufferDrive at `sim/REFERENCE_COMMIT`: `opengigaflow/ocean/cosim/carla/shadow_ego.py`,
+policy server and shadow env (PufferDrive at commit `c36636c5`: `opengigaflow/ocean/cosim/carla/shadow_ego.py`,
 `carla/lb1/policy_server.py`, `carla/lb1/lb1_protocol.py`, `carla/lb1/ground_truth.py`, `carla/controller.py`,
 `carla_bridge.py`, `goals.py`, `light_timing.py`, `arch.py`, `obs_replay.py`). The leaderboard agent stays Python,
 because the leaderboards import it and CARLA's API is Python: `eval/cosim/carla_agent.py` (one file for Leaderboard
 1.0, CARLA 0.9.10.1, Python 3.7, and Leaderboard 2.0, CARLA 0.9.15, Python 3.10; `eval/cosim/README.md`) reads CARLA
 and starts one server per route through `eval/cosim/server_link.py`; it imports nothing of opengigaflow. nuPlan's
 planner: section "nuPlan" below; AlpaSim's driver: section "AlpaSim". The reference's Python server and
-page renderer were removed from `eval/` on 2026-11-24; `tools/reference_cosim.py` (removed 2026-11-25; git history) puts them back from the reference
-checkout (git show at `eval/REFERENCE_COMMIT`, into a temporary copy of `eval/`) for the two tools that still run them:
-`tools/export_cosim_goldens.py` (removed 2026-11-25; git history) and `tools/replay_cosim_messages.py --python`.
+page renderer were removed from `eval/` on 2026-11-24; until 2026-11-25 `tools/reference_cosim.py` put them back
+from the reference checkout for `tools/export_cosim_goldens.py` and `tools/replay_cosim_messages.py --python` (all
+three gone since; git history). The goldens they wrote stay as fixed data.
 
 Every CARLA tick the agent sends a snapshot of the ego and its nearest actors (CARLA frame); the server writes it into
 a shadow env (the simulator in co-sim mode: one policy agent, every other agent slot a partner CARLA moves, CARLA's
@@ -89,7 +89,8 @@ gets hit), with two small runs (the reference design; the second design with bf1
   `eval/tests/cosim/test_server_link.py`).
 - **The agent** (`eval/tests/cosim/test_carla_agent.py`): on a stand-in CARLA world, driven the way each leaderboard
   drives an agent, it sends the route and tick messages, returns the controls and changes the world exactly as the
-  two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`, `tools/export_carla_agent_goldens.py`).
+  two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`, fixed data; its exporter
+  `tools/export_carla_agent_goldens.py` went on 2026-11-25, git history).
 - The protocol over a socket, the settings and their refusals, numpy's .npz, Python's and numpy's arithmetic.
 - **The replay pages are the reference's files:** a synthetic run folder (`tests/golden/cosim/pages_input/`: route
   folders and tidied flat files, a crashed attempt, a route whose replay survives only in its page, an older page, a

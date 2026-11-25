@@ -300,8 +300,7 @@ std::expected<EvalSetup, std::string> eval_setup(const EvalArguments &arguments,
     setup.model_path = *arguments.trainer.load_model_path;
     if (!setup.model_path.ends_with(".safetensors")) {
         return std::unexpected(std::format(
-            "load_model_path {}: spc_eval reads the trainer's safetensors model files (a PyTorch .pt file converts "
-            "with tools/convert_checkpoint.py to-safetensors)", setup.model_path));
+            "load_model_path {}: spc_eval reads the trainer's safetensors model files", setup.model_path));
     }
     if (!std::filesystem::is_regular_file(setup.model_path)) {
         return std::unexpected(std::format("load_model_path {} is not a file", setup.model_path));

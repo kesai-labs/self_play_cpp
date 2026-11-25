@@ -28,7 +28,7 @@
 #                              C++); default: the repository's build, as SPC_COSIM_SERVER
 #   CARLA_ROOT, GARAGE_WORK_DIR  the CARLA 0.9.10.1 install and the carla_garage checkout
 #   GARAGE_PY, SERVER_PY       python of the `garage` conda env; python of the job's own helper steps and of the HTML
-#                              report of REPORT=1 ($VENV, job_env.sh)
+#                              report of REPORT=1 (kesai: the `carl` conda env, scripts/kesai/5_eval_longest6_v1.sh)
 #   ROUTE_DIR, ROUTES_XML      the split route xmls; the combined longest6.xml for the parser and the gallery
 #   SCENARIOS (1)              1 = eval_scenarios.json, 0 = no_scenarios.json
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; empty = seed 100, legacy layout
@@ -59,7 +59,7 @@ RUN_DIR=${RUN_DIR:-experiments/my_run}
 export CARLA_ROOT=${CARLA_ROOT:-/path/to/CARLA_0.9.10.1}
 export GARAGE_WORK_DIR=${GARAGE_WORK_DIR:-/path/to/carla_garage}
 export GARAGE_PY=${GARAGE_PY:-/path/to/envs/garage/bin/python}   # cp37: the CARLA 0.9.10 egg
-export SERVER_PY=${SERVER_PY:-$VENV/bin/python}                  # helper steps and the HTML report of REPORT=1
+export SERVER_PY=${SERVER_PY:-/path/to/envs/carl/bin/python}     # helper steps and the HTML report of REPORT=1
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
 # not in the reference: the policy server in C++, on the run's own model file. The reference's Python server
 # (POLICY_SERVER=python up to 2026-11-24) is no longer in this checkout.

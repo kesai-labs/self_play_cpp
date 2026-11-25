@@ -21,14 +21,12 @@
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
-# maps/ of this checkout for relative map paths; the reference checkout only for the build (CMake's
-# SPC_REFERENCE_ROOT: the reference's C tests of tests/sim)
+# maps/ of this checkout for relative map paths
 export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-$PWD}"
-REFERENCE_ROOT="${SPC_CLUSTER_REFERENCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
 
 echo "== node $(hostname): ${SLURM_NTASKS} task(s), ${SLURM_CPUS_PER_TASK:-?} CPUs per task"
 # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
-tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/simbench_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$REFERENCE_ROOT" || exit 1
+tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/simbench_${SLURM_JOB_ID}_configure.log" || exit 1
 tools/with_build_lock.sh cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target env_throughput 2>&1 | tail -1 || exit 1
 
 variant_index=0

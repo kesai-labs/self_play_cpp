@@ -4,7 +4,7 @@
 # `cmake --build` never re-reads the presets, so without this a changed compiler in the
 # presets (the simulator moved from the system gcc 15 to the toolchain's gcc 16 on 2026-11-24) would never reach a
 # checkout that already has a build, and runs could differ by checkout. Run from the checkout's root, with the
-# toolchain's cmake first on PATH; extra arguments go to cmake (for example -DSPC_REFERENCE_ROOT=...).
+# toolchain's cmake first on PATH; extra arguments go to cmake (for example -DSPC_SANITIZER=...).
 #   tools/configure_release.sh <log file> [cmake options...]
 # Exits 0 when the build folder is up to date or was configured, non-zero (cmake's status) when configuring failed.
 set -uo pipefail

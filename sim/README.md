@@ -1,6 +1,6 @@
-# sim: the reference simulator behind a C API
+# sim: the simulator behind a C API
 
-The driving simulator of the reference trainer (PufferDrive, package `opengigaflow`, commit in `REFERENCE_COMMIT`),
+The driving simulator of the reference trainer (PufferDrive, package `opengigaflow`, commit `c36636c5`),
 compiled as one C translation unit, plus the port of the reference's C binding layer. C++ code reaches the simulator
 only through `sim_api.h`; it never duplicates a simulator constant.
 
@@ -8,13 +8,12 @@ only through `sim_api.h`; it never duplicates a simulator constant.
 
 | File | What it is |
 |---|---|
-| `drive/*.h` | Verbatim copies of `opengigaflow/ocean/drive/{drive,map_data,idm,pdm,constants,datatypes,rng,error}.h`. Never edit them; `tools/check_sim_drift.sh` (also the CTest test `sim_drift_check`) fails on any byte difference. |
-| `REFERENCE_COMMIT` | Commit, source directory and file list of the copies. |
+| `drive/*.h` | The reference's `opengigaflow/ocean/drive/{drive,map_data,idm,pdm,constants,datatypes,rng,error}.h` at commit `c36636c5`, unchanged. They are this repository's simulator now (no drift check against the reference since 2026-11-25): an edit changes trajectories, so the trace tests' goldens and the fast paths' assumptions (`fast_step.h`, `fast_observations.h`) have to be checked again. |
 | `sim_env_config.h` | `SimEnvConfig`: every key of the YAML `env:` section, in YAML order, with the YAML default (C++ only) and a comment. Rules for the reflection-based config system are in the header. |
 | `sim_api.h` | The C API (opaque `SimVecEnv`, layout, action tables, validation, partition, map cache, logs). |
 | `sim.c` | The translation unit: includes `<drive.h>` once and implements `sim_api.h`. `<drive.h>` is the build tree's copy of `drive/drive.h` (next two rows). |
-| `override_drive_header.cmake` | Build step that writes that copy: the verbatim file with the definitions of the functions the fast paths replace renamed to `<name>_reference`, and a prototype of the name in front (same line, so line numbers stay). Stops the build when a definition is not found exactly once. The verbatim files are never edited. |
-| `inline_math.h` | `fminf` and `fmaxf` as inline functions that give libm's bits, included before `<drive.h>` so that the verbatim sources stop calling libm for them. See "Fast paths". |
+| `override_drive_header.cmake` | Build step that writes that copy: `drive/drive.h` with the definitions of the functions the fast paths replace renamed to `<name>_reference`, and a prototype of the name in front (same line, so line numbers stay). Stops the build when a definition is not found exactly once. `drive/` itself is not edited by it. |
+| `inline_math.h` | `fminf` and `fmaxf` as inline functions that give libm's bits, included before `<drive.h>` so that `drive/` stops calling libm for them. See "Fast paths". |
 | `fast_map.h` | The fast paths' shared state: CPU check, switch to the reference, the per-map side table (compact copies of the road data the step reads), the per-sub-environment context `sim.c` sets around each call. See "Fast paths". |
 | `fast_observations.h` | Exact AVX-512 versions of the observation code (`compute_observations`, the road observation with its scan, dropout draw and rows, the partner and traffic-control rows), float16 rows straight from a per-agent row buffer, with the reference's functions as the fallback. |
 | `fast_step.h` | Exact versions of `c_step`, `collision_check`, `update_agent_z` (its points 16 at a time, the nearest ones' order from vector compares) and `find_lane_and_offroad` (road-edge tests and lane segment distances 16 at a time) on compact data, with the reference's functions as the fallback. |
@@ -77,8 +76,7 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 ## Fast paths
 
 Replacements for the hottest functions of the reference's step that give its results bit for bit. Each file's
-comment gives the argument and the assumptions about the verbatim sources that must be re-checked when `drive/`
-changes.
+comment gives the argument and the assumptions about `drive/` that must be re-checked when it changes.
 
 - `fast_observations.h` (2026-11-21): on a node whose cores all simulate, building observations was 60 % of the
   simulator's time, most of it in scalar scans with a hard-to-predict branch per candidate (road segments of the
@@ -208,10 +206,10 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
 
 ## Tests
 
-- `tests/sim/`: the 16 reference C tests (`tests/drive/*.c` of the reference, compiled unchanged against `sim/drive`
-  through a build-tree include directory, run from the reference root), `test_sim_api.cpp` (SimEnvConfig vs the YAML
-  via reflection, enum naming, layout, action tables, validation, partition, map cache, map-load failures),
-  `sim_drift_check`.
+- `tests/sim/`: the simulator's 16 C tests (`c_tests/`: the reference's `tests/drive/*.c`, copied on 2026-11-25
+  without the five cases that needed a nuPlan scenario map; they compile `drive/drive.h` by itself, without the fast
+  paths, and read `maps/carla`), `test_sim_api.cpp` (SimEnvConfig vs the YAML via reflection, enum naming, layout,
+  action tables, validation, partition, map cache, map-load failures).
 - Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`); they
   run the fast paths on every machine of this project.
 - `tests/env/test_fast_observations.cpp`: every fast path against the reference's functions, bit for bit over every

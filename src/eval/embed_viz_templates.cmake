@@ -2,7 +2,7 @@
 # -P embed_viz_templates.cmake): the replay viewer's two HTML templates as C++ string literals for eval_replay.cpp:
 #   kVizReplayPageTemplate   viz_replay_page.html (placeholders __METRIC_LABELS__, __PAYLOAD_CHUNKS__)
 #   kVizGalleryTemplate      viz_gallery.html (__OPTIONS__, __FIRST__, __CATEGORY_FILTER_UI__, __BRAND_LINKS__)
-# Both files are the reference's templates byte for byte (its viz.py at sim/REFERENCE_COMMIT: the html_template of
+# Both files are the reference's templates byte for byte (its viz.py at commit c36636c5: the html_template of
 # render_interactive_replay_zlib and the html_content of build_gallery_index), so the pages spc_eval writes are the
 # reference's (tests/eval/test_eval_runner compares them with goldens). Each starts with a newline and ends with
 # "</html>", a newline and four spaces (the reference's literal ended on the indented line of its closing quotes); this

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs the toolchain (CMake, Ninja, CUDA 13.0.2, GCC 16.2, gRPC 1.84.4) into <project>/toolchain on the cluster.
+# Installs the toolchain (CMake, Ninja, CUDA 13.0.2, GCC 16.2, gRPC 1.84.4, the Python venv of the eval tests) into
+# <project>/toolchain on the cluster; NCCL is the system's (tools/setup_toolchain.sh).
 # CPU only, no GPU. Submit from the project folder on the login node:
 #   sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch
 # The GCC and gRPC builds run in the node's RAM-backed /tmp (the node has 1 TB of RAM) because CephFS is slow for the

@@ -1,6 +1,7 @@
 """A stand-in for CARLA, the two leaderboards, CaRL's criteria and OpenCV, to drive a CARLA agent without CARLA:
-eval/cosim/carla_agent.py in tests/cosim/test_carla_agent.py, and the two agents it replaced in
-tools/export_carla_agent_goldens.py, which wrote the expected messages (tests/golden/cosim/carla_agent_messages.json).
+eval/cosim/carla_agent.py in tests/cosim/test_carla_agent.py. The two agents it replaced, driven here by
+tools/export_carla_agent_goldens.py (removed 2026-11-25; git history), wrote the expected messages
+(tests/golden/cosim/carla_agent_messages.json, fixed data).
 
 The world: a straight road along x (road 7, the junction road 8 from x = 100 to 130, road 9), lane 1 driving +x at
 y = 1.75 and lane -1 driving -x at y = -1.75, a parking lane beside lane 1 from x = 90 to 100, a shoulder; three

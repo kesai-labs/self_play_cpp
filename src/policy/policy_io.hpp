@@ -1,5 +1,5 @@
 // Policy parameters <-> safetensors files with the PyTorch state_dict key names, so Python loads a checkpoint with
-// load_state_dict (after tools/convert_checkpoint.py) and this trainer loads the reference's checkpoints.
+// safetensors' load_file and load_state_dict, and this trainer loads checkpoints converted from the reference's.
 #pragma once
 
 #include "io/safetensors.hpp"

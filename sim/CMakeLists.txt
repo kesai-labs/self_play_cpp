@@ -1,4 +1,5 @@
-# sim: the reference simulator (verbatim sources in drive/) as exactly one C translation unit behind sim_api.h.
+# sim: the simulator (drive/: the reference's sources, unchanged since commit c36636c5) as exactly one C translation
+# unit behind sim_api.h.
 # Compiled by the toolchain's gcc 16 (CMAKE_C_COMPILER; the system gcc 15 until 2026-11-24, user decision) with the
 # reference's floating-point flags in every preset:
 #   -O3 -ffp-contract=off   setup.py extra_compile_args; no FMA contraction, bit-identical trajectories depend on it
@@ -7,7 +8,7 @@
 # The compiler does not change results: with contraction off and without -ffast-math every float operation is the
 # IEEE operation the source writes, whichever GCC schedules or inlines it (the Python trace tests check it). No -flto.
 #
-# sim.c includes <drive.h> from the build tree: the verbatim drive/drive.h with the functions that
+# sim.c includes <drive.h> from the build tree: drive/drive.h with the functions that
 # fast_observations.h and fast_step.h replace renamed to *_reference (override_drive_header.cmake lists them). The
 # other reference headers come from drive/ unchanged.
 set(SPC_SIM_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -20,8 +21,9 @@ add_custom_command(
     VERBATIM)
 add_library(spc_sim_c STATIC sim.c "${SPC_SIM_GENERATED_DIR}/drive.h")
 target_include_directories(spc_sim_c PRIVATE "${CMAKE_SOURCE_DIR}")
-# SYSTEM: warnings inside the verbatim reference headers are not ours to fix (they must stay unedited). The
-# generated directory comes first, so <drive.h> is the generated header.
+# SYSTEM: the headers of drive/ keep the reference's text, warnings included (an edit there needs the trace tests and
+# the fast paths' assumptions, fast_step.h and fast_observations.h, checked again). The generated directory comes
+# first, so <drive.h> is the generated header.
 target_include_directories(spc_sim_c SYSTEM PRIVATE "${SPC_SIM_GENERATED_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/drive")
 # Instruction set and tuning (user decision, 2026-11-24: "an easy win you should do it"): the host code's x86-64-v4
 # (every machine of this project is a Zen 5) tuned for Zen 5. Neither changes a result: with contraction off and no

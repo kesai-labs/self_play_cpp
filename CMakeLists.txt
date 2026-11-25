@@ -12,8 +12,6 @@ option(SPC_ENABLE_CUDA "Build the GPU modules and their tests" ON)
 option(SPC_ENABLE_MPI "Build the multi-GPU comm backend (MPI + NCCL)" ON)
 set(SPC_SANITIZER "" CACHE STRING "Sanitizers for C and C++ code, for example address,undefined or thread")
 set(SPC_HOST_MARCH "x86-64-v4" CACHE STRING "-march for the C++ host code; the simulator keeps the reference flags")
-set(SPC_REFERENCE_ROOT "${CMAKE_SOURCE_DIR}/../PufferDrive" CACHE PATH
-    "Checkout of the reference trainer; tests read maps and reference C tests from it (read-only)")
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
@@ -27,14 +25,13 @@ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O3 -g -DNDEBUG")
 set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O3 -g -DNDEBUG")
 set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
 
-# ---- options shared by all of our own C++ targets (not the verbatim simulator sources)
+# ---- options shared by all of our own C++ targets (not the simulator's C sources)
 add_library(spc_options INTERFACE)
 target_compile_options(spc_options INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:-freflection;-Wall;-Wextra;-Wpedantic;-Werror;-ffp-contract=off;-march=${SPC_HOST_MARCH}>)
 target_include_directories(spc_options INTERFACE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}")
 target_compile_definitions(spc_options INTERFACE
-    SPC_REPO_ROOT="${CMAKE_SOURCE_DIR}"
-    SPC_REFERENCE_ROOT="${SPC_REFERENCE_ROOT}")
+    SPC_REPO_ROOT="${CMAKE_SOURCE_DIR}")
 
 # The C compiler (the simulator) was GCC 15 until 2026-11-24 and is the toolchain's GCC 16 since (user decision).
 # Its implicit library directories stay off the link line of the C++ targets, which choose their own static
@@ -88,7 +85,7 @@ include(cmake/spc_targets.cmake)
 # A module that needs CUDA starts its CMakeLists.txt with: if(NOT SPC_ENABLE_CUDA) return() endif()
 # Order matters only where a module links targets of an earlier one.
 set(SPC_MODULE_DIRS
-    sim                 # C simulator (verbatim reference sources) behind sim/sim_api.h
+    sim                 # C simulator (the reference's sources) behind sim/sim_api.h
     src/base            # fail-fast checks and small shared utilities
     src/config          # reflection-driven configuration
     src/env             # numpy-compatible seeding, simulator worker threads

@@ -1,6 +1,6 @@
 // Parity of src/io/tensorboard_writer with the official serializer: tests/golden/io/tensorboard_scalars.tfevents
-// was written by tools/make_io_golden.py with tensorboard's protobuf classes and RecordWriter. Writing the same
-// events through our writer must give the same bytes. The scalar list repeats GOLDEN_SCALARS in that script.
+// was written with tensorboard's protobuf classes and RecordWriter (tools/make_io_golden.py, removed 2026-11-25; git
+// history). Writing the same events through our writer must give the same bytes; the file is fixed data.
 #include "io/tensorboard_writer.hpp"
 #include "tests/harness/test_harness.hpp"
 #include "tests/io/io_test_util.hpp"

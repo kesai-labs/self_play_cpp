@@ -1,5 +1,6 @@
-/* The simulator translation unit: the verbatim reference sources (sim/drive/) plus the port of the reference's
- * C binding layer behind sim/sim_api.h. Reference line numbers below are for PufferDrive at sim/REFERENCE_COMMIT.
+/* The simulator translation unit: the simulator's sources (sim/drive/, the reference's) plus the port of the
+ * reference's C binding layer behind sim/sim_api.h. Reference line numbers below are for PufferDrive at commit
+ * c36636c5.
  *
  * Built by the toolchain's gcc 16 (the system gcc 15 until 2026-11-24) with the reference's floating-point flags
  * (-O3 -fwrapv -ffp-contract=off): bit-identical trajectories depend on them. See sim/CMakeLists.txt.
@@ -11,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* fminf and fmaxf of the verbatim sources become inline functions that give libm's results (see the header). */
+/* fminf and fmaxf of sim/drive become inline functions that give libm's results (see the header). */
 #include "sim/inline_math.h"
 
 /* Exactly one translation unit may include the simulator: its headers define non-static functions and have no

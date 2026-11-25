@@ -47,10 +47,8 @@
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PATH="$PWD/toolchain/cmake-4.5.1/bin:$PATH"
-# maps/ of this checkout for relative map paths (also for a run's copied programs); the reference checkout only for
-# the build (CMake's SPC_REFERENCE_ROOT: the reference's C tests of tests/sim)
+# maps/ of this checkout for relative map paths (also for a run's copied programs)
 export SPC_RESOURCE_ROOT="${SPC_RESOURCE_ROOT:-$PWD}"
-REFERENCE_ROOT="${SPC_CLUSTER_REFERENCE_ROOT:-/cephfs/home/bjaeger/PufferDrive}"
 # Where a run with wandb=true is uploaded to (server, team, key file). The trainer starts spc_wandb for it, which
 # is built below together with the trainer; a run without wandb=true ignores all of it.
 source tools/wandb_env.sh
@@ -79,7 +77,7 @@ if [ -n "$run_dir" ] && [ -x "$run_dir/programs/spc_train" ] && [ -x "$run_dir/p
     echo "== the run's own programs: $programs ($(head -n 1 "$programs/built_from.txt" 2>/dev/null)), no build"
 else
     # configures when there is no build yet, afresh when CMakePresets.json changed (tools/configure_release.sh)
-    tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/train_${SLURM_JOB_ID}_configure.log" -DSPC_REFERENCE_ROOT="$REFERENCE_ROOT" || exit 1
+    tools/with_build_lock.sh tools/configure_release.sh "experiments/logs/train_${SLURM_JOB_ID}_configure.log" || exit 1
     tools/with_build_lock.sh cmake --build --preset release -j "${SLURM_CPUS_PER_TASK:-16}" --target spc_train spc_wandb 2>&1 | tail -3 || exit 1
     if [ -n "$run_dir" ]; then
         mkdir -p "$run_dir/programs" || exit 1

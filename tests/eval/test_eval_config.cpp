@@ -1,7 +1,5 @@
-// The configuration of the C++ self-play evaluation (src/eval/eval_config.hpp) against the reference:
-//   - EvalConfig has exactly the keys and defaults of the eval: section of the reference checkout's
-//     opengigaflow.yaml, except benchmark_config (the reference's benchmark file is this repository's
-//     src/eval/benchmark.yaml);
+// The configuration of the C++ self-play evaluation (src/eval/eval_config.hpp) against the reference's (until
+// 2026-11-25 a case also compared EvalConfig's keys and defaults with the reference checkout's opengigaflow.yaml):
 //   - the benchmark file (src/eval/benchmark.yaml) reads as the reference reads it, and malformed files are refused
 //     with the line;
 //   - eval_setup resolves the env, the seeds, the scenario count and the worker windows exactly as the reference's
@@ -14,22 +12,12 @@
 #include <filesystem>
 #include <fstream>
 #include <print>
-#include <sstream>
 
 namespace {
 
 using namespace spc;
 
 const std::string kBenchmarkFile = std::string(SPC_REPO_ROOT) + "/src/eval/benchmark.yaml";
-const std::string kReferenceYaml = std::string(SPC_REFERENCE_ROOT) + "/opengigaflow/config/opengigaflow.yaml";
-
-std::string read_file(const std::string &path) {
-    std::ifstream file(path);
-    SPC_CHECK(file.good(), "cannot open {}", path);
-    std::ostringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
 
 std::vector<cfg::KeyValue> key_values(const auto &object) {
     std::vector<cfg::KeyValue> values;
@@ -67,26 +55,6 @@ std::string make_default_run_dir(const std::string &name) {
 }
 
 }  // namespace
-
-TEST_CASE(eval_config_has_the_reference_keys_and_defaults) {
-    auto entries = cfg::parse_yaml_subset(read_file(kReferenceYaml), {});
-    REQUIRE(entries.has_value());
-    EvalConfig from_yaml;
-    int eval_keys = 0;
-    for (const cfg::YamlEntry &entry : *entries) {
-        if (!entry.path.starts_with("eval.")) continue;
-        ++eval_keys;
-        const cfg::SetResult result = cfg::set_by_path(from_yaml, std::string_view(entry.path).substr(5), entry.value_text);
-        CHECK(result.status == cfg::SetStatus::applied);
-        if (result.status != cfg::SetStatus::applied) std::print(stderr, "  {}: {}\n", entry.path, result.message);
-    }
-    CHECK_EQ(eval_keys, (int) key_values(EvalConfig{}).size());  // no key of the YAML is missing here, none extra
-    // the one intended difference: the reference's benchmark file is this repository's src/eval/benchmark.yaml
-    CHECK_EQ(from_yaml.benchmark_config, std::string("opengigaflow/config/evaluation/benchmark.yaml"));
-    CHECK_EQ(EvalConfig{}.benchmark_config, std::string("src/eval/benchmark.yaml"));
-    from_yaml.benchmark_config = EvalConfig{}.benchmark_config;
-    CHECK(same_settings(key_values(from_yaml), key_values(EvalConfig{})));
-}
 
 TEST_CASE(the_reference_benchmark_file_reads_completely) {
     const BenchmarkFile file = reference_benchmark_file();

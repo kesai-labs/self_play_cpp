@@ -1,9 +1,10 @@
-// Tests of the trainer configuration: defaults equal the reference YAML, files and overrides load, validation rules.
+// Tests of the trainer configuration: defaults, files and overrides load, validation rules. (Until 2026-11-25 two cases
+// compared the defaults and their order with the reference's opengigaflow.yaml; the golden configs of
+// tests/golden/config keep every default.)
 #include "config/trainer_config.hpp"
 #include "config/yaml_subset.hpp"
 #include "tests/harness/test_harness.hpp"
 
-#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -13,8 +14,6 @@
 namespace {
 
 using namespace spc;
-
-const char *REFERENCE_YAML_PATH = SPC_REFERENCE_ROOT "/opengigaflow/config/opengigaflow.yaml";
 
 std::map<std::string, std::string> key_values_of(const TrainerConfig &config) {
     std::vector<cfg::KeyValue> key_values;
@@ -47,61 +46,6 @@ bool error_mentions(const ConfigResult &result, std::string_view text) {
 }
 
 }  // namespace
-
-TEST_CASE(defaults_equal_the_reference_yaml) {
-    std::string yaml_text = read_file(REFERENCE_YAML_PATH);
-    REQUIRE(!yaml_text.empty());
-
-    const TrainerConfig defaults;
-    TrainerConfig loaded;
-    ConfigResult load_result = config_load_yaml_text(loaded, yaml_text, REFERENCE_YAML_PATH);
-    if (!load_result) test::note(load_result.error());
-    REQUIRE(load_result.has_value());
-
-    // every value the YAML sets equals our compiled-in default, except env.map_dir: the reference's training set is
-    // this repository's maps/carla_128_affine_aug (the same files, maps/README.md)
-    std::map<std::string, std::string> default_values = key_values_of(defaults);
-    std::map<std::string, std::string> loaded_values = key_values_of(loaded);
-    CHECK_EQ(loaded_values["env.map_dir"], std::string("opengigaflow/resources/carla_128_affine_aug"));
-    CHECK_EQ(default_values["env.map_dir"], std::string("maps/carla_128_affine_aug"));
-    loaded_values["env.map_dir"] = default_values["env.map_dir"];
-    for (const auto &[path, default_text] : default_values) {
-        if (loaded_values[path] != default_text) {
-            test::note(std::format("{}: default {} but the reference YAML says {}", path, default_text, loaded_values[path]));
-        }
-        CHECK(loaded_values[path] == default_text);
-    }
-
-    // every parameter of ours outside this trainer's own sections (`extensions`, `runtime`) is present in the YAML
-    // (so a renamed or removed key is noticed)
-    constexpr std::array<std::string_view, 3> ignored = {"eval", "git", "no_model_upload"};
-    auto entries = cfg::parse_yaml_subset(yaml_text, ignored);
-    REQUIRE(entries.has_value());
-    std::map<std::string, int> yaml_paths;
-    for (const cfg::YamlEntry &entry : *entries) yaml_paths[entry.path] = entry.line_number;
-    for (const auto &[path, default_text] : default_values) {
-        if (path.starts_with("runtime.") || path.starts_with("extensions.")) continue;
-        if (!yaml_paths.contains(path)) test::note(std::format("{} is not in the reference YAML", path));
-        CHECK(yaml_paths.contains(path));
-    }
-}
-
-TEST_CASE(defaults_keep_the_declaration_order_of_the_reference_yaml) {
-    std::string yaml_text = read_file(REFERENCE_YAML_PATH);
-    constexpr std::array<std::string_view, 3> ignored = {"eval", "git", "no_model_upload"};
-    auto entries = cfg::parse_yaml_subset(yaml_text, ignored);
-    REQUIRE(entries.has_value());
-    std::vector<cfg::KeyValue> key_values;
-    cfg::collect_key_values(TrainerConfig{}, "", key_values);
-    size_t entry_idx = 0;
-    for (const cfg::KeyValue &key_value : key_values) {
-        if (key_value.path.starts_with("runtime.") || key_value.path.starts_with("extensions.")) continue;
-        REQUIRE(entry_idx < entries->size());
-        CHECK_EQ(key_value.path, (*entries)[entry_idx].path);
-        ++entry_idx;
-    }
-    CHECK_EQ(entry_idx, entries->size());
-}
 
 TEST_CASE(default_config_is_valid_and_resolves_the_reference_sizes) {
     TrainerConfig config;

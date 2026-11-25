@@ -15,15 +15,7 @@ Error handling follows the repo rule: problems with external files come back as 
 | `jsonl_writer.{hpp,cpp}` | Appends one JSON object per log step to a `.jsonl` file and resumes by appending. The wandb uploader (`src/wandb/`) reads this file: one line becomes one history line of the run. |
 | `python_text.{hpp,cpp}` | Python's readings of text for files the reference's scripts write: `python_csv_rows` (csv.reader), `python_float` / `python_float_of` (float()), `python_json_parse` (json.loads, with NaN and Infinity). Used by `src/wandb/` (evaluation results) and `src/cosim/` (CARLA leaderboard records, telemetry). |
 
-Tools that go with the module (Python runs only in `tools/`, with the reference venv `/home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python`):
-
-| Tool | Purpose |
-|---|---|
-| `tools/convert_checkpoint.py` | `.pt` state_dict to safetensors and back, and `compare` (bit-exact). Needs only torch, numpy and the standard library. A shared network (`design.shared_network: "true"`, one backbone stored once) becomes a `.pt` file with `critic_backbone.*` copies, as PyTorch's state_dict of such a policy has them; `to-safetensors --shared-network` checks the copies and leaves them out. |
-| `tools/make_io_golden.py` | Regenerates `tests/golden/io/*` (see below). |
-| `tools/verify_checkpoint_roundtrip.sh` | Manual check: released checkpoint to safetensors, C++ read and write, back to `.pt`, then a bit-exact compare. |
-| `tools/check_io_with_python.py` | Manual check: Python's tensorboard reader, numpy and `json` read files written by C++. |
-| `tests/io/io_tool.cpp` (`spc_io_tool`) | C++ side of the two manual checks: `copy-safetensors`, `write-samples`. |
+The Python tools that went with the module (`tools/convert_checkpoint.py`: `.pt` state_dict to safetensors and back; `tools/make_io_golden.py`; the manual cross-checks `tools/verify_checkpoint_roundtrip.sh` and `tools/check_io_with_python.py` with `spc_io_tool`) were removed with the reference tools on 2026-11-25 (git history). This trainer reads and writes only safetensors.
 
 ## Formats and the specs they follow
 
@@ -43,14 +35,12 @@ Tools that go with the module (Python runs only in `tools/`, with the reference 
 - Supported dtypes: `F64 F32 F16 BF16 F8_E4M3 F8_E5M2 I64 I32 I16 I8 U64 U32 U16 U8 BOOL`. Sub-byte and complex dtypes are rejected.
 - Writer invariant: the header is compact JSON with `__metadata__` first, then each tensor's fields in the order `dtype, shape, data_offsets`. It is space-padded to a multiple of 8, so the data section starts 8-byte aligned.
 - Tensors keep the caller's order. The Rust writer sorts them by alignment instead.
-- For a given tensor order, `safetensors_write` and `tools/convert_checkpoint.py` produce byte-identical files (tested).
+- For a given tensor order, `safetensors_write` and Python's converter produced byte-identical files (`test_safetensors_golden`).
 - Reader invariant: every `TensorEntry::data` is aligned to its element size. A tensor whose offset in the file is misaligned is copied into an aligned buffer owned by `SafetensorsFile::storage`. Empty tensors point at a static aligned placeholder, never at null.
 - Entries stay valid while any copy of the `SafetensorsFile` exists. The mmap survives an unlink, or an atomic replacement of the file through rename. Truncating the file in place while it is mapped would raise SIGBUS. Our writers never do that.
 - Checkpoints keep the PyTorch state_dict key names, as described in PLAN.md section 7.
 
-How Python loads a checkpoint:
-- Without the `safetensors` package (the reference venv does not have it): `tools/convert_checkpoint.py to-pt model.safetensors model.pt`, then `torch.load`.
-- With the package installed: `safetensors.torch.load_file` (not tested here, because it is not installed in the reference venv).
+Python loads a checkpoint with the `safetensors` package (`safetensors.torch.load_file`; not tested here).
 
 **TensorBoard event files**:
 - Records use TFRecord framing (`tensorflow/core/lib/io/record_writer.cc`): `u64 length | u32 masked crc32c(length bytes) | payload | u32 masked crc32c(payload)`.
@@ -83,23 +73,8 @@ Every test executable writes only to its own `build/<preset>/tests/io/<test>_out
 
 Pitfall for agents: some editing tools decode JSON-style backslash-u escapes inside the text they write. In `test_json.cpp`, escape inputs are therefore built at run time with `unicode_escape("00e9")`. Keep it that way, and check that a test containing escapes still holds them after you edit it.
 
-## Regenerating the golden files
+## The golden files
 
-```sh
-cd /home/jaeger/ordnung/internal/self_play_cpp
-/home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python tools/make_io_golden.py
-```
-
-The script writes two files:
-- `tests/golden/io/converter_all_dtypes.safetensors`, through `tools/convert_checkpoint.py`. Its tensor values are hard-coded again in `test_safetensors_golden.cpp`.
+Fixed data, written once with Python's own code (the scripts went with the reference tools on 2026-11-25; git history):
+- `tests/golden/io/converter_all_dtypes.safetensors`, through the `.pt` -> safetensors converter. Its tensor values are hard-coded again in `test_safetensors_golden.cpp`.
 - `tests/golden/io/tensorboard_scalars.tfevents`, through tensorboard's protobuf classes and `RecordWriter`. Its scalar list is repeated in `test_tensorboard_golden.cpp`.
-
-If you change one side, change the other, then run `ctest --preset release -L parity`. The script also self-checks the converter: it reads back the file it wrote, and checks that a `.pt` round trip is bit-identical.
-
-## Manual cross-checks (not in CTest; last run 2026-11-20, both passed)
-
-```sh
-cmake --build --preset release -j 8 --target spc_io_tool
-tools/verify_checkpoint_roundtrip.sh          # released v1.0.0 seed-1000 checkpoint: 92 tensors, 30,464,052 bytes
-/home/jaeger/ordnung/internal/PufferDrive/.venv/bin/python tools/check_io_with_python.py
-```

@@ -13,7 +13,6 @@ import os
 import pwd
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -27,7 +26,7 @@ ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # 
 REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
-    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME SPC_REFERENCE_ROOT"
+    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -40,7 +39,7 @@ echo "$* | RUN_DIR=$RUN_DIR" >> "$REPORT_RECORD"
 exit "${REPORT_EXIT_CODE:-0}"
 """
 # settings of the shell that runs the tests must not reach the scripts
-NOT_INHERITED = set(REPORTED_SETTINGS.split()) | {"PD", "VENV", "SLURM_SUBMIT_DIR", "COMPLETE_RUN", "CKPT", "SBATCH"}
+NOT_INHERITED = set(REPORTED_SETTINGS.split()) | {"PD", "SLURM_SUBMIT_DIR", "COMPLETE_RUN", "CKPT", "SBATCH"}
 NOT_INHERITED |= {"CARLA_CACHE_SOURCE", "AFTER_JOB", "EVALUATIONS"}
 NOT_INHERITED |= {"REPORT_TO_WANDB", "REPORT_KIND", "GENERIC_JOB_EXIT_CODE", "REPORT_RECORD", "REPORT_EXIT_CODE", "WANDB_REPORT"}
 NOT_INHERITED |= {"SELFPLAY_IMPLEMENTATION", "WORKERS_PER_BATCH", "SPC_EVAL"}
@@ -79,7 +78,6 @@ def site(tmp_path):
         project_root_setting = project_part
     root = project_part / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     for generic_job in (root / "scripts" / "slurm").glob("eval_*.sh"):
         generic_job.write_text(GENERIC_JOB_STAND_IN)
     inside = project_part / "runs"
@@ -93,7 +91,6 @@ def site(tmp_path):
 
 def site_environment(site, settings):
     environment = {key: value for key, value in os.environ.items() if key not in NOT_INHERITED}
-    environment["VENV"] = sys.prefix
     # no CARLA cache to copy unless a test names one (the real home may hold one of 31 MB)
     environment["CARLA_CACHE_SOURCE"] = str(site["outside"] / "no_carla_cache")
     if site["project_root_setting"] is not None:
@@ -144,14 +141,10 @@ def assert_refused(result, message):
 def test_a_run_inside_the_project_folder_reaches_the_job(site, script):
     run_dir = make_run(site["inside"])
     # what the submitting shell could carry: none of it may decide where the job's home and the project folder are
-    carried = {"EXTERNAL_HOME": site["outside"], "HOME": site["outside"], "SPC_REFERENCE_ROOT": site["outside"]}
+    carried = {"EXTERNAL_HOME": site["outside"], "HOME": site["outside"]}
     settings = reported(run_site_script(site, script, RUN_DIR=run_dir, **carried, **own_city_bins(site)))
     assert settings["RUN_DIR"] == str(run_dir)
     assert settings["EXTERNAL_HOME"] == REAL_HOME
-    # what scripts/slurm/build_spc_program.sh configures with: the reference's checkout in the real home, where it
-    # exists (on the cluster; CMake's own default is the dev PC's layout)
-    reference = Path(REAL_HOME) / "PufferDrive"
-    assert settings["SPC_REFERENCE_ROOT"] == (str(reference) if reference.is_dir() else "<unset>")
     assert settings["HOME"] == str(site["root"] / "experiments" / "home")
     assert Path(settings["HOME"]).is_dir()
     assert settings["PYTHONDONTWRITEBYTECODE"] == "1"

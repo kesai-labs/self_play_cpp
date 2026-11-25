@@ -1,7 +1,0 @@
-# UBSan suppressions for the verbatim reference simulator (sim/drive/), used only by the reference C tests in the
-# asan preset (tests/sim/CMakeLists.txt). Each entry is a known bug of the reference that we must not edit.
-#
-# drive.h roll_goals (goal_regen_mode rolling, goal_source route): agent->list_goal_lane[agent->current_goal_idx - 1]
-# is read with current_goal_idx == 0, i.e. index -1 of int[MAX_GOALS] (it reads the preceding Agent field).
-# Hit by the reference's own test_drive_goals; the training default (finite goals, map source) never reaches it.
-bounds:roll_goals

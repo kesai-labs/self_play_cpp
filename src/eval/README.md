@@ -1,7 +1,7 @@
 # eval: the self-play evaluation in C++ (spc_eval)
 
 The self-play benchmark of a trained run without Python: the port of the reference's `python -m opengigaflow.rl eval
-<benchmark>` (PufferDrive at `sim/REFERENCE_COMMIT`: `rl.py eval` and `_run_eval_rollout`,
+<benchmark>` (PufferDrive at commit `c36636c5`: `rl.py eval` and `_run_eval_rollout`,
 `ocean/evaluation_utils/evaluation_utils.py`, `utils.py reduce_environment_metrics`, `scripts/parallel_eval.py`) for
 the benchmarks whose code path is self-play in gigaflow simulation (`selfplay`, `selfplay_fast` of
 `src/eval/benchmark.yaml`, the reference's benchmark file, with its maps in `maps/`). It reads the run directory as the trainer wrote it

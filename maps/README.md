@@ -1,7 +1,7 @@
 # maps
 
 The simulator's map files (`.bin`, the format `sim/` reads), for training, evaluation and the tests. All of them come
-from the reference (PufferDrive at `sim/REFERENCE_COMMIT`, `opengigaflow/resources/`) byte for byte; this repository
+from the reference (PufferDrive at commit `c36636c5`, `opengigaflow/resources/`) byte for byte; this repository
 no longer reads maps from the reference checkout.
 
 | Folder | Files | Read by |

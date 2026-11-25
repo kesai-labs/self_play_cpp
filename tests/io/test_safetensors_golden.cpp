@@ -1,7 +1,7 @@
-// Parity of src/io/safetensors with tools/convert_checkpoint.py: the C++ reader loads the converter's golden file
-// (tests/golden/io/converter_all_dtypes.safetensors, made by tools/make_io_golden.py) with exact values, and the
-// C++ writer reproduces that file byte for byte. The expected values below repeat golden_state_dict() in
-// tools/make_io_golden.py; change both together.
+// Parity of src/io/safetensors with a file written by Python's .pt -> safetensors converter: the C++ reader loads
+// tests/golden/io/converter_all_dtypes.safetensors with exact values, and the C++ writer reproduces that file byte
+// for byte. The file is fixed data: the converter and its golden script (tools/convert_checkpoint.py,
+// tools/make_io_golden.py) went with the reference tools on 2026-11-25 (git history).
 #include "io/safetensors.hpp"
 #include "tests/harness/test_harness.hpp"
 #include "tests/io/io_test_util.hpp"

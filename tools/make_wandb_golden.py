@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Writes tests/golden/wandb/<design>.config.json: a run's settings in the form wandb stores them, read with PyYAML.
 
-    PYTHONDONTWRITEBYTECODE=1 <reference venv>/bin/python tools/make_wandb_golden.py            # writes the files
-    PYTHONDONTWRITEBYTECODE=1 <reference venv>/bin/python tools/make_wandb_golden.py --check    # compares, exit 1 on a difference
+    PYTHONDONTWRITEBYTECODE=1 toolchain/python/bin/python tools/make_wandb_golden.py            # writes the files
+    PYTHONDONTWRITEBYTECODE=1 toolchain/python/bin/python tools/make_wandb_golden.py --check    # compares, exit 1 on a difference
 
 The reference trainer hands wandb the settings it read with PyYAML (wandb.init(config=args)). This trainer's uploader
 (src/wandb/run_data.cpp, wandb_config_json_from_yaml) reads a run's config_full.yaml itself, so the two readings

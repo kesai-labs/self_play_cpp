@@ -48,16 +48,10 @@ if [ "$1" = report ]; then echo "spc_wandb: unknown command 'report'" >&2; exit 
 echo "old spc_wandb $*" >> "$RECORD"
 exit 0
 """
-# The stand-in for $VENV/bin/python, which the site environment (scripts/slurm/job_env.sh) wants to exist: the
-# report needs no Python, so a call is recorded and fails.
-PYTHON_STAND_IN = """#!/bin/bash
-echo "python $*" >> "$RECORD"
-exit 1
-"""
 # Settings of the shell that runs the tests must not reach the script. SLURM_SUBMIT_DIR: inside a Slurm job (the
 # cluster's test job) the generic job environment takes it for the checkout, and it names the real one.
 NOT_INHERITED = {
-    "RUN_DIR", "PD", "VENV", "PROJECT_ROOT", "EXTERNAL_HOME", "FORCE", "CARLA_CACHE_SOURCE", "SLURM_SUBMIT_DIR",
+    "RUN_DIR", "PD", "PROJECT_ROOT", "EXTERNAL_HOME", "FORCE", "CARLA_CACHE_SOURCE", "SLURM_SUBMIT_DIR",
     "WANDB_API_KEY", "WANDB_API_KEY_FILE", "WANDB_PROJECT", "WANDB_ENTITY", "WANDB_BASE_URL",
     "SPC_WANDB_BINARY", "UPLOADER_EXIT_CODE",
 }  # fmt: skip
@@ -80,13 +74,8 @@ def site(tmp_path):
         project_root_setting = project_part
     root = project_part / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     program = project_part / "bin" / "spc_wandb"
     put_program(program)
-    venv = project_part / "venv"
-    (venv / "bin").mkdir(parents=True)
-    (venv / "bin" / "python").write_text(PYTHON_STAND_IN)
-    (venv / "bin" / "python").chmod(0o755)
     key_file = project_part / "the_key"
     key_file.write_text(SECRET + "\n")
     key_file.chmod(0o600)
@@ -96,7 +85,7 @@ def site(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     yield {
-        "root": root, "program": program, "venv": venv, "key_file": key_file, "run_dir": run_dir, "outside": outside,
+        "root": root, "program": program, "key_file": key_file, "run_dir": run_dir, "outside": outside,
         "record": project_part / "calls.txt", "project_root_setting": project_root_setting,
         "project_part": project_part,
     }  # fmt: skip
@@ -143,7 +132,7 @@ def report_command(site, working_directory, arguments, settings):
     """(command, working directory, environment) of one call of the script."""
     environment = {key: value for key, value in os.environ.items() if key not in NOT_INHERITED}
     environment.update({
-        "VENV": str(site["venv"]), "RECORD": str(site["record"]), "EXPECTED_KEY": SECRET, "FAILING_TYPE": "none",
+        "RECORD": str(site["record"]), "EXPECTED_KEY": SECRET, "FAILING_TYPE": "none",
         "WANDB_API_KEY_FILE": str(site["key_file"]), "RUN_DIR": str(site["run_dir"]),
         "CARLA_CACHE_SOURCE": str(site["outside"] / "no_carla_cache"), "SPC_WANDB_BINARY": str(site["program"]),
     })  # fmt: skip

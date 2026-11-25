@@ -1,23 +1,22 @@
 #!/usr/bin/env bash
 # Runs the tests of eval/ (the evaluation jobs' scripts, the co-simulation agents and helpers) with pytest.
 #
-#   tools/run_eval_tests.sh [python]     (default: ../PufferDrive/.venv/bin/python next to this repo)
+#   tools/run_eval_tests.sh [python]     (default: toolchain/python/bin/python, tools/setup_toolchain.sh python)
 #
-# The interpreter needs pytest, numpy, pandas, PyYAML and matplotlib: the reference's .venv has them, and it is only
-# used, never changed (no bytecode is written, and the caches that libraries would keep under $HOME go to
-# build/eval_tests_cache). Exit code 77 (CTest: skipped) only when there is no interpreter at that path: a machine
-# without the reference's environment cannot run these tests. An interpreter that is there but cannot import what
-# the tests need is a failure, not a reason to skip.
+# The interpreter needs pytest, numpy, pandas, PyYAML, matplotlib, shapely and msgpack (tools/python_requirements.txt).
+# It writes no bytecode, and the caches that libraries would keep under $HOME go to build/eval_tests_cache. Exit code
+# 77 (CTest: skipped) only when there is no interpreter at that path; one that is there but cannot import what the
+# tests need is a failure, not a reason to skip.
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python="${1:-${repo_root}/../PufferDrive/.venv/bin/python}"
+python="${1:-${repo_root}/toolchain/python/bin/python}"
 export PYTHONDONTWRITEBYTECODE=1
 if [[ ! -x "${python}" ]]; then
-    echo "run_eval_tests: no interpreter at ${python}; skipped"
+    echo "run_eval_tests: no interpreter at ${python} (tools/setup_toolchain.sh python); skipped"
     exit 77
 fi
-if ! "${python}" -c "import pytest, numpy, pandas, yaml, matplotlib"; then
+if ! "${python}" -c "import pytest, numpy, pandas, yaml, matplotlib, shapely, msgpack"; then
     echo "run_eval_tests: ${python} cannot import a package the tests need (see the error above)" >&2
     exit 1
 fi

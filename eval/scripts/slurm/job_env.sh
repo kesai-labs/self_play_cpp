@@ -2,21 +2,15 @@
 #   source scripts/slurm/job_env.sh || exit 1
 # Sets PD (this checkout) and SLURM_CPUS_PER_TASK (the node's CPUs: the jobs take whole nodes), raises the open-file limit
 # and defines numa_pin_for_gpu and pick_port_base.
-# Not in the reference: VENV, the Python environment of the jobs' helper steps (result tables, tidying, the page data,
-# the CARLA HTML report); no job runs the reference's package any more (2026-11-25).
-# The reference keeps it in the checkout as .venv; this copy has no environment of its own and uses an existing one
-# without changing it: set VENV, or let a site script do it (scripts/kesai/cluster_env.sh).
+# Every Python step of a job names its interpreter itself (the conda environments of CARLA and nuPlan, AlpaSim's own
+# .venv); the reference's VENV (its .venv, then on the cluster the reference checkout's) went on 2026-11-25.
 PD=${PD:-${SLURM_SUBMIT_DIR:-$PWD}}
-if [ ! -f "$PD/REFERENCE_COMMIT" ] || [ ! -f "$PD/scripts/slurm/job_env.sh" ]; then  # was setup.py, gone 2026-11-25
+# The mark of this repository's eval/ folder: scripts/slurm/build_spc_program.sh, which no other checkout has (the
+# reference's own scripts/slurm/job_env.sh sits next to setup.py). It was setup.py, then REFERENCE_COMMIT (both gone).
+if [ ! -f "$PD/scripts/slurm/job_env.sh" ] || [ ! -f "$PD/scripts/slurm/build_spc_program.sh" ]; then
     echo "job_env.sh: $PD is not the repository's eval/ folder; submit from it or set PD" >&2
     return 1 2>/dev/null || exit 1
 fi
-VENV=${VENV:-$PD/.venv}
-if [ ! -x "$VENV/bin/python" ]; then
-    echo "job_env.sh: no python in VENV=$VENV; set VENV to the Python environment of the jobs' helper steps" >&2
-    return 1 2>/dev/null || exit 1
-fi
-export VENV
 export SLURM_CPUS_PER_TASK=${SLURM_CPUS_ON_NODE:-${SLURM_CPUS_PER_TASK:-$(nproc)}}
 # the soft open-file limit up to the hard one (set for the reference's Python env workers, 4 pipe fds each)
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || echo "job_env.sh: could not raise the open-file limit (soft $(ulimit -Sn), hard $(ulimit -Hn))" >&2

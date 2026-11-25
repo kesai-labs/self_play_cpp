@@ -2,7 +2,8 @@
 
 The agent merged the two agents eval/opengigaflow/ocean/cosim/carla/{lb1/,}leaderboard_agent.py (2026-11-24). On the
 stand-in world of carla_stub.py, driven the way each leaderboard drives an agent, it must do exactly what those did
-(tests/golden/cosim/carla_agent_messages.json, tools/export_carla_agent_goldens.py from commit 5fb450d): the same
+(tests/golden/cosim/carla_agent_messages.json, fixed data; written by tools/export_carla_agent_goldens.py from
+commit 5fb450d, removed 2026-11-25): the same
 route and tick messages to the server, the same controls back to the leaderboard, the same changes to the world
 (rendering switched off, the collision sensor, CaRL's detectors, the chase-camera video), in four cases: each
 leaderboard plain, and with telemetry and the camera. Plus: the leaderboard must be named, and the agent and its link

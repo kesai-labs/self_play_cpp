@@ -31,7 +31,7 @@
  *     lane's segment distances are computed 16 at a time (sim_scan_lane_segment_range_avx512); both say why the
  *     results are the reference's.
  *
- * Assumptions about the verbatim sources (re-check them when sim/drive changes; the drift check forces a look):
+ * Assumptions about sim/drive's sources (re-check them whenever sim/drive changes):
  *   1. drive.h c_step, collision_check, update_agent_z with get_neighbors_entities, and find_lane_and_offroad with
  *      lane_segment_distance_sq, scan_lane_segment_range, find_closest_lane_segment, road_edge_segment_crosses_agent,
  *      the first test of check_segment_crosses_moving_box (with project_point_to_local) and

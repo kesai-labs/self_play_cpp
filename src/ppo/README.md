@@ -91,9 +91,6 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   false, or auto on a machine without a NUMA node for its GPU, as the dev PC) has no plan line and no executors,
   whatever the setting says, and prints "rank r: the env workers are not pinned, so each of the N runs on a thread
   of its own" instead (`a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_uses`).
-- Comparing a run with a reference run: `tools/compare_with_reference_run.py --ours <run dir> --reference <run
-  dirs>` prints the metrics at equal agent steps and splits each run's epoch time into a fixed part (collection)
-  and a part per minibatch step (update); it needs only Python's standard library.
 
 ## Tests
 `tests/ppo/`: `test_ppo_kernels` (GAE against the reference op, sampling, selection), `test_ppo_update` (loss

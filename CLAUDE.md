@@ -27,8 +27,7 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
 
 ## Evaluation
 - `eval/` holds the reference's evaluation code (Python: self-play, nuPlan, CARLA longest6, AlpaSim), copied and
-  adapted for this trainer's models. Read `eval/README.md` before touching it: most files are verbatim copies that
-  `tools/check_eval_drift.sh` guards.
+  adapted for this trainer's models. Read `eval/README.md` before touching it.
 - Eval jobs run for a full training once it has finished. Every result, log and cache stays in the cluster project
   folder; the environments and checkouts they use outside of it are only read.
 - The evaluations of a run are submitted all at once and run in parallel in `dev` (user, 2026-11-23:

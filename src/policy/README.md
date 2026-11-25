@@ -198,8 +198,8 @@ the FP8 instruction's at the same instruction rate, 1,968 against 972 TFLOP/s on
   actor's, so code that reads "the critic's encoders" reads the shared ones. `policy_forward_train` and
   `policy_backward` refuse it; the update calls `policy_forward_train_shared` (backbone once, both heads) and
   `policy_backward_shared` (both heads, the bf16 sum of their gradients, one pass through trunk and encoders).
-  Its model file holds the backbone once (`actor_backbone.*`); `tools/convert_checkpoint.py to-pt` writes it twice
-  for PyTorch, whose state_dict of such a policy has it under both names.
+  Its model file holds the backbone once (`actor_backbone.*`); PyTorch's state_dict of such a policy has it under
+  both names (`critic_backbone.*` too).
 - The ego and context encoders run through the fused slot-encoder kernels as one always-valid slot. The reference
   runs them as dense PyTorch layers: same math, slightly different (more exact) weight-gradient rounding. One
   piece is computed as in the reference: their second-layer weight gradient is a single cuBLAS product

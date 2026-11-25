@@ -13,7 +13,6 @@ import os
 import shutil
 import stat
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -42,7 +41,6 @@ def make_executable(path, text):
 def job(tmp_path):
     root = tmp_path / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
-    (root / "REFERENCE_COMMIT").write_text("")  # what job_env.sh recognises the folder by
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     make_executable(bin_dir / "srun", SRUN_STAND_IN)
@@ -58,7 +56,6 @@ def run_job(job, **settings):
     environment = {key: value for key, value in os.environ.items() if key not in NOT_INHERITED}
     environment.update(
         PATH=f"{job['bin']}:{environment.get('PATH', '/usr/bin:/bin')}",
-        VENV=sys.prefix,
         SLURM_CPUS_ON_NODE="480",
         SPC_EVAL=str(job["program"]),
         RUN_DIR=str(job["run_dir"]),

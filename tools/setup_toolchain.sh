@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the pinned build toolchain into <repo>/toolchain. Needs no root and touches nothing outside the repo.
 #
-#   tools/setup_toolchain.sh cmake|ninja|cuda|gcc|grpc|all|check|versions
+#   tools/setup_toolchain.sh cmake|ninja|cuda|gcc|grpc|python|all|check|versions
 #
 # Every install step is skipped when its directory already carries the marker file, so re-running is safe.
 # "check" builds and runs the programs in tools/toolchain_checks/ against the installed toolchain.
@@ -9,6 +9,8 @@
 #   systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 nice -n 10 tools/setup_toolchain.sh gcc
 # and gRPC (built with that GCC) as
 #   systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 nice -n 10 tools/setup_toolchain.sh grpc
+# NCCL (the multi-GPU backend, src/comm) is not installed here: it comes from the system, NVIDIA's packages
+# libnccl2 and libnccl-dev at the cluster's version ("versions" prints which one is there).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -72,6 +74,14 @@ readonly GRPC_URL="https://github.com/grpc/grpc"
 readonly GRPC_COMMIT="b384384b8153f21c299fca557be8e59b69bd70d1"
 readonly GRPC_DIR="$TOOLCHAIN_DIR/grpc-$GRPC_VERSION"
 readonly GRPC_BUILD_JOBS="${GRPC_BUILD_JOBS:-12}"
+
+# Python for the eval tests (tools/run_eval_tests.sh, CTest eval_python_tests) and the Python tools in tools/: a venv of
+# the system's python3 with the packages pinned in tools/python_requirements.txt, wheels only. It is installed again
+# whenever that file changed (the venv keeps a copy).
+readonly PYTHON_DIR="$TOOLCHAIN_DIR/python"
+readonly PYTHON_REQUIREMENTS="$REPO_DIR/tools/python_requirements.txt"
+# The NCCL version of the cluster's system packages, which the dev PC installs too (print_versions compares).
+readonly NCCL_VERSION="2.32.6"
 
 # Host compiler that nvcc drives for .cu files. CUDA 13.0 accepts GCC 6 to 15, not 16.
 readonly NVCC_HOST_COMPILER="${NVCC_HOST_COMPILER:-g++-15}"
@@ -249,6 +259,19 @@ install_grpc() {
     rm -rf -- "$build_dir" "$source_dir"
 }
 
+install_python() {
+    if is_installed "$PYTHON_DIR" && cmp -s "$PYTHON_REQUIREMENTS" "$PYTHON_DIR/requirements.txt"; then
+        return 0
+    fi
+    reset_install_dir "$PYTHON_DIR"
+    python3 -m venv "$PYTHON_DIR"
+    "$PYTHON_DIR/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: \
+        --requirement "$PYTHON_REQUIREMENTS"
+    PYTHONDONTWRITEBYTECODE=1 "$PYTHON_DIR/bin/python" -c "import pytest, numpy, pandas, yaml, matplotlib, shapely, msgpack"
+    cp "$PYTHON_REQUIREMENTS" "$PYTHON_DIR/requirements.txt"
+    mark_installed "$PYTHON_DIR"
+}
+
 # Builds and runs three small programs that prove the installed toolchain works end to end on this machine:
 # nvcc with inline-PTX tensor-core code, C++26 reflection, and a GCC 15 (.cu) object linked with a GCC 16 object.
 check_toolchain() {
@@ -280,6 +303,14 @@ print_versions() {
     if is_installed "$CUDA_DIR"; then "$CUDA_DIR/bin/nvcc" --version | tail -2 | head -1; else echo "cuda: not installed"; fi
     if is_installed "$GCC_DIR"; then "$GCC_DIR/bin/g++" --version | head -1; else echo "gcc: not installed"; fi
     if is_installed "$GRPC_DIR"; then echo "grpc $GRPC_VERSION ($("$GRPC_DIR/bin/protoc" --version))"; else echo "grpc: not installed"; fi
+    if is_installed "$PYTHON_DIR"; then echo "python: $("$PYTHON_DIR/bin/python" --version) venv"; else echo "python: not installed"; fi
+    local nccl_header=/usr/include/nccl.h nccl_found
+    if [[ -f "$nccl_header" ]]; then
+        nccl_found="$(awk '/^#define NCCL_(MAJOR|MINOR|PATCH) / {printf "%s%s", sep, $3; sep = "."}' "$nccl_header")"
+        echo "nccl $nccl_found (system)$([[ "$nccl_found" == "$NCCL_VERSION" ]] || echo ", expected $NCCL_VERSION")"
+    else
+        echo "nccl: not installed (sudo apt-get install libnccl2=$NCCL_VERSION-1+cuda13.5 libnccl-dev=$NCCL_VERSION-1+cuda13.5)"
+    fi
 }
 
 case "${1:-}" in
@@ -288,15 +319,17 @@ case "${1:-}" in
     cuda) install_cuda ;;
     gcc) install_gcc ;;
     grpc) install_grpc ;;
+    python) install_python ;;
     all)
         install_cmake
         install_ninja
         install_cuda
         install_gcc
         install_grpc
+        install_python
         ;;
     check) check_toolchain ;;
     versions) ;;
-    *) die "usage: $0 cmake|ninja|cuda|gcc|grpc|all|check|versions" ;;
+    *) die "usage: $0 cmake|ninja|cuda|gcc|grpc|python|all|check|versions" ;;
 esac
 print_versions

@@ -18,7 +18,7 @@ only; nothing imports `opengigaflow`. Tests: `eval/tests/cosim/` (the agent agai
 messages of the two agents it replaced as the golden; the link with the real servers; the planner's messages,
 lifecycle and map queries).
 
-**History.** Not in the reference (PufferDrive at `eval/REFERENCE_COMMIT`), whose co-simulation was a Python package,
+**History.** Not in the reference (PufferDrive at commit `c36636c5`), whose co-simulation was a Python package,
 `opengigaflow/ocean/cosim/carla/` and `nuplan/`. Its servers and their numerics were ported to C++ on 2026-11-23/24
 (`src/cosim/README.md`); what the simulators load moved here on 2026-11-24 from
 `eval/opengigaflow/ocean/cosim/`: the two leaderboard agents in one file, the planner with its messages and the
