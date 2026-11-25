@@ -335,6 +335,15 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy);
 // Switches the FP8 emulation of a created policy (file comment, "FP8 emulation") and refreshes the working copies.
 // Anything but Fp8Emulation::disabled needs the ReLU trunk and bf16 heads.
 void policy_set_fp8(gpu::Device &device, Policy &policy, const Fp8Options &options);
+// Launches once, on a few rows of zeros, every kernel of training whose first launch makes the driver take device
+// memory that the process then keeps. Today that is one kernel: the native trunk's weight gradient
+// (spc_fp8_weight_gradient, the only kernel that reads its tiles through a tensor map). Its first launch takes
+// 4.03 GiB on an RTX PRO 6000, whatever the row count; the forward and input-gradient kernels, the tensor-core peak
+// measurement and eager module loading take nothing like it (measured 2026-11-25, PLAN.md, entry of 18:46). Does
+// nothing without a native FP8 trunk. The trainer calls it before it sizes its update chunks from the free device
+// memory (trainer.cpp, choose_chunk_rows): that memory is then gone from what it measures, and the first update
+// takes none. Before, a chunk that had just fit ran out of memory in the first update.
+void policy_prime_training(gpu::Device &device, const Policy &policy);
 
 // ---- inference (rollouts): no stored activations
 

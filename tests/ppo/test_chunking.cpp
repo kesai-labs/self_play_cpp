@@ -7,7 +7,11 @@
 //      than 2^31 lane activations (rows x 35 slots x 256), so every index into those buffers must be 64-bit. The
 //      parity tests against PyTorch use a few hundred rows and cannot see a 32-bit overflow; the large case here
 //      compares one big chunk with small chunks, which the parity tests do cover. It needs 20 to 35 GB of GPU
-//      memory and skips itself on a device that has less free.
+//      memory and skips itself on a device that has less free. A second large case does the same for the
+//      production network with native FP8 products (other kernels, codes instead of bf16 values), at the largest
+//      of its sizes that fits: 1,048,576 rows on an RTX PRO 6000, the minibatch of the full runs from 2026-11-25.
+//   3. Memory: the trainer sizes its chunks from the free device memory, so nothing may take device memory in the
+//      first update that was not taken before (policy_prime_training).
 //
 // Chunks differ in rounding only: a bf16 weight gradient is rounded once per chunk before it is added to the
 // float32 gradient, and sums run in another order. Tolerance: 2 % of a tensor's largest gradient, cosine 0.9999.
@@ -99,12 +103,13 @@ Problem make_problem(const PolicySizes &sizes, int64_t minibatch_rows, const Pol
 
 // The minibatch gradient with the given chunk size, on a device of its own so that its memory is free again
 // afterwards.
-std::vector<float> minibatch_gradient(const Problem &problem, int chunk_rows) {
+std::vector<float> minibatch_gradient(const Problem &problem, int chunk_rows, const Fp8Options &fp8 = {}) {
     gpu::Device device;
     gpu::device_open(device, 0);
     Comm comm;
     Policy policy;
     policy_create(device, policy, problem.shape);
+    policy_set_fp8(device, policy, fp8);
     policy_upload_params(device, policy, problem.params);
     RolloutView rollout{
         .observations = upload(device, problem.observations, "observations"),
@@ -164,6 +169,63 @@ void check_gradients_agree(const Problem &problem, const std::vector<float> &act
 }
 
 }  // namespace
+
+// First in this file on purpose: what the driver takes at a kernel's first launch it takes once per process.
+TEST_CASE(after_priming_the_first_native_fp8_update_takes_no_device_memory) {
+    // The trainer reads the free device memory, keeps a reserve and gives the rest to its update chunks
+    // (trainer.cpp, choose_chunk_rows). On an RTX PRO 6000 the first launch of the native trunk's weight gradient
+    // made the driver take 4.03 GiB, more than the reserve, in the first update. policy_prime_training makes that
+    // launch before: afterwards an update may take the kernels' code and little else.
+    PolicySizes sizes;
+    sizes.ego_width = sizes.partner_width = sizes.lane_width = sizes.boundary_width = 64;
+    sizes.traffic_control_width = sizes.context_width = 64;
+    sizes.hidden_width = 128;
+    sizes.actor_head_width = sizes.critic_head_width = 64;
+    const PolicyDesign shared{TrunkActivation::relu, EncoderNorm::rms_norm, false, true};
+    const auto free_device_bytes = [] {
+        size_t free_bytes = 0, total_bytes = 0;
+        SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+        return (int64_t) free_bytes;
+    };
+    for (bool block_scaling : {false, true}) {
+        const Fp8Options fp8{.emulation = Fp8Emulation::all, .native = true, .block_scaling = block_scaling,
+                             .sticky_gradient_scale = !block_scaling};
+        const Problem problem = make_problem(sizes, 4096, shared);
+        gpu::Device device;
+        gpu::device_open(device, 0);
+        Comm comm;
+        Policy policy;
+        policy_create(device, policy, problem.shape);
+        policy_set_fp8(device, policy, fp8);
+        policy_upload_params(device, policy, problem.params);
+        RolloutView rollout{
+            .observations = upload(device, problem.observations, "observations"),
+            .actions = upload(device, problem.actions, "actions"),
+            .logprobs = upload(device, problem.logprobs, "logprobs"),
+            .values = upload(device, problem.values, "values"),
+            .advantages = upload(device, problem.advantages, "advantages"),
+        };
+        int32_t *row_index = upload(device, problem.row_index, "row_index");
+        UpdateWorkspace workspace;
+        update_workspace_create(device, workspace, policy, 4096, problem.minibatch_rows);
+        gpu::device_synchronize(device);
+        const int64_t free_before_priming = free_device_bytes();
+        policy_prime_training(device, policy);
+        const int64_t free_after_priming = free_device_bytes();
+        PpoSettings settings;
+        ppo_accumulate_minibatch(device, comm, policy, workspace, rollout, row_index, problem.minibatch_rows, settings,
+                                 0.01f, 1.0f);
+        gpu::device_synchronize(device);
+        const int64_t free_after_update = free_device_bytes();
+        test::note(std::format("native FP8{}: priming took {:.0f} MiB of device memory, the first update after it {:.0f} MiB",
+                               block_scaling ? " with per-block scales" : "",
+                               (double) (free_before_priming - free_after_priming) / (1 << 20),
+                               (double) (free_after_priming - free_after_update) / (1 << 20)));
+        // the kernels' code is loaded at their first launch: some tens of MiB for a whole update
+        CHECK(free_after_priming - free_after_update <= (int64_t) 512 << 20);
+        gpu::device_close(device);
+    }
+}
 
 TEST_CASE(the_minibatch_gradient_does_not_depend_on_the_chunk_size) {
     PolicySizes sizes;
@@ -260,4 +322,46 @@ TEST_CASE(a_chunk_with_more_than_two_billion_stored_activations_matches_small_ch
     std::vector<float> one_chunk = minibatch_gradient(problem, (int) rows);
     std::vector<float> small_chunks = minibatch_gradient(problem, 32768);
     check_gradients_agree(problem, one_chunk, small_chunks, std::format("{} rows in one chunk", rows).c_str());
+}
+
+TEST_CASE(a_native_fp8_chunk_of_the_production_network_matches_small_chunks_at_the_largest_size_that_fits) {
+    // The network of the full runs (second design, bf16 heads, one backbone for actor and critic) with native FP8
+    // products and the trainer's default scales: its encoders store codes, its trunk runs the FP8 product kernels
+    // and its weight gradients read their tiles through a tensor map, none of which the bf16 case above launches.
+    // Measured on an RTX PRO 6000 (2026-11-25, PLAN.md, entry of 18:46): one chunk against chunks of 32,768 rows
+    // differs by 0.17 % of the gradient's norm (cosine 0.9999985) at 131,072, 393,216, 1,048,576 and 1,179,648 rows
+    // alike, the worst tensor by 0.5 % of its peak; that is the one bf16 rounding of a chunk's weight gradient.
+    PolicySizes sizes;
+    const PolicyDesign design{TrunkActivation::relu, EncoderNorm::rms_norm, false, true};
+    const Fp8Options fp8{.emulation = Fp8Emulation::all, .gradient_format = SPC_FP8_E5M2, .native = true,
+                         .sticky_gradient_scale = true};
+    const PolicyShape shape = policy_shape(PolicyObservationLayout{}, sizes, design);
+    size_t free_bytes = 0, total_bytes = 0;
+    {
+        gpu::Device device;
+        gpu::device_open(device, 0);
+        SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+        gpu::device_close(device);
+    }
+    // per row: the chunk's workspace plus the observation table; kept free: what the bf16 case keeps, and the
+    // driver's memory for the weight gradient's first launch (policy.hpp, policy_prime_training)
+    const int64_t per_row = train_workspace_bytes_per_row(shape, fp8) + 2 * shape.observation.row_float_count * 5 / 4;
+    const int64_t reserve = (int64_t) 9 << 30;
+    int64_t rows = 0;
+    for (int64_t candidate : {int64_t{1048576}, int64_t{393216}, int64_t{262144}}) {
+        if ((int64_t) free_bytes >= candidate * per_row + reserve) {
+            rows = candidate;
+            break;
+        }
+    }
+    if (rows == 0) {
+        test::note(std::format("skipped: {:.1f} GiB of GPU memory are free, the smallest case needs {:.1f} GiB",
+                               (double) free_bytes / (1 << 30), (double) (262144 * per_row + reserve) / (1 << 30)));
+        return;
+    }
+    REQUIRE((int64_t) rows * 35 * 256 > (int64_t{1} << 31));
+    Problem problem = make_problem(sizes, rows, design);
+    std::vector<float> one_chunk = minibatch_gradient(problem, (int) rows, fp8);
+    std::vector<float> small_chunks = minibatch_gradient(problem, 32768, fp8);
+    check_gradients_agree(problem, one_chunk, small_chunks, std::format("native FP8, {} rows in one chunk", rows).c_str());
 }

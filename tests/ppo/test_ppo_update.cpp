@@ -432,11 +432,8 @@ void check_shared_gradient_groups(const char *golden_path) {
 }  // namespace
 
 TEST_CASE(loss_gradients_match_autograd_small_network) { check_loss_kernels(golden::SMALL_PATH); }
-TEST_CASE(loss_gradients_match_autograd_released_checkpoint) { check_loss_kernels(golden::FULL_PATH); }
 TEST_CASE(minibatch_gradient_matches_pytorch_small_network) { check_minibatch_gradient(golden::SMALL_PATH); }
-TEST_CASE(minibatch_gradient_matches_pytorch_released_checkpoint) { check_minibatch_gradient(golden::FULL_PATH); }
 TEST_CASE(optimizer_steps_match_pytorch_small_network) { check_optimizer(golden::SMALL_PATH); }
-TEST_CASE(optimizer_steps_match_pytorch_released_checkpoint) { check_optimizer(golden::FULL_PATH); }
 
 TEST_CASE(minibatch_gradient_of_a_shared_network_matches_the_reference) {
     check_minibatch_gradient(golden::SMALL_RELU_BF16_HEADS_SHARED_PATH);
@@ -445,10 +442,6 @@ TEST_CASE(minibatch_gradient_of_a_shared_network_matches_the_reference) {
 TEST_CASE(gradient_groups_of_a_shared_network_match_pytorch_small_network) {
     check_shared_gradient_groups(golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH);
 }
-TEST_CASE(gradient_groups_of_a_shared_network_match_pytorch_at_the_production_sizes) {
-    check_shared_gradient_groups(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
-}
-
 TEST_CASE(the_update_of_a_shared_network_is_the_update_of_two_networks_with_one_backbone) {
     check_shared_update_against_two_networks(golden::SMALL_RELU_BF16_HEADS_PATH);
 }

@@ -1,8 +1,6 @@
 if(NOT TARGET spc_ppo)
     return()
 endif()
-# Needs tests/golden_large/policy_full.safetensors (not in git: copy tests/golden_large/ from the dev PC or the
-# cluster's project folder; tools/export_policy_goldens.py wrote it, removed 2026-11-25, see git history).
 spc_add_test(test_ppo_update SOURCES test_ppo_update.cpp LIBS spc_ppo spc_comm_single LABELS gpu parity)
 spc_add_test(test_ppo_kernels SOURCES test_ppo_kernels.cpp LIBS spc_ppo spc_comm_single LABELS gpu parity)
 spc_add_test(test_checkpoint SOURCES test_checkpoint.cpp LIBS spc_ppo spc_comm_single LABELS cpu)

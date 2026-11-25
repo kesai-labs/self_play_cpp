@@ -14,16 +14,13 @@
 namespace golden {
 
 inline const char *SMALL_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small.safetensors";
-inline const char *FULL_PATH = SPC_REPO_ROOT "/tests/golden_large/policy_full.safetensors";
 // The design modes of the exporter (its file comment): the small network with a ReLU trunk, with the reference's
-// encoders as PyTorch modules, with RMSNorm encoders, with both (the second design); at the production sizes the
-// released checkpoint through the PyTorch modules and the second design.
+// encoders as PyTorch modules, with RMSNorm encoders, with both (the second design). (The production-size files of
+// tests/golden_large/, outside git, went with their test cases on 2026-11-25.)
 inline const char *SMALL_RELU_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu.safetensors";
 inline const char *SMALL_DENSE_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_dense.safetensors";
 inline const char *SMALL_RMS_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_rms.safetensors";
 inline const char *SMALL_DESIGN2_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_design2.safetensors";
-inline const char *FULL_DENSE_PATH = SPC_REPO_ROOT "/tests/golden_large/policy_full_dense.safetensors";
-inline const char *FULL_DESIGN2_PATH = SPC_REPO_ROOT "/tests/golden_large/policy_full_design2.safetensors";
 // the reference's ReLU trunk and fused encoders with its policy.fp32_heads: false (bf16 heads): bit-level checks
 inline const char *SMALL_RELU_BF16_HEADS_PATH =
     SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu_bf16_heads.safetensors";
@@ -33,18 +30,13 @@ inline const char *SMALL_RELU_BF16_HEADS_UNEQUAL_PATH =
 // the second design with the reference's policy.fp32_heads: false (bf16 heads)
 inline const char *SMALL_DESIGN2_BF16_HEADS_PATH =
     SPC_REPO_ROOT "/tests/golden/policy/policy_small_design2_bf16_heads.safetensors";
-inline const char *FULL_DESIGN2_BF16_HEADS_PATH =
-    SPC_REPO_ROOT "/tests/golden_large/policy_full_design2_bf16_heads.safetensors";
 // The exporter's shared modes (extensions.shared_network: one backbone for actor and critic; the reference's policy
 // with critic_backbone = actor_backbone and one backbone pass, as its code had the option before commit cda8d310):
-// the reference's own fused encoders with a ReLU trunk and bf16 heads, and the second design with bf16 heads at the
-// small and at the production sizes.
+// the reference's own fused encoders with a ReLU trunk and bf16 heads, and the second design with bf16 heads.
 inline const char *SMALL_RELU_BF16_HEADS_SHARED_PATH =
     SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu_bf16_heads_shared.safetensors";
 inline const char *SMALL_DESIGN2_BF16_HEADS_SHARED_PATH =
     SPC_REPO_ROOT "/tests/golden/policy/policy_small_design2_bf16_heads_shared.safetensors";
-inline const char *FULL_DESIGN2_BF16_HEADS_SHARED_PATH =
-    SPC_REPO_ROOT "/tests/golden_large/policy_full_design2_bf16_heads_shared.safetensors";
 
 struct GoldenFile {
     spc::SafetensorsFile file;
@@ -55,9 +47,8 @@ struct GoldenFile {
 inline GoldenFile open(const char *path) {
     auto file = spc::safetensors_read(path);
     if (!file) {
-        test::note(std::format("{}\n    the policy goldens are fixed data: tests/golden/policy/ is in git, tests/golden_large/ "
-                               "is not (copy it from the dev PC or the cluster project folder; its exporter, "
-                               "tools/export_policy_goldens.py, went on 2026-11-25)",
+        test::note(std::format("{}\n    the policy goldens are fixed data in tests/golden/policy/ (git); their exporter, "
+                               "tools/export_policy_goldens.py, went on 2026-11-25",
                                file.error()));
     }
     REQUIRE(file.has_value());

@@ -346,9 +346,10 @@ TEST_CASE(worker_executors_train_the_model_of_worker_threads) {
 }
 
 // runtime.deterministic: pinned workers take their places cache domain after cache domain, and the model is the one
-// of a run whose workers are not pinned, whatever the CPUs are. Without it the maps follow the cache domains, so on a
-// machine with two domains among its CPUs the pinned default trains another model.
+// of a run whose workers are not pinned, whatever the CPUs are. Without it the maps follow the cache domains, and the
+// pinned default trains another model wherever that deals the maps to other workers than the worker index does.
 TEST_CASE(deterministic_trains_the_model_of_unpinned_workers) {
+    constexpr int WORKERS = 4;
     struct Variant {
         const char *name;
         std::vector<const char *> overrides;
@@ -361,27 +362,47 @@ TEST_CASE(deterministic_trains_the_model_of_unpinned_workers) {
         {"trainer_pinned_default", {"runtime.pin_workers=true"}},
     };
     std::vector<std::string> models;
+    int map_count = 0;
     for (const Variant &variant : variants) {
         TrainerConfig config = tiny_config(fresh_dir(variant.name));
-        REQUIRE(config_apply_override(config, "vec.num_envs=4").has_value());
+        REQUIRE(config_apply_override(config, std::format("vec.num_envs={}", WORKERS)).has_value());
         REQUIRE(config_apply_override(config, "vec.batch_size=2").has_value());
         for (const char *override_text : variant.overrides) REQUIRE(config_apply_override(config, override_text).has_value());
         REQUIRE(config.runtime.dedicated_maps);
         REQUIRE(config_validate(config).has_value());
+        map_count = config.env.num_maps;
         run(config, 3);
         models.push_back(read_file(config.train.data_dir + "/final_model.safetensors"));
         CHECK(models.back().size() > 100000);
     }
     CHECK(models[1] == models[0]);
     CHECK(models[2] == models[0]);
-    std::set<std::string> domains;
-    for (const spc::CpuCore &core : spc::read_cpu_cores(spc::current_thread_affinity())) domains.insert(core.cache_domain);
-    if (domains.size() > 1) {
-        CHECK(models[3] != models[0]);
-    } else {
-        test::note("one cache domain: the pinned default trains the same model here");
-        CHECK(models[3] == models[0]);
+
+    // The pinned default: its pool deals the maps to the workers in the order of their cache domains
+    // (dedicated_map_shares on the plan's shares, env_pool_create), and in the reference's places neighbouring
+    // workers sit in different domains. That is the deal of an unpinned pool only where the domains' order is the
+    // workers' own: on one domain, and with a domain per worker (these four workers on a cluster node, whose NUMA
+    // node has fifteen domains). On two domains (the dev PC) workers 0 and 2 share the first one and get the maps
+    // that workers 0 and 1 have without pinning: another model.
+    // The trainer binds the thread that runs it to its GPU's NUMA node and leaves it bound
+    // (bind_process_to_gpu_numa_node), so the CPUs read here are the ones every pool above was planned on.
+    const WorkerPinningPlan plan = plan_worker_pinning(read_cpu_cores(current_thread_affinity()), WORKERS,
+                                                       DriverCore::shared, WorkerAffinity::cache_domain);
+    const std::vector<CacheDomainShare> pinned_deal = dedicated_map_shares(plan.worker_shares, WORKERS, map_count, 0, 1);
+    const std::vector<CacheDomainShare> unpinned_deal = dedicated_map_shares({}, WORKERS, map_count, 0, 1);
+    bool same_deal = true;
+    std::string pinned_text;
+    for (size_t worker = 0; worker < (size_t) WORKERS; ++worker) {
+        same_deal &= pinned_deal[worker].start == unpinned_deal[worker].start
+                     && pinned_deal[worker].end == unpinned_deal[worker].end;
+        pinned_text += std::format("{}{:.0f}", worker == 0 ? "" : ", ", std::floor(pinned_deal[worker].start * map_count));
     }
+    std::set<std::string> domains;
+    for (const CpuCore &core : read_cpu_cores(current_thread_affinity())) domains.insert(core.cache_domain);
+    test::note(std::format("{} cache domains: the pinned default gives workers 0 to {} the maps from position {} on, {}",
+                           domains.size(), WORKERS - 1, pinned_text,
+                           same_deal ? "as without pinning: the same model" : "not as without pinning: another model"));
+    CHECK_EQ(models[3] == models[0], same_deal);
 }
 
 // The simulator peak is measured with an env pool of its own before the trainer creates its pool: the training

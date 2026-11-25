@@ -148,6 +148,10 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
                 || config.extensions.fp8_emulation != Fp8EmulationKind::disabled,
             "extensions.fp8_kernels: native computes the FP8 emulation's numbers natively: it needs "
             "extensions.fp8_emulation forward or all");
+    // wandb refuses a run whose tag is not 1 to 64 characters long (UpsertBucket: HTTP 400), and the trainer then
+    // trains without the upload: a full run started that way on 2026-11-25
+    require(violations, !config.tag || (!config.tag->empty() && config.tag->size() <= 64),
+            std::format("tag: wandb takes 1 to 64 characters, this one has {}", config.tag ? config.tag->size() : 0));
     require(violations, !config.runtime.deterministic || config.runtime.dedicated_maps,
             "runtime.deterministic: needs runtime.dedicated_maps=true (the reference's map shares follow the cache "
             "domains of the CPUs a rank gets)");

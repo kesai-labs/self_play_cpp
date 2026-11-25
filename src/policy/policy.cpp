@@ -634,6 +634,31 @@ void policy_set_fp8(gpu::Device &device, Policy &policy, const Fp8Options &optio
     policy_refresh_weights(device, policy);
 }
 
+void policy_prime_training(gpu::Device &device, const Policy &policy) {
+    if (!fp8_native_trunk(policy.fp8) || !relu_trunk(policy.shape)) return;
+    // The weight gradient of one tile of zeros in a layer as wide as the kernel's tile (zero gradients). The kernel
+    // of the policy's own mode: the gradient format and per-tensor or per-block scales select its instantiation.
+    constexpr int32_t width = 128, rows = 64, splits = 1;
+    const size_t code_bytes = (size_t) rows * width;
+    uint8_t *codes = gpu::device_alloc<uint8_t>(device, 2 * code_bytes, "training prime.codes");
+    float *scratch = gpu::device_alloc<float>(
+        device, (size_t) spc_fp8_weight_gradient_workspace_floats(width, width, splits), "training prime.scratch");
+    uint16_t *gradients = gpu::device_alloc<uint16_t>(device, (size_t) width * width + width, "training prime.gradients");
+    if (fp8_block_scaling(policy.fp8)) {
+        const size_t scale_bytes = (size_t) width * spc_mx_scale_stride(rows);
+        uint8_t *scales = gpu::device_alloc<uint8_t>(device, 2 * scale_bytes, "training prime.scales");
+        SPC_CUDA(spc_mx_weight_gradient(device.stream, codes, scales, policy.fp8.gradient_format, codes + code_bytes,
+                                        scales + scale_bytes, width, width, rows, splits, scratch, gradients,
+                                        gradients + (size_t) width * width));
+    } else {
+        int32_t *shifts = gpu::device_alloc<int32_t>(device, 2, "training prime.shifts");
+        SPC_CUDA(spc_fp8_weight_gradient(device.stream, codes, shifts, policy.fp8.gradient_format, codes + code_bytes,
+                                         shifts + 1, width, width, rows, splits, scratch, gradients,
+                                         gradients + (size_t) width * width));
+    }
+    gpu::device_synchronize(device);
+}
+
 void policy_upload_params(gpu::Device &device, Policy &policy, const std::vector<float> &host_params) {
     SPC_CHECK((int64_t) host_params.size() == policy.layout.total_count, "got {} parameters, the policy has {}",
               host_params.size(), policy.layout.total_count);

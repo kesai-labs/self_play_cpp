@@ -2,7 +2,10 @@
 // and error checks. All GPU work of a rank is enqueued on Device::stream, in program order.
 //
 // Memory rule (PLAN.md section 7): every device buffer is allocated once at start-up through device_alloc, so the
-// memory table printed by device_print_allocations is the complete budget and nothing allocates during training.
+// memory table printed by device_print_allocations is the complete budget of a Device's own buffers and no buffer
+// is allocated during training. Not in a Device's table: the other Devices of the process (the trainer's
+// collectors have one each), and what CUDA holds itself: its context and libraries (0.6 to 0.9 GiB), the kernels'
+// code as they are first launched, and the driver's memory for one kernel (policy.hpp, policy_prime_training).
 #pragma once
 
 #include "base/check.hpp"

@@ -1,0 +1,1266 @@
+# self_play_cpp
+
+C, C++ and CUDA port of the OpenGigaFlow PPO trainer: multi-agent self-play PPO for driving, ported from the Python
+package `opengigaflow/` of PufferDrive (commit `c36636c5`). No Python runs at training time. With its defaults it
+trains the reference's model: same architecture, hyperparameters and learning behaviour, equal within seed noise.
+Options trade that equality for speed.
+
+On 8 RTX PRO 6000 Blackwell GPUs the reference trainer runs at 10.5 M agent steps per second (SPS) over a whole run.
+This trainer runs the same model at 14.4 M SPS and its fastest configuration at 41.3 M SPS (section 1).
+
+The port was finished on 2026-11-25. This file replaces the development log `PLAN.md` (section 13). The rules for
+agents are in `CLAUDE.md`. Every module has its own `README.md` (section 3); this file holds what spans modules: the
+results, how to run things, and what development found out about speed, exactness, evaluation and the cluster.
+Sections 1 to 5 are the overview. Sections 6 to 10 are reference material: read the part you work on.
+
+| Section | Content |
+|---|---|
+| 1 | Results: full runs, evaluations, what each ablation showed |
+| 2 | Quick start: toolchain, build, test, train, benchmark, cluster, evaluation |
+| 3 | Repository map and conventions |
+| 4 | What is trained: model, options, defaults that differ from the reference, evidence of equality |
+| 5 | Where the time goes in the fastest configuration |
+| 6 | Findings for further tuning: hardware, simulator, rollout, update, FP8, NVFP4, memory, rejected and open ideas, how to measure |
+| 7 | Exactness and numerics facts |
+| 8 | Evaluation: what was ported, how it was validated, how to read the numbers |
+| 9 | Cluster: layout, limits, approvals, recipes, pitfalls |
+| 10 | Toolchain: versions, compiler roles, pitfalls |
+| 11 | Decisions of the user on record |
+| 12 | Open at the time of writing |
+| 13 | History: the development log and the citations in the code |
+
+## 1. Results
+
+### 1.1 Full runs
+
+All runs: 8 RTX PRO 6000, one rank (process) per GPU with 60 CPUs, the recipe of the reference's run `k_scaled_0085`,
+which is this trainer's defaults: 128 workers of 1,024 agents and 128 steps per rank and epoch (16,777,216 transitions
+per rank, 134,217,728 per epoch), threshold advantage filter, 1e12 agent steps = 7,451 epochs. On wandb:
+`bern_jaeger-ke-sai/self_play_cpp`, group `k_scaled_0085`. On the cluster: `experiments/<run directory>`.
+
+Definitions, which reports keep (user, 2026-11-23): **SPS (whole run)** is the transitions per epoch divided by the
+mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean reads about 0.1 M higher). **MFU
+(whole run)** is weighted by time the same way. **Final return** is the mean `environment/episode_return` of the last
+100 epochs. Each row's configuration contains the rows above it.
+
+| Row | Run directory | Configuration | Seed | Duration | SPS (whole run) | MFU (whole run) | Final return |
+|---|---|---|---|---|---|---|---|
+| 0085, Python trainer | `k_scaled_0085_<seed>` (reference checkout) | the reference | 1000 / 2000 / 3000 | about 25.5 h | 10.53 / 10.48 / 10.50 M | 31.7 / 31.6 / 31.7 % | 5.867 / 5.905 / 5.931 |
+| run 1 | `cpp_k_scaled_0085_1000` | reference design, the first binary (2026-11-20) | 1000 | 24 h 17 min | 11.45 M | 34.4 % | 5.885 |
+| C++ (run 3) | `cpp_k_scaled_0085_2000_v2` | reference design, tree of 2026-11-21 | 2000 | 19 h 20 min | 14.40 M | 43.9 % | 5.906 |
+| ReLU + RMS norm | `cpp_design2_0085_1000` | `policy.backbone_activation=relu extensions.encoder_norm=rms_norm` | 1000 | 17 h 30 min | 15.92 M | 48.3 % | 5.643 |
+| + bf16 heads | `cpp_design2_bf16heads_0085_1000` | `policy.fp32_heads=false` | 1000 | 16 h 34 min | 16.84 M | 51.4 % | 5.673 |
+| + shared backbone (run 6) | `cpp_design2_bf16heads_shared_0085_1000` | `extensions.shared_network=true` | 1000 | 12 h 07 min | 23.03 M | 38.6 % | 5.649 |
+| + FP8 emulation | `cpp_design2_bf16heads_shared_fp8all_0085_1000` | `extensions.fp8_emulation=all` | 1000 | 13 h 27 min | 20.72 M | 36.3 % | 5.740 |
+| + native FP8 (job 7498) | `cpp_design2_bf16heads_shared_fp8native_0085_1000` | `extensions.fp8_kernels=native`, tree of 2026-11-24 01:13 | 1000 | 10 h 31 min | 26.51 M | 28.1 % | 5.636 |
+| native FP8, tuned (job 7630) | `cpp_design2_bf16heads_shared_fp8native_0085_2000` | same options; FP8 kernel tuning, first exact simulator fast paths, dedicated maps (commit 5fb450d) | 2000 | 8 h 38 min | 32.32 M | 34.5 % | 5.633 |
+| new defaults (job 10770) | `cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000` | same options; executors, sticky FP8 scales, simulator passes 2 and 3, joint heads (commit 57ec9e7) | 3000 | 6 h 47 min | 41.25 M | 43.6 % | 5.686 |
+
+- MFU compares runs only where the counted FLOPs and the number formats are the same. A shared backbone halves the
+  FLOPs per transition while the rollout stays bound by the simulator, and FP8 products are counted against the FP8
+  peak, which is twice the bf16 peak. Compare designs by SPS and by time per optimizer step.
+- SPS between runs depends on how much the advantage filter keeps (`losses/kept_fraction`), which sets the optimizer
+  steps per epoch. The like-for-like numbers are the rollout time and the time per optimizer step (section 6.11).
+- The rows of jobs 7630 and 10770 were computed on 2026-11-25 from the runs' `metrics.jsonl` with the definitions
+  above; the same computation reproduces the rows of run 6 and job 7498.
+
+Per epoch, means over the whole run (`profile/rollout_seconds` is the mean over the ranks; `profile/update_seconds`
+contains each rank's wait for the slowest rank's rollout):
+
+| Run | Rollout | Update | Epoch | Kept fraction |
+|---|---|---|---|---|
+| 0085, Python trainer | fits 6.0 to 6.2 s fixed | plus 230 to 238 ms per optimizer step | 12.7 s | |
+| run 1 | 4.52 s | 7.20 s | 11.72 s | 0.282 |
+| C++ (run 3) | 2.69 s | 6.63 s | 9.31 s | 0.287 |
+| ReLU + RMS norm | 2.63 s | 5.79 s | 8.42 s | 0.287 |
+| + bf16 heads | 2.65 s | 5.31 s | 7.95 s | 0.289 |
+| + shared backbone | 2.61 s | 3.22 s | 5.83 s | 0.322 |
+| + native FP8 (7498) | 2.59 s | 2.48 s | 5.06 s | 0.342 |
+| native FP8, tuned (7630) | 1.91 s (slowest rank 2.07 s) | 2.24 s | 4.15 s | 0.343 |
+| new defaults (10770) | 1.29 s (slowest rank 1.32 s) | 1.96 s | 3.25 s | 0.338 |
+
+Last 100 epochs, where the filter keeps least and SPS is highest: 0085 11.4 to 11.5 M SPS (MFU 31.0 %, rollout 23 %,
+update 39 %); run 3 16.06 M (43.9 %, 50.2 %, 41.0 %); ReLU + RMS norm 17.10 M (47.9 %); + bf16 heads 18.31 M (51.2 %);
++ shared 24.73 M (37.0 %); 7498 28.00 M; 7630 34.44 M; 10770 44.67 M (42.7 %).
+
+### 1.2 Evaluations
+
+Self-play: 80,000 scenarios of 50 agents on the 8 CARLA towns. nuPlan: Val14, 1,118 scenarios, closed-loop score.
+longest6: 36 routes with 3 traffic seeds, driving score (DS). Reference columns: the user's evaluations of run 0085's
+seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
+
+| Run | nuPlan reactive | nuPlan non-reactive | longest6 v2 DS | longest6 v1 DS | Self-play infractions (km per infraction) | Self-play lane-centre rate |
+|---|---|---|---|---|---|---|
+| 0085, seeds 1000 / 2000 / 3000 | 0.9176 / 0.9177 / 0.9202 | 0.8763 / 0.8697 / 0.8792 | 55.37 (seed 1000) | 86.14 (seed 1000) | 19 to 32 (561,000 to 949,000) | 0.8401 / 0.8450 / 0.8308 |
+| the reference's ten finished runs 0078 to 0085 | 0.9166 to 0.9298 | 0.8526 to 0.8864 | | | | mean 0.836, standard deviation 0.009 |
+| run 1 | 0.9122 | 0.8671 | 60.49 | 90.80 | 38 (479,788) | 0.8104 |
+| C++ (run 3) | 0.9183 | 0.8782 | 64.36 | 89.31 | 45 (399,986); `spc_eval`: 33 (545,395) | 0.8298 |
+| ReLU + RMS norm | 0.9201 | 0.8699 | 65.32 | 89.92 | 22 (802,514) | 0.8293 |
+| + bf16 heads | 0.9165 | 0.8735 | 62.70 | 88.15 | 53 (330,523) | 0.8315 |
+| + shared backbone | 0.9121 | 0.8808 | 73.13 | 91.67 | 71 (254,114); `spc_eval`: 58 (311,082) | 0.8214 |
+| + FP8 emulation | 0.9064 | 0.8851 | 69.66 +- 5.36 | 89.39 +- 0.73 | 77 (225,712) | 0.838 |
+| + native FP8, seed 1000 (7498) | 0.9093 | 0.8747 | 64.97 | 89.77 +- 1.96 | 120 (146,282) | |
+| native FP8, tuned, seed 2000 (7630) | 0.9035 | 0.8739 | 65.58 +- 2.77 | 90.09 +- 2.33 | 57 (307,443) | |
+| new defaults, seed 3000 (10770) | pending | pending | pending | pending | pending | |
+
+- The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
+  are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
+  Job 7498's CARLA evaluations ran with the Python policy server, job 7630's evaluations with the C++ servers.
+- AlpaSim: only the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) has a full evaluation here:
+  official score 0.7901 on 400 scenes, with the reference's pipeline (the user's job 6823) and with `spc_alpasim`.
+- How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
+  the square root of N, two seeds of one recipe gave 57 and 120, and one longest6 evaluation resolves about 5 DS.
+
+### 1.3 What each step showed
+
+- **This trainer with the reference design** is the reference's trainer by every test made (section 4.4). Its two runs
+  ended inside run 0085's seed range in training return, nuPlan and CARLA, and at the unfavourable edge of that range
+  in the self-play lane-centre rate and infraction count, inside the spread of the reference's run 81 seeds. The user
+  closed the question of a third seed on 2026-11-23 ("Not needed").
+- **ReLU trunk and RMSNorm encoders** (the "second design"): +6 % SPS at the end of a run, 4 % less training return
+  (5.643 against 5.906, outside the seeds' range), evaluations like the reference design, a little smoother and slower
+  on the road. It learns later at the start: at epoch 300 it was below every run of the reference design, by epoch
+  1,000 inside their spread. Two seeds of one design differ as much at epoch 300, so never judge a design from a
+  300-epoch run.
+- **bf16 heads**: +7 % SPS at the end of a run, the same training return. Its self-play result has 16 agents leaving
+  the road in Town07, where this trainer's other runs and the reference's recent seeds have 0 to 7 infractions of any
+  kind. That weakness is in this run's weights, not in the head's precision at inference: the same weights evaluated
+  with float32 heads gave 74 infractions against 53, and float32-trained weights evaluated with bf16 heads were
+  unchanged. One seed only.
+- **Shared backbone**: +35 % SPS at the end of a run, +37 % over the whole run, the same training return, a score
+  0.011 lower, better CARLA and nuPlan non-reactive, worse nuPlan reactive and self-play infractions. Training is less
+  stable: nine sudden score drops (epochs 1,156 to 4,436; a drop is a mean score of 20 epochs more than 0.12 below
+  that of the 20 epochs that ended 20 epochs earlier), each made up within a few hundred epochs. The untested reading:
+  the value loss's gradient goes through the features the actor reads and is clipped together with the policy's, so a
+  jump of the value loss shrinks the policy's update. Three untested remedies: weigh the critic's gradient into the
+  backbone down (or lower `train.vf_coef`, which was never tuned for one backbone); clip the two contributions
+  separately; share the encoders only (about 0.68 instead of 0.54 of the two-network update time).
+- **FP8**: the emulation run lost no return (5.740 against 5.649). The two native runs have 5.636 and 5.633, nuPlan
+  0.3 to 0.9 points under the one bf16 run, longest6 v1 89.8 and 90.1 against 91.7, longest6 v2 65 against 73 (the
+  other designs' runs: 62.7 to 65.3), self-play 120 and 57 infractions against 71. The two FP8 seeds differ more from
+  each other in self-play than either differs from bf16; one bf16 seed is all there is to compare with.
+- **Executors, sticky FP8 scales and the simulator passes** (job 10770 against 7630): 41.25 against 32.32 M SPS over
+  the whole run (+27.6 %) at a final return of 5.686 against 5.633. Rollouts take 1.29 s against 1.91 s and run at
+  95.4 % of the simulator's ceiling against 88.5 %; the slowest rank is 0.03 s behind the mean where it was 0.15 s;
+  `MFU_train` is 53.3 % against 47.2 %.
+
+### 1.4 Training return against samples, and what a run costs
+
+From the three runs of the fastest configuration (7498, 7630, 10770), mean over the last 20 % of the epochs before
+each mark. An epoch is 134,217,728 transitions: 1 B is 7 epochs, 100 B 745, 1 T 7,451.
+
+| Samples | 1 B | 10 B | 30 B | 100 B | 300 B | 1 T |
+|---|---|---|---|---|---|---|
+| `environment/episode_return` | -0.80 | -0.32 | -0.16 | 1.75 | 3.68 | 5.67 |
+| `environment/num_goals_reached` | 0.007 | 0.011 | 0.07 | 2.4 | 4.6 | 6.7 |
+| Time on one 8-GPU node (job 10770) | | 4.7 min | 12 min | 44 min | 2.16 h | 6.7 h |
+
+- The return stays above 0 from 35 to 43 B on and the goals per episode above 1 from 49 to 59 B on: a run of 1 B or 10
+  B ends before the policy reaches goals, and half of a 100 B run is that start.
+- Seed spread by this measure: 5.668 and 5.665 at 1 T (seeds 1000 and 2000), 1.34 to 2.02 at the 100 B mark. Those two
+  seeds differ 2.1 times in self-play infractions, so the training return does not rank finished runs the way the
+  self-play evaluation does.
+- These numbers come from the review of a hyperparameter sweep over sample budgets, which the user declined (section
+  12).
+
+## 2. Quick start
+
+### 2.1 Toolchain (no root, no containers)
+
+```
+tools/setup_toolchain.sh all        # CMake 4.5.1, Ninja 1.13.2, CUDA 13.0.2, GCC 16.2.0, gRPC 1.84.4, toolchain/python
+tools/setup_toolchain.sh check      # builds and runs the programs in tools/toolchain_checks/
+tools/setup_toolchain.sh versions   # what is installed, and which NCCL the system has
+```
+
+- Everything goes into `toolchain/` (gitignored); finished steps are skipped. Single steps: `cmake`, `ninja`, `cuda`,
+  `gcc`, `grpc`, `python`.
+- On the dev PC the two long steps need a memory cap:
+  `systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 nice -n 10 tools/setup_toolchain.sh gcc`, and the
+  same with `MemoryMax=24G` for `grpc`. On the cluster one CPU-only job installs all of it:
+  `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`.
+- From the system: `g++-15` (nvcc's host compiler), Open MPI (`openmpi-bin`, `libopenmpi-dev`) and NCCL (`libnccl2`,
+  `libnccl-dev`; the cluster has 2.32.6-1+cuda13.5).
+- Optional parts and what happens without them: without NCCL the build makes the single-rank backend and has no
+  `test_multi_rank`; without `toolchain/grpc-1.84.4` it leaves out `spc_alpasim` and its test; without
+  `toolchain/python` CTest skips `eval_python_tests`. A build folder configured before an install sees it only after
+  `cmake --preset release` again.
+- Details, versions and pitfalls: section 10.
+
+### 2.2 Build and test
+
+```
+export PATH=$PWD/toolchain/cmake-4.5.1/bin:$PATH
+cmake --preset release
+cmake --build --preset release -j 12
+ctest --preset release
+```
+
+- Presets: `release` (RelWithDebInfo, `-O3 -g -DNDEBUG`), `debug`, `asan` (ASan and UBSan) and `tsan`; the two
+  sanitizer presets build the CPU modules only. Build trees are `build/<preset>/`.
+- Zero warnings is enforced (`-Werror`, CUDA `-Werror=all-warnings`). GPU tests take turns under `ctest -j`.
+- The parity tests compare with PyTorch on small networks (golden files in `tests/golden/`). Their production-size
+  cases went on 2026-11-25 with the 420 MB of golden files they read (`tests/golden_large/`, outside git, not
+  reproducible since the exporters are gone). What was lost is an end-to-end comparison with PyTorch at the real
+  widths; the production shapes of the products are tested against host references in `tests/gpu`.
+- The dev PC is the user's desktop: cap every heavy run (`CLAUDE.md`).
+
+### 2.3 Train, benchmark and profile on one machine
+
+```
+systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 \
+build/release/src/app/spc_train vec.num_envs=16 train.minibatch_size=65536 train.max_minibatch_size=65536 \
+    train.data_dir=experiments/example run_name=example tb=true
+
+build/release/src/app/spc_bench 393216 393216 16384 3 second_bf16_heads_shared native   # the update, stage by stage
+build/release/src/app/spc_bench peak 30                                               # tensor-core peaks
+build/release/tests/env/env_throughput peak 32 15                                     # the simulator's ceiling
+```
+
+- `spc_train [--config file.yaml]... [section.key=value]...`; unknown keys are errors. The same command again resumes
+  the run from `<train.data_dir>/trainer_state.safetensors`. SIGINT or SIGTERM ends the run after the current epoch
+  with a checkpoint and exit code 0.
+- A run directory holds `config.yaml` (the reference's keys), `config_full.yaml` (with this trainer's `runtime` and
+  `extensions` sections), `metrics.jsonl` (one line per epoch, about 60 keys), `trainer_state.safetensors`, the newest
+  model in `models/` (every `train.checkpoint_interval` epochs, default 50), the best ones in `best_models/` and, at
+  the end, `final_model.safetensors`.
+- `runtime.profile_interval_epochs=N` prints the GPU stage table of every N-th epoch;
+  `runtime.measure_simulator_peak_seconds=10` measures each rank's simulator ceiling at start-up and logs every
+  rollout as a share of it (`profile/rollout_simulator_utilization`).
+- Two ranks on one GPU, to test the multi-rank logic: `SPC_COMM_GPU_REDUCE=host mpirun -n 2 spc_train ...`
+  (`src/comm/README.md`).
+- All executables and their arguments: `src/app/README.md`. Every option is documented where it is declared:
+  `src/config/trainer_config.hpp`, and the env section in `sim/sim_env_config.h`.
+
+### 2.4 On the cluster
+
+From the git clone in the project folder on the login node (`ssh kesai-00 '<command>'`; rules in `CLAUDE.md`,
+everything else in section 9):
+
+```
+sbatch -w rtx-06 tools/cluster_build_test.sbatch                    # build, whole suite, benchmark; 1 GPU
+sbatch -w rtx-06 tools/cluster_bench.sbatch "393216 393216 16384 3 second_bf16_heads_shared native"
+sbatch -w rtx-06 --ntasks=2 --gres=gpu:2 --cpus-per-task=64 --mem=64G --time=60 \
+       tools/cluster_train.sbatch train.data_dir=experiments/<name> run_name=<name> <settings>
+```
+
+A full 8-GPU run of the fastest configuration (each one needs the user's word; `dev`, any 8-GPU node):
+
+```
+sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:00 --requeue --open-mode=append \
+       --job-name <job name> tools/cluster_train.sbatch \
+       train.seed=<seed> train.data_dir=experiments/<name> run_name=<name> tb=true \
+       runtime.measure_simulator_peak_seconds=10 \
+       policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false train.tf32=true \
+       extensions.shared_network=true \
+       extensions.fp8_emulation=all extensions.fp8_gradient_format=e5m2 extensions.fp8_kernels=native \
+       wandb=true wandb_project=self_play_cpp wandb_group=<group> tag=<tag>
+```
+
+- Without the design and FP8 lines this is the reference design with run 0085's recipe. `wandb=true` makes the run
+  upload itself; there are no wandb jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
+  "invalid tag") and the run would train without its upload, so the trainer refuses such a tag at the start.
+- A larger minibatch needs both `train.minibatch_size` and `train.max_minibatch_size`: with the first alone the
+  trainer accumulates pieces of 393,216 rows.
+- The batch scripts default to `dev`. Small jobs take `-p low` while 8-GPU jobs fill the account's allowance there
+  (section 9.1).
+- The script copies `spc_train` and `spc_wandb` into `<run directory>/programs` at the first start and uses those
+  copies at every later start, so a requeued run keeps its trainer while the clone changes. Remove the folder to
+  restart with the clone's programs.
+- All evaluations of a finished run, side by side in `dev`, each reporting its result to wandb at its end:
+  `RUN_DIR=<absolute run directory> AFTER_JOB=<training job id> bash eval/scripts/kesai/submit_run_evals.sh`
+  (`eval/README.md`, "On the cluster"). One self-play evaluation by hand:
+  `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
+
+## 3. Repository map and conventions
+
+| Path | What it is | Read |
+|---|---|---|
+| `sim/` | The simulator behind a C API: the reference's eight headers verbatim in `sim/drive/`, the harness `sim.c`, and exact fast paths (`fast_observations.h`, `fast_map.h`, `fast_step.h`, `inline_math.h`) | `sim/README.md` |
+| `src/base/` | Checks (`SPC_CHECK`, `SPC_DCHECK`, `spc::fatal`), Philox, small utilities | |
+| `src/config/` | Config structs with one declaration per parameter (C++26 reflection), the reference's YAML subset, validation | `src/config/README.md` |
+| `src/env/` | From the simulator to the trainer: workers and executors, the pinning plan, the numpy seed chain, float16 transport, the simulator-peak measurement, the evaluation's pool | `src/env/README.md` |
+| `src/gpu/` | CUDA kernels behind the C-style interface `gpu_api.h`; cuBLAS and cuBLASLt products; plain C++ reference implementations for tests | `src/gpu/README.md` |
+| `src/policy/` | The policy: designs, parameter layout, forward and backward passes, FP8 and NVFP4 | `src/policy/README.md` |
+| `src/ppo/` | Rollout, PPO update, epoch loop, checkpoints, the trainer | `src/ppo/README.md` |
+| `src/comm/` | Reductions between ranks: MPI for bootstrap and small host values, NCCL for GPU buffers | `src/comm/README.md` |
+| `src/io/` | safetensors, TensorBoard event files, Python-style text | `src/io/README.md` |
+| `src/wandb/` | `spc_wandb`: uploads a run folder and reports evaluation results | `src/wandb/README.md` |
+| `src/eval/` | `spc_eval`: the self-play evaluation and its replay pages | `src/eval/README.md` |
+| `src/cosim/` | Policy servers of the co-simulations (CARLA, nuPlan, AlpaSim) and their replay pages | `src/cosim/README.md` |
+| `src/app/` | The executables: `spc_train`, `spc_bench`, `spc_eval`, `spc_wandb`, `spc_cosim_server`, `spc_nuplan_server`, `spc_alpasim`, `spc_cosim_pages` | `src/app/README.md` |
+| `tests/` | One folder per module, the harness (`tests/harness/`), the golden files (`tests/golden/<module>/`) | |
+| `eval/` | The evaluation jobs' scripts, the Python that CARLA and nuPlan load (`eval/cosim/`), result tools | `eval/README.md`, `eval/cosim/README.md` |
+| `maps/` | The 128 training maps and the 8 CARLA towns | `maps/README.md` |
+| `tools/` | Toolchain setup, cluster batch scripts, the build lock | the scripts' headers |
+| `third_party/alpasim_grpc/` | AlpaSim's `.proto` files (verbatim, Apache-2.0) | |
+| `experiments/` | Everything a run or a job writes; its contents are gitignored | `CLAUDE.md` |
+
+How the trainer is put together:
+- **Processes:** one rank per GPU, started by `mpirun` or `srun --mpi=pmix`. A rank has collector threads that feed
+  the GPU and simulator workers pinned along the L3 cache domains of the CPUs on its GPU's NUMA node.
+- **GPU:** every device buffer is allocated once at start-up from a computed budget, which is printed. Kernels enqueue
+  and return; each has a plain C++ reference that tests compare with.
+- **Determinism:** random draws are Philox functions of seed, rank, epoch, step and row, and every reduction has a
+  fixed order. The same binary, settings, seed and CPU layout give a byte-identical model (section 7.1 for the
+  limits).
+- **Files:** checkpoints are safetensors with PyTorch's state_dict key names, and record the design. `metrics.jsonl`
+  carries the reference's metric names plus `profile/*`.
+
+Conventions:
+- One directory per module with its own `CMakeLists.txt` and `README.md`. Targets are declared only through
+  `cmake/spc_targets.cmake`: `spc_add_library`, `spc_add_executable`,
+  `spc_add_test(<name> SOURCES ... LIBS ... LABELS cpu|gpu|parity|slow)`.
+- Tests use the in-repo harness `tests/harness/test_harness.hpp` and are written in the same change as the code.
+- **Boundary rule:** `.cu` files are compiled by nvcc with GCC 15 and expose only C-style interfaces (`extern "C"`
+  functions, plain structs, raw pointers, fixed-width integers). No standard-library type crosses between GCC 15 and
+  GCC 16 objects (section 10).
+- Parameters that exist only here go into the config section `runtime` when they change speed or memory and never what
+  is trained, and into `extensions` when they change the model or what the training computes.
+- The simulator's rule: every value is the reference's, checked bit for bit by the trace tests. Anything else goes
+  behind an option that is off by default, with its measurement.
+- What has helped agents work in this code: explicit, greppable names with units; one concern per file; the shape,
+  dtype and owner of every buffer stated where it is declared; invariants asserted at module boundaries; fail-fast on
+  impossible state; a test next to everything that can be checked.
+
+## 4. What is trained
+
+### 4.1 Model and algorithm
+
+- **Observation row:** 824 floats per agent: ego 11, context 27, partners 20 x 11, lanes 35 x 10, boundaries 30 x 6,
+  traffic controls 4 x 8, valid counts 4. Real rows are almost full (lanes 34.8 of 35, boundaries 30.0 of 30, partners
+  17.1 of 20, traffic controls 3.5 of 4), so skipping empty slots gains nothing.
+- **Policy (reference design):** six encoders (Linear, LayerNorm, ReLU, Linear; widths ego 128, partner 256, lane 256,
+  boundary 256, traffic control 128, context 128), max over the valid slots, a GELU trunk 1152 -> 1024 -> 1024 ->
+  1024, heads 1024 -> 256 -> 12 logits or 1 value. Actor and critic each have a backbone. Backbones compute in
+  bfloat16, heads in float32, observations travel as float16. 7.6 M parameters; 37.66 M matmul FLOPs per transition
+  forward and 112.15 M forward plus backward.
+- **PPO:** GAE (gamma 0.999, lambda 0.95), an advantage filter that keeps `|advantage| >= 0.01 x` an EMA of the batch
+  maximum, 3 update epochs over the kept transitions in minibatches of 393,216, clipped policy loss, value loss,
+  entropy, gradient norm clipped at 0.5 per group, AdamW with a cosine schedule from 5e-4 to 0.
+- **What the filter does to speed:** it keeps about 0.9 of the transitions in the first epochs and 0.24 to 0.29 at the
+  end. Early epochs are therefore mostly update, SPS climbs over the first epochs, and a late epoch of the fastest
+  configuration has 10 whole minibatches per pass, 30 optimizer steps.
+- The mapping to the reference's files and lines is in the module READMEs.
+
+### 4.2 Options
+
+| Option | What it does | Measured (one RTX PRO 6000, update of a 393,216-row minibatch) | Numbers |
+|---|---|---|---|
+| defaults | the reference's design | 214.0 ms | the reference's |
+| `policy.backbone_activation=relu` | ReLU trunk: activations inside the products, no GELU passes | 202.9 ms | a model the reference can build (its own key) |
+| `extensions.encoder_norm=rms_norm` | RMSNorm in the encoders: two row reductions instead of four | 199.5 ms; with the ReLU trunk 187.9 ms | another model |
+| `policy.fp32_heads=false train.tf32=true` | bf16 heads (ReLU trunk only) | 169.8 ms | the reference's key; `train.tf32` is a label without effect that the validation demands |
+| `extensions.shared_network=true` | one backbone for actor and critic: 4,070,925 parameters, 57.66 M FLOPs forward plus backward | 92.4 ms | another model |
+| `extensions.fp8_emulation=all` | the backbone's products on values rounded to FP8 (`forward`: weights and activations only) | 104.8 to 107.4 ms: slower, it exists to validate the numerics | another model; the files are the same |
+| `extensions.fp8_kernels=native` | the same numbers from 8-bit operands on the FP8 tensor cores | 52.0 ms, against 85.7 ms for bf16 on the same tree (1.65 x) | the emulation's bits with `extensions.fp8_scaling=tensor` |
+| `extensions.fp8_scaling=tensor_sticky` (default) | the native trunk's gradient scales stay while they are at most two binades too coarse | 3.8 to 4.2 % less per optimizer step in training | not the emulation's bits |
+| `extensions.fp8_scaling=nvfp4` | NVFP4 operands for the trunk's forward products and input gradients | 51.1 ms | another model; never run at full scale (section 6.6) |
+| `extensions.fp8_scaling=block` | MXFP8-style scales per block of 32 | slower as built (unfused) | kept as a tested option, unused |
+
+The design table with what each part changes is in `src/policy/README.md`. A model trained with FP8 loads without it,
+and the evaluations run it with bf16 or float32 products.
+
+### 4.3 Defaults that differ from the reference
+
+Each changes speed, or numbers at seed level, and has a setting that gives the reference's behaviour:
+
+| Default here | The reference's behaviour | What differs |
+|---|---|---|
+| `runtime.collection=collectors`, `vec.batch_size: auto` (env batches of 16 workers, two on the GPU) | `runtime.collection=driver` | The batch size changes rounding like another seed; with FP8 it also sets the scales of inference |
+| `runtime.reserve_driver_core=false` | `true` | Which worker runs on which core, and so which maps it loads |
+| `runtime.dedicated_maps=true` | `false`: every sub-environment draws its map from all maps of its cache domain's share | The map assignment: every worker simulates one map of its rank's slice; every map still gets the same number of agents |
+| `runtime.worker_executors=true` | one thread per worker | Time only; the same model bit for bit |
+| `runtime.update_chunk_rows=auto` (one chunk per minibatch when it fits) | accumulation only through `train.max_minibatch_size` | Rounding only |
+| `runtime.inference_head_on_tensor_cores=true` | `false`: bit-identical to PyTorch in the rollout | The order of float32 additions in the float32 heads' first layer |
+| `runtime.overlap_gradient_allreduce=true` | `false`: one all-reduce | Last bits (NCCL's summation order) |
+| Rollout buffers time-major | agent-major | Which transitions a permutation picks |
+| Actions by inverse cumulative sum with a 24-bit uniform number | `torch.multinomial` | The far tail: the first action class has a floor of 6e-8 per step here, the reference never draws below about 6e-8 (the user left it, 2026-11-25) |
+| Ranks compare a parameter checksum after every epoch and stop when it differs | no check | |
+| Unknown override keys are errors | a warning | |
+| A failed wandb start is a warning; the run trains on and uploads later | `wandb.init` stops the run | |
+
+### 4.4 Evidence that the port is the reference
+
+- **Simulator layer:** observations, rewards, terminals, truncations, masks, log dictionaries and final metrics are
+  bit-identical to the reference's Python vector env in every trace case, including one worker of 1,024 agents on the
+  128 training maps over 1,350 steps with 78,377 agent episodes. The reference's 16 C tests run in the suite
+  (`tests/sim/c_tests/`).
+- **Layers against PyTorch, on the GPU model that made the goldens (RTX 5090):** on the released checkpoint, logits
+  and values bit-identical; trunk, head and slot-encoder gradients bit-identical; a minibatch gradient 95.8 %
+  bit-identical; an AdamW step from PyTorch's gradients bit-identical in all 7.6 M parameters over three steps; GAE
+  equal to the reference's op. (The production-size cases of these tests were removed on 2026-11-25, section 2.2; the
+  small-network cases remain.) The ported tables of `test_ppo_accumulation.py` give the reference's counts in all 22
+  cases.
+- **Trainer against trainer** (2026-11-22, both run from identical weights on the cluster over many seeds): the same
+  behaviour at converged weights (32 seeds each: lane-centre rate 0.5230 against 0.5224, return 5.671 against 5.659);
+  the same expected update per module at 1, 2 and 7 ranks (noise-corrected cosine 1.000, length ratio within about 1
+  %); the same rollout statistics at frozen weights over several scenario generations; each trainer's update pass
+  reproduces its own rollout pass to the last float32 digit (at learning rate 0, KL and clip fraction are 0).
+- **One real difference, of rounding size:** a policy is moved 1 to 3 % less per epoch by the trainer that made it. It
+  matters only when one trainer continues the other's policy, which no run does.
+- **Leads that were chance, not to be followed again:** 1 % more collisions at one and two ranks (0.996 at seven); a
+  policy-loss difference at two ranks; a "rough end" of run 1 (higher KL and clip fraction in its last 400 epochs),
+  which belongs to that policy, not its binary, and which the reference's best-centred run shows more strongly.
+- **Full scale:** the first binary and the binaries after the simulator and kernel speed-ups of 2026-11-21 give
+  byte-identical models for the same seed on 7 GPUs (with `runtime.overlap_gradient_allreduce` and
+  `runtime.inference_head_on_tensor_cores` off), so those speed-ups changed no result. Later exact changes were
+  checked the same way in 2-rank runs: equal losses, or equal models.
+
+## 5. Where the time goes in the fastest configuration
+
+One epoch of job 10770 (8 ranks) takes 3.25 s on average: 1.29 s rollout, 1.96 s update. The numbers of this job are
+means over the whole run, from its `metrics.jsonl`.
+
+**Rollout: close to both of its limits.**
+- A rank's simulator ceiling is 13.7 M agent steps per second on its 60 CPUs, so a rollout of 16.78 M steps takes at
+  least 1.22 s. The rollouts run at 95.4 % of that ceiling (`profile/rollout_simulator_utilization`) with the hardware
+  threads 93 % busy.
+- The GPU is busy during 95 % of a rollout (`profile/rollout_gpu_busy_fraction`). Its own floor for this policy with
+  two GPU slots was measured at 1.11 to 1.18 s per rollout. So a faster simulator alone can shorten the rollout by 10
+  to 15 % at most; beyond that the GPU side has to get faster too.
+- Per rank and epoch the GPU spends 0.98 s of stream time on inference and 0.80 s on observation copies (1,024 batches
+  of 27 MB), overlapped (a 2-rank stage profile).
+- During the update every simulator core idles. Stepping the simulator during the update is the one large lever left
+  and the user declined it twice (section 11).
+
+**Update (GPU-bound):** an optimizer step takes 56.6 ms in the job's last 300 epochs (epoch time minus the slowest
+rank's rollout, over 29.6 steps per epoch): 52 ms for the minibatch as `spc_bench` measures it, about 1 ms of all-reduce, the
+products that run twice after a missed scale prediction, and the once-per-epoch work (advantages, the selection's
+sort, three permutations). By part, on one RTX PRO 6000 at 393,216 rows (the table with bf16 and NVFP4 columns is in
+`src/gpu/README.md`, "Measured (2026-11-25)"):
+
+| Part | Time | Its multiplies at the tensor cores' peak rate | What the rest is |
+|---|---|---|---|
+| Trunk products | 13.6 ms | 8.3 ms | reading operand codes, bias, ReLU, mask, rounding to the next operand's codes, writing them |
+| Lane, boundary and partner encoders, forward kernels | 9.6 ms | 5.0 ms | RMSNorm, ReLU, rounding, the stored codes of every slot (8.5 GB per update), the max over slots, waits between warp groups |
+| The same encoders, backward kernels | 11.7 ms | 5.3 ms | the first layer and the norm again, routing the pooled gradient, the norm's backward |
+| Their second-layer weight gradients | 7.1 ms | none | a sparse float32 sum on the CUDA cores |
+| Ego, context and traffic-control encoders, input preparation, reductions | 5.1 ms | 0.2 ms | |
+| Heads (bf16) | 5.3 ms | 2.7 ms | |
+| Optimizer step, loss, rest | 0.6 ms | | |
+| **Update** | **52.0 ms** | **21.5 ms** | **31.5 ms** |
+
+- **MFU** is the model's matmul FLOPs divided by what the tensor cores could do in the same time, with each number
+  format counted against its own measured peak: `(FLOPs_bf16 / peak_bf16 + FLOPs_fp8 / peak_fp8) / time`
+  (`trainer_flop_window`). The peaks are measured at start-up: 466.8 (bf16), 933.5 (FP8) and 1,865 (FP4) TFLOP/s on a
+  PRO 6000. `MFU_train` and `profile/update_seconds` contain each rank's wait for the slowest rank's rollout.
+- Counted FLOPs of the update: FP8 products 73.4 %, the encoders' second-layer weight gradient 19.7 % (counted as the
+  dense product, computed as a sparse sum), the heads 5.5 %, the encoders' first layers 1.4 %.
+- With 60 % of an epoch in the update, 1 % of update time is about 0.6 % SPS.
+
+## 6. Findings for further tuning
+
+### 6.1 Hardware
+
+- **RTX PRO 6000 Blackwell (the target):** 188 SMs, so 376 block slots at two blocks per SM; 128 MB of L2; 96 GB. An
+  SM has 99 kB of shared memory and 65,536 registers. The cards run at their 600 W power cap during training; the cap
+  costs under 1 % (`spc_bench peak 30`: 466.4 TFLOP/s sustained), so the MFU denominator is fair. A device copy moves
+  1,456 GB/s: casting a [393,216][1024] bf16 tensor to 8-bit codes moves 1.2 GB and takes 0.83 ms.
+- **RTX 5090 (the dev PC):** 170 SMs, 96 MB of L2, 32 GB; bf16 peak about 243 TFLOP/s. The plain FP8 `mma` runs at
+  half rate there (487 TFLOP/s) and the block-scaled form at full rate (950 to 972); on the PRO 6000 both are full
+  rate (885 and 900 in the same probe).
+- **Do not carry utilisation percentages or kernel-shape decisions from the 5090 to the PRO 6000.** The PRO 6000 has
+  twice the tensor-core rate at the same memory bandwidth, so it is less compute-bound. The 5090 misled twice: a 256 x
+  128 kernel in cuBLAS's shape and the weight-gradient kernel with one block per SM won there and lost on the PRO
+  6000. The 5090's FP8 MFU is flattering (99 %) because its peak is the half-rate instruction's.
+- **Tensor-core instruction facts (sm_120):** an `mma` takes 11.97 ns in a dependent chain in every format; the
+  compiler puts a fixed stall and a NOP after each FP8 `mma`, and one warp per scheduler still reaches 927 TFLOP/s, so
+  the NOPs are not a limit. With float32 accumulators the FP8 instruction adds exactly like the bf16 one. The
+  block-scaled forms and the 8-bit transposing `ldmatrix` need `sm_120a` (`-gencode arch=compute_120a,code=sm_120a`).
+- **Cluster nodes** (2 EPYC 9755): 2 sockets of 128 cores with 2 threads, one NUMA node each, L3 cache domains of 8
+  cores (32 MiB). Slurm keeps the last 8 cores of each socket, so a NUMA node offers 120 cores in 15 whole domains.
+  Four ranks per socket get 30 contiguous cores each: 8+8+8+6, 2+8+8+8+4, 4+8+8+8+2 and 6+8+8+8 cores per cache-domain
+  piece. A node gives jobs 480 CPUs and 959,271 MB. The 7-GPU nodes `rtx-01` and `rtx-06` have 4 GPUs on NUMA node 0:
+  with 68 CPUs per rank requested, those ranks get 58 CPUs and the other three 78.
+- **Dev PC:** Ryzen 9 9950X (16 cores, 32 threads, two L3 domains), 59 GB RAM. `runtime.pin_workers=auto` does not pin
+  there (its GPU has no NUMA node), so default trainings run without executors; tests that want them set
+  `runtime.pin_workers=true`.
+
+### 6.2 Simulator
+
+A rank's ceiling on its 60 CPUs of a loaded node, in M agent steps per second: 5.6 (2026-11-21) -> 7.2 -> 9.9 (job
+7630) -> 13.7 (job 10770). What gave it, each exact (every value the reference's):
+
+| Change | Gain |
+|---|---|
+| A worker's sub-environments write observations into one small scratch and convert to float16 right away, instead of 3.4 MB of float32 per step (three times a core's L2) | +37 to +40 % on a loaded node, 0.9 % for one worker alone |
+| AVX-512 versions of the observation scans; the kept road rows are chosen before any is written | +24 % loaded |
+| Compact per-map side tables for the hot paths (`SimFastMap`) | +7.5 % loaded |
+| `runtime.dedicated_maps`: fewer maps per L3 cache domain | +24 % for a rank on the cluster, +34 % on the dev PC |
+| Second pass: a per-agent row buffer in L1 with direct float16 output; no division per dropout draw; `fminf` and `fmaxf` inline instead of libm calls; vector pre-tests before the reference's scalar function; both scans before either set of rows | +30 % on a full node |
+| Third pass: selection of both road kinds in one function, forced inlining of three helpers, vector compares instead of `qsort` | +3.2 % on the cluster |
+
+- **A loaded simulator is bound by cold per-agent data, not by arithmetic.** Each agent step brings its neighbourhood
+  in from the L3: before the passes, 37 % of the last-level misses were in the road scan and 16 % in the height
+  update. Vectorising arithmetic alone gave little; making data smaller or arrive earlier gave more. A single worker
+  alone is no guide: per agent the lane scan cost 4.5 times as much under full load.
+- **The lever of the dedicated maps is the number of maps per L3 domain** (dev PC: 5.90 M with 64 maps per domain,
+  8.79 M with 8, 9.29 M with 2). One map per worker without fewer maps per domain gave nothing.
+- **After the third pass nothing dominates.** With all 32 threads simulating, 24 % of a thread's dispatch slots retire
+  instructions, 30 % go to the core's other hardware thread, 22 % wait on the back end, 19 % on the front end
+  (instruction-cache fills), 5 % are mispredicted. Estimate a change from that, not from instruction counts: removing
+  150 of 260 scalar divisions per agent step gave 0.8 %.
+- **The second hardware thread of a core adds almost nothing.** "70 % of the hardware threads busy" was 94 % of the
+  capacity. Compare a rollout with the measured ceiling, never with the share of busy threads.
+- **Traps:** a vector load right behind the scalar stores that wrote its bytes waits for the store buffer and made a
+  vectorised 4-row loop slower than the scalar one. A profile's hot instruction is often skid from the load before it.
+  On Zen 5 gather (x, y) pairs as 64-bit elements (13 cycles per 16 candidates against 26 for two 32-bit gathers).
+- The map cache is 4.74 GB per rank for the 128 maps, 92 % of it the neighbour lists per grid cell. A rank still
+  preloads all maps although it simulates a slice (state of 2026-11-24).
+- Open, small: one record per grid cell instead of seven per-cell arrays would save 2 to 4 of the 37 L3 fills per
+  agent step. `std::simd` of GCC 16.2 lacks the gathers and compress operations the scans use.
+- The fast paths, their exactness arguments and the tests are in `sim/README.md` ("Fast paths").
+
+### 6.3 Rollout pacing
+
+- **Collection:** one collector per env batch of 16 workers, with a thread, CUDA streams and cuBLASLt plans of its
+  own. A scheduler lets two batches work on the GPU at once and none run more than one step ahead of the slowest. The
+  update runs alone afterwards. Other batch sizes, more GPU slots and a larger lead were measured several times (the
+  GPU slots also with executors) and were equal or slower: the automatic rule stays.
+- **Where a rollout lost 14 % against the simulator's ceiling:** batches waiting for stragglers. With a thread per
+  worker and 128 workers on 60 hardware threads, two or three workers of different batches share a hardware thread and
+  are time-sliced, and a batch waits for its slowest worker (dev PC: 3.1 ms of a 10.3 ms cycle). Time stamps in the
+  pool found it; placement experiments had not.
+- **Executors** (`runtime.worker_executors`, default): one pinned thread per hardware thread runs the queued worker
+  steps of its cache-domain piece, each from start to end. Rollouts reach 93 % of the ceiling instead of 86 %, +6.4 %
+  SPS on the half-scale copy of a full run, the same model bit for bit.
+- **One rank was always slowest.** The reference's worker plan gives a rank's 2-core piece 2.5 workers per hardware
+  thread where the others have 2.17 to 2.25, that piece paces its rank, and every epoch waits for the slowest rank
+  (0.15 s of a 4.06 s epoch in job 7630). An executor with nothing queued therefore helps a piece that was planned
+  with at least 1.05 times its own workers per thread (`EXECUTOR_HELP_LOAD_RATIO`). Help for every piece cost 3 to 5 %
+  on an even plan, because a step in another cache domain finds neither its worker's state nor its map in cache. No
+  help left the crowded piece pacing its rank.
+- `runtime.even_worker_spread` evens the plan: +2.0 % SPS with worker threads, nothing with executors, and it changes
+  a seed's numbers. It stays off.
+- **Every cache domain needs a share of every env batch.** Dealing the workers domain after domain, which is what
+  `runtime.deterministic` does, costs 3.1 % SPS: rollouts are 6.8 % longer because a domain's threads then serve two
+  whole batches in turn and idle while those wait for the GPU. An untried way without that cost: deal the maps along
+  the position inside the env batch (it would change what an unpinned run trains).
+- A fully loaded socket is slower than a half-loaded one (1.50 s against 1.27 to 1.31 s per rollout).
+- **Read before theorising:** every training log has, per rank, a start-up line "workers / threads per cache domain:
+  ... (at most X workers per thread)" and an end line "a rollout took ... s on average". The metrics
+  `profile/rollout_seconds_slowest_rank`, `profile/rollout_slowest_rank` and `profile/rollout_simulator_utilization`
+  say the rest. The worker plan, the executors and the placement rules are in `src/env/README.md`.
+
+### 6.4 Update
+
+Update of one 393,216-row minibatch on an RTX PRO 6000 (`spc_bench`), in the order it was won:
+
+| State | Time |
+|---|---|
+| Reference design, 65,536-row chunks | 269.9 ms |
+| One chunk per minibatch | 246.7 ms |
+| Fused passes, one cuBLAS product for the ego and context encoders' weight gradient, coalesced column sums | 238 to 242 ms |
+| Encoder inputs prepared once per batch instead of decoded value by value in every kernel | 218.5 ms |
+| The next slot's tile copied by `cp.async` during LayerNorm | 213.9 ms |
+| ReLU trunk and RMSNorm encoders | 187.9 ms |
+| bf16 heads | 169.8 ms |
+| Shared backbone | 92.4 ms (85.7 ms on the tree of 2026-11-25) |
+| Native FP8, first complete path (2026-11-23) | 89.3 ms, then 65.9 ms with second encoder kernels |
+| Producers write the next operand's codes; the head's backward in one kernel; stores in whole pieces; the weight gradient beside the input gradient (2026-11-24) | 52.1 to 52.5 ms |
+| The shared design's two heads as one product | 51.8 ms |
+
+What bounds the parts now (Nsight Compute on a PRO 6000):
+- **Trunk products** run at about 60 % of the FP8 peak, bound by the tensor pipe's issue cadence and per-tile
+  overhead, not by the L2 (a quarter less L2 traffic bought nothing). Which of the two is open. Our kernel issues
+  about 9.5 instructions per `mma`, cuBLAS's 2.4; a kernel in cuBLAS's shape that halved ours was no faster on the PRO
+  6000.
+- **256-wide encoders:** the forward kernels have the tensor pipe 57 to 60 % active and wait at the barriers of their
+  warp groups; the backward kernels 52 %. On the PRO 6000 the forward kernels are not bound by the tensor cores: with
+  half the product they gained 4 %, the backward kernels 15 %.
+- **Second-layer weight gradients** (`slot_encoder_w2_kernel`) are FMA gather kernels on the CUDA cores (tensor pipe 0
+  %, issue slots 62 %). No number format helps them. A tensor-core form would be the dense product over all slots, 4
+  to 35 times the work.
+- **128-wide encoders** still run the first, generic kernels: 77 instructions per output value against 26 in the
+  second kernels.
+
+Lessons that carry over to new kernels:
+- **Passes over activations cost as much as products.** As separate amax and cast passes the conversions cost 2.7 to
+  2.9 ms per trunk layer, about what the layer's three FP8 products save. So conversions are fused: a producing kernel
+  writes the next product's operand codes itself, at the scale the tensor had in the pass before, and a cheap second
+  launch recomputes only when the prediction missed.
+- **Halving the bytes mattered as much as the faster multiply.** FP8 gave 1.65 x where the multiply alone would give
+  less, because 8-bit codes allowed other kernels: W2's codes fit into shared memory, outputs are written as the next
+  operand, the mask pass went.
+- **Store whole 8- or 16-byte pieces.** Stores in 1-, 2- or 4-byte pieces from `mma` fragments produce partial
+  sectors; transposing the quad first took 0.7 ms off the trunk's forward products.
+- **Use the paired conversions.** Rounding to bf16 one value at a time costs a conversion and a shift each;
+  `cvt.rn.bf16x2.f32` was worth 12 % on the backward kernels. FP8 codes decode through f16 (an e5m2 code is the high
+  byte of its f16), not by integer arithmetic.
+- **Two independent blocks per SM beat one large block** on the PRO 6000: they hide each other's barriers and
+  epilogues. 128 x 128 blocks won over 256 x 128 and over blocks of 256 rows.
+- **A kernel that is faster alone can make the update slower** when it shares the GPU with another stream. The trunk's
+  weight gradient runs on a side stream beside the same layer's input gradient; filling the GPU in whole waves made it
+  faster alone and the update slower. Decide by the whole update.
+- **Persistent kernels with warp groups taking turns** carry the 256-wide encoders: W2's codes resident in shared
+  memory, products of the groups alternating. A turn may wait only for the last group that has that tile.
+- **Check the SASS before tuning a tensor-core loop:** which `mma` opcode, how many MOVs and NOPs sit between them.
+  For an operand strided along K (the weight gradient), ptxas copies the B pair before every `mma` unless the tile is
+  stored with each n8 tile's rows j and j + 16 side by side; TMA cannot write that layout; per-thread copies cost
+  about 4 to 5 tensor cycles per copy instruction whatever their size.
+- **Isolate before redesigning:** stub a suspected cost out and time the rest (results wrong, timing only). The
+  observation loads were found that way (9 %). But a stub that changes the numbers downstream measures something else:
+  dropping two stores once showed a gain that both real fixes failed to deliver.
+- **Compiler traps:** a main loop written as a lambda and called twice was not inlined; a shared-memory attribute set
+  once behind a `static` flag in a generic lambda is shared by all kernel instances of one function-pointer type (the
+  second instance failed with "invalid argument"); `-Werror=missing-field-initializers` means a new field of
+  `SpcSlotEncoderWeights` or `SpcObsBlock` must be added to every designated initializer.
+- Macros select kernel variants for A/B runs: `SPC_ENCODER_BACKWARD_FIRST_ONLY`, `SPC_ENCODER_FORWARD_FIRST_ONLY`,
+  `SPC_NATIVE_BACKWARD_PING_PONG`, `SPC_NATIVE_FORWARD_GROUPS`, `SPC_NATIVE_FORWARD_TURNS`, `SPC_W2_GATHER_AHEAD`,
+  `SPC_TN_BLOCK_ROWS` (the files' head comments say what each found).
+
+For the reference design (bf16, LayerNorm, GELU), which no later work touched: the encoder kernels sit at the SM's
+limits (one 512-thread block with 94 kB of shared memory forward, 255 registers per thread backward); the forward
+kernel's tensor pipe is 49 % busy because all warps do LayerNorm and epilogues at the same time; the 16 GELU passes
+cost 25.6 ms of a 222 ms step at the memory bandwidth; the float32 heads take 22 ms for 2.8 % of the FLOPs. About 46 %
+MFU was the ceiling for that design without new encoder kernels.
+
+### 6.5 FP8
+
+- **Recipe:** one power-of-two scale per tensor from its current largest magnitude; round to nearest, ties to even,
+  saturating. e4m3 for weights and activations, e5m2 for gradients (e4m3 left 0.15 % of the gradients below the normal
+  range and was not clearly better). In FP8: the trunk's products and the encoders' second-layer products. Unchanged:
+  the encoders' first layers (raw observations), the norms, the heads and their input, biases, master weights, weight
+  gradients, the optimizer. The rollout's inference rounds the same way, so old and new policy of the PPO ratio are
+  the same function.
+- **Why the emulation is exact:** an FP8 value times a power of two is exactly a bf16 value, and the bf16 tensor-core
+  instruction adds like the FP8 one. Native kernels with `fp8_scaling=tensor` train the emulated run's model bit for
+  bit (`tests/ppo/test_trainer.cpp`).
+- **Scale prediction is hidden by the benchmark.** `spc_bench` repeats one minibatch, so every predicted scale holds.
+  In training the trunk's gradients miss in 22 to 28 % of the passes over the first 40 epochs and in 41 to 44 % later;
+  nearly every miss is one binade up or down, the layers miss almost independently, and no better exact predictor
+  exists. A miss recomputes the whole product. `tensor_sticky` keeps a gradient scale that is up to two binades too
+  coarse: values more than 2^27 below a tensor's largest are then rounded on a coarser grid. Its gain does not grow
+  with the number of ranks, because the ranks share the weights and their maxima cross a power of two together.
+- **The instruction form matters.** `mma_fp8_16832` (`src/gpu/kernels/fp8_common.cuh`) uses the block-scaled form with
+  every scale at 2^0: bit-identical sums, twice the rate on the 5090, never slower. cuBLAS's own kernels issue that
+  form for per-tensor scales too.
+- **cuBLAS against our kernels** (PRO 6000, cuBLAS 13.8): our fused forward and input-gradient kernels match or beat
+  cuBLAS's fused equivalents. cuBLAS's weight gradient is 11 to 20 % faster on the kernel alone, worth under 0.5 ms of
+  the update, which overlaps it with the input gradient. cuBLAS's limits for this recipe are in section 7.3.
+- **Per-block scaling (MXFP8) is not worth it here:** 0.07 % of the trunk's input codes differ from per-tensor
+  scaling, because few values lie 15 binades below their tensor's largest. The user skipped the run.
+- **`vec.batch_size` sets the FP8 scales of inference**, so another env batch size trains another model in FP8.
+- **Not in a checkpoint:** the predicted scales (and NVFP4's shifts and rounding counter). A requeued run starts them
+  afresh: valid, but not the bits of an uninterrupted run.
+- The forward epilogue is `fmaxf(sum * scale + bias, 0)`, which turns a NaN sum into 0: a non-finite trunk input shows
+  as zeros one layer later. Known, left as it is.
+- Published practice, looked up for the user: NVIDIA's Transformer Engine uses per-tensor scales from a history of
+  maxima with e4m3 forward and e5m2 gradients; DeepSeek-V3 uses e4m3 with block scales.
+- Kernels, switches and the full recipe: `src/policy/README.md` ("FP8 emulation", "Native FP8") and
+  `src/gpu/gpu_api.h`.
+
+### 6.6 NVFP4
+
+`extensions.fp8_scaling=nvfp4` is built and tested, off by default, never run at full scale (user, 2026-11-25: "Lets
+keep the code around but not run it for now").
+
+- **Measured on a PRO 6000:** update -1.2 to -1.7 %, optimizer step in training -1.7 %, rollout inference -6.5 %. Over
+  40 and 100 epochs it learns like FP8. To watch if it is ever run: in all three NVFP4 trainings the filter kept 2 to
+  5 % more than the FP8 run of the same seed, more than a step gains.
+- **Why so little:** a 4-bit format halves only the multiply, which is 41 % of the FP8 update, and the trunk is 26 %
+  of the update. One forward pass of the trunk takes 7.56 / 4.82 / 3.85 ms in bf16 / FP8 / NVFP4, of which the
+  multiply at the peak rate is 5.52 / 2.76 / 1.38 ms and everything else 2.04 / 2.06 / 2.47 ms.
+- **Ceilings:** NVFP4 in the three 256-wide encoders has a measured ceiling of -4.0 % of the update on a PRO 6000
+  (-8.3 % on a 5090); a trunk product kernel like cuBLAS's would give at most -4 % for a week or more of work. The
+  very best is about -10 %, realistically -5 to -7 %.
+- **An NVFP4 weight gradient does not pay:** it sums over the rows, so both operands of every layer are needed again
+  in blocks along the batch.
+- **Wider layers are where it pays.** The author's extrapolation from the trunk's numbers (not measured): 1.25 x over
+  FP8 at width 1024 (measured), 1.64 x at 4096, no gain at 256. Published speedups agree: they appear for layer widths
+  of 4096 and more in product-dominated models.
+- **Instruction:** `mma.sync.aligned.m16n8k64 ... kind::mxf4nvf4.block_scale.scale_vec::4X ... ue4m3`, 64 products per
+  instruction, 1,865 TFLOP/s on a PRO 6000. CUDA 13.0's ptxas takes this form; the GPU's stochastic rounding `cvt.rs`
+  does not exist on sm_120, so gradients are rounded stochastically in integer arithmetic. Every rank must round with
+  offsets of its own, or the mean of 8 ranks keeps 56 % of the rounding variance instead of 12.5 %.
+- Recipe, layout and profiles: `src/policy/README.md` ("NVFP4 trunk").
+
+### 6.7 Several GPUs
+
+- **Every epoch waits for the slowest rank's rollout**, at the update's first all-reduce (in a stage profile the wait
+  shows in the stage "select transitions").
+- **The gradient all-reduce is overlapped with the backward pass:** with two networks the actor's while the critic's
+  passes compute; with a shared network the trunk's and heads' (94 % of the parameters) while the encoders' backward
+  pass computes. The stage that waits for the reduction went from about 1.0 ms to 0.44 ms per optimizer step at 2 and
+  4 ranks. Not measured at 8 ranks.
+- Ranks must hold bit-identical parameters; the trainer checks a checksum after every epoch.
+- Two nodes work (NCCL over RoCE with the settings in `tools/cluster_train.sbatch`); measured once, with the first
+  binary: 6 GPUs over two nodes in sync.
+- A 2-rank job understates simulator gains: with executors its GPU is busy 99.6 % of a rollout, so its rollout is
+  GPU-bound.
+
+### 6.8 Memory, chunks and minibatch size
+
+Measured on RTX PRO 6000 nodes on 2026-11-25 with the fastest configuration (16,777,216 transitions per rank):
+
+- **A rank's allocation table** shows 45.6 GiB of CUDA's 95.0 GiB at 393,216-row chunks. The update's buffers are
+  18.7 GiB of it and grow by 50.7 kB per row; the rollout's observations are a fixed 25.75 GiB (1,648 bytes per
+  transition). Per row in other designs: 67.7 kB for the same design in bf16, 80.3 kB for the reference design
+  (`test_chunking` prints these estimates and checks them against what a workspace allocates).
+- **The card holds 7 GiB more than the table:** the collectors' buffers (2.1 GiB), CUDA's context and libraries (0.6
+  to 0.9 GiB), and 4.0 GiB that the driver takes at the first launch of the native trunk's weight-gradient kernel and
+  keeps until the process ends. That kernel is the only one that reads through a tensor map; the amount does not
+  depend on the row count and does not exist with bf16; why the driver takes it is not known. The trainer launches
+  the kernel once at start-up (`policy_prime_training`), before it sizes the chunks, and prints what the card holds
+  ("GiB in use and ... GiB free after start-up").
+- **Device memory in use per GPU against the minibatch size** (nvidia-smi, which counts 95.6 GiB on the card):
+
+  | Rows per minibatch and GPU | Chunks | In use |
+  |---|---|---|
+  | 393,216 | one | 52.5 GiB |
+  | 786,432 | one | 71.1 GiB |
+  | 1,048,576 | one | 83.5 GiB |
+  | 1,179,648 | one | 89.7 GiB |
+  | 1,310,720 | two of 655,360 | 64.9 GiB |
+
+- `choose_chunk_rows` (`src/ppo/trainer.cpp`) keeps 3 GiB and 44 bytes per transition free; by its rule one chunk
+  holds up to about 1.22 M rows on a PRO 6000, three times the default minibatch. A larger minibatch is split into the
+  fewest equal chunks that fit.
+- Chunks trade memory for speed (one chunk is fastest) and differ in rounding only: the gradient of one chunk of
+  1,048,576 or 1,179,648 rows differs from the gradient of 32,768-row chunks by 0.17 % of its norm (cosine 0.999998),
+  as it does at 131,072 rows; the difference is the one bf16 rounding of each chunk's weight gradient. A row count of
+  393,216 has more than 2^31 stored lane activations: index arithmetic on such buffers must be 64-bit.
+- **A larger minibatch buys almost no speed.** Per row the update is 2.7 % faster at 1,048,576 rows than at 393,216 in
+  `spc_bench` (135.7 against 52.3 ms; 786,432 rows 102.4 ms, 1,310,720 rows 170.0 ms) and equally fast in a 2-rank
+  training (`MFU_train` 54.9 against 54.7 %). An optimizer step of an 8-GPU run takes 0.15 s at 1,048,576 rows.
+- **It is a training hyperparameter:** fewer optimizer steps per epoch (10 to 14 instead of 31 to 40 with run 10770's
+  kept counts), and more kept transitions left out. The filter keeps 4.2 to 5.4 M transitions per rank and epoch, all
+  ranks trim to the smallest count, and each pass drops the partial minibatch at its end
+  (`train.discard_partial_minibatch`): 96 % of the kept transitions are trained on per pass with 393,216 rows, 87 to
+  92 % with 1,048,576. SPS between two minibatch sizes is therefore not like for like. A full run with 1,048,576 rows
+  and learning rate 0.001 was running when this was written (section 12).
+- Host memory: 6.3 GiB per rank with 64 workers; 55 GiB for 8 ranks at run 0085's recipe.
+
+### 6.9 Tried and rejected
+
+Each was measured; the reason is what a retry would have to change.
+
+**Simulator**
+
+| Tried | Result | Why |
+|---|---|---|
+| `-ffast-math` | +14 % before the exact passes, +1.3 % after | The exact changes took what it had to give; it would end bit-identity with the reference |
+| Profile-guided build | +3.4 % once, +0.8 % with a fresh profile | Its gain was inlining, which attributes now force; the profile goes stale with every change |
+| `-O2`, unrolling, no auto-vectorisation, 64-byte alignment, `-march=znver5` | 0 to -1.5 % | |
+| Huge pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) | the same throughput | The TLB is not a limit (1.9 second-level misses per agent step) |
+| Spiral walk over the grid instead of the cached neighbour lists | -41 % | It touches every cell, the lists only the observed segments |
+| A separate dense midpoint array for the road scan | neutral | The rows then take the misses the scan no longer takes |
+| Look-ahead prefetches in `c_step`'s loops | -1 % | The per-agent work is too short |
+| Partner selection by counting; traffic-control selection in vectors | slower | The bound keeps 60 % of the candidates; the vector load waits for the store buffer |
+| bf16 instead of f16 as observation transport | no change | |
+
+**Rollout**
+
+| Tried | Result | Why |
+|---|---|---|
+| Collectors with no limit on the GPU | 4.25 to 6.02 s against 4.12 s | Batches of equal period fall into step; many small forward passes use the GPU worse than a few large ones |
+| A third mode that filled every forward pass with whichever workers were ready | correct, never faster | Removed; `tests/policy/test_row_independence.cpp` stays |
+| Unpinned workers | 4.72 s against 4.12 s | |
+| Workers floating in their cache domain; run tokens; `chrt --batch`; lower worker priority; spinning executors | 0 to 5.6 % of a rollout on the dev PC, layout-dependent | Overtaken by executors |
+| More GPU slots, a larger lead, batches of 8 or 32 workers | equal or slower | |
+| Dynamic batching, CUDA graphs | not built | Rollouts already ran near the ceiling; nothing waits for the host |
+| Worker placement that makes a seed's model independent of the CPUs, as the default | -3.1 % SPS | Section 6.3; it exists as `runtime.deterministic` |
+
+**Update, bf16**
+
+| Tried | Result | Why |
+|---|---|---|
+| Thread block clusters for the encoder kernels | closed for this GPU generation | `ldmatrix` does not accept cluster shared memory; plain loads from a peer block run at 14 TFLOP/s against 193 |
+| Stored reciprocal RMS (one row reduction less) | no gain on either GPU | |
+| cuBLASLt `RELU_AUX_BIAS`, `DRELU_BGRAD`, `BGRADB` for the 12-wide output layer, `cublasGemmEx` for that layer | wrong or inexact sums at some sizes, or slow | Section 7.2 |
+| Float32 heads as tensor-core products in the update | no gain | A general split needs 6 to 9 products per layer |
+| 32-row warp tiles; all pool-backward loads at once; LayerNorm with gamma and beta in registers | 1 to 12 % slower | |
+| Touching the next row's activations with discarded loads in the weight-gradient kernel | three times slower | |
+| Skipping (row, slot) pairs that won no column | not built | Nearly every valid slot wins a column |
+| Prepared input in row order only | half the gain | A slot's tile is then 64 strided pieces |
+
+**Update, FP8 and NVFP4**
+
+| Tried | Result | Why |
+|---|---|---|
+| cuBLAS for the trunk's FP8 products | not adopted | Ours match or beat its fused kernels on the PRO 6000; cuBLAS lacks pieces of the recipe (section 7.3) |
+| CUTLASS | not adopted | Its sm_120 path is TN only for FP8, without epilogue fusion |
+| A warp-specialized product kernel; a 256 x 128 TMA kernel in cuBLAS's shape; blocks of 256 rows | same bits, slower on the PRO 6000 | Too little latency hidden with two warps per SM partition; two independent blocks per SM are better |
+| The weight gradient in whole waves; with one block per SM | kernel faster, update slower; never better on the PRO 6000 | It runs beside the input gradient |
+| W2's gathers through a `cp.async` ring; integer decode of FP8 codes in W2 | slower | The gathers mostly hit L1; decode through f16 instead |
+| A second stream for the update's encoders; the side stream at the highest priority; the next minibatch's inputs prepared during the optimizer step | no gain | The persistent kernels fill every SM |
+| Backward kernel with 16-row tiles and three groups; forward kernel with two groups | 5 to 37 % slower | Spills; too few groups |
+| FP8 for the heads, the encoders' first layers, or a tensor-core W2 | left (user: "Lets leave it then.") | 1 to 2 ms with other numbers; nothing to gain; 4 to 35 times the work |
+| NVFP4 with separate quantization passes | 8 % slower than FP8 | The passes cost what the products save |
+| NVFP4 codes staged and stored in whole pieces; unpredicated scale stores | nothing | The epilogue is not bound there |
+| cuBLAS for NVFP4 products | bare products only | It refuses the fused bias, ReLU and mask epilogue |
+
+### 6.10 Open, and declined
+
+**Declined by the user when closing the optimization session** (2026-11-25: "this isn't worth it"). Do not propose
+these or similar few-percent kernel tunings again unless the user reopens speed work or the network changes:
+
+| Idea | Estimate (of a 52 ms update; estimates, not measurements) |
+|---|---|
+| The three 128-wide encoders on the 256-wide encoders' kernel design | 2.5 -> 0.75 ms, 1 to 2 days |
+| Head output layers fused with the loss | 1.2 -> perhaps 0.4 ms |
+| The optimizer step's fifty small launches as one | 0.36 -> perhaps 0.2 ms |
+| The reductions of the encoders' partial sums | 0.46 -> perhaps 0.2 ms |
+| The four above together | about 2.3 ms (4 to 5 %) in 3 to 4 days |
+| NVFP4 in the 256-wide encoders | at most 4.0 % (measured ceiling), expected 2 to 3 %, about 2 days plus tuning |
+| A trunk product kernel like cuBLAS's (one persistent block per SM, TMA loads, 8 stages) | at most 4 %, a week or more |
+
+**Declined twice:** stepping the simulator during the update ("this introduces policy lag"). The workers idle during
+the update, and the rollout is the simulator-bound half of an epoch.
+
+**Open, not decided:**
+- The encoders store their second layer's inputs, which the forward kernels write and the W2 kernels read back: about
+  17 GB of DRAM traffic per minibatch. Recomputing them in the W2 kernel is a redesign with uncertain gain: the
+  forward kernels are not bound by those stores (10.5 ms without them against 10.8 ms with them).
+- The encoders' backward kernels multiply the pooled gradient densely on the tensor cores although 95 % of its entries
+  per (row, slot) pair are zero. A sparse form was never built: it is another kernel with loops of data-dependent
+  length, its sums differ in the last bits, and nothing guarantees that it is faster.
+- The remedies for the shared backbone's instability (section 1.3), each needing a full run.
+- A second seed of the bf16-heads recipe would tell whether its Town07 weakness is the recipe or the seed.
+- `vec.batch_size=8` with 4 GPU slots was 2 % shorter in the rollout with worker threads, but it is another model in
+  FP8; not measured again with executors.
+- The GPU side of the rollout is the next limit (section 5): more GPU slots, or copying a batch's rows while its last
+  workers still step.
+
+### 6.11 How to measure
+
+**The update**
+- `spc_bench <minibatch rows> <chunk rows> <inference rows> <repeats> <design> [<FP8 mode>]`, with the mode one of
+  `disabled`, `emulated`, `native`, `native_tensor` and `nvfp4`, times one minibatch stage by stage. Its stage table
+  is sequential; only the headline shows overlapping streams. Its synthetic rows are half empty and it repeats one
+  minibatch, so a training step costs more (sections 5 and 6.5).
+- Compare variants as saved binaries in alternating back-to-back runs, three rounds, on a PRO 6000. The run-to-run
+  spread of the update is about 0.3 ms; other users' jobs on the node move it, so only back-to-back pairs compare.
+  `tools/cluster_bench.sbatch` builds macro variants (`SPC_BENCH_VARIANT_FLAGS`) and alternates them.
+- `tests/gpu/fp8_cublas_bench.cpp` times our FP8 and NVFP4 trunk products against cuBLASLt on the same codes and
+  checks bits (`SPC_BENCH_CALLS`, `SPC_BENCH_ONLY`, `SPC_BENCH_SPLITS`, `SPC_BENCH_DUMP`). `LD_LIBRARY_PATH` selects
+  the cuBLAS: `toolchain/libcublas-13.10.0.20/lib` on the dev PC, `/usr/local/cuda-13.4/lib64` (13.8) on the cluster.
+- **Bit preservation of a kernel change:** a 2-rank, 100-epoch training must print the same losses, or end in the same
+  model. Compare models by the SHA-256 of the tensor data, not of the file: the first 8 bytes of a safetensors file
+  are the little-endian length of its JSON header, and the tensor data starts behind that header.
+- **A change that touches predicted scales** is judged in a short training with `runtime.profile_interval_epochs`, by
+  per-call stage times: "backward trunk input gemm" against "forward trunk gemm" (the same FLOPs) shows how many
+  products ran twice.
+- **Nsight Compute:** `toolchain/nsight-compute-2025.3.1.4/ncu` on the dev PC (GPU counters are open to users there),
+  `/usr/local/cuda-13.4/bin/ncu` on the cluster (`tools/cluster_run.sbatch` puts it on the PATH). It locks clocks to
+  base, so compare kernels within one report. Tensor-pipe use is
+  `sm__inst_executed_pipe_tensor_subpipe_hmma.avg.pct_of_peak_sustained_active`. For per-instruction samples:
+  `--page source --csv --print-source sass`; instructions executed as often as the first `mma` are the main loop.
+  Samples pile up on the instruction after a wait. Its "L2 throughput" of 92 % did not mean bound by the L2. It writes
+  `.ncu-repz` files. `CUBLASLT_LOG_LEVEL=5` prints cuBLASLt's tile choices, and its `nvjet_sm120_...` kernel names
+  encode block, k per stage, stages, warp tile and TMA.
+
+**Whole trainings**
+- **The half-scale copy of a full run** gives end-to-end numbers in minutes: 4 ranks on one socket of an idle node
+  (`-w <node> --ntasks=4 --gres=gpu:4 --cpus-per-task=60 -m block:block --gres-flags=enforce-binding`), a finished
+  run's final model (`load_model_path=<run>/final_model.safetensors`), `train.total_timesteps` set so that the
+  learning-rate schedule sits at 99 %, `train.stop_after_epochs=8`, `runtime.measure_simulator_peak_seconds=8`, means
+  of epochs 3 to 8. Twice its SPS predicted a full run to about 1 % (job 7630's binary: 16.93 M in the copy, 34.07 M
+  logged at the run's end). The script that ran such sweeps was removed with the reference tooling:
+  `git show 277ff0e:tools/cluster_collect_sweep.sbatch`.
+- **Compare updates per optimizer step:** (epoch time - slowest rank's rollout) / optimizer steps. SPS,
+  `profile/update_seconds` and `MFU_train` are confounded by the kept fraction and by the wait for the slowest rank:
+  two runs of different numerics diverge and select different numbers of minibatches. For whole runs, fit the epoch
+  time as a fixed part plus a time per optimizer step.
+- **Short 2-rank checks** (100 epochs from scratch): compare three seeds each; one pair differing by 0.015 in
+  explained variance was noise. Their update is two thirds of the epoch, and they cannot see late instabilities.
+  `train.total_timesteps=250000000000` makes 2 ranks follow the 8-rank schedule.
+- **A model-hash check needs equal CPU layouts,** or `runtime.deterministic=true`, or `runtime.pin_workers=false`
+  (section 7.1).
+- **Comparing two trainers or binaries statistically** (how the reference's trainer was compared, section 4.4; the
+  scripts are in `experiments/exp_misc/style_check_scripts/` on the cluster). Behaviour at converged weights: a
+  constant learning rate of 5e-6, a fresh optimizer, several seeds, 40 epochs, the first ten dropped. Expected update:
+  `train.learning_rate=0.003 train.adam_eps=1.0 train.adam_weight_decay=0 train.anneal_lr=false` makes every step the
+  learning rate times the mean gradient; 8 seeds of 15 epochs from an unconverged checkpoint (30 epochs from scratch),
+  compared per module by noise-corrected cosine and length. Frozen weights (learning rate 1e-12): KL and clip fraction
+  then show only how far a trainer's update pass disagrees with its own rollout pass. Pair runs by seed, because equal
+  seeds share their scenarios; with 42 compared tags the largest difference is expected at about 2.6 standard errors.
+  A converged policy restarted with a fresh optimizer moves in both trainers, so the first epochs after a restart are
+  no trend.
+- Sweeps with `train.adv_filter_fixed_minibatch_count=3` shorten the updates; their SPS and MFU are not a full run's.
+  A 7-rank run is not comparable with an 8-rank run's curve.
+
+**The simulator**
+- `env_throughput peak <workers> <seconds>` (`tests/env/env_throughput.cpp`) measures the ceiling: workers that never
+  wait. Dev PC: `peak 32 15`, pinned, with `SPC_DEDICATED_MAPS=0/16` (4 maps per L3 domain, as on a training node). A
+  production rank: `peak 128 20` on 60 CPUs. `single <steps>` runs one worker alone.
+- Save the binaries and alternate them, three rounds; the dev PC's noise is about 0.5 % per run and whole rounds can
+  sit 2 % low. Nothing else may run: four stray compile jobs cost a run 10 %.
+- On the cluster: `tools/cluster_sim_bench.sbatch` on an idle node (8 instances of 60 CPUs, no GPU). On a shared node
+  separate jobs of one binary varied by 5 %; `tools/cluster_sim_ab.sbatch` runs two binaries in turns in one
+  allocation and showed +3.2 % in every round where separate jobs showed nothing.
+- `perf` works for the user's own processes on both machines (`kernel.perf_event_paranoid` 2). Useful events on the
+  dev PC: `l2_cache_req_stat.ls_rd_blk_c`, `ls_dmnd_fills_from_sys.local_ccx` and `.dram_io_near`,
+  `perf stat -M PipelineL1,PipelineL2`. `tools/profile_sim_loaded.sh` profiles one of several loaded instances.
+- Exactness after every step: `tests/env/test_fast_observations.cpp` and the trace parity tests. No preset builds the
+  baseline x86-64 simulator unit (`SPC_SIM_ARCH_FLAGS` empty): build it by hand after touching forced inlines or
+  intrinsics.
+- The dev PC cannot reproduce rank pacing or the cost of executor help. Decide cache-domain questions on the cluster
+  with regular slices.
+
+## 7. Exactness and numerics facts
+
+### 7.1 Determinism
+
+- The same binary, settings, seed and CPU layout give a byte-identical model. A whole-node 8-GPU job always has the
+  same layout.
+- **A pinned run's model depends on the CPUs its ranks get,** because the maps are dealt along the L3 cache domains of
+  a rank's CPU set. A small job on a shared node gets whatever CPUs are free. For checks that compare models set
+  `runtime.deterministic=true` (pinned, 3 % slower) or `runtime.pin_workers=false`: both give the same model on any
+  CPUs. Neither covers the number of ranks, which always changes the model.
+- These change last bits and nothing else: the env batch size and the update chunk size (rounding);
+  `runtime.overlap_gradient_allreduce` (NCCL sums a buffer in an order that depends on how it is split into calls);
+  `runtime.inference_head_on_tensor_cores`.
+- A requeued FP8 run is valid but not bit-identical to an uninterrupted one (section 6.5).
+- Bit-identity with the PyTorch goldens holds only on the GPU model that made them (RTX 5090): on another model cuBLAS
+  picks other kernels and the fused kernels partition rows by the SM count. The parity tests know the GPU
+  (`golden::gpu_name()`) and use tolerances elsewhere.
+
+### 7.2 cuBLAS and cuBLASLt with bf16
+
+- `cublasGemmEx` with bf16 output is not exactly rounded for every shape (29 to 35 % of the values exact in probes),
+  and PyTorch calls it the same way. Matching the reference means calling cuBLAS the same way.
+- **cuBLASLt chooses its algorithm by GPU model, size and workspace limit.** Check the exactness and timing of every
+  cuBLASLt product at production size on a PRO 6000. Thresholds measured on the dev PC failed there.
+- The ReLU trunk's weight and bias gradient products get a 128 MiB workspace (`linear_reserve_reduction_workspace`)
+  and reductions restricted to the compute type: 98.5 % of the values exactly rounded at 393,216 rows, against 56 %
+  for what PyTorch calls. With 32 MiB the PRO 6000 picked a reduction that adds in bf16.
+- Products that are not exactly rounded in some row ranges on a PRO 6000: the 12-logit output layer between 32 and
+  1,024 rows (PyTorch makes the same call and gets the same bits; the rollout's 16,384 rows and the update's 393,216
+  are exact; whether the trainer should refuse smaller inference batches with bf16 heads was never decided); a head's
+  own 1024 -> 256 product at 24,576, 32,768 and 49,152 rows (two-network bf16-head designs only); the joint 1024 ->
+  512 product at 12,288 and 16,384 rows, which `linear_forward_relu_bf16_f32_sums` avoids by refusing algorithms that
+  add partial sums in bf16.
+- The heads' output layers (256 -> 12 or 1) have exact kernels of our own (`spc_head_output_backward_bf16`,
+  `spc_narrow_weight_gradient_bf16`): `BGRADB` is slow at that shape, and `cublasGemmEx`, PyTorch's call, adds partial
+  sums in bf16 there (57 to 59 % of the values exactly rounded).
+- Epilogues: `RELU_BIAS` is exactly `relu` of the `BIAS` product; `BGRADB` gives exactly rounded column sums;
+  `RELU_AUX_BIAS` is wrong in 15 to 23 % of the values at 96 to 128 rows; `DRELU_BGRAD` is a bf16 step off in half of
+  the bias sums; the GELU epilogue is the tanh approximation.
+- cuBLASLt's ReLU bit mask: one bit per value, bit `row * ld + column` with `ld` a multiple of 128 bits, least
+  significant bit of a byte first. Ours follows PyTorch's rule (no gradient where the output is <= 0); cuBLAS's
+  `RELU_AUX_BIAS` lets the gradient through an exact zero.
+- cuBLASLt keeps at most 256 plans per device.
+- **A cuBLAS upgrade costs bit parity:** with 13.10 in place of 13.1, `test_dense`, `test_policy_parity` and
+  `test_trainer`'s native-against-emulation case fail. cuBLAS documents no bitwise reproducibility across versions.
+
+### 7.3 cuBLAS with FP8 and NVFP4
+
+- cuBLAS 13.1 (the toolchain's) on sm_120: per-tensor FP8 in the TN and NN layouts only, block-scaled in TN only; its
+  fused epilogues are slow (5.5 ms) or refused. All layouts from 13.6 on; a newer cuBLAS runs on the 580 driver.
+- Missing in every version tried, for this recipe: an amax with bf16 output (`AMAX_D` is refused), an FP8 bias
+  gradient (`BGRADB` is refused), PyTorch's ReLU mask at exact zeros. FP8 outputs are rounded once, where the
+  emulation rounds through bf16. Its NT weight gradient sums rows in another order.
+- NVFP4: accepted on sm_120 without the fused epilogue (`CUDA_R_4F_E2M1` with
+  `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`).
+
+### 7.4 Other
+
+- **`std::atomic::wait` and `notify_one` of GCC 16.2 lose wakeups** (a reproducer hung in 2 of 3 runs). This code uses
+  raw futexes: `src/env/futex_sequence.hpp`.
+- Mutation-test a backward kernel. LayerNorm's formula left in the RMSNorm backward kernel passed the production-size
+  PyTorch golden and failed the kernel tests only narrowly; test problems whose gradient at the norm has a large row
+  mean (`gradient_with_mean` in `tests/gpu/test_slot_encoder.cpp`) fail it by 32 to 58 %.
+- Comparing optimizer steps over several steps with our own gradients is meaningless: Adam moves every parameter by
+  about the learning rate whatever the gradient's size. The optimizer test feeds PyTorch's gradients.
+- PyYAML (YAML 1.1) reads `1e-08` as text, `off` as a boolean and `0x1F` or `2026-11-21` as numbers or dates. The
+  config writer quotes and writes mantissa points accordingly; option values are named `disabled`, never `off` or
+  `none`.
+- Matching Python in the ports: CPython's `math.hypot` and `math.dist` are not libm's (`py::hypot`, `py::dist` in
+  `src/cosim/cosim_numeric.hpp`); numpy's `np.sum(list)` is `0.0 + pairwise(all)`; pandas' parser must run with
+  `float_precision="round_trip"`. The evaluation's mean action must be one bf16 tensor-core instruction, as cuBLAS
+  computes it.
+- A new config key changes the golden configs: `SPC_WRITE_GOLDEN_CONFIGS=1` rewrites
+  `tests/golden/config/*/config_full.yaml`, and `tools/make_wandb_golden.py` the wandb config goldens.
+
+## 8. Evaluation
+
+### 8.1 What runs
+
+| Evaluation | Job (`eval/scripts/kesai/`) | What runs the policy | Duration on an 8-GPU node |
+|---|---|---|---|
+| Self-play | `2_eval_selfplay.sh` | `spc_eval`, one MPI rank per GPU | 40 to 49 min (the reference's Python job: 1 h 40 min to 2 h 13 min) |
+| nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | 16 to 18 min; about 1.1 GB per worker with its server |
+| CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 25 min |
+| AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
+
+Each job writes into `<run directory>/eval/` and reports its headline number to the run's wandb page as
+`final_eval/...`. `eval/README.md` has the jobs' settings, the environments they use outside the project folder (conda
+environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes inside.
+
+### 8.2 How the ports were validated
+
+- **Self-play (`spc_eval`):** the simulator's evaluation loop is bit-identical with the reference's on scripted
+  actions, the reports are byte-identical, the action selection is bit-identical with PyTorch. The reference's own
+  evaluation runs under `torch.compile`, which is much further from eager PyTorch than this code is (2,874 of 15,360
+  rows get other actions), so no implementation reproduces the Python evaluation bit for bit and the check is
+  statistical: on two full runs every metric's paired z is within +-2.33 over 32 comparisons. To watch: the collision
+  rate was lower in C++ in both (z about -2.0; not a test planned in advance).
+- **CARLA server:** with the reference's policy outputs injected the C++ shadow ego is the reference's bit for bit;
+  with its own network on the CPU it agrees within 1e-4. Four full longest6 runs paired by route run show no
+  difference in driving score (-1.46 over 432 route runs, p 0.23). CARLA parts a run within seconds for any 1e-8
+  difference in the controls: compare servers and models statistically, never route by route.
+- **nuPlan planner:** bit for bit the reference's planner with the reference's policy outputs; Val14 on run 1's model
+  gives reactive 0.912185 = 0.912185 and non-reactive 0.866985 against 0.867095 (one scenario's comfort bound).
+- **AlpaSim driver:** bit for bit the reference's teacher on the CPU; the full evaluation of the reference's run 86
+  model gives the same official score (0.7901), the same discrete metrics in every scene.
+- **Replay pages** (`spc_cosim_pages`, `spc_eval`): byte-identical to the reference's renderers on real runs.
+- The pipeline as a whole reproduced the user's own evaluations of run 0085's checkpoint: nuPlan byte for byte,
+  self-play in every column of every row, longest6 within 0.7 and 0.15 DS.
+
+### 8.3 How to read the numbers
+
+- **Self-play infractions:** a count of N carries a sampling error of about the square root of N even for one fixed
+  policy. A change in the last bits of the logits leaves the rates alone and replaces nearly all failing episodes. Two
+  implementations of one policy gave 45 and 33, and 71 and 58; two seeds of one recipe 57 and 120. The reference's run
+  81 seeds had 44, 18 and 55.
+- **longest6:** one evaluation resolves about 5.5 DS (paired per route); the spread over the three traffic seeds was
+  0.7 to 2.8, once 5.4. v2 repeats exactly for one agent and server, v1 does not.
+- **nuPlan:** deterministic for a model; the reference's ten runs span 0.013 in the reactive score.
+- **Training return:** run 0085's seeds span 5.867 to 5.931. A 1 % criterion equals that spread.
+- **Lane-centre rate in self-play:** seeds of one recipe differ by about 0.010. It rose from 0.809 to 0.830 over a
+  run's last quarter and moves by up to 0.05 within 500 epochs of continued training: never set an unfinished
+  checkpoint against finished runs.
+- **The benchmark is not the training distribution:** time step 0.0667 s (training 0.3 s), the probability-weighted
+  mean action, nominal reward coefficients at the upper end of their training range, all 70 lane, 50 boundary and 40
+  partner slots filled, 9,000 steps. The comfort score falls from 0.99 at 0.3 s to 0.54 to 0.61 at the benchmark's
+  step.
+- Evaluations compare scenario by scenario only with the same shard layout. This repository runs 8 shards of 10,000.
+- `eval/` must stay without an `__init__.py`: AlpaSim's aggregation runs as `python -m eval.aggregation.main` with our
+  `eval/` first on `sys.path`, and AlpaSim's own `eval` is a regular package.
+- A preempted or requeued training leaves a `final_model.safetensors` of the interrupted epoch: evaluate only after
+  the job has completed (the evaluation jobs depend on it with `afterok`).
+
+## 9. Cluster
+
+### 9.1 Layout and limits
+
+- Login node `kesai-00`; project folder `/cephfs/home/bjaeger/self_play_cpp`: a git clone of this repository (the user
+  sets it up and updates it; section 12) with `toolchain/`, `.wandb_key` and `experiments/`. Nodes `rtx-00` to
+  `rtx-07`: `rtx-01` and `rtx-06` have 7 GPUs and are for development, the others have 8.
+- Partitions: `dev` allows this account 32 GPUs and 1,920 CPUs, shared with the user's own jobs; four 8-GPU jobs of
+  480 CPUs fill it, and one more job of any size then waits (`QOSMaxCpuPerUserLimit`). `low` has no such limit and is
+  preempted and requeued by any `dev` job.
+- A tree that is not committed goes to the cluster as a copy under `experiments/scratch/trees/<name>` with a link to
+  the project folder's `toolchain`, and is deleted after its jobs. Unpack with `tar xzmf`: plain `tar xzf` restores
+  the dev PC's modification times, and a file that then looks older than its object file is silently not rebuilt.
+- Every job that builds does so under `build/.build_release.lock` (`tools/with_build_lock.sh`), because all jobs build
+  in one `build/release`.
+
+### 9.2 What the user has approved
+
+`CLAUDE.md` has the rules. A hook blocks every command that writes to a remote machine unless it begins with
+`APPROVED_NETWORK_WRITE=1`, and the prefix must be the very first thing in the command. It stands for the user's
+approval of exactly this:
+- writing inside the project folder, submitting Slurm jobs on `rtx-01` and `rtx-06` (at most 7 GPUs in total), and
+  cancelling jobs this project submitted (2026-11-20);
+- a full 8-GPU training in `dev` once the user has approved that run, and the evaluations of a finished one. Every
+  approval so far named one run and is used up; a full run to confirm an optimization needs the user's word again;
+- requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
+  `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
+
+Once, for one benchmark (2026-11-24): a CPU-only job on another node with free CPUs.
+
+### 9.3 Recipes and pitfalls
+
+- **`srun --mpi=pmix` always:** the cluster has no default MPI plugin, and a plain `srun` starts every task as its own
+  one-rank world. Open MPI's start-up can hang; `spc_train` exits with code 75 when `MPI_Init` does not return in
+  time, and the job script retries. If `MPI_Init` ever fails again with the PMIx `gds_shmem2` error or a two-node job
+  hangs, these worked around it: `PMIX_MCA_gds=hash`, `OMPI_MCA_pml=ob1`, `OMPI_MCA_btl=self,sm,tcp`,
+  `OMPI_MCA_btl_tcp_if_include=192.168.20.0/24`.
+- **CephFS shows a compute node new files late.** A job submitted in the command that created its checkout read an
+  empty `CMakePresets.json`. Create the tree in one command and submit in a later one (`test -s CMakePresets.json`).
+- **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
+  requeued job resumes with fresh simulator states. A check job therefore gets `--no-requeue` and one training per
+  job, and the epoch count is read before any conclusion. `low` jobs lived 1 to 9 minutes on a busy night.
+- **A small job gets whatever CPUs are free.** Read every rank's "bound to N CPUs" and worker-plan lines before
+  trusting a timing; name an idle node with `-w` when the layout matters (`sinfo -N -n rtx-01,rtx-06 -o "%N %C %t"`).
+- **A pending small job may be waiting for memory,** not GPUs: another user's CPU-only array held 896 GB of a node's 1
+  TB. `sbatch --test-only` gives a start estimate without submitting; a request of 4 CPUs and 8 to 12 GB started the
+  same hour. Binaries built on the dev PC run on the cluster unchanged (same Ubuntu and glibc).
+- CPUs on the 7-GPU nodes: ask for 68 per rank so that the ranks on NUMA node 0 get about 60.
+- `#SBATCH --exclusive` in an evaluation script cannot be taken back by any option; for a try-out on part of a node
+  use `sbatch <options> --wrap="bash scripts/kesai/<script>"`. The wrapped line runs under dash: no `source`.
+- Two CARLA jobs on one node need different `PORT_BASE` values.
+- Chain jobs with `--dependency`; never let two chained 4-GPU jobs become eligible at once (the 7-GPU limit).
+  `scontrol update JobId=<id> Dependency=... ReqNodeList=...` changes a pending job.
+- A clean end under `scancel` needs `trap ':' TERM INT` in the batch script, a step shell that hands SIGTERM to its
+  children and waits, and children that act within 30 s.
+- **Profiling tools must not write outside the project folder:** call `perf record` as
+  `perf --buildid-dir "$PWD/experiments/scratch/perf_buildid" record -N ...` and run `ncu --import` with `HOME` set
+  inside the project folder.
+- A queued job holds a copy of its batch script but reads the files it sources when it starts. Slurm's start estimates
+  come from time limits and were far too late several times.
+- `sacct -j <job> -o SubmitLine%2000` recovers a job's command. A waiter for a job must stop on `squeue`'s state
+  alone, never on a log line.
+- Ranks other than 0 reach the log only when the job ends.
+- wandb: the key in `.wandb_key` can write to `bern_jaeger-ke-sai` only, the login in `~/.netrc` to `emerge_` only, so
+  a wrong team cannot receive runs. The server limits posts per run (HTTP 429 at 15 posts in two seconds); never read
+  a run back with `scan_history` (it takes 32-bit steps). Protocol facts: `src/wandb/README.md`.
+
+### 9.4 Where the finished runs are
+
+Under `experiments/` in the project folder: the eight finished run directories of section 1.1 (and
+`cpp_k_scaled_0085_2000`, cancelled at epoch 995), each with `slurm_logs/`, its evaluations in `eval/` and, except run
+1, the tree it was trained from in `checkout/`. Also `reference_runs/` (`k_scaled_0085_1000`, `k_scaled_0086_1000`
+with the AlpaSim result), `port_validation_run1/` (the validation results of the nuPlan port and the CARLA agent
+merge), `wandb_ref/` (the reference's three seeds as uploaded) and `exp_misc/` (the scripts of the trainer comparison
+among it). The reference's own runs and evaluations are in `/cephfs/home/bjaeger/PufferDrive/experiments/` and are
+only read.
+
+## 10. Toolchain
+
+| Sources | Compiler | Flags |
+|---|---|---|
+| `.cu` | nvcc 13.0.2 with `-ccbin g++-15` (the system's) | `-std=c++20`, `sm_120a`, `-Werror=all-warnings` |
+| `.cpp` | g++ 16.2 (toolchain) | `-std=c++26 -freflection -Wall -Wextra -Wpedantic -Werror -ffp-contract=off -march=x86-64-v4` |
+| the simulator unit `sim.c` | gcc 16.2 (toolchain) | `-O3 -fwrapv -ffp-contract=off` and `-march=x86-64-v4 -mtune=znver5` (`SPC_SIM_ARCH_FLAGS`) |
+
+- **Why these versions:** CUDA 13.0.x is the newest toolkit line that driver branch 580 (long-term support, on the
+  cluster) fully supports. nvcc 13.0 accepts GCC up to 15 and C++ up to C++20. GCC 16.2 has the C++26 reflection the
+  config module uses (marked experimental). Everything links with g++ 16 and `-static-libstdc++ -static-libgcc`.
+- The simulator must be compiled as exactly one translation unit and with `-ffp-contract=off`: bit-identical
+  trajectories depend on it.
+- **Mixing the compilers at link time:** a g++ 16 link that contains a C target or CUDA runtime libraries gets GCC
+  15's library directory from CMake and then picks GCC 15's `libstdc++.a`. The top-level `CMakeLists.txt` clears the
+  implicit link directories and sets `CMAKE_CUDA_RUNTIME_LIBRARY None`; targets name the CUDA libraries they need, and
+  MPI and NCCL are linked by full path.
+- **CUDA 13.0 on glibc 2.42 and newer:** `crt/math_functions.h` declares `rsqrt` without an exception specifier and
+  nvcc fails. `tools/patches/cuda-13.0.2/` adds the guard NVIDIA ships from 13.2 on; the setup script applies it.
+- **The CUDA runfile on Ubuntu 26.04:** its installer needs `libxml2.so.2`, which is gone, so the script only unpacks
+  the payload and overlays the components. NVIDIA's apt repository for 26.04 carries only CUDA 13.3 to 13.5.
+- `/tmp` on the dev PC is a 29.6 GB tmpfs, that is RAM: never unpack or build large things there. `/usr/local/cuda`
+  there points at Ubuntu's CUDA 13.1 compiler: never rely on that symlink.
+- CMake: `CMAKE_CXX_SCAN_FOR_MODULES OFF`; `cmake --build` never re-reads the presets, so the job scripts call
+  `tools/configure_release.sh`, which configures afresh when `CMakePresets.json` is newer than the cache. A private
+  build tree that skips modules: `cmake --preset release -B build/<name> -DSPC_SKIP_MODULES="..."`.
+- The reflection idiom that works on g++ 16.2 is in `src/config/reflect.hpp`. The fallback, should reflection
+  misbehave, is an X-macro field table behind the same interface.
+- **A newer CUDA brings no training speed that was substantiated.** CUDA 13.3 to 13.5 need driver branch 590 or newer
+  for full support; nvcc then accepts C++23 and GCC 16. Before anyone asks the user to update the cluster: build the
+  trainer against both toolkits on the dev PC (driver 595) and compare.
+
+## 11. Decisions of the user on record
+
+`CLAUDE.md` holds the standing rules. These decisions shaped the code and are not to be re-argued without cause:
+
+- **No LibTorch** (2026-11-20). The expensive layers have hand-written kernels anyway; LibTorch has no
+  `torch.compile`; its builds for CUDA 13.0 ended and use GCC 13. The price is hand-written backward code, hence the
+  gradient tests.
+- **"Same model" means equal within seed noise;** bit-identical runs against Python are not required.
+- **Strict PPO order.** No collection during the update: "training phase should stay separate to not introduce policy
+  lag" (2026-11-20), "I do not want this for now, this introduces policy lag" (2026-11-24).
+- **The PRO 6000 is the target:** "5090 is not so important to be fast" (2026-11-23).
+- **Determinism is kept** in the FP8 kernels (it costs under 1 %). Bitwise reproducibility against the reference may
+  be given up "if the speedup is significant ... if the erros are small"; own kernels are preferred when they match
+  cuBLAS (2026-11-24).
+- **MFU counts FP8 products against the FP8 peak** (2026-11-23).
+- **FP8 criterion:** "if it stays within variance also fine. We just don't want a significant drop like 10% lower
+  return" (2026-11-23).
+- **Second design:** worth building only above 1 % SPS, ablated with a full run (2026-11-21).
+- **Kernel redesigns** are kept "as a seperate file to compare" (2026-11-23).
+- **The simulator** may be changed for speed while every value stays the reference's; it is built with GCC 16 and may
+  use C++ features (2026-11-24). Dedicated maps: "Since it helped turn it on by default".
+- **New defaults** (2026-11-25): executors and sticky FP8 scales. `runtime.deterministic` exists for seed determinism
+  at a price in speed.
+- **The optimization session is closed** (2026-11-25): "this isn't worth it. Lets wrap up this optimization session.
+  We had quite good results training is now running at 40M SPS whereas previously it was at 10.5M SPS."
+- **Evaluation:** as much of the co-simulation code as possible in C++, "its ok if the speedup is not great"; the HTML
+  replay pages stay; results go to wandb (2026-11-23 and 2026-11-24).
+- **The repository is standalone** (2026-11-25): "Now that we have finished the port I think we don't need reference
+  files or checks comparing to the original anymore."
+- **Reports of runs:** "Run. SPS (whole run), MFU (whole run), final return", with the row names of section 1.1.
+
+## 12. Open at the time of writing (2026-11-25, 19:45)
+
+Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
+item here when it is settled.
+
+- **Job 10770** (the new defaults, seed 3000) finished training on 2026-11-25 at 19:46 (section 1.1). Its evaluation
+  jobs 10771 to 10775 started behind it. Its data is still in `run10/` of the project folder, the layout before
+  `experiments/`: when its evaluations have ended, move it to `experiments/<run name>` with `slurm_logs/` and
+  `checkout/`, delete `run10/`, and fill in section 1.2.
+- **A full run with minibatches of 1,048,576 rows and learning rate 0.001** (job 11043,
+  `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000`): job 10770's settings and seed with
+  `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001`, so 8.39 M rows per
+  optimizer step. For scale: the reference's multi-node script runs 12.6 M rows per step at 0.0015. Its evaluation
+  jobs 11047 to 11051 are the first from a tree after the maps moved into the repository and on a run directory of the
+  new layout. It trains from the tree `experiments/scratch/trees/run_mb1m` (commit 277ff0e), which has to stay until
+  its evaluations have ended.
+- **Minibatch size per GPU** (user: "Could you check by how much we can increase the mini-batch size per GPU now on
+  the Pro 6000 GPU?"): jobs 11035 to 11041 and 11046; the results were not written yet. Known: one chunk of 1,048,576
+  rows gives the gradient of small chunks, and a fix of the chunk sizing was being verified.
+- **A full run with the CaRL hyperparameters** (job 11061 on `rtx-05`,
+  `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000`, running since 2026-11-25 19:36 on the user's word;
+  values from arXiv 2504.17838, table 9, and from the code at github.com/autonomousvision/CaRL for what the table
+  leaves out): job 10770's settings and seed with
+  `train.learning_rate=0.00025 train.gamma=0.99 train.clip_coef=0.1 train.vf_clip_coef=0.1 train.bptt_horizon=64`
+  `train.adv_filter_fixed_minibatch_count=4 train.minibatch_size=524288 train.max_minibatch_size=524288`
+  `train.adam_eps=1e-5 train.adam_weight_decay=0 train.separate_grad_clip=false`.
+  - CaRL trains four minibatches per pass. Here the fixed-count filter keeps the four minibatches of valid
+    transitions with the largest advantages, 2,097,152 of a rank's 8,388,608 per epoch: 25 % of a rollout, close to
+    what the threshold filter keeps in job 10770 (27.9 % on average), so that the two runs take about as long (the
+    user's condition). That is 12 optimizer steps per epoch over 4.19 M rows each, 14,901 epochs, about 179 k steps
+    (job 10770: about 255 k). The user's choices: horizon 64 with half the minibatch instead of 128 with 1,048,576
+    rows ("too little optimizer steps"), the cosine schedule (CaRL: linear), the env count as it is.
+  - Checked with 2 ranks on `rtx-06` (job 11053, 120 epochs): four minibatches in every epoch, update 0.883 s and
+    rollout 0.601 s per epoch, 38.5 GiB per GPU, so about 43 M SPS and 6.5 h are expected of 8 ranks. In those 2 B
+    samples the explained variance peaked at 0.82 and then lay at 0.55 to 0.71 (job 10770: 0.92 after 3 B): the value
+    clip and the discount are the changes that touch the critic, so watch it in the run.
+  - Its first 56 epochs (3.8 B samples): four minibatches in every epoch, 42.5 M SPS (update 0.896 s, rollout 0.680 s
+    per epoch), so it should end at about 02:10 on 2026-11-26; explained variance 0.79 to 0.83 from epoch 20 on.
+  - Its evaluation jobs 11063 to 11067 wait behind it (`afterok:11061`). It trains from the tree
+    `experiments/scratch/trees/carl` (commit 277ff0e), which has to stay until those have ended and is deleted then.
+    When they have ended, fill in sections 1.1 and 1.2. The Slurm logs of the 2-rank checks are
+    `experiments/logs/carl_check_pre_*.log` in the project folder.
+  - With a fixed minibatch count the rollout must hold that many minibatches of valid transitions (14 to 36 % of a
+    rollout are masked), and the validation does not check it.
+- **A hyperparameter sweep over sample budgets** (rungs of 1 B to 1 T samples, the training return as the target) was
+  reviewed and the user declined the proposal: "too much compute for too little potential gain". Section 1.4 holds
+  what the review measured.
+- **The cluster's project folder is not a git clone yet.** The user sets it up (`git init`, `git remote add`,
+  `git fetch`, `git checkout -f main` in the folder; the ignored parts are in place). Until then uncommitted and
+  committed trees alike run from `experiments/scratch/trees/<name>`. A real requeue by Slurm and two jobs building at
+  the same time are untested in the new layout.
+- **`tests/golden_large/`** (514 MB on the dev PC and in the cluster's project folder) is read by nothing any more
+  (section 2.2); deleting the folders is the user's call. The change that removed its test cases was not committed
+  when this was written.
+- **`toolchain/python`** does not exist yet on either machine (`tools/setup_toolchain.sh python`; on the cluster
+  `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`), so CTest skips `eval_python_tests`.
+- The trainer does not check the length of a wandb tag (section 2.4).
+- A stray folder `~/alpasim/outputs/2026-11-25` on the cluster, written by an AlpaSim try-out before its fix, is the
+  user's to delete.
+
+## 13. History
+
+The port was developed between 2026-11-20 and 2026-11-25 with a development log, `PLAN.md` (1 MB: the plan, about 280
+dated entries with every measurement, the working rules and the open questions). This file is its distillate. The log
+was deleted on 2026-11-25 and is in git history:
+
+```
+git log --oneline -- PLAN.md      # its commits; 00d4832 is the last one that holds it
+git show 00d4832:PLAN.md
+```
+
+Its last six entries, of the evening of 2026-11-25 (the minibatch-size check, the runs of jobs 11043 and 11061, the
+chunk-sizing fix, the removal of the production-size parity cases), were written after that commit and are not in
+it. What they found is in sections 2.2, 2.4, 6.8 and 12.
+
+Comments in the code and the module READMEs cite the log by date ("PLAN.md, 2026-11-24 22:00") or by section ("PLAN.md
+section 6"). Those citations point into that file: search it for the date. Its sections were: 1 goal, 2 decisions, 3
+reference material, 4 what the reference does, 5 baseline, 6 toolchain (the "boundary rule"), 7 design, 8
+verification, 9 milestones, 10 progress log, 11 working rules, 12 open questions, 13 links. New findings go into this
+file or the module's `README.md`: what was measured and decided, not a diary.
+
+Links that were useful:
+- CUDA 13.0 release notes: https://docs.nvidia.com/cuda/archive/13.0.2/cuda-toolkit-release-notes/index.html
+- CUDA installation guide (host compilers, C++ dialects):
+  https://docs.nvidia.com/cuda/archive/13.0.3/cuda-installation-guide-linux/index.html
+- CUDA minor version compatibility: https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html
+- Driver branches and CUDA versions:
+  https://docs.nvidia.com/datacenter/tesla/drivers/latest/supported-drivers-and-cuda-toolkit-versions.html
+- The `rsqrt` conflict:
+  https://forums.developer.nvidia.com/t/fedora-43-and-nvcc-cuda13-1-error-exception-specification-is-incompatible-rsqrt-rsqrtf/354510
+- GCC 16 changes: https://gcc.gnu.org/gcc-16/changes.html
+- NVIDIA's NVFP4 training recipe: arXiv 2509.25149

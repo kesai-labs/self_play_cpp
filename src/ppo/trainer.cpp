@@ -207,6 +207,12 @@ int choose_workers_per_batch(const TrainerConfig &config, bool pin_workers) {
 // minibatch: one chunk runs 9 % faster than six, because per-call costs such as the per-block partial sums and
 // partly filled waves of blocks are paid once), so a minibatch is split only when it does not fit into the free
 // device memory, and then into the fewest equal chunks that fit.
+// The free memory is read after everything else of the trainer is allocated and after policy_prime_training, so
+// what is still to come is the update's workspace and what the reserve below is for. Measured on an RTX PRO 6000
+// (94.97 GiB) with the production network and native FP8 (2026-11-25, PLAN.md, entry of 18:46): 50.7 kB per row; a
+// rank holds 52.5 GiB with chunks of 393,216 rows and 83.5 GiB with 1,048,576, of which 7.0 GiB are not in its
+// allocation table (the collectors' buffers 2.1, the driver's memory for the FP8 weight gradient 4.0, CUDA's context
+// and libraries 0.9); 1,179,648 rows in one chunk run (89.7 GiB).
 int choose_chunk_rows(const Trainer &trainer) {
     const RuntimeConfig &runtime = trainer.config->runtime;
     const int64_t minibatch = trainer.sizes.minibatch_size;
@@ -215,7 +221,8 @@ int choose_chunk_rows(const Trainer &trainer) {
     SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
     const int64_t transitions = trainer.sizes.batch_size;
     // kept free: cuBLAS workspaces, Thrust's sort buffers (about 24 bytes per transition), the fixed-size parts of
-    // the update workspace (weight gradient scratch, encoder partial sums), and the selection buffers
+    // the update workspace (weight gradient scratch, encoder partial sums), the selection buffers, and what the
+    // first rollout and the first update still make CUDA take (kernel code, the collectors' plans: 0.4 GiB measured)
     const int64_t reserve = (int64_t) 3 << 30;
     const int64_t fixed = transitions * (24 + 20);
     const int64_t budget = (int64_t) free_bytes - reserve - fixed;
@@ -690,6 +697,8 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     }
     trainer.usable_cpu_count = (int) current_thread_affinity().size();
     epoch_selection_create(trainer.device, trainer.selection, trainer.sizes.batch_size);
+    // the driver's own memory for training's kernels is taken here, before the chunks are sized from what is free
+    policy_prime_training(trainer.device, trainer.policy);
     int chunk_rows = choose_chunk_rows(trainer);
     update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size);
     // NVFP4 trunk: every rank rounds its gradients with offsets of its own (TrainWorkspace::nvfp4_stream)
@@ -739,6 +748,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                      trainer.sizes.batch_size, trainer.sizes.workers_per_batch, trainer.sizes.minibatch_size,
                      trainer.sizes.accumulate_minibatches, chunk_rows);
         gpu::device_print_allocations(trainer.device);
+        size_t free_bytes = 0, total_bytes = 0;
+        SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+        std::println("GPU {}: {:.3f} GiB in use and {:.3f} GiB free after start-up; in use beyond the table are the "
+                     "collectors' buffers and what CUDA, its libraries and the driver hold themselves",
+                     trainer.device.index, (double) (total_bytes - free_bytes) / (1 << 30),
+                     (double) free_bytes / (1 << 30));
     }
     if (config.runtime.measure_tensor_core_peak) {
         trainer.peaks.bf16 = gpu::measure_tensor_core_peak_flops_per_second(trainer.device, gpu::TensorCorePrecision::bf16);

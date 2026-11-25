@@ -1,4 +1,7 @@
-// The policy's forward and backward passes against PyTorch (golden files from tools/export_policy_goldens.py).
+// The policy's forward and backward passes against PyTorch, on the small networks of tests/golden/policy/ (fixed files,
+// written by PyTorch through tools/export_policy_goldens.py, removed 2026-11-25). The same checks at the production
+// sizes read 420 MB of files outside git (tests/golden_large/) and went the same day; the production shapes of the
+// products are tested against host references in tests/gpu, the production layout in test_policy_init.
 //
 // Measured on 2026-11-20 (RTX 5090, CUDA 13.0.2, reference torch 2.12.0+cu130), released checkpoint, 512 rows:
 //   forward    logits and values bit-identical to PyTorch for every row
@@ -377,7 +380,6 @@ TEST_CASE(a_relu_trunk_matches_the_reference_with_its_relu_backbone) {
 
 TEST_CASE(the_fused_encoders_are_as_close_to_pytorch_modules_as_the_reference_kernels_are) {
     check_design_against_module_encoders(golden::SMALL_DENSE_PATH);
-    check_design_against_module_encoders(golden::FULL_DENSE_PATH);
 }
 
 TEST_CASE(rms_norm_encoders_match_torch_rms_norm) { check_design_against_module_encoders(golden::SMALL_RMS_PATH); }
@@ -386,17 +388,6 @@ TEST_CASE(the_second_design_matches_pytorch_small_network) {
     check_design_against_module_encoders(golden::SMALL_DESIGN2_PATH);
 }
 
-TEST_CASE(the_second_design_matches_pytorch_at_the_production_sizes) {
-    golden::GoldenFile golden_file = golden::open(golden::FULL_DESIGN2_PATH);
-    PolicyShape shape = golden::policy_shape(golden_file);
-    CHECK(shape.design.trunk_activation == TrunkActivation::relu);
-    CHECK(shape.design.encoder_norm == EncoderNorm::rms_norm);
-    ParamLayout layout = param_layout(shape);
-    CHECK_EQ(layout.tensors.size(), (size_t) 80);         // 92 without the 12 norm biases
-    CHECK_EQ(layout.total_count, (int64_t) 7616013 - 2 * 1152);
-    CHECK_EQ(policy_matmul_flops_per_transition(shape).forward, 37656064.0);  // the products are the same
-    check_design_against_module_encoders(golden::FULL_DESIGN2_PATH);
-}
 
 // ---- bf16 heads (policy.fp32_heads: false) on top of the second design
 
@@ -594,13 +585,8 @@ TEST_CASE(bf16_heads_match_pytorch_small_network) {
     check_bf16_heads_against_pytorch(golden::SMALL_DESIGN2_BF16_HEADS_PATH);
 }
 
-TEST_CASE(bf16_heads_match_pytorch_at_the_production_sizes) {
-    check_bf16_heads_against_pytorch(golden::FULL_DESIGN2_BF16_HEADS_PATH);
-}
-
 TEST_CASE(bf16_heads_differ_from_float32_heads_by_their_rounding_only) {
     check_bf16_heads_against_float32_heads(golden::SMALL_DESIGN2_PATH, 2e-2, 0.999);
-    check_bf16_heads_against_float32_heads(golden::FULL_DESIGN2_PATH, 2e-2, 0.999);
 }
 
 // ---- shared network (PolicyDesign::shared_network)
@@ -894,10 +880,6 @@ TEST_CASE(a_shared_network_matches_pytorch_small_network) {
     check_shared_network_against_module_encoders(golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH);
 }
 
-TEST_CASE(a_shared_network_matches_pytorch_at_the_production_sizes) {
-    check_shared_network_against_module_encoders(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
-}
-
 TEST_CASE(a_shared_network_computes_what_two_networks_with_one_backbone_compute) {
     check_shared_network_against_two_networks(golden::SMALL_RELU_BF16_HEADS_PATH, 2e-2, 0.9999);
 }
@@ -910,24 +892,5 @@ TEST_CASE(a_shared_network_with_rms_norm_encoders) {
     check_shared_network_against_two_networks(golden::SMALL_DESIGN2_BF16_HEADS_PATH, 2e-2, 0.9999);
 }
 
-TEST_CASE(parameter_layout_matches_the_state_dict_of_the_released_checkpoint) {
-    golden::GoldenFile golden_file = golden::open(golden::FULL_PATH);
-    PolicyShape shape = golden::policy_shape(golden_file);
-    ParamLayout layout = param_layout(shape);
-    CHECK_EQ(shape.concat_width, 1152);
-    CHECK_EQ(layout.tensors.size(), (size_t) 92);
-    CHECK_EQ(layout.total_count, (int64_t) 7616013);
-    CHECK(policy_params_from_file(layout, golden_file.file, "param/").has_value());
-    // every parameter tensor of the file is one of ours
-    size_t file_param_count = 0;
-    for (const TensorEntry &entry : golden_file.file.tensors) file_param_count += entry.name.starts_with("param/");
-    CHECK_EQ(file_param_count, layout.tensors.size());
-
-    PolicyFlops flops = policy_matmul_flops_per_transition(shape);
-    CHECK_EQ(flops.forward, 37656064.0);
-}
-
 TEST_CASE(forward_matches_pytorch_small_network) { check_forward(golden::SMALL_PATH); }
-TEST_CASE(forward_matches_pytorch_released_checkpoint) { check_forward(golden::FULL_PATH); }
 TEST_CASE(backward_matches_pytorch_small_network) { check_backward(golden::SMALL_PATH, false); }
-TEST_CASE(backward_matches_pytorch_released_checkpoint) { check_backward(golden::FULL_PATH, true); }

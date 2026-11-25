@@ -1,6 +1,7 @@
 // The FP8 emulation of the policy's passes (policy/policy.hpp, "FP8 emulation") on the parameters, observation rows
-// and loss gradients of the parity tests' golden files: the shared second design with bf16 heads at the small and at
-// the production sizes, and the second design with two networks.
+// and loss gradients of the parity tests' golden files: the shared second design with bf16 heads and the second design
+// with two networks, on the small networks (the production sizes' file went on 2026-11-25; the measured values at
+// those sizes in the notes below are from before).
 //
 // There is no PyTorch counterpart to compare with (the reference has no FP8 path), so the tests pin what the
 // emulation is defined to be:
@@ -469,11 +470,6 @@ TEST_CASE(fp8_emulation_of_the_shared_second_design_small_network) {
                     Bounds{.output_cosine = 0.98, .backbone_gradient_cosine = 0.75, .e5m2_gradient_cosine = 0.75});
 }
 
-TEST_CASE(fp8_emulation_of_the_shared_second_design_at_the_production_sizes) {
-    check_emulation(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH,
-                    Bounds{.output_cosine = 0.97, .backbone_gradient_cosine = 0.85, .e5m2_gradient_cosine = 0.85});
-}
-
 TEST_CASE(fp8_emulation_of_the_second_design_with_two_networks) {
     check_emulation(golden::SMALL_DESIGN2_BF16_HEADS_PATH,
                     Bounds{.output_cosine = 0.98, .backbone_gradient_cosine = 0.75, .e5m2_gradient_cosine = 0.75});
@@ -487,14 +483,9 @@ TEST_CASE(fp8_emulation_of_the_second_design_with_two_networks) {
 // input are the emulation's bit for bit (layer 0's bf16 input stays unrounded; the later inputs exist only as codes,
 // written by the products at a predicted scale and corrected: every workspace here is new, so the predictions start
 // wrong, and tests/gpu/test_fp8_native.cpp checks the right ones); the weight gradients add their float32
-// sums in another order, so nearly all gradients are bit-identical and the rest one bf16 step apart. Shared or not;
-// the production-size file (gitignored) is used when it is there.
+// sums in another order, so nearly all gradients are bit-identical and the rest one bf16 step apart. Shared or not.
 TEST_CASE(native_fp8_gives_the_emulations_passes_bit_for_bit) {
     std::vector<const char *> paths = {golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH, golden::SMALL_DESIGN2_BF16_HEADS_PATH};
-    if (std::FILE *file = std::fopen(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH, "rb")) {
-        std::fclose(file);
-        paths.push_back(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
-    }
     for (const char *path : paths) {
         Fixture fixture;
         open_fixture(fixture, path);
@@ -549,15 +540,11 @@ TEST_CASE(native_fp8_gives_the_emulations_passes_bit_for_bit) {
 
 // Per-block scaling (Fp8Options::block_scaling, gpu_api.h "Per-block scaling"): other numbers than the emulation's,
 // so the check is closeness to bf16, against the per-tensor recipe's: outputs and the least gradient cosine over the
-// backbone's tensors, on the small files and at the production sizes (when that file is there). Also: the pass is
+// backbone's tensors, on the small files. Also: the pass is
 // reproducible, the rollout's pass is the training pass, the encoders store codes with block scales (ego and context
 // bf16 values), and every layer's input codes decode to values within a block step of the bf16 input.
 TEST_CASE(per_block_fp8_scaling_stays_close_to_bf16) {
     std::vector<const char *> paths = {golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH, golden::SMALL_DESIGN2_BF16_HEADS_PATH};
-    if (std::FILE *file = std::fopen(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH, "rb")) {
-        std::fclose(file);
-        paths.push_back(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
-    }
     const auto backbone = [](const std::string &name) { return !name.contains("_head."); };
     for (const char *path : paths) {
         Fixture fixture;
@@ -631,13 +618,9 @@ TEST_CASE(per_block_fp8_scaling_stays_close_to_bf16) {
 // closeness to bf16, next to the per-tensor FP8 recipe's: the outputs and the least gradient cosine over the
 // backbone's tensors. Also: the pass is reproducible (the stochastic rounding of the gradients is a hash of position
 // and pass count), and the rollout's pass computes what the training pass computes (see below). On the files whose
-// widths the NVFP4 products take (multiples of 128): the production sizes when that file is there.
+// widths the NVFP4 products take (multiples of 128).
 TEST_CASE(the_nvfp4_trunk_stays_close_to_bf16) {
     std::vector<const char *> paths = {golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH};
-    if (std::FILE *file = std::fopen(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH, "rb")) {
-        std::fclose(file);
-        paths.push_back(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
-    }
     const auto backbone = [](const std::string &name) { return !name.contains("_head."); };
     const auto trunk = [](const std::string &name) { return name.contains("backbone.") && !name.contains("encoder"); };
     int files_checked = 0;

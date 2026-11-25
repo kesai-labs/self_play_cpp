@@ -18,9 +18,32 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
 - Random draws are Philox functions of (seed, agent row, step) and (seed, element, permutation number), see
   `base/philox.h`. Two runs with the same seed give byte-identical models (`tests/ppo/test_trainer.cpp`).
 - Chunks (`runtime.update_chunk_rows`) split a minibatch for memory only: advantage statistics come from the whole
-  minibatch. The default is one chunk per minibatch when it fits (about 83 kB of GPU memory per row), which is
-  also the fastest. `train.max_minibatch_size` is the reference's gradient accumulation and is implemented as
-  there.
+  minibatch. The default is one chunk per minibatch when it fits, which is also the fastest; otherwise the fewest
+  equal chunks that fit (`choose_chunk_rows` in trainer.cpp: the free device memory after everything else is
+  allocated, less a reserve, divided by `train_workspace_bytes_per_row`). `train.max_minibatch_size` is the
+  reference's gradient accumulation and is implemented as there: a larger minibatch needs both
+  `train.minibatch_size` and `train.max_minibatch_size` raised, or it is accumulated from pieces of the smaller.
+- GPU memory of a rank, measured on an RTX PRO 6000 (94.97 GiB for CUDA) with the production rollout (16,777,216
+  transitions) and network (second design, bf16 heads, shared backbone, native FP8) on 2026-11-25 (PLAN.md, entry
+  of 18:46): the update's workspace takes 50.7 kB per row (67.7 kB in bf16; the reference design 80.3 kB),
+  everything else 33.9 GiB: the rollout's observations 25.75 GiB, the other buffers of the allocation table 1.1,
+  the collectors' buffers 2.1, CUDA's context and libraries 0.9, and 4.03 GiB that the driver takes at the first
+  launch of the native FP8 weight-gradient kernel. The last three are not in the table the trainer prints; the
+  line after it says what is in use in all. `policy_prime_training` makes that launch at start-up, before the
+  chunks are sized, so the first update takes no memory (before it did, and a 1,310,720-row chunk that the sizing
+  had accepted ran out of memory there).
+
+  | minibatch rows per rank | in one chunk | device memory in use |
+  |---|---|---|
+  | 393,216 | yes | 52.5 GiB |
+  | 786,432 | yes | 71.1 GiB |
+  | 1,048,576 | yes | 83.5 GiB |
+  | 1,179,648 | yes | 89.7 GiB |
+  | 1,310,720 and more | no: two or more chunks | |
+
+  One chunk of 1,048,576 or 1,179,648 rows gives the gradient of small chunks (`tests/ppo/test_chunking.cpp`). The
+  update is 2 to 3 % faster per row above 393,216 rows in `spc_bench` (52.3 ms for 393,216 rows, 135.7 ms for
+  1,048,576) and equally fast in a training (MFU of the update 54.9 against 54.7 %).
 - Multi-rank: the hooks are the `comm_*` calls in `ppo_update.cpp`, `ppo_epoch.cpp` and `trainer.cpp`; every rank
   runs the same sequence of calls. The all-reduce of the gradients that are final before an optimizer step's last
   backward pass has ended starts there and runs while the rest of the pass computes

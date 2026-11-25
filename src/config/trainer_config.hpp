@@ -225,7 +225,9 @@ struct ExtensionConfig {
 struct RuntimeConfig {
     // Rows per forward/backward pass inside one minibatch of the PPO update. The gradient of a minibatch is the sum
     // over its chunks, so this only trades GPU memory against speed. auto = the whole minibatch when it fits into
-    // the free GPU memory (about 83 kB per row), else the fewest equal chunks that fit. Chunks differ in rounding
+    // the free GPU memory (51 kB per row for the second design with bf16 heads, a shared backbone and native FP8,
+    // 68 kB for it in bf16, 80 kB for the reference design), else the fewest equal chunks that fit. On an RTX
+    // PRO 6000 with the production rollout that is one chunk up to about 1.2 million rows. Chunks differ in rounding
     // (a bf16 weight gradient is rounded once per chunk), so a run that must be reproducible bit for bit on a GPU
     // where the minibatch does not always fit should set a number here.
     cfg::AutoOr<int> update_chunk_rows = cfg::AutoOr<int>::automatic();
@@ -336,6 +338,7 @@ struct TrainerConfig {
     [[=cfg::nonempty]] std::string run_name = "default_run";
     // Write TensorBoard event files into train.data_dir.
     bool tb = false;
+    // The run's wandb tag: 1 to 64 characters (wandb's limit, checked by config_validate).
     std::optional<std::string> tag;
     PolicyName policy_name = PolicyName::Drive;
     VecConfig vec;

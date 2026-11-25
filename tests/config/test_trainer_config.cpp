@@ -239,6 +239,22 @@ TEST_CASE(deterministic_is_off_by_default_an_own_setting_and_needs_dedicated_map
     CHECK(!older.runtime.deterministic);
 }
 
+TEST_CASE(a_tag_that_wandb_would_refuse_is_refused_at_the_start) {
+    // wandb answers a tag of more than 64 characters with HTTP 400, and the run then trains without its upload
+    TrainerConfig config = small_valid_config();
+    CHECK(config_validate(config).has_value());  // no tag
+    REQUIRE(config_apply_override(config, "tag=" + std::string(64, 't')).has_value());
+    CHECK(config_validate(config).has_value());
+    REQUIRE(config_apply_override(config, "tag=" + std::string(65, 't')).has_value());
+    ConfigResult too_long = config_validate(config);
+    REQUIRE(!too_long.has_value());
+    CHECK(too_long.error().find("tag: wandb takes 1 to 64 characters, this one has 65") != std::string::npos);
+    config.tag = std::string();
+    ConfigResult empty = config_validate(config);
+    REQUIRE(!empty.has_value());
+    CHECK(empty.error().find("tag: wandb takes 1 to 64 characters, this one has 0") != std::string::npos);
+}
+
 TEST_CASE(loading_reports_unknown_keys_and_bad_values_with_the_line) {
     TrainerConfig config;
     CHECK(error_mentions(config_load_yaml_text(config, "train:\n  learning_rat: 1\n", "f.yaml"),

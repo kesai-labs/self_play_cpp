@@ -2,16 +2,16 @@
 
 C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training time.
 
-**Read PLAN.md before doing anything.** It holds the goal, the user's decisions, the toolchain setup, the reference pointers, the milestones and the progress log. Update its progress log (section 10) as you work.
+**Read README.md before doing anything** (sections 1 to 5 always, of sections 6 to 10 the part you work on). It holds the results, how to build, run and evaluate, what development found out about speed, exactness, evaluation and the cluster, the user's decisions and what is open. Keep it current as you work: put what you measure and what is decided into it, or into the module's `README.md`. It is a reference, not a diary.
 
 ## Hard rules
 - No sudo, not even as a probe. Hand the user the exact command if root is needed.
 - No containers. Exception (user, 2026-11-21): the evaluations in `eval/` keep the reference's Python environments and containers.
 - Never modify `/home/jaeger/ordnung/internal/PufferDrive` or `/home/jaeger/ordnung/internal/ppo.cpp`. They are read-only references. That includes side effects: run the reference's `.venv` only with `PYTHONDONTWRITEBYTECODE=1` (Python writes `.pyc` files next to what it imports; with `python -I` or `-E` the variable is ignored, so add `-B`), and run git in that checkout with `GIT_OPTIONAL_LOCKS=0`.
 - On the cluster use only the nodes `rtx-01` and `rtx-06`, always through Slurm, and never more than 7 GPUs in total across all jobs and both nodes (multi-node tests may use both nodes with fewer GPUs each).
-  Exception: a full 8-GPU training run that the user has approved, and the evaluations of a finished one (PLAN.md section 11 lists them). Those go to the `dev` partition and need no particular node (user, 2026-11-22: "you dont have to pick a specific node for doing 8 gpu runs on dev. just the debugging and dev should happen on the 7 gpu nodes as to not block an 8 gpu node"). `dev` allows this account 32 GPUs and 1,920 CPUs, which four 8-GPU jobs of 480 CPUs fill completely: small jobs go to `low`.
+  Exception: a full 8-GPU training run that the user has approved, and the evaluations of a finished one (README.md section 9.2: every approval so far named one run). Those go to the `dev` partition and need no particular node (user, 2026-11-22: "you dont have to pick a specific node for doing 8 gpu runs on dev. just the debugging and dev should happen on the 7 gpu nodes as to not block an 8 gpu node"). `dev` allows this account 32 GPUs and 1,920 CPUs, which four 8-GPU jobs of 480 CPUs fill completely: small jobs go to `low`.
 - On the cluster this project lives in its own new folder. Work only inside it. Never delete data from any existing folder there; treat everything outside the project folder as read-only.
-- The cluster project folder is `/cephfs/home/bjaeger/self_play_cpp`. A user hook blocks every command that writes to a remote machine unless it starts with `APPROVED_NETWORK_WRITE=1`; that prefix means the user approved it, so use it only for what PLAN.md says the user approved.
+- The cluster project folder is `/cephfs/home/bjaeger/self_play_cpp`. A user hook blocks every command that writes to a remote machine unless it starts with `APPROVED_NETWORK_WRITE=1`; that prefix means the user approved it, so use it only for what README.md (section 9.2) says the user approved.
 - Everything a run or a job writes goes into `experiments/` in the repository's root, whose contents git ignores
   (user, 2026-11-25: "We should have a folder called experiments in the root of the repo whose contents are
   gitignored and all the experiments / runs should be in there"): run directories as `experiments/<run_name>`
@@ -49,7 +49,7 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
 
 ## Models
 - Never run sub-agents on Sonnet or Haiku. Use Fable, or Opus 5.5 when the task allows.
-- The user will not buy usage credits: avoid broad research fan-outs and keep PLAN.md section 10 current, so work can resume after a usage-limit stop.
+- The user will not buy usage credits: avoid broad research fan-outs and keep README.md current (section 12 for what is running or open), so work can resume after a usage-limit stop.
 
 ## Git
 - Development happens on `main`.
