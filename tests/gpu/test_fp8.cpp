@@ -401,7 +401,7 @@ EncoderRun run_encoder(gpu::Device &device, const EncoderProblem &problem, int f
                 gpu::device_upload(device, shifts, std::vector<int32_t>{777, prediction});
                 gpu::device_upload(device, pooled_amax, std::vector<uint32_t>(1, 0u));
                 gpu::device_upload(device, codes, std::vector<uint8_t>(pooled_count, 0xAAu));
-                const SpcPooledCodes pooled_codes{codes, width, shifts};
+                const SpcPooledCodes pooled_codes{codes, width, shifts, nullptr, nullptr, nullptr};
                 SPC_CUDA(spc_slot_encoder_forward_with_mask(device.stream, &with_kernel, &input, rows, pooled_first,
                                                             width, normed_first, argmax_first, mask, mask_row_bytes,
                                                             pooled_amax, &pooled_codes));
@@ -409,6 +409,60 @@ EncoderRun run_encoder(gpu::Device &device, const EncoderProblem &problem, int f
                                                     pooled_amax, codes, shifts));
                 CHECK_ARRAY_EQ(gpu::device_download(device, codes, pooled_count), expected_codes);
                 CHECK_EQ(gpu::device_download(device, shifts, 1)[0], right);
+            }
+            // The same with the pooled values' NVFP4 codes beside the FP8 codes, and alone (SpcPooledCodes::nvfp4_codes;
+            // widths of 64 values and more: the quantizer's tiles): after the resolving pass they stand for the values
+            // of spc_nvfp4_quantize_bf16_rows on the pooled values, for a right prediction (the kernel's own codes), one
+            // that is a binade or two too large (kept: other scale bytes, the same values) and wrong ones (the pass's).
+            if (width % 64 == 0) {
+                uint8_t *nvfp4_codes = gpu::device_alloc<uint8_t>(device, pooled_count / 2, "pooled_nvfp4_codes");
+                uint8_t *nvfp4_scales = gpu::device_alloc<uint8_t>(device, pooled_count / 16, "pooled_nvfp4_scales");
+                uint8_t *quantizer_codes = gpu::device_alloc<uint8_t>(device, pooled_count / 2, "quantizer_codes");
+                uint8_t *quantizer_scales = gpu::device_alloc<uint8_t>(device, pooled_count / 16, "quantizer_scales");
+                int32_t *nvfp4_shifts = gpu::device_alloc<int32_t>(device, 3, "pooled_nvfp4_shifts");
+                SPC_CUDA(spc_nvfp4_quantize_bf16_rows(device.stream, pooled_first, rows, width, width, pooled_amax, 0, 0u,
+                                                      quantizer_codes, quantizer_scales, nvfp4_shifts + 2, 0, nullptr, nullptr));
+                const int32_t own = gpu::device_download(device, nvfp4_shifts + 2, 1)[0];
+                // the value every code stands for, as a float: e2m1 times its block's ue4m3 scale times 2^shift
+                const auto values_of = [&](const uint8_t *device_codes, const uint8_t *device_scales, int32_t shift) {
+                    const std::vector<uint8_t> code_bytes = gpu::device_download(device, device_codes, pooled_count / 2);
+                    const std::vector<uint8_t> scale_bytes = gpu::device_download(device, device_scales, pooled_count / 16);
+                    static const float magnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+                    std::vector<float> values(pooled_count);
+                    for (size_t index = 0; index < pooled_count; ++index) {
+                        const uint32_t code = (code_bytes[index / 2] >> (4 * (index & 1))) & 15u;
+                        const uint32_t scale = scale_bytes[index / 16];
+                        const int exponent = (scale >> 3) & 15, mantissa = scale & 7;
+                        const float unit = exponent == 0 ? std::ldexp(mantissa / 8.0f, -6) : std::ldexp(1.0f + mantissa / 8.0f, exponent - 7);
+                        values[index] = std::ldexp(magnitudes[code & 7u] * unit, shift);
+                    }
+                    return values;
+                };
+                const std::vector<float> expected_values = values_of(quantizer_codes, quantizer_scales, own);
+                for (bool with_fp8_codes : {true, false}) {
+                    for (int32_t prediction : {own, own + 1, own + 2, own + 3, own - 4}) {
+                        gpu::device_upload(device, nvfp4_shifts, std::vector<int32_t>{777, prediction});
+                        gpu::device_upload(device, shifts, std::vector<int32_t>{777, right});
+                        gpu::device_upload(device, pooled_amax, std::vector<uint32_t>(1, 0u));
+                        gpu::device_upload(device, nvfp4_codes, std::vector<uint8_t>(pooled_count / 2, 0xAAu));
+                        const SpcPooledCodes pooled_codes{with_fp8_codes ? codes : nullptr, width, shifts, nvfp4_codes, nvfp4_scales,
+                                                          nvfp4_shifts};
+                        SPC_CUDA(spc_slot_encoder_forward_with_mask(device.stream, &with_kernel, &input, rows, pooled_first,
+                                                                    width, normed_first, argmax_first, mask, mask_row_bytes,
+                                                                    pooled_amax, &pooled_codes));
+                        SPC_CUDA(spc_nvfp4_resolve_codes_bf16(device.stream, pooled_first, rows, width, width, pooled_amax,
+                                                              nvfp4_codes, nvfp4_scales, nvfp4_shifts));
+                        const int32_t resolved = gpu::device_download(device, nvfp4_shifts, 1)[0];
+                        const bool kept = prediction >= own && prediction <= own + 2;
+                        CHECK_EQ(resolved, kept ? prediction : own + 1);
+                        CHECK_ARRAY_EQ(values_of(nvfp4_codes, nvfp4_scales, resolved), expected_values);
+                        if (with_fp8_codes) {
+                            SPC_CUDA(spc_fp8_resolve_codes_bf16(device.stream, pooled_first, (int64_t) pooled_count, SPC_FP8_E4M3,
+                                                                pooled_amax, codes, shifts));
+                            CHECK_ARRAY_EQ(gpu::device_download(device, codes, pooled_count), expected_codes);
+                        }
+                    }
+                }
             }
         }
     }

@@ -185,6 +185,9 @@ forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float 
     uint32_t largest = 0u;  // bf16 bits of the largest |pooled| this thread stores (pooled_amax_out)
     // the stored pooled values' e4m3 codes at the predicted scale (SpcPooledCodes)
     const Fp8Scale codes_scale = pooled_codes.codes != nullptr ? fp8_scale(pooled_codes.shift[1]) : Fp8Scale{};
+    // ... and their NVFP4 codes at the predicted tensor shift (SpcPooledCodes::nvfp4_codes)
+    const int nvfp4_shift = pooled_codes.nvfp4_codes != nullptr ? pooled_codes.nvfp4_shift[1] : 0;
+    const Fp8Scale nvfp4_scale = nvfp4_tensor_scale(nvfp4_shift);
     for (int item_number = 0; item_number < group_items; item_number++, item += GROUPS) {
         // the running maximum and its slot of this lane's outputs (rows g, g + 8; columns 64 wn + 8 j + 2 t, + 1)
         float rmax[8][4];
@@ -385,6 +388,12 @@ forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float 
                 if (pooled_codes.codes != nullptr) {
                     *(uint2 *) &pooled_codes.codes[(int64_t) b * pooled_codes.row_stride + col] =
                         make_uint2(code_pairs[0] | (code_pairs[1] << 16), code_pairs[2] | (code_pairs[3] << 16));
+                }
+                if (pooled_codes.nvfp4_codes != nullptr) {
+                    // the quad's four lanes are here together (b is theirs)
+                    nvfp4_store_block_half(pooled_values, lane, b, col, (int) pooled_codes.row_stride, nvfp4_scale,
+                                           nvfp4_shift == SPC_NVFP4_SHIFT_NOT_FINITE, false, 0u, pooled_codes.nvfp4_codes,
+                                           pooled_codes.nvfp4_scales);
                 }
                 if (STORE) {
                     *(uint2 *) &argmax_out[(int64_t) b * D + col] =

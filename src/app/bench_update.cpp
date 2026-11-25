@@ -2,8 +2,10 @@
 //
 //   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8]
 //     fp8: disabled (the default), emulated (extensions.fp8_emulation=all), native (and fp8_kernels=native, with
-//     the trainer's default scales, fp8_scaling=tensor_sticky) or native_tensor (native with fp8_scaling=tensor:
-//     the emulation's numbers); the FP8 modes need a design with the ReLU trunk and bf16 heads
+//     the trainer's default scales, fp8_scaling=tensor_sticky), native_tensor (native with fp8_scaling=tensor:
+//     the emulation's numbers) or nvfp4 (native with fp8_scaling=nvfp4: the trunk's forward products and input
+//     gradients on 4-bit operands; needs the shared design); the FP8 modes need a design with the ReLU trunk and
+//     bf16 heads
 //   spc_bench peak [seconds]       the tensor-core peak measurements repeated back to back (see run_peak)
 //   spc_bench fp8 [rows] [repeats] the trunk's weight gradients: bf16, native FP8, cuBLASLt FP8 (bench_fp8.cpp)
 //
@@ -145,12 +147,13 @@ int main(int argc, char **argv) {
     // what a training runs: native lets the trunk's gradient scales stay, as fp8_scaling=tensor_sticky does.
     const std::string_view fp8_name = argc > 6 ? argv[6] : "disabled";
     TrainerConfig fp8_config;
-    if (fp8_name == "emulated" || fp8_name == "native" || fp8_name == "native_tensor") {
+    if (fp8_name == "emulated" || fp8_name == "native" || fp8_name == "native_tensor" || fp8_name == "nvfp4") {
         fp8_config.extensions.fp8_emulation = Fp8EmulationKind::all;
         if (fp8_name != "emulated") fp8_config.extensions.fp8_kernels = Fp8KernelsKind::native;
         if (fp8_name == "native_tensor") fp8_config.extensions.fp8_scaling = Fp8ScalingKind::tensor;
+        if (fp8_name == "nvfp4") fp8_config.extensions.fp8_scaling = Fp8ScalingKind::nvfp4;
     } else if (fp8_name != "disabled") {
-        std::println(stderr, "unknown FP8 mode '{}': disabled, emulated, native or native_tensor", fp8_name);
+        std::println(stderr, "unknown FP8 mode '{}': disabled, emulated, native, native_tensor or nvfp4", fp8_name);
         return 2;
     }
     const Fp8Options fp8 = trainer_fp8_options(fp8_config);
@@ -170,12 +173,20 @@ int main(int argc, char **argv) {
     const double fp8_peak = flops.forward_fp8 > 0.0
                                 ? gpu::measure_tensor_core_peak_flops_per_second(device, gpu::TensorCorePrecision::fp8)
                                 : 0.0;
-    auto peak_weighted = [&](double all, double fp8_part) {
-        return fp8_peak > 0.0 ? all - fp8_part + fp8_part * peak / fp8_peak : all;
+    // ... and the FP4 products of an NVFP4 trunk against the FP4 peak
+    const double fp4_peak = flops.forward_fp4 > 0.0
+                                ? gpu::measure_tensor_core_peak_flops_per_second(device, gpu::TensorCorePrecision::fp4)
+                                : 0.0;
+    auto peak_weighted = [&](double all, double fp8_part, double fp4_part) {
+        double weighted = all;
+        if (fp8_peak > 0.0) weighted += fp8_part * (peak / fp8_peak - 1.0);
+        if (fp4_peak > 0.0) weighted += fp4_part * (peak / fp4_peak - 1.0);
+        return weighted;
     };
-    std::println("{}: tensor-core peak {:.1f} TFLOP/s (FP8 {:.1f}); {} minibatch rows in chunks of {}, {} inference rows; "
-                 "design {} ({} trunk, {} encoders, {} heads, {}), FP8 {}",
-                 device.name, peak / 1e12, fp8_peak / 1e12, minibatch_rows, chunk_rows, inference_rows, design_name,
+    std::println("{}: tensor-core peak {:.1f} TFLOP/s (FP8 {:.1f}, FP4 {:.1f}); {} minibatch rows in chunks of {}, {} "
+                 "inference rows; design {} ({} trunk, {} encoders, {} heads, {}), FP8 {}",
+                 device.name, peak / 1e12, fp8_peak / 1e12, fp4_peak / 1e12, minibatch_rows, chunk_rows, inference_rows,
+                 design_name,
                  trunk_activation_name(design.trunk_activation), encoder_norm_name(design.encoder_norm),
                  head_precision_name(design.fp32_heads),
                  design.shared_network ? "one shared backbone" : "a backbone each for actor and critic", fp8_name);
@@ -225,7 +236,8 @@ int main(int argc, char **argv) {
     // ---- update
     const double update_flops = (double) minibatch_rows * flops.forward_and_backward;
     const double update_model_flops =
-        (double) minibatch_rows * peak_weighted(flops.forward_and_backward, flops.forward_and_backward_fp8);
+        (double) minibatch_rows *
+        peak_weighted(flops.forward_and_backward, flops.forward_and_backward_fp8, flops.forward_and_backward_fp4);
     double start = now_seconds();
     for (int repeat = 0; repeat < repeats; ++repeat) run_update();
     gpu::device_synchronize(device);
@@ -242,7 +254,8 @@ int main(int argc, char **argv) {
 
     // ---- inference, with the trainer's default head (first layer on the tensor cores) and with the float32 head
     const double inference_flops = (double) inference_rows * flops.forward;
-    const double inference_model_flops = (double) inference_rows * peak_weighted(flops.forward, flops.forward_fp8);
+    const double inference_model_flops =
+        (double) inference_rows * peak_weighted(flops.forward, flops.forward_fp8, flops.forward_fp4);
     const int inference_repeats = repeats * 20;
     std::println("");
     for (bool head_on_tensor_cores : {true, false}) {

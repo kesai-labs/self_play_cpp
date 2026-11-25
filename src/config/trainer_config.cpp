@@ -156,6 +156,18 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
                     && config.extensions.fp8_emulation == Fp8EmulationKind::all),
             "extensions.fp8_scaling: block is implemented for extensions.fp8_kernels=native with "
             "extensions.fp8_emulation=all only");
+    {
+        const int encoder_width_sum = policy.ego_input_size + policy.partner_input_size + policy.lane_input_size +
+                                      policy.boundary_input_size + policy.traffic_control_input_size + policy.context_input_size;
+        require(violations,
+                config.extensions.fp8_scaling != Fp8ScalingKind::nvfp4
+                    || (config.extensions.fp8_kernels == Fp8KernelsKind::native
+                        && config.extensions.fp8_emulation == Fp8EmulationKind::all && config.extensions.shared_network
+                        && policy.backbone_hidden_size % 128 == 0 && encoder_width_sum % 128 == 0),
+                "extensions.fp8_scaling: nvfp4 is implemented for extensions.fp8_kernels=native with "
+                "extensions.fp8_emulation=all and extensions.shared_network=true, with policy.backbone_hidden_size and "
+                "the sum of the six policy.*_input_size as multiples of 128");
+    }
     supported(policy.fused_slot_encoder, "policy.fused_slot_encoder", "true");
     supported(policy.action_type == ActionType::discrete, "policy.action_type", "discrete");
     for (auto [key, width] : {std::pair{"policy.partner_input_size", policy.partner_input_size},

@@ -180,10 +180,18 @@ int spc_slot_encoder_forward(spc_stream_t stream, const SpcSlotEncoderWeights *w
 //             spc_fp8_cast_bf16_with_amax of that matrix. Both NULL: the call is spc_slot_encoder_forward.
 // pooled_codes (or NULL): the e4m3 codes of the stored pooled values too (native FP8 trunk: layer 0's input as codes
 //             with no cast pass), at a predicted scale: SpcPooledCodes below.
+// NVFP4 trunk (nvfp4_codes, or NULL): the stored pooled values' NVFP4 codes too ("NVFP4" below), rounded to nearest,
+// at a predicted tensor shift, nvfp4_shift[1] (spc_nvfp4_resolve_codes_bf16 then checks it): the encoder's first
+// column of row 0 in the matrix's packed codes ([rows][row_stride / 2] bytes, so the encoder's column offset / 2) and
+// in its block scales ([rows][row_stride / 16], the offset / 16); the encoder's first column and row_stride are
+// multiples of 16. With nvfp4_codes, codes may be NULL (the rollout's pass needs no FP8 codes).
 typedef struct SpcPooledCodes {
     uint8_t *codes;        // the encoder's first column of row 0, like pooled_out (8-byte aligned)
     int64_t row_stride;    // codes per row, a multiple of 8
     const int32_t *shift;  // [2]: shift[1] is the prediction (spc_fp8_resolve_codes_bf16 then checks it)
+    uint8_t *nvfp4_codes;
+    uint8_t *nvfp4_scales;
+    const int32_t *nvfp4_shift;  // [2]
 } SpcPooledCodes;
 int spc_slot_encoder_forward_with_mask(spc_stream_t stream, const SpcSlotEncoderWeights *weights,
                                        const SpcSlotInput *input, int32_t row_count, uint16_t *pooled_out,
@@ -617,8 +625,9 @@ int spc_eval_pool_winner_counts(spc_stream_t stream, const float *encoded, int32
 // Tensor-core peak: the denominator of the MFU metrics. The same spin kernel as the reference's
 // opengigaflow/tensor_core_peak.py: bf16 mma.sync on register-held fragments, no memory traffic in the loop. The
 // FP8 variant (not in the reference) runs the 8-bit product (m16n8k32, e4m3 x e4m3, float32 accumulators) the same
-// way: the peak for the products a run computes in FP8.
-enum { SPC_TENSOR_CORE_BF16 = 0, SPC_TENSOR_CORE_FP8 = 1 };
+// way: the peak for the products a run computes in FP8. The FP4 variant runs the NVFP4 product (m16n8k64, e2m1 x
+// e2m1 with unit block scales: 64 products per instruction): the peak for the products of an NVFP4 trunk.
+enum { SPC_TENSOR_CORE_BF16 = 0, SPC_TENSOR_CORE_FP8 = 1, SPC_TENSOR_CORE_FP4 = 2 };
 
 // Enqueues launch_count launches of the spin kernel of the given precision on 4 blocks per SM.
 // sink: f32 [spc_tensor_core_spin_sink_count(sm_count)]
@@ -863,6 +872,101 @@ int spc_mx_weight_gradient(spc_stream_t stream, const uint8_t *grad_out, const u
                            int32_t grad_out_format, const uint8_t *in, const uint8_t *in_scales, int32_t in_width,
                            int32_t out_width, int32_t rows, int32_t splits, float *workspace, uint16_t *grad_weight,
                            uint16_t *grad_bias);
+
+// ---------------------------------------------------------------------------------------------------------------
+// NVFP4 (extensions.fp8_scaling: nvfp4; PLAN.md, entries of 2026-11-25 from 11:34): the trunk's forward products and
+// input gradients on 4-bit operands. A value is e2m1 (sign, 2 exponent bits, 1 mantissa bit: 0, 0.5, 1, 1.5, 2, 3, 4,
+// 6) times its block's scale times the tensor's power-of-two scale 2^shift. Codes are packed two per byte, the first
+// in the low nibble ([rows][width / 2] bytes); every block of 16 values along the dimension a product sums over has a
+// scale byte (ue4m3: (1 + m / 8) * 2^(e - 7), bit 7 zero; [rows][width / 16] bytes); the tensor cores multiply the
+// block scales in (mma.sync ... kind::mxf4nvf4.block_scale.scale_vec::4X ... e2m1.e2m1.f32.ue4m3: 64 products per
+// instruction, twice FP8's). The tensor shift comes from the tensor's largest magnitude (spc_nvfp4_shift_of_amax_bits:
+// with amax in [2^e, 2^(e + 1)) it is e - 10, so the largest block scale lies in [170.7, 341.3) of ue4m3's 448). A
+// block's scale is the ue4m3 value nearest to its largest magnitude / 6 (as NVIDIA's recipe: the largest value of
+// about half of the blocks then lies up to 6 % above 6 units and saturates). A tensor that holds an infinity or a NaN
+// gets the shift SPC_NVFP4_SHIFT_NOT_FINITE (and codes and scales of 0): the products multiply the sums of such an
+// operand by NaN, which is what the NaN codes of an FP8 tensor that is not finite give.
+enum { SPC_NVFP4_SHIFT_NOT_FINITE = 1 << 20 };
+int32_t spc_nvfp4_shift_of_amax_bits(uint32_t amax_bits);
+// values [rows][columns] bf16 at row_stride (columns a multiple of 64, values 16-byte aligned) -> codes
+// [rows][columns / 2] (4-byte aligned) and scales [rows][columns / 16], and *shift = the tensor shift of *amax_bits
+// (the tensor's largest magnitude as bf16 bits: what the kernel that wrote the values reported, or
+// spc_nvfp4_amax_bf16). stochastic = 0: round to nearest even (weights and activations). stochastic != 0: stochastic
+// rounding (gradients): each value goes to one of its two neighbours with the probability of the distance covered,
+// from a hash of its row, its column and seed (the same seed gives the same codes).
+// fp8_codes (or NULL): the same read also writes the tensor's per-tensor FP8 codes ([rows][columns], no stride) in
+// fp8_format and their shift to *fp8_shift: spc_fp8_cast_bf16_with_amax's codes and shift, for a product that stays
+// FP8 (the trunk's weight gradient).
+int spc_nvfp4_quantize_bf16_rows(spc_stream_t stream, const uint16_t *values, int32_t rows, int32_t columns,
+                                 int64_t row_stride, const uint32_t *amax_bits, int32_t stochastic, uint32_t seed,
+                                 uint8_t *codes, uint8_t *scales, int32_t *shift, int32_t fp8_format, uint8_t *fp8_codes,
+                                 int32_t *fp8_shift);
+// spc_nvfp4_quantize_bf16_rows (to nearest, no FP8 codes) for a tensor whose producers already wrote the codes and
+// scales at a predicted shift, shift[1] (SpcPooledCodes: the encoders' outputs that are layer 0's input): writes the
+// tensor's shift to shift[0], and quantizes only when the prediction does not lie 0 to 2 binades above the shift of
+// *amax_bits (then at that shift plus one). The values are the quantizer's wherever a block's scale is a normal ue4m3
+// number at both shifts. shift: i32 [2].
+int spc_nvfp4_resolve_codes_bf16(spc_stream_t stream, const uint16_t *values, int32_t rows, int32_t columns,
+                                 int64_t row_stride, const uint32_t *amax_bits, uint8_t *codes, uint8_t *scales,
+                                 int32_t *shift);
+// *amax_bits = the largest magnitude of count bf16 values as bf16 bits (0 for count 0)
+int spc_nvfp4_amax_bf16(spc_stream_t stream, const uint16_t *values, int64_t count, uint32_t *amax_bits);
+// A weight [out_width][in_width] (bf16; both widths multiples of 16) in tiles of 16 x 16 values with one scale each
+// (NVIDIA's 2D block scaling), rounded to nearest even, written twice from the same rounded values: by rows for the
+// forward product (codes [out][in / 2], scales [out][in / 16]) and transposed for the input gradient
+// (codes_transposed [in][out / 2], scales_transposed [in][out / 16]); *shift: the tensor shift. amax_scratch: one word.
+int spc_nvfp4_quantize_weight(spc_stream_t stream, const uint16_t *weight, int32_t out_width, int32_t in_width,
+                              uint32_t *amax_scratch, uint8_t *codes, uint8_t *scales, uint8_t *codes_transposed,
+                              uint8_t *scales_transposed, int32_t *shift);
+// spc_fp8_linear_forward_relu and spc_fp8_linear_backward_input_masked for NVFP4 operands: the same kernel
+// (tn::linear_kernel, operand format NVFP4_OPERANDS), the same epilogues and outputs. The summed width (in_width of
+// the forward product, out_width of the input gradient) must be a multiple of 128, and both operands' scale bytes
+// must start at a multiple of 8 (the kernel reads a row's eight scale bytes of a pipeline stage as one word); this
+// holds for all four entry points here.
+int spc_nvfp4_linear_forward_relu(spc_stream_t stream, const uint8_t *in, const int32_t *in_shift, const uint8_t *in_scales,
+                                  const uint8_t *weight, const int32_t *weight_shift, const uint8_t *weight_scales,
+                                  const uint16_t *bias, int32_t in_width, int32_t out_width, int32_t row_count,
+                                  uint16_t *out, uint8_t *out_mask, uint32_t *amax_out);
+int spc_nvfp4_linear_backward_input_masked(spc_stream_t stream, const uint8_t *grad_out, const int32_t *grad_out_shift,
+                                           const uint8_t *grad_out_scales, const uint8_t *weight_transposed,
+                                           const int32_t *weight_shift, const uint8_t *weight_transposed_scales,
+                                           const uint8_t *input_relu_mask, int32_t in_width, int32_t out_width,
+                                           int32_t row_count, uint16_t *grad_in, uint32_t *amax_out);
+// The two products with their output as NVFP4 codes instead of bf16, written by the kernel that computes it (no bf16
+// copy, no quantization pass), as spc_fp8_linear_forward_relu_codes writes FP8 codes: nvfp4_codes [rows][width / 2]
+// and nvfp4_scales [rows][width / 16] of the output at a predicted tensor shift, nvfp4_shift[0], the shift of the
+// pass before (the pair's second word is scratch). A second launch takes the shift of the largest magnitude the
+// first one reported (*amax_out, zeroed by the caller) and returns at once in every block when the prediction lies 0
+// to 2 binades above it; else it computes the product again and writes the codes at that shift plus one. The values
+// are those of spc_nvfp4_quantize_bf16_rows on the bf16 output wherever a block's scale is a normal ue4m3 number at
+// both shifts (a shift that is s too large makes the scale bytes 2^s times smaller and leaves the values alone).
+// fp8_codes (or NULL) with fp8_shift [2]: the same launches also write the output's per-tensor FP8 codes, as the FP8
+// codes variants do (the forward product e4m3; the input gradient in fp8_format with fp8_scale_slack), for a product
+// that stays FP8 (the trunk's weight gradient). A launch that writes again writes both outputs.
+// The forward product rounds to nearest even; the input gradient rounds stochastically from nvfp4_seed.
+int spc_nvfp4_linear_forward_relu_codes(spc_stream_t stream, const uint8_t *in, const int32_t *in_shift,
+                                        const uint8_t *in_scales, const uint8_t *weight, const int32_t *weight_shift,
+                                        const uint8_t *weight_scales, const uint16_t *bias, int32_t in_width,
+                                        int32_t out_width, int32_t row_count, uint8_t *fp8_codes, int32_t *fp8_shift,
+                                        uint8_t *nvfp4_codes, uint8_t *nvfp4_scales, int32_t *nvfp4_shift,
+                                        uint8_t *out_mask, uint32_t *amax_out);
+int spc_nvfp4_linear_backward_input_masked_codes(spc_stream_t stream, const uint8_t *grad_out, const int32_t *grad_out_shift,
+                                                 const uint8_t *grad_out_scales, const uint8_t *weight_transposed,
+                                                 const int32_t *weight_shift, const uint8_t *weight_transposed_scales,
+                                                 const uint8_t *input_relu_mask, int32_t in_width, int32_t out_width,
+                                                 int32_t row_count, int32_t fp8_format, uint8_t *fp8_codes,
+                                                 int32_t *fp8_shift, int32_t fp8_scale_slack, uint8_t *nvfp4_codes,
+                                                 uint8_t *nvfp4_scales, int32_t *nvfp4_shift, uint32_t nvfp4_seed,
+                                                 uint32_t *amax_out);
+// spc_bf16_linear_backward_input_masked_sum_strided_slack with the sum's codes (codes_out, required) and an NVFP4
+// copy of them beside it, rounded stochastically from nvfp4_seed: the gradient of the trunk's output as the two
+// operands an NVFP4 trunk's backward pass reads.
+int spc_bf16_linear_backward_input_masked_sum_strided_slack_nvfp4(
+    spc_stream_t stream, const uint16_t *grad_out_a, const uint16_t *weight_transposed_a, int32_t out_width_a,
+    const uint16_t *grad_out_b, const uint16_t *weight_transposed_b, int32_t out_width_b, int32_t grad_out_row_stride,
+    const uint8_t *input_relu_mask, int32_t in_width, int32_t row_count, uint16_t *first_scratch, int32_t codes_format,
+    uint8_t *codes_out, int32_t *codes_shift, uint32_t *amax_out, int32_t scale_slack, uint8_t *nvfp4_codes,
+    uint8_t *nvfp4_scales, int32_t *nvfp4_shift, uint32_t nvfp4_seed);
 
 #ifdef __cplusplus
 }  // extern "C"

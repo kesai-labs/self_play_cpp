@@ -33,11 +33,13 @@ and does not apply them. The value for no emulation is `disabled`, not `off` or 
 boolean, and this module's own reader takes `none` for null. `extensions.fp8_kernels` (`emulated`, `native`) says
 whether the products that have an FP8 kernel run on the FP8 tensor cores (`src/policy/README.md`,
 "Native FP8"); `native` needs `fp8_emulation` `forward` or `all`. `extensions.fp8_scaling` (`tensor_sticky`,
-`tensor`, `block`) picks the scales of the FP8 operands. `tensor_sticky` is the default (user decision of
+`tensor`, `block`, `nvfp4`) picks the scales of the FP8 operands. `tensor_sticky` is the default (user decision of
 2026-11-25) and valid with every setting, like `tensor`: it differs from `tensor` only where a native trunk runs
 (`fp8_kernels=native` with `fp8_emulation=all`), whose gradient scales may then stay, and only with `tensor` do
 native kernels give the emulation's numbers bit for bit. `block` needs `fp8_kernels=native` with
-`fp8_emulation=all`. The evaluation's copy knows both keys too.
+`fp8_emulation=all`. `nvfp4` (the trunk's forward products and input gradients on 4-bit operands,
+`src/policy/README.md`, "NVFP4 trunk") needs the same, `shared_network=true`, and `policy.backbone_hidden_size` and
+the sum of the six `policy.*_input_size` as multiples of 128. The evaluation's copy knows both keys too.
 
 **The written files are read by other code.** `config.yaml` is loaded by the reference's Python tooling with
 PyYAML, which follows YAML 1.1: a float needs a point in its mantissa (`1.0e-08`; `1e-08` is a string there, and the

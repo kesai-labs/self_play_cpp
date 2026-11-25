@@ -720,6 +720,9 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
     // piece (16 bytes of pooled values, 8 of arg-max slots and of codes, the mask byte), whole sectors per quad.
     uint32_t largest = 0u;  // bf16 bits of the largest |pooled| this thread stores (pooled_amax_out)
     const Fp8Scale codes_scale = pooled_codes.codes != nullptr ? fp8_scale(pooled_codes.shift[1]) : Fp8Scale{};
+    // ... and their NVFP4 codes at the predicted tensor shift (SpcPooledCodes::nvfp4_codes)
+    const int nvfp4_shift = pooled_codes.nvfp4_codes != nullptr ? pooled_codes.nvfp4_shift[1] : 0;
+    const Fp8Scale nvfp4_scale = nvfp4_tensor_scale(nvfp4_shift);
     #pragma unroll
     for (int i = 0; i < MT; i++)
         #pragma unroll
@@ -768,6 +771,12 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
                 if (pooled_codes.codes != nullptr) {
                     *(uint2 *) &pooled_codes.codes[(int64_t) b * pooled_codes.row_stride + col] =
                         make_uint2(code_pairs[0] | (code_pairs[1] << 16), code_pairs[2] | (code_pairs[3] << 16));
+                }
+                if (pooled_codes.nvfp4_codes != nullptr) {
+                    // the quad's four lanes are here together (b is theirs)
+                    nvfp4_store_block_half(pooled_values, lane, b, col, (int) pooled_codes.row_stride, nvfp4_scale,
+                                           nvfp4_shift == SPC_NVFP4_SHIFT_NOT_FINITE, false, 0u, pooled_codes.nvfp4_codes,
+                                           pooled_codes.nvfp4_scales);
                 }
                 if (STORE) {
                     *(uint2 *) &argmax_out[(int64_t) b * D + col] =
@@ -1959,12 +1968,18 @@ extern "C" int spc_slot_encoder_forward_with_mask(spc_stream_t stream, const Spc
         return cudaErrorInvalidValue;
     }
     // codes: a row holds the encoder's D codes, written eight at a time
-    if (pooled_codes != nullptr && (pooled_codes->codes == nullptr || pooled_codes->shift == nullptr ||
-                                    pooled_codes->row_stride < weights->width || pooled_codes->row_stride % 8 != 0 ||
-                                    ((uintptr_t) pooled_codes->codes & 7u) != 0)) {
+    // FP8 codes, NVFP4 codes or both (SpcPooledCodes)
+    const bool fp8_codes_bad = pooled_codes != nullptr && pooled_codes->codes != nullptr &&
+                               (pooled_codes->shift == nullptr || ((uintptr_t) pooled_codes->codes & 7u) != 0);
+    const bool nvfp4_codes_bad = pooled_codes != nullptr && pooled_codes->nvfp4_codes != nullptr &&
+                                 (pooled_codes->nvfp4_scales == nullptr || pooled_codes->nvfp4_shift == nullptr ||
+                                  pooled_codes->row_stride % 16 != 0 || ((uintptr_t) pooled_codes->nvfp4_codes & 3u) != 0);
+    if (pooled_codes != nullptr && ((pooled_codes->codes == nullptr && pooled_codes->nvfp4_codes == nullptr) ||
+                                    fp8_codes_bad || nvfp4_codes_bad || pooled_codes->row_stride < weights->width ||
+                                    pooled_codes->row_stride % 8 != 0)) {
         return cudaErrorInvalidValue;
     }
-    const SpcPooledCodes codes = pooled_codes != nullptr ? *pooled_codes : SpcPooledCodes{nullptr, 0, nullptr};
+    const SpcPooledCodes codes = pooled_codes != nullptr ? *pooled_codes : SpcPooledCodes{};
     if (native_fwd::supported(*weights, *input, normed_out)) {
         // its blocks are persistent: one per SM
         int device = 0, sm_count = 0;

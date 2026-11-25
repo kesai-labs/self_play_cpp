@@ -248,6 +248,17 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     CHECK_EQ(native_all.forward_fp8, encoder_second_layers + trunk);
     CHECK_EQ(native_all.forward_and_backward_fp8, 2.0 * encoder_second_layers + 3.0 * trunk);
     CHECK_EQ(native_all.forward_and_backward, 57657856.0);  // the total does not change
+    CHECK_EQ(native_all.forward_fp4, 0.0);
+    CHECK_EQ(native_all.forward_and_backward_fp4, 0.0);
+    // An NVFP4 trunk: its forward products and input gradients are FP4 products, counted against the FP4 peak; its
+    // weight gradients and the encoders' products stay FP8.
+    const PolicyFlops nvfp4 = policy_matmul_flops_per_transition(
+        full, Fp8Options{.emulation = Fp8Emulation::all, .native = true, .nvfp4_trunk = true});
+    CHECK_EQ(nvfp4.forward_fp4, trunk);
+    CHECK_EQ(nvfp4.forward_and_backward_fp4, 2.0 * trunk);
+    CHECK_EQ(nvfp4.forward_fp8, encoder_second_layers);
+    CHECK_EQ(nvfp4.forward_and_backward_fp8, 2.0 * encoder_second_layers + trunk);
+    CHECK_EQ(nvfp4.forward_and_backward, 57657856.0);
 }
 
 TEST_CASE(flop_count_follows_the_reference_rule) {

@@ -12,6 +12,7 @@ spc_add_library(spc_gpu
         kernels/fp8.cu
         kernels/fp8_gemm.cu
         kernels/mx.cu
+        kernels/fp4.cu
         kernels/optimizer.cu
         kernels/ppo.cu
         kernels/select.cu

@@ -23,7 +23,9 @@ double spin_seconds(Device &device, int32_t precision, float *sink, int launch_c
 }  // namespace
 
 double measure_tensor_core_peak_flops_per_second(Device &device, TensorCorePrecision precision) {
-    const int32_t kernel_precision = precision == TensorCorePrecision::fp8 ? SPC_TENSOR_CORE_FP8 : SPC_TENSOR_CORE_BF16;
+    const int32_t kernel_precision = precision == TensorCorePrecision::fp4   ? SPC_TENSOR_CORE_FP4
+                                     : precision == TensorCorePrecision::fp8 ? SPC_TENSOR_CORE_FP8
+                                                                             : SPC_TENSOR_CORE_BF16;
     float *sink = device_alloc<float>(device, spc_tensor_core_spin_sink_count(device.sm_count), "tensor_core_peak.sink");
     spin_seconds(device, kernel_precision, sink, WARMUP_LAUNCH_COUNT);
     double calibration_seconds = spin_seconds(device, kernel_precision, sink, CALIBRATION_LAUNCH_COUNT);

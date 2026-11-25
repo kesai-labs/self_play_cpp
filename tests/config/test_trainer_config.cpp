@@ -555,6 +555,46 @@ TEST_CASE(fp8_scaling_is_a_fourth_key_sticky_tensor_scales_are_the_default_and_b
     }
 }
 
+// extensions.fp8_scaling=nvfp4 (the trunk's forward products and input gradients on 4-bit operands): needs native
+// kernels with fp8_emulation=all, a shared network, and widths the products' 128-value k steps divide.
+TEST_CASE(nvfp4_scaling_needs_native_kernels_with_all_a_shared_network_and_widths_that_are_multiples_of_128) {
+    const char *requirement = "extensions.fp8_scaling: nvfp4 is implemented for extensions.fp8_kernels=native with "
+                              "extensions.fp8_emulation=all and extensions.shared_network=true";
+    TrainerConfig config = small_valid_config();
+    for (const char *assignment : {"policy.backbone_activation=relu", "policy.fp32_heads=false", "train.tf32=true",
+                                   "extensions.fp8_scaling=nvfp4"}) {
+        REQUIRE(config_apply_override(config, assignment).has_value());
+    }
+    CHECK(error_mentions(config_validate(config), requirement));  // no FP8 at all
+    for (const char *assignment : {"extensions.fp8_emulation=all", "extensions.fp8_kernels=native"}) {
+        REQUIRE(config_apply_override(config, assignment).has_value());
+    }
+    CHECK(error_mentions(config_validate(config), requirement));  // two networks
+    REQUIRE(config_apply_override(config, "extensions.shared_network=true").has_value());
+    ConfigResult valid = config_validate(config);  // the default widths: 1024 hidden, 1152 from the encoders
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+    const std::string full_yaml = config_to_yaml(config, true);
+    CHECK(full_yaml.find("  fp8_kernels: native\n  fp8_scaling: nvfp4\n") != std::string::npos);
+    TrainerConfig reloaded;
+    REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
+    CHECK(reloaded.extensions.fp8_scaling == Fp8ScalingKind::nvfp4);
+    // widths that are no multiples of 128: the hidden one, or the encoders' sum (five of 128 and one of 64)
+    TrainerConfig narrow = config;
+    REQUIRE(config_apply_override(narrow, "policy.backbone_hidden_size=192").has_value());
+    CHECK(error_mentions(config_validate(narrow), requirement));
+    TrainerConfig odd_sum = config;
+    for (const char *assignment : {"policy.ego_input_size=64", "policy.partner_input_size=128", "policy.lane_input_size=128",
+                                   "policy.boundary_input_size=128"}) {
+        REQUIRE(config_apply_override(odd_sum, assignment).has_value());
+    }
+    CHECK(error_mentions(config_validate(odd_sum), requirement));
+    // forward-only emulation has no native trunk
+    TrainerConfig forward_only = config;
+    REQUIRE(config_apply_override(forward_only, "extensions.fp8_emulation=forward").has_value());
+    CHECK(error_mentions(config_validate(forward_only), requirement));
+}
+
 TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     auto rejects = [](auto &&change, std::string_view key) {
         TrainerConfig config = small_valid_config();

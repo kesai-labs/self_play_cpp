@@ -10,7 +10,7 @@
 
 namespace spc::gpu {
 
-enum class TensorCorePrecision { bf16, fp8 };
+enum class TensorCorePrecision { bf16, fp8, fp4 };
 
 // Takes about 1.2 seconds. Allocates one small device buffer per call.
 double measure_tensor_core_peak_flops_per_second(Device &device, TensorCorePrecision precision);

@@ -1,13 +1,15 @@
 """scripts/slurm/build_spc_program.sh: builds one program of the repository under the build folder's lock and prints
-its path. eval_longest6_v{1,2}.sh (spc_cosim_server, spc_cosim_pages) and eval_selfplay_cpp.sh (spc_eval) build
-through it, since a run's evaluations start at once in one checkout (scripts/kesai/submit_run_evals.sh).
+its path. The evaluation jobs that run this repository's programs (eval_longest6_v{1,2}.sh, eval_nuplan.sh,
+eval_selfplay_cpp.sh, eval_alpasim.sh) build through it, since a run's evaluations start at once in one checkout
+(scripts/kesai/submit_run_evals.sh).
 
 The script runs for real in a stand-in checkout: its own copy, the repository's tools/configure_release.sh, and a
 stand-in for the toolchain's cmake that records each call with whether build/.build_release.lock was held and leaves
 behind what the real one would (a configured folder, the program). What is checked: configuring and building both run
 under the lock, standard output is the program's path alone, an up-to-date folder is not configured again, a
 CMakePresets.json newer than the folder's cache (as every sync leaves it: tar xzmf) configures it afresh, still under
-the lock, and a failed configure or build prints no program, with cmake's error in the job's log.
+the lock, as does a folder whose last configure failed, every configure gets the site's SPC_REFERENCE_ROOT when one is
+set, and a failed configure or build prints no program, with cmake's error in the job's log.
 """
 
 import os
@@ -64,6 +66,7 @@ def build(checkout, target, **settings):
     """Runs the checkout's build_spc_program.sh for target; returns its result and the cmake calls it made."""
     record = checkout / "cmake_calls.log"
     environment = dict(os.environ, CMAKE_RECORD=str(record), SLURM_CPUS_PER_TASK="4")
+    environment.pop("SPC_REFERENCE_ROOT", None)  # CTest sets it for the eval tests (tests/eval/CMakeLists.txt)
     environment.update({name: str(value) for name, value in settings.items()})
     result = subprocess.run(
         ["bash", str(checkout / "eval" / "scripts" / "slurm" / "build_spc_program.sh"), target],
@@ -99,6 +102,32 @@ def test_an_up_to_date_folder_is_not_configured_again_and_newer_presets_configur
     assert result.returncode == 0, result.stderr
     assert calls == ["locked --preset release --fresh", "locked --build --preset release -j 4 --target spc_eval"]
     assert result.stdout == f"{checkout}/build/release/src/app/spc_eval\n"
+
+
+def test_a_folder_whose_configure_failed_is_configured_afresh_and_says_why(checkout):
+    """CMake's generate step stopped: a cache without build.ninja (job 10777 left one in the cluster checkout alp/)."""
+    (checkout / "build" / "release").mkdir(parents=True)
+    (checkout / "build" / "release" / "CMakeCache.txt").write_text("")  # newer than CMakePresets.json
+    result, calls = build(checkout, "spc_alpasim")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["locked --preset release --fresh", "locked --build --preset release -j 4 --target spc_alpasim"]
+    assert "has a cache but no build.ninja (an earlier configure failed)" in result.stderr
+
+
+def test_every_configure_gets_the_sites_reference_checkout(checkout):
+    """scripts/kesai/cluster_env.sh sets SPC_REFERENCE_ROOT on the cluster. CMake's own default, ../PufferDrive next to
+    the repository, is the dev PC's layout: there tests/sim's reference C tests are missing, and the configure of a
+    fresh build folder failed (job 10777). --fresh forgets the cached value, so it is given every time."""
+    reference = "/the/site's/PufferDrive"
+    result, calls = build(checkout, "spc_alpasim", SPC_REFERENCE_ROOT=reference)
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == f"locked --preset release -DSPC_REFERENCE_ROOT={reference}"
+    cache = checkout / "build" / "release" / "CMakeCache.txt"
+    earlier = (checkout / "CMakePresets.json").stat().st_mtime - 60
+    os.utime(cache, (earlier, earlier))
+    result, calls = build(checkout, "spc_alpasim", SPC_REFERENCE_ROOT=reference)
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == f"locked --preset release --fresh -DSPC_REFERENCE_ROOT={reference}"
 
 
 def test_a_failed_configure_shows_cmakes_error_and_builds_nothing(checkout):

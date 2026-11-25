@@ -427,6 +427,11 @@ enum Epilogue { FORWARD_RELU, INPUT_GRADIENT, INPUT_GRADIENT_SUM };
 // m16n8k16 fragment has the byte layout of an FP8 m16n8k32 one (16 rows of 32 bytes for A, 8 columns of 32 bytes
 // for B), each 32-byte k step one mma_16816, the k steps in order; no scales (the sums are the products' sums).
 constexpr int BF16_OPERANDS = 2;
+// A_FORMAT of an NVFP4 product (gpu_api.h, "NVFP4"; fp8_common.cuh): the same tiles again, every byte two
+// e2m1 values, so k_width bytes are 2 k_width values and each 32-byte k step one mma_nvfp4_16864 of 64 products.
+// a_scales [rows][k_width / 8] and b_scales [n_width][k_width / 8]: a ue4m3 byte per 16 values of a row; a_shift and
+// b_shift: the tensors' power-of-two scales (the epilogue's factor, as for FP8). MX is false for it.
+constexpr int NVFP4_OPERANDS = 3;
 
 // The output as FP8 codes instead of bf16 values (gpu_api.h, spc_fp8_linear_forward_relu_codes): the first launch
 // writes them at a predicted scale, 2^shift[0] (the tensor's shift in the pass before), and keeps that prediction in
@@ -440,12 +445,29 @@ constexpr int BF16_OPERANDS = 2;
 // magnitudes may move by a binade either way without another product. The codes are then
 // spc_fp8_cast_bf16_with_amax's codes for a largest magnitude that is up to 2^slack times the true one: other
 // numbers than the emulation's.
+// NVFP4 output (gpu_api.h, "NVFP4"; beside the FP8 codes or alone): the output's packed e2m1 codes with a scale byte
+// per block of 16 of a row, at a predicted tensor shift in the same two launches: the first writes them at
+// nvfp4_shift[0] (the shift of the pass before) and keeps that in nvfp4_shift[1]; the resolving launch keeps the
+// prediction when it lies 0 to NVFP4_SHIFT_SLACK binades above the shift of the largest magnitude (fp8_common.cuh
+// says why that costs nothing), and else writes the codes again at that shift plus one. A block returns at once only
+// when both predictions hold; a launch that writes again writes both outputs. The values are those of
+// spc_nvfp4_quantize_bf16_rows on the bf16 output wherever a block's scale is a normal ue4m3 number at both shifts.
+// The rounding of the NVFP4 output is the epilogue's: FORWARD_RELU (activations) rounds to nearest, the input gradients
+// round stochastically from nvfp4_seed (the offsets of spc_nvfp4_quantize_bf16_rows). It is fixed at compile time:
+// as a run-time flag the forward product computed the stochastic codes too and dropped them, a third of its
+// epilogue's instructions (Nsight Compute, 2026-11-25: 3,058 per warp and tile against 1,954 with a bf16 output).
+// The product's time did not change with them gone (back to back, RTX 5090): the epilogue is not bound by its
+// instruction count.
 struct CodesOut {
-    uint8_t *codes = nullptr;  // [rows][n_width], or NULL: the output is bf16 (out)
+    uint8_t *codes = nullptr;  // [rows][n_width], or NULL: no FP8 codes (bf16 in out, unless nvfp4_codes is set)
     int32_t *shift = nullptr;  // [2]
     int format = SPC_FP8_E4M3;
     int resolve = 0;
     int slack = 0;
+    uint8_t *nvfp4_codes = nullptr;   // [rows][n_width / 2], or NULL
+    uint8_t *nvfp4_scales = nullptr;  // [rows][n_width / 16]
+    int32_t *nvfp4_shift = nullptr;   // [2]
+    uint32_t nvfp4_seed = 0;  // input gradients only
 };
 
 // Byte offset of (row, column) in a tile of 64-byte rows: the four 16-byte chunks of a row are permuted by bits 1-2
@@ -506,26 +528,44 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
 
     // codes: the scale they are written at (CodesOut above)
     Fp8TensorScale code_scale{};
+    bool keep_codes = true;  // the resolving launch: the predicted scale of the FP8 codes holds (or there are none)
     if (codes_out.codes != nullptr) {
         if (codes_out.resolve) {
             code_scale = fp8_tensor_scale(*amax_out, codes_out.format);
             const int predicted = codes_out.shift[1];
             // the predicted scale stays when it is the tensor's, or (slack) up to slack binades larger
-            const bool keep = !code_scale.not_finite && predicted >= code_scale.shift &&
-                              predicted <= code_scale.shift + codes_out.slack;
-            if (!keep && codes_out.slack > 0 && !code_scale.not_finite && *amax_out != 0u) {
+            keep_codes = !code_scale.not_finite && predicted >= code_scale.shift &&
+                         predicted <= code_scale.shift + codes_out.slack;
+            if (!keep_codes && codes_out.slack > 0 && !code_scale.not_finite && *amax_out != 0u) {
                 const int centred = min(code_scale.shift + codes_out.slack / 2, FP8_SHIFT_MAX);
                 code_scale = Fp8TensorScale{fp8_scale(centred), centred, false};
             }
-            if (first_block) codes_out.shift[0] = keep ? predicted : code_scale.shift;
-            if (keep) return;
+            // kept: should the NVFP4 output make this launch write again, the FP8 codes come out as they are
+            if (keep_codes) code_scale = Fp8TensorScale{fp8_scale(predicted), predicted, false};
+            if (first_block) codes_out.shift[0] = code_scale.shift;
         } else {
             const int predicted = codes_out.shift[0];
             if (first_block) codes_out.shift[1] = predicted;
             code_scale = Fp8TensorScale{fp8_scale(predicted), predicted, false};
         }
     }
-    const bool resolving = codes_out.codes != nullptr && codes_out.resolve;
+    // NVFP4 output: the tensor shift its codes are written at
+    int nvfp4_out_shift = 0;
+    bool keep_nvfp4 = true;
+    if (codes_out.nvfp4_codes != nullptr) {
+        if (codes_out.resolve) {
+            nvfp4_out_shift = nvfp4_resolved_shift(*amax_out, codes_out.nvfp4_shift[1], keep_nvfp4);
+            if (first_block) codes_out.nvfp4_shift[0] = nvfp4_out_shift;
+        } else {
+            nvfp4_out_shift = codes_out.nvfp4_shift[0];
+            if (first_block) codes_out.nvfp4_shift[1] = nvfp4_out_shift;
+        }
+    }
+    const bool as_codes = codes_out.codes != nullptr || codes_out.nvfp4_codes != nullptr;
+    const bool resolving = as_codes && codes_out.resolve;
+    if (resolving && keep_codes && keep_nvfp4) return;
+    const bool nvfp4_out_not_finite = nvfp4_out_shift == SPC_NVFP4_SHIFT_NOT_FINITE;
+    const Fp8Scale nvfp4_out_scale = nvfp4_tensor_scale(nvfp4_out_shift);
 
     // MX: the scale words of this thread's rows of a (one per m16 tile: row lane / 4 + 8 (lane & 1), the rows the
     // tensor core reads from lanes 0 and 1 of each quad) and of b (one per n8 tile: column lane / 4); rows past the
@@ -546,6 +586,37 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
         }
     };
     if constexpr (MX) load_scale_words(0, a_scale_words, b_scale_words);
+    // NVFP4: a stage (64 bytes, 128 values) has eight scale bytes per row, four per k step: one 64-bit word, the
+    // first k step's bytes in its low half. The lanes and rows are those of the MX words above. A thread's eight
+    // rows of scales start at addresses that are fixed for the block (launch_linear checks that they are multiples
+    // of 8), so a stage costs eight loads and no address arithmetic beyond the stage's offset: computed per word,
+    // that arithmetic was 30 % of the product's time (Nsight Compute, 2026-11-25: 347 instructions per stage
+    // against 100 in the FP8 kernel). Rows past the ends take row 0's scales instead of unit ones: their codes are
+    // zero, a product of zeros is zero at any scale, and their outputs are not stored.
+    const uint8_t *a_scale_rows[4] = {nullptr, nullptr, nullptr, nullptr};
+    const uint8_t *b_scale_rows[4] = {nullptr, nullptr, nullptr, nullptr};
+    if constexpr (A_FORMAT == NVFP4_OPERANDS) {
+        const int64_t scale_stride = k_width / 8;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = m0 + warp_m * 64 + i * 16 + (lane >> 2) + 8 * (lane & 1);
+            a_scale_rows[i] = a_scales + (m < row_count ? m : 0) * scale_stride;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + warp_n * 32 + j * 8 + (lane >> 2);
+            b_scale_rows[j] = b_scales + (n < n_width ? n : 0) * scale_stride;
+        }
+    }
+    uint64_t a_nvfp4_words[4] = {0u, 0u, 0u, 0u}, b_nvfp4_words[4] = {0u, 0u, 0u, 0u};
+    auto load_nvfp4_words = [&](int stage, uint64_t (&a_words)[4], uint64_t (&b_words)[4]) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            a_words[t] = *(const uint64_t *) (a_scale_rows[t] + stage * 8);
+            b_words[t] = *(const uint64_t *) (b_scale_rows[t] + stage * 8);
+        }
+    };
+    if constexpr (A_FORMAT == NVFP4_OPERANDS) load_nvfp4_words(0, a_nvfp4_words, b_nvfp4_words);
 
     // the stage's tiles of the product of a_rows ([rows][k_bytes]) and b_rows ([n_width][k_bytes])
     auto load_stage = [&](const uint8_t *a_rows, const uint8_t *b_rows, int k_bytes, int stage, int slot) {
@@ -603,6 +674,16 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
                 }
                 if (stage + 1 < stage_count) load_scale_words(stage + 1, a_scale_words, b_scale_words);
             }
+            uint64_t a_stage_words[4], b_stage_words[4];  // NVFP4: the same, both k steps of the stage in a word
+            if constexpr (A_FORMAT == NVFP4_OPERANDS) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    a_stage_words[t] = a_nvfp4_words[t];
+                    b_stage_words[t] = b_nvfp4_words[t];
+                }
+                // the last stage loads its own words again: no branch, and nothing read past a row's end
+                load_nvfp4_words(min(stage + 1, stage_count - 1), a_nvfp4_words, b_nvfp4_words);
+            }
             #pragma unroll
             for (int k = 0; k < BK; k += 32) {
                 uint32_t afrag[4][4], bfrag[4][2];
@@ -637,6 +718,15 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
                         for (int j = 0; j < 4; ++j) {
                             mma_mx_16832<A_FORMAT>(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1], a_scale[i], b_scale[j]);
                         }
+                } else if constexpr (A_FORMAT == NVFP4_OPERANDS) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            // k is 0 or 32: the k step's four scale bytes are bits k to k + 31 of the stage's word
+                            mma_nvfp4_16864(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1],
+                                            (uint32_t) (a_stage_words[i] >> k), (uint32_t) (b_stage_words[j] >> k));
+                        }
                 } else if constexpr (A_FORMAT == BF16_OPERANDS) {
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
@@ -654,7 +744,15 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
     };
 
     // per tensor: the two shifts; MX: the tensor core applied the scales; bf16 operands: none
-    const float scale = MX || A_FORMAT == BF16_OPERANDS ? 1.0f : ldexpf(1.0f, *a_shift + *b_shift);
+    float epilogue_scale = MX || A_FORMAT == BF16_OPERANDS ? 1.0f : ldexpf(1.0f, *a_shift + *b_shift);
+    if constexpr (A_FORMAT == NVFP4_OPERANDS) {
+        // an operand that is not finite (fp8_common.cuh, nvfp4_shift_of_amax_bits): every sum becomes NaN, as the
+        // NaN codes of an FP8 operand make it
+        if (*a_shift == SPC_NVFP4_SHIFT_NOT_FINITE || *b_shift == SPC_NVFP4_SHIFT_NOT_FINITE) {
+            epilogue_scale = __uint_as_float(0x7FC00000u);
+        }
+    }
+    const float scale = epilogue_scale;
     // a mask row is n_width bits rounded up to 128 (spc_relu_mask_row_bits)
     const int64_t mask_row_bytes = (int64_t) (n_width + 127) / 128 * 16;
     // INPUT_GRADIENT: the mask bits of the warp's 32 columns in each of this lane's 8 rows (i, h), one 32-bit word per
@@ -771,6 +869,15 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
                 }
                 *(uint2 *) (codes_out.codes + (int64_t) m * n_width + n_lane) =
                     make_uint2(code_pairs[0] | (code_pairs[1] << 16), code_pairs[2] | (code_pairs[3] << 16));
+            }
+            if (codes_out.nvfp4_codes != nullptr) {
+                // The NVFP4 codes of the bf16 values (spc_nvfp4_quantize_bf16_rows's rule at the shift above). The
+                // lanes of a quad have their rows and columns inside together, so its four lanes are all here.
+                constexpr bool stochastic = EPILOGUE != FORWARD_RELU;  // CodesOut: activations to nearest
+                nvfp4_store_block_half(values, lane, m, n_lane, n_width, nvfp4_out_scale, nvfp4_out_not_finite, stochastic,
+                                       codes_out.nvfp4_seed, codes_out.nvfp4_codes, codes_out.nvfp4_scales);
+            }
+            if (as_codes) {
                 if (resolving) continue;  // the mask and the largest magnitude are the first launch's
             } else {
                 *(uint4 *) (out + (int64_t) m * n_width + n_lane) = make_uint4(values[0], values[1], values[2], values[3]);
@@ -804,14 +911,23 @@ int launch_linear(cudaStream_t stream, const uint8_t *a, const int32_t *a_shift,
                   const uint16_t *bias, const uint8_t *in_mask, int32_t k_width, int32_t n_width, int32_t row_count,
                   uint16_t *out, uint8_t *out_mask, uint32_t *amax_out, CodesOut codes_out = {},
                   SecondProduct second = {}) {
-    if (a_format != SPC_FP8_E4M3 && a_format != SPC_FP8_E5M2 && a_format != BF16_OPERANDS) {
+    if (a_format != SPC_FP8_E4M3 && a_format != SPC_FP8_E5M2 && a_format != BF16_OPERANDS && a_format != NVFP4_OPERANDS) {
         return (int) cudaErrorInvalidValue;
     }
     if (k_width <= 0 || n_width <= 0 || k_width % BK != 0 || n_width % 64 != 0 || row_count < 0) {
         return (int) cudaErrorInvalidValue;
     }
-    const bool mx = a_scales != nullptr;
-    if (a_format == BF16_OPERANDS) {
+    const bool mx = a_scales != nullptr && a_format != NVFP4_OPERANDS;
+    if (a_format == NVFP4_OPERANDS) {
+        // block scales and tensor shifts of both operands; the forward product or the input gradient
+        if (EPILOGUE == INPUT_GRADIENT_SUM || a_scales == nullptr || b_scales == nullptr || a_shift == nullptr ||
+            b_shift == nullptr) {
+            return (int) cudaErrorInvalidValue;
+        }
+        // the kernel reads a row's scale bytes of a stage as one 64-bit word (a row has k_width / 8 of them, a
+        // multiple of 8 since k_width is one of BK)
+        if ((uintptr_t) a_scales % 8 != 0 || (uintptr_t) b_scales % 8 != 0) return (int) cudaErrorInvalidValue;
+    } else if (a_format == BF16_OPERANDS) {
         // bf16 operands: the input gradient alone or the sum of two (whose second product needs its operands)
         if (EPILOGUE == FORWARD_RELU || mx || b_scales != nullptr) return (int) cudaErrorInvalidValue;
         if (EPILOGUE == INPUT_GRADIENT_SUM && (second.a == nullptr || second.b == nullptr || second.first_out == nullptr ||
@@ -821,6 +937,10 @@ int launch_linear(cudaStream_t stream, const uint8_t *a, const int32_t *a_shift,
     } else if (EPILOGUE == INPUT_GRADIENT_SUM) {
         return (int) cudaErrorInvalidValue;
     } else if (mx ? b_scales == nullptr : (a_shift == nullptr || b_shift == nullptr || b_scales != nullptr)) {
+        return (int) cudaErrorInvalidValue;
+    }
+    if (codes_out.nvfp4_codes != nullptr &&
+        (codes_out.nvfp4_scales == nullptr || codes_out.nvfp4_shift == nullptr || amax_out == nullptr)) {
         return (int) cudaErrorInvalidValue;
     }
     if (row_count == 0) return (int) cudaSuccess;
@@ -847,7 +967,9 @@ int launch_linear(cudaStream_t stream, const uint8_t *a, const int32_t *a_shift,
                 return (int) cudaGetLastError();
             }
         }
-        if (a_format == SPC_FP8_E5M2) {
+        if (a_format == NVFP4_OPERANDS) {
+            SPC_LAUNCH_LINEAR(NVFP4_OPERANDS, false)
+        } else if (a_format == SPC_FP8_E5M2) {
             if (mx) SPC_LAUNCH_LINEAR(SPC_FP8_E5M2, true) else SPC_LAUNCH_LINEAR(SPC_FP8_E5M2, false)
         } else {
             if (mx) SPC_LAUNCH_LINEAR(SPC_FP8_E4M3, true) else SPC_LAUNCH_LINEAR(SPC_FP8_E4M3, false)
@@ -995,15 +1117,23 @@ int spc_bf16_linear_backward_input_masked_sum_strided(spc_stream_t stream, const
         codes_shift, amax_out, 0);
 }
 
-int spc_bf16_linear_backward_input_masked_sum_strided_slack(spc_stream_t stream, const uint16_t *grad_out_a,
-                                                            const uint16_t *weight_transposed_a, int32_t out_width_a,
-                                                            const uint16_t *grad_out_b,
-                                                            const uint16_t *weight_transposed_b, int32_t out_width_b,
-                                                            int32_t grad_out_row_stride, const uint8_t *input_relu_mask,
-                                                            int32_t in_width, int32_t row_count, uint16_t *first_scratch,
-                                                            uint16_t *grad_in, int32_t codes_format, uint8_t *codes_out,
-                                                            int32_t *codes_shift, uint32_t *amax_out,
-                                                            int32_t scale_slack) {
+}  // extern "C"
+
+namespace {
+
+// the NVFP4 copy of the sum's codes (spc_bf16_linear_backward_input_masked_sum_strided_slack_nvfp4), or none
+struct SumNvfp4Out {
+    uint8_t *codes = nullptr, *scales = nullptr;
+    int32_t *shift = nullptr;
+    uint32_t seed = 0;
+};
+
+int sum_strided_slack(spc_stream_t stream, const uint16_t *grad_out_a, const uint16_t *weight_transposed_a,
+                      int32_t out_width_a, const uint16_t *grad_out_b, const uint16_t *weight_transposed_b,
+                      int32_t out_width_b, int32_t grad_out_row_stride, const uint8_t *input_relu_mask, int32_t in_width,
+                      int32_t row_count, uint16_t *first_scratch, uint16_t *grad_in, int32_t codes_format,
+                      uint8_t *codes_out, int32_t *codes_shift, uint32_t *amax_out, int32_t scale_slack,
+                      SumNvfp4Out nvfp4) {
     if (input_relu_mask == nullptr || first_scratch == nullptr || out_width_a <= 0 || out_width_a % 32 != 0 ||
         out_width_b <= 0 || out_width_b % 32 != 0 || scale_slack < 0 || scale_slack > SPC_FP8_SCALE_SLACK_MAX) {
         return (int) cudaErrorInvalidValue;
@@ -1029,7 +1159,8 @@ int spc_bf16_linear_backward_input_masked_sum_strided_slack(spc_stream_t stream,
     }
     for (int resolve = 0; resolve < 2; ++resolve) {
         const tn::CodesOut codes{.codes = codes_out, .shift = codes_shift, .format = codes_format, .resolve = resolve,
-                                 .slack = scale_slack};
+                                 .slack = scale_slack, .nvfp4_codes = nvfp4.codes, .nvfp4_scales = nvfp4.scales,
+                                 .nvfp4_shift = nvfp4.shift, .nvfp4_seed = nvfp4.seed};
         const int error = tn::launch_linear<tn::INPUT_GRADIENT_SUM>(
             stream, (const uint8_t *) grad_out_a, nullptr, nullptr, tn::BF16_OPERANDS,
             (const uint8_t *) weight_transposed_a, nullptr, nullptr, nullptr, input_relu_mask, out_width_a * 2,
@@ -1037,6 +1168,39 @@ int spc_bf16_linear_backward_input_masked_sum_strided_slack(spc_stream_t stream,
         if (error != (int) cudaSuccess) return error;
     }
     return (int) cudaSuccess;
+}
+
+}  // namespace
+
+extern "C" {
+
+int spc_bf16_linear_backward_input_masked_sum_strided_slack(spc_stream_t stream, const uint16_t *grad_out_a,
+                                                            const uint16_t *weight_transposed_a, int32_t out_width_a,
+                                                            const uint16_t *grad_out_b,
+                                                            const uint16_t *weight_transposed_b, int32_t out_width_b,
+                                                            int32_t grad_out_row_stride, const uint8_t *input_relu_mask,
+                                                            int32_t in_width, int32_t row_count, uint16_t *first_scratch,
+                                                            uint16_t *grad_in, int32_t codes_format, uint8_t *codes_out,
+                                                            int32_t *codes_shift, uint32_t *amax_out,
+                                                            int32_t scale_slack) {
+    return sum_strided_slack(stream, grad_out_a, weight_transposed_a, out_width_a, grad_out_b, weight_transposed_b,
+                             out_width_b, grad_out_row_stride, input_relu_mask, in_width, row_count, first_scratch, grad_in,
+                             codes_format, codes_out, codes_shift, amax_out, scale_slack, SumNvfp4Out{});
+}
+
+int spc_bf16_linear_backward_input_masked_sum_strided_slack_nvfp4(
+    spc_stream_t stream, const uint16_t *grad_out_a, const uint16_t *weight_transposed_a, int32_t out_width_a,
+    const uint16_t *grad_out_b, const uint16_t *weight_transposed_b, int32_t out_width_b, int32_t grad_out_row_stride,
+    const uint8_t *input_relu_mask, int32_t in_width, int32_t row_count, uint16_t *first_scratch, int32_t codes_format,
+    uint8_t *codes_out, int32_t *codes_shift, uint32_t *amax_out, int32_t scale_slack, uint8_t *nvfp4_codes,
+    uint8_t *nvfp4_scales, int32_t *nvfp4_shift, uint32_t nvfp4_seed) {
+    if (codes_out == nullptr || nvfp4_codes == nullptr || nvfp4_scales == nullptr || nvfp4_shift == nullptr) {
+        return (int) cudaErrorInvalidValue;
+    }
+    return sum_strided_slack(stream, grad_out_a, weight_transposed_a, out_width_a, grad_out_b, weight_transposed_b,
+                             out_width_b, grad_out_row_stride, input_relu_mask, in_width, row_count, first_scratch, nullptr,
+                             codes_format, codes_out, codes_shift, amax_out, scale_slack,
+                             SumNvfp4Out{nvfp4_codes, nvfp4_scales, nvfp4_shift, nvfp4_seed});
 }
 
 int spc_fp8_linear_forward_relu_codes(spc_stream_t stream, const uint8_t *in, const int32_t *in_shift,
@@ -1087,6 +1251,78 @@ int spc_fp8_linear_backward_input_masked_codes_slack(spc_stream_t stream, const 
         const int error = tn::launch_linear<tn::INPUT_GRADIENT>(
             stream, grad_out, grad_out_shift, nullptr, grad_out_format, weight_transposed, weight_shift, nullptr,
             nullptr, input_relu_mask, out_width, in_width, row_count, nullptr, nullptr, amax_out, codes);
+        if (error != (int) cudaSuccess) return error;
+    }
+    return (int) cudaSuccess;
+}
+
+// NVFP4 (gpu_api.h, "NVFP4"): spc_fp8_linear_forward_relu and spc_fp8_linear_backward_input_masked for operands of
+// packed e2m1 codes, a ue4m3 scale byte per 16 values of a row and a power-of-two tensor scale each.
+int spc_nvfp4_linear_forward_relu(spc_stream_t stream, const uint8_t *in, const int32_t *in_shift, const uint8_t *in_scales,
+                                  const uint8_t *weight, const int32_t *weight_shift, const uint8_t *weight_scales,
+                                  const uint16_t *bias, int32_t in_width, int32_t out_width, int32_t row_count,
+                                  uint16_t *out, uint8_t *out_mask, uint32_t *amax_out) {
+    if (in_width % 128 != 0) return (int) cudaErrorInvalidValue;
+    return tn::launch_linear<tn::FORWARD_RELU>(stream, in, in_shift, in_scales, tn::NVFP4_OPERANDS, weight, weight_shift,
+                                               weight_scales, bias, nullptr, in_width / 2, out_width, row_count, out,
+                                               out_mask, amax_out);
+}
+
+int spc_nvfp4_linear_backward_input_masked(spc_stream_t stream, const uint8_t *grad_out, const int32_t *grad_out_shift,
+                                           const uint8_t *grad_out_scales, const uint8_t *weight_transposed,
+                                           const int32_t *weight_shift, const uint8_t *weight_transposed_scales,
+                                           const uint8_t *input_relu_mask, int32_t in_width, int32_t out_width,
+                                           int32_t row_count, uint16_t *grad_in, uint32_t *amax_out) {
+    if (input_relu_mask == nullptr || out_width % 128 != 0) return (int) cudaErrorInvalidValue;
+    return tn::launch_linear<tn::INPUT_GRADIENT>(stream, grad_out, grad_out_shift, grad_out_scales, tn::NVFP4_OPERANDS,
+                                                 weight_transposed, weight_shift, weight_transposed_scales, nullptr,
+                                                 input_relu_mask, out_width / 2, in_width, row_count, grad_in, nullptr,
+                                                 amax_out);
+}
+
+// The two products with their output as NVFP4 codes (tn::CodesOut): two launches each, as the FP8 codes variants.
+int spc_nvfp4_linear_forward_relu_codes(spc_stream_t stream, const uint8_t *in, const int32_t *in_shift,
+                                        const uint8_t *in_scales, const uint8_t *weight, const int32_t *weight_shift,
+                                        const uint8_t *weight_scales, const uint16_t *bias, int32_t in_width,
+                                        int32_t out_width, int32_t row_count, uint8_t *fp8_codes, int32_t *fp8_shift,
+                                        uint8_t *nvfp4_codes, uint8_t *nvfp4_scales, int32_t *nvfp4_shift,
+                                        uint8_t *out_mask, uint32_t *amax_out) {
+    if (in_width % 128 != 0 || nvfp4_codes == nullptr || nvfp4_scales == nullptr || nvfp4_shift == nullptr ||
+        amax_out == nullptr || (fp8_codes != nullptr && fp8_shift == nullptr)) {
+        return (int) cudaErrorInvalidValue;
+    }
+    for (int resolve = 0; resolve < 2; ++resolve) {
+        const tn::CodesOut codes{.codes = fp8_codes, .shift = fp8_shift, .format = SPC_FP8_E4M3, .resolve = resolve,
+                                 .nvfp4_codes = nvfp4_codes, .nvfp4_scales = nvfp4_scales, .nvfp4_shift = nvfp4_shift};
+        const int error = tn::launch_linear<tn::FORWARD_RELU>(stream, in, in_shift, in_scales, tn::NVFP4_OPERANDS, weight,
+                                                              weight_shift, weight_scales, bias, nullptr, in_width / 2,
+                                                              out_width, row_count, nullptr, out_mask, amax_out, codes);
+        if (error != (int) cudaSuccess) return error;
+    }
+    return (int) cudaSuccess;
+}
+
+int spc_nvfp4_linear_backward_input_masked_codes(spc_stream_t stream, const uint8_t *grad_out, const int32_t *grad_out_shift,
+                                                 const uint8_t *grad_out_scales, const uint8_t *weight_transposed,
+                                                 const int32_t *weight_shift, const uint8_t *weight_transposed_scales,
+                                                 const uint8_t *input_relu_mask, int32_t in_width, int32_t out_width,
+                                                 int32_t row_count, int32_t fp8_format, uint8_t *fp8_codes,
+                                                 int32_t *fp8_shift, int32_t fp8_scale_slack, uint8_t *nvfp4_codes,
+                                                 uint8_t *nvfp4_scales, int32_t *nvfp4_shift, uint32_t nvfp4_seed,
+                                                 uint32_t *amax_out) {
+    if (input_relu_mask == nullptr || out_width % 128 != 0 || nvfp4_codes == nullptr || nvfp4_scales == nullptr ||
+        nvfp4_shift == nullptr || amax_out == nullptr || fp8_scale_slack < 0 || fp8_scale_slack > SPC_FP8_SCALE_SLACK_MAX ||
+        (fp8_codes != nullptr && (fp8_shift == nullptr || (fp8_format != SPC_FP8_E4M3 && fp8_format != SPC_FP8_E5M2)))) {
+        return (int) cudaErrorInvalidValue;
+    }
+    for (int resolve = 0; resolve < 2; ++resolve) {
+        const tn::CodesOut codes{.codes = fp8_codes, .shift = fp8_shift, .format = fp8_format, .resolve = resolve,
+                                 .slack = fp8_scale_slack, .nvfp4_codes = nvfp4_codes, .nvfp4_scales = nvfp4_scales,
+                                 .nvfp4_shift = nvfp4_shift, .nvfp4_seed = nvfp4_seed};
+        const int error = tn::launch_linear<tn::INPUT_GRADIENT>(
+            stream, grad_out, grad_out_shift, grad_out_scales, tn::NVFP4_OPERANDS, weight_transposed, weight_shift,
+            weight_transposed_scales, nullptr, input_relu_mask, out_width / 2, in_width, row_count, nullptr, nullptr,
+            amax_out, codes);
         if (error != (int) cudaSuccess) return error;
     }
     return (int) cudaSuccess;

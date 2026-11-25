@@ -47,8 +47,11 @@
 #                          parquet metrics with AlpaSim's Python); default: the repository's build, as SPC_ALPASIM
 # Writes outside the run's eval folder and this checkout only node-local scratch: AlpaSim's checkout, its .venv, the
 # fuse tools, the images and the scenes are only read (Python writes no bytecode; the containers mount AlpaSim's src/
-# and plugins/ and the scenes read-only), the wizard's Hydra output and scene cache are pointed into the run, its
-# Prometheus file discovery is off (it would delete other runs' files), enroot's data and cache folders follow HOME
+# and plugins/ and the scenes read-only), the wizard's Hydra output is pointed into the run and the wizard runs in the
+# run's wizard folder (its config check is a Hydra subprocess without our run.dir, whose outputs/<date>/<time> lands
+# in the working folder: AlpaSim's checkout up to job 10787), its scene cache is the scenes' folder, which it only
+# reads with local scenes, its Prometheus file discovery is off (it would delete other runs' files), enroot's data and
+# cache folders follow HOME
 # (the job home in this checkout, cluster_env.sh); /tmp/alpasim-enroot-runtime-<job> on the node is the wizard's
 # runtime folder, which it removes when the runtime shuts down at the end.
 set -u
@@ -223,7 +226,8 @@ cleanup() {
     case "$CONTAINER_RUNTIME" in
         enroot)  # this job's containers only
             for pid in $(scontrol listpids "${SLURM_JOB_ID:-0}" 2>/dev/null | awk 'NR > 1 {print $1}'); do
-                tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "enroot start --rw" && kill -TERM "$pid" 2>/dev/null
+                # 2>/dev/null first: a process that has ended has no cmdline, and the shell reports the failed < there
+                tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -q "enroot start --rw" && kill -TERM "$pid" 2>/dev/null
             done
             ;;
         pyxis)
@@ -236,8 +240,10 @@ cleanup() {
 trap cleanup EXIT
 echo "${#SCENES[@]} scenes, $TOPOLOGY with $PARALLEL in flight on $CONTAINER_RUNTIME; logs: $OUT/evaluate.log, $OUT/services.log (details/ once tidied)"
 # the wizard from AlpaSim's checkout with its own interpreter, no venv variables (its services' srun would copy them),
-# in a session of its own (the clean-up ends the whole group)
-( cd "$ALPASIM_ROOT" && exec env -u VIRTUAL_ENV -u UV_PROJECT_ENVIRONMENT PYTHONDONTWRITEBYTECODE=1 \
+# in a session of its own (the clean-up ends the whole group). Its working folder is the run's wizard folder: the
+# wizard finds its own files from its install place, and its config check (alpasim_wizard.utils, a Hydra subprocess
+# without run.dir) writes outputs/<date>/<time> into the working folder, which AlpaSim's checkout must not get.
+( cd "$WIZ" && exec env -u VIRTUAL_ENV -u UV_PROJECT_ENVIRONMENT PYTHONDONTWRITEBYTECODE=1 \
     setsid "$AS_PY" -B -m alpasim_wizard "${WIZARD_ARGS[@]}" ) > "$OUT/services.log" 2>&1 &
 WIZARD_PID=$!
 # the runtime is up once the port the wizard wrote into generated-runtime-server.yaml accepts connections

@@ -150,6 +150,16 @@ struct Fp8Options {
     // scales otherwise. Other numbers than the emulation's. Read by the native trunk's backward pass only (native
     // with Fp8Emulation::all); the trainer sets it there by default (ppo/policy_config.hpp, trainer_fp8_options).
     bool sticky_gradient_scale = false;
+    // NVFP4 trunk (extensions.fp8_scaling: nvfp4; gpu_api.h, "NVFP4"): the trunk's forward products and input
+    // gradients read 4-bit operands: e2m1 values with a ue4m3 scale per block of 16 along the summed dimension and a
+    // power-of-two scale per tensor. Activations and weights are rounded to nearest even, the weights in tiles of
+    // 16 x 16 so that both products read the same rounded weight; the gradients are rounded stochastically (NVIDIA's
+    // recipe, arXiv 2509.25149). The weight gradients stay FP8 products of the e4m3 inputs and e5m2 gradients (the
+    // kernels that write a tensor's NVFP4 codes write its FP8 codes beside them, the gradients' at a scale that may
+    // stay, as with sticky_gradient_scale), and the encoders and the heads compute as without it.
+    // Other numbers than the emulation's. Needs native with Fp8Emulation::all, a shared network, and a hidden width
+    // and a concatenated encoder width that are multiples of 128 (the products' k steps are 64 values).
+    bool nvfp4_trunk = false;
 };
 // scale_slack of the gradient products with sticky_gradient_scale: a kept scale is 0 to 2 binades above the tensor's,
 // a new one 1 above
@@ -236,6 +246,10 @@ struct PolicyFlops {
     double forward_and_backward = 0.0;
     double forward_fp8 = 0.0;
     double forward_and_backward_fp8 = 0.0;
+    // the parts that an NVFP4 trunk computes with FP4 products (its forward products and input gradients): not in the
+    // FP8 parts, and counted against the FP4 peak
+    double forward_fp4 = 0.0;
+    double forward_and_backward_fp4 = 0.0;
 };
 // fp8: the options the policy runs with (Policy::fp8); the FP8 parts are those of the products that run natively.
 PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8 = {});
@@ -256,6 +270,13 @@ struct NetworkWeights {
     // per-block scaling (Fp8Options::block_scaling): the codes above by blocks, with these scales (gpu_api.h, "Per-block
     // scaling"): the weight [hidden][in] by rows [hidden][stride(in)], its transposed copy by rows [in][stride(hidden)]
     std::vector<uint8_t *> trunk_weight_scales, trunk_weight_transposed_scales;
+    // NVFP4 trunk (Fp8Options::nvfp4_trunk): each layer's weight as packed e2m1 codes in tiles of 16 x 16 with one
+    // scale each, by rows ([hidden][in / 2], scales [hidden][in / 16]) and transposed ([in][hidden / 2], scales
+    // [in][hidden / 16]), and the tensor's shift; written at every refresh from the unrounded working copy
+    // (spc_nvfp4_quantize_weight), so both products read the same rounded weight
+    std::vector<uint8_t *> trunk_weight_nvfp4_codes, trunk_weight_nvfp4_scales;
+    std::vector<uint8_t *> trunk_weight_nvfp4_codes_transposed, trunk_weight_nvfp4_scales_transposed;
+    std::vector<int32_t *> trunk_weight_nvfp4_shift;
     // The head's first weight as three bf16 pieces whose sum is the float32 weight (high, middle, low; each
     // [head width][hidden]), for Policy::inference_head_on_tensor_cores. Null with bf16 heads.
     std::array<uint16_t *, 3> head_w1_pieces = {nullptr, nullptr, nullptr};
@@ -337,6 +358,12 @@ struct InferenceWorkspace {
     float *logits = nullptr;         // f32 [rows][action_count]  (output of the actor)
     float *values = nullptr;         // f32 [rows]                (output of the critic)
     uint32_t *fp8_amax = nullptr;    // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
+    // NVFP4 trunk (Fp8Options::nvfp4_trunk): the layers' inputs as packed e2m1 codes ([rows][widest / 2]) with their
+    // block scales ([rows][widest / 16]), two buffers that alternate from layer to layer (layer 0's from a pass over
+    // the encoders' output, a later one's written by the product before), and the inputs' shift pairs ([0] the
+    // tensor shift, kept as the next call's prediction, [1] scratch)
+    uint8_t *nvfp4_codes[2] = {nullptr, nullptr}, *nvfp4_scales[2] = {nullptr, nullptr};
+    int32_t *nvfp4_shifts = nullptr;  // i32 [layers][2]
     // native FP8 trunk: the e4m3 codes of the layer inputs ([rows][widest trunk input] each): the actor's layer 0 (from
     // its encoders) and every even layer in trunk_codes, odd layers in trunk_codes_next, the critic's layer 0 in
     // critic_codes (its encoders run beside the actor's trunk); the inputs' shift pairs, kept from call to call as
@@ -436,6 +463,22 @@ struct TrainWorkspace {
     // [width][stride(rows)]) for the weight gradients, which sum over the rows
     std::vector<uint8_t *> trunk_in_scales, trunk_in_column_codes, trunk_in_column_scales;
     uint8_t *grad_scales = nullptr, *grad_column_codes = nullptr, *grad_column_scales = nullptr;
+    // NVFP4 trunk (Fp8Options::nvfp4_trunk; null otherwise): the operands its forward products and input gradients
+    // read, written by the kernels before them: two buffers of packed e2m1 codes ([rows][widest / 2]) and of block
+    // scales ([rows][widest / 16]) that alternate from layer to layer (a product reads one and writes the other; the
+    // backward pass reuses them), and the tensors' shift pairs, [0] the shift, kept from pass to pass as the
+    // prediction of the kernel that writes the codes, [1] its scratch: of every layer's input and of the gradient of
+    // every layer's output. nvfp4_pass counts the stochastic roundings: the seed of the next one. nvfp4_stream
+    // (set by the owner after train_workspace_create; the trainer: from the rank's seed) is the workspace's own
+    // stream of them: two workspaces that round with the same offsets make errors that are correlated (with one
+    // uniform number for two values the errors' covariance is min(f1, f2) (1 - max(f1, f2)) grid steps squared for
+    // the values' fractions f1, f2 of a step, a correlation of 0.5 over evenly spread fractions), so the mean of the
+    // ranks' gradients would keep more of the rounding noise than independent roundings leave.
+    uint8_t *nvfp4_codes[2] = {nullptr, nullptr}, *nvfp4_scales[2] = {nullptr, nullptr};
+    int32_t *nvfp4_in_shifts = nullptr;    // i32 [layers][2]
+    int32_t *nvfp4_grad_shifts = nullptr;  // i32 [layers][2]
+    uint32_t nvfp4_pass = 0;
+    uint32_t nvfp4_stream = 0;
 };
 // fp8: the options the policy runs with (Policy::fp8): with a native FP8 trunk the workspace holds its codes too, and
 // with native FP8 the encoders store codes (TrainWorkspace::normed); with per-block scaling also the block scales.

@@ -28,7 +28,7 @@ enum class EncoderNormKind { layer_norm, rms_norm };
 enum class Fp8EmulationKind { disabled, forward, all };
 enum class Fp8GradientFormat { e5m2, e4m3 };
 enum class Fp8KernelsKind { emulated, native };
-enum class Fp8ScalingKind { tensor, block, tensor_sticky };
+enum class Fp8ScalingKind { tensor, block, tensor_sticky, nvfp4 };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -210,6 +210,13 @@ struct ExtensionConfig {
     //           trainer_fp8_options); everywhere else it is tensor: the emulation has no such rule, and without FP8
     //           there are no scales. So native kernels give the emulation's numbers bit for bit with
     //           fp8_scaling=tensor only.
+    //   nvfp4   an ablation next to FP8 (user, 2026-11-25): the trunk's forward products and input gradients read
+    //           4-bit operands (NVFP4: e2m1 values, a scale byte per block of 16, a scale per tensor; activations and
+    //           weights rounded to nearest even, the weights in tiles of 16 x 16, gradients rounded stochastically;
+    //           policy.hpp, Fp8Options::nvfp4_trunk). The trunk's weight gradients, the encoders and the heads compute
+    //           as with tensor. Other numbers than the emulation's. Needs fp8_kernels=native, fp8_emulation=all,
+    //           shared_network=true, and policy.backbone_hidden_size and the sum of the six encoder widths
+    //           (policy.*_input_size) as multiples of 128.
     Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor_sticky;
 };
 

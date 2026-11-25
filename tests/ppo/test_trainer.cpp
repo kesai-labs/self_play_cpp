@@ -144,6 +144,15 @@ TEST_CASE(fp8_products_count_against_the_fp8_peak) {
     // without FP8 products the FP8 peak changes nothing
     const PolicyFlops bf16_only{.forward = 2.0, .forward_and_backward = 6.0, .forward_fp8 = 0.0, .forward_and_backward_fp8 = 0.0};
     CHECK_EQ(trainer_flop_window(20, 5, bf16_only, peaks, 2.0, 1.0, 0.5).model, 70.0);
+    // FP4 products (an NVFP4 trunk) count against the FP4 peak: of the forward's 2 FLOPs one in FP4 at four times the
+    // bf16 rate, of forward + backward's 6 two in FP4 and one in FP8
+    const PolicyFlops with_fp4{.forward = 2.0, .forward_and_backward = 6.0, .forward_fp8 = 0.0, .forward_and_backward_fp8 = 1.0,
+                               .forward_fp4 = 1.0, .forward_and_backward_fp4 = 2.0};
+    const TensorCorePeaks three_peaks{.bf16 = 100.0, .fp8 = 200.0, .fp4 = 400.0};
+    FlopWindow fp4_window = trainer_flop_window(20, 5, with_fp4, three_peaks, 2.0, 1.0, 0.5);
+    CHECK_EQ(fp4_window.rollout_model, 20 * (1.0 + 0.25));
+    CHECK_EQ(fp4_window.train_model, 5 * (3.0 + 0.5 + 0.5));
+    CHECK_EQ(fp4_window.peak, 200.0);
 }
 
 TEST_CASE(the_automatic_env_batch_of_the_collectors_is_about_16384_agents_and_at_least_two_batches) {
@@ -766,9 +775,65 @@ TEST_CASE(the_default_fp8_scaling_lets_gradient_scales_stay_with_a_native_trunk_
                                setting.scaling != nullptr ? setting.scaling : "(default)"));
         CHECK_EQ(options.sticky_gradient_scale, setting.sticky);
         CHECK_EQ(options.block_scaling, setting.block);
+        CHECK(!options.nvfp4_trunk);
         CHECK_EQ(options.native, std::string_view(setting.kernels) == "native");
         CHECK_EQ(fp8_emulation_name(options.emulation), std::string_view(setting.emulation));
     }
+    // nvfp4: the NVFP4 trunk, and neither of the two FP8 scalings' options
+    TrainerConfig nvfp4;
+    for (const char *assignment : {"extensions.fp8_emulation=all", "extensions.fp8_kernels=native", "extensions.fp8_scaling=nvfp4"}) {
+        REQUIRE(config_apply_override(nvfp4, assignment).has_value());
+    }
+    const Fp8Options nvfp4_options = trainer_fp8_options(nvfp4);
+    CHECK(nvfp4_options.nvfp4_trunk);
+    CHECK(nvfp4_options.native);
+    CHECK(!nvfp4_options.sticky_gradient_scale);
+    CHECK(!nvfp4_options.block_scaling);
+}
+
+// extensions.fp8_scaling=nvfp4 through the whole trainer (the trunk's forward products and input gradients on 4-bit
+// operands, PLAN.md 2026-11-25): it trains, a seed gives the same model every time (the gradients' stochastic
+// rounding is a hash of position and pass count), the metrics are numbers, the setting is in config_full.yaml, and
+// the model is another one than the per-tensor FP8 run's. The tiny configuration with a hidden width of 128: the
+// products' k steps are 128 values.
+TEST_CASE(the_nvfp4_trunk_trains_reproducibly) {
+    auto nvfp4_design = [](const std::string &dir, const char *scaling) {
+        TrainerConfig config = tiny_config(dir);
+        for (const char *assignment : {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm",
+                                       "policy.fp32_heads=false", "train.tf32=true", "extensions.shared_network=true",
+                                       "policy.backbone_hidden_size=128", "extensions.fp8_emulation=all",
+                                       "extensions.fp8_kernels=native"}) {
+            REQUIRE(config_apply_override(config, assignment).has_value());
+        }
+        REQUIRE(config_apply_override(config, std::format("extensions.fp8_scaling={}", scaling)).has_value());
+        ConfigResult valid = config_validate(config);
+        if (!valid) test::note(valid.error());
+        REQUIRE(valid.has_value());
+        return config;
+    };
+    const std::string first_dir = fresh_dir("trainer_nvfp4_first"), second_dir = fresh_dir("trainer_nvfp4_second");
+    run(nvfp4_design(first_dir, "nvfp4"), 3);
+    run(nvfp4_design(second_dir, "nvfp4"), 3);
+    const std::string model = read_file(first_dir + "/final_model.safetensors");
+    CHECK(model.size() > 100000);
+    CHECK(model == read_file(second_dir + "/final_model.safetensors"));
+    const std::string metrics = read_file(first_dir + "/metrics.jsonl");
+    CHECK_EQ(line_count(metrics), 3);
+    for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
+        if (metrics.find(not_a_number) != std::string::npos) test::note(std::format("metrics.jsonl has a '{}'", not_a_number));
+        CHECK(metrics.find(not_a_number) == std::string::npos);
+    }
+    CHECK(read_file(first_dir + "/config_full.yaml").find("  fp8_kernels: native\n  fp8_scaling: nvfp4\n") != std::string::npos);
+    CHECK(read_file(first_dir + "/config.yaml").find("fp8_scaling") == std::string::npos);
+    const std::string tensor_dir = fresh_dir("trainer_nvfp4_tensor");
+    run(nvfp4_design(tensor_dir, "tensor"), 3);
+    CHECK(read_file(tensor_dir + "/final_model.safetensors") != model);
+    // a relaunch of the run's directory with the per-tensor FP8 recipe continues it: the setting changes how the
+    // passes compute, not which tensors there are
+    run(nvfp4_design(first_dir, "tensor"), 1);
+    auto state = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "4");
 }
 
 #ifdef SPC_TRAIN_BINARY
@@ -824,6 +889,16 @@ TEST_CASE(a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_u
     const BinaryRun emulated = run_trainer_binary(fresh_dir("trainer_says_emulated_scales"), fp8_design);
     REQUIRE(finished(emulated));
     CHECK(has(emulated, tensor_text));  // the default is tensor where no native trunk runs
+    const BinaryRun nvfp4 = run_trainer_binary(
+        fresh_dir("trainer_says_nvfp4"),
+        fp8_design + " extensions.fp8_kernels=native extensions.fp8_scaling=nvfp4 policy.backbone_hidden_size=128");
+    REQUIRE(finished(nvfp4));
+    CHECK(has(nvfp4, "FP8 scales: one per tensor; the trunk's forward products and input gradients read NVFP4 operands"));
+    // widths the NVFP4 products cannot take are refused with the setting's name (the tiny hidden width of 64)
+    const BinaryRun narrow = run_trainer_binary(fresh_dir("trainer_says_nvfp4_narrow"),
+                                                fp8_design + " extensions.fp8_kernels=native extensions.fp8_scaling=nvfp4");
+    CHECK(narrow.exit_code != 0);
+    CHECK(has(narrow, "extensions.fp8_scaling: nvfp4 is implemented for"));
 }
 #endif
 

@@ -104,6 +104,61 @@ __device__ __forceinline__ void mma_mx_16832(float c[4], const uint32_t a[4], ui
     }
 }
 
+// ---- NVFP4 (gpu_api.h, "NVFP4"; PTX ISA 9.5, sections 9.7.16.3 and 9.7.16.5.11) ----------------------------------
+// e2m1: sign, 2 exponent bits, 1 mantissa bit: the magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 (codes 0 .. 7). Two codes
+// per byte, the first in the low nibble. Every block of 16 values along the summed dimension has a scale byte
+// (ue4m3: (1 + m / 8) * 2^(e - 7) with bit 7 zero, subnormals m * 2^-9), and the tensor a power-of-two scale on top:
+// value = e2m1 * ue4m3 * 2^shift.
+//
+// c += a (m16 x k64) * b (k64 x n8), float32 sums, each product times its two block scales (OMMA.SF ... UE4M3.4X).
+// The fragments are the FP8 m16n8k32 ones with two values per byte. scale_a: the four scale bytes (k 0..15 in byte 0,
+// then 16..31, 32..47, 48..63) of the row a lane gives them for: the lanes with lane % 4 = 0 row lane / 4, those with
+// lane % 4 = 1 row lane / 4 + 8; scale_b: those of column lane / 4, read from the lanes with lane % 4 = 0 (measured,
+// PLAN.md 2026-11-25 11:34; tests/gpu/test_nvfp4.cpp).
+__device__ __forceinline__ void mma_nvfp4_16864(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1, uint32_t scale_a,
+                                                uint32_t scale_b) {
+    asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(scale_a), "r"(scale_b));
+}
+
+constexpr uint32_t NVFP4_UNIT_SCALES = 0x38383838u;  // ue4m3 1.0 in every byte
+
+// Two float32 -> two e2m1 codes in one byte (lo in the low nibble), by the GPU's own conversion: round to nearest
+// even, saturating at 6 (PTX: cvt.rn.satfinite.e2m1x2.f32, on sm_120a; its destination is an 8-bit register, which
+// inline PTX declares itself); tests/gpu/test_nvfp4.cpp compares its codes with the rule written out on the host. A
+// negative zero keeps its sign bit. The stochastic conversion (cvt.rs) exists on sm_100a and sm_103a only, so
+// stochastic rounding is f32_to_e2m1_stochastic's arithmetic.
+__device__ __forceinline__ uint32_t f32x2_to_e2m1x2(float lo, float hi) {
+    uint32_t codes;
+    asm("{ .reg .b8 pair; cvt.rn.satfinite.e2m1x2.f32 pair, %1, %2; cvt.u32.u8 %0, pair; }" : "=r"(codes) : "f"(hi), "f"(lo));
+    return codes;
+}
+
+// The e2m1 code of x (a finite number) rounded stochastically: one of the two e2m1 values around x, the upper one with
+// the probability of the distance covered, saturating at 6. random16: 16 uniform random bits.
+//   |x| >= 1  the values are (1 + f / 2) * 2^e: the float's exponent and its top mantissa bit, so adding a uniform
+//             number below 2^22 to the bits and dropping the 22 lower mantissa bits rounds up with the probability
+//             those bits stand for (a carry goes into f and from there into the exponent, as the values do); the
+//             result 2 * (127 + e) + f is the code plus 252.
+//   below 1   the values are 0, 0.5 and 1: the floor of 2 |x| plus a uniform number below 1.
+__device__ __forceinline__ uint32_t f32_to_e2m1_stochastic(float x, uint32_t random16) {
+    const uint32_t bits = __float_as_uint(x);
+    const uint32_t magnitude_bits = bits & 0x7FFFFFFFu;
+    const uint32_t above_one = min(((magnitude_bits + (random16 << 6)) >> 22) - 252u, 7u);
+    const uint32_t below_one = (uint32_t) (__uint_as_float(magnitude_bits) * 2.0f + (float) random16 * 0x1p-16f);
+    return (magnitude_bits >= 0x3F800000u ? above_one : below_one) | ((bits >> 28) & 8u);
+}
+__device__ __forceinline__ float e2m1_to_f32(uint32_t code) {
+    const uint32_t magnitude = code & 7u;
+    // 0, 0.5, then (1 + m / 2) * 2^(e - 1) for e = 1, 2, 3
+    const float value = magnitude < 2u ? 0.5f * (float) magnitude
+                                       : __uint_as_float((((magnitude >> 1) + 126u) << 23) | ((magnitude & 1u) << 22));
+    return (code & 8u) ? -value : value;
+}
+__device__ __forceinline__ float ue4m3_to_f32(uint32_t byte) { return e4m3_to_f32(byte & 0x7Fu); }
+
 // A power-of-two scale 2^shift as the two factors of a rounding: into the format's range and back.
 struct Fp8Scale {
     float into_format;  // 2^-shift
@@ -114,6 +169,70 @@ __device__ __forceinline__ Fp8Scale fp8_scale(int shift) {
     return {__uint_as_float((uint32_t) (127 - shift) << 23), __uint_as_float((uint32_t) (127 + shift) << 23)};
 }
 
+// NVFP4: the tensor shift for a largest magnitude given as bf16 bits (0 for a tensor that is all zero).
+// With amax in [2^e, 2^(e + 1)) the shift is e - 10, so the largest block scale, amax / 6 * 2^-shift, lies in
+// [170.7, 341.3): inside ue4m3 (largest value 448) with every mantissa step used, and blocks down to 2^-15 of the
+// largest keep a normal scale. A tensor that holds an infinity or a NaN gets SPC_NVFP4_SHIFT_NOT_FINITE: e2m1 has no
+// code for either, and a NaN scale byte does not make the tensor cores' product NaN (measured, tests/gpu/
+// test_nvfp4.cpp), so the shift carries it: a product with such an operand multiplies its sums by NaN
+// (tn::linear_kernel), which is what the NaN codes of an FP8 tensor that is not finite give.
+__host__ __device__ __forceinline__ int nvfp4_shift_of_amax_bits(uint32_t amax_bits) {
+    if (amax_bits >= 0x7F80u) return SPC_NVFP4_SHIFT_NOT_FINITE;
+    if (amax_bits == 0u) return 0;
+    const int exponent = amax_bits < 0x80u ? -126 : (int) (amax_bits >> 7) - 127;
+    const int shift = exponent - 10;
+    return shift < FP8_SHIFT_MIN ? FP8_SHIFT_MIN : shift > FP8_SHIFT_MAX ? FP8_SHIFT_MAX : shift;
+}
+// NVFP4: the scale byte of a block whose largest magnitude is block_amax: the ue4m3 value nearest to
+// block_amax / 6 at the tensor's scale (the GPU's e4m3 conversion of a value that is not negative: round to nearest
+// even, saturating at 448). tensor_not_finite (the tensor's shift is SPC_NVFP4_SHIFT_NOT_FINITE): the byte 0, and
+// with it the codes 0: what the products read of such a tensor does not matter, their sums become NaN.
+__device__ __forceinline__ uint32_t nvfp4_block_scale_byte(float block_amax, bool tensor_not_finite, Fp8Scale tensor) {
+    if (tensor_not_finite) return 0u;
+    return f32x2_to_e4m3x2(block_amax * (1.0f / 6.0f) * tensor.into_format, 0.0f) & 0x7Fu;
+}
+// NVFP4: the factor that takes a value into its block's units (0 for a block whose scale is 0: codes 0)
+__device__ __forceinline__ float nvfp4_into_block(uint32_t scale_byte, Fp8Scale tensor) {
+    const float unit = ue4m3_to_f32(scale_byte) * tensor.from_format;
+    return unit > 0.0f ? 1.0f / unit : 0.0f;
+}
+// NVFP4: the random bits of the stochastic rounding of the values at (row, column) and (row, column + 1) (column
+// even) for a seed: a 32-bit mix (lowbias32) of the three, 16 bits for each value (the first one's in the low half)
+__device__ __forceinline__ uint32_t nvfp4_mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+__device__ __forceinline__ uint32_t nvfp4_rounding_bits(int row, int column, uint32_t seed) {
+    return nvfp4_mix32((uint32_t) row * 0x9E3779B1u ^ (uint32_t) column * 0x85EBCA77u ^ seed);
+}
+// two values -> two e2m1 codes in one byte (lo in the low nibble), rounded stochastically with nvfp4_rounding_bits
+__device__ __forceinline__ uint32_t f32x2_to_e2m1x2_stochastic(float lo, float hi, uint32_t random) {
+    return f32_to_e2m1_stochastic(lo, random & 0xFFFFu) | (f32_to_e2m1_stochastic(hi, random >> 16) << 4);
+}
+// NVFP4: how far a predicted tensor shift may lie above the shift of the tensor's largest magnitude and stay (a
+// product that writes its output as NVFP4 codes does so at the shift of the pass before, tn::CodesOut). A shift that
+// is s too large makes every block scale 2^s times smaller: the same values as long as a block's scale stays a normal
+// ue4m3 number, so only blocks about 2^13 times smaller than the tensor's largest lose bits.
+constexpr int NVFP4_SHIFT_SLACK = 2;
+// NVFP4: the tensor shift a resolving launch (or pass) leaves a tensor's codes at, given the largest magnitude that
+// was reported for it and the predicted shift its codes were written at: the prediction when it lies 0 to
+// NVFP4_SHIFT_SLACK binades above the shift of that magnitude (keep; an all-zero tensor has zero codes at any shift
+// that is one), else that shift plus one (SPC_NVFP4_SHIFT_NOT_FINITE for a tensor that is not finite).
+__device__ __forceinline__ int nvfp4_resolved_shift(uint32_t amax_bits, int predicted, bool &keep) {
+    const int own = nvfp4_shift_of_amax_bits(amax_bits);
+    keep = predicted != SPC_NVFP4_SHIFT_NOT_FINITE &&
+           (amax_bits == 0u || (own != SPC_NVFP4_SHIFT_NOT_FINITE && predicted >= own && predicted <= own + NVFP4_SHIFT_SLACK));
+    return keep ? predicted : own == SPC_NVFP4_SHIFT_NOT_FINITE ? own : min(own + 1, FP8_SHIFT_MAX);
+}
+// NVFP4: the scale 2^shift of a tensor for the quantizers (a tensor that is not finite: 2^0, its codes are 0 anyway)
+__device__ __forceinline__ Fp8Scale nvfp4_tensor_scale(int shift) {
+    return fp8_scale(shift == SPC_NVFP4_SHIFT_NOT_FINITE ? 0 : shift);
+}
+
 // The scale of a tensor whose largest magnitude has the bf16 bits amax_bits (not 0, finite): the smallest shift with
 // amax <= the format's largest finite value * 2^shift, kept inside [FP8_SHIFT_MIN, FP8_SHIFT_MAX].
 __device__ __forceinline__ int fp8_shift_of_amax(uint32_t amax_bits, int format) {
@@ -122,6 +241,35 @@ __device__ __forceinline__ int fp8_shift_of_amax(uint32_t amax_bits, int format)
     const int top = format == SPC_FP8_E4M3 ? 8 : 15;                               // the largest finite value is 1.75 * 2^top
     const int shift = exponent - top + (mantissa > 0x60u ? 1 : 0);                 // 1.75 = 1 + 0x60 / 128
     return min(max(shift, FP8_SHIFT_MIN), FP8_SHIFT_MAX);
+}
+
+// NVFP4: the codes of 8 consecutive values of a row, for the lane of a quad that holds them after quad_transpose
+// (values: four words of two bf16 each, the columns column .. column + 7 of a matrix [rows][width], column a multiple
+// of 8), whose neighbour in the quad (lane ^ 1) holds the other half of their block of 16 columns: the block's scale
+// byte from both halves' largest magnitude and the codes at the tensor's scale, rounded to nearest (the GPU's
+// conversion) or, stochastic, with nvfp4_rounding_bits(row, column of the pair, seed). All four lanes of the quad
+// call it together (the shuffle is among them). Stores this lane's four bytes of codes (codes [rows][width / 2]) and,
+// from the lane with the block's first half, the scale byte (scales [rows][width / 16]). The rule of
+// spc_nvfp4_quantize_bf16_rows.
+__device__ __forceinline__ void nvfp4_store_block_half(const uint32_t values[4], int lane, int64_t row, int column, int width,
+                                                       Fp8Scale tensor, bool tensor_not_finite, bool stochastic,
+                                                       uint32_t seed, uint8_t *codes, uint8_t *scales) {
+    uint32_t block_largest = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) block_largest = max(block_largest, max(values[k] & 0x7FFFu, (values[k] >> 16) & 0x7FFFu));
+    block_largest = max(block_largest, __shfl_xor_sync(0xFu << (lane & 28), block_largest, 1));
+    const uint32_t scale_byte = nvfp4_block_scale_byte(bf16_bits_to_f32(block_largest), tensor_not_finite, tensor);
+    const float into_block = nvfp4_into_block(scale_byte, tensor);
+    uint32_t word = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float lo = bf16_bits_to_f32(values[k] & 0xFFFFu) * into_block, hi = bf16_bits_to_f32(values[k] >> 16) * into_block;
+        const uint32_t byte = stochastic ? f32x2_to_e2m1x2_stochastic(lo, hi, nvfp4_rounding_bits((int) row, column + 2 * k, seed))
+                                         : f32x2_to_e2m1x2(lo, hi);
+        word |= byte << (8 * k);
+    }
+    *(uint32_t *) (codes + row * (width / 2) + column / 2) = word;
+    if ((lane & 1) == 0) scales[row * (width / 16) + column / 16] = (uint8_t) scale_byte;
 }
 
 // lo and hi rounded to the format at the scale: the format's value nearest to x * 2^-shift (ties to even, saturating

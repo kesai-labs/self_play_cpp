@@ -24,10 +24,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm);
 void trainer_request_stop();
 
 // The measured tensor-core peaks in FLOP/s (gpu/tensor_core_peak.hpp): bf16, the denominator of every product the
-// reference has, and FP8, the denominator of the products a run computes in FP8 (0 when it computes none).
+// reference has, FP8, the denominator of the products a run computes in FP8 (0 when it computes none), and FP4, that
+// of the products of an NVFP4 trunk (0 without one).
 struct TensorCorePeaks {
     double bf16 = 0.0;
     double fp8 = 0.0;
+    double fp4 = 0.0;
 };
 
 // One rank's share of the MFU metrics of a log window (rl.py flop_window): the model's matmul FLOPs and the FLOPs
@@ -37,7 +39,8 @@ struct TensorCorePeaks {
 // or without new agent steps.
 // FP8 products (PolicyFlops::forward_fp8, forward_and_backward_fp8) count against the FP8 peak: in the time the bf16
 // peak gives, an FP8 FLOP weighs peaks.bf16 / peaks.fp8 FLOPs, so model / peak stays one ratio, the MFU of the
-// precision mix. A run with FP8 products must have measured the FP8 peak (checked).
+// precision mix. A run with FP8 products must have measured the FP8 peak (checked). FP4 products
+// (PolicyFlops::forward_fp4, forward_and_backward_fp4) count against the FP4 peak in the same way.
 struct FlopWindow {
     double model = 0.0, peak = 0.0;                  // MFU
     double rollout_model = 0.0, rollout_peak = 0.0;  // MFU_rollout

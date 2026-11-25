@@ -57,6 +57,7 @@ Fp8Options trainer_fp8_options(const TrainerConfig &config) {
         .native = extensions.fp8_kernels == Fp8KernelsKind::native,
         .block_scaling = extensions.fp8_scaling == Fp8ScalingKind::block,
         .sticky_gradient_scale = extensions.fp8_scaling == Fp8ScalingKind::tensor_sticky && native_trunk,
+        .nvfp4_trunk = extensions.fp8_scaling == Fp8ScalingKind::nvfp4,
     };
 }
 

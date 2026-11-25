@@ -68,7 +68,8 @@ struct Passes {
     std::vector<uint16_t> grad_first_layer_output, grad_pooled;
 };
 
-Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count) {
+// nvfp4_stream: the training workspace's stream of stochastic roundings (TrainWorkspace::nvfp4_stream)
+Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count, uint32_t nvfp4_stream = 0) {
     gpu::Device &device = fixture.device;
     Policy &policy = fixture.policy;
     const PolicyShape &shape = policy.shape;
@@ -91,6 +92,7 @@ Passes run_passes(Fixture &fixture, const Fp8Options &options, int row_count) {
 
     TrainWorkspace train;
     train_workspace_create(device, train, shape, row_count, options);
+    train.nvfp4_stream = nvfp4_stream;
     policy_prepare_chunk(device, policy, train, fixture.observations, nullptr, row_count);
     // the golden loss gradients are for all rows of the file: the first row_count of them
     const auto loss_gradient = [&](const char *name, size_t columns) {
@@ -623,6 +625,87 @@ TEST_CASE(per_block_fp8_scaling_stays_close_to_bf16) {
         CHECK(block_gradients.cosine >= 0.75);
         gpu::device_close(fixture.device);
     }
+}
+
+// The NVFP4 trunk (Fp8Options::nvfp4_trunk, gpu_api.h "NVFP4"): other numbers than the emulation's, so the check is
+// closeness to bf16, next to the per-tensor FP8 recipe's: the outputs and the least gradient cosine over the
+// backbone's tensors. Also: the pass is reproducible (the stochastic rounding of the gradients is a hash of position
+// and pass count), and the rollout's pass computes what the training pass computes (see below). On the files whose
+// widths the NVFP4 products take (multiples of 128): the production sizes when that file is there.
+TEST_CASE(the_nvfp4_trunk_stays_close_to_bf16) {
+    std::vector<const char *> paths = {golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH};
+    if (std::FILE *file = std::fopen(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH, "rb")) {
+        std::fclose(file);
+        paths.push_back(golden::FULL_DESIGN2_BF16_HEADS_SHARED_PATH);
+    }
+    const auto backbone = [](const std::string &name) { return !name.contains("_head."); };
+    const auto trunk = [](const std::string &name) { return name.contains("backbone.") && !name.contains("encoder"); };
+    int files_checked = 0;
+    for (const char *path : paths) {
+        Fixture fixture;
+        open_fixture(fixture, path);
+        const PolicyShape &shape = fixture.policy.shape;
+        if (shape.sizes.hidden_width % 128 != 0 || shape.concat_width % 128 != 0) {
+            test::note(std::format("{}: hidden {} and concatenated width {} are not both multiples of 128: skipped", path,
+                                   shape.sizes.hidden_width, shape.concat_width));
+            gpu::device_close(fixture.device);
+            continue;
+        }
+        ++files_checked;
+        const int rows = fixture.row_count;
+        const Fp8Options tensor_options{.emulation = Fp8Emulation::all, .native = true};
+        const Fp8Options nvfp4_options{.emulation = Fp8Emulation::all, .native = true, .nvfp4_trunk = true};
+        const Passes plain = run_passes(fixture, Fp8Options{}, rows);
+        const Passes tensor = run_passes(fixture, tensor_options, rows);
+        const Passes nvfp4 = run_passes(fixture, nvfp4_options, rows);
+        const Passes nvfp4_again = run_passes(fixture, nvfp4_options, rows);
+        CHECK(nvfp4_again.logits == nvfp4.logits);
+        CHECK(nvfp4_again.values == nvfp4.values);
+        CHECK(nvfp4_again.grads == nvfp4.grads);
+        // another stream of stochastic roundings (what another rank has): the forward pass rounds to nearest and is
+        // the same, the gradients are other numbers, as close to bf16 as the first stream's (checked below)
+        const Passes nvfp4_other_stream = run_passes(fixture, nvfp4_options, rows, 0x51ED270Bu);
+        CHECK(nvfp4_other_stream.logits == nvfp4.logits);
+        CHECK(nvfp4_other_stream.values == nvfp4.values);
+        CHECK(nvfp4_other_stream.grads != nvfp4.grads);
+        // The rollout's pass computes what the training pass computes, up to the blocks whose scale leaves ue4m3's
+        // normal range: the training pass's kernels write an operand at the tensor shift of the pass before (0 to 2
+        // binades above the one of its largest magnitude), the rollout's pass quantizes at that one, and the two give
+        // the same values wherever a block's scale is a normal number at both.
+        const Closeness inference_logits = closeness(nvfp4.inference_logits, nvfp4.logits);
+        const Closeness inference_values = closeness(nvfp4.inference_values, nvfp4.values);
+        test::note(std::format("{}: rollout pass against training pass: logits cosine {:.7f} (largest difference {:.2e} of the "
+                               "largest logit), values {:.7f}", path, inference_logits.cosine, inference_logits.relative_to_peak,
+                               inference_values.cosine));
+        CHECK(inference_logits.cosine >= 0.9999);
+        CHECK(inference_values.cosine >= 0.9999);
+        CHECK(nvfp4.logits != tensor.logits);  // other numbers than the per-tensor FP8 recipe's
+        size_t not_finite = 0;
+        for (float value : nvfp4.grads) not_finite += !std::isfinite(value);
+        CHECK_EQ(not_finite, size_t{0});
+        const Closeness tensor_logits = closeness(tensor.logits, plain.logits), nvfp4_logits = closeness(nvfp4.logits, plain.logits);
+        const Closeness tensor_values = closeness(tensor.values, plain.values), nvfp4_values = closeness(nvfp4.values, plain.values);
+        const LeastCosine tensor_gradients = least_gradient_cosine(fixture.policy.layout, tensor.grads, plain.grads, backbone);
+        const LeastCosine nvfp4_gradients = least_gradient_cosine(fixture.policy.layout, nvfp4.grads, plain.grads, backbone);
+        const LeastCosine tensor_trunk = least_gradient_cosine(fixture.policy.layout, tensor.grads, plain.grads, trunk);
+        const LeastCosine nvfp4_trunk = least_gradient_cosine(fixture.policy.layout, nvfp4.grads, plain.grads, trunk);
+        const Closeness all_gradients = closeness(nvfp4.grads, plain.grads), tensor_all_gradients = closeness(tensor.grads, plain.grads);
+        test::note(std::format("{} ({} rows), against bf16: logits cosine FP8 {:.5f}, NVFP4 {:.5f}; values {:.5f}, {:.5f}; "
+                               "whole gradient cosine {:.4f}, {:.4f}; least backbone gradient cosine {:.4f} ({}), {:.4f} ({}); "
+                               "least trunk gradient cosine {:.4f} ({}), {:.4f} ({})",
+                               path, rows, tensor_logits.cosine, nvfp4_logits.cosine, tensor_values.cosine, nvfp4_values.cosine,
+                               tensor_all_gradients.cosine, all_gradients.cosine, tensor_gradients.cosine, tensor_gradients.name,
+                               nvfp4_gradients.cosine, nvfp4_gradients.name, tensor_trunk.cosine, tensor_trunk.name,
+                               nvfp4_trunk.cosine, nvfp4_trunk.name));
+        // measured at the production sizes (2026-11-25): 0.961, 0.878 and 0.918, where the per-tensor FP8 recipe has
+        // 0.996, 0.986 and 0.981: the noise of one mantissa bit, far from what a wiring error would give
+        CHECK(nvfp4_logits.cosine >= 0.93);
+        CHECK(nvfp4_values.cosine >= 0.80);
+        CHECK(all_gradients.cosine >= 0.85);
+        CHECK(closeness(nvfp4_other_stream.grads, plain.grads).cosine >= 0.85);
+        gpu::device_close(fixture.device);
+    }
+    if (files_checked == 0) test::note("no golden file with widths the NVFP4 trunk takes: nothing checked");
 }
 
 TEST_CASE(the_emulation_refuses_designs_it_is_not_implemented_for_only_when_switched_on) {

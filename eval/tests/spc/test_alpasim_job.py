@@ -193,7 +193,9 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
         assert expected in arguments, expected
     assert not any(argument.startswith("wizard.fuse_dir=") for argument in arguments)  # pyxis: no fuse tools
     environment = job["wizard_record"].with_name("wizard_args.txt.env").read_text().splitlines()
-    assert f"CWD {alpasim}" in environment
+    # in the run, not in AlpaSim's checkout: the wizard's config check writes Hydra's outputs/<date>/<time> into the
+    # working folder (job 10787 left one in the checkout)
+    assert f"CWD {wiz}" in environment
     assert "PYTHONDONTWRITEBYTECODE=1" in environment and "VIRTUAL_ENV=<unset>" in environment
     calls = program_calls(job)
     assert [call[0] for call in calls] == ["select", "cameras", "evaluate"]

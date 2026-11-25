@@ -9,9 +9,10 @@
   (default), `relu`, `rms`, `second` (the second network design: ReLU trunk and RMSNorm encoders),
   `second_bf16_heads` (the second design with `policy.fp32_heads=false`) or `second_bf16_heads_shared` (that with
   `extensions.shared_network=true`: one backbone for actor and critic). A sixth argument `disabled` (default),
-  `emulated`, `native` or `native_tensor` runs the FP8 emulation (`fp8_emulation=all`), its native products
-  (`fp8_kernels=native`, with the trainer's default scales `fp8_scaling=tensor_sticky`) or the native products
-  with `fp8_scaling=tensor` (the emulation's numbers); the options come from `trainer_fp8_options`, so the
+  `emulated`, `native`, `native_tensor` or `nvfp4` runs the FP8 emulation (`fp8_emulation=all`), its native products
+  (`fp8_kernels=native`, with the trainer's default scales `fp8_scaling=tensor_sticky`), the native products
+  with `fp8_scaling=tensor` (the emulation's numbers) or the NVFP4 trunk (`fp8_scaling=nvfp4`, shared design
+  only); the options come from `trainer_fp8_options`, so the
   benchmark times what a training with these settings runs. MFU then counts native products against the FP8 peak. The stage
   table runs the stages one by one; the `inference of ... rows` line below it is the real, overlapped inference
   pass. `spc_bench peak [seconds]` repeats the bf16 and FP8 peak measurements; `spc_bench fp8 [rows] [repeats]`

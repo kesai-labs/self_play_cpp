@@ -27,7 +27,7 @@ ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # 
 REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
-    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME"
+    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME SPC_REFERENCE_ROOT"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -144,10 +144,14 @@ def assert_refused(result, message):
 def test_a_run_inside_the_project_folder_reaches_the_job(site, script):
     run_dir = make_run(site["inside"])
     # what the submitting shell could carry: none of it may decide where the job's home and the project folder are
-    carried = {"EXTERNAL_HOME": site["outside"], "HOME": site["outside"]}
+    carried = {"EXTERNAL_HOME": site["outside"], "HOME": site["outside"], "SPC_REFERENCE_ROOT": site["outside"]}
     settings = reported(run_site_script(site, script, RUN_DIR=run_dir, **carried, **own_city_bins(site)))
     assert settings["RUN_DIR"] == str(run_dir)
     assert settings["EXTERNAL_HOME"] == REAL_HOME
+    # what scripts/slurm/build_spc_program.sh configures with: the reference's checkout in the real home, where it
+    # exists (on the cluster; CMake's own default is the dev PC's layout)
+    reference = Path(REAL_HOME) / "PufferDrive"
+    assert settings["SPC_REFERENCE_ROOT"] == (str(reference) if reference.is_dir() else "<unset>")
     assert settings["HOME"] == str(site["root"] / "experiments" / "home")
     assert Path(settings["HOME"]).is_dir()
     assert settings["PYTHONDONTWRITEBYTECODE"] == "1"

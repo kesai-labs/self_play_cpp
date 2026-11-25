@@ -531,12 +531,15 @@ FlopWindow trainer_flop_window(int64_t window_agent_steps, int64_t window_traine
     if (peaks.bf16 <= 0.0 || window_agent_steps <= 0) return window;
     const bool has_fp8_products = flops.forward_fp8 > 0.0 || flops.forward_and_backward_fp8 > 0.0;
     SPC_CHECK(!has_fp8_products || peaks.fp8 > 0.0, "a policy with FP8 products needs the measured FP8 peak");
-    // an FP8 FLOP weighs peaks.bf16 / peaks.fp8 FLOPs of bf16-peak time
+    const bool has_fp4_products = flops.forward_fp4 > 0.0 || flops.forward_and_backward_fp4 > 0.0;
+    SPC_CHECK(!has_fp4_products || peaks.fp4 > 0.0, "a policy with FP4 products needs the measured FP4 peak");
+    // an FP8 FLOP weighs peaks.bf16 / peaks.fp8 FLOPs of bf16-peak time, an FP4 FLOP peaks.bf16 / peaks.fp4
     const double fp8_weight = has_fp8_products ? peaks.bf16 / peaks.fp8 : 1.0;
-    auto weighted = [&](double all, double fp8) { return all - fp8 + fp8 * fp8_weight; };
-    window.rollout_model = (double) window_agent_steps * weighted(flops.forward, flops.forward_fp8);
-    window.train_model =
-        (double) window_trained_transitions * weighted(flops.forward_and_backward, flops.forward_and_backward_fp8);
+    const double fp4_weight = has_fp4_products ? peaks.bf16 / peaks.fp4 : 1.0;
+    auto weighted = [&](double all, double fp8, double fp4) { return all - fp8 - fp4 + fp8 * fp8_weight + fp4 * fp4_weight; };
+    window.rollout_model = (double) window_agent_steps * weighted(flops.forward, flops.forward_fp8, flops.forward_fp4);
+    window.train_model = (double) window_trained_transitions *
+                         weighted(flops.forward_and_backward, flops.forward_and_backward_fp8, flops.forward_and_backward_fp4);
     window.model = window.rollout_model + window.train_model;
     window.peak = peaks.bf16 * window_seconds;
     window.rollout_peak = peaks.bf16 * rollout_seconds;
@@ -685,6 +688,8 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     epoch_selection_create(trainer.device, trainer.selection, trainer.sizes.batch_size);
     int chunk_rows = choose_chunk_rows(trainer);
     update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size);
+    // NVFP4 trunk: every rank rounds its gradients with offsets of its own (TrainWorkspace::nvfp4_stream)
+    trainer.update.train.nvfp4_stream = (uint32_t) (trainer.sampling_seed ^ (trainer.sampling_seed >> 32));
     trainer.param_checksum = gpu::device_alloc<double>(trainer.device, 1, "trainer.param_checksum");
     trainer.counters.best_score = -std::numeric_limits<double>::infinity();
     initialise_parameters(trainer, train_seed);
@@ -712,7 +717,11 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                                  : "");
             }
             std::println("FP8 scales: {}",
-                         trainer.policy.fp8.block_scaling
+                         trainer.policy.fp8.nvfp4_trunk
+                             ? "one per tensor; the trunk's forward products and input gradients read NVFP4 operands "
+                               "(4-bit values, a scale per block of 16, gradients rounded stochastically; other numbers "
+                               "than the emulation's)"
+                         : trainer.policy.fp8.block_scaling
                              ? "one per block of 32 values along the summed dimension (MXFP8; other numbers than the "
                                "emulation's)"
                              : trainer.policy.fp8.sticky_gradient_scale
@@ -739,6 +748,15 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                          comm.rank, trainer.device.name, trainer.peaks.fp8 / 1e12,
                          100.0 * trainer.flops.forward_fp8 / trainer.flops.forward,
                          100.0 * trainer.flops.forward_and_backward_fp8 / trainer.flops.forward_and_backward);
+        }
+        // the FP4 peak only for a policy with an NVFP4 trunk
+        if (trainer.flops.forward_fp4 > 0.0 || trainer.flops.forward_and_backward_fp4 > 0.0) {
+            trainer.peaks.fp4 = gpu::measure_tensor_core_peak_flops_per_second(trainer.device, gpu::TensorCorePrecision::fp4);
+            std::println("rank {}: {} tensor-core peak {:.1f} TFLOP/s (FP4, fp32 accumulation); FP4 products: {:.1f} % of "
+                         "the forward FLOPs, {:.1f} % of forward + backward",
+                         comm.rank, trainer.device.name, trainer.peaks.fp4 / 1e12,
+                         100.0 * trainer.flops.forward_fp4 / trainer.flops.forward,
+                         100.0 * trainer.flops.forward_and_backward_fp4 / trainer.flops.forward_and_backward);
         }
     }
 

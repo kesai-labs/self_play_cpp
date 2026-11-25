@@ -133,6 +133,62 @@ before the epilogue. Which products are native:
 - The kernels take widths that are multiples of 64 (the trunk's 1152 and 1024, the tests' 384 and 64).
 - MFU counts the native products against the measured FP8 peak (`policy_matmul_flops_per_transition(shape, fp8)`).
 
+### NVFP4 trunk
+`extensions.fp8_scaling: nvfp4` (`Fp8Options::nvfp4_trunk`; user, 2026-11-25: an ablation next to FP8; PLAN.md,
+entries of 2026-11-25 from 11:34) runs the trunk's forward products and input gradients on 4-bit operands
+(`gpu/gpu_api.h`, "NVFP4"): values in e2m1 (0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives), two per byte, a ue4m3
+scale byte per block of 16 values along the summed dimension, a power-of-two scale per tensor. The tensor cores
+multiply the block scales in (`mma ... kind::mxf4nvf4.block_scale.scale_vec::4X`, 64 products per instruction: twice
+the FP8 instruction's at the same instruction rate, 1,968 against 972 TFLOP/s on an RTX 5090).
+
+- **The recipe** (NVIDIA, "Pretraining Large Language Models with NVFP4", arXiv 2509.25149, where it fits this
+  network): activations and weights are rounded to nearest even, the weights in tiles of 16 x 16 with one scale each,
+  so that the forward product and the input gradient read the same rounded weight (`spc_nvfp4_quantize_weight`, at
+  every refresh); gradients are rounded stochastically (a hash of row, column, a pass counter and the rank's seed:
+  a seed gives the same model every time, and every rank has offsets of its own, `TrainWorkspace::nvfp4_stream`;
+  with the same offsets on all ranks their rounding errors would be correlated and the mean gradient noisier). The
+  heads stay bf16 and the encoders keep their FP8 products, as NVIDIA keeps the first and last layers in higher
+  precision.
+- **What stays FP8: the trunk's weight gradients.** They sum over the rows, so their operands would need blocks along
+  the batch dimension: a second copy of every activation and gradient in another layout. They read the e4m3 codes of
+  a layer's input and the e5m2 codes of its output gradient, as in the native FP8 trunk; the kernels that write a
+  tensor's NVFP4 codes write those codes beside them. NVIDIA's random Hadamard transform belongs to an NVFP4 weight
+  gradient and is not there.
+- **Who writes the operands:** the products themselves (`spc_nvfp4_linear_forward_relu_codes`,
+  `spc_nvfp4_linear_backward_input_masked_codes`, and the heads' gradient sum with its NVFP4 copy): the epilogue takes
+  the largest magnitude of each block of 16 outputs, writes the scale byte and the codes at the tensor shift of the
+  pass before, and a second launch writes them again only when that shift is not 0 to 2 binades above the one of the
+  output's largest magnitude. A shift that is too large by s makes the scale bytes 2^s times smaller and leaves the
+  values alone as long as a block's scale stays a normal ue4m3 number, so the prediction costs nothing (the FP8 codes
+  beside them follow the FP8 rules: the inputs' exactly, the gradients' with the slack of `tensor_sticky`). Layer
+  0's input is the encoders' pooled output, and their forward kernels write its NVFP4 codes the same way
+  (`SpcPooledCodes::nvfp4_codes`; every encoder's columns start and end on a multiple of 16, so a block lies in one
+  encoder), with `spc_nvfp4_resolve_codes_bf16` as the launch that quantizes again when the predicted shift does not
+  hold. No tensor of the trunk takes a quantization pass of its own. The rollout's pass does the same without the
+  FP8 codes, and computes the training pass's values.
+- **The conversions:** rounding to nearest is the GPU's own instruction (`cvt.rn.satfinite.e2m1x2.f32`, two values
+  per instruction); the stochastic one exists on other chips only (`cvt.rs`: sm_100a, sm_103a), so the gradients'
+  rounding is integer arithmetic on the float's bits (`f32_to_e2m1_stochastic`).
+- **Speed, 393,216 rows (2026-11-25, `spc_bench ... second_bf16_heads_shared nvfp4` against `native`, back to
+  back):** PRO 6000: update 51.24 ms against 51.87 ms (-1.2 %), inference of 16,384 rows 0.726 ms against 0.773 ms
+  (-6 %); in a 2-rank training 54.5 ms against 55.3 ms per optimizer step. RTX 5090: update 57.2 ms against
+  59.6 ms, inference 0.774 ms against 0.836 ms (plain FP8 runs at half rate on that card, so it gains more).
+  The products are 1.2 to 1.4 times faster than the FP8 ones, not the 2 times of the instruction: by Nsight Compute
+  the NVFP4 forward product spends 46 % of its time in the k steps (20 % at the tensor-core instructions
+  themselves), 38 % in the epilogue and 15 % in the per-stage loading, with the tensor cores 45 % busy. And the
+  update gets less than the products give: the heads' gradient sum writes a second copy (+0.27 ms on the PRO 6000),
+  the weights are quantized at every step (+0.20 ms), four encoders write layer 0's codes (+0.5 ms), and the weight
+  gradients are FP8 as before. PLAN.md (2026-11-25) has the steps, the profiles and what more would take.
+- **A tensor that is not finite** has no NVFP4 codes (e2m1 has no NaN, and a NaN scale byte does not make the tensor
+  cores' product NaN): its tensor shift is `SPC_NVFP4_SHIFT_NOT_FINITE`, and a product with such an operand multiplies
+  its sums by NaN, which is what the NaN codes of an FP8 tensor give.
+- **Needs** `fp8_kernels: native`, `fp8_emulation: all`, a shared network, and a hidden width and a concatenated
+  encoder width that are multiples of 128 (the products' k steps are 64 values, two to a tile row of 64 bytes).
+- **MFU** counts these products against the FP4 peak (`PolicyFlops::forward_fp4`, `TensorCorePrecision::fp4`).
+- **How close to bf16** (production sizes, the golden batch of 512 rows; `the_nvfp4_trunk_stays_close_to_bf16`):
+  logits cosine 0.961 (per-tensor FP8: 0.996), values 0.878 (0.986), whole gradient 0.918 (0.981): the noise of one
+  mantissa bit in three layers.
+
 ## Things to know
 - The parameter buffer holds all actor tensors, then all critic tensors, so the two gradient-clipping groups are
   contiguous ranges. Checkpoint files use state_dict order (both backbones, then both heads).

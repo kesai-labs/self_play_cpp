@@ -176,7 +176,10 @@ struct LtSpec {
     int64_t m, n, k;
     cudaDataType_t a_type, b_type, c_type, d_type;
     cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
-    const float *a_scale = nullptr, *b_scale = nullptr, *d_scale = nullptr;
+    const void *a_scale = nullptr, *b_scale = nullptr;
+    const float *d_scale = nullptr;
+    // cublasLtMatmulMatrixScale_t of a_scale and b_scale; 0: a float32 scalar each
+    int32_t a_scale_mode = 0, b_scale_mode = 0;
     float *amax_d = nullptr;
     const void *bias = nullptr;  // BIAS / RELU_AUX_BIAS: bf16 [m]; BGRADB: the bias gradient's output, bf16 [n]
     void *aux = nullptr;         // RELU_AUX_BIAS: mask out; DRELU: mask in
@@ -195,6 +198,8 @@ LtProduct lt_product(cublasLtHandle_t handle, const LtSpec &spec) {
     set(CUBLASLT_MATMUL_DESC_EPILOGUE, spec.epilogue);
     if (spec.a_scale) set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, spec.a_scale);
     if (spec.b_scale) set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, spec.b_scale);
+    if (spec.a_scale_mode != 0) set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, spec.a_scale_mode);
+    if (spec.b_scale_mode != 0) set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, spec.b_scale_mode);
     if (spec.d_scale) set(CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, spec.d_scale);
     if (spec.amax_d) set(CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, spec.amax_d);
     if (spec.bias) {
@@ -299,6 +304,206 @@ void check_mask(const char *label, const uint8_t *theirs_device, const uint8_t *
     }
     std::println("  check {:<56} {} of {} bits differ ({} where our output is 0, {} set by cuBLAS only)", label,
                  differing, count * 8, at_zero, set_by_them);
+}
+
+// ---- NVFP4 (scratch of 2026-11-25) --------------------------------------------------------------------------------
+double e2m1_value(uint32_t code) {
+    static const double magnitude[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    return (code & 8u) ? -magnitude[code & 7u] : magnitude[code & 7u];
+}
+double ue4m3_value(uint32_t byte) {
+    const int exponent = (byte >> 3) & 15, mantissa = byte & 7;
+    return exponent == 0 ? std::ldexp(mantissa / 8.0, -6) : std::ldexp(1.0 + mantissa / 8.0, exponent - 7);
+}
+// Block scales between 0.5 and 2 (ue4m3 bytes), from a fixed seed.
+std::vector<uint8_t> random_scale_bytes(size_t count, uint64_t seed) {
+    static const uint8_t choices[5] = {0x30, 0x34, 0x38, 0x3C, 0x40};  // 0.5, 0.75, 1, 1.5, 2
+    std::vector<uint8_t> bytes = random_bytes(count, seed);
+    for (uint8_t &byte : bytes) byte = choices[byte % 5];
+    return bytes;
+}
+
+// The naive NVFP4 products and quantizer of this scratch tree against the FP8 products above, and cuBLASLt's NVFP4
+// product where it accepts one. The operands are random codes: packed e2m1 ([rows][width / 2] bytes), a ue4m3 block
+// scale per 16 values, the tensor shifts of the FP8 section.
+void bench_nvfp4(cudaStream_t stream, cublasLtHandle_t handle, void *workspace, int32_t rows, int32_t in_width,
+                 int32_t out_width, const int32_t *x_shift, const int32_t *w_shift, const int32_t *g_shift,
+                 const uint16_t *bias, const std::vector<uint16_t> &bias_host, const uint8_t *in_mask) {
+    const size_t x_count = static_cast<size_t>(rows) * static_cast<size_t>(in_width);
+    const size_t g_count = static_cast<size_t>(rows) * static_cast<size_t>(out_width);
+    const size_t w_count = static_cast<size_t>(out_width) * static_cast<size_t>(in_width);
+    const double product_flops = 2.0 * rows * static_cast<double>(in_width) * out_width;
+    const std::vector<uint8_t> x4_host = random_bytes(x_count / 2, 11), w4_host = random_bytes(w_count / 2, 12);
+    const std::vector<uint8_t> x4_scales_host = random_scale_bytes(x_count / 16, 15), w4_scales_host = random_scale_bytes(w_count / 16, 16);
+    uint8_t *x4 = upload(x4_host), *w4 = upload(w4_host);
+    uint8_t *x4_scales = upload(x4_scales_host), *w4_scales = upload(w4_scales_host);
+    uint8_t *g4 = upload(random_bytes(g_count / 2, 13)), *g4_scales = upload(random_scale_bytes(g_count / 16, 17));
+    // the weight's transposed copy ([in][out / 2]) is its own random tensor here: only the time is read
+    uint8_t *wt4 = upload(random_bytes(w_count / 2, 14)), *wt4_scales = upload(random_scale_bytes(w_count / 16, 18));
+    auto *out_bf16 = static_cast<uint16_t *>(device_bytes(g_count * 2));
+    auto *out_mask = static_cast<uint8_t *>(device_bytes(static_cast<size_t>(spc_relu_mask_bytes(rows, out_width))));
+    auto *gin_bf16 = static_cast<uint16_t *>(device_bytes(x_count * 2));
+    auto *amax = static_cast<uint32_t *>(device_bytes(4));
+
+    time_calls(stream, "ours   NVFP4 forward: bf16 + mask + amax (naive)", product_flops, [&] {
+        SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
+        SPC_CUDA(spc_nvfp4_linear_forward_relu(stream, x4, x_shift, x4_scales, w4, w_shift, w4_scales, bias, in_width,
+                                               out_width, rows, out_bf16, out_mask, amax));
+    });
+    {
+        // the first rows against the sums written out on the host: relu(2^(sx + sw) sum + bias), within one bf16 step
+        const int32_t check_rows = std::min(rows, 48);
+        const std::vector<uint16_t> out = download(out_bf16, static_cast<size_t>(check_rows) * out_width);
+        const double tensor_scale = std::ldexp(1.0, download(x_shift, 1)[0] + download(w_shift, 1)[0]);
+        size_t outside = 0, nonzero = 0;
+        double worst = 0.0;
+        for (int32_t r = 0; r < check_rows; ++r) {
+            for (int32_t o = 0; o < out_width; ++o) {
+                double sum = 0.0;
+                for (int32_t k = 0; k < in_width; ++k) {
+                    const uint32_t x_code = (x4_host[static_cast<size_t>(r) * (in_width / 2) + k / 2] >> (4 * (k & 1))) & 15u;
+                    const uint32_t w_code = (w4_host[static_cast<size_t>(o) * (in_width / 2) + k / 2] >> (4 * (k & 1))) & 15u;
+                    sum += e2m1_value(x_code) * ue4m3_value(x4_scales_host[static_cast<size_t>(r) * (in_width / 16) + k / 16]) *
+                           e2m1_value(w_code) * ue4m3_value(w4_scales_host[static_cast<size_t>(o) * (in_width / 16) + k / 16]);
+                }
+                const double expected = std::max(0.0, sum * tensor_scale + bf16_value(bias_host[static_cast<size_t>(o)]));
+                const double got = bf16_value(out[static_cast<size_t>(r) * out_width + o]);
+                const double step = std::ldexp(1.0, std::ilogb(std::max(std::fabs(expected), 1e-30)) - 7);  // one bf16 step
+                nonzero += got != 0.0;
+                if (std::fabs(got - expected) > step) ++outside;
+                worst = std::max(worst, std::fabs(got - expected) / step);
+            }
+        }
+        std::println("  check {:<56} {} of {} values more than one bf16 step from the host's sums (worst {:.2f} steps; {} are not 0)",
+                     "NVFP4 forward, first rows against the host", outside, static_cast<size_t>(check_rows) * out_width, worst, nonzero);
+    }
+    time_calls(stream, "ours   NVFP4 input gradient: bf16 + mask + amax (naive)", product_flops, [&] {
+        SPC_CUDA(cudaMemsetAsync(amax, 0, 4, stream));
+        SPC_CUDA(spc_nvfp4_linear_backward_input_masked(stream, g4, g_shift, g4_scales, wt4, w_shift, wt4_scales, in_mask,
+                                                        in_width, out_width, rows, gin_bf16, amax));
+    });
+
+    // ---- the quantizer, on the forward product's bf16 output ([rows][out_width], about half zeros after the ReLU)
+    {
+        // the quantizer takes the tensor's largest magnitude as the product before reports it: here from a pass
+        const int32_t sample_rows = std::min(rows, 256);
+        const std::vector<uint16_t> sample = download(out_bf16, static_cast<size_t>(sample_rows) * out_width);
+        SPC_CUDA(spc_nvfp4_amax_bf16(stream, out_bf16, static_cast<int64_t>(g_count), amax));
+        auto *shift_word = static_cast<int32_t *>(device_bytes(4));
+        auto *codes = static_cast<uint8_t *>(device_bytes(g_count / 2));
+        auto *scales = static_cast<uint8_t *>(device_bytes(g_count / 16));
+        auto *mx_codes = static_cast<uint8_t *>(device_bytes(g_count));
+        auto *mx_scales = static_cast<uint8_t *>(device_bytes(static_cast<size_t>(rows) * spc_mx_scale_stride(out_width)));
+        time_calls(stream, "pass   bf16 -> NVFP4 codes + block scales, nearest (naive)", 0.0, [&] {
+            SPC_CUDA(spc_nvfp4_quantize_bf16_rows(stream, out_bf16, rows, out_width, out_width, amax, 0, 0u, codes, scales, shift_word, 0, nullptr, nullptr));
+        });
+        const int32_t shift = download(shift_word, 1)[0];
+        {
+            // the first rows: every value is the block's grid value nearest to it (grid: e2m1 * the block's scale)
+            const std::vector<uint8_t> code_bytes = download(codes, static_cast<size_t>(sample_rows) * (out_width / 2));
+            const std::vector<uint8_t> scale_bytes = download(scales, static_cast<size_t>(sample_rows) * (out_width / 16));
+            size_t not_nearest = 0, saturated = 0;
+            double error_sum = 0.0, value_sum = 0.0;
+            for (int32_t r = 0; r < sample_rows; ++r) {
+                for (int32_t c = 0; c < out_width; ++c) {
+                    const double value = bf16_value(sample[static_cast<size_t>(r) * out_width + c]);
+                    const double unit = ue4m3_value(scale_bytes[static_cast<size_t>(r) * (out_width / 16) + c / 16]) * std::ldexp(1.0, shift);
+                    const uint32_t code = (code_bytes[static_cast<size_t>(r) * (out_width / 2) + c / 2] >> (4 * (c & 1))) & 15u;
+                    const double stored = e2m1_value(code) * unit;
+                    double best = 1e300;
+                    for (uint32_t candidate = 0; candidate < 16; ++candidate) best = std::min(best, std::fabs(value - e2m1_value(candidate) * unit));
+                    if (std::fabs(value - stored) > best * (1.0 + 1e-6) + 1e-30) ++not_nearest;
+                    saturated += std::fabs(value) > 6.0 * unit;
+                    error_sum += std::fabs(value - stored);
+                    value_sum += std::fabs(value);
+                }
+            }
+            std::println("  check {:<56} {} of {} values not the nearest grid value ({} beyond 6 units); mean |error| / mean |value| {:.4f}",
+                         "NVFP4 quantizer, first rows against the host", not_nearest, static_cast<size_t>(sample_rows) * out_width,
+                         saturated, value_sum > 0.0 ? error_sum / value_sum : 0.0);
+        }
+        time_calls(stream, "pass   bf16 -> NVFP4 codes + block scales, stochastic (naive)", 0.0, [&] {
+            SPC_CUDA(spc_nvfp4_quantize_bf16_rows(stream, out_bf16, rows, out_width, out_width, amax, 1, 12345u, codes, scales, shift_word, 0, nullptr, nullptr));
+        });
+        time_calls(stream, "pass   bf16 -> NVFP4 stochastic + e5m2 codes in one read", 0.0, [&] {
+            SPC_CUDA(spc_nvfp4_quantize_bf16_rows(stream, out_bf16, rows, out_width, out_width, amax, 1, 12345u, codes, scales, shift_word,
+                                                  SPC_FP8_E5M2, mx_codes, shift_word + 0));
+        });
+        time_calls(stream, "pass   bf16 -> MXFP8 e4m3 codes + block scales (existing)", 0.0, [&] {
+            SPC_CUDA(spc_mx_quantize_bf16(stream, out_bf16, rows, out_width, out_width, SPC_FP8_E4M3, mx_codes, mx_scales,
+                                          nullptr, nullptr));
+        });
+        for (void *pointer : {static_cast<void *>(codes), static_cast<void *>(scales), static_cast<void *>(mx_codes),
+                              static_cast<void *>(mx_scales), static_cast<void *>(shift_word)}) {
+            SPC_CUDA(cudaFree(pointer));
+        }
+    }
+
+    // ---- cuBLASLt's NVFP4 product: TN as its FP8 forward product, D [out][rows] bf16. Its scale tensors are tiles of
+    // 128 x 4 bytes (cuBLAS documentation, "1D Block Scaling Factors Layout"); every byte is 1.0 here, so no layout
+    // is needed for the time.
+    {
+        auto tile_bytes = [](int64_t outer, int64_t k) { return static_cast<size_t>((outer + 127) / 128 * ((k / 16 + 3) / 4) * 512); };
+        const size_t a_scale_bytes = tile_bytes(out_width, in_width), b_scale_bytes = tile_bytes(rows, in_width);
+        auto *a_scales = static_cast<uint8_t *>(device_bytes(a_scale_bytes));
+        auto *b_scales = static_cast<uint8_t *>(device_bytes(b_scale_bytes));
+        SPC_CUDA(cudaMemset(a_scales, 0x38, a_scale_bytes));
+        SPC_CUDA(cudaMemset(b_scales, 0x38, b_scale_bytes));
+        LtSpec forward{CUBLAS_OP_T, CUBLAS_OP_N, out_width, rows, in_width, CUDA_R_4F_E2M1, CUDA_R_4F_E2M1, CUDA_R_16BF,
+                       CUDA_R_16BF};
+        forward.a_scale = a_scales;
+        forward.b_scale = b_scales;
+        forward.a_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        forward.b_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        time_lt(stream, handle, workspace, "cuBLAS NVFP4 forward TN: bf16, no epilogue", product_flops, forward, w4, x4,
+                out_bf16, out_bf16);
+        LtSpec forward_relu = forward;
+        forward_relu.epilogue = CUBLASLT_EPILOGUE_RELU_AUX_BIAS;
+        forward_relu.bias = bias;
+        forward_relu.aux = out_mask;
+        forward_relu.aux_ld = spc_relu_mask_row_bits(out_width);
+        time_lt(stream, handle, workspace, "cuBLAS NVFP4 forward TN: bf16 + bias + relu + mask", product_flops, forward_relu,
+                w4, x4, out_bf16, out_bf16);
+        // the weight gradient's shape: the sum runs over the rows (K = rows), [out] x [in] outputs. Operands [width][rows / 2].
+        if (rows % 128 == 0) {
+            const size_t ga_scale_bytes = tile_bytes(out_width, rows), gb_scale_bytes = tile_bytes(in_width, rows);
+            auto *ga_scales = static_cast<uint8_t *>(device_bytes(ga_scale_bytes));
+            auto *gb_scales = static_cast<uint8_t *>(device_bytes(gb_scale_bytes));
+            SPC_CUDA(cudaMemset(ga_scales, 0x38, ga_scale_bytes));
+            SPC_CUDA(cudaMemset(gb_scales, 0x38, gb_scale_bytes));
+            auto *gw = static_cast<uint16_t *>(device_bytes(w_count * 2));
+            LtSpec weight{CUBLAS_OP_T, CUBLAS_OP_N, out_width, in_width, rows, CUDA_R_4F_E2M1, CUDA_R_4F_E2M1, CUDA_R_16BF,
+                          CUDA_R_16BF};
+            weight.a_scale = ga_scales;
+            weight.b_scale = gb_scales;
+            weight.a_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            weight.b_scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            weight.reduce_in_float32_only = true;
+            time_lt(stream, handle, workspace, "cuBLAS NVFP4 weight gradient TN (K = rows): bf16", product_flops, weight, g4, x4,
+                    gw, gw);
+            LtSpec weight8{CUBLAS_OP_T, CUBLAS_OP_N, out_width, in_width, rows, CUDA_R_8F_E5M2, CUDA_R_8F_E4M3, CUDA_R_16BF,
+                           CUDA_R_16BF};
+            const float unit = 1.0f;
+            const float *unit_scale = upload(std::vector<float>{unit});
+            weight8.a_scale = unit_scale;
+            weight8.b_scale = unit_scale;
+            weight8.reduce_in_float32_only = true;
+            // FP8 operands of the same shape need twice the bytes: fresh random codes
+            uint8_t *g8 = upload(random_codes(g_count, SPC_FP8_E5M2, 21)), *x8 = upload(random_codes(x_count, SPC_FP8_E4M3, 22));
+            time_lt(stream, handle, workspace, "cuBLAS FP8 weight gradient TN (K = rows): bf16", product_flops, weight8, g8, x8,
+                    gw, gw);
+            for (const void *pointer : std::initializer_list<const void *>{ga_scales, gb_scales, gw, unit_scale, g8, x8}) {
+                SPC_CUDA(cudaFree(const_cast<void *>(pointer)));
+            }
+        }
+        SPC_CUDA(cudaFree(a_scales));
+        SPC_CUDA(cudaFree(b_scales));
+    }
+    SPC_CUDA(cudaStreamSynchronize(stream));
+    for (const void *pointer : std::initializer_list<const void *>{x4, w4, x4_scales, w4_scales, g4, g4_scales, wt4, wt4_scales,
+                                                                   out_bf16, out_mask, gin_bf16, amax}) {
+        SPC_CUDA(cudaFree(const_cast<void *>(pointer)));
+    }
 }
 
 void bench_layer(cudaStream_t stream, cublasLtHandle_t handle, void *workspace, int sm_count, int32_t rows,
@@ -486,6 +691,9 @@ void bench_layer(cudaStream_t stream, cublasLtHandle_t handle, void *workspace, 
         }
     }
 
+    if (product_selected("nvfp4")) {
+        bench_nvfp4(stream, handle, workspace, rows, in_width, out_width, x_shift, w_shift, g_shift, bias, bias_host, in_mask);
+    }
     SPC_CUDA(cudaStreamSynchronize(stream));
     for (const void *pointer :
          std::initializer_list<const void *>{x, w, g, bias, x_shift, w_shift, g_shift, x_scale, w_scale, g_scale,

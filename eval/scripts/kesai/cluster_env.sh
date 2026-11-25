@@ -7,6 +7,8 @@
 #                   from the environment): it holds what the evaluations use and never change, the reference's
 #                   environment (VENV), the conda environments, CARLA, carla_garage, CaRL, nuplan-devkit, alpasim.
 #                   The site scripts take every such path from it.
+#   SPC_REFERENCE_ROOT the reference's checkout $EXTERNAL_HOME/PufferDrive where it exists (unset elsewhere), with
+#                   which scripts/slurm/build_spc_program.sh configures this repository's build.
 #   PROJECT_ROOT    on kesai: the folder everything this project writes must stay in, $EXTERNAL_HOME/self_play_cpp
 #                   (fixed here, never taken from the environment); require_inside_project <path> <what> fails for
 #                   a path outside it. The site scripts call it for RUN_DIR and for every other place they are told
@@ -47,6 +49,14 @@ EXTERNAL_HOME=$(getent passwd "$(id -un)" | cut -d: -f6)
 [ -n "$EXTERNAL_HOME" ] && [ -d "$EXTERNAL_HOME" ] \
     || { echo "cluster_env.sh: the user database names no home directory for $(id -un)" >&2; return 1 2>/dev/null || exit 1; }
 export EXTERNAL_HOME VENV=${VENV:-$EXTERNAL_HOME/PufferDrive/.venv}
+# CMake's SPC_REFERENCE_ROOT for the builds of scripts/slurm/build_spc_program.sh: the reference's checkout that VENV
+# belongs to. CMake's own default, ../PufferDrive next to the repository, is the dev PC's layout and missing here (a
+# fresh build folder failed to configure, job 10777). Only read; never taken from the submitting shell.
+if [ -d "$EXTERNAL_HOME/PufferDrive" ]; then
+    export SPC_REFERENCE_ROOT=$EXTERNAL_HOME/PufferDrive
+else
+    unset SPC_REFERENCE_ROOT
+fi
 source scripts/slurm/job_env.sh || return 1 2>/dev/null || exit 1
 echo "cluster: $CLUSTER  shared data: ${SHARED_DATA:-none}"
 
