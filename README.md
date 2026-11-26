@@ -58,6 +58,7 @@ variants of it.
 | new defaults (job 10770) | `cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000` | same options; executors, sticky FP8 scales, simulator passes 2 and 3, joint heads (commit 57ec9e7) | 3000 | 6 h 47 min | 41.25 M | 43.6 % | 5.686 |
 | 1,048,576-row minibatches, learning rate 0.001 (job 11043) | `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000` | new defaults with `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001` (commit 277ff0e) | 3000 | 6 h 44 min | 41.49 M | 44.1 % | 5.110 |
 | CaRL hyperparameters (job 11061) | `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000` | new defaults with the eleven settings named in section 1.3 (commit 277ff0e) | 3000 | 6 h 31 min | 42.91 M | 43.4 % | 2.605 |
+| 2 T samples (jobs 11078 and 11320) | `cpp_design2_bf16heads_shared_fp8native_sticky_2t_0085_3000` | new defaults with `train.total_timesteps=2000000000000` (commit 277ff0e) | 3000 | 13 h 18 min (two jobs, resumed at epoch 7,150) | 42.20 M | 42.8 % | 6.012 |
 
 - MFU compares runs only where the counted FLOPs and the number formats are the same. A shared backbone halves the
   FLOPs per transition while the rollout stays bound by the simulator, and FP8 products are counted against the FP8
@@ -83,6 +84,7 @@ contains each rank's wait for the slowest rank's rollout):
 | new defaults (10770) | 1.29 s (slowest rank 1.32 s) | 1.96 s | 3.25 s | 0.338 |
 | 1,048,576-row minibatches (11043) | 1.28 s (slowest rank 1.31 s) | 1.95 s | 3.24 s | 0.375 |
 | CaRL hyperparameters (11061), epochs of half the length | 0.64 s | 0.92 s | 1.56 s | 0.319 |
+| 2 T samples (11078 and 11320) | 1.31 s (slowest rank 1.34 s) | 1.87 s | 3.18 s | 0.319 |
 
 Last 100 epochs, where the filter keeps least and SPS is highest: 0085 11.4 to 11.5 M SPS (MFU 31.0 %, rollout 23 %,
 update 39 %); run 3 16.06 M (43.9 %, 50.2 %, 41.0 %); ReLU + RMS norm 17.10 M (47.9 %); + bf16 heads 18.31 M (51.2 %);
@@ -109,6 +111,7 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | new defaults, seed 3000 (10770) | 0.9063 | 0.8804 | 76.41 +- 3.54 | 90.84 +- 1.22 | 136 (128,529) | 0.8241 |
 | 1,048,576-row minibatches, learning rate 0.001 (11043) | 0.9095 | 0.8781 | 69.90 +- 0.75 | 90.40 +- 3.39 | 106 (160,089) | 0.8291 |
 | CaRL hyperparameters (11061) | 0.9248 | 0.8671 | 56.65 +- 2.14 | 82.72 +- 1.17 | 7,345 (2,456) | 0.7293 |
+| 2 T samples (11078 and 11320) | pending | pending | pending | pending | pending | |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -194,6 +197,16 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   |advantage| exceeded the value clip of 0.1. The shorter discount, the two clips and the horizon cannot be told
   apart in this run; the line-up leaves little room for them. The per-epoch KL is no measure of update size in these
   FP8 runs: it fell 7-fold while the learning rate fell 5,000-fold.
+- **2 T samples instead of 1 T** (jobs 11078 and 11320 against 10770: the same settings and seed with
+  `train.total_timesteps=2000000000000`, so the cosine schedule spans the 2 T): final return 6.012 against 5.686
+  (+5.7 %; score 0.801 against 0.785, 7.17 goals per episode against 6.80) at 42.20 M SPS, in 13 h 18 min of
+  training. The configuration's three FP8 seeds ended 1 T between 5.633 and 5.686; this is one seed. The return,
+  mean of the 100 epochs before each mark: 2.07 against 1.31 at 100 B, then behind job 10770 (3.32 against 4.62 at
+  400 B, 5.02 against 5.52 at 800 B, 5.41 against 5.69 at 1 T, where its learning rate was still half the start
+  value), job 10770's final return at about 1.4 T, 5.92 at 1.6 T and 6.07 at 1.8 T. 12 sudden score drops (the
+  definition above) against job 10770's 6, all but one in its first 0.6 T, where its learning rate stayed higher.
+  478,986 optimizer steps. The resume at epoch 7,150 (section 12) shows as one more drop: every scenario starts
+  afresh, the score fell to 0.006 and was back at 0.76 after 9 epochs.
 
 ### 1.4 Training return against samples, and what a run costs
 
@@ -1171,6 +1184,11 @@ approval of exactly this:
   approval so far named one run and is used up; a full run to confirm an optimization needs the user's word again;
 - the on-policy study (user, 2026-11-26, section 12): any number of 8-GPU trainings in `dev`, at most two jobs at a
   time (16 GPUs, its evaluations included), until Tuesday 2026-12-01 12:00, and the evaluations of its best run only;
+- the Muon study (user, 2026-11-26, section 12: "Ablate it ontop of the config from above. You may run at most 1 8 GPU
+  job for training. We need to tune the hyperparameters to see if muon is better. The target metric is
+  environment/episode_return not eval performance ... You have until next Tuesday 12:00"): 8-GPU trainings of Muon on
+  top of job 10770's configuration in `dev`, all inside one job at a time (the study runs them one after another in
+  one job), until Tuesday 2026-12-01 12:00; no evaluations;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -1316,12 +1334,28 @@ only read.
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **Muon ablation** (user, 2026-11-26: "Can you implement it as ablation for our codebase? where we also use adamw for
-  some parameters and muon for others?"). Built and tested on the dev PC (section 4.2), not yet on the cluster: the
-  code is in the working tree, uncommitted. A full run needs the user's go: section 2.4's command with
-  `extensions.optimizer=muon` (and the step RMS the user picks, 0.4 or 0.2, section 4.2), seed 3000, 1 T samples, the
-  next free run number, against job 10770. Local checks (20 epochs of the fastest configuration with AdamW and with
-  Muon at both step sizes, and a resume) are in `experiments/{adamw,muon}_smoke*` on the dev PC.
+- **Muon study** (user, 2026-11-26; approval in section 9.2; ends Tuesday 2026-12-01 12:00). Question: does Muon
+  (section 4.2), with its hyperparameters tuned, beat AdamW in `environment/episode_return` on job 10770's
+  configuration? Baseline: job 10770, final return 5.686 (mean of the last 100 epochs, section 1.1); the
+  configuration's three FP8 seeds ended between 5.633 and 5.686.
+  - Setting: job 10770's command (section 2.4: seed 3000, 1 T samples, the design and FP8 options, learning rate
+    5e-4 with the cosine schedule, AdamW on everything Muon does not step) with `extensions.optimizer=muon`. Tuned
+    first: Muon's step size `extensions.muon_update_rms` (0.4 first, then 0.2 or 0.8 by what 0.4 shows, then between
+    the best two); then `extensions.muon_momentum` and the weight decay at the best step size.
+  - Procedure: one job (`muon_study`) holds one 8-GPU node of `dev` and runs the queued trainings one after another, so
+    the study waits for a node once: `experiments/scratch/muon_study/study.sbatch` in the project folder (its header
+    says how), the queue `queue.txt` next to it, built from the tree `experiments/scratch/trees/muon` (commit 4911894).
+    A run that at 2.5 h or later has a 30-minute mean return more than 0.6 below job 10770's at the same samples and
+    below the best Muon run's is stopped (a `STOP` file in its directory), as in the on-policy study. Run numbers are
+    claimed with a plain `mkdir` of the next free `experiments/k_<n>_3000` when a run is queued (agreed with the
+    on-policy study, which does the same); wandb group `muon`.
+  - Local checks before the study (20 epochs of the fastest configuration with AdamW and with Muon at both step
+    sizes, and a resume) are in `experiments/{adamw,muon}_smoke*` on the dev PC. The comparison:
+    `experiments/scratch/muon_study/compare.py` on the dev PC (with the baselines' `metrics.jsonl` beside it). The
+    baselines' seed spread by sample mark (section 1.4's measure): 1.52 to 2.02 at 100 B, 3.00 to 3.19 at 200 B,
+    4.54 to 4.63 at 500 B, 5.16 to 5.22 at 700 B, 5.665 to 5.695 at 1 T.
+  - Job 11470 (`muon_study`, submitted 2026-11-26 19:05, waiting for a node).
+  - Runs: `k_0087_3000` Muon with `extensions.muon_update_rms=0.4` (queued).
 
 - **On-policy study** (user, 2026-11-26; approval in section 9.2; ends Tuesday 2026-12-01 12:00). Question: does
   full on-policy PPO, one optimizer step per rollout, match or beat job 10770's final return (5.686) in the same
@@ -1348,8 +1382,10 @@ item here when it is settled.
     winner; (3) the filter at the best size (threshold and top-k on a rollout about three times larger); (4) learning
     rate, entropy, `vf_coef`; (5) combination, a second seed if time is left. Final return: the mean of the last 100
     epochs and the mean over the last 5.4 min (the span of the baseline's last 100 epochs).
-  - Tree `experiments/scratch/trees/onpolicy` (commit 36ec38c); run names `k_0087_3000` on, wandb `self_play_cpp`,
-    group `onpolicy`; Stage A's trainings in `experiments/scratch/onpolicy_stage_a/`.
+  - Tree `experiments/scratch/trees/onpolicy` (commit 36ec38c); wandb `self_play_cpp`, group `onpolicy`; Stage A's
+    trainings in `experiments/scratch/onpolicy_stage_a/`. Run names: the next free `k_<n>_3000` from 0087 on, shared
+    with the Muon study (its own item): a number is claimed by a plain `mkdir experiments/k_<n>_3000` in the project
+    folder right before the run is queued (it fails when the folder exists), so the two studies' numbers interleave.
   - Stage A: job 11414 (submitted 2026-11-26 17:40, waiting for a node), 13 short trainings, script
     `experiments/scratch/onpolicy_stage_a/stage_a.sbatch`.
   - Runs: none yet.
@@ -1362,7 +1398,7 @@ item here when it is settled.
     home quota was full (section 9.3). Up to there it ran like job 10770: 40.7 M SPS at epoch 82, score 0.784 at
     epoch 7,150.
   - **Resumed as job 11320** (submitted 2026-11-26 12:43 on the user's word, the same command from the same tree;
-    running on `rtx-03` since 12:47, it should end at about 19:30). It continued from `trainer_state.safetensors` of
+    on `rtx-03` from 12:47, it ended at 19:23; sections 1.1 and 1.3). It continued from `trainer_state.safetensors` of
     epoch 7,150 with the run directory's own programs ("no build") and fresh simulator states, the first real resume
     in the new layout. Before the submission `metrics.jsonl` was cut to its first 7,150 lines, because the trainer
     appends on a resume and wandb's server already held 7,165 lines: so a line's position stays its epoch on both
@@ -1371,12 +1407,13 @@ item here when it is settled.
     `experiments/logs/train_11078_metrics_lines_7151_to_7165_cut_before_the_resume.jsonl`) and in the folder the
     resumed job's. Its first epochs score low because every scenario starts afresh (0.006 at epoch 7,151, 0.767 at
     7,244); the policy is unaffected.
-  - Its evaluation jobs 11079 to 11083 now depend on the new job (`scontrol update ... Dependency=afterok:11320`).
+  - Its evaluation jobs 11079 to 11083 depend on the new job (`scontrol update ... Dependency=afterok:11320`); the
+    first started at 19:24.
     11082 is longest6 v1, submitted before v1 left the default list; the user keeps it (2026-11-26).
   - It trains from a tree of its own, `experiments/scratch/trees/run_2t` (commit 277ff0e), which has to stay until
-    its evaluations have ended and is deleted then. When they have ended, fill in sections 1.1 and 1.2 (duration:
-    both jobs) and give the run directory `slurm_logs/` (with `train_11078.log`, `train_11320.log` and the file of
-    the cut lines) and `checkout/`.
+    its evaluations have ended and is deleted then. When they have ended, fill in section 1.2 and give the run
+    directory `slurm_logs/` (with `train_11078.log`, `train_11320.log` and the file of the cut lines) and
+    `checkout/`.
 - **`train.adv_filter_fixed_minibatch_count` is not checked against the rollout.** The rollout must hold that many
   minibatches of valid transitions (14 to 36 % of a rollout are masked), and the validation compares the minibatches
   with the whole rollout, not with its valid part: a horizon too short for the count passes and trains fewer
