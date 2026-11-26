@@ -12,11 +12,11 @@
 #SBATCH --partition dev
 # Self-play eval of one trained run on our cluster: our values for scripts/slurm/eval_selfplay_cpp.sh (this
 # repository's C++ evaluation, spc_eval), which documents the settings. It evaluates the reference's scenarios,
-# renders the replay pages of the failed episodes (RENDER_FILTER, CAPTURE_OBSERVATIONS) and writes the reference's
-# results layout, which the wandb report reads. The reference's Python job (scripts/slurm/eval_selfplay.sh with
-# parallel_eval.py) was removed after the C++ one matched it on two full runs (PLAN.md, 2026-11-23); it is in the
-# git history (commit a898fc9) and in the reference. Submit from the checkout root (eval/), once experiments/logs
-# exists:
+# renders the replay pages of the failed episodes (RENDER_FILTER, CAPTURE_OBSERVATIONS; at most 20 per shard,
+# MAX_RENDERED_FAILURES) and writes the reference's results layout, which the wandb report reads. The reference's
+# Python job (scripts/slurm/eval_selfplay.sh with parallel_eval.py) was removed after the C++ one matched it on two
+# full runs (PLAN.md, 2026-11-23); it is in the git history (commit a898fc9) and in the reference. Submit from the
+# checkout root (eval/), once experiments/logs exists:
 #   RUN_DIR=<run directory inside the project folder> sbatch -w <node> scripts/kesai/2_eval_selfplay.sh
 # TOTAL_SCENARIOS and SCENARIO_LENGTH empty = the benchmark's. WANDB_REPORT stays 0 (the C++ job refuses a report
 # of its own); with REPORT_TO_WANDB=1 the job reports its result to wandb at its end (eval_then_report.sh).

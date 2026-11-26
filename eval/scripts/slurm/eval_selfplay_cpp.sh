@@ -16,7 +16,7 @@
 # tidied output, which the wandb report reads: $RUN_DIR/eval/<benchmark>_<run name>/<stamp>/
 # evaluation_summary.json, details/ (episode_metrics.csv, resolved_benchmark.yaml, and with the render filter
 # selected_failures.csv and failure_episodes.csv) and obs_html/ (the replay pages of the failed episodes, about
-# 600 MB each with the observations, and their index.html). No Python, no .pt conversion.
+# 600 MB each with the observations, at most 20 per shard, and their index.html). No Python, no .pt conversion.
 # Submit from the checkout root (eval/), once experiments/logs exists:
 #   RUN_DIR=experiments/<run> sbatch scripts/slurm/eval_selfplay_cpp.sh
 # Settings, from the environment or edited here:
@@ -31,6 +31,9 @@
 #   EVAL_OUTPUT_DIR_NAME         results folder inside the run instead of eval
 #   RENDER_FILTER (all_infractions), CAPTURE_OBSERVATIONS (true)  replay pages of the failed episodes, as the Python
 #                                job; RENDER_FILTER= for none
+#   MAX_RENDERED_FAILURES        pages per shard at most, the first failed episodes (default: spc_eval's, 20; not in
+#                                the Python job, which rendered every one); null for every one. A weak policy's pages
+#                                once filled the cluster's home quota (README.md section 9.3)
 #   SPC_EVAL                     the program; default: this repository's build, made or brought up to date here by
 #                                scripts/slurm/build_spc_program.sh (under the build folder's lock: the run's other
 #                                evaluations build in the same checkout at once), which needs <repository>/toolchain
@@ -46,6 +49,7 @@ SCENARIO_LENGTH=${SCENARIO_LENGTH:-}
 EVAL_OUTPUT_DIR_NAME=${EVAL_OUTPUT_DIR_NAME:-}
 RENDER_FILTER=${RENDER_FILTER-all_infractions}
 CAPTURE_OBSERVATIONS=${CAPTURE_OBSERVATIONS:-true}
+MAX_RENDERED_FAILURES=${MAX_RENDERED_FAILURES:-}
 
 source scripts/slurm/job_env.sh || exit 1
 if [ "${WANDB_REPORT:-0}" != 0 ]; then
@@ -74,7 +78,7 @@ fi
 
 echo "START TIME: $(date)"
 start=$(date +%s)
-echo "run $RUN_DIR  maps ${MAP_DIR:-benchmark default}  output dir ${EVAL_OUTPUT_DIR_NAME:-eval}  scenarios ${TOTAL_SCENARIOS:-benchmark default}  scenario_length ${SCENARIO_LENGTH:-benchmark default}  replay pages ${RENDER_FILTER:-none} (observations $CAPTURE_OBSERVATIONS)"
+echo "run $RUN_DIR  maps ${MAP_DIR:-benchmark default}  output dir ${EVAL_OUTPUT_DIR_NAME:-eval}  scenarios ${TOTAL_SCENARIOS:-benchmark default}  scenario_length ${SCENARIO_LENGTH:-benchmark default}  replay pages ${RENDER_FILTER:-none} (per shard at most ${MAX_RENDERED_FAILURES:-the default of spc_eval}, observations $CAPTURE_OBSERVATIONS)"
 echo "$GPUS_PER_NODE ranks of $CPUS_PER_RANK CPUs, $WORKERS_PER_GPU env workers each, program $SPC_EVAL"
 cd "$PD" || exit 1  # the benchmark file and its map folder are relative to the checkout
 for attempt in 1 2 3; do
@@ -90,6 +94,7 @@ for attempt in 1 2 3; do
         ${SCENARIO_LENGTH:+env.scenario_length="$SCENARIO_LENGTH"} \
         ${EVAL_OUTPUT_DIR_NAME:+eval.output_dir_name="$EVAL_OUTPUT_DIR_NAME"} \
         ${RENDER_FILTER:+eval.render_filter="$RENDER_FILTER"} \
+        ${MAX_RENDERED_FAILURES:+eval.max_rendered_failures="$MAX_RENDERED_FAILURES"} \
         eval.capture_observations="$CAPTURE_OBSERVATIONS" \
         eval.output_name="$(basename "$RUN_DIR")"
     EVAL_STATUS=$?

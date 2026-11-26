@@ -272,8 +272,15 @@ int main(int argc, char **argv) {
     std::vector<EvalReplayEpisode> rendered;
     if (render_failures) {
         const std::vector<EvalReportRow> selected = eval_select_failures(setup->replay, result.rows);
-        std::println("rank {}: {} episodes selected by the render filter, playing them again for their pages",
-                     comm.rank, selected.size());
+        const size_t filtered = eval_select_render_rows(result.rows, setup->replay.render_filter_columns).size();
+        if (filtered > selected.size()) {
+            std::println("rank {}: {} episodes selected by the render filter, the first {} of them played again for "
+                         "their pages (eval.max_rendered_failures)",
+                         comm.rank, filtered, selected.size());
+        } else {
+            std::println("rank {}: {} episodes selected by the render filter, playing them again for their pages",
+                         comm.rank, selected.size());
+        }
         std::fflush(stdout);
         try {
             rendered = eval_render_failures(device, policy, *setup, selected, pages_dir, pin_workers);

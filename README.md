@@ -41,7 +41,8 @@ per rank, 134,217,728 per epoch), threshold advantage filter, 1e12 agent steps =
 Definitions, which reports keep (user, 2026-11-23): **SPS (whole run)** is the transitions per epoch divided by the
 mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean reads about 0.1 M higher). **MFU
 (whole run)** is weighted by time the same way. **Final return** is the mean `environment/episode_return` of the last
-100 epochs. Each row's configuration contains the rows above it.
+100 epochs. Each row's configuration contains the rows above it, down to "new defaults"; the rows below that one are
+variants of it.
 
 | Row | Run directory | Configuration | Seed | Duration | SPS (whole run) | MFU (whole run) | Final return |
 |---|---|---|---|---|---|---|---|
@@ -55,6 +56,8 @@ mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean
 | + native FP8 (job 7498) | `cpp_design2_bf16heads_shared_fp8native_0085_1000` | `extensions.fp8_kernels=native`, tree of 2026-11-24 01:13 | 1000 | 10 h 31 min | 26.51 M | 28.1 % | 5.636 |
 | native FP8, tuned (job 7630) | `cpp_design2_bf16heads_shared_fp8native_0085_2000` | same options; FP8 kernel tuning, first exact simulator fast paths, dedicated maps (commit 5fb450d) | 2000 | 8 h 38 min | 32.32 M | 34.5 % | 5.633 |
 | new defaults (job 10770) | `cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000` | same options; executors, sticky FP8 scales, simulator passes 2 and 3, joint heads (commit 57ec9e7) | 3000 | 6 h 47 min | 41.25 M | 43.6 % | 5.686 |
+| 1,048,576-row minibatches, learning rate 0.001 (job 11043) | `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000` | new defaults with `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001` (commit 277ff0e) | 3000 | 6 h 44 min | 41.49 M | 44.1 % | 5.110 |
+| CaRL hyperparameters (job 11061) | `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000` | new defaults with the eleven settings named in section 1.3 (commit 277ff0e) | 3000 | 6 h 31 min | 42.91 M | 43.4 % | 2.605 |
 
 - MFU compares runs only where the counted FLOPs and the number formats are the same. A shared backbone halves the
   FLOPs per transition while the rollout stays bound by the simulator, and FP8 products are counted against the FP8
@@ -78,6 +81,8 @@ contains each rank's wait for the slowest rank's rollout):
 | + native FP8 (7498) | 2.59 s | 2.48 s | 5.06 s | 0.342 |
 | native FP8, tuned (7630) | 1.91 s (slowest rank 2.07 s) | 2.24 s | 4.15 s | 0.343 |
 | new defaults (10770) | 1.29 s (slowest rank 1.32 s) | 1.96 s | 3.25 s | 0.338 |
+| 1,048,576-row minibatches (11043) | 1.28 s (slowest rank 1.31 s) | 1.95 s | 3.24 s | 0.375 |
+| CaRL hyperparameters (11061), epochs of half the length | 0.64 s | 0.92 s | 1.56 s | 0.319 |
 
 Last 100 epochs, where the filter keeps least and SPS is highest: 0085 11.4 to 11.5 M SPS (MFU 31.0 %, rollout 23 %,
 update 39 %); run 3 16.06 M (43.9 %, 50.2 %, 41.0 %); ReLU + RMS norm 17.10 M (47.9 %); + bf16 heads 18.31 M (51.2 %);
@@ -101,15 +106,19 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | + FP8 emulation | 0.9064 | 0.8851 | 69.66 +- 5.36 | 89.39 +- 0.73 | 77 (225,712) | 0.838 |
 | + native FP8, seed 1000 (7498) | 0.9093 | 0.8747 | 64.97 | 89.77 +- 1.96 | 120 (146,282) | |
 | native FP8, tuned, seed 2000 (7630) | 0.9035 | 0.8739 | 65.58 +- 2.77 | 90.09 +- 2.33 | 57 (307,443) | |
-| new defaults, seed 3000 (10770) | pending | pending | pending | pending | pending | |
+| new defaults, seed 3000 (10770) | 0.9063 | 0.8804 | 76.41 +- 3.54 | 90.84 +- 1.22 | 136 (128,529) | 0.8241 |
+| 1,048,576-row minibatches, learning rate 0.001 (11043) | 0.9095 | 0.8781 | 69.90 +- 0.75 | 90.40 +- 3.39 | 106 (160,089) | 0.8291 |
+| CaRL hyperparameters (11061) | 0.9248 | 0.8671 | 56.65 +- 2.14 | 82.72 +- 1.17 | 7,345 (2,456) | 0.7293 |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
-  Job 7498's CARLA evaluations ran with the Python policy server, job 7630's evaluations with the C++ servers.
+  Job 7498's CARLA evaluations ran with the Python policy server, those of job 7630 and of every later run with the
+  C++ servers.
 - AlpaSim: only the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) has a full evaluation here:
   official score 0.7901 on 400 scenes, with the reference's pipeline (the user's job 6823) and with `spc_alpasim`.
 - How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
-  the square root of N, two seeds of one recipe gave 57 and 120, and one longest6 evaluation resolves about 5 DS.
+  the square root of N, three seeds of one recipe gave 57, 120 and 136, and one longest6 evaluation resolves about 5
+  DS.
 
 ### 1.3 What each step showed
 
@@ -135,14 +144,55 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   jump of the value loss shrinks the policy's update. Three untested remedies: weigh the critic's gradient into the
   backbone down (or lower `train.vf_coef`, which was never tuned for one backbone); clip the two contributions
   separately; share the encoders only (about 0.68 instead of 0.54 of the two-network update time).
-- **FP8**: the emulation run lost no return (5.740 against 5.649). The two native runs have 5.636 and 5.633, nuPlan
-  0.3 to 0.9 points under the one bf16 run, longest6 v1 89.8 and 90.1 against 91.7, longest6 v2 65 against 73 (the
-  other designs' runs: 62.7 to 65.3), self-play 120 and 57 infractions against 71. The two FP8 seeds differ more from
-  each other in self-play than either differs from bf16; one bf16 seed is all there is to compare with.
+- **FP8**: the emulation run lost no return (5.740 against 5.649). The three native runs (jobs 7498, 7630 and 10770:
+  seeds 1000, 2000 and 3000, the third with the new defaults) have 5.636, 5.633 and 5.686. Against the one bf16 run:
+  nuPlan reactive 0.904 to 0.909 against 0.912 and non-reactive 0.874 to 0.880 against 0.881; longest6 v1 89.8, 90.1
+  and 90.8 against 91.7; longest6 v2 65.0, 65.6 and 76.4 against 73.1 (the other designs' runs: 62.7 to 65.3);
+  self-play 120, 57 and 136 infractions against 71. The FP8 seeds differ more from each other, in self-play and in
+  longest6 v2, than they differ from bf16; one bf16 seed is all there is to compare with.
 - **Executors, sticky FP8 scales and the simulator passes** (job 10770 against 7630): 41.25 against 32.32 M SPS over
   the whole run (+27.6 %) at a final return of 5.686 against 5.633. Rollouts take 1.29 s against 1.91 s and run at
   95.4 % of the simulator's ceiling against 88.5 %; the slowest rank is 0.03 s behind the mean where it was 0.15 s;
   `MFU_train` is 53.3 % against 47.2 %.
+- **Minibatches of 1,048,576 rows per GPU with twice the learning rate** (job 11043 against 10770, same seed): 10 %
+  less training return (5.110 against 5.686; score 0.746 against 0.785) at the same speed (41.49 against 41.25 M
+  SPS). The run was behind at every stage (return 1.99 against 3.35 over epochs 1,001 to 2,000, 3.24 against 5.10
+  over 4,001 to 5,000) and less stable: 19 sudden score drops against 6. In 18 epochs its logged KL was above 0.05,
+  in 6 of them above 1 (up to 13,879), with an ordinary clip fraction in the same epochs, so a few rows with an
+  extreme probability ratio and not a jump of the policy; job 10770 has no such epoch. Which rows those were was not
+  looked into. An optimizer step covers 8.39 M rows here, and the run took 95,649 optimizer steps where job 10770
+  took 252,942 (38 %), over the same number of trained rows (100.3 against 99.5 billion per rank: each pass drops
+  more of the kept rows, section 6.8, but the filter kept more, 0.375 against 0.338). Twice the learning rate did not
+  make up for the missing steps. For scale: the reference's multi-node script trains 12.6 M rows per step at 0.0015,
+  a quarter of the single-node steps per sample at three times the rate. Its evaluations do not show the lower
+  return: every score lies among those of the three native FP8 seeds of the baseline (section 1.2).
+- **The CaRL hyperparameters** (job 11061 against 10770, same seed; values from arXiv 2504.17838, table 9, and from
+  the code at github.com/autonomousvision/CaRL for what the table leaves out, with this trainer's env count and the
+  fixed-count advantage filter in place of CaRL's four minibatches per pass; settings
+  `train.learning_rate=0.00025 train.gamma=0.99 train.clip_coef=0.1 train.vf_clip_coef=0.1 train.bptt_horizon=64`
+  `train.adv_filter_fixed_minibatch_count=4 train.minibatch_size=524288 train.max_minibatch_size=524288`
+  `train.adam_eps=1e-5 train.adam_weight_decay=0 train.separate_grad_clip=false`): less than half the training
+  return after 1 T samples (2.605 against 5.686; score 0.444 against 0.785; 3.3 goals per episode against 6.8) at
+  42.91 M SPS. It was still rising at the end: 1.26 at half of the samples, 2.09 at three quarters. Explained variance
+  0.57 at a tenth of the samples and 0.93 at the end (job 10770: 0.96 after 11 B samples). 178,824 optimizer steps
+  of 4.19 M rows. Evaluations: nuPlan reactive 0.9248, the highest of this trainer's runs, and non-reactive 0.8671;
+  longest6 v2 56.7 and v1 82.7, the lowest of all runs; in self-play 7,345 infractions in 80,000 episodes (2,456 km
+  per infraction; the other runs 22 to 136) and a lane-centre rate of 0.729 (the others 0.810 to 0.838).
+  Why it is behind (2026-11-26, from both runs' `metrics.jsonl` and final
+  `trainer_state.safetensors`): it learned the baseline's way, only later, reaching each level of goals, return and
+  score after 3.2 to 7.7 times the samples. At equal goals per episode the two runs drive alike (the CaRL run with
+  somewhat fewer infractions, 0.17 against 0.20 per agent at 3 goals, and more episodes without a goal); its final
+  level is the baseline's at 111 to 116 B samples. Each sample moved its weights less: half the learning rate; 0.71
+  of the optimizer steps per sample (0.32 in the first billion, where the threshold filter keeps 0.8 to 0.9 of the
+  valid transitions and the fixed count a third); and `train.adam_eps=1e-5`, about the size of a typical parameter's
+  gradient here (section 7.4), so that Adam's steps kept about 0.6 of their size and the critic head's about 0.07.
+  Learning rate times optimizer steps times that share sums to 0.22 of the baseline's, and measured in that sum the
+  CaRL run reached every level at 0.74 to 1.31 of the baseline's amount. Its weights ended 0.29 times as far from the
+  initial weights both runs share as the baseline's (critic head 0.18). Its critic stayed weaker: explained variance
+  0.4 to 0.8 between 2 and 250 B samples against 0.93 to 0.98, and in the first 6 B samples every kept transition's
+  |advantage| exceeded the value clip of 0.1. The shorter discount, the two clips and the horizon cannot be told
+  apart in this run; the line-up leaves little room for them. The per-epoch KL is no measure of update size in these
+  FP8 runs: it fell 7-fold while the learning rate fell 5,000-fold.
 
 ### 1.4 Training return against samples, and what a run costs
 
@@ -729,8 +779,9 @@ Measured on RTX PRO 6000 nodes on 2026-11-25 with the fastest configuration (16,
   kept counts), and more kept transitions left out. The filter keeps 4.2 to 5.4 M transitions per rank and epoch, all
   ranks trim to the smallest count, and each pass drops the partial minibatch at its end
   (`train.discard_partial_minibatch`): 96 % of the kept transitions are trained on per pass with 393,216 rows, 87 to
-  92 % with 1,048,576. SPS between two minibatch sizes is therefore not like for like. A full run with 1,048,576 rows
-  and learning rate 0.001 was running when this was written (section 12).
+  92 % with 1,048,576. SPS between two minibatch sizes is therefore not like for like. The full run with 1,048,576
+  rows and learning rate 0.001 (job 11043) ended 10 % below job 10770 in training return at the same SPS (section
+  1.3).
 - Host memory: 6.3 GiB per rank with 64 workers; 55 GiB for 8 ranks at run 0085's recipe.
 
 ### 6.9 Tried and rejected
@@ -968,6 +1019,11 @@ the update, and the rollout is the simulator-bound half of an epoch.
   mean (`gradient_with_mean` in `tests/gpu/test_slot_encoder.cpp`) fail it by 32 to 58 %.
 - Comparing optimizer steps over several steps with our own gradients is meaningless: Adam moves every parameter by
   about the learning rate whatever the gradient's size. The optimizer test feeds PyTorch's gradients.
+- **Adam's eps is not negligible at 1e-5.** With 4.07 M parameters sharing a gradient clipped to a norm of 0.5, the
+  median square root of Adam's second moment is about 1e-5 (8.8e-6 and 1.0e-5 at the end of jobs 10770 and 11061;
+  1.2e-7 in job 11061's critic head). `train.adam_eps=1e-5` therefore keeps about 0.6 of a typical step and 0.07 of
+  the critic head's during a run (job 11061, section 1.3); the default 1e-8 keeps 0.93. The bullet above holds only
+  while eps stays far below the gradient.
 - PyYAML (YAML 1.1) reads `1e-08` as text, `off` as a boolean and `0x1F` or `2026-11-21` as numbers or dates. The
   config writer quotes and writes mantissa points accordingly; option values are named `disabled`, never `off` or
   `none`.
@@ -1017,10 +1073,11 @@ environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that ke
 
 - **Self-play infractions:** a count of N carries a sampling error of about the square root of N even for one fixed
   policy. A change in the last bits of the logits leaves the rates alone and replaces nearly all failing episodes. Two
-  implementations of one policy gave 45 and 33, and 71 and 58; two seeds of one recipe 57 and 120. The reference's run
-  81 seeds had 44, 18 and 55.
-- **longest6:** one evaluation resolves about 5.5 DS (paired per route); the spread over the three traffic seeds was
-  0.7 to 2.8, once 5.4. v2 repeats exactly for one agent and server, v1 does not.
+  implementations of one policy gave 45 and 33, and 71 and 58; three seeds of one recipe 57, 120 and 136. The
+  reference's run 81 seeds had 44, 18 and 55.
+- **longest6:** one evaluation resolves about 5.5 DS (paired per route); the spread over the three traffic seeds
+  (the "+-" of section 1.2: the standard deviation of the three per-seed means) was 0.7 to 3.5, once 5.4. v2 repeats
+  exactly for one agent and server, v1 does not.
 - **nuPlan:** deterministic for a model; the reference's ten runs span 0.013 in the reactive score.
 - **Training return:** run 0085's seeds span 5.867 to 5.931. A 1 % criterion equals that spread.
 - **Lane-centre rate in self-play:** seeds of one recipe differ by about 0.010. It rose from 0.809 to 0.830 over a
@@ -1079,10 +1136,26 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   requeued job resumes with fresh simulator states. A check job therefore gets `--no-requeue` and one training per
   job, and the epoch count is read before any conclusion. `low` jobs lived 1 to 9 minutes on a busy night.
 - **The dev PC's suite does not cover a cluster node:** 2 cache domains against 15 per NUMA node, 32 against 95 GiB of
-  GPU memory, another GPU model for cuBLAS. A test that expected "another model with pinned workers on more than one
-  cache domain" passed on the dev PC and failed on a node. After a change to worker placement, memory sizing or a
-  test whose expectation depends on the machine, run the whole suite in a cluster job too
-  (`tools/cluster_build_test.sbatch`).
+  GPU memory, another GPU model for cuBLAS. Two tests that expected "other maps with pinned workers on more than one
+  cache domain" passed on the dev PC and failed on a node (corrected in commits 818d8ea and bb41014). After a change
+  to worker placement, memory sizing or a test whose expectation depends on the machine, run the whole suite in a
+  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000 (job 11077): commit 00d4832
+  with the eleven source and test files of the chunk-sizing fix as they are in bb41014, 91 passed and 1 skipped
+  (`eval_python_tests`); commit 818d8ea's removal of the production-size parity cases was not in that tree. Its logs
+  and those of the minibatch-size check (section 6.8, jobs 11035 to 11041, 11046, 11062) are in
+  `experiments/logs/minibatch_check_2026-11-25/` of the project folder.
+- **The self-play evaluation writes a replay page of 430 to 770 MB for each failed episode it renders**
+  (`RENDER_FILTER=all_infractions`, the default of `eval/scripts/slurm/eval_selfplay_cpp.sh`). Since 2026-11-26
+  `spc_eval` renders at most the first 20 per shard (`eval.max_rendered_failures`, the job's `MAX_RENDERED_FAILURES`;
+  `null` for every one), so an evaluation writes at most 160 pages, about 100 to 125 GB. The full runs' evaluations
+  before had 18 to 127 failed episodes, at most 23 on a shard: under the cap 11 of those 12 evaluations would have
+  kept every page, job 10770's 124 of its 127. Before the cap the CaRL run's policy had 6,613, and its job wrote
+  1.31 TiB until the home directory's quota was full (2026-11-26 05:01). **A full quota ends every job of the
+  account that writes at that moment:** the 2 T training failed in the same second, without a line in its log,
+  because the log is on the same file system. The quota is 5.0 TiB for `/cephfs/home/bjaeger`
+  (`getfattr -n ceph.quota.max_bytes <folder>`; `ceph.dir.rbytes` gives a folder's size at once; 3.7 TiB were in
+  use after the pages were deleted). Trees from before the cap (such as `experiments/scratch/trees/run_2t`, commit
+  277ff0e) still render every failed episode: give their jobs `RENDER_FILTER=` for a weak policy.
 - **A small job gets whatever CPUs are free.** Read every rank's "bound to N CPUs" and worker-plan lines before
   trusting a timing; name an idle node with `-w` when the layout matters (`sinfo -N -n rtx-01,rtx-06 -o "%N %C %t"`).
 - **A pending small job may be waiting for memory,** not GPUs: another user's CPU-only array held 896 GB of a node's 1
@@ -1110,7 +1183,7 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 
 ### 9.4 Where the finished runs are
 
-Under `experiments/` in the project folder: the eight finished run directories of section 1.1 (and
+Under `experiments/` in the project folder: the eleven finished run directories of section 1.1 (and
 `cpp_k_scaled_0085_2000`, cancelled at epoch 995), each with `slurm_logs/`, its evaluations in `eval/` and, except run
 1, the tree it was trained from in `checkout/`. Also `reference_runs/` (`k_scaled_0085_1000`, `k_scaled_0086_1000`
 with the AlpaSim result), `port_validation_run1/` (the validation results of the nuPlan port and the CARLA agent
@@ -1186,67 +1259,34 @@ only read.
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **Job 10770** (the new defaults, seed 3000) finished training on 2026-11-25 at 19:46 (section 1.1). Of its
-  evaluation jobs 10771 (nuPlan) started at once and 10772 to 10775 wait for free 8-GPU nodes. Its data is still in
-  `run10/` of the project folder, the layout before `experiments/`: when its evaluations have ended, move it to
-  `experiments/<run name>` with `slurm_logs/` and `checkout/`, delete `run10/`, and fill in section 1.2.
-- **A full run with minibatches of 1,048,576 rows and learning rate 0.001** (job 11043,
-  `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000`): job 10770's settings and seed with
-  `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001`, so 8.39 M rows per
-  optimizer step. For scale: the reference's multi-node script runs 12.6 M rows per step at 0.0015 (the user: at
-  12 M rows the policy did not converge with the default rate).
-  - Started 2026-11-25 19:17 on `rtx-04`; it should end between 00:30 and 01:30 on 2026-11-26 (5.3 to 6.1 h). It is
-    stable (at epoch 624, 84 B samples: explained variance 0.95, KL 0.009, clip fraction 0.09, as in job 10770 at
-    those epochs) and it learns later than job 10770: over epochs 575 to 624 its return is 0.53 against 1.86 and it
-    reaches 0.95 goals per episode against 2.44, values job 10770 had about 150 epochs earlier. Whether the gap
-    closes is what the run is for. Seeds differ at that stage too: 1.34 to 2.02 at the 100 B mark (section 1.4).
-  - It takes 10 to 16 optimizer steps per epoch where job 10770 took 30 to 40, and trains on about 7 % fewer
-    transitions per epoch (section 6.8), so its SPS is not like for like with job 10770's.
-  - Its evaluation jobs 11047 to 11051 wait behind it (`afterok:11043`), submitted from the run's tree with
-    `SPC_WANDB_BINARY=<run directory>/programs/spc_wandb` so that they report with the run's own program. They are
-    the first from a tree after the maps moved into the repository and on a run directory of the new layout: if one
-    fails on a path, resubmit it from a corrected tree; the model is not affected.
-  - It trains from the tree `experiments/scratch/trees/run_mb1m` (commit 277ff0e), which has to stay until its
-    evaluations have ended (a requeued job changes into it) and is deleted then. When they have ended, fill in
-    sections 1.1 and 1.2 and give the run directory `slurm_logs/` and `checkout/` like the other runs. The log of its
-    first start, which wandb refused for a tag of 76 characters, is
-    `experiments/logs/train_11042_cancelled_wandb_tag_too_long.log`.
-- **The chunk-sizing fix** (sections 6.8 and 2.4; found by the minibatch-size check, jobs 11035 to 11041) was in the
-  working tree and not committed when this was written: `src/config/trainer_config.{cpp,hpp}`, `src/gpu/device.hpp`,
-  `src/policy/policy.{cpp,hpp}`, `src/ppo/README.md`, `src/ppo/trainer.cpp`, `tests/config/test_trainer_config.cpp`,
-  `tests/ppo/test_chunking.cpp`, and two tests whose expectation was wrong on a cluster node (section 9.3):
-  `tests/ppo/test_trainer.cpp`, `tests/env/test_env_pool.cpp`.
-  - On a PRO 6000 (job 11046) the trainer of commit 277ff0e and the fixed one end 3 epochs of seed 1000 in the same
-    model, and 1,310,720 rows are split into two chunks and train.
-  - Whole suite on the dev PC: 91 passed, 1 skipped (`eval_python_tests`). On `rtx-06` (job 11062, before the second
-    test was corrected): 90 passed, `test_env_pool` failed on that expectation, 1 skipped. The rerun with the final
-    files is job 11077 (`low`, `rtx-06`, 2 GPUs, tree `experiments/scratch/trees/mbfix`); remove this item when it has
-    passed, and delete the trees `mb` and `mbfix` under `experiments/scratch/trees/`.
-- **A full run with the CaRL hyperparameters** (job 11061 on `rtx-05`,
-  `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000`, running since 2026-11-25 19:36 on the user's word;
-  values from arXiv 2504.17838, table 9, and from the code at github.com/autonomousvision/CaRL for what the table
-  leaves out): job 10770's settings and seed with
-  `train.learning_rate=0.00025 train.gamma=0.99 train.clip_coef=0.1 train.vf_clip_coef=0.1 train.bptt_horizon=64`
-  `train.adv_filter_fixed_minibatch_count=4 train.minibatch_size=524288 train.max_minibatch_size=524288`
-  `train.adam_eps=1e-5 train.adam_weight_decay=0 train.separate_grad_clip=false`.
-  - CaRL trains four minibatches per pass. Here the fixed-count filter keeps the four minibatches of valid
-    transitions with the largest advantages, 2,097,152 of a rank's 8,388,608 per epoch: 25 % of a rollout, close to
-    what the threshold filter keeps in job 10770 (27.9 % on average), so that the two runs take about as long (the
-    user's condition). That is 12 optimizer steps per epoch over 4.19 M rows each, 14,901 epochs, about 179 k steps
-    (job 10770: about 255 k). The user's choices: horizon 64 with half the minibatch instead of 128 with 1,048,576
-    rows ("too little optimizer steps"), the cosine schedule (CaRL: linear), the env count as it is.
-  - Checked with 2 ranks on `rtx-06` (job 11053, 120 epochs): four minibatches in every epoch, update 0.883 s and
-    rollout 0.601 s per epoch, 38.5 GiB per GPU, so about 43 M SPS and 6.5 h are expected of 8 ranks. In those 2 B
-    samples the explained variance peaked at 0.82 and then lay at 0.55 to 0.71 (job 10770: 0.92 after 3 B): the value
-    clip and the discount are the changes that touch the critic, so watch it in the run.
-  - Its first 56 epochs (3.8 B samples): four minibatches in every epoch, 42.5 M SPS (update 0.896 s, rollout 0.680 s
-    per epoch), so it should end at about 02:10 on 2026-11-26; explained variance 0.79 to 0.83 from epoch 20 on.
-  - Its evaluation jobs 11063 to 11067 wait behind it (`afterok:11061`). It trains from the tree
-    `experiments/scratch/trees/carl` (commit 277ff0e), which has to stay until those have ended and is deleted then.
-    When they have ended, fill in sections 1.1 and 1.2. The Slurm logs of the 2-rank checks are
-    `experiments/logs/carl_check_pre_*.log` in the project folder.
-  - With a fixed minibatch count the rollout must hold that many minibatches of valid transitions (14 to 36 % of a
-    rollout are masked), and the validation does not check it.
+- **The run of the new defaults over 2 T samples** (`cpp_design2_bf16heads_shared_fp8native_sticky_2t_0085_3000`;
+  the user, 2026-11-25: "Also queue one run on dev based on the default config above but training for 2T samples"):
+  job 10770's settings and seed with `train.total_timesteps=2000000000000`, 14,902 epochs. The cosine schedule spans
+  the 2 T, so it is not job 10770 continued: its learning rate is half the start value at 1 T.
+  - Its first job (11078, `rtx-03`, from 2026-11-25 22:20) failed at epoch 7,165 on 2026-11-26 at 05:01, when the
+    home quota was full (section 9.3). Up to there it ran like job 10770: 40.7 M SPS at epoch 82, score 0.784 at
+    epoch 7,150.
+  - **Resumed as job 11320** (submitted 2026-11-26 12:43 on the user's word, the same command from the same tree;
+    running on `rtx-03` since 12:47, it should end at about 19:30). It continued from `trainer_state.safetensors` of
+    epoch 7,150 with the run directory's own programs ("no build") and fresh simulator states, the first real resume
+    in the new layout. Before the submission `metrics.jsonl` was cut to its first 7,150 lines, because the trainer
+    appends on a resume and wandb's server already held 7,165 lines: so a line's position stays its epoch on both
+    sides. The follower then sent nothing until the folder passed line 7,165, so on the server lines 7,151 to 7,165
+    are the first job's (they are in
+    `experiments/logs/train_11078_metrics_lines_7151_to_7165_cut_before_the_resume.jsonl`) and in the folder the
+    resumed job's. Its first epochs score low because every scenario starts afresh (0.006 at epoch 7,151, 0.767 at
+    7,244); the policy is unaffected.
+  - Its evaluation jobs 11079 to 11083 now depend on the new job (`scontrol update ... Dependency=afterok:11320`).
+  - It trains from a tree of its own, `experiments/scratch/trees/run_2t` (commit 277ff0e), which has to stay until
+    its evaluations have ended and is deleted then. When they have ended, fill in sections 1.1 and 1.2 (duration:
+    both jobs) and give the run directory `slurm_logs/` (with `train_11078.log`, `train_11320.log` and the file of
+    the cut lines) and `checkout/`.
+- **`train.adv_filter_fixed_minibatch_count` is not checked against the rollout.** The rollout must hold that many
+  minibatches of valid transitions (14 to 36 % of a rollout are masked), and the validation compares the minibatches
+  with the whole rollout, not with its valid part: a horizon too short for the count passes and trains fewer
+  minibatches. In the CaRL run (section 1.3) four minibatches of 524,288 rows were 25 % of a rollout of horizon 64,
+  near the 27.9 % that the threshold filter keeps in job 10770 (the user's condition: runs of about equal length),
+  and every epoch had its four.
 - **A hyperparameter sweep over sample budgets** (rungs of 1 B to 1 T samples, the training return as the target) was
   reviewed and the user declined the proposal: "too much compute for too little potential gain". Section 1.4 holds
   what the review measured.
@@ -1255,8 +1295,7 @@ item here when it is settled.
   committed trees alike run from `experiments/scratch/trees/<name>`. A real requeue by Slurm and two jobs building at
   the same time are untested in the new layout.
 - **`tests/golden_large/`** (514 MB on the dev PC and in the cluster's project folder) is read by nothing any more
-  (section 2.2); deleting the folders is the user's call. The change that removed its test cases was not committed
-  when this was written.
+  (section 2.2, commit 818d8ea); deleting the folders is the user's call.
 - **`toolchain/python`** does not exist yet on either machine (`tools/setup_toolchain.sh python`; on the cluster
   `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`), so CTest skips `eval_python_tests`.
 - A stray folder `~/alpasim/outputs/2026-11-25` on the cluster, written by an AlpaSim try-out before its fix, is the

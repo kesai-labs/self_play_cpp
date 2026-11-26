@@ -31,14 +31,20 @@ encoders).
     evaluation_summary.json                  the headline numbers (the wandb report reads km per infraction here)
     details/episode_metrics.csv              one row per episode
     details/resolved_benchmark.yaml          the settings of the evaluation
-    details/selected_failures.csv            with eval.render_filter: each shard's selected episodes ("shard" first)
+    details/selected_failures.csv            with eval.render_filter: each shard's selected episodes ("shard" first),
+                                             at most eval.max_rendered_failures of them
     details/failure_episodes.csv             their re-runs, with has_replay and replay_path (the page)
     obs_html/<map>__seed_<seed>__episode_<id>.html, obs_html/index.html   the pages and their gallery
 ```
 
 The failure pass (`eval.render_filter`, the reference's job passes `all_infractions`): each rank selects the episodes
-of its shard with a filter column above zero (the first `eval.max_rendered_failures`), plays them again by map and
-episode seed and writes a page for each; rank 0 writes the tables and the gallery. With `eval.capture_observations`
+of its shard with a filter column above zero (the first `eval.max_rendered_failures`, in episode order), plays them
+again by map and episode seed and writes a page for each; rank 0 writes the tables and the gallery.
+`eval.max_rendered_failures` is 20 here and `null` (every episode) in the reference, since a weak policy's pages
+filled the cluster's home quota on 2026-11-26 (6,613 failed episodes, 1.31 TiB; the full runs before had at most 23
+on a shard). `null` restores the reference's behaviour. The two failure tables list the rendered episodes only;
+`episode_metrics.csv` and `evaluation_summary.json` count every episode, and each rank prints how many the filter
+selected and how many it played again. With `eval.capture_observations`
 (the job's default) a page also holds every agent's observations and the pool winners (about 600 MB a page for 9,000
 steps; `eval.capture_observations_agents infracting` keeps those of the agents with an infraction only); then at most
 `eval.observation_replay_wave_size` scenarios run at a time, one per worker with `max_agents_per_env` rows, and their

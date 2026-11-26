@@ -35,9 +35,10 @@ namespace spc {
 
 enum class EvalActionSelection { sample, mode, mean };
 
-// The eval: section of the reference's opengigaflow.yaml: every key with its default (tests/eval/test_eval_config.cpp
-// asserts that against the reference checkout's opengigaflow/config/opengigaflow.yaml), except benchmark_config: the
-// reference's benchmark file lives in this repository as src/eval/benchmark.yaml. Keys that only the Python tooling
+// The eval: section of the reference's opengigaflow.yaml: every key with the reference's default (a test compared
+// them with the reference checkout's opengigaflow/config/opengigaflow.yaml until 2026-11-25), except
+// benchmark_config (the reference's benchmark file lives in this repository as src/eval/benchmark.yaml) and
+// max_rendered_failures (below). Keys that only the Python tooling
 // uses (the replay pages, the failure re-runs) are declared so that the reference's files and command lines load, and
 // refused by eval_setup when they ask for something spc_eval does not do.
 struct EvalConfig {
@@ -67,7 +68,11 @@ struct EvalConfig {
     bool render_scenarios = false;                       // pages of every scenario: not in spc_eval
     bool keep_zlib_replays = false;                      // no effect: spc_eval writes the pages directly
     std::optional<std::string> render_filter;            // pages of the episodes it selects (EvalReplaySettings)
-    [[=cfg::positive]] std::optional<int> max_rendered_failures;
+    // Pages per shard at most: the first episodes the filter selects, in episode order; null renders every one (the
+    // reference's default). A page takes 430 to 770 MB with observations. The evaluations of the full runs up to
+    // 2026-11-26 selected at most 23 episodes on a shard, but a weak policy selected 6,613 in all and its pages
+    // filled the cluster's 5 TiB home quota (README.md section 9.3); with 20, 8 shards write at most 160 pages.
+    [[=cfg::positive]] std::optional<int> max_rendered_failures = 20;
     std::optional<std::string> failure_replay_csv;       // pages from an earlier evaluation's CSV: not in spc_eval
     bool capture_observations = false;
     [[=cfg::nonempty]] std::string capture_observations_agents = "all";
@@ -106,7 +111,7 @@ std::expected<EvalArguments, std::string> eval_parse_arguments(std::span<const s
 // The replay pages of failed episodes (rl.py _render_eval_failures), resolved from the eval.* keys.
 struct EvalReplaySettings {
     std::vector<std::string> render_filter_columns;  // eval.render_filter; empty: no pages, no failure tables
-    std::optional<int> max_rendered_failures;        // per shard, the first ones
+    std::optional<int> max_rendered_failures;        // per shard, the first ones; none: every selected episode
     bool capture_observations = false;               // observations and pool winners on the pages
     bool infracting_observations = false;            // capture_observations_agents infracting
     int wave_size = 16;                              // observation_replay_wave_size

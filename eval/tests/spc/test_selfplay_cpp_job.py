@@ -3,10 +3,11 @@
 The job is run for real, in a stand-in checkout, with stand-ins for srun (it records its command line and exits
 with the codes it is given) and for the program (SPC_EVAL). What is checked: one MPI rank per GPU with the node's
 CPUs split between them, the settings that reach spc_eval in the reference's key=value form (the replay pages of the
-failed episodes by default, as the Python job), a run without a model is refused before anything starts, a wandb
-report is refused (the site script reports), an MPI start-up that timed out (exit code 75) is retried up to three
-times, and without SPC_EVAL the job builds spc_eval through scripts/slurm/build_spc_program.sh (the build folder's
-lock, test_build_spc_program.py; a stand-in for it here) and starts nothing when that fails.
+failed episodes by default, as the Python job, at most spc_eval's number per shard unless MAX_RENDERED_FAILURES names
+another), a run without a model is refused before anything starts, a wandb report is refused (the site script
+reports), an MPI start-up that timed out (exit code 75) is retried up to three times, and without SPC_EVAL the job
+builds spc_eval through scripts/slurm/build_spc_program.sh (the build folder's lock, test_build_spc_program.py; a
+stand-in for it here) and starts nothing when that fails.
 """
 
 import os
@@ -29,7 +30,7 @@ exit "${codes[$index]}"
 NOT_INHERITED = {"PD", "SLURM_SUBMIT_DIR", "SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE", "RUN_DIR", "GPUS_PER_NODE",
                  "WORKERS_PER_GPU", "WORKERS_PER_BATCH", "BENCHMARK", "MAP_DIR", "TOTAL_SCENARIOS", "SCENARIO_LENGTH",
                  "EVAL_OUTPUT_DIR_NAME", "SPC_EVAL", "SRUN_EXIT_CODES", "JOB_ENV_PRINTED_FOR", "RENDER_FILTER",
-                 "CAPTURE_OBSERVATIONS", "WANDB_REPORT"}
+                 "CAPTURE_OBSERVATIONS", "MAX_RENDERED_FAILURES", "WANDB_REPORT"}
 
 
 def make_executable(path, text):
@@ -96,7 +97,7 @@ def test_every_optional_setting_reaches_spc_eval(job, tmp_path):
     result, calls = run_job(
         job, GPUS_PER_NODE=2, BENCHMARK="selfplay_fast", WORKERS_PER_BATCH=30, TOTAL_SCENARIOS=800,
         SCENARIO_LENGTH=100, MAP_DIR=maps, EVAL_OUTPUT_DIR_NAME="eval_cpp", RENDER_FILTER="collision_rate",
-        CAPTURE_OBSERVATIONS="false",
+        MAX_RENDERED_FAILURES=5, CAPTURE_OBSERVATIONS="false",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls == [[
@@ -105,8 +106,15 @@ def test_every_optional_setting_reaches_spc_eval(job, tmp_path):
         f"load_model_path={job['run_dir']}/final_model.safetensors",
         "vec.num_envs=240", "vec.batch_size=30", "num_scenarios=800", f"env.map_dir={maps}",
         "env.scenario_length=100", "eval.output_dir_name=eval_cpp", "eval.render_filter=collision_rate",
-        "eval.capture_observations=false", "eval.output_name=a_run",
+        "eval.max_rendered_failures=5", "eval.capture_observations=false", "eval.output_name=a_run",
     ]]
+
+
+def test_the_cap_on_pages_can_be_lifted(job):
+    result, calls = run_job(job, MAX_RENDERED_FAILURES="null")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(calls) == 1
+    assert "eval.max_rendered_failures=null" in calls[0]
 
 
 def test_an_empty_render_filter_renders_no_pages(job):
