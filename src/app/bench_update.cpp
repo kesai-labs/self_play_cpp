@@ -1,11 +1,13 @@
 // spc_bench: times the GPU side of the trainer on synthetic data, stage by stage.
 //
-//   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8]
+//   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8] [optimizer]
 //     fp8: disabled (the default), emulated (extensions.fp8_emulation=all), native (and fp8_kernels=native, with
 //     the trainer's default scales, fp8_scaling=tensor_sticky), native_tensor (native with fp8_scaling=tensor:
 //     the emulation's numbers) or nvfp4 (native with fp8_scaling=nvfp4: the trunk's forward products and input
 //     gradients on 4-bit operands; needs the shared design); the FP8 modes need a design with the ReLU trunk and
 //     bf16 heads
+//     optimizer: adamw (the default) or muon (extensions.optimizer=muon; its steps show as the stage
+//     "optimizer step: muon")
 //   spc_bench peak [seconds]       the tensor-core peak measurements repeated back to back (see run_peak)
 //   spc_bench fp8 [rows] [repeats] the trunk's weight gradients: bf16, native FP8, cuBLASLt FP8 (bench_fp8.cpp)
 //
@@ -157,6 +159,11 @@ int main(int argc, char **argv) {
         return 2;
     }
     const Fp8Options fp8 = trainer_fp8_options(fp8_config);
+    const std::string_view optimizer = argc > 7 ? argv[7] : "adamw";
+    if (optimizer != "adamw" && optimizer != "muon") {
+        std::println(stderr, "unknown optimizer '{}': adamw or muon", optimizer);
+        return 2;
+    }
     const int64_t transition_count = std::max<int64_t>(minibatch_rows * 2, inference_rows);
 
     gpu::Device device;
@@ -184,12 +191,13 @@ int main(int argc, char **argv) {
         return weighted;
     };
     std::println("{}: tensor-core peak {:.1f} TFLOP/s (FP8 {:.1f}, FP4 {:.1f}); {} minibatch rows in chunks of {}, {} "
-                 "inference rows; design {} ({} trunk, {} encoders, {} heads, {}), FP8 {}",
+                 "inference rows; design {} ({} trunk, {} encoders, {} heads, {}), FP8 {}, optimizer {}",
                  device.name, peak / 1e12, fp8_peak / 1e12, fp4_peak / 1e12, minibatch_rows, chunk_rows, inference_rows,
                  design_name,
                  trunk_activation_name(design.trunk_activation), encoder_norm_name(design.encoder_norm),
                  head_precision_name(design.fp32_heads),
-                 design.shared_network ? "one shared backbone" : "a backbone each for actor and critic", fp8_name);
+                 design.shared_network ? "one shared backbone" : "a backbone each for actor and critic", fp8_name,
+                 optimizer);
 
     std::mt19937 rng(7);
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -216,10 +224,11 @@ int main(int argc, char **argv) {
     int32_t *device_row_index = upload(device, row_index, "row_index");
 
     UpdateWorkspace workspace;
-    update_workspace_create(device, workspace, policy, chunk_rows, minibatch_rows);
+    update_workspace_create(device, workspace, policy, chunk_rows, minibatch_rows, optimizer == "muon");
     InferenceWorkspace inference;
     inference_workspace_create(device, inference, shape, inference_rows);
     PpoSettings settings;
+    settings.muon = optimizer == "muon";
 
     auto run_update = [&]() {
         ppo_accumulate_minibatch(device, comm, policy, workspace, rollout, device_row_index, minibatch_rows, settings,

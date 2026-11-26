@@ -1,11 +1,18 @@
-// Reading the whitespace-separated text goldens of tests/golden/sim/ (written by tools/export_sim_goldens.py).
+// Reading and writing the whitespace-separated text goldens of tests/golden/sim/ and tests/golden/eval/: token lines,
+// integers, and Python's float.hex() text in both directions (the goldens came from Python exporters, and the tests
+// that write them in the golden update mode keep that format). What each file holds and which test writes it:
+// tests/golden/README.md.
 #pragma once
 
 #include "base/check.hpp"
 
+#include <bit>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <format>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,10 +24,30 @@ inline std::string sim_golden_path(std::string_view name) {
     return std::string(SPC_REPO_ROOT) + "/tests/golden/sim/" + std::string(name);
 }
 
+// The whole file, byte for byte.
+inline std::string read_golden_file(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    SPC_CHECK(file.good(), "cannot open golden file {} (tests/golden/README.md says what it holds)", path);
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+// The lines of a text without their '\n'; a last line without one counts too.
+inline std::vector<std::string> text_lines(std::string_view text) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string_view::npos) end = text.size();
+        lines.emplace_back(text.substr(start, end - start));
+        start = end + 1;
+    }
+    return lines;
+}
+
 // Every non-empty line that does not start with '#', split at whitespace.
 inline std::vector<std::vector<std::string>> read_token_lines(const std::string &path) {
     std::ifstream file(path);
-    SPC_CHECK(file.good(), "cannot open golden file {} (regenerate with tools/export_sim_goldens.py)", path);
+    SPC_CHECK(file.good(), "cannot open golden file {} (tests/golden/README.md says what it holds)", path);
     std::vector<std::vector<std::string>> lines;
     std::string line;
     while (std::getline(file, line)) {
@@ -64,6 +91,21 @@ inline double parse_hex_double(std::string_view text) {
         SPC_CHECK(error == std::errc() && end == body.data() + body.size(), "not a hex float: '{}'", text);
     }
     return negative ? -value : value;
+}
+
+// float.hex() of Python: "0x1.<13 hex digits>p<exponent with sign>", "0x0.0p+0" for zero, "0x0.<13 digits>p-1022"
+// for a subnormal, "inf", "-inf", and "nan" for every NaN. parse_hex_double reads the text back to the same bits
+// (a NaN: to the quiet one), so two doubles other than NaN have the same text exactly when they have the same bits.
+inline std::string python_float_hex(double value) {
+    if (std::isnan(value)) return "nan";
+    const uint64_t bits = std::bit_cast<uint64_t>(value);
+    const char *sign = (bits >> 63) != 0 ? "-" : "";
+    const uint64_t exponent_field = (bits >> 52) & 0x7FFu;
+    const uint64_t mantissa = bits & 0xFFFFFFFFFFFFFull;
+    if (exponent_field == 0x7FFu) return std::format("{}inf", sign);
+    if (exponent_field == 0 && mantissa == 0) return std::format("{}0x0.0p+0", sign);
+    if (exponent_field == 0) return std::format("{}0x0.{:013x}p-1022", sign, mantissa);
+    return std::format("{}0x1.{:013x}p{:+d}", sign, mantissa, static_cast<int>(exponent_field) - 1023);
 }
 
 }  // namespace golden

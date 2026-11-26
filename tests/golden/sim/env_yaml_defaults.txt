@@ -1,4 +1,4 @@
-# env: section of opengigaflow/config/opengigaflow.yaml in file order: <key> <type> <value>; floats as C99 hex
+# defaults of SimEnvConfig (sim/sim_env_config.h) in declaration order: <key> <type> <value>; floats as C99 hex; written by test_sim_api in its golden update mode (tools/regenerate_goldens.sh)
 simulation_mode str gigaflow
 num_agents int 1024
 min_agents_per_env int 1
@@ -70,7 +70,7 @@ reward_velocity float 0x1.47ae147ae147bp-9
 reward_reverse float 0x1.47ae147ae147bp-8
 reward_timestep float 0x1.a36e2eb1c432dp-16
 reward_overspeed float 0x1.47ae147ae147bp-8
-map_dir str opengigaflow/resources/carla_128_affine_aug
+map_dir str maps/carla_128_affine_aug
 num_maps int 128
 allow_map_subset bool false
 obs_slots_lane_n int 70

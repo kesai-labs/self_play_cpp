@@ -72,6 +72,11 @@ TEST_CASE(advantages_match_the_reference_op) {
                                     upload(device, terminals, "terminals"), upload(device, masks, "masks"), advantages,
                                     horizon, agents, gamma, gae_lambda));
     std::vector<float> actual = gpu::device_download(device, advantages, values.size());
+    if (test::updating_goldens()) {  // golden update mode: the advantages anew, agent-major as the file holds them
+        golden::write_outputs(golden::SMALL_PATH, {golden::f32_output("gae/advantages", transposed(actual, horizon, agents))},
+                              device.name);
+        expected = transposed(golden::f32(golden::open(golden::SMALL_PATH), "gae/advantages"), agents, horizon);
+    }
     CHECK_ARRAY_NEAR(actual, expected, (test::Tolerance{.abs = 2e-6, .rel = 2e-6}));
     // the golden data has masked transitions and episode ends inside the segments
     CHECK(std::count(masks.begin(), masks.end(), (uint8_t) 0) > 20);

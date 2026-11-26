@@ -5,7 +5,7 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
 | File | What it is | Reference lines in rl.py |
 |---|---|---|
 | `rollout.{hpp,cpp}` | Rollout buffer on the GPU (time-major) and `rollout_collect`: env batch in, forward, sample, actions out. | 337-430 |
-| `ppo_update.{hpp,cpp}` | Gradient of one minibatch in chunks (`ppo_accumulate_minibatch`), clipped AdamW step (`ppo_optimizer_step`), cosine schedule. | 485-549, 241-282 |
+| `ppo_update.{hpp,cpp}` | Gradient of one minibatch in chunks (`ppo_accumulate_minibatch`), clipped AdamW step, or Muon on the hidden matrices with AdamW on the rest (`ppo_optimizer_step`), cosine schedule. | 485-549, 241-282 |
 | `ppo_epoch.{hpp,cpp}` | One update over a rollout: GAE, advantage filter, permutations, minibatch loop, loss statistics. | 551-693 |
 | `checkpoint.{hpp,cpp}` | Model files, trainer state, final model. | 310-324, 750-811 |
 | `trainer.{hpp,cpp}` | Set-up, the epoch loop, metrics, logging, resume. | 144-308, 695-748, 1300-1445 |
@@ -88,6 +88,17 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   every rollout as a share of it (`profile/rollout_simulator_utilization`); `profile/rollout_gpu_busy_fraction` is
   the GPU's side. `profile/rollout_cpu_utilization` (busy hardware threads) is not a measure of capacity: 70 %
   busy threads were 94 % of the ceiling.
+- Muon (`extensions.optimizer: muon`; the user's ablation of 2026-11-26, root `README.md` section 4.2): the update
+  workspace is made with it (`update_workspace_create(..., muon)`): the hidden matrices
+  (`policy_hidden_matrices`: the encoders' second layers, the trunk, the heads' first layers; 11 with a shared
+  network, 20 with two), a byte per parameter that tells the AdamW kernel to leave their elements alone, and the
+  scratch of `gpu/muon.hpp`. `ppo_optimizer_step` computes both groups' gradient norms, runs AdamW on everything
+  else, then one `gpu::muon_step` per matrix, clipped by its group's norm, with `train.learning_rate` at this step,
+  `train.adam_weight_decay`, `extensions.muon_momentum` and `extensions.muon_update_rms` and PufferLib 5.0's
+  Newton-Schulz schedule. A matrix's momentum buffer is its range of the first moment; its second moment stays zero.
+  The trainer state records the optimizer (`checkpoint.hpp`). In the stage profile the matrices' steps are the stage
+  "optimizer step: muon": 1.23 ms per optimizer step on an RTX 5090 for the shared network, and the update of a
+  196,608-row minibatch took 0.8 to 1.2 ms (3 %) longer than with AdamW (`spc_bench ... native muon`, 2026-11-26).
 - A stop signal (SIGINT, SIGTERM) on any rank ends the run on all ranks at the next epoch boundary, with a
   checkpoint.
 - CPU layout of a rank (trainer.cpp): the process binds to its share of the cores of its GPU's NUMA node; workers
@@ -100,6 +111,17 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   and the slowest rank's index, `profile/rollout_slowest_rank`: every rank waits for the slowest), the update,
   the wait for the simulator and the GPU part of the rollout; `profile/rollout_received_ahead_fraction`; the
   utilisation metrics of the point above; and `profile/host_memory_gib` (resident memory of all ranks together).
+- `losses/discounted_returns` is CaRL's, not the reference's (the user's request, 2026-11-26). CaRL logs it as
+  `charts/discounted_returns` in `carla_closed_loop/team_code_roach/dd_ppo.py` and as `losses/discounted_returns`
+  in ppo.cpp's `src/carla/ac_ppo_carla.cpp`. Here it is the mean, over the rollout's valid transitions, of the
+  returns advantages + values: the critic's targets, lambda-returns with `train.gamma` and `train.gae_lambda`,
+  bootstrapped from the critic's values (`EpochLosses::discounted_returns`). Like every `losses/*` value it is
+  averaged over the ranks. It estimates the discounted objective PPO optimises, from the states the policy visits;
+  `environment/episode_return` is the undiscounted sum per episode. It depends on `train.gamma`, so runs with
+  different discounts are not comparable by it (job 11061 has 0.99, the default is 0.999). It differs from CaRL's
+  in two ways. Masked transitions stay out. The last step of each agent's segment has advantage 0, because the
+  reference's GAE takes no value after the segment, so that step's return is its own value; CaRL bootstraps it
+  with the value of the next observation.
 - Two lines per rank in the log, for the question why ranks differ: at start "rank r: 128 workers on 60 hardware
   threads; workers / threads per cache domain: ..." (the pinning plan, `describe_worker_plan`), and at the end
   "rank r: a rollout took ... s on average" (all rollouts of the process but the first). The lines of ranks other
@@ -118,9 +140,16 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
 ## Tests
 `tests/ppo/`: `test_ppo_kernels` (GAE against the reference op, sampling, selection), `test_ppo_update` (loss
 gradients, minibatch gradient, AdamW steps against PyTorch; for a shared network the minibatch gradient and the
-norms of the two clipping groups against PyTorch, and the whole update against two networks with one backbone),
+norms of the two clipping groups against PyTorch, and the whole update against two networks with one backbone; the
+hidden matrices of both designs; a step with Muon: AdamW's bits outside the hidden matrices, `gpu::muon_step`'s bits
+in each of them with its group's norm, zero second moments there; "against PyTorch" means against the committed
+goldens of `tests/golden/policy/`, which the golden update mode rewrites from this code: `test_ppo_update`
+`policy_small`'s loss, minibatch gradient and optimizer steps and the shared files' group norms, `test_ppo_kernels`
+its advantages, `tests/golden/README.md`),
 `test_ppo_epoch` (filter and minibatch rules),
 `test_chunking` (the minibatch gradient does not depend on the chunk size, including one chunk with more than
-2^31 stored activations), `test_checkpoint`, `test_trainer` (end to end with the real simulator on the eight
+2^31 stored activations), `test_checkpoint` (also: a trainer state records its optimizer and is refused for the
+other one), `test_trainer` (also a run with Muon: reproducible, recorded, continued, refused by AdamW; end to end with
+the real simulator on the eight
 evaluation maps), `test_multi_rank` (two ranks under `mpirun` on one GPU: they train in sync, and a run whose
 ranks differ is ended).

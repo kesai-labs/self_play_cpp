@@ -230,12 +230,17 @@ the FP8 instruction's at the same instruction rate, 1,968 against 972 TFLOP/s on
   reference's encoders as PyTorch modules, which are themselves a bf16 step away from its fused kernels in 6 to 8 %
   of the encoder outputs; the file comment has the measured distances and why the tolerances are what they are.
 - `tests/policy/test_policy_init.cpp`, `tests/policy/test_row_independence.cpp` (both designs).
-- Goldens: `tools/export_policy_goldens.py <mode>` (removed 2026-11-25; git history), run from the reference checkout with its venv. `small` (in git)
-  is a random 64-wide policy, `full` (gitignored, 184 MB) the released checkpoint; `small_relu`, `small_dense`,
-  `small_rms`, `small_design2`, `small_design2_bf16_heads` (in git, 1.6 MB each) and `full_dense`, `full_design2`,
-  `full_design2_bf16_heads` (gitignored, 67 MB each) are the design modes described in the script, and
-  `small_relu_bf16_heads_shared`, `small_design2_bf16_heads_shared` (in git, 0.9 MB each) and
-  `full_design2_bf16_heads_shared` (gitignored, 36 MB) its shared modes.
+- Goldens (`tests/golden/policy/`): small networks' inputs with the outputs PyTorch computed for them, recorded by
+  `tools/export_policy_goldens.py <mode>` (removed 2026-11-25; git history) from the reference checkout. Since
+  2026-11-26 the tests write the outputs anew in the golden update mode (`tools/regenerate_goldens.sh`,
+  `tests/golden/README.md`): `test_policy_parity` the forward outputs and one backward pass of every file,
+  `test_ppo_update` after it `policy_small`'s loss, minibatch gradient and optimizer steps. Regenerated files pin this
+  code's earlier results instead of PyTorch's. `small` is a random 64-wide policy of the reference design;
+  `small_relu`, `small_design2`, `small_design2_bf16_heads` and `small_relu_bf16_heads(_unequal)` are the other
+  designs, `small_relu_bf16_heads_shared` and `small_design2_bf16_heads_shared` the shared ones (in git, 0.9 to 1.9
+  MB each). Gone: the production-size files (`full_*`, README.md section 2.2), and on 2026-11-26 `small_dense` and
+  `small_rms`, which only measured the fused encoders against PyTorch's module encoders and `torch.nn.RMSNorm`
+  (measured distances: `test_policy_parity.cpp`'s comment on the second design).
 - The shared network is tested twice in `test_policy_parity.cpp` (`tests/policy/shared_network_twin.hpp`). Against
   its "twin", this trainer's two networks with the critic's backbone a copy of the actor's: logits, values and all
   head gradients bit for bit, the backbone's gradient the sum of the twin's two (within 0.8 % of a tensor's peak,

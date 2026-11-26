@@ -1,14 +1,16 @@
-// The CARLA runs' replay pages (src/cosim/cosim_pages) against the reference's scripts/eval/render_carla_obs_html.py
-// (tests/golden/cosim/pages_*, written by tools/export_cosim_goldens.py): the synthetic run folder pages_input/ is
-// rendered twice as the golden's renders were (failures with the routes file, then all without it), and after each
-// render every file of obs_html/ must have the reference's size and CRC32, each page the reference's panel and marks,
-// and the printed lines must be the script's. Then the pieces: page names, the failure rule, the world logs' meta,
-// the replay inside a page, and the refusals.
+// The CARLA runs' replay pages (src/cosim/cosim_pages) against the golden tests/golden/cosim/pages_expected.txt (the
+// committed one is the reference's scripts/eval/render_carla_obs_html.py, recorded by tools/export_cosim_goldens.py
+// until 2026-11-25, git history): the synthetic run folder pages_input/ (an input, never written) is rendered twice
+// as the golden's renders were (failures with the routes file, then all without it), and after each render every file
+// of obs_html/ must have the golden's size and CRC32, each page the golden's panel and marks, and the printed lines
+// must be the golden's. Then the pieces: page names, the failure rule, the world logs' meta, the replay inside a page,
+// and the refusals. In the golden update mode the test writes pages_expected.txt (see below).
 #include "cosim/cosim_pages.hpp"
 #include "tests/env/crc32.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -152,6 +154,63 @@ fs::path fresh_run(std::string_view name) {
     return run;
 }
 
+// What one render did, in pages_expected.txt's terms.
+struct ObservedRender {
+    int pages = 0;
+    fs::path gallery;
+    std::vector<std::string> printed, files;
+    std::map<std::string, std::string> panels;  // the panel of every page the render wrote
+};
+
+// The renders of pages_expected.txt, one after the other on the run folder, as the golden's renders were. The pages a
+// render wrote are those whose modification time is new: every file of obs_html/ is dated a day back before each
+// render (file times come from a coarse clock, so comparing with the render's start could miss a page; the renderer
+// reads no file times).
+std::vector<ObservedRender> render_all(const std::vector<ExpectedRender> &renders, const fs::path &run) {
+    std::vector<ObservedRender> observed;
+    for (const ExpectedRender &render : renders) {
+        spc::CosimPagesOptions options = options_of(render, run);
+        Printed printed;
+        options.log = printed.file;
+        const fs::file_time_type started = fs::file_time_type::clock::now() - std::chrono::hours(1);
+        if (fs::is_directory(run / "obs_html")) {
+            for (const fs::directory_entry &entry : fs::directory_iterator(run / "obs_html")) {
+                fs::last_write_time(entry.path(), started - std::chrono::hours(23));
+            }
+        }
+        const auto summary = spc::cosim_render_pages(options);
+        if (!summary) test::note(summary.error());
+        REQUIRE(summary.has_value());
+        ObservedRender &done = observed.emplace_back();
+        done.pages = summary->pages;
+        done.gallery = summary->gallery;
+        done.printed = printed.lines(run);
+        done.files = obs_html_files(run);
+        for (const fs::directory_entry &entry : fs::directory_iterator(run / "obs_html")) {
+            const fs::path &page = entry.path();
+            if (page.extension() != ".html" || page.filename() == "index.html") continue;
+            if (fs::last_write_time(page) >= started) done.panels[page.filename().string()] = panel_of(page);
+        }
+        REQUIRE(static_cast<int>(done.panels.size()) == done.pages);
+    }
+    return observed;
+}
+
+// pages_expected.txt from the renders: each render's command line (the input), then what it printed, the files of
+// obs_html/ after it and the panel of each page it wrote.
+std::string pages_expected_text(const std::vector<ExpectedRender> &renders, const std::vector<ObservedRender> &observed) {
+    std::string text;
+    for (size_t render_idx = 0; render_idx < renders.size(); ++render_idx) {
+        text += "render " + renders[render_idx].name;
+        for (const std::string &argument : renders[render_idx].arguments) text += " " + argument;
+        text += "\n";
+        for (const std::string &line : observed[render_idx].printed) text += "stdout " + line + "\n";
+        for (const std::string &file : observed[render_idx].files) text += "file " + file + "\n";
+        for (const auto &[page, panel] : observed[render_idx].panels) text += "panel " + page + " " + panel + "\n";
+    }
+    return text + "end\n";
+}
+
 spc::JsonValue parse(std::string_view text) {
     auto json = spc::json_parse(text);
     REQUIRE(json.has_value());
@@ -160,27 +219,33 @@ spc::JsonValue parse(std::string_view text) {
 
 }  // namespace
 
+// Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): pages_expected.txt is written first from
+// the same renders on a fresh copy of pages_input/ (the render lines are the inputs and stay).
 TEST_CASE(the_pages_of_a_run_are_the_reference_renderers) {
+    if (test::updating_goldens()) {
+        const std::vector<ExpectedRender> inputs = expected_renders();
+        const std::string text = pages_expected_text(inputs, render_all(inputs, fresh_run("pages_update")));
+        test::write_golden_file((kGolden / "pages_expected.txt").string(), text);
+    }
     const fs::path run = fresh_run("pages_run");
     const std::vector<ExpectedRender> renders = expected_renders();
     REQUIRE(renders.size() == 2);
-    for (const ExpectedRender &render : renders) {
+    const std::vector<ObservedRender> observed = render_all(renders, run);
+    for (size_t render_idx = 0; render_idx < renders.size(); ++render_idx) {
+        const ExpectedRender &render = renders[render_idx];
+        const ObservedRender &done = observed[render_idx];
         test::note(std::format("render {}", render.name));
-        spc::CosimPagesOptions options = options_of(render, run);
-        Printed printed;
-        options.log = printed.file;
-        const auto summary = spc::cosim_render_pages(options);
-        if (!summary) test::note(summary.error());
-        REQUIRE(summary.has_value());
-        CHECK_EQ(summary->pages, static_cast<int>(render.panels.size()));
-        CHECK_EQ(summary->gallery, run / "obs_html" / "index.html");
-        CHECK_EQ(printed.lines(run), render.printed);
-        CHECK_EQ(obs_html_files(run), render.files);
+        CHECK_EQ(done.pages, static_cast<int>(render.panels.size()));
+        CHECK_EQ(done.gallery, run / "obs_html" / "index.html");
+        CHECK_EQ(done.printed, render.printed);
+        CHECK_EQ(done.files, render.files);
         for (const auto &[page, panel] : render.panels) {
-            REQUIRE(fs::is_regular_file(run / "obs_html" / page));
-            const std::string written = panel_of(run / "obs_html" / page);
-            if (written != panel) test::note(std::format("{}:\n  C++       {}\n  reference {}", page, written, panel));
-            CHECK(written == panel);
+            const auto written = done.panels.find(page);
+            REQUIRE(written != done.panels.end());
+            if (written->second != panel) {
+                test::note(std::format("{}:\n  C++    {}\n  golden {}", page, written->second, panel));
+            }
+            CHECK(written->second == panel);
         }
     }
 }

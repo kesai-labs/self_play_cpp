@@ -326,6 +326,44 @@ TEST_CASE(a_shared_network_is_stored_once_and_not_exchanged_with_two_backbones) 
     }
 }
 
+// extensions.optimizer: a trainer state records its optimizer and is refused for another one (with Muon the first moment
+// of a hidden matrix is Muon's momentum buffer); a state written before the record existed is AdamW's.
+TEST_CASE(trainer_states_record_their_optimizer) {
+    ParamLayout layout = small_layout();
+    std::string dir = scratch_dir("checkpoint_optimizer");
+    const std::string path = dir + "/" + TRAINER_STATE_FILE_NAME;
+    TrainerStateTensors tensors{ramp(layout.total_count, 0.001f), ramp(layout.total_count, 0.002f),
+                                ramp(layout.total_count, 0.003f)};
+    REQUIRE(checkpoint_save_trainer_state(dir, layout, tensors, TrainerCounters{}, "run", "muon").has_value());
+    auto file = safetensors_read(path);
+    REQUIRE(file.has_value());
+    CHECK_EQ(metadata_value(*file, "optimizer"), std::string("muon"));
+    auto loaded = checkpoint_load_trainer_state(path, layout, "muon");
+    if (!loaded) test::note(loaded.error());
+    REQUIRE(loaded.has_value());
+    CHECK_ARRAY_EQ(loaded->tensors.first_moment, tensors.first_moment);
+    auto as_adamw = checkpoint_load_trainer_state(path, layout);  // the default: adamw
+    CHECK(!as_adamw.has_value());
+    if (!as_adamw) CHECK(as_adamw.error().find("extensions.optimizer") != std::string::npos);
+
+    REQUIRE(checkpoint_save_trainer_state(dir, layout, tensors, TrainerCounters{}, "run").has_value());
+    file = safetensors_read(path);
+    REQUIRE(file.has_value());
+    CHECK_EQ(metadata_value(*file, "optimizer"), std::string("adamw"));
+    CHECK(checkpoint_load_trainer_state(path, layout, "adamw").has_value());
+    CHECK(!checkpoint_load_trainer_state(path, layout, "muon").has_value());
+
+    // the same state without the record
+    std::vector<std::pair<std::string, std::string>> metadata;
+    for (const auto &entry : file->metadata) {
+        if (entry.first != "optimizer") metadata.push_back(entry);
+    }
+    const std::string old_path = dir + "/old_state.safetensors";
+    REQUIRE(safetensors_write(old_path, file->tensors, metadata).has_value());
+    CHECK(checkpoint_load_trainer_state(old_path, layout, "adamw").has_value());
+    CHECK(!checkpoint_load_trainer_state(old_path, layout, "muon").has_value());
+}
+
 TEST_CASE(run_directory_of_a_model_file) {
     CHECK_EQ(checkpoint_run_dir_of_model("/data/run7/models/model_opengigaflow_000050.safetensors"), "/data/run7");
     CHECK_EQ(checkpoint_run_dir_of_model("/data/run7/best_models/best_model_000050.safetensors"), "/data/run7");

@@ -1,10 +1,16 @@
-// The AlpaSim evaluation's records and results (src/cosim/alpasim_eval.hpp) against the reference's code on a synthetic
-// evaluation (tests/golden/alpasim/results_*, tools/export_alpasim_goldens.py): results.txt byte for byte as the
-// reference job's snippet writes it, the official score as _official_score rounds it, floats spelled as PyYAML spells
-// them; evaluation.yaml's layout and failed_rollouts.json read back.
+// The AlpaSim evaluation's records and results (src/cosim/alpasim_eval.hpp) against the goldens of a synthetic
+// evaluation (tests/golden/alpasim/results_*; the committed ones are the reference's code's, recorded by
+// tools/export_alpasim_goldens.py until 2026-11-25, git history): results.txt byte for byte as the reference job's
+// snippet writes it, the official score as _official_score rounds it, floats spelled as PyYAML spells them;
+// evaluation.yaml's layout and failed_rollouts.json read back; the scene selection of the job.
+// Inputs, never written: results_input.json (the records), results_summary.json (AlpaSim's aggregate),
+// scene_manifest.jsonl, selection_list.txt; fixed reference: results_scalars.txt's yaml_float lines (PyYAML).
+// Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): results_scalars.txt's official_score line,
+// results_expected.txt and selection_expected.txt are written from this code first.
 #include "cosim/alpasim_eval.hpp"
 #include "io/file_util.hpp"
 #include "io/json.hpp"
+#include "tests/env/golden_text.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <bit>
@@ -86,6 +92,18 @@ TEST_CASE(the_official_score_and_results_txt_are_the_references) {
     auto official = spc::alpasim_official_score(summary_path, static_cast<int64_t>(evaluation.failed_scenes.size()));
     if (!official) test::note(official.error());
     REQUIRE(official.has_value());
+    if (test::updating_goldens()) {  // the official_score line anew; the yaml_float lines are PyYAML's and stay
+        std::string scalars;
+        std::stringstream lines(text_of(kGolden + "/results_scalars.txt"));
+        for (std::string line; std::getline(lines, line);) {
+            scalars += line.starts_with("official_score ")
+                           ? std::format("official_score {} {} {}", golden::python_float_hex(official->score),
+                                         official->num_scored, official->num_failed)
+                           : line;
+            scalars += "\n";
+        }
+        test::write_golden_file(kGolden + "/results_scalars.txt", scalars);
+    }
     for (const auto &line : scalar_lines()) {
         if (line[0] != "official_score") continue;
         CHECK_EQ(std::bit_cast<uint64_t>(official->score), std::bit_cast<uint64_t>(std::strtod(line[1].c_str(), nullptr)));
@@ -96,6 +114,7 @@ TEST_CASE(the_official_score_and_results_txt_are_the_references) {
     evaluation.complete = true;
     auto text = spc::alpasim_results_text(evaluation, summary_path);
     REQUIRE(text.has_value());
+    if (test::updating_goldens()) test::write_golden_file(kGolden + "/results_expected.txt", *text);
     CHECK_EQ(*text, text_of(kGolden + "/results_expected.txt"));
     // without an aggregate (AlpaSim's scoring did not run): no distance lines; incomplete: no score
     evaluation.official_score.reset();
@@ -139,7 +158,36 @@ TEST_CASE(evaluation_yaml_and_failed_rollouts_hold_every_record) {
     CHECK_EQ(text_of(failed_path), std::string("[]"));
 }
 
+// The selection's lines of one case: its notes (the golden folder written as ${GOLDEN}), then its scenes.
+static std::vector<std::string> selection_lines(int n_scenes, bool with_list) {
+    auto selection = spc::alpasim_select_scenes(kGolden + "/scene_manifest.jsonl",
+                                                with_list ? kGolden + "/selection_list.txt" : std::string(), n_scenes);
+    REQUIRE(selection.has_value());
+    std::vector<std::string> lines;
+    for (std::string note : selection->notes) {
+        if (const size_t at = note.find(kGolden); at != std::string::npos) note.replace(at, kGolden.size(), "${GOLDEN}");
+        lines.push_back("note " + note);
+    }
+    for (const std::string &scene : selection->scene_ids) lines.push_back("scene " + scene);
+    return lines;
+}
+
+// Golden update mode: selection_expected.txt anew, each case line (the input: n_scenes, with or without the list)
+// followed by what the selection gives for it.
 TEST_CASE(scenes_are_selected_as_the_reference_job_selects_them) {
+    if (test::updating_goldens()) {
+        std::stringstream inputs(text_of(kGolden + "/selection_expected.txt"));
+        std::string text;
+        for (std::string line; std::getline(inputs, line);) {
+            if (!line.starts_with("case ")) continue;
+            std::stringstream tokens(line);
+            std::string word, n, list_word, list;
+            tokens >> word >> word >> n >> list_word >> list;
+            text += line + "\n";
+            for (const std::string &selected : selection_lines(std::atoi(n.c_str()), list == "yes")) text += selected + "\n";
+        }
+        test::write_golden_file(kGolden + "/selection_expected.txt", text);
+    }
     std::stringstream expected(text_of(kGolden + "/selection_expected.txt"));
     std::vector<std::vector<std::string>> cases;  // per case: its notes, then its scenes
     std::vector<std::pair<int, bool>> settings;
@@ -158,16 +206,7 @@ TEST_CASE(scenes_are_selected_as_the_reference_job_selects_them) {
     REQUIRE(cases.size() == 3);
     for (size_t k = 0; k < cases.size(); ++k) {
         const auto [n_scenes, with_list] = settings[k];
-        auto selection = spc::alpasim_select_scenes(kGolden + "/scene_manifest.jsonl",
-                                                    with_list ? kGolden + "/selection_list.txt" : std::string(), n_scenes);
-        REQUIRE(selection.has_value());
-        std::vector<std::string> lines;
-        for (std::string note : selection->notes) {
-            if (const size_t at = note.find(kGolden); at != std::string::npos) note.replace(at, kGolden.size(), "${GOLDEN}");
-            lines.push_back("note " + note);
-        }
-        for (const std::string &scene : selection->scene_ids) lines.push_back("scene " + scene);
-        CHECK(lines == cases[k]);
+        CHECK(selection_lines(n_scenes, with_list) == cases[k]);
     }
     auto refused = spc::alpasim_select_scenes(kGolden + "/results_summary.json", "", 0);  // not a manifest
     CHECK(!refused.has_value());

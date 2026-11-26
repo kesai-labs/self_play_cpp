@@ -229,6 +229,18 @@ struct ParamLayout {
 };
 ParamLayout param_layout(const PolicyShape &shape);
 
+// The weight matrices of the hidden layers: the layers that map the network's own activations to activations, the
+// encoders' second layers, the trunk's layers and the heads' first layers. Not among them: the encoders' first layers
+// (they read the observations), the heads' output layers (the logits, the value), biases and the norms' weights. With
+// extensions.optimizer: muon these are the matrices Muon steps (ppo/ppo_update.hpp), as frontier LLM trainings keep
+// their embedding, output layer and vectors on AdamW. In flat-buffer order; a shared network's backbone once.
+struct HiddenMatrix {
+    std::string name;    // its tensor's state_dict name
+    int64_t offset = 0;  // first element in the flat buffer
+    int rows = 0, cols = 0;  // PyTorch's shape [out][in]
+};
+std::vector<HiddenMatrix> policy_hidden_matrices(const ParamLayout &layout);
+
 // Names of the design choices as checkpoints and golden files store them: "gelu" / "relu", "layer_norm" / "rms_norm",
 // "float32" / "bfloat16", "true" / "false".
 const char *trunk_activation_name(TrunkActivation activation);

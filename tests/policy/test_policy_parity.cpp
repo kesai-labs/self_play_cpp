@@ -1,7 +1,10 @@
-// The policy's forward and backward passes against PyTorch, on the small networks of tests/golden/policy/ (fixed files,
-// written by PyTorch through tools/export_policy_goldens.py, removed 2026-11-25). The same checks at the production
-// sizes read 420 MB of files outside git (tests/golden_large/) and went the same day; the production shapes of the
-// products are tested against host references in tests/gpu, the production layout in test_policy_init.
+// The policy's forward and backward passes against the small networks of tests/golden/policy/. The committed outputs
+// are PyTorch's (tools/export_policy_goldens.py, removed 2026-11-25; git history), so the measurements below are
+// against PyTorch. Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): open_fixture first writes a
+// file's forward outputs and the gradients of one backward pass from its loss gradients (write_outputs_once); the files
+// then pin this code's earlier results. The same checks at the production sizes read 420 MB of files outside git
+// (tests/golden_large/) and went on 2026-11-25; the production shapes of the products are tested against host
+// references in tests/gpu, the production layout in test_policy_init.
 //
 // Measured on 2026-11-20 (RTX 5090, CUDA 13.0.2, reference torch 2.12.0+cu130), released checkpoint, 512 rows:
 //   forward    logits and values bit-identical to PyTorch for every row
@@ -27,6 +30,8 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <set>
+#include <string>
 
 namespace {
 
@@ -42,7 +47,7 @@ struct Fixture {
 };
 
 // fp32_heads: the heads' precision instead of the golden file's (the parameters are the same tensors either way)
-void open_fixture(Fixture &fixture, const char *golden_path, const bool *fp32_heads = nullptr) {
+void load_fixture(Fixture &fixture, const char *golden_path, const bool *fp32_heads = nullptr) {
     fixture.golden_file = golden::open(golden_path);
     gpu::device_open(fixture.device, 0);
     fixture.same_gpu_model_as_golden = fixture.device.name == golden::gpu_name(fixture.golden_file);
@@ -67,6 +72,75 @@ void open_fixture(Fixture &fixture, const char *golden_path, const bool *fp32_he
     REQUIRE(observations.size() == (size_t) fixture.row_count * shape.observation.row_float_count);
     fixture.observations = gpu::device_alloc<uint16_t>(fixture.device, observations.size(), "observations");
     gpu::device_upload(fixture.device, fixture.observations, observations);
+}
+
+// Golden update mode: a golden file's outputs from this code, once per file and process. The forward outputs (infer/*;
+// train/* the same, the training path gives them bit for bit; the encoders' outputs in front of the trunk's activation,
+// behind it for a ReLU trunk, where this code keeps no other copy and the checks compare behind it) and the gradients of
+// one backward pass of each network from the file's loss gradients (grad/*). test_ppo_update afterwards replaces
+// policy_small's gradient by its minibatch's (CTest DEPENDS).
+void write_outputs_once(const char *golden_path) {
+    static std::set<std::string> written;
+    if (!written.insert(golden_path).second) return;
+    Fixture fixture;
+    load_fixture(fixture, golden_path);
+    const PolicyShape &shape = fixture.policy.shape;
+    const int rows = fixture.row_count;
+    std::vector<golden::TensorBytes> outputs;
+    InferenceWorkspace inference;
+    inference_workspace_create(fixture.device, inference, shape, rows);
+    policy_forward_inference(fixture.device, fixture.policy, inference, fixture.observations, nullptr, rows);
+    const std::vector<float> logits =
+        gpu::device_download(fixture.device, inference.logits, (size_t) rows * shape.sizes.action_count);
+    const std::vector<float> values = gpu::device_download(fixture.device, inference.values, rows);
+    for (const char *name : {"infer/logits", "train/logits"}) outputs.push_back(golden::f32_output(name, logits));
+    for (const char *name : {"infer/values", "train/values"}) outputs.push_back(golden::f32_output(name, values));
+
+    TrainWorkspace train;
+    train_workspace_create(fixture.device, train, shape, rows);
+    policy_prepare_chunk(fixture.device, fixture.policy, train, fixture.observations, nullptr, rows);
+    const std::vector<float> grad_logits = golden::f32(fixture.golden_file, "ppo/grad_logits");
+    const std::vector<float> grad_values = golden::f32(fixture.golden_file, "ppo/grad_values");
+    const size_t concat_count = (size_t) rows * shape.concat_width;
+    const auto concat_output = [&](const char *name, uint16_t *device_concat) {
+        if (fixture.golden_file.file.find(name) == nullptr) return;  // policy_small holds none
+        std::vector<float> concat;
+        for (uint16_t bits : gpu::device_download(fixture.device, device_concat, concat_count)) {
+            concat.push_back(bf16_bits_to_f32(bits));
+        }
+        outputs.push_back(golden::f32_output(name, concat));
+    };
+    if (shape.design.shared_network) {
+        policy_forward_train_shared(fixture.device, fixture.policy, train, rows);
+        concat_output("train/actor_concat", train.trunk_in[0]);
+        gpu::device_upload(fixture.device, train.grad_head_out, grad_logits);
+        gpu::device_upload(fixture.device, train.critic_grad_head_out, grad_values);
+        policy_backward_shared(fixture.device, fixture.policy, train, rows);
+    } else {
+        const bool relu = shape.design.trunk_activation == TrunkActivation::relu;
+        for (Network network : {Network::actor, Network::critic}) {
+            const bool actor = network == Network::actor;
+            policy_forward_train(fixture.device, fixture.policy, network, train, rows);
+            concat_output(actor ? "train/actor_concat" : "train/critic_concat", relu ? train.trunk_in[0] : train.concat);
+            gpu::device_upload(fixture.device, train.grad_head_out, actor ? grad_logits : grad_values);
+            policy_backward(fixture.device, fixture.policy, network, train, rows);
+        }
+    }
+    const std::vector<float> grads =
+        gpu::device_download(fixture.device, fixture.policy.grads, fixture.policy.layout.total_count);
+    for (const ParamTensor &tensor : fixture.policy.layout.tensors) {
+        outputs.push_back(golden::f32_output(
+            "grad/" + tensor.name,
+            std::vector<float>(grads.begin() + tensor.offset, grads.begin() + tensor.offset + tensor.element_count)));
+    }
+    golden::write_outputs(golden_path, outputs, fixture.device.name);
+    gpu::device_close(fixture.device);
+}
+
+// A golden file's fixture; in the golden update mode the file's outputs are written first.
+void open_fixture(Fixture &fixture, const char *golden_path, const bool *fp32_heads = nullptr) {
+    if (test::updating_goldens()) write_outputs_once(golden_path);
+    load_fixture(fixture, golden_path, fp32_heads);
 }
 
 struct ErrorStats {
@@ -246,6 +320,9 @@ void check_backward(const char *golden_path, bool forward_is_bit_identical, doub
 //     relative size of those one-step differences by about ten; that is the whole distance, not a property of any
 //     tensor. A wrong forward formula would leave a few percent of the encoder outputs identical instead of 90.
 //     The backward formula of the RMSNorm is also checked as a derivative (tests/gpu/test_slot_encoder.cpp).
+//   small_dense and small_rms existed only for these measurements and went on 2026-11-26 with their test cases (the
+//   full_* files on 2026-11-25). After a regeneration the remaining files hold this code's outputs, and these
+//   tolerances are loose bounds around exact equality.
 struct DesignStats {
     ErrorStats logits, values;
     double concat_exact_fraction = 1.0;   // encoder outputs with identical bits (worse of the two networks)
@@ -377,12 +454,6 @@ TEST_CASE(a_relu_trunk_matches_the_reference_with_its_relu_backbone) {
     CHECK(stats.concat_one_step_fraction >= 0.999);
     CHECK(stats.concat_exact_fraction >= 0.99);
 }
-
-TEST_CASE(the_fused_encoders_are_as_close_to_pytorch_modules_as_the_reference_kernels_are) {
-    check_design_against_module_encoders(golden::SMALL_DENSE_PATH);
-}
-
-TEST_CASE(rms_norm_encoders_match_torch_rms_norm) { check_design_against_module_encoders(golden::SMALL_RMS_PATH); }
 
 TEST_CASE(the_second_design_matches_pytorch_small_network) {
     check_design_against_module_encoders(golden::SMALL_DESIGN2_PATH);

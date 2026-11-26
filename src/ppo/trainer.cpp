@@ -77,6 +77,8 @@ std::vector<LossEntry> loss_entries(const EpochLosses &losses, bool separate_gra
         entries.push_back({"grad_norm", losses.actor_grad_norm, losses.has_grad_norm});
     }
     entries.push_back({"explained_variance", losses.explained_variance, true});
+    // not the reference's: CaRL's mean return (EpochLosses::discounted_returns)
+    entries.push_back({"discounted_returns", losses.discounted_returns, true});
     return entries;
 }
 
@@ -289,7 +291,8 @@ void save_checkpoint(Trainer &trainer) {
     if (new_best) trainer.counters.best_score = trainer.last_score;
     trainer.counters.optimizer_step_count = trainer.update.optimizer_step_count;
     expect(trainer,
-           checkpoint_save_trainer_state(data_dir, trainer.policy.layout, tensors, trainer.counters, config.run_name),
+           checkpoint_save_trainer_state(data_dir, trainer.policy.layout, tensors, trainer.counters, config.run_name,
+                                         optimizer_name(config.extensions.optimizer == OptimizerKind::muon)),
            "saving the trainer state");
     if (new_best) {
         namespace fs = std::filesystem;
@@ -323,6 +326,7 @@ void initialise_parameters(Trainer &trainer, int64_t train_seed) {
         }
     }
 
+    const std::string optimizer = optimizer_name(config.extensions.optimizer == OptimizerKind::muon);
     auto restore_optimizer = [&](const LoadedTrainerState &state) {
         gpu::device_upload(trainer.device, trainer.update.first_moment, state.tensors.first_moment);
         gpu::device_upload(trainer.device, trainer.update.second_moment, state.tensors.second_moment);
@@ -330,7 +334,7 @@ void initialise_parameters(Trainer &trainer, int64_t train_seed) {
     };
     if (resume_path) {
         LoadedTrainerState state =
-            expect(trainer, checkpoint_load_trainer_state(*resume_path, layout), "loading the trainer state");
+            expect(trainer, checkpoint_load_trainer_state(*resume_path, layout, optimizer), "loading the trainer state");
         policy_upload_params(trainer.device, trainer.policy, state.tensors.params);
         restore_optimizer(state);
         trainer.counters = state.counters;
@@ -349,7 +353,7 @@ void initialise_parameters(Trainer &trainer, int64_t train_seed) {
             // optimiser moments and counters continue; the learning rate restarts from train.learning_rate at the
             // loaded epoch of the cosine schedule (rl.py:1386-1403)
             LoadedTrainerState state =
-                expect(trainer, checkpoint_load_trainer_state(state_path, layout), "loading the optimiser state");
+                expect(trainer, checkpoint_load_trainer_state(state_path, layout, optimizer), "loading the optimiser state");
             restore_optimizer(state);
             trainer.counters.global_step = state.counters.global_step;
             trainer.counters.epoch = state.counters.epoch;
@@ -700,7 +704,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     // the driver's own memory for training's kernels is taken here, before the chunks are sized from what is free
     policy_prime_training(trainer.device, trainer.policy);
     int chunk_rows = choose_chunk_rows(trainer);
-    update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size);
+    // Muon's buffers (a byte per parameter and a few MB of scratch) fit into the reserve choose_chunk_rows keeps
+    const bool muon = config.extensions.optimizer == OptimizerKind::muon;
+    update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size, muon);
     // NVFP4 trunk: every rank rounds its gradients with offsets of its own (TrainWorkspace::nvfp4_stream)
     trainer.update.train.nvfp4_stream = (uint32_t) (trainer.sampling_seed ^ (trainer.sampling_seed >> 32));
     trainer.param_checksum = gpu::device_alloc<double>(trainer.device, 1, "trainer.param_checksum");
@@ -717,6 +723,14 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                      trainer.policy.shape.design.shared_network ? "one backbone shared by actor and critic"
                                                                 : "a backbone each for actor and critic",
                      trainer.flops.forward / 1e6, trainer.flops.forward_and_backward / 1e6);
+        if (muon) {
+            int64_t muon_count = 0;
+            for (const HiddenMatrix &matrix : trainer.update.muon_matrices) muon_count += (int64_t) matrix.rows * matrix.cols;
+            std::println("optimizer: Muon on the {} hidden weight matrices ({} parameters; momentum {}, a step RMS of {} "
+                         "times the learning rate, PufferLib 5.0's Newton-Schulz schedule), AdamW on the other {}",
+                         trainer.update.muon_matrices.size(), muon_count, config.extensions.muon_momentum,
+                         config.extensions.muon_update_rms, trainer.policy.layout.total_count - muon_count);
+        }
         if (trainer.policy.fp8.emulation != Fp8Emulation::disabled) {
             std::println("FP8 emulation: the backbone's weights and activations are rounded to e4m3, its gradients {}",
                          trainer.policy.fp8.emulation == Fp8Emulation::all
@@ -844,6 +858,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         .adam_beta2 = train.adam_beta2,
         .adam_eps = train.adam_eps,
         .adam_weight_decay = train.adam_weight_decay,
+        .muon = config.extensions.optimizer == OptimizerKind::muon,
+        .muon_momentum = config.extensions.muon_momentum,
+        .muon_update_rms = config.extensions.muon_update_rms,
         .overlap_gradient_allreduce = config.runtime.overlap_gradient_allreduce,
     };
     auto learning_rate_at = [&](int64_t epoch) {

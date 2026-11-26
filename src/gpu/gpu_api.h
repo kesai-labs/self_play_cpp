@@ -528,6 +528,8 @@ int spc_sum_squares(spc_stream_t stream, const float *values, int64_t n, double 
 // norm = sqrt(*grad_sum_squares) (pass max_grad_norm <= 0 to skip clipping). Does not modify grads.
 //   p *= 1 - lr * weight_decay;  m += (1 - beta1) * (g - m);  v = v * beta2 + (1 - beta2) * g * g
 //   p -= (lr / bias_correction1) * m / (sqrt(v) / sqrt(bias_correction2) + eps)
+// An element i with skip[i] != 0 is left alone (its parameter and both moments): the weight matrices that Muon steps
+// (extensions.optimizer: muon, gpu/muon.hpp). skip null: none.
 typedef struct SpcAdamW {
     float *params;
     const float *grads;
@@ -543,8 +545,44 @@ typedef struct SpcAdamW {
     float step_size;              // lr / (1 - beta1^t)
     float bias_correction2_sqrt;  // sqrt(1 - beta2^t)
     float eps;
+    const uint8_t *skip;          // u8 [n] or null
 } SpcAdamW;
 int spc_adamw_step(spc_stream_t stream, const SpcAdamW *step);
+
+// Muon's element-wise steps on one weight matrix of n values (gpu/muon.hpp runs the whole step: these, a Newton-Schulz
+// iteration of bf16 products, and the parameter update). The arithmetic is that of torch.optim.Muon (PyTorch 2.12,
+// nesterov=True) on the GPU, operation by operation; torch's lerp is a + w (b - a) for |w| < 0.5 and
+// b - (b - a)(1 - w) otherwise, each one fused multiply-add (tests/gpu/test_muon.cpp compares with torch's values).
+//
+// The momentum and the Nesterov update, from the gradient clipped as spc_adamw_step clips it:
+//   g = grad * clip                     clip = min(1, max_grad_norm / (sqrt(*grad_sum_squares) + 1e-6))
+//   m = lerp(m, g, first_weight)        buf.lerp_(grad, 1 - momentum)
+//   u = lerp(g, m, momentum)            grad.lerp(buf, momentum)
+//   update_out[i] = bf16(u)             update.bfloat16()
+// and *sum_squares_out = the sum of the squares of the bf16 values, in f64 by a fixed tree (the input of the
+// normalisation). Does not modify grads. max_grad_norm <= 0: no clipping.
+typedef struct SpcMuonMomentum {
+    const float *grads;              // f32 [n]
+    float *momentum_buffer;          // f32 [n]
+    const double *grad_sum_squares;  // device f64 [1]: the squared norm of the gradient's clipping group
+    uint16_t *update_out;            // bf16 [n]
+    double *partial_scratch;         // f64 [spc_reduce_partial_count(n)]
+    double *sum_squares_out;         // device f64 [1]
+    int64_t n;
+    float max_grad_norm;
+    float first_weight;              // (float) (1 - momentum), the difference taken in double as Python takes it
+    float momentum;                  // (float) momentum
+} SpcMuonMomentum;
+int spc_muon_momentum(spc_stream_t stream, const SpcMuonMomentum *step);
+
+// The input of the Newton-Schulz iteration, in place: x[i] = bf16(x[i] / d) with
+// d = max(bf16(sqrt(*sum_squares)), bf16(eps)) (torch: ortho_grad.div_(ortho_grad.norm().clamp(min=eps)) on bf16).
+int spc_muon_normalize(spc_stream_t stream, uint16_t *x, int64_t n, const double *sum_squares, float eps);
+
+// The parameter update: params[i] = fma(-step_size, orthogonalized[i], params[i] * decay_factor)
+// (torch: param.mul_(1 - lr * weight_decay); param.add_(update, alpha=-adjusted_lr)).
+int spc_muon_apply(spc_stream_t stream, float *params, const uint16_t *orthogonalized, int64_t n, float decay_factor,
+                   float step_size);
 
 // values[i] = 0
 int spc_zero_f32(spc_stream_t stream, float *values, int64_t n);

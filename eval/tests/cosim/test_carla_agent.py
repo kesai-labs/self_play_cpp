@@ -2,8 +2,9 @@
 
 The agent merged the two agents eval/opengigaflow/ocean/cosim/carla/{lb1/,}leaderboard_agent.py (2026-11-24). On the
 stand-in world of carla_stub.py, driven the way each leaderboard drives an agent, it must do exactly what those did
-(tests/golden/cosim/carla_agent_messages.json, fixed data; written by tools/export_carla_agent_goldens.py from
-commit 5fb450d, removed 2026-11-25): the same
+(tests/golden/cosim/carla_agent_messages.json; the committed file was written by tools/export_carla_agent_goldens.py
+from commit 5fb450d, removed 2026-11-25; in the golden update mode, SPC_UPDATE_GOLDENS=1 and
+tools/regenerate_goldens.sh, each case writes its entry from what this agent does): the same
 route and tick messages to the server, the same controls back to the leaderboard, the same changes to the world
 (rendering switched off, the collision sensor, CaRL's detectors, the chase-camera video), in four cases: each
 leaderboard plain, and with telemetry and the camera. Plus: the leaderboard must be named, and the agent and its link
@@ -34,8 +35,20 @@ ALLOWED_IMPORTS = {
 }
 
 
+CASE_KEYS = ("controls", "link", "links", "requests", "sensors", "world")
+
+
 def golden_cases():
     return json.loads(GOLDEN.read_text())["cases"]
+
+
+def write_golden_case(name, record):
+    """Golden update mode: the case's entry of the golden file anew from the record, the other cases as they are."""
+    data = json.loads(GOLDEN.read_text())
+    data["cases"][name] = {key: record[key] for key in CASE_KEYS}
+    data.pop("commit", None)  # the reference's agents' commit; the entries are this agent's now
+    data["written_by"] = "eval/tests/cosim/test_carla_agent.py in its golden update mode (tools/regenerate_goldens.sh)"
+    GOLDEN.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
 
 
 @pytest.mark.parametrize("name, leaderboard, telemetry, camera", carla_stub.CASES)
@@ -44,6 +57,8 @@ def test_the_agent_does_what_the_replaced_agents_did(tmp_path, name, leaderboard
         pytest.importorskip("shapely.geometry")  # cluster's .venv not (job 7807)
     camera_dir = tmp_path / "carla_view" if camera else None
     record = carla_stub.drive(AGENT, leaderboard, telemetry, camera_dir, environment={"COSIM_LEADERBOARD": str(leaderboard)})
+    if os.environ.get("SPC_UPDATE_GOLDENS") == "1":
+        write_golden_case(name, record)
     expected = golden_cases()[name]
     for key in ("link", "links", "sensors", "controls", "world"):
         assert record[key] == expected[key], key

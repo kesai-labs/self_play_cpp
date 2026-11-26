@@ -1,14 +1,17 @@
 """scripts/eval/nuplan_page_data.py: what a nuPlan run's replay pages show, read from nuPlan's files for spc_cosim_pages.
 
-The golden group folder (tests/golden/nuplan/pages_input, tools/export_nuplan_page_goldens.py) holds the
-page_data.json this script wrote of it when the reference's render_obs_html.py rendered the folder's golden pages, and
-spc_cosim_pages renders those pages from that file (tests/cosim/test_nuplan_pages.cpp): the script must write it again
-byte for byte. The rest are the reference's tests of the functions it kept (they were render_obs_html.py's; the
+The golden group folder (tests/golden/nuplan/pages_input; recorded by tools/export_nuplan_page_goldens.py until
+2026-11-25, git history) holds the page_data.json this script wrote of it when the reference's render_obs_html.py
+rendered the folder's golden pages, and spc_cosim_pages renders those pages from that file
+(tests/cosim/test_nuplan_pages.cpp): the script must write it again byte for byte. In the golden update mode
+(SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh) that test writes the golden folder's file from the script's
+output; the folder's other files are inputs. The rest are the reference's tests of the functions it kept (they were render_obs_html.py's; the
 reference's tests were in tests/unit_tests/test_render_infraction_steps.py), now with comfort failures as numbers.
 """
 
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -53,6 +56,9 @@ def test_the_golden_groups_page_data_is_written_again_byte_for_byte(tmp_path):
     result = _run(group)
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
+    if os.environ.get("SPC_UPDATE_GOLDENS") == "1":  # golden update mode: the golden folder's file anew
+        expected = written.read_bytes()
+        (GOLDEN_GROUP / "obs_html" / nuplan_page_data.PAGE_DATA_FILE).write_bytes(expected)
     assert written.read_bytes() == expected
 
 

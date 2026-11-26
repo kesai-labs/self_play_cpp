@@ -323,6 +323,28 @@ ParamLayout param_layout(const PolicyShape &shape) {
     return layout;
 }
 
+std::vector<HiddenMatrix> policy_hidden_matrices(const ParamLayout &layout) {
+    std::vector<int64_t> offsets;
+    for (Network network : {Network::actor, Network::critic}) {
+        const NetworkParamOffsets &own = layout.networks[network_index(network)];
+        // a shared network's critic entry repeats the actor's backbone offsets: those tensors are listed once
+        if (network == Network::actor || !layout.design.shared_network) {
+            for (const EncoderParamOffsets &encoder : own.encoders) offsets.push_back(encoder.w2);
+            for (int64_t weight : own.trunk_weight) offsets.push_back(weight);
+        }
+        offsets.push_back(own.head_w1);
+    }
+    std::vector<HiddenMatrix> matrices;
+    for (const ParamTensor &tensor : layout.tensors) {
+        if (std::find(offsets.begin(), offsets.end(), tensor.offset) == offsets.end()) continue;
+        SPC_CHECK(tensor.shape.size() == 2, "{} is not a matrix", tensor.name);
+        matrices.push_back({tensor.name, tensor.offset, (int) tensor.shape[0], (int) tensor.shape[1]});
+    }
+    SPC_CHECK(matrices.size() == offsets.size(), "{} hidden matrices found for {} offsets", matrices.size(),
+              offsets.size());
+    return matrices;
+}
+
 PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8) {
     constexpr double FLOPS_PER_MULTIPLY_ADD = 2.0;
     PolicyFlops flops;

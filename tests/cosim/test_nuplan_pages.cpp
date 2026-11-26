@@ -1,5 +1,7 @@
-// The nuPlan runs' replay pages (src/cosim/nuplan_pages) against the reference's scripts/eval/render_obs_html.py
-// (tests/golden/nuplan/pages_*, written by tools/export_nuplan_page_goldens.py): the synthetic group folder
+// The nuPlan runs' replay pages (src/cosim/nuplan_pages) against the golden tests/golden/nuplan/pages_expected.txt
+// (the committed one is the reference's scripts/eval/render_obs_html.py, recorded by
+// tools/export_nuplan_page_goldens.py until 2026-11-25, git history; in the golden update mode this test writes it):
+// the synthetic group folder
 // pages_input/ (with the page_data.json eval/scripts/eval/nuplan_page_data.py wrote of it) is rendered three times in
 // a row as the golden's renders were (every scenario, the job's failures with --prune, the infractions from the pages
 // alone), and after each render every file of obs_html/ must have the reference's size and CRC32, each page the
@@ -11,6 +13,7 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -170,6 +173,63 @@ fs::path fresh_group(std::string_view name) {
     return group;
 }
 
+// What one render did, in pages_expected.txt's terms.
+struct ObservedRender {
+    int pages = 0;
+    fs::path gallery;
+    std::vector<std::string> printed, files;
+    std::map<std::string, std::string> panels;  // the panel of every page the render wrote
+};
+
+// The renders of pages_expected.txt, one after the other on the group folder, as the golden's renders were. The pages
+// a render wrote are those whose modification time is new: every file of obs_html/ is dated a day back before each
+// render (file times come from a coarse clock, so comparing with the render's start could miss a page; the renderer
+// reads no file times).
+std::vector<ObservedRender> render_all(const std::vector<ExpectedRender> &renders, const fs::path &group) {
+    std::vector<ObservedRender> observed;
+    for (const ExpectedRender &render : renders) {
+        spc::NuplanPagesOptions options = options_of(render, group);
+        Printed printed;
+        options.log = printed.file;
+        const fs::file_time_type started = fs::file_time_type::clock::now() - std::chrono::hours(1);
+        if (fs::is_directory(group / "obs_html")) {
+            for (const fs::directory_entry &entry : fs::directory_iterator(group / "obs_html")) {
+                fs::last_write_time(entry.path(), started - std::chrono::hours(23));
+            }
+        }
+        const auto summary = spc::nuplan_render_pages(options);
+        if (!summary) test::note(summary.error());
+        REQUIRE(summary.has_value());
+        ObservedRender &done = observed.emplace_back();
+        done.pages = summary->pages;
+        done.gallery = summary->gallery;
+        done.printed = printed.lines(group);
+        done.files = obs_html_files(group);
+        for (const fs::directory_entry &entry : fs::directory_iterator(group / "obs_html")) {
+            const fs::path &page = entry.path();
+            if (page.extension() != ".html" || page.filename() == "index.html") continue;
+            if (fs::last_write_time(page) >= started) done.panels[page.filename().string()] = panel_of(page);
+        }
+        REQUIRE(static_cast<int>(done.panels.size()) == done.pages);
+    }
+    return observed;
+}
+
+// pages_expected.txt from the renders: each render's command line (the input), then what it printed, the files of
+// obs_html/ after it and the panel of each page it wrote (empty for a page without one: "panel <page> ").
+std::string pages_expected_text(const std::vector<ExpectedRender> &renders, const std::vector<ObservedRender> &observed) {
+    std::string text;
+    for (size_t render_idx = 0; render_idx < renders.size(); ++render_idx) {
+        text += "render " + renders[render_idx].name;
+        for (const std::string &argument : renders[render_idx].arguments) text += " " + argument;
+        text += "\n";
+        for (const std::string &line : observed[render_idx].printed) text += "stdout " + line + "\n";
+        for (const std::string &file : observed[render_idx].files) text += "file " + file + "\n";
+        for (const auto &[page, panel] : observed[render_idx].panels) text += "panel " + page + " " + panel + "\n";
+    }
+    return text + "end\n";
+}
+
 spc::NuplanPagesOptions quiet_options(const fs::path &group, Printed &printed) {
     spc::NuplanPagesOptions options;
     options.group_dir = group;
@@ -180,27 +240,33 @@ spc::NuplanPagesOptions quiet_options(const fs::path &group, Printed &printed) {
 
 }  // namespace
 
+// Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): pages_expected.txt is written first from
+// the same renders on a fresh copy of pages_input/ (the render lines are the inputs and stay).
 TEST_CASE(the_pages_of_a_group_are_the_reference_renderers) {
+    if (test::updating_goldens()) {
+        const std::vector<ExpectedRender> inputs = expected_renders();
+        const std::string text = pages_expected_text(inputs, render_all(inputs, fresh_group("pages_update")));
+        test::write_golden_file((kGolden / "pages_expected.txt").string(), text);
+    }
     const fs::path group = fresh_group("pages_group");
     const std::vector<ExpectedRender> renders = expected_renders();
     REQUIRE(renders.size() == 3);
-    for (const ExpectedRender &render : renders) {
+    const std::vector<ObservedRender> observed = render_all(renders, group);
+    for (size_t render_idx = 0; render_idx < renders.size(); ++render_idx) {
+        const ExpectedRender &render = renders[render_idx];
+        const ObservedRender &done = observed[render_idx];
         test::note(std::format("render {}", render.name));
-        spc::NuplanPagesOptions options = options_of(render, group);
-        Printed printed;
-        options.log = printed.file;
-        const auto summary = spc::nuplan_render_pages(options);
-        if (!summary) test::note(summary.error());
-        REQUIRE(summary.has_value());
-        CHECK_EQ(summary->pages, static_cast<int>(render.panels.size()));
-        CHECK_EQ(summary->gallery, group / "obs_html" / "index.html");
-        CHECK_EQ(printed.lines(group), render.printed);
-        CHECK_EQ(obs_html_files(group), render.files);
+        CHECK_EQ(done.pages, static_cast<int>(render.panels.size()));
+        CHECK_EQ(done.gallery, group / "obs_html" / "index.html");
+        CHECK_EQ(done.printed, render.printed);
+        CHECK_EQ(done.files, render.files);
         for (const auto &[page, panel] : render.panels) {
-            REQUIRE(fs::is_regular_file(group / "obs_html" / page));
-            const std::string written = panel_of(group / "obs_html" / page);
-            if (written != panel) test::note(std::format("{}:\n  C++       {}\n  reference {}", page, written, panel));
-            CHECK(written == panel);
+            const auto written = done.panels.find(page);
+            REQUIRE(written != done.panels.end());
+            if (written->second != panel) {
+                test::note(std::format("{}:\n  C++    {}\n  golden {}", page, written->second, panel));
+            }
+            CHECK(written->second == panel);
         }
     }
 }

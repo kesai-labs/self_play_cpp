@@ -2,9 +2,14 @@
 // transport, pinned workers with cache-domain map shares). Release only: building the 128 maps' geometry takes about
 // 25 s and 5 GB, so this binary builds it once and keeps one cache reference for its lifetime; the runs' own
 // preloads then only take references.
+// Golden update mode: this test writes the recv and metric lines of its two cases (trace_runner.hpp).
 #include "tests/env/trace_runner.hpp"
 
 namespace {
+
+void check(const char *case_name, bool through_env_pool) {
+    golden::check_trace_case("test_env_trace_parity_maps128", case_name, through_env_pool);
+}
 
 void hold_map_cache_for_this_process(const std::string &case_name) {
     static bool held = false;
@@ -20,12 +25,12 @@ void hold_map_cache_for_this_process(const std::string &case_name) {
 
 TEST_CASE(default_maps128_env_pool) {
     hold_map_cache_for_this_process("default_maps128");
-    golden::check_trace_case("default_maps128", true);
+    check("default_maps128", true);
 }
 
 TEST_CASE(default_maps128_drive_workers) {
     hold_map_cache_for_this_process("default_maps128");
-    golden::check_trace_case("default_maps128", false);
+    check("default_maps128", false);
 }
 
 // One training worker exactly as the full runs have it (the YAML default config with nothing overridden: 1,024
@@ -34,10 +39,10 @@ TEST_CASE(default_maps128_drive_workers) {
 // end of a full-length one. The cases above stop after 160 steps of 96 agents.
 TEST_CASE(default_scenario_end_env_pool) {
     hold_map_cache_for_this_process("default_scenario_end");
-    golden::check_trace_case("default_scenario_end", true);
+    check("default_scenario_end", true);
 }
 
 TEST_CASE(default_scenario_end_drive_workers) {
     hold_map_cache_for_this_process("default_scenario_end");
-    golden::check_trace_case("default_scenario_end", false);
+    check("default_scenario_end", false);
 }

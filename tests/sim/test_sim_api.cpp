@@ -1,4 +1,4 @@
-// sim_api.h and sim_env_config.h: the YAML defaults and key order, the enum naming rule, observation layout and
+// sim_api.h and sim_env_config.h: the recorded defaults and key order, the enum naming rule, observation layout and
 // action tables, the ported validation (test_drive_config.py), the partition (my_shared), sub-environment creation,
 // map-load failures (test_map_load_failure.py) and the map cache bookkeeping.
 #include "sim/sim_api.h"
@@ -154,27 +154,36 @@ bool same_field(const Field &a, const Field &b) {
 
 }  // namespace
 
-// sim_env_config.h rule: one field per YAML key, same order, YAML default; except map_dir, whose default is the same
-// training set in this repository (maps/carla_128_affine_aug, maps/README.md) instead of the reference's folder.
-TEST_CASE(env_config_fields_match_the_yaml_keys_order_and_defaults) {
-    std::vector<std::vector<std::string>> yaml = golden::read_token_lines(golden::sim_golden_path("env_yaml_defaults.txt"));
+// The golden tests/golden/sim/env_yaml_defaults.txt records SimEnvConfig's fields: key, type and default of every
+// field in declaration order, so a changed default and a new, moved or removed field show as a difference. Until
+// 2026-11-26 it was the env section of the reference's opengigaflow.yaml (sim_env_config.h rule: one field per YAML
+// key, same order, YAML default), whose map_dir named the reference's folder of the same training set. In the golden
+// update mode this test writes the file from the struct's defaults.
+TEST_CASE(env_config_fields_match_the_recorded_keys_order_and_defaults) {
+    const std::string golden_path = golden::sim_golden_path("env_yaml_defaults.txt");
+    if (test::updating_goldens()) {
+        std::string text = "# defaults of SimEnvConfig (sim/sim_env_config.h) in declaration order: <key> <type> <value>; "
+                           "floats as C99 hex; written by test_sim_api in its golden update mode "
+                           "(tools/regenerate_goldens.sh)\n";
+        for (const golden::FieldText &field : golden::env_field_texts(SimEnvConfig{})) {
+            text += std::format("{} {} {}\n", field.key, field.type, field.value);
+        }
+        test::write_golden_file(golden_path, text);
+    }
+    std::vector<std::vector<std::string>> recorded = golden::read_token_lines(golden_path);
     const SimEnvConfig defaults{};
     size_t field_idx = 0;
     template for (constexpr std::meta::info member : std::define_static_array(
                       std::meta::nonstatic_data_members_of(^^SimEnvConfig, std::meta::access_context::unchecked()))) {
-        REQUIRE(field_idx < yaml.size());
-        const std::vector<std::string> &line = yaml[field_idx];
+        REQUIRE(field_idx < recorded.size());
+        const std::vector<std::string> &line = recorded[field_idx];
         CHECK_EQ(std::string(std::meta::identifier_of(member)), line[0]);
         SimEnvConfig expected{};
         golden::set_env_field(expected, line[0], line[1], line.size() > 2 ? line[2] : std::string());
-        if (line[0] == "map_dir") {
-            CHECK_EQ(line.size() > 2 ? line[2] : std::string(), std::string("opengigaflow/resources/carla_128_affine_aug"));
-            golden::set_env_field(expected, "map_dir", line[1], "maps/carla_128_affine_aug");
-        }
         if (!CHECK(same_field(defaults.[:member:], expected.[:member:]))) test::note("default differs: " + line[0]);
         ++field_idx;
     }
-    CHECK_EQ(field_idx, yaml.size());
+    CHECK_EQ(field_idx, recorded.size());
 }
 
 // Every enum option of the YAML maps to an enumerator by the prefix rule, and every enumerator follows it.

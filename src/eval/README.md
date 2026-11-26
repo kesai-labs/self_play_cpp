@@ -104,14 +104,18 @@ and `runtime.pin_workers` (auto: pin when the rank was bound to its GPU's socket
   CSV); `spc_eval` refuses them. `eval.keep_zlib_replays` has no effect: the pages are written directly, and the
   reference's tidy step deletes the `.replay.zlib` files of rendered pages anyway (so `replay_path` names the page).
 - Replay simulation (the `womd_*` and `nuplan_*` benchmarks), `eval_training_render`, `action_selection: sample`.
-- The wandb report: `eval/scripts/kesai/report_run_evals.sh` (Python) reads `evaluation_summary.json` from the results
-  folder as it does for the Python evaluation.
+- The wandb report: `eval/scripts/kesai/report_run_evals.sh` (`spc_wandb report`, `src/wandb/README.md`) reads
+  `evaluation_summary.json` from the results folder as it did for the Python evaluation.
 
 ## Regenerating the goldens
 
-`tools/export_eval_goldens.py` (removed 2026-11-25; git history) (header comment), run from `eval/` with the reference's venv:
-`trace` (the eval traces and the reference's reports of them), `actions` (PyTorch's mean and mode actions and the
-replay outputs, needs the GPU), `numbers` (Python's repr and numpy's sums), `replay` (a re-run with the reference's
-capture, the page and the gallery), `tidy` (the tidy step's failure tables and gallery, from the trace goldens).
-Paths under the exporting checkout's `eval/` are written as `${EVAL_ROOT}/...`, which the tests read as this
-checkout's.
+The committed goldens of `tests/golden/eval/` are the reference's, recorded by `tools/export_eval_goldens.py` until
+2026-11-25 (git history): `trace` (the eval traces and the reference's reports of them), `actions` (PyTorch's mean and
+mode actions and the replay outputs), `numbers` (Python's repr and numpy's sums), `replay` (a re-run with the
+reference's capture, the page and the gallery), `tidy` (the tidy step's failure tables and gallery). After a
+deliberate change of what the evaluation computes, `tools/regenerate_goldens.sh test_eval` writes
+them from this repository's code (`tests/golden/README.md`): `test_eval_config` the traces' setup lines,
+`test_eval_trace_parity` their steps and episodes, `test_eval_report` the reports and the tidy tables and gallery,
+`test_eval_replay` the re-run's summaries, replay checksums, page and gallery, and `test_eval_actions` the action
+and replay outputs (one result for PyTorch's eager and compiled names). `numbers.txt` stays: it is Python's and
+numpy's. Paths under the checkout are written as `${REPO_ROOT}/...`, which the tests read as this checkout's.

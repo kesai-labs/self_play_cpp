@@ -41,6 +41,8 @@ foreach(test_name IN LISTS SPC_SIM_C_TESTS)
     endif()
 endforeach()
 
-# ---- sim_api.h: layout, action tables, validation, partition, sub-env creation and failures, SimEnvConfig vs YAML.
-spc_add_test(test_sim_api SOURCES test_sim_api.cpp LIBS spc_sim spc_base LABELS cpu parity)
+# ---- sim_api.h: layout, action tables, validation, partition, sub-env creation and failures, SimEnvConfig's recorded
+# defaults. Label golden: writes tests/golden/sim/env_yaml_defaults.txt in the golden update mode
+# (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh).
+spc_add_test(test_sim_api SOURCES test_sim_api.cpp LIBS spc_sim spc_base LABELS cpu parity golden)
 target_compile_definitions(test_sim_api PRIVATE SPC_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_sim_api_output")

@@ -9,6 +9,7 @@
 #include "tests/harness/test_harness.hpp"
 #include "tests/wandb/fake_wandb_server.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -224,13 +225,14 @@ TEST_CASE(a_run_writes_its_directory_and_is_reproducible_bit_for_bit) {
     }
     CHECK(has_event_file);
 
-    // one metrics line per epoch, with the reference's metric names
+    // one metrics line per epoch, with the reference's metric names and CaRL's discounted_returns
     std::string metrics = read_file(first_dir + "/metrics.jsonl");
     CHECK_EQ(line_count(metrics), 3);
     for (const char *key : {"\"SPS\"", "\"learning_rate\"", "\"losses/policy_loss\"", "\"losses/value_loss\"",
                             "\"losses/entropy\"", "\"losses/approx_kl\"", "\"losses/clipfrac\"",
                             "\"losses/explained_variance\"", "\"losses/masked_fraction\"", "\"losses/ema_max\"",
-                            "\"losses/kept_fraction\"", "\"losses/actor_grad_norm\"", "\"losses/critic_grad_norm\""}) {
+                            "\"losses/kept_fraction\"", "\"losses/actor_grad_norm\"", "\"losses/critic_grad_norm\"",
+                            "\"losses/discounted_returns\""}) {
         if (metrics.find(key) == std::string::npos) test::note(std::format("metrics.jsonl has no {}", key));
         CHECK(metrics.find(key) != std::string::npos);
     }
@@ -592,6 +594,66 @@ TEST_CASE(bf16_heads_train_reproducibly_and_keep_their_precision) {
 // One backbone for actor and critic (extensions.shared_network=true) on top of the second design with bf16 heads,
 // through the whole trainer: it trains, is reproducible bit for bit, writes its one backbone once, resumes, starts a
 // new run from its model file, and is not exchanged with a run of two backbones.
+// extensions.optimizer=muon: a run trains reproducibly, another model than AdamW's, records its optimizer (Muon's
+// momentum in the first moments of the hidden matrices, their second moments zero), continues on a relaunch, and is
+// not continued by a relaunch with AdamW.
+TEST_CASE(muon_trains_reproducibly_records_its_optimizer_and_is_not_continued_by_adamw) {
+    auto muon = [](const std::string &dir) {
+        TrainerConfig config = tiny_config(dir);
+        REQUIRE(config_apply_override(config, "extensions.optimizer=muon").has_value());
+        REQUIRE(config_validate(config).has_value());
+        return config;
+    };
+    const std::string first_dir = fresh_dir("trainer_muon_first"), second_dir = fresh_dir("trainer_muon_second");
+    const std::string adamw_dir = fresh_dir("trainer_muon_adamw");
+    run(muon(first_dir), 3);
+    run(muon(second_dir), 3);
+    run(tiny_config(adamw_dir), 3);
+    const std::string first_model = read_file(first_dir + "/final_model.safetensors");
+    CHECK(first_model.size() > 100000);
+    CHECK(first_model == read_file(second_dir + "/final_model.safetensors"));
+    CHECK(first_model != read_file(adamw_dir + "/final_model.safetensors"));
+    const std::string metrics = read_file(first_dir + "/metrics.jsonl");
+    CHECK_EQ(line_count(metrics), 3);
+    for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
+        if (metrics.find(not_a_number) != std::string::npos) test::note(std::format("metrics.jsonl has a '{}'", not_a_number));
+        CHECK(metrics.find(not_a_number) == std::string::npos);
+    }
+    CHECK(read_file(first_dir + "/config_full.yaml").find("  optimizer: muon\n") != std::string::npos);
+
+    auto state = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "optimizer"), "muon");
+    auto adamw_state = safetensors_read(adamw_dir + "/trainer_state.safetensors");
+    REQUIRE(adamw_state.has_value());
+    CHECK_EQ(metadata_value(*adamw_state, "optimizer"), "adamw");
+    for (const char *name : {"actor_backbone.backbone.1.weight", "critic_head.0.weight", "actor_backbone.lane_encoder.3.weight"}) {
+        const TensorEntry *first = state->find(std::string("adam_first_moment/") + name);
+        const TensorEntry *second = state->find(std::string("adam_second_moment/") + name);
+        REQUIRE(first != nullptr && second != nullptr);
+        std::span<const float> momentum = tensor_entry_as_span<float>(*first, "F32");
+        std::span<const float> second_moment = tensor_entry_as_span<float>(*second, "F32");
+        CHECK(std::any_of(momentum.begin(), momentum.end(), [](float value) { return value != 0.0f; }));
+        CHECK(std::all_of(second_moment.begin(), second_moment.end(), [](float value) { return value == 0.0f; }));
+    }
+
+    // a relaunch with the same setting continues the run
+    run(muon(first_dir), 1);
+    state = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "4");
+#ifdef SPC_TRAIN_BINARY
+    // a relaunch with AdamW is refused with a message that names the setting, and leaves the run as it was
+    const BinaryRun relaunch = run_trainer_binary(first_dir, "");
+    const bool refused = relaunch.exit_code != 0 && relaunch.output.find("extensions.optimizer") != std::string::npos;
+    if (!refused) test::note(relaunch.output);
+    CHECK(refused);
+    auto untouched = safetensors_read(first_dir + "/trainer_state.safetensors");
+    REQUIRE(untouched.has_value());
+    CHECK_EQ(metadata_value(*untouched, "epoch"), "4");
+#endif
+}
+
 TEST_CASE(a_shared_network_trains_reproducibly_and_keeps_its_one_backbone) {
     auto bf16_heads = [](const std::string &dir, bool shared_network = true) {
         TrainerConfig config = tiny_config(dir);

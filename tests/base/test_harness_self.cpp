@@ -3,7 +3,31 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <array>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <vector>
+
+// The golden update mode is on only for SPC_UPDATE_GOLDENS=1, read once per process.
+TEST_CASE(updating_goldens_follows_the_environment) {
+    const char *value = std::getenv("SPC_UPDATE_GOLDENS");
+    CHECK_EQ(test::updating_goldens(), value != nullptr && std::string(value) == "1");
+}
+
+// write_golden_file replaces a file whole and leaves no temporary file behind.
+TEST_CASE(write_golden_file_replaces_the_file) {
+    const std::filesystem::path directory = std::filesystem::path(SPC_REPO_ROOT) / "build" / "test_scratch" / "harness_self";
+    std::filesystem::create_directories(directory);
+    const std::string path = (directory / "golden.txt").string();
+    test::write_golden_file(path, "a longer first version\n");
+    test::write_golden_file(path, std::string_view("second\0bytes", 12));
+    std::ifstream file(path, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    CHECK_EQ(content, std::string("second\0bytes", 12));
+    CHECK(!std::filesystem::exists(path + ".writing"));
+    std::filesystem::remove_all(directory);
+}
 
 TEST_CASE(bf16_ordinal_orders_values_and_spans_zero) {
     // 1.0 = 0x3F80, the next value above = 0x3F81; -1.0 = 0xBF80

@@ -1,5 +1,7 @@
-// The nuPlan planner's server side (src/cosim/nuplan_planner.hpp, nuplan_server.hpp) against the reference's planner
-// on real nuPlan scenarios (tests/golden/nuplan/, tools/export_nuplan_goldens.py): the reference's planner drove
+// The nuPlan planner's server side (src/cosim/nuplan_planner.hpp, nuplan_server.hpp) against the goldens of real
+// nuPlan scenarios (tests/golden/nuplan/; the committed ones are the reference planner's, recorded by
+// tools/export_nuplan_goldens.py until 2026-11-25, git history; in the golden update mode the first test case writes
+// <token>.expected.txt, every other file there is an input): the reference's planner drove
 // Pittsburgh scenarios of nuPlan's mini split in nuPlan's run_simulation.py, and the export recorded the messages this
 // repository's planner sends (eval/cosim/nuplan_planner.py) with what the reference computed.
 //
@@ -16,6 +18,7 @@
 #include "eval/eval_report.hpp"
 #include "io/safetensors.hpp"
 #include "tests/env/crc32.hpp"
+#include "tests/env/golden_text.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <zlib.h>
@@ -172,13 +175,15 @@ struct RecordedPolicy {
     int step = 0;
     int row_mismatches = 0;
     int first_mismatch = -1;
+    std::vector<std::string> row_crcs;  // the CRC32 of every row given, in order
 
     spc::CosimPolicyStep operator()(std::span<const float> row, bool with_details) {
         const auto actions = tensor<float>(*tensors, "action", "F32");
         const auto index = tensor<int32_t>(*tensors, "action_index", "I32");
         const size_t steps = index.size();
         REQUIRE(static_cast<size_t>(step) < steps && step_lines->size() == steps);
-        if (crc_hex(row.data(), row.size_bytes()) != (*step_lines)[static_cast<size_t>(step)].back()) {
+        row_crcs.push_back(crc_hex(row.data(), row.size_bytes()));
+        if (row_crcs.back() != (*step_lines)[static_cast<size_t>(step)].back()) {
             if (first_mismatch < 0) first_mismatch = step;
             ++row_mismatches;
         }
@@ -257,28 +262,98 @@ std::vector<uint8_t> inflate_all(const std::string &compressed) {
     }
 }
 
-// The replay file against the reference's: the header (the city bin's path put in) and every chunk's bytes.
-void check_replay(const std::string &path, const Expected &expected, const std::string &city_bin) {
-    REQUIRE(!expected.replay_chunks.empty());
-    REQUIRE(fs::is_regular_file(path));
-    const std::vector<uint8_t> raw = inflate_all(read_file(path));
+// The lines of <token>.expected.txt that a run of the scenario with the recorded policy outputs makes, in the
+// golden's order; the run's files go to `folder`. Every number is written as Python wrote it (float.hex() for a double,
+// the bits of a float32 as eight hex digits), so equal text is equal bits; the replay header names the city bin as
+// ${CITY_BIN}.
+std::vector<std::string> exact_run_lines(const GoldenIndex &index, const GoldenScenario &scenario, const std::string &folder) {
+    fs::remove_all(folder);
+    const Expected inputs = load_expected(scenario.token);  // the recorded policy outputs
+    const std::vector<spc::JsonValue> messages = scenario_messages(scenario.token, folder, index);
+    REQUIRE(spc::json_find(messages[0], "type")->string_value == "setup");
+    auto settings = spc::nuplan_settings_from_json(member(messages[0], "settings"));
+    REQUIRE(settings.has_value());
+    auto scenario_setup = spc::nuplan_scenario_from_json(member(messages[0], "scenario"));
+    REQUIRE(scenario_setup.has_value());
+    auto recorded = std::make_shared<RecordedPolicy>();
+    recorded->tensors = &inputs.tensors;
+    recorded->step_lines = &inputs.steps;
+    auto planner = spc::NuplanPlanner::create(
+        kModel, *settings, [recorded](std::span<const float> row, bool details) { return (*recorded)(row, details); });
+    REQUIRE(planner.has_value());
+    auto setup = (*planner)->setup(*scenario_setup);
+    REQUIRE(setup.has_value());
+    REQUIRE(spc::json_find(messages[1], "type")->string_value == "init");
+    auto init = spc::nuplan_init_from_json(messages[1]);
+    REQUIRE(init.has_value());
+    auto initialized = (*planner)->init(*init);
+    if (!initialized) test::note(initialized.error());
+    REQUIRE(initialized.has_value());
+
+    auto hex = [](double value) { return golden::python_float_hex(value); };
+    auto bits = [](float value) { return std::format("{:08x}", std::bit_cast<uint32_t>(value)); };
+    std::vector<std::string> lines;
+    lines.push_back(std::format("setup goal_min_ahead_m {} registration_needed {}", hex(setup->goal_min_ahead_m),
+                                setup->registration_needed ? 1 : 0));
+    lines.push_back(std::format("origin {} {}", hex((*planner)->transform().ox), hex((*planner)->transform().oy)));
+    lines.push_back(std::format("conditioning_accel_scale {}", hex((*planner)->conditioning_accel_scale())));
+    lines.push_back(std::format("scenario_length {}", (*planner)->env_config().scenario_length));
+    lines.push_back(std::format("num_traffic {}", (*planner)->traffic_element_count()));
+    const std::map<std::string, int> connectors((*planner)->connector_map().begin(), (*planner)->connector_map().end());
+    for (const auto &[connector, element] : connectors) lines.push_back(std::format("connector {} {}", connector, element));
+    const auto &goals = (*planner)->goal_window().goals();
+    for (size_t k = 0; k < goals.size(); ++k) {
+        lines.push_back(std::format("goal {} {} {} {} {} {}", k, bits(goals[k][0]), bits(goals[k][1]), bits(goals[k][2]),
+                                    bits(goals[k][3]), bits(goals[k][4])));
+    }
+    size_t step_index = 0;
+    for (size_t m = 2; m < messages.size(); ++m) {
+        const std::string type = spc::json_find(messages[m], "type")->string_value;
+        if (type == "finish") break;
+        REQUIRE(type == "step");
+        auto input = spc::nuplan_step_from_json(messages[m]);
+        REQUIRE(input.has_value());
+        auto command = (*planner)->step(*input);
+        if (!command) test::note(std::format("step {}: {}", step_index, command.error()));
+        REQUIRE(command.has_value());
+        REQUIRE(recorded->row_crcs.size() == step_index + 1);  // one policy row per planning call
+        const auto &light_states = (*planner)->light_states();
+        lines.push_back(std::format(
+            "step {} tick {} accel {} steering_rate {} raw_action {} {} window {} {} lights {} obs {}", step_index,
+            (*planner)->tick(), hex(command->accel_mps2), hex(command->steering_rate_radps), bits(command->action[0]),
+            bits(command->action[1]), (*planner)->goal_window().window_start(), (*planner)->goal_window().current_index(),
+            light_states.empty() ? std::string("none")
+                                 : crc_hex(light_states.data(), light_states.size() * sizeof(int32_t)),
+            recorded->row_crcs.back()));
+        ++step_index;
+    }
+    // the replay file: its data size, its header and every chunk the header lists
+    const std::string replay_path = std::format("{}/obs_html/{}.replay.zlib", folder, scenario.token);
+    REQUIRE(fs::is_regular_file(replay_path));
+    const std::vector<uint8_t> raw = inflate_all(read_file(replay_path));
     uint32_t header_length = 0;
     std::memcpy(&header_length, raw.data(), 4);
     std::string header(reinterpret_cast<const char *>(raw.data() + 4), header_length);
-    std::string expected_header = expected.replay_header;
-    expected_header.replace(expected_header.find(kCityBinPlaceholder), kCityBinPlaceholder.size(), city_bin);
-    CHECK_EQ(header, expected_header);
     size_t data_start = 4 + header_length;
     data_start += (4 - data_start % 4) % 4;
-    CHECK_EQ(raw.size() - data_start, expected.replay_data);
-    size_t offset = 0;
-    for (const auto &[name, bytes, crc] : expected.replay_chunks) {
+    const std::string city_bin = (fs::path(folder) / "city_bins" / std::format("nuplan__{}.bin", index.city)).string();
+    const size_t city_at = header.find(city_bin);
+    REQUIRE(city_at != std::string::npos);
+    header.replace(city_at, city_bin.size(), kCityBinPlaceholder);
+    lines.push_back(std::format("replay_data {}", raw.size() - data_start));
+    lines.push_back("replay_header " + header);
+    auto parsed = spc::json_parse(std::string(reinterpret_cast<const char *>(raw.data() + 4), header_length));
+    REQUIRE(parsed.has_value());
+    const spc::JsonValue *chunks = spc::json_find(*parsed, "chunks");
+    REQUIRE(chunks != nullptr);
+    for (const spc::JsonMember &chunk : chunks->object_members) {
+        const auto offset = static_cast<size_t>(member(chunk.value, "offset").integer_value);
+        const auto bytes = static_cast<size_t>(member(chunk.value, "nbytes").integer_value);
         REQUIRE(data_start + offset + bytes <= raw.size());
-        const std::string actual = crc_hex(raw.data() + data_start + offset, bytes);
-        CHECK_EQ(actual, crc);
-        if (actual != crc) test::note(std::format("replay chunk {} differs", name));
-        offset += bytes + (4 - bytes % 4) % 4;
+        lines.push_back(std::format("replay_chunk {} {} {}", chunk.key, bytes, crc_hex(raw.data() + data_start + offset, bytes)));
     }
+    (*planner)->finish();
+    return lines;
 }
 
 struct RunResult {
@@ -286,9 +361,9 @@ struct RunResult {
     int exact_steps = 0, steps = 0;
 };
 
-// One scenario through NuplanPlanner; exact: the reference's policy outputs (bit-for-bit checks), else the network.
-RunResult run_scenario(const GoldenIndex &index, const GoldenScenario &scenario, bool exact) {
-    const std::string folder = std::format("{}/{}_{}", kOutput, scenario.token, exact ? "exact" : "network");
+// One scenario through NuplanPlanner with the run's network on the CPU: how far its commands are from the golden's.
+RunResult run_scenario_with_the_network(const GoldenIndex &index, const GoldenScenario &scenario) {
+    const std::string folder = std::format("{}/{}_network", kOutput, scenario.token);
     fs::remove_all(folder);
     const Expected expected = load_expected(scenario.token);
     const std::vector<spc::JsonValue> messages = scenario_messages(scenario.token, folder, index);
@@ -297,38 +372,13 @@ RunResult run_scenario(const GoldenIndex &index, const GoldenScenario &scenario,
     REQUIRE(settings.has_value());
     auto scenario_setup = spc::nuplan_scenario_from_json(member(messages[0], "scenario"));
     REQUIRE(scenario_setup.has_value());
-
-    auto recorded = std::make_shared<RecordedPolicy>();
-    recorded->tensors = &expected.tensors;
-    recorded->step_lines = &expected.steps;
-    std::optional<spc::CosimPolicyFunction> policy;
-    if (exact) policy = [recorded](std::span<const float> row, bool details) { return (*recorded)(row, details); };
-    auto planner = spc::NuplanPlanner::create(kModel, *settings, policy);
+    auto planner = spc::NuplanPlanner::create(kModel, *settings, std::nullopt);
     REQUIRE(planner.has_value());
-
-    auto setup = (*planner)->setup(*scenario_setup);
-    REQUIRE(setup.has_value());
-    const auto &setup_line = expected.lines.at("setup");
-    CHECK_EQ(setup->goal_min_ahead_m, hex_double(setup_line[1]));
-    CHECK(!setup->registration_needed);
-    CHECK_EQ((*planner)->conditioning_accel_scale(), hex_double(expected.lines.at("conditioning_accel_scale")[0]));
-    CHECK_EQ((*planner)->env_config().scenario_length, std::atoi(expected.lines.at("scenario_length")[0].c_str()));
-    CHECK_EQ((*planner)->traffic_element_count(), std::atoi(expected.lines.at("num_traffic")[0].c_str()));
-
+    REQUIRE((*planner)->setup(*scenario_setup).has_value());
     REQUIRE(spc::json_find(messages[1], "type")->string_value == "init");
     auto init = spc::nuplan_init_from_json(messages[1]);
     REQUIRE(init.has_value());
-    auto initialized = (*planner)->init(*init);
-    if (!initialized) test::note(initialized.error());
-    REQUIRE(initialized.has_value());
-    CHECK_EQ((*planner)->transform().ox, hex_double(expected.lines.at("origin")[0]));
-    CHECK_EQ((*planner)->transform().oy, hex_double(expected.lines.at("origin")[1]));
-    std::map<std::string, int> connectors((*planner)->connector_map().begin(), (*planner)->connector_map().end());
-    CHECK(connectors == expected.connectors);
-    const auto &goals = (*planner)->goal_window().goals();
-    REQUIRE(goals.size() == expected.goals.size());
-    for (size_t k = 0; k < goals.size(); ++k) CHECK(std::memcmp(goals[k].data(), expected.goals[k].data(), 20) == 0);
-
+    REQUIRE((*planner)->init(*init).has_value());
     RunResult result;
     size_t step_index = 0;
     for (size_t m = 2; m < messages.size(); ++m) {
@@ -348,47 +398,50 @@ RunResult run_scenario(const GoldenIndex &index, const GoldenScenario &scenario,
         result.max_steering_rate_diff =
             std::max(result.max_steering_rate_diff, std::abs(command->steering_rate_radps - steering_rate));
         result.exact_steps += command->accel_mps2 == accel && command->steering_rate_radps == steering_rate;
-        if (exact) {
-            CHECK_EQ(command->accel_mps2, accel);
-            CHECK_EQ(command->steering_rate_radps, steering_rate);
-            CHECK_EQ(command->action[0], hex_float32(line[9]));
-            CHECK_EQ(command->action[1], hex_float32(line[10]));
-            CHECK_EQ((*planner)->goal_window().window_start(), std::atoi(line[12].c_str()));
-            CHECK_EQ((*planner)->goal_window().current_index(), std::atoi(line[13].c_str()));
-            const auto &lights = (*planner)->light_states();
-            CHECK_EQ(lights.empty() ? std::string("none") : crc_hex(lights.data(), lights.size() * sizeof(int32_t)), line[15]);
-            CHECK_EQ((*planner)->tick(), static_cast<int64_t>(std::atoi(line[3].c_str())));
-        }
         ++step_index;
     }
     result.steps = static_cast<int>(step_index);
     CHECK_EQ(step_index, expected.steps.size());
-    if (exact) {
-        CHECK_EQ(recorded->row_mismatches, 0);
-        if (recorded->row_mismatches != 0) test::note(std::format("first mismatching row: step {}", recorded->first_mismatch));
-        check_replay(std::format("{}/obs_html/{}.replay.zlib", folder, scenario.token), expected,
-                     (fs::path(folder) / "city_bins" / std::format("nuplan__{}.bin", index.city)).string());
-    }
     (*planner)->finish();
     return result;
 }
 
 }  // namespace
 
+// With the recorded policy outputs every line of <token>.expected.txt is the golden's text. Golden update mode
+// (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): each scenario's expected.txt is written first from such a run
+// (the messages, the city bin, scenarios.txt and the recorded policy outputs of expected.safetensors are inputs).
 TEST_CASE(the_planner_reproduces_the_reference_planner_on_real_scenarios) {
     const GoldenIndex index = load_index();
     for (const GoldenScenario &scenario : index.scenarios) {
         test::note(std::format("{} ({})", scenario.token, scenario.type));
-        const RunResult result = run_scenario(index, scenario, true);
-        CHECK_EQ(result.steps, scenario.steps);
-        CHECK_EQ(result.exact_steps, result.steps);
+        const std::string golden_path = kGolden + "/" + scenario.token + ".expected.txt";
+        if (test::updating_goldens()) {
+            std::string text;
+            for (const std::string &line : exact_run_lines(index, scenario, kOutput + "/" + scenario.token + "_update")) {
+                text += line + "\n";
+            }
+            test::write_golden_file(golden_path, text);
+        }
+        const std::vector<std::string> lines = exact_run_lines(index, scenario, kOutput + "/" + scenario.token + "_exact");
+        const std::vector<std::string> wanted = lines_of(read_file(golden_path));
+        CHECK_EQ(lines.size(), wanted.size());
+        int differing = 0;
+        for (size_t k = 0; k < std::min(lines.size(), wanted.size()); ++k) {
+            if (lines[k] == wanted[k]) continue;
+            if (++differing <= 5) test::note(std::format("line {}\n  want {}\n  got  {}", k + 1, wanted[k], lines[k]));
+        }
+        CHECK_EQ(differing, 0);
+        int steps = 0;
+        for (const std::string &line : lines) steps += line.starts_with("step ");
+        CHECK_EQ(steps, scenario.steps);
     }
 }
 
 TEST_CASE(the_network_drives_the_scenarios_like_the_reference) {
     const GoldenIndex index = load_index();
     for (const GoldenScenario &scenario : index.scenarios) {
-        const RunResult result = run_scenario(index, scenario, false);
+        const RunResult result = run_scenario_with_the_network(index, scenario);
         test::note(std::format("{}: {} steps, {} bit-equal; largest difference accel {:.3g} m/s^2, steering rate {:.3g} "
                                "rad/s",
                                scenario.token, result.steps, result.exact_steps, result.max_accel_diff,

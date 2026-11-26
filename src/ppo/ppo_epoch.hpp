@@ -38,7 +38,8 @@ struct EpochSettings {
     uint64_t permutation_seed = 0;     // Philox key of the minibatch permutations (differs per rank)
 };
 
-// What the reference logs as losses/* for one epoch (NaN where the reference has no value).
+// What the reference logs as losses/* for one epoch (NaN where the reference has no value), and
+// discounted_returns, which the reference does not log.
 struct EpochLosses {
     double policy_loss = 0.0, value_loss = 0.0, entropy = 0.0, approx_kl = 0.0, clipfrac = 0.0;
     double masked_fraction = 0.0;
@@ -49,6 +50,11 @@ struct EpochLosses {
     double actor_grad_norm = 0.0, critic_grad_norm = 0.0;  // of the last optimiser step
     bool has_grad_norm = false;
     double explained_variance = 0.0;
+    // Mean over the rollout's valid transitions of the returns, advantages + values: the critic's targets,
+    // lambda-returns with train.gamma and train.gae_lambda, bootstrapped from the critic's values. CaRL logs this as
+    // discounted_returns (carla_closed_loop/team_code_roach/dd_ppo.py:1384; ppo.cpp src/carla/ac_ppo_carla.cpp:710).
+    // NaN without a valid transition.
+    double discounted_returns = 0.0;
 };
 
 struct EpochResult {

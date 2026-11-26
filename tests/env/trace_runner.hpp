@@ -1,8 +1,12 @@
-// Runs a reference trace case (trace_golden.hpp) through the C++ env stack and reports every mismatch:
+// Runs a trace case (trace_golden.hpp) through the C++ env stack and reports every mismatch:
 //   run_with_drive_workers  one thread, DriveWorker + sim_api.h directly; the Multiprocessing protocol of
 //                           vector.py is emulated: a worker runs its pending command when its result is received
 //                           (recv, or the drain at the start of a reset)
 //   run_with_env_pool       the threaded EnvPool, as the trainer will use it
+// Golden update mode (SPC_UPDATE_GOLDENS=1, tests/harness/test_harness.hpp): the first test case of a case in a
+// process first writes the case's recv and metric lines from what run_with_drive_workers measures, keeping the
+// case's inputs; every test case then compares with the file as usual, so the threaded pool is checked against what
+// the single-threaded workers wrote.
 #pragma once
 
 #include "env/cpu_topology.hpp"
@@ -17,6 +21,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <set>
 
 namespace golden {
 
@@ -24,12 +29,17 @@ struct TraceReport {
     int recv_count = 0;
     int mismatch_count = 0;
     std::string first_mismatches;  // up to 5 recv mismatches
+    std::vector<TraceRecv> recvs;  // what the run measured, with the golden's recv numbers
     std::vector<spc::EnvMetric> metrics;
 
-    void add(int recv_index, const std::string &mismatches) {
+    // One recv of the run: `measured` (measure_batch) against the golden's recv of the same position.
+    void add(const TraceRecv &expected, TraceRecv measured) {
+        measured.index = expected.index;
+        recvs.push_back(measured);
         ++recv_count;
+        const std::string mismatches = compare_recv(expected, measured);
         if (mismatches.empty()) return;
-        if (++mismatch_count <= 5) first_mismatches += std::format("\n    recv {}:{}", recv_index, mismatches);
+        if (++mismatch_count <= 5) first_mismatches += std::format("\n    recv {}:{}", expected.index, mismatches);
     }
 };
 
@@ -46,7 +56,7 @@ inline void check_report(const golden::TraceCase &trace, const TraceReport &repo
         CHECK_EQ(report.metrics[metric_idx].name, trace.metrics[metric_idx].first);
         if (!CHECK_EQ(std::bit_cast<uint64_t>(report.metrics[metric_idx].value),
                       std::bit_cast<uint64_t>(trace.metrics[metric_idx].second))) {
-            test::note(std::format("{} {}: metric {} = {:a}, reference {:a}", trace.name, path_name,
+            test::note(std::format("{} {}: metric {} = {:a}, golden {:a}", trace.name, path_name,
                                    report.metrics[metric_idx].name, report.metrics[metric_idx].value,
                                    trace.metrics[metric_idx].second));
         }
@@ -173,7 +183,7 @@ inline TraceReport run_with_drive_workers(const golden::TraceCase &trace) {
             .truncations = pool.truncations.data() + first_row,
             .masks = pool.masks.data() + first_row,
         };
-        report.add(event.recv.index, golden::compare_batch(event.recv, batch, logs));
+        report.add(event.recv, golden::measure_batch(batch, logs));
 
         batch_actions.resize(static_cast<size_t>(row_count) * 2);
         golden::fill_trace_actions(trace, event.recv.index, first_row, row_count, batch_actions.data());
@@ -239,7 +249,7 @@ inline TraceReport run_with_env_pool(const golden::TraceCase &trace) {
             .masks = batch.masks,
         };
         std::vector<SimLogValues> logs(batch.logs, batch.logs + batch.log_count);
-        report.add(event.recv.index, golden::compare_batch(event.recv, view, logs));
+        report.add(event.recv, golden::measure_batch(view, logs));
         actions.resize(static_cast<size_t>(batch.agent_row_count) * 2);
         golden::fill_trace_actions(trace, event.recv.index, batch.first_agent_row, batch.agent_row_count, actions.data());
         spc::env_pool_send(pool, actions.data());
@@ -251,8 +261,26 @@ inline TraceReport run_with_env_pool(const golden::TraceCase &trace) {
     return report;
 }
 
-inline void check_trace_case(const std::string &name, bool through_env_pool) {
+// Golden update mode: writes the case's file anew, once per process. The outputs are what the single-threaded
+// drive workers measure for the inputs the file holds; `writing_test` (the CTest name of the executable) goes into the
+// file's comment line.
+inline void update_trace_golden_once(const char *writing_test, const std::string &name) {
+    static std::set<std::string> written_cases;
+    if (!written_cases.insert(name).second) return;
+    const std::string path = sim_golden_path("trace_" + name + ".txt");
+    const TraceCase trace = load_trace_case(name);
+    const TraceReport report = run_with_drive_workers(trace);
+    const std::string provenance_line = std::format(
+        "# simulator trace, case {}: the recv and metric lines are written by {} in its golden update mode "
+        "(tools/regenerate_goldens.sh), the other lines are the case's inputs", name, writing_test);
+    test::write_golden_file(path, trace_text_with_outputs(read_golden_file(path), provenance_line, report.recvs,
+                                                          report.metrics));
+}
+
+// writing_test: the CTest name of the calling executable (it writes the golden in the update mode).
+inline void check_trace_case(const char *writing_test, const std::string &name, bool through_env_pool) {
     use_repository_maps();
+    if (test::updating_goldens()) update_trace_golden_once(writing_test, name);
     TraceCase trace = load_trace_case(name);
     if (through_env_pool) {
         check_report(trace, run_with_env_pool(trace), "env_pool");

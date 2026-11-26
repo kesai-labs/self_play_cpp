@@ -1,6 +1,7 @@
 // Test-only access to SimEnvConfig fields by YAML key through C++26 reflection, following the rules documented in
-// sim/sim_env_config.h (field types, enum option naming). The trace and YAML-defaults tests use it; the real config
-// system (src/config) has its own implementation.
+// sim/sim_env_config.h (field types, enum option naming): from a golden's "<key> <type> <value>" text to a field
+// (set_env_field) and from a config to that text (env_field_texts, for the tests that write goldens in the update
+// mode). The trace and env-defaults tests use it; the real config system (src/config) has its own implementation.
 #pragma once
 
 #include "sim/sim_env_config.h"
@@ -12,8 +13,16 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace golden {
+
+// One value as the text goldens write it: "<key> <type> <value>" with type bool, int, float (Python's float.hex()),
+// str or null (value "null").
+struct FieldText {
+    std::string key, type, value;
+};
 
 // "SimGoalRegenMode" -> "SIM_GOAL_REGEN_MODE_": the enumerator prefix rule of sim_env_config.h.
 inline std::string sim_enum_prefix(std::string_view type_name) {
@@ -48,6 +57,20 @@ bool parse_sim_enum(std::string_view text, Enum &out) {
     return false;
 }
 
+// The option text of an enum value (the inverse of parse_sim_enum).
+template <class Enum>
+std::string sim_enum_value_text(Enum value) {
+    constexpr std::meta::info enum_type = std::meta::dealias(^^Enum);
+    std::string text;
+    template for (constexpr std::meta::info enumerator : std::define_static_array(std::meta::enumerators_of(enum_type))) {
+        if ([:enumerator:] == value) {
+            text = sim_enum_option_text(std::meta::identifier_of(enum_type), std::meta::identifier_of(enumerator));
+        }
+    }
+    SPC_CHECK(!text.empty(), "{} has no enumerator of value {}", std::meta::identifier_of(enum_type), static_cast<int>(value));
+    return text;
+}
+
 template <class Field>
 void parse_field_value(Field &field, std::string_view key, std::string_view type, std::string_view value) {
     if constexpr (std::is_same_v<Field, bool>) {
@@ -76,6 +99,38 @@ void parse_field_value(Field &field, std::string_view key, std::string_view type
     } else {
         static_assert(false, "SimEnvConfig field type not covered by the sim_env_config.h rules");
     }
+}
+
+// {type, value} of a field as the goldens write it; parse_field_value reads the pair back to the same value.
+template <class Field>
+std::pair<std::string, std::string> field_value_text(const Field &field) {
+    if constexpr (std::is_same_v<Field, bool>) {
+        return {"bool", field ? "true" : "false"};
+    } else if constexpr (std::is_same_v<Field, int>) {
+        return {"int", std::to_string(field)};
+    } else if constexpr (std::is_same_v<Field, double>) {
+        return {"float", python_float_hex(field)};
+    } else if constexpr (std::is_same_v<Field, SimOptionalDouble>) {
+        if (!field.has_value) return {"null", "null"};
+        return {"float", python_float_hex(field.value)};
+    } else if constexpr (std::is_enum_v<Field>) {
+        return {"str", sim_enum_value_text(field)};
+    } else if constexpr (std::is_array_v<Field>) {
+        return {"str", std::string(field)};
+    } else {
+        static_assert(false, "SimEnvConfig field type not covered by the sim_env_config.h rules");
+    }
+}
+
+// Every field of the config in declaration order.
+inline std::vector<FieldText> env_field_texts(const SimEnvConfig &config) {
+    std::vector<FieldText> fields;
+    template for (constexpr std::meta::info member : std::define_static_array(
+                      std::meta::nonstatic_data_members_of(^^SimEnvConfig, std::meta::access_context::unchecked()))) {
+        std::pair<std::string, std::string> text = field_value_text(config.[:member:]);
+        fields.push_back({std::string(std::meta::identifier_of(member)), std::move(text.first), std::move(text.second)});
+    }
+    return fields;
 }
 
 // Sets config.<key> from a golden value (type: bool, int, float as hex, str, null). Fails on an unknown key.

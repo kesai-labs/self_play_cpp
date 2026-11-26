@@ -1,6 +1,7 @@
 // src/cosim/alpasim_bridge.hpp (the AlpaSim teacher's numerics) and the Python arithmetic it relies on
 // (src/cosim/cosim_numeric.hpp): CPython's math.hypot and math.dist and numpy's float arange against what Python 3.12
-// computed (tests/golden/alpasim/python_numeric.txt, tools/export_alpasim_goldens.py), the rig conversion, the labels,
+// computed (tests/golden/alpasim/python_numeric.txt: fixed data from Python and numpy, recorded by
+// tools/export_alpasim_goldens.py until 2026-11-25, git history; never written by this code), the rig conversion, the labels,
 // the steering rescale, the goal mode, the scene manifest and the logged ego's ghost boxes. The whole driver against
 // the reference teacher: test_alpasim_driver.cpp.
 #include "cosim/alpasim_bridge.hpp"

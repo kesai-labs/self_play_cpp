@@ -1,13 +1,17 @@
-// The report files of the C++ self-play evaluation against the reference's (src/eval/eval_report.hpp):
-//   - python_float_repr against Python's repr and numpy_pairwise_sum against np.sum (tests/golden/eval/numbers.txt);
-//   - episode_metrics.csv and evaluation_summary.json byte for byte against the files the reference wrote for the
-//     episodes of the eval traces (tools/export_eval_goldens.py trace), from the same episodes;
+// The report files of the C++ self-play evaluation against the goldens (src/eval/eval_report.hpp; the committed
+// goldens are the reference's files, from tools/export_eval_goldens.py, removed 2026-11-25, git history):
+//   - python_float_repr against Python's repr and numpy_pairwise_sum against np.sum (tests/golden/eval/numbers.txt:
+//     fixed data from Python and numpy, never written here);
+//   - episode_metrics.csv and evaluation_summary.json byte for byte, for the episodes of the eval traces;
 //   - the render filter as evaluation_utils parses and applies it;
-//   - selected_failures.csv, failure_episodes.csv and the gallery against the reference's tidy step over two shards
-//     of the trace episodes (tools/export_eval_goldens.py tidy): the gallery byte for byte, the tables cell for cell
-//     (the tidy step re-reads the tables with pandas, whose default float parser keeps about 16 decimals, so
-//     numbers compare to within 1e-16 + 1e-14 of their value, everything else exactly);
+//   - selected_failures.csv, failure_episodes.csv and the gallery of the tidy step over two shards of the trace
+//     episodes: the gallery byte for byte, the tables cell for cell (the reference's tidy step re-read the tables
+//     with pandas, whose default float parser keeps about 16 decimals, so numbers compare to within
+//     1e-16 + 1e-14 of their value, everything else exactly);
 //   - the results folder with the failure tables.
+// Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): the reports and the tidy tables and gallery
+// are written from what this code makes of the trace episodes (after test_eval_trace_parity wrote them, CTest
+// DEPENDS); numbers.txt stays.
 #include "eval/eval_replay.hpp"
 #include "eval/eval_report.hpp"
 #include "tests/env/eval_trace_golden.hpp"
@@ -34,7 +38,7 @@ std::string read_file(const std::string &path) {
     return text.str();
 }
 
-// export_eval_goldens.py number_value: exact in both languages.
+// The values of numbers.txt's sum vectors (number_value of the removed exporter): exact in both languages.
 double number_value(uint64_t seed, uint64_t index) {
     const uint64_t bits = golden::splitmix64(seed * 1000003u + index);
     const double value = (static_cast<double>(bits >> 11) / 9007199254740992.0 - 0.5)
@@ -69,18 +73,25 @@ std::vector<spc::EvalReportRow> trace_rows(const golden::EvalTraceCase &trace) {
     return rows;
 }
 
+// Golden update mode: writes <name>_episode_metrics.csv and <name>_evaluation_summary.json from the case's episodes.
 void check_reports(const std::string &name) {
     const golden::EvalTraceCase trace = golden::load_eval_trace_case(name);
     const std::vector<spc::EvalReportRow> rows = trace_rows(trace);
     REQUIRE(rows.size() == trace.episodes.size());
     const std::string csv = spc::eval_episode_metrics_csv(rows);
-    const std::string expected_csv = read_file(golden::eval_golden_path(name + "_episode_metrics.csv"));
-    CHECK(csv == expected_csv);
-    if (csv != expected_csv) std::print(stderr, "ours:\n{}\nreference:\n{}\n", csv, expected_csv);
+    const std::string csv_path = golden::eval_golden_path(name + "_episode_metrics.csv");
     const std::string json = spc::eval_summary_json(rows, trace.num_scenarios);
-    const std::string expected_json = read_file(golden::eval_golden_path(name + "_evaluation_summary.json"));
+    const std::string json_path = golden::eval_golden_path(name + "_evaluation_summary.json");
+    if (test::updating_goldens()) {
+        test::write_golden_file(csv_path, csv);
+        test::write_golden_file(json_path, json);
+    }
+    const std::string expected_csv = read_file(csv_path);
+    CHECK(csv == expected_csv);
+    if (csv != expected_csv) std::print(stderr, "ours:\n{}\ngolden:\n{}\n", csv, expected_csv);
+    const std::string expected_json = read_file(json_path);
     CHECK(json == expected_json);
-    if (json != expected_json) std::print(stderr, "ours:\n{}\nreference:\n{}\n", json, expected_json);
+    if (json != expected_json) std::print(stderr, "ours:\n{}\ngolden:\n{}\n", json, expected_json);
 }
 
 }  // namespace
@@ -241,11 +252,18 @@ TEST_CASE(failure_tables_and_gallery_as_the_reference_tidies_them) {
     }
     REQUIRE(!rendered.empty());
     const std::string golden_dir = std::string(SPC_REPO_ROOT) + "/tests/golden/eval/";
-    check_table(spc::eval_selected_failures_csv(selected, all_rows), golden_dir + "tidy_selected_failures.csv");
-    check_table(spc::eval_failure_episodes_csv(rendered), golden_dir + "tidy_failure_episodes.csv");
+    const std::string selected_csv = spc::eval_selected_failures_csv(selected, all_rows);
+    const std::string failure_csv = spc::eval_failure_episodes_csv(rendered);
     const std::string gallery = std::string(SPC_TEST_OUTPUT_DIR) + "/tidy_gallery";
     std::filesystem::create_directories(gallery);
     REQUIRE(spc::eval_write_gallery_index(gallery, pages).has_value());
+    if (test::updating_goldens()) {  // our text: the numbers then equal exactly, not only to pandas' precision
+        test::write_golden_file(golden_dir + "tidy_selected_failures.csv", selected_csv);
+        test::write_golden_file(golden_dir + "tidy_failure_episodes.csv", failure_csv);
+        test::write_golden_file(golden_dir + "tidy_gallery/index.html", read_file(gallery + "/index.html"));
+    }
+    check_table(selected_csv, golden_dir + "tidy_selected_failures.csv");
+    check_table(failure_csv, golden_dir + "tidy_failure_episodes.csv");
     CHECK(read_file(gallery + "/index.html") == read_file(golden_dir + "tidy_gallery/index.html"));
     // nothing selected anywhere: the header alone, with the shard column
     const std::string empty = spc::eval_selected_failures_csv({}, all_rows);

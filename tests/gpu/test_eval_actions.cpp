@@ -1,11 +1,14 @@
 // spc_eval_select_actions (src/gpu/kernels/eval_actions.cu) against PyTorch: the actions the reference's evaluation
 // gives (pytorch.py sample_logits, action_selection mean and mode, under bf16 autocast, eager and torch.compile'd
 // alike) for 3,072 rows of logits of a float32 head and of a bf16 head, bit for bit
-// (tests/golden/eval/eval_actions.safetensors, tools/export_eval_goldens.py actions); and against the plain C++
-// model (src/gpu/reference/eval_actions_reference.hpp), equal up to one bf16 step of the mean.
+// (tests/golden/eval/eval_actions.safetensors; the committed file is PyTorch's, from tools/export_eval_goldens.py
+// actions, removed 2026-11-25, git history); and against the plain C++ model
+// (src/gpu/reference/eval_actions_reference.hpp), equal up to one bf16 step of the mean.
 // spc_eval_policy_outputs against the replay capture's values for the same logits (eval_replay.py capture_frame):
 // the class probabilities bit for bit, the argmax class exactly, the entropy within a tolerance (PyTorch's eager and
 // compiled entropies differ from each other by as much).
+// Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): the first test case writes the file anew
+// (update_golden_once): the inputs as they are, every output from these kernels.
 #include "base/float_formats.hpp"
 #include "gpu/device.hpp"
 #include "gpu/reference/eval_actions_reference.hpp"
@@ -14,7 +17,9 @@
 
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <format>
+#include <map>
 #include <print>
 #include <string>
 #include <vector>
@@ -37,12 +42,23 @@ struct Golden {
     }
 };
 
+const std::string GOLDEN_PATH = std::string(SPC_REPO_ROOT) + "/tests/golden/eval/eval_actions.safetensors";
+
 Golden load_golden() {
-    auto file = safetensors_read(std::string(SPC_REPO_ROOT) + "/tests/golden/eval/eval_actions.safetensors");
-    SPC_CHECK(file.has_value(), "{} (regenerate with tools/export_eval_goldens.py actions)", file.error());
+    auto file = safetensors_read(GOLDEN_PATH);
+    SPC_CHECK(file.has_value(), "{} (tests/golden/README.md)", file.error());
     Golden golden{.file = std::move(*file), .rows = 0};
     golden.rows = (int) golden.file.find("logits_f32")->shape[0];
     return golden;
+}
+
+// The logits of a head ("f32" or "bf16") as float32 values.
+std::vector<float> head_logits(const Golden &golden, const std::string &head) {
+    if (head == "f32") return golden.floats("logits_f32");
+    std::vector<float> logits;
+    std::span<const int16_t> bits = tensor_entry_as_span<int16_t>(*golden.file.find("logits_bf16_bits"), "I16");
+    for (int16_t value : bits) logits.push_back(bf16_bits_to_f32((uint16_t) value));
+    return logits;
 }
 
 // The table as ocean/torch.py builds it from the physical jerks, in float32.
@@ -84,16 +100,83 @@ int bit_mismatches(const std::vector<float> &actual, const std::vector<float> &e
     return mismatches;
 }
 
-void check_head(const char *head) {
+struct PolicyOutputs {
+    std::vector<float> probs, entropy, classes;
+};
+
+PolicyOutputs run_policy_outputs(gpu::Device &device, const std::vector<float> &logits, int rows, bool bf16) {
+    float *device_logits = gpu::device_alloc<float>(device, logits.size(), "logits");
+    float *device_probs = gpu::device_alloc<float>(device, logits.size(), "probs");
+    float *device_entropy = gpu::device_alloc<float>(device, (size_t) rows, "entropy");
+    float *device_classes = gpu::device_alloc<float>(device, (size_t) rows, "classes");
+    gpu::device_upload(device, device_logits, std::span<const float>(logits));
+    SPC_CUDA(spc_eval_policy_outputs(device.stream, device_logits, rows, bf16 ? 1 : 0, device_probs, device_entropy,
+                                     device_classes));
+    return {gpu::device_download(device, device_probs, (size_t) rows * CLASSES),
+            gpu::device_download(device, device_entropy, (size_t) rows),
+            gpu::device_download(device, device_classes, (size_t) rows)};
+}
+
+// Golden update mode: writes eval_actions.safetensors anew, once per process: the inputs (logits_f32,
+// logits_bf16_bits, action_table_physical) as they are, every output of these kernels for all rows in the file's
+// tensor order, under both of PyTorch's names (eager and compiled; the kernels have one result), and as metadata the
+// writer and the GPU.
+void update_golden_once() {
+    static bool written = false;
+    if (written) return;
+    written = true;
     const Golden golden = load_golden();
     const SpcEvalActionTable table = table_from(golden.floats("action_table_physical"));
-    std::vector<float> logits;
-    if (std::string(head) == "f32") {
-        logits = golden.floats("logits_f32");
-    } else {
-        std::span<const int16_t> bits = tensor_entry_as_span<int16_t>(*golden.file.find("logits_bf16_bits"), "I16");
-        for (int16_t value : bits) logits.push_back(bf16_bits_to_f32((uint16_t) value));
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    std::map<std::string, std::vector<float>> outputs;
+    for (const std::string head : {"f32", "bf16"}) {
+        const std::vector<float> logits = head_logits(golden, head);
+        for (int selection : {(int) SPC_EVAL_ACTION_MEAN, (int) SPC_EVAL_ACTION_MODE}) {
+            const std::string name = std::string(selection == SPC_EVAL_ACTION_MEAN ? "mean_" : "mode_") + head;
+            const std::vector<float> actions = run_kernel(device, logits, golden.rows, selection, table);
+            outputs[name + "_eager"] = actions;
+            outputs[name + "_compiled"] = actions;
+        }
+        const PolicyOutputs policy = run_policy_outputs(device, logits, golden.rows, head == "bf16");
+        outputs["probs_" + head] = policy.probs;
+        for (const char *kind : {"eager", "compiled"}) {
+            outputs[std::format("class_{}_{}", head, kind)] = policy.classes;
+            outputs[std::format("entropy_{}_{}", head, kind)] = policy.entropy;
+        }
     }
+    const std::string gpu_name = device.name;
+    gpu::device_close(device);
+    std::vector<TensorEntry> tensors;
+    size_t replaced = 0;
+    for (const TensorEntry &entry : golden.file.tensors) {
+        TensorEntry written_entry = entry;
+        const auto output = outputs.find(entry.name);
+        if (output != outputs.end()) {
+            SPC_CHECK(entry.dtype == "F32" && output->second.size() * sizeof(float) == entry.byte_count,
+                      "golden tensor {}: our output has another size", entry.name);
+            written_entry.data = output->second.data();
+            ++replaced;
+        }
+        tensors.push_back(written_entry);
+    }
+    SPC_CHECK(replaced == outputs.size(), "the golden lacks {} of our outputs", outputs.size() - replaced);
+    const std::vector<std::pair<std::string, std::string>> metadata = {
+        {"written_by", "test_eval_actions in its golden update mode (tools/regenerate_goldens.sh)"}, {"gpu", gpu_name}};
+    const std::string header = safetensors_build_header(tensors, metadata);
+    std::string bytes(8, '\0');
+    const uint64_t header_bytes = header.size();
+    for (int byte = 0; byte < 8; ++byte) bytes[(size_t) byte] = (char) ((header_bytes >> (8 * byte)) & 0xFFu);
+    bytes += header;
+    for (const TensorEntry &entry : tensors) bytes.append(static_cast<const char *>(entry.data), entry.byte_count);
+    test::write_golden_file(GOLDEN_PATH, bytes);
+}
+
+void check_head(const char *head) {
+    if (test::updating_goldens()) update_golden_once();
+    const Golden golden = load_golden();
+    const SpcEvalActionTable table = table_from(golden.floats("action_table_physical"));
+    const std::vector<float> logits = head_logits(golden, head);
     gpu::Device device;
     gpu::device_open(device, 0);
     for (int selection : {(int) SPC_EVAL_ACTION_MEAN, (int) SPC_EVAL_ACTION_MODE}) {
@@ -130,15 +213,10 @@ void check_head(const char *head) {
 // The replay outputs for one head's logits: probs bit for bit, classes exactly, entropy to within
 // 2e-6 + tolerance * |entropy| of both of PyTorch's (eager and compiled).
 void check_policy_outputs(const char *head, float tolerance) {
+    if (test::updating_goldens()) update_golden_once();
     const Golden golden = load_golden();
     const bool bf16 = std::string(head) == "bf16";
-    std::vector<float> logits;
-    if (!bf16) {
-        logits = golden.floats("logits_f32");
-    } else {
-        std::span<const int16_t> bits = tensor_entry_as_span<int16_t>(*golden.file.find("logits_bf16_bits"), "I16");
-        for (int16_t value : bits) logits.push_back(bf16_bits_to_f32((uint16_t) value));
-    }
+    const std::vector<float> logits = head_logits(golden, head);
     const std::vector<float> probs = golden.floats(std::string("probs_") + head);
     gpu::Device device;
     gpu::device_open(device, 0);

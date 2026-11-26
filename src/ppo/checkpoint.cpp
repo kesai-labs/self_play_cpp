@@ -113,7 +113,8 @@ std::expected<std::string, std::string> checkpoint_save_model(const std::string 
 std::expected<void, std::string> checkpoint_save_trainer_state(const std::string &data_dir, const ParamLayout &layout,
                                                                const TrainerStateTensors &tensors,
                                                                const TrainerCounters &counters,
-                                                               const std::string &run_name) {
+                                                               const std::string &run_name,
+                                                               const std::string &optimizer) {
     if (auto created = create_directories(data_dir); !created) return std::unexpected(created.error());
     std::vector<TensorEntry> entries = prefixed_entries(layout, tensors.params, "policy/");
     for (TensorEntry &entry : prefixed_entries(layout, tensors.first_moment, "adam_first_moment/")) entries.push_back(entry);
@@ -127,13 +128,15 @@ std::expected<void, std::string> checkpoint_save_trainer_state(const std::string
         {"permutation_counter", std::to_string(counters.permutation_counter)},
         {"ema_max", format_double(counters.ema_max)},
         {"best_score", format_double(counters.best_score)},
+        {"optimizer", optimizer},
     };
     add_design_metadata(layout, metadata);
     return safetensors_write(data_dir + "/" + TRAINER_STATE_FILE_NAME, entries, metadata);
 }
 
 std::expected<LoadedTrainerState, std::string> checkpoint_load_trainer_state(const std::string &path,
-                                                                            const ParamLayout &layout) {
+                                                                            const ParamLayout &layout,
+                                                                            const std::string &optimizer) {
     auto file = safetensors_read(path);
     if (!file) return std::unexpected(file.error());
     if (metadata_value(*file, "state_version") != TRAINER_STATE_VERSION) {
@@ -141,6 +144,13 @@ std::expected<LoadedTrainerState, std::string> checkpoint_load_trainer_state(con
     }
     if (std::string mismatch = design_mismatch(*file, layout); !mismatch.empty()) {
         return std::unexpected(std::format("{}: {}", path, mismatch));
+    }
+    std::string recorded_optimizer = metadata_value(*file, "optimizer");
+    if (recorded_optimizer.empty()) recorded_optimizer = "adamw";  // states written before the key existed
+    if (recorded_optimizer != optimizer) {
+        return std::unexpected(std::format("{}: the file holds the state of the optimizer {}, the configuration says {} "
+                                           "(extensions.optimizer)",
+                                           path, recorded_optimizer, optimizer));
     }
     LoadedTrainerState state;
     struct Group {

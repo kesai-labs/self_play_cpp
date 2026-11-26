@@ -111,4 +111,12 @@ void linear_backward_weight_bias_bf16(Device &device, const uint16_t *in, int in
 void linear_backward_weight_f32(Device &device, const float *in, int in_width, int out_width,
                                 const float *grad_out, float *grad_weight, int rows);
 
+// A general product of column-major bf16 matrices, as torch.addmm(c, a, b, beta=beta, alpha=alpha) computes it on bf16
+// tensors: d = alpha * op(a) @ op(b) + beta * c, accumulated and scaled in float32, rounded to bf16 once. op(a) is
+// m x k, op(b) k x n, c and d m x n; every matrix is dense (its leading dimension is its stored row count). d may be c,
+// not a or b; with beta 0, c is not read (pass d). Only algorithms that add partial products in float32, as for the
+// ReLU trunk's epilogues. For Muon's Newton-Schulz iteration (gpu/muon.hpp).
+void matmul_bf16(Device &device, bool transpose_a, bool transpose_b, int m, int n, int k, float alpha,
+                 const uint16_t *a, const uint16_t *b, float beta, const uint16_t *c, uint16_t *d);
+
 }  // namespace spc::gpu

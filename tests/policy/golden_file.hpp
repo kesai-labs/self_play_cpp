@@ -1,9 +1,12 @@
-// Access to the golden files written by tools/export_policy_goldens.py for the policy and PPO parity tests.
+// The policy goldens (tests/golden/policy/) for the policy and PPO tests: reading them, and in the golden update mode
+// writing their outputs (write_outputs; tests/golden/README.md says which test writes which tensors). The committed
+// outputs are PyTorch's (tools/export_policy_goldens.py, removed 2026-11-25; git history).
 #pragma once
 
 #include "io/safetensors.hpp"
 #include "policy/policy.hpp"
 #include "tests/harness/test_harness.hpp"
+#include "tests/io/golden_safetensors.hpp"
 
 #include <charconv>
 #include <cstring>
@@ -14,12 +17,10 @@
 namespace golden {
 
 inline const char *SMALL_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small.safetensors";
-// The design modes of the exporter (its file comment): the small network with a ReLU trunk, with the reference's
-// encoders as PyTorch modules, with RMSNorm encoders, with both (the second design). (The production-size files of
-// tests/golden_large/, outside git, went with their test cases on 2026-11-25.)
+// The other designs: the small network with a ReLU trunk, and the second design (ReLU trunk, RMSNorm encoders). (The
+// production-size files of tests/golden_large/, outside git, went with their test cases on 2026-11-25; the files with
+// PyTorch's module encoders, small_dense and small_rms, on 2026-11-26.)
 inline const char *SMALL_RELU_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_relu.safetensors";
-inline const char *SMALL_DENSE_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_dense.safetensors";
-inline const char *SMALL_RMS_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_rms.safetensors";
 inline const char *SMALL_DESIGN2_PATH = SPC_REPO_ROOT "/tests/golden/policy/policy_small_design2.safetensors";
 // the reference's ReLU trunk and fused encoders with its policy.fp32_heads: false (bf16 heads): bit-level checks
 inline const char *SMALL_RELU_BF16_HEADS_PATH =
@@ -47,8 +48,7 @@ struct GoldenFile {
 inline GoldenFile open(const char *path) {
     auto file = spc::safetensors_read(path);
     if (!file) {
-        test::note(std::format("{}\n    the policy goldens are fixed data in tests/golden/policy/ (git); their exporter, "
-                               "tools/export_policy_goldens.py, went on 2026-11-25",
+        test::note(std::format("{}\n    the policy goldens are in tests/golden/policy/ (tests/golden/README.md)",
                                file.error()));
     }
     REQUIRE(file.has_value());
@@ -100,6 +100,16 @@ inline double metadata_double(const GoldenFile &golden, const std::string &key) 
     auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
     REQUIRE(error == std::errc{});
     return value;
+}
+
+// Golden update mode: writes float32 outputs into the golden file at `path` (the tensors of those names; every
+// other tensor stays) and records the GPU they were computed on (gpu_name: where the tests demand bit-identity) and
+// that they are this code's.
+inline TensorBytes f32_output(std::string name, const std::vector<float> &values) {
+    return tensor_bytes(std::move(name), "F32", values);
+}
+inline void write_outputs(const char *path, const std::vector<TensorBytes> &outputs, const std::string &gpu) {
+    replace_tensors(path, outputs, {{"gpu_name", gpu}, {"outputs_written_by", "tools/regenerate_goldens.sh"}});
 }
 
 // The network the golden file was exported for.

@@ -1,5 +1,7 @@
-# Tests of src/env (and the end-to-end parity of sim/ + src/env against the Python reference).
-# Goldens: tests/golden/sim/, written by tools/export_sim_goldens.py (removed 2026-11-25; git history) (see src/env/README.md).
+# Tests of src/env (and the end-to-end parity of sim/ + src/env with the recorded traces).
+# Goldens: tests/golden/sim/ and tests/golden/eval/trace_*.txt (src/env/README.md, tests/golden/README.md). Label
+# golden: the test writes its golden files in the golden update mode (SPC_UPDATE_GOLDENS=1,
+# tools/regenerate_goldens.sh): the trace tests the recv and metric lines of the simulator traces.
 # Tests that write files get their own scratch directory in the build tree (SPC_TEST_OUTPUT_DIR).
 function(spc_add_env_test name)
     cmake_parse_arguments(ARG "" "TIMEOUT" "LABELS" ${ARGN})
@@ -21,13 +23,15 @@ spc_add_env_test(test_drive_worker LABELS cpu)
 spc_add_env_test(test_fast_observations LABELS cpu parity)
 spc_add_env_test(test_env_pool LABELS cpu)
 spc_add_env_test(test_simulator_peak LABELS cpu TIMEOUT 120)
-spc_add_env_test(test_env_trace_parity LABELS cpu parity TIMEOUT 1800)
+spc_add_env_test(test_env_trace_parity LABELS cpu parity golden TIMEOUT 1800)
 # YAML default config with 128 preloaded maps: about 30 s and 5 GB, so release only (no cpu label: the sanitizer
 # presets skip it).
-spc_add_env_test(test_env_trace_parity_maps128 LABELS parity slow TIMEOUT 900)
+spc_add_env_test(test_env_trace_parity_maps128 LABELS parity slow golden TIMEOUT 900)
 
 # Throughput measurement on the default config (not a test): see env_throughput.cpp.
 spc_add_executable(env_throughput SOURCES env_throughput.cpp LIBS spc_env)
-# The eval workers (eval_worker.hpp, eval_pool.hpp) against the reference's eval loop: tests/golden/eval/, written by
-# tools/export_eval_goldens.py (removed 2026-11-25; git history).
-spc_add_env_test(test_eval_trace_parity LABELS cpu parity TIMEOUT 900)
+# The eval workers (eval_worker.hpp, eval_pool.hpp) against the eval traces (tests/golden/eval/trace_*.txt). In the
+# golden update mode it writes their reset, step and episode lines, under the header that test_eval_config
+# (tests/eval) writes first.
+spc_add_env_test(test_eval_trace_parity LABELS cpu parity golden TIMEOUT 900)
+set_tests_properties(test_eval_trace_parity PROPERTIES DEPENDS test_eval_config)

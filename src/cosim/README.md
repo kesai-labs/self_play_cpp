@@ -10,7 +10,9 @@ and starts one server per route through `eval/cosim/server_link.py`; it imports 
 planner: section "nuPlan" below; AlpaSim's driver: section "AlpaSim". The reference's Python server and
 page renderer were removed from `eval/` on 2026-11-24; until 2026-11-25 `tools/reference_cosim.py` put them back
 from the reference checkout for `tools/export_cosim_goldens.py` and `tools/replay_cosim_messages.py --python` (all
-three gone since; git history). The goldens they wrote stay as fixed data.
+three gone since; git history). The committed goldens are what they recorded. Since 2026-11-26 the tests write the
+expected outputs anew from this code in their golden update mode (`tools/regenerate_goldens.sh`, `tests/golden/README.md`);
+the recorded inputs (streams, messages, scenes, the policy outputs that stand in for the network) stay fixed.
 
 Every CARLA tick the agent sends a snapshot of the ego and its nearest actors (CARLA frame); the server writes it into
 a shadow env (the simulator in co-sim mode: one policy agent, every other agent slot a partner CARLA moves, CARLA's
@@ -69,8 +71,9 @@ nothing of opengigaflow unless `REPORT=1` asks for the HTML report.
 
 ## What holds (tests in `tests/cosim/`, `eval/tests/cosim/`)
 
-The goldens (`tests/golden/cosim/`, `tools/export_cosim_goldens.py` (removed 2026-11-25; git history), which runs the reference's files from the reference
-checkout) are the reference's own server on a synthetic Leaderboard 1.0 route through a Town01 junction (300 ticks; a CARLA frame shifted against the stored town offset; all
+The goldens (`tests/golden/cosim/`, recorded by `tools/export_cosim_goldens.py` until 2026-11-25 (git history), which
+ran the reference's files from the reference checkout; `test_cosim_shadow`, `test_cosim_pages` and
+`eval/tests/cosim/test_carla_agent.py` rewrite their expected outputs in the golden update mode) are the reference's own server on a synthetic Leaderboard 1.0 route through a Town01 junction (300 ticks; a CARLA frame shifted against the stored town offset; all
 36 lights, one light's walk-back off the lanes, one pole far off its junction; two stop signs; five partners incl. a
 walker and a bicycle; the ego runs a red light, passes a stop sign, leaves the road, stops in a queue, starts again,
 gets hit), with two small runs (the reference design; the second design with bf16 heads and a shared backbone).
@@ -89,8 +92,9 @@ gets hit), with two small runs (the reference design; the second design with bf1
   `eval/tests/cosim/test_server_link.py`).
 - **The agent** (`eval/tests/cosim/test_carla_agent.py`): on a stand-in CARLA world, driven the way each leaderboard
   drives an agent, it sends the route and tick messages, returns the controls and changes the world exactly as the
-  two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`, fixed data; its exporter
-  `tools/export_carla_agent_goldens.py` went on 2026-11-25, git history).
+  two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`; its exporter
+  `tools/export_carla_agent_goldens.py` went on 2026-11-25, git history; the test rewrites it in the golden update
+  mode).
 - The protocol over a socket, the settings and their refusals, numpy's .npz, Python's and numpy's arithmetic.
 - **The replay pages are the reference's files:** a synthetic run folder (`tests/golden/cosim/pages_input/`: route
   folders and tidied flat files, a crashed attempt, a route whose replay survives only in its page, an older page, a
@@ -125,7 +129,8 @@ scenario. A server holds one city bin: Las Vegas (87 MB) peaks at 646 MB per ser
 and its shared libraries.
 
 What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `eval/tests/cosim/test_nuplan_planner.py`):
-- **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` (removed 2026-11-25; git history) ran the reference's
+- **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` (removed 2026-11-25;
+  git history; `test_nuplan_planner` rewrites the `<token>.expected.txt` files in the golden update mode) ran the reference's
   planner (put back from the reference checkout) in nuPlan's `run_simulation.py` on three Pittsburgh scenarios of
   nuPlan's mini split (`tests/golden/nuplan/`, with the whole city bin) and recorded the thin planner's messages next
   to what the reference computed. With the reference's policy outputs in the network's place, every observation row,
@@ -138,7 +143,8 @@ What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `ev
 - **In nuPlan, closed loop** (this machine, the golden scenarios): the thin planner's first messages are the
   export's, and its commands stay within 2.2e-6 of the reference planner's over whole scenarios. Val14 on the cluster:
   PLAN.md section 10.
-- **The replay pages byte for byte** (`test_nuplan_pages`): `tools/export_nuplan_page_goldens.py` (removed 2026-11-25; git history) ran the reference's
+- **The replay pages byte for byte** (`test_nuplan_pages`, which rewrites `pages_expected.txt` in the golden update
+  mode): `tools/export_nuplan_page_goldens.py` (removed 2026-11-25; git history) ran the reference's
   `render_obs_html.py` (put back from the reference checkout) three times on a synthetic group folder
   (`tests/golden/nuplan/pages_input`: the aggregator's table with the real one's columns, the metric files, replays,
   an older page as the only source of a scenario, a scenario without a score, one nuPlan never scored); every file of
@@ -170,7 +176,9 @@ starts AlpaSim's own wizard, which starts AlpaSim's services in containers and s
 - `alpasim_pages.hpp` (`spc_cosim_pages --alpasim`): the replay pages (the reference's `render_alpasim_obs_html.py`),
   after `eval/scripts/eval/alpasim_page_data.py` read AlpaSim's per-step parquet metrics with AlpaSim's own pandas.
 
-What holds (`tests/cosim/test_alpasim_*.cpp`; goldens `tests/golden/alpasim/` from `tools/export_alpasim_goldens.py` (removed 2026-11-25; git history),
+What holds (`tests/cosim/test_alpasim_*.cpp`; goldens `tests/golden/alpasim/` from `tools/export_alpasim_goldens.py`
+(removed 2026-11-25; git history; `test_alpasim_driver` and `test_alpasim_eval` rewrite the expected outputs in the
+golden update mode, `python_numeric.txt` is CPython's and numpy's and stays),
 which runs alpasim-training's teacher, with the reference's `goals.py` and `obs_replay.py` put back, on four NuRec
 scenes closed loop through a stand-in AlpaSim with the evaluation's settings and run 1's model):
 - **Bit for bit with the teacher:** with the reference's policy outputs in the network's place, per tick the steering
@@ -181,7 +189,9 @@ scenes closed loop through a stand-in AlpaSim with the evaluation's settings and
   differs in 0.5 % of cases), on 4,400 values of Python 3.12 (`test_alpasim_bridge`).
 - `results.txt` byte for byte as the reference job's snippet writes it, the official score's rounding, PyYAML's float
   spellings, the scene selection as the reference job's, the camera group as the host's (`test_alpasim_eval`).
-- **The replay pages byte for byte** (`test_alpasim_pages`): `tools/export_alpasim_page_goldens.py` (removed 2026-11-25; git history) ran the reference's
+- **The replay pages byte for byte** (`test_alpasim_pages`, which rewrites `pages_expected.txt` in the golden update
+  mode; `eval/tests/spc/test_alpasim_page_data.py` checks and rewrites the folder's `page_data.json`):
+  `tools/export_alpasim_page_goldens.py` (removed 2026-11-25; git history) ran the reference's
   `render_alpasim_obs_html.py` (put back from the reference checkout) three times on a synthetic tidied run
   (`tests/golden/alpasim/pages_input`: scenes passing, colliding at fault, off-road with scoring stopped, failed,
   slow, with steps before the handover, one whose replay is gone, one never scored); every file of `obs_html/` after

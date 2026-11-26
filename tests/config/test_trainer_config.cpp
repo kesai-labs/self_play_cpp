@@ -5,7 +5,6 @@
 #include "config/yaml_subset.hpp"
 #include "tests/harness/test_harness.hpp"
 
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -132,10 +131,11 @@ TEST_CASE(yaml_output_reads_back_to_the_same_configuration) {
 }
 
 // The two files a run directory gets (config.yaml: only keys the reference knows; config_full.yaml: everything),
-// for the four network designs, as files in tests/golden/config/<design>/. The evaluation's Python tests read the
-// same files with the reference's own loaders (eval/tests/spc/test_trainer_run_dirs.py): the files are the contract
-// between this writer and that tooling, and neither side imitates the other. After a deliberate change of the
-// writer or of a default, write them anew with SPC_WRITE_GOLDEN_CONFIGS=1 <this test binary> and run the eval tests.
+// for the four network designs, as files in tests/golden/config/<design>/. They pin every default and the writer's
+// text; tools/make_wandb_golden.py reads the same files with PyYAML for the wandb goldens (tests/golden/wandb/,
+// eval/tests/spc/test_wandb_config_golden.py and tests/wandb/test_wandb_run_data.cpp). After a deliberate change of
+// the writer or of a default, the golden update mode writes them anew (SPC_UPDATE_GOLDENS=1,
+// tools/regenerate_goldens.sh, which then also writes the wandb goldens).
 TEST_CASE(the_config_files_of_a_run_are_the_golden_files) {
     struct Design {
         const char *name;
@@ -150,7 +150,6 @@ TEST_CASE(the_config_files_of_a_run_are_the_golden_files) {
          {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm", "policy.fp32_heads=false", "train.tf32=true",
           "extensions.shared_network=true"}},
     };
-    const bool write_goldens = std::getenv("SPC_WRITE_GOLDEN_CONFIGS") != nullptr;
     for (const Design &design : designs) {
         TrainerConfig config;
         for (const char *assignment : design.overrides) REQUIRE(config_apply_override(config, assignment).has_value());
@@ -161,11 +160,9 @@ TEST_CASE(the_config_files_of_a_run_are_the_golden_files) {
         for (auto [file_name, include_own_sections] : {std::pair{"config.yaml", false}, std::pair{"config_full.yaml", true}}) {
             const std::string path = directory + "/" + file_name;
             const std::string yaml = config_to_yaml(config, include_own_sections);
-            if (write_goldens) {
+            if (test::updating_goldens()) {
                 std::filesystem::create_directories(directory);
-                std::ofstream(path, std::ios::binary) << yaml;
-                test::note("wrote " + path);
-                continue;
+                test::write_golden_file(path, yaml);
             }
             test::note(path);
             CHECK(read_file(path.c_str()) == yaml);
@@ -613,4 +610,38 @@ TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     TrainerConfig with_wandb;
     with_wandb.wandb = true;
     CHECK(config_validate(with_wandb).has_value());
+}
+
+// extensions.optimizer (the user's ablation of 2026-11-26): Muon for the hidden matrices with two settings of its own.
+// The keys belong to this trainer's section: config_full.yaml carries them, config.yaml does not.
+TEST_CASE(the_optimizer_is_chosen_by_extension_keys_with_muons_settings) {
+    TrainerConfig config = small_valid_config();
+    CHECK(config.extensions.optimizer == OptimizerKind::adamw);  // the default: AdamW, as in the reference
+    CHECK_EQ(config.extensions.muon_momentum, 0.95);
+    CHECK_EQ(config.extensions.muon_update_rms, 0.4);
+    CHECK(!config_apply_override(config, "train.optimizer=muon").has_value());  // not a key of the reference
+    CHECK(!config_apply_override(config, "extensions.optimizer=sgd").has_value());
+    REQUIRE(config_apply_override(config, "extensions.optimizer=muon").has_value());
+    REQUIRE(config_apply_override(config, "extensions.muon_momentum=0.9").has_value());
+    REQUIRE(config_apply_override(config, "extensions.muon_update_rms=0.2").has_value());
+    CHECK(config.extensions.optimizer == OptimizerKind::muon);
+    ConfigResult valid = config_validate(config);
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());  // with every design: Muon steps the float32 master weights
+    {
+        TrainerConfig bad = config;
+        bad.extensions.muon_momentum = 1.5;
+        CHECK(error_mentions(config_validate(bad), "extensions.muon_momentum"));
+        bad = config;
+        bad.extensions.muon_update_rms = 0.0;
+        CHECK(error_mentions(config_validate(bad), "extensions.muon_update_rms"));
+    }
+    const std::string full_yaml = config_to_yaml(config, true);
+    CHECK(full_yaml.find("  optimizer: muon\n  muon_momentum: 0.9\n  muon_update_rms: 0.2\n") != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("optimizer") == std::string::npos);
+    TrainerConfig reloaded;
+    REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
+    CHECK(reloaded.extensions.optimizer == OptimizerKind::muon);
+    CHECK_EQ(reloaded.extensions.muon_momentum, 0.9);
+    CHECK_EQ(reloaded.extensions.muon_update_rms, 0.2);
 }

@@ -203,6 +203,9 @@ extensions:
   fp8_gradient_format: e5m2
   fp8_kernels: emulated
   fp8_scaling: tensor_sticky
+  optimizer: adamw
+  muon_momentum: 0.95
+  muon_update_rms: 0.4
 runtime:
   update_chunk_rows: auto
   pin_workers: auto

@@ -1,8 +1,12 @@
-// Bitwise parity of the eval workers with the reference's eval loop (rl.py _run_eval_rollout with scripted actions,
-// tests/golden/eval/trace_<case>.txt from tools/export_eval_goldens.py): per step the CRC32 of the observations,
-// rewards, terminals and truncations of all workers, and every episode summary with every value, in the order the
-// reference lists them. Run three ways: EvalWorker on this thread (the protocol of vector.py by hand), and the
-// threaded EvalPool with one batch (the reference's layout) and with one batch per worker.
+// Bitwise parity of the eval workers with the eval traces (tests/golden/eval/trace_<case>.txt: the reference's eval
+// loop, rl.py _run_eval_rollout, with scripted actions; eval_trace_golden.hpp): per step the CRC32 of the
+// observations, rewards, terminals and truncations of all workers, and every episode summary with every value, in the
+// order the reference lists them. Run three ways: EvalWorker on this thread (the protocol of vector.py by hand), and
+// the threaded EvalPool with one batch (the reference's layout) and with one batch per worker.
+// Golden update mode: the first test case of a case in the process writes the case's outputs (agents_per_batch, the
+// reset, step and episode lines) from the EvalWorker run, under the header the file has (test_eval_config writes its
+// setup lines before, CTest DEPENDS); every test case then compares with the file, so the pool is checked against
+// what the workers wrote.
 #include "env/eval_pool.hpp"
 #include "env/eval_worker.hpp"
 #include "env/seed_chain.hpp"
@@ -16,6 +20,7 @@
 #include <filesystem>
 #include <format>
 #include <print>
+#include <set>
 
 namespace {
 
@@ -25,6 +30,7 @@ using golden::EvalTraceStep;
 
 // What one run produced, in the golden's terms.
 struct EvalRunReport {
+    int agents_per_batch = 0;  // the rows of all workers
     uint32_t reset_observations = 0;
     std::vector<EvalTraceStep> steps;
     std::vector<std::pair<int, spc::EvalEpisode>> episodes;  // (step, episode) in list order
@@ -32,62 +38,46 @@ struct EvalRunReport {
 };
 
 std::string compare_episode(const EvalTraceEpisode &expected, int step, int index, const spc::EvalEpisode &episode,
-                            const std::vector<std::string> &map_files) {
+                            const EvalRunReport &report) {
     if (expected.step != step || expected.index != index) {
-        return std::format("episode {} of step {} where the reference has episode {} of step {}", index, step,
+        return std::format("episode {} of step {} where the golden has episode {} of step {}", index, step,
                            expected.index, expected.step);
     }
-    // the reference's key order: my_log, then my_episode_to_dict's own keys, env_slot, then what drive.py and rl.py add
-    std::vector<std::string> keys;
-    for (int key_idx = 0; key_idx < episode.values.count; ++key_idx) keys.push_back(sim_log_key_name(key_idx));
-    for (const char *key : {"active_agent_count", "episode_timestep", "seed", "map_name", "scenario_id", "env_slot",
-                            "summary_type", "agents_per_batch"}) {
-        keys.push_back(key);
+    return golden::compare_episode_fields(
+        expected.fields, golden::eval_episode_fields(episode, report.map_files, report.agents_per_batch, false));
+}
+
+// The golden's text with the outputs of a run: its lines before the agents_per_batch line stay (the inputs and the
+// setup lines), then come agents_per_batch, the reset's and every step's checksums with the step's episodes after it,
+// and the end line.
+std::string trace_text_with_outputs(std::string_view golden_text, const std::string &name, const EvalRunReport &report) {
+    std::string text = golden::eval_trace_provenance_line(name) + "\n";
+    bool header_ended = false;
+    for (const std::string &line : golden::text_lines(golden_text)) {
+        header_ended = line.starts_with("agents_per_batch ");
+        if (header_ended) break;
+        if (!line.starts_with("#")) text += line + "\n";
     }
-    if (expected.fields.size() != keys.size()) {
-        return std::format("{} fields, the reference has {}", keys.size(), expected.fields.size());
-    }
-    for (size_t field_idx = 0; field_idx < keys.size(); ++field_idx) {
-        const golden::EvalTraceField &field = expected.fields[field_idx];
-        if (field.key != keys[field_idx]) return std::format("field {} is {}, not {}", field_idx, keys[field_idx], field.key);
-        double value = 0.0;
-        if (field_idx < static_cast<size_t>(episode.values.count)) {
-            value = episode.values.values[field_idx];
-        } else if (field.key == "active_agent_count") {
-            value = episode.active_agent_count;
-        } else if (field.key == "episode_timestep") {
-            value = episode.episode_timestep;
-        } else if (field.key == "env_slot") {
-            value = static_cast<double>(episode.env_slot);
-        } else if (field.key == "seed") {
-            if (std::to_string(episode.seed) != field.value) return std::format("seed {} != {}", episode.seed, field.value);
-            continue;
-        } else if (field.key == "map_name") {
-            // the reference's full path depends on the checkout; the file name must match
-            const std::string actual = std::filesystem::path(map_files[static_cast<size_t>(episode.map_index)]).filename();
-            if (actual != std::filesystem::path(field.value).filename()) {
-                return std::format("map {} != {}", actual, field.value);
-            }
-            continue;
-        } else if (field.key == "scenario_id") {
-            if (std::string(episode.scenario_id) != field.value) {
-                return std::format("scenario_id {} != {}", episode.scenario_id, field.value);
-            }
-            continue;
-        } else {
-            continue;  // summary_type, agents_per_batch: added above the env layer
-        }
-        const double expected_value = golden::parse_hex_double(field.value);
-        if (std::bit_cast<uint64_t>(value) != std::bit_cast<uint64_t>(expected_value)) {
-            return std::format("{} = {} (bits {:016x}), the reference has {} ({:016x})", field.key, value,
-                               std::bit_cast<uint64_t>(value), expected_value,
-                               std::bit_cast<uint64_t>(expected_value));
+    SPC_CHECK(header_ended, "the eval trace golden of case {} has no agents_per_batch line", name);
+    text += std::format("agents_per_batch {}\n", report.agents_per_batch);
+    text += std::format("reset obs {:08x}\n", report.reset_observations);
+    size_t episode_idx = 0;
+    for (const EvalTraceStep &step : report.steps) {
+        text += std::format("step {} obs {:08x} rew {:08x} term {:08x} trunc {:08x}\n", step.step, step.observations,
+                            step.rewards, step.terminals, step.truncations);
+        for (int index = 0; episode_idx < report.episodes.size() && report.episodes[episode_idx].first == step.step;
+             ++episode_idx, ++index) {
+            text += golden::eval_episode_lines(
+                step.step, index, golden::eval_episode_fields(report.episodes[episode_idx].second, report.map_files,
+                                                              report.agents_per_batch, false));
         }
     }
-    return {};
+    SPC_CHECK(episode_idx == report.episodes.size(), "episodes of case {} outside its steps", name);
+    return text + "end\n";
 }
 
 void check_report(const EvalTraceCase &trace, const EvalRunReport &report, const char *path_name) {
+    CHECK_EQ(report.agents_per_batch, trace.agents_per_batch);
     CHECK_EQ(report.reset_observations, trace.reset_observations);
     REQUIRE(report.steps.size() == trace.steps.size());
     for (size_t step_idx = 0; step_idx < trace.steps.size(); ++step_idx) {
@@ -97,7 +87,7 @@ void check_report(const EvalTraceCase &trace, const EvalRunReport &report, const
             || expected.terminals != actual.terminals || expected.truncations != actual.truncations) {
             CHECK(false);
             std::print(stderr, "  {} {}: step {} differs: obs {:08x}/{:08x} rew {:08x}/{:08x} term {:08x}/{:08x} "
-                       "trunc {:08x}/{:08x} (ours/reference)\n", path_name, trace.name, expected.step,
+                       "trunc {:08x}/{:08x} (ours/golden)\n", path_name, trace.name, expected.step,
                        actual.observations, expected.observations, actual.rewards, expected.rewards, actual.terminals,
                        expected.terminals, actual.truncations, expected.truncations);
             return;
@@ -110,7 +100,7 @@ void check_report(const EvalTraceCase &trace, const EvalRunReport &report, const
         const auto &[step, episode] = report.episodes[episode_idx];
         index = step == previous_step ? index + 1 : 0;
         previous_step = step;
-        std::string difference = compare_episode(trace.episodes[episode_idx], step, index, episode, report.map_files);
+        std::string difference = compare_episode(trace.episodes[episode_idx], step, index, episode, report);
         if (!difference.empty()) {
             CHECK(false);
             std::print(stderr, "  {} {}: episode {}: {}\n", path_name, trace.name, episode_idx, difference);
@@ -143,7 +133,7 @@ EvalRunReport run_with_eval_workers(const EvalTraceCase &trace) {
     const std::vector<std::string> map_files = spc::list_map_files(trace.env_config);
     const int worker_count = trace.worker_count;
     const size_t rows = static_cast<size_t>(worker_count) * static_cast<size_t>(trace.env_config.num_agents);
-    REQUIRE(static_cast<int>(rows) == trace.agents_per_batch);
+    REQUIRE(static_cast<int>(trace.windows.size()) == worker_count);
     WorkerArrays arrays;
     arrays.rows_per_worker = trace.env_config.num_agents;
     arrays.row_floats = spc::observation_layout(trace.env_config).row_float_count;
@@ -167,6 +157,7 @@ EvalRunReport run_with_eval_workers(const EvalTraceCase &trace) {
         spc::eval_worker_reset(*workers[static_cast<size_t>(worker)], reset_seeds[static_cast<size_t>(worker)]);
     }
     EvalRunReport report;
+    report.agents_per_batch = static_cast<int>(rows);
     report.map_files = map_files;
     report.reset_observations = crc_of(arrays.observations);
     std::vector<spc::EvalEpisode> step_episodes;
@@ -198,8 +189,8 @@ EvalRunReport run_with_eval_pool(const EvalTraceCase &trace, int workers_per_bat
     const int batch_rows = spc::eval_pool_batch_agent_count(pool);
     const size_t rows = static_cast<size_t>(batch_count) * static_cast<size_t>(batch_rows);
     const size_t row_floats = static_cast<size_t>(spc::eval_pool_observation_layout(pool).row_float_count);
-    REQUIRE(static_cast<int>(rows) == trace.agents_per_batch);
     EvalRunReport report;
+    report.agents_per_batch = static_cast<int>(rows);
     report.map_files = spc::eval_pool_map_files(pool);
     std::vector<float> rewards(rows);
     std::vector<uint8_t> terminals(rows), truncations(rows);
@@ -240,7 +231,18 @@ EvalRunReport run_with_eval_pool(const EvalTraceCase &trace, int workers_per_bat
     return report;
 }
 
+// Golden update mode: writes the case's outputs anew from the EvalWorker run, once per process.
+void update_trace_golden_once(const std::string &name) {
+    static std::set<std::string> written_cases;
+    if (!written_cases.insert(name).second) return;
+    const EvalTraceCase trace = golden::load_eval_trace_case(name, false);
+    const EvalRunReport report = run_with_eval_workers(trace);
+    const std::string path = golden::eval_golden_path("trace_" + name + ".txt");
+    test::write_golden_file(path, trace_text_with_outputs(golden::read_golden_file(path), name, report));
+}
+
 void check_case(const std::string &name, int path) {
+    if (test::updating_goldens()) update_trace_golden_once(name);
     const EvalTraceCase trace = golden::load_eval_trace_case(name);
     if (path == 0) {
         check_report(trace, run_with_eval_workers(trace), "eval workers");

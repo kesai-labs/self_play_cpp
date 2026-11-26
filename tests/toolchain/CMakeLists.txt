@@ -2,6 +2,10 @@
 add_test(NAME test_configure_release
          COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_configure_release.sh" "${CMAKE_SOURCE_DIR}")
 set_tests_properties(test_configure_release PROPERTIES LABELS "cpu" TIMEOUT 30)
+# tools/regenerate_goldens.sh, the golden update run, against stub cmake, ctest and git.
+add_test(NAME test_regenerate_goldens
+         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_regenerate_goldens.sh" "${CMAKE_SOURCE_DIR}")
+set_tests_properties(test_regenerate_goldens PROPERTIES LABELS "cpu" TIMEOUT 30)
 
 if(NOT SPC_ENABLE_CUDA)
     return()

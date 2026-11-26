@@ -42,6 +42,16 @@ void record_check(bool passed, std::source_location where, const std::string &me
 // Prints a note that belongs to the current test case (shown with the test output).
 void note(const std::string &message);
 
+// ---- Golden files (tests/golden/, inventory in tests/golden/README.md) ----
+// A test compares what this repository's code computes with its golden files. With SPC_UPDATE_GOLDENS=1 in the
+// environment (tools/regenerate_goldens.sh) a test that has an update mode (CTest label golden) first writes those
+// files from what the code computes, in their own format and keeping the inputs they hold (configurations, recorded
+// messages, weights), and then reads and compares them as usual. Any other value or no variable: compare only.
+bool updating_goldens();
+// Writes one golden file whole (a temporary file next to it, renamed over it) and notes the path; a failure to write
+// fails the current test case. Only for the update mode.
+void write_golden_file(const std::string &path, std::string_view bytes);
+
 struct Registrar {
     Registrar(const char *name, void (*run)()) { registry().push_back({name, run}); }
 };

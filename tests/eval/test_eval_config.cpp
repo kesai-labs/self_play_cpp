@@ -125,26 +125,41 @@ TEST_CASE(the_run_directory_is_found_like_the_references) {
 
 // eval_setup gives every worker exactly the env kwargs the reference's eval gave its workers in the trace cases
 // (defaults as the run's settings, the benchmark file, the command line, a shard offset and a capped batch).
+// Golden update mode: the case's setup lines (num_scenarios, the seeds, workers, env, window) are written first from
+// what eval_setup resolves for the case's inputs; test_eval_trace_parity then writes the outputs (CTest DEPENDS).
 TEST_CASE(eval_setup_resolves_the_trace_cases_as_the_reference) {
     for (const char *name : {"selfplay_small", "selfplay_offset_capped"}) {
-        const golden::EvalTraceCase trace = golden::load_eval_trace_case(name);
+        // the inputs (case, benchmark, overrides, benchmark_env, scenario_offset); the setup lines are compared below
+        const golden::EvalTraceCase inputs = golden::load_eval_trace_case(name, !test::updating_goldens());
         const std::string run_dir = make_default_run_dir(std::string("setup_") + name);
-        std::vector<std::string> overrides = trace.overrides;
+        std::vector<std::string> overrides = inputs.overrides;
         overrides.push_back("load_model_path=" + run_dir + "/final_model.safetensors");
         auto arguments = eval_parse_arguments(overrides);
         REQUIRE(arguments.has_value());
         BenchmarkFile file = reference_benchmark_file();
         for (BenchmarkDefinition &benchmark : file.benchmarks) {  // what the exporter sets on the loaded benchmark
-            for (const std::string &setting : trace.benchmark_env) {
+            for (const std::string &setting : inputs.benchmark_env) {
                 const size_t equals = setting.find('=');
                 benchmark.env.push_back({setting.substr(0, equals), setting.substr(equals + 1), 0});
             }
         }
         golden::use_eval_resources();
-        auto setup = eval_setup(*arguments, trace.benchmark, file, std::nullopt,
-                                trace.scenario_offset != 0 ? std::optional<int>(trace.scenario_offset) : std::nullopt);
+        auto setup = eval_setup(*arguments, inputs.benchmark, file, std::nullopt,
+                                inputs.scenario_offset != 0 ? std::optional<int>(inputs.scenario_offset) : std::nullopt);
         if (!setup) std::print(stderr, "  {}: {}\n", name, setup.error());
         REQUIRE(setup.has_value());
+        if (test::updating_goldens()) {
+            const golden::EvalTraceSetup resolved{.num_scenarios = setup->num_scenarios,
+                                                  .train_seed = setup->train_seed,
+                                                  .vec_seed = setup->vec_seed,
+                                                  .worker_count = setup->worker_count,
+                                                  .env_config = setup->env,
+                                                  .max_scenarios_per_batch = setup->max_scenarios_per_batch,
+                                                  .windows = setup->windows};
+            const std::string path = golden::eval_golden_path(std::string("trace_") + name + ".txt");
+            test::write_golden_file(path, golden::eval_trace_text_with_setup(golden::read_golden_file(path), name, resolved));
+        }
+        const golden::EvalTraceCase trace = golden::load_eval_trace_case(name);
         CHECK(same_settings(key_values(setup->env), key_values(trace.env_config)));
         CHECK(setup->max_scenarios_per_batch == trace.max_scenarios_per_batch);
         CHECK_EQ(setup->num_scenarios, (int64_t) trace.num_scenarios);

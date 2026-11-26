@@ -12,7 +12,9 @@ names, order or defaults differ from `opengigaflow/config/opengigaflow.yaml`. Pa
 into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
 what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
-`extensions.fp8_gradient_format`, `extensions.fp8_kernels` and `extensions.fp8_scaling`).
+`extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, and the optimizer:
+`extensions.optimizer` `adamw` or `muon` with `extensions.muon_momentum` and `extensions.muon_update_rms`, valid with
+every design; root `README.md` section 4.2).
 Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
 `config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
 
@@ -23,9 +25,9 @@ reference refuses `tf32=false` ("pure float32 products") with bf16 heads, in tra
 trainer follows it. The value changes nothing here, because no float32 matrix product is left with bf16 heads.
 `extensions.shared_network=true` (one backbone for actor and critic) is accepted on top of both, with either
 encoder norm. It is a key of this trainer although the reference once had `policy.shared_network`: the reference
-removed the option, and its tooling refuses a `config.yaml` that sets it. The evaluation's copy in `eval/` reads
-every key of `extensions` from `config_full.yaml` (`eval/README.md`), so a new extension needs its counterpart
-there before a run of it can be evaluated.
+removed the option, and its tooling refuses a `config.yaml` that sets it. Every evaluation runs the policy in this
+repository's C++ from the run's `config_full.yaml` (`eval/README.md`, since 2026-11-25), so it knows every key of
+`extensions`; a new extension that changes the network still needs the evaluations' policy to build it.
 `extensions.fp8_emulation=forward` or `all` (the FP8 emulation of the backbone's matrix products,
 `src/policy/README.md`) is accepted on the ReLU trunk with bf16 heads, shared or not; `extensions.fp8_gradient_format`
 (`e5m2`, `e4m3`) is read with `all`. They change no tensor and no file format, and the evaluation's copy knows them
@@ -49,10 +51,13 @@ text PyYAML would take for something else: the booleans and null of YAML 1.1 in 
 `ON`, `True`, `NULL`), and anything that starts like a number or a date (`0085`, `0x1F`, `1_000`, `2026-11-21`,
 `./runs/a`). The wandb uploader reads the same files with the same typing (`src/wandb/run_data.hpp`;
 `tests/golden/wandb/` pins it to PyYAML's reading of the golden files). The contract is pinned from both
-sides by `tests/golden/config/<design>/config.yaml` and `config_full.yaml` (the three network designs with all
+sides by `tests/golden/config/<design>/config.yaml` and `config_full.yaml` (the four network designs with all
 other settings at their defaults): `the_config_files_of_a_run_are_the_golden_files` fails when the writer produces
-anything else (write them anew with `SPC_WRITE_GOLDEN_CONFIGS=1 build/release/tests/config/test_trainer_config`),
-and `eval/tests/spc/test_trainer_run_dirs.py` reads the same files with the reference's loaders and checks every
-key, type and value against the reference's own resolved configuration.
+anything else, and `tools/make_wandb_golden.py --check` (`eval/tests/spc/test_wandb_config_golden.py`) reads the
+same files with PyYAML. Until 2026-11-25 `eval/tests/spc/test_trainer_run_dirs.py` also read them with the
+reference's loaders and checked every key, type and value against the reference's own resolved configuration; it
+went with the reference's package (git history). After a deliberate change of the writer or of a default, the
+golden update mode writes the files anew: `tools/regenerate_goldens.sh 'test_trainer_config|eval_python_tests'`
+(the second writes the wandb goldens from them; it needs `toolchain/python`).
 
 `spc_train --print-config [overrides]` prints the effective configuration.

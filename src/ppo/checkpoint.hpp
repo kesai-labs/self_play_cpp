@@ -18,6 +18,11 @@
 // layout's tensors (a trainer state three times: parameters and both moments), which catches a LayerNorm file
 // without a recorded design given to an RMSNorm layout (its norm biases would otherwise be ignored). What cannot be
 // caught is a file without a recorded design whose trunk activation differs from the configuration's.
+//
+// A trainer state also records its optimizer (metadata "optimizer": "adamw" or "muon", extensions.optimizer), and
+// loading refuses a state of another optimizer than the configured one: with Muon the first moment of a hidden weight
+// matrix is Muon's momentum buffer and its second moment is zero (ppo/ppo_update.hpp), which AdamW would misread.
+// States written before the key existed (2026-11-26) are AdamW's.
 #pragma once
 
 #include "policy/policy.hpp"
@@ -56,17 +61,21 @@ std::string checkpoint_model_path(const std::string &data_dir, int64_t epoch);
 std::expected<std::string, std::string> checkpoint_save_model(const std::string &data_dir, const ParamLayout &layout,
                                                               const std::vector<float> &params, int64_t epoch);
 
+// optimizer: "adamw" or "muon" (ppo_update.hpp, optimizer_name)
 std::expected<void, std::string> checkpoint_save_trainer_state(const std::string &data_dir, const ParamLayout &layout,
                                                                const TrainerStateTensors &tensors,
                                                                const TrainerCounters &counters,
-                                                               const std::string &run_name);
+                                                               const std::string &run_name,
+                                                               const std::string &optimizer = "adamw");
 
 struct LoadedTrainerState {
     TrainerStateTensors tensors;
     TrainerCounters counters;
 };
+// optimizer: the configured one; a state of another optimizer is refused
 std::expected<LoadedTrainerState, std::string> checkpoint_load_trainer_state(const std::string &path,
-                                                                            const ParamLayout &layout);
+                                                                            const ParamLayout &layout,
+                                                                            const std::string &optimizer = "adamw");
 
 // The policy parameters of a model file (state_dict names without prefix).
 std::expected<std::vector<float>, std::string> checkpoint_load_model(const std::string &path,

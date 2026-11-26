@@ -254,6 +254,12 @@ ctest --preset release
   cases went on 2026-11-25 with the 420 MB of golden files they read (`tests/golden_large/`, outside git, not
   reproducible since the exporters are gone). What was lost is an end-to-end comparison with PyTorch at the real
   widths; the production shapes of the products are tested against host references in `tests/gpu`.
+- Golden files: `tests/golden/README.md` says what each holds and which test reads and writes it. The committed ones
+  are the reference's outputs, from Python exporters that went on 2026-11-25. After a deliberate change of what the
+  code computes, `tools/regenerate_goldens.sh [<test name regex>]` writes them anew from this repository's code: the
+  tests with the CTest label `golden` write their files in the golden update mode (`SPC_UPDATE_GOLDENS=1`), then the
+  suite runs normally and the script lists the changed files for review. Fixed data (references from numpy, torch,
+  PyYAML and TensorBoard; recorded and synthetic inputs) is never written.
 - The dev PC is the user's desktop: cap every heavy run (`CLAUDE.md`).
 
 ### 2.3 Train, benchmark and profile on one machine
@@ -348,7 +354,7 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 | `src/eval/` | `spc_eval`: the self-play evaluation and its replay pages | `src/eval/README.md` |
 | `src/cosim/` | Policy servers of the co-simulations (CARLA, nuPlan, AlpaSim) and their replay pages | `src/cosim/README.md` |
 | `src/app/` | The executables: `spc_train`, `spc_bench`, `spc_eval`, `spc_wandb`, `spc_cosim_server`, `spc_nuplan_server`, `spc_alpasim`, `spc_cosim_pages` | `src/app/README.md` |
-| `tests/` | One folder per module, the harness (`tests/harness/`), the golden files (`tests/golden/<module>/`) | |
+| `tests/` | One folder per module, the harness (`tests/harness/`), the golden files (`tests/golden/<module>/`) | `tests/golden/README.md` |
 | `eval/` | The evaluation jobs' scripts, the Python that CARLA and nuPlan load (`eval/cosim/`), result tools | `eval/README.md`, `eval/cosim/README.md` |
 | `maps/` | The 128 training maps and the 8 CARLA towns | `maps/README.md` |
 | `tools/` | Toolchain setup, cluster batch scripts, the build lock | the scripts' headers |
@@ -364,13 +370,17 @@ How the trainer is put together:
   fixed order. The same binary, settings, seed and CPU layout give a byte-identical model (section 7.1 for the
   limits).
 - **Files:** checkpoints are safetensors with PyTorch's state_dict key names, and record the design. `metrics.jsonl`
-  carries the reference's metric names plus `profile/*`.
+  carries the reference's metric names plus `profile/*` and CaRL's `losses/discounted_returns` (the mean return the
+  critic is trained towards, `src/ppo/README.md`).
 
 Conventions:
 - One directory per module with its own `CMakeLists.txt` and `README.md`. Targets are declared only through
   `cmake/spc_targets.cmake`: `spc_add_library`, `spc_add_executable`,
   `spc_add_test(<name> SOURCES ... LIBS ... LABELS cpu|gpu|parity|slow)`.
 - Tests use the in-repo harness `tests/harness/test_harness.hpp` and are written in the same change as the code.
+- A test that compares with a golden file can write it: the golden update mode (`test::updating_goldens()`, CTest
+  label `golden`, `tests/golden/README.md`). Regenerating records a change of behaviour; for the simulator traces
+  that is a departure from the reference (the simulator's rule below), which needs the user's decision.
 - **Boundary rule:** `.cu` files are compiled by nvcc with GCC 15 and expose only C-style interfaces (`extern "C"`
   functions, plain structs, raw pointers, fixed-width integers). No standard-library type crosses between GCC 15 and
   GCC 16 objects (section 10).
@@ -416,9 +426,38 @@ Conventions:
 | `extensions.fp8_scaling=tensor_sticky` (default) | the native trunk's gradient scales stay while they are at most two binades too coarse | 3.8 to 4.2 % less per optimizer step in training | not the emulation's bits |
 | `extensions.fp8_scaling=nvfp4` | NVFP4 operands for the trunk's forward products and input gradients | 51.1 ms | another model; never run at full scale (section 6.6) |
 | `extensions.fp8_scaling=block` | MXFP8-style scales per block of 32 | slower as built (unfused) | kept as a tested option, unused |
+| `extensions.optimizer=muon` | Muon for the hidden layers' weight matrices, AdamW for the rest (below) | +0.8 to 1.2 ms per optimizer step (RTX 5090, 196,608 rows, shared network; the stage "optimizer step: muon" 1.23 ms) | another optimizer; the same model files; never run at full scale |
 
 The design table with what each part changes is in `src/policy/README.md`. A model trained with FP8 loads without it,
 and the evaluations run it with bf16 or float32 products.
+
+**Muon** (`extensions.optimizer=muon`, the user's ablation of 2026-11-26; `src/gpu/muon.hpp`, `src/ppo/README.md`):
+- Muon steps the 2-D weights between activations (`policy_hidden_matrices`): the encoders' second layers, the trunk
+  and the heads' first layers, 4,046,848 of the shared network's 4,070,925 parameters. AdamW keeps the encoders'
+  first layers (they read the observations), the heads' output layers, biases and norm weights, as Moonshot
+  (Moonlight, Kimi K2) and DeepSeek-V4 keep embedding, output layer and vectors on AdamW.
+- The step is `torch.optim.Muon`'s (Nesterov momentum `extensions.muon_momentum` 0.95, a bf16 Newton-Schulz iteration,
+  decoupled weight decay `train.adam_weight_decay`) at `train.learning_rate` and its schedule, from the gradient
+  clipped by its group's norm as for AdamW. It differs from torch in two places:
+  - PufferLib 5.0's coefficient schedule (one triple per step): the update ends with singular values in [0.98, 1.03]
+    instead of [0.68, 1.13], at the same cost.
+  - Moonshot's step-size rule with `extensions.muon_update_rms` 0.4 in place of their 0.2: a step's RMS is 0.4 times
+    the learning rate per element.
+- Why 0.4: Moonshot matched the RMS of AdamW's steps in their LLM trainings. In job 10770's final trainer state the RMS
+  of AdamW's normalised step m/(sqrt(v)+eps) on these matrices is 0.33 to 0.48 (trunk 0.35 to 0.38, critic head's
+  first layer 0.73), 0.39 weighted by size, so 0.4 keeps the baseline's step size. Smaller steps cost this trainer
+  much more than samples (the CaRL run, section 1.3).
+- But AdamW's steps are smaller early and with fewer rows per step: after 20 epochs on the dev PC (16 workers,
+  minibatches of 65,536 rows, seed 1000, the fastest configuration; `experiments/{adamw,muon}_smoke*`) their RMS is
+  0.11 to 0.21 (0.13 weighted). There, over epochs 16 to 20, AdamW had a KL of 0.0079 and a clip fraction of 0.105,
+  Muon at 0.2 0.0090 and 0.125, and Muon at 0.4 0.0161 and 0.229; the return was the same in all three (-0.46 to
+  -0.48, from -1.02). No full run has decided between 0.2 and 0.4.
+- PufferLib 5.0's own Muon (its native trainer, `src/algo.cu`) differs in more ways: Muon on every matrix (input and
+  output layers too), heavy-ball momentum, no weight decay, plain Nesterov SGD for vectors at the same learning rate
+  (0.015 by default, 0.001 for its Drive environment), and Keller Jordan's step factor sqrt(max(1, rows/cols)), which
+  needs a learning rate of its own.
+- Exactness: with torch's coefficients the GPU's steps are `torch.optim.Muon`'s bit for bit (RTX 5090,
+  `tests/gpu/test_muon.cpp`).
 
 ### 4.3 Defaults that differ from the reference
 
@@ -1040,8 +1079,9 @@ the update, and the rollout is the simulator-bound half of an epoch.
   `src/cosim/cosim_numeric.hpp`); numpy's `np.sum(list)` is `0.0 + pairwise(all)`; pandas' parser must run with
   `float_precision="round_trip"`. The evaluation's mean action must be one bf16 tensor-core instruction, as cuBLAS
   computes it.
-- A new config key changes the golden configs: `SPC_WRITE_GOLDEN_CONFIGS=1` rewrites
-  `tests/golden/config/*/config_full.yaml`, and `tools/make_wandb_golden.py` the wandb config goldens.
+- A new config key changes the golden configs: `tools/regenerate_goldens.sh 'test_trainer_config|eval_python_tests'`
+  rewrites `tests/golden/config/` and, through `tools/make_wandb_golden.py` (needs `toolchain/python`), the wandb
+  config goldens; then run the whole suite.
 
 ## 8. Evaluation
 
@@ -1129,6 +1169,8 @@ approval of exactly this:
   cancelling jobs this project submitted (2026-11-20);
 - a full 8-GPU training in `dev` once the user has approved that run, and the evaluations of a finished one. Every
   approval so far named one run and is used up; a full run to confirm an optimization needs the user's word again;
+- the on-policy study (user, 2026-11-26, section 12): any number of 8-GPU trainings in `dev`, at most two jobs at a
+  time (16 GPUs, its evaluations included), until Tuesday 2026-12-01 12:00, and the evaluations of its best run only;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -1274,6 +1316,44 @@ only read.
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
+- **Muon ablation** (user, 2026-11-26: "Can you implement it as ablation for our codebase? where we also use adamw for
+  some parameters and muon for others?"). Built and tested on the dev PC (section 4.2), not yet on the cluster: the
+  code is in the working tree, uncommitted. A full run needs the user's go: section 2.4's command with
+  `extensions.optimizer=muon` (and the step RMS the user picks, 0.4 or 0.2, section 4.2), seed 3000, 1 T samples, the
+  next free run number, against job 10770. Local checks (20 epochs of the fastest configuration with AdamW and with
+  Muon at both step sizes, and a resume) are in `experiments/{adamw,muon}_smoke*` on the dev PC.
+
+- **On-policy study** (user, 2026-11-26; approval in section 9.2; ends Tuesday 2026-12-01 12:00). Question: does
+  full on-policy PPO, one optimizer step per rollout, match or beat job 10770's final return (5.686) in the same
+  wall-clock time (6 h 47 min) on 8 GPUs with the same model (the new defaults' design and FP8 settings, section 2.4)?
+  And does the advantage filter help there? Only the best run is evaluated (nuPlan both, longest6 v2, self-play).
+  - Setting: `train.update_epochs=1` and `train.minibatch_size` = `train.max_minibatch_size` = the rollout's rows per
+    GPU, so the kept rows form the one minibatch (`src/ppo/ppo_epoch.cpp`); the loss is a mean over them, so a
+    varying count changes the noise of a step, not its size. The PPO clip and the value clip are inert (ratio 1).
+    "Filter off" is `train.adv_filter_threshold_scale=1e-9`: it drops only the last step of each rollout, which the
+    reference's GAE convention gives advantage 0 (its reward is never used: 1/T of the simulation is wasted). Per
+    run: `train.checkpoint_interval` for one checkpoint per about 10 min, `tb=false`, seed 3000 (the baseline's).
+  - Dimensions: rows per optimizer step per GPU from about 160k to 1.5 M (the old minibatch, 393,216, was the
+    largest that converged with three passes, and fewer steps was the likely reason, user), shaped as workers per GPU
+    (`vec.num_envs` 128, 64, 32) times rollout length (`train.bptt_horizon` 4 to 32); learning rate (start: 5e-4 at
+    about 315k rows, 1e-3 at 1.5 M, square-root rule); filter (off, threshold 0.01, top-k with
+    `train.adv_filter_fixed_minibatch_count=1`); then `train.ent_coef` and `train.vf_coef`. Not tuned: model,
+    environment, gamma, AdamW, `max_grad_norm`.
+  - Procedure: Stage A times every shape (short trainings on one node, also from job 10770's final model for the
+    late-run counts) and gives each run's `train.total_timesteps` for about 6 h 45 min. Then full-length runs, two at
+    a time, against job 10770's return over wall-clock time (2.76 at 1 h, 3.85 at 2 h, 4.25 at 2.5 h, 4.43 at 3 h,
+    5.00 at 4 h, 5.45 at 5 h, 5.69 at the end); a run whose 30-minute mean at 2.5 h is more than 0.6 below both that
+    curve and the best on-policy run is stopped (the three FP8 seeds were 0.2 to 0.4 apart mid-run, once 1.0). Rounds:
+    (1) about 315k rows (128 workers, T 4, lr 5e-4) against about 1.5 M (128 workers, T 16, lr 1e-3); (2) toward the
+    winner; (3) the filter at the best size (threshold and top-k on a rollout about three times larger); (4) learning
+    rate, entropy, `vf_coef`; (5) combination, a second seed if time is left. Final return: the mean of the last 100
+    epochs and the mean over the last 5.4 min (the span of the baseline's last 100 epochs).
+  - Tree `experiments/scratch/trees/onpolicy` (commit 36ec38c); run names `k_0087_3000` on, wandb `self_play_cpp`,
+    group `onpolicy`; Stage A's trainings in `experiments/scratch/onpolicy_stage_a/`.
+  - Stage A: job 11414 (submitted 2026-11-26 17:40, waiting for a node), 13 short trainings, script
+    `experiments/scratch/onpolicy_stage_a/stage_a.sbatch`.
+  - Runs: none yet.
+
 - **The run of the new defaults over 2 T samples** (`cpp_design2_bf16heads_shared_fp8native_sticky_2t_0085_3000`;
   the user, 2026-11-25: "Also queue one run on dev based on the default config above but training for 2T samples"):
   job 10770's settings and seed with `train.total_timesteps=2000000000000`, 14,902 epochs. The cosine schedule spans
@@ -1292,6 +1372,7 @@ item here when it is settled.
     resumed job's. Its first epochs score low because every scenario starts afresh (0.006 at epoch 7,151, 0.767 at
     7,244); the policy is unaffected.
   - Its evaluation jobs 11079 to 11083 now depend on the new job (`scontrol update ... Dependency=afterok:11320`).
+    11082 is longest6 v1, submitted before v1 left the default list; the user keeps it (2026-11-26).
   - It trains from a tree of its own, `experiments/scratch/trees/run_2t` (commit 277ff0e), which has to stay until
     its evaluations have ended and is deleted then. When they have ended, fill in sections 1.1 and 1.2 (duration:
     both jobs) and give the run directory `slurm_logs/` (with `train_11078.log`, `train_11320.log` and the file of
@@ -1312,7 +1393,17 @@ item here when it is settled.
 - **`tests/golden_large/`** (514 MB on the dev PC and in the cluster's project folder) is read by nothing any more
   (section 2.2, commit 818d8ea); deleting the folders is the user's call.
 - **`toolchain/python`** does not exist yet on either machine (`tools/setup_toolchain.sh python`; on the cluster
-  `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`), so CTest skips `eval_python_tests`.
+  `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`), so CTest skips `eval_python_tests`. On the dev PC an
+  agent's attempt to install it was refused by the permission check (2026-11-26): the user runs it.
+- **Regenerating goldens from this code** (2026-11-26; section 2.2, `tools/regenerate_goldens.sh`,
+  `tests/golden/README.md`): every golden with an update mode was checked to rewrite byte-identically on unchanged
+  code but for provenance lines and tolerance-compared values; `env_yaml_defaults.txt` was regenerated once (it now
+  holds our `map_dir`). Open: the Python goldens need `toolchain/python` (item above); the two `page_data.json` tests
+  also need pyarrow, which `tools/python_requirements.txt` does not pin (they and the other changed Python tests ran
+  with the `carl_nuplan` conda env's Python 3.9 on the dev PC). The policy goldens (`tests/golden/policy/`, the
+  co-sims' `policy_*.safetensors`) are regenerable too (user, 2026-11-26: "Make them regenerable like everything
+  else"); `policy_small_dense` and `policy_small_rms` went with the two test cases that only measured the network
+  against PyTorch's module encoders and `torch.nn.RMSNorm`.
 - A stray folder `~/alpasim/outputs/2026-11-25` on the cluster, written by an AlpaSim try-out before its fix, is the
   user's to delete.
 

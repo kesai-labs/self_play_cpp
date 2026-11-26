@@ -1,10 +1,13 @@
-// The co-sims' CPU policy (src/cosim/cosim_policy.hpp) against PyTorch's float32 CPU outputs of the same networks
-// for the same observation rows (tests/golden/cosim/policy_<run>.safetensors, tools/export_cosim_goldens.py): the
-// reference design and the second design with bf16 heads and one shared backbone, both small.
+// The co-sims' CPU policy (src/cosim/cosim_policy.hpp) against the outputs of the same networks for the same
+// observation rows (tests/golden/cosim/policy_<run>.safetensors; the committed outputs are PyTorch's float32 CPU ones,
+// recorded by tools/export_cosim_goldens.py until 2026-11-25, git history): the reference design and the second design
+// with bf16 heads and one shared backbone, both small. Golden update mode (SPC_UPDATE_GOLDENS=1,
+// tools/regenerate_goldens.sh): the outputs are written from this policy first (write_outputs; obs_rows is the input).
 #include "cosim/cosim_env.hpp"
 #include "cosim/cosim_policy.hpp"
 #include "io/safetensors.hpp"
 #include "tests/harness/test_harness.hpp"
+#include "tests/io/golden_safetensors.hpp"
 
 #include <cmath>
 #include <string>
@@ -31,7 +34,7 @@ spc::ObservationLayout shadow_layout(const spc::TrainerConfig &config) {
 }
 
 template <class T>
-std::span<const T> golden(const spc::SafetensorsFile &file, const std::string &name, const char *dtype) {
+std::span<const T> golden_tensor(const spc::SafetensorsFile &file, const std::string &name, const char *dtype) {
     const spc::TensorEntry *entry = file.find(name);
     REQUIRE(entry != nullptr);
     return spc::tensor_entry_as_span<T>(*entry, dtype);
@@ -41,20 +44,59 @@ bool close(float actual, float expected, float tolerance) {
     return std::fabs(actual - expected) <= tolerance * (1.0f + std::fabs(expected));
 }
 
+// Golden update mode: the network's outputs for the file's observation rows, as the file lists them: logits, value,
+// entropy, probabilities, action, its index and the slot encoders' pool counts.
+void write_outputs(const spc::CosimPolicy &policy, const spc::ObservationLayout &layout, const std::string &golden_path) {
+    auto file = spc::safetensors_read(golden_path);
+    REQUIRE(file.has_value());
+    const auto rows = golden_tensor<float>(*file, "obs_rows", "F32");
+    const size_t row_floats = static_cast<size_t>(layout.row_float_count);
+    REQUIRE(rows.size() % row_floats == 0);
+    std::vector<float> logits, value, entropy, probs, actions;
+    std::vector<int32_t> action_index;
+    std::vector<std::pair<std::string, std::vector<int16_t>>> pools;
+    for (size_t r = 0; r < rows.size() / row_floats; ++r) {
+        spc::CosimPolicyOutput out;
+        spc::cosim_policy_forward(policy, rows.subspan(r * row_floats, row_floats), true, out);
+        logits.insert(logits.end(), out.logits.begin(), out.logits.end());
+        probs.insert(probs.end(), out.probs.begin(), out.probs.end());
+        value.push_back(out.value);
+        entropy.push_back(out.entropy);
+        actions.insert(actions.end(), out.action.begin(), out.action.end());
+        action_index.push_back(out.action_index);
+        if (pools.empty()) {
+            for (const spc::CosimPoolCounts &pool : out.pools) pools.emplace_back(pool.name, std::vector<int16_t>{});
+        }
+        REQUIRE(out.pools.size() == pools.size());
+        for (size_t p = 0; p < pools.size(); ++p) {
+            pools[p].second.insert(pools[p].second.end(), out.pools[p].counts.begin(), out.pools[p].counts.end());
+        }
+    }
+    std::vector<golden::TensorBytes> outputs = {
+        golden::tensor_bytes("logits", "F32", logits),         golden::tensor_bytes("value", "F32", value),
+        golden::tensor_bytes("entropy", "F32", entropy),       golden::tensor_bytes("policy_probs", "F32", probs),
+        golden::tensor_bytes("actions", "F32", actions),       golden::tensor_bytes("action_index", "I32", action_index)};
+    for (const auto &[name, counts] : pools) outputs.push_back(golden::tensor_bytes(name, "I16", counts));
+    golden::replace_tensors(golden_path, outputs,
+                            {{"written_by", "test_cosim_policy in its golden update mode (tools/regenerate_goldens.sh)"}});
+}
+
 void check_run(const std::string &run) {
     const spc::TrainerConfig config = run_config(run);
     const spc::ObservationLayout layout = shadow_layout(config);
     auto policy = spc::cosim_policy_load(config, layout, std::format("{}/run_{}/final_model.safetensors", kGoldenDir, run));
     REQUIRE(policy.has_value());
-    auto file = spc::safetensors_read(std::format("{}/policy_{}.safetensors", kGoldenDir, run));
+    const std::string golden_path = std::format("{}/policy_{}.safetensors", kGoldenDir, run);
+    if (test::updating_goldens()) write_outputs(*policy, layout, golden_path);
+    auto file = spc::safetensors_read(golden_path);
     REQUIRE(file.has_value());
-    const auto rows = golden<float>(*file, "obs_rows", "F32");
-    const auto logits = golden<float>(*file, "logits", "F32");
-    const auto value = golden<float>(*file, "value", "F32");
-    const auto entropy = golden<float>(*file, "entropy", "F32");
-    const auto probs = golden<float>(*file, "policy_probs", "F32");
-    const auto actions = golden<float>(*file, "actions", "F32");
-    const auto action_index = golden<int32_t>(*file, "action_index", "I32");
+    const auto rows = golden_tensor<float>(*file, "obs_rows", "F32");
+    const auto logits = golden_tensor<float>(*file, "logits", "F32");
+    const auto value = golden_tensor<float>(*file, "value", "F32");
+    const auto entropy = golden_tensor<float>(*file, "entropy", "F32");
+    const auto probs = golden_tensor<float>(*file, "policy_probs", "F32");
+    const auto actions = golden_tensor<float>(*file, "actions", "F32");
+    const auto action_index = golden_tensor<int32_t>(*file, "action_index", "I32");
     const int row_floats = layout.row_float_count;
     REQUIRE(rows.size() % row_floats == 0);
     const int row_count = static_cast<int>(rows.size() / row_floats);
@@ -92,7 +134,7 @@ void check_run(const std::string &run) {
         REQUIRE(out.pools.size() == size_t{4});
         bool row_equal = true;
         for (const spc::CosimPoolCounts &pool : out.pools) {
-            const auto expected = golden<int16_t>(*file, pool.name, "I16");
+            const auto expected = golden_tensor<int16_t>(*file, pool.name, "I16");
             const size_t slots = pool.counts.size();
             REQUIRE(expected.size() == slots * row_count);
             int total = 0;

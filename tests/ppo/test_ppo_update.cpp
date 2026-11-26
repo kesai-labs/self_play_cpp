@@ -1,11 +1,15 @@
-// The PPO loss gradients, the minibatch gradient and the optimiser step against PyTorch (golden files from
-// tools/export_policy_goldens.py: PPOTrainer._ppo_loss, clip_grad_norm_, AdamW, CosineAnnealingLR).
+// The PPO loss gradients, the minibatch gradient and the optimiser step against the golden files of tests/golden/policy/
+// (the committed outputs are PyTorch's, from tools/export_policy_goldens.py: PPOTrainer._ppo_loss, clip_grad_norm_,
+// AdamW, CosineAnnealingLR). Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh; after
+// test_policy_parity wrote the forward outputs, CTest DEPENDS): policy_small's loss and its gradients, its minibatch
+// gradient and optimizer steps, and the shared files' gradient group norms are written from this code first.
 #include "base/float_formats.hpp"
 #include "policy/policy_io.hpp"
 #include "ppo/ppo_update.hpp"
 #include "tests/policy/golden_file.hpp"
 #include "tests/policy/shared_network_twin.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -130,6 +134,22 @@ void check_loss_kernels(const char *golden_path) {
         .vf_clip_coef = -1.0f, .mean_scale = 1.0f / (float) rows, .grad_weight = 1.0f,
     };
     SPC_CUDA(spc_ppo_value_loss(device.stream, &value_loss));
+    if (test::updating_goldens()) {  // the loss and its gradients of the file's minibatch, from its forward outputs
+        const std::vector<double> sums_now = gpu::device_download(device, stat_sums, LOSS_STAT_COUNT);
+        const double total = sums_now[LOSS_STAT_POLICY] + fixture.settings.vf_coef * sums_now[LOSS_STAT_VALUE] -
+                             fixture.ent_coef * sums_now[LOSS_STAT_ENTROPY];
+        // the golden's order: policy_loss, value_loss, entropy, approx_kl, clipfrac, loss
+        const std::vector<float> loss_stats = {(float) sums_now[LOSS_STAT_POLICY],   (float) sums_now[LOSS_STAT_VALUE],
+                                               (float) sums_now[LOSS_STAT_ENTROPY],  (float) sums_now[LOSS_STAT_APPROX_KL],
+                                               (float) sums_now[LOSS_STAT_CLIPFRAC], (float) total};
+        golden::write_outputs(
+            golden_path,
+            {golden::f32_output("ppo/grad_logits", gpu::device_download(device, grad_logits, (size_t) rows * action_count)),
+             golden::f32_output("ppo/grad_values", gpu::device_download(device, grad_values, rows)),
+             golden::f32_output("ppo/loss_stats", loss_stats)},
+            device.name);
+        fixture.golden_file = golden::open(golden_path);
+    }
 
     // advantage statistics against a float64 computation on the host
     std::vector<float> advantages = golden::f32(file, "ppo/advantages");
@@ -164,12 +184,30 @@ void check_loss_kernels(const char *golden_path) {
     gpu::device_close(device);
 }
 
-void check_minibatch_gradient(const char *golden_path) {
+// writes_gradient: in the golden update mode the minibatch's gradient becomes the file's grad/* (policy_small, whose
+// loss gradients check_loss_kernels writes; elsewhere grad/* is test_policy_parity's backward pass from the file's).
+void check_minibatch_gradient(const char *golden_path, bool writes_gradient = false) {
     Fixture fixture;
     open_fixture(fixture, golden_path);
     gpu::Device &device = fixture.device;
     const int rows = fixture.row_count;
     const int64_t param_count = fixture.policy.layout.total_count;
+    if (test::updating_goldens() && writes_gradient) {
+        UpdateWorkspace written;
+        update_workspace_create(device, written, fixture.policy, rows, rows);
+        ppo_accumulate_minibatch(device, fixture.comm, fixture.policy, written, fixture.rollout, fixture.row_index, rows,
+                                 fixture.settings, fixture.ent_coef, 1.0f);
+        const std::vector<float> grads = gpu::device_download(device, fixture.policy.grads, param_count);
+        std::vector<golden::TensorBytes> outputs;
+        for (const ParamTensor &tensor : fixture.policy.layout.tensors) {
+            outputs.push_back(golden::f32_output(
+                "grad/" + tensor.name,
+                std::vector<float>(grads.begin() + tensor.offset, grads.begin() + tensor.offset + tensor.element_count)));
+        }
+        golden::write_outputs(golden_path, outputs, device.name);
+        fixture.golden_file = golden::open(golden_path);
+        SPC_CUDA(spc_zero_f32(device.stream, fixture.policy.grads, param_count));
+    }
     std::vector<float> expected = flat_tensors(fixture, "grad/");
     double peak = 0.0;
     for (float value : expected) peak = std::max(peak, (double) std::abs(value));
@@ -218,6 +256,45 @@ void check_minibatch_gradient(const char *golden_path) {
     gpu::device_close(device);
 }
 
+// Golden update mode: the optimizer's outputs of a golden file from this code: the steps from the file's gradients
+// (grad/* for the first, opt/grad_step<k>/* for the k-th), the parameters after the first and the last, every step's
+// two gradient norms and learning rate. The parameters are the file's again afterwards.
+void write_optimizer_outputs(Fixture &fixture, const char *golden_path, int step_count, int schedule_epochs) {
+    gpu::Device &device = fixture.device;
+    const ParamLayout &layout = fixture.policy.layout;
+    const std::vector<float> initial_params = flat_tensors(fixture, "param/");
+    UpdateWorkspace workspace;
+    update_workspace_create(device, workspace, fixture.policy, fixture.row_count, fixture.row_count);
+    std::vector<golden::TensorBytes> outputs;
+    const auto add_params = [&](const std::string &prefix) {
+        const std::vector<float> params = gpu::device_download(device, fixture.policy.params, layout.total_count);
+        for (const ParamTensor &tensor : layout.tensors) {
+            outputs.push_back(golden::f32_output(
+                prefix + tensor.name,
+                std::vector<float>(params.begin() + tensor.offset, params.begin() + tensor.offset + tensor.element_count)));
+        }
+    };
+    std::vector<float> norms;
+    std::vector<double> learning_rates;
+    for (int step = 1; step <= step_count; ++step) {
+        const double learning_rate = cosine_annealing_learning_rate(fixture.base_learning_rate, step - 1, schedule_epochs);
+        learning_rates.push_back(learning_rate);
+        gpu::device_upload(device, fixture.policy.grads,
+                           flat_tensors(fixture, step == 1 ? std::string("grad/") : std::format("opt/grad_step{}/", step)));
+        ppo_optimizer_step(device, fixture.comm, fixture.policy, workspace, fixture.settings, learning_rate);
+        const std::vector<double> sum_squares = gpu::device_download(device, workspace.grad_sum_squares, 2);
+        norms.push_back((float) std::sqrt(sum_squares[0]));
+        norms.push_back((float) std::sqrt(sum_squares[1]));
+        if (step == 1 && step_count > 1) add_params("opt/step1/");
+    }
+    add_params(std::format("opt/step{}/", step_count));
+    outputs.push_back(golden::f32_output("opt/grad_norms", norms));
+    outputs.push_back(golden::tensor_bytes("opt/learning_rates", "F64", learning_rates));
+    golden::write_outputs(golden_path, outputs, device.name);
+    fixture.golden_file = golden::open(golden_path);
+    policy_upload_params(device, fixture.policy, initial_params);
+}
+
 void check_optimizer(const char *golden_path) {
     Fixture fixture;
     open_fixture(fixture, golden_path);
@@ -227,6 +304,7 @@ void check_optimizer(const char *golden_path) {
     const int64_t param_count = fixture.policy.layout.total_count;
     const int step_count = golden::metadata_int(file, "optimizer_steps");
     const int schedule_epochs = golden::metadata_int(file, "schedule_epochs");
+    if (test::updating_goldens()) write_optimizer_outputs(fixture, golden_path, step_count, schedule_epochs);
     std::vector<double> expected_learning_rates = golden::tensor<double>(file, "opt/learning_rates", "F64");
     std::vector<float> expected_norms = golden::f32(file, "opt/grad_norms");  // [steps][actor, critic]
     std::vector<float> initial_params = flat_tensors(fixture, "param/");
@@ -415,6 +493,19 @@ void check_shared_gradient_groups(const char *golden_path) {
     open_fixture(fixture, golden_path);
     gpu::Device &device = fixture.device;
     REQUIRE(fixture.policy.layout.design.shared_network);
+    if (test::updating_goldens()) {  // the two groups' norms of the file's gradient
+        UpdateWorkspace written;
+        update_workspace_create(device, written, fixture.policy, fixture.row_count, fixture.row_count);
+        gpu::device_upload(device, fixture.policy.grads, flat_tensors(fixture, "grad/"));
+        ppo_optimizer_step(device, fixture.comm, fixture.policy, written, fixture.settings, fixture.base_learning_rate);
+        const std::vector<double> sum_squares = gpu::device_download(device, written.grad_sum_squares, 2);
+        golden::write_outputs(golden_path,
+                              {golden::f32_output("ppo/grad_group_norms",
+                                                  {(float) std::sqrt(sum_squares[0]), (float) std::sqrt(sum_squares[1])})},
+                              device.name);
+        fixture.golden_file = golden::open(golden_path);
+        policy_upload_params(device, fixture.policy, flat_tensors(fixture, "param/"));
+    }
     const std::vector<float> expected_norms = golden::f32(fixture.golden_file, "ppo/grad_group_norms");
     REQUIRE(expected_norms.size() == 2);
     UpdateWorkspace workspace;
@@ -429,10 +520,134 @@ void check_shared_gradient_groups(const char *golden_path) {
     gpu::device_close(device);
 }
 
+// ---- Muon (extensions.optimizer: muon)
+
+// One optimizer step with Muon from PyTorch's gradients: every tensor outside the hidden matrices gets the bits of the
+// step without Muon (AdamW), every hidden matrix the bits of gpu::muon_step run on it alone with its group's gradient
+// norm and the trainer's settings, its first moment is Muon's momentum buffer and its second moment stays zero.
+void check_muon_optimizer_step(const char *golden_path) {
+    Fixture fixture;
+    open_fixture(fixture, golden_path);
+    gpu::Device &device = fixture.device;
+    const ParamLayout &layout = fixture.policy.layout;
+    const PolicyShape &shape = fixture.policy.shape;
+    const size_t expected_matrix_count =
+        (shape.encoders.size() + (size_t) shape.sizes.backbone_layer_count) * (shape.design.shared_network ? 1 : 2) + 2;
+    const int64_t count = layout.total_count;
+    const std::vector<float> initial = flat_tensors(fixture, "param/");
+    const std::vector<float> grads = flat_tensors(fixture, "grad/");
+
+    UpdateWorkspace adamw;
+    update_workspace_create(device, adamw, fixture.policy, fixture.row_count, fixture.row_count);
+    gpu::device_upload(device, fixture.policy.grads, grads);
+    ppo_optimizer_step(device, fixture.comm, fixture.policy, adamw, fixture.settings, fixture.base_learning_rate);
+    const std::vector<float> adamw_params = gpu::device_download(device, fixture.policy.params, count);
+
+    policy_upload_params(device, fixture.policy, initial);
+    PpoSettings settings = fixture.settings;
+    settings.muon = true;
+    UpdateWorkspace muon;
+    update_workspace_create(device, muon, fixture.policy, fixture.row_count, fixture.row_count, true);
+    REQUIRE(muon.muon_matrices.size() == expected_matrix_count);
+    gpu::device_upload(device, fixture.policy.grads, grads);
+    ppo_optimizer_step(device, fixture.comm, fixture.policy, muon, settings, fixture.base_learning_rate);
+    const std::vector<float> muon_params = gpu::device_download(device, fixture.policy.params, count);
+    const std::vector<float> first_moment = gpu::device_download(device, muon.first_moment, count);
+    const std::vector<float> second_moment = gpu::device_download(device, muon.second_moment, count);
+    const std::vector<double> norms = gpu::device_download(device, muon.grad_sum_squares, 2);
+    CHECK_ARRAY_EQ(norms, gpu::device_download(device, adamw.grad_sum_squares, 2));
+
+    std::vector<uint8_t> in_matrix(count, 0);
+    for (const HiddenMatrix &matrix : muon.muon_matrices) {
+        std::fill_n(in_matrix.begin() + matrix.offset, (int64_t) matrix.rows * matrix.cols, uint8_t{1});
+    }
+    int64_t adamw_mismatches = 0, nonzero_second_moments = 0, moved = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        if (in_matrix[i]) {
+            nonzero_second_moments += second_moment[i] != 0.0f;
+            moved += muon_params[i] != initial[i];
+        } else {
+            adamw_mismatches += f32_bits(muon_params[i]) != f32_bits(adamw_params[i]);
+        }
+    }
+    CHECK_EQ(adamw_mismatches, int64_t{0});
+    CHECK_EQ(nonzero_second_moments, int64_t{0});
+    CHECK(moved > 0);
+
+    // every matrix again through gpu::muon_step, clipped by the norm of its group (the critic's range is the second)
+    int64_t largest = 0;
+    int largest_short_side = 0;
+    for (const HiddenMatrix &matrix : muon.muon_matrices) {
+        largest = std::max(largest, (int64_t) matrix.rows * matrix.cols);
+        largest_short_side = std::max(largest_short_side, std::min(matrix.rows, matrix.cols));
+    }
+    gpu::MuonWorkspace scratch;
+    gpu::muon_workspace_create(device, scratch, largest, largest_short_side);
+    float *matrix_params = gpu::device_alloc<float>(device, largest, "matrix_params");
+    float *matrix_grads = gpu::device_alloc<float>(device, largest, "matrix_grads");
+    float *matrix_momentum = gpu::device_alloc<float>(device, largest, "matrix_momentum");
+    double *norm = gpu::device_alloc<double>(device, 1, "norm");
+    const int64_t critic_begin = layout.networks[(int) Network::critic].begin;
+    for (const HiddenMatrix &matrix : muon.muon_matrices) {
+        const int64_t n = (int64_t) matrix.rows * matrix.cols;
+        auto slice = [&](const std::vector<float> &values) {
+            return std::vector<float>(values.begin() + matrix.offset, values.begin() + matrix.offset + n);
+        };
+        const int group = settings.separate_grad_clip && matrix.offset >= critic_begin ? 1 : 0;
+        gpu::device_upload(device, norm, std::vector<double>{norms[group]});
+        gpu::device_upload(device, matrix_params, slice(initial));
+        gpu::device_upload(device, matrix_grads, slice(grads));
+        gpu::device_upload(device, matrix_momentum, std::vector<float>(n, 0.0f));
+        gpu::muon_step(device, scratch,
+                       gpu::MuonStep{
+                           .params = matrix_params,
+                           .grads = matrix_grads,
+                           .momentum_buffer = matrix_momentum,
+                           .grad_sum_squares = norm,
+                           .rows = matrix.rows,
+                           .cols = matrix.cols,
+                           .max_grad_norm = settings.max_grad_norm,
+                           .momentum = settings.muon_momentum,
+                           .learning_rate = fixture.base_learning_rate,
+                           .weight_decay = settings.adam_weight_decay,
+                           .update_rms = settings.muon_update_rms,
+                           .schedule = gpu::NEWTON_SCHULZ_PUFFERLIB,
+                       });
+        CHECK_ARRAY_EQ(gpu::device_download(device, matrix_params, n), slice(muon_params));
+        CHECK_ARRAY_EQ(gpu::device_download(device, matrix_momentum, n), slice(first_moment));
+    }
+    gpu::device_close(device);
+}
+
+// The hidden matrices of a layout by name: each network's (or the shared backbone's) encoders' second layers and trunk
+// layers, and each head's first layer.
+void check_hidden_matrix_names(const ParamLayout &layout, int encoder_count, int trunk_layer_count) {
+    const std::vector<HiddenMatrix> matrices = policy_hidden_matrices(layout);
+    const bool shared = layout.design.shared_network;
+    CHECK_EQ(matrices.size(), (size_t) ((encoder_count + trunk_layer_count) * (shared ? 1 : 2) + 2));
+    int64_t previous_offset = -1;
+    for (const HiddenMatrix &matrix : matrices) {
+        const bool expected = (matrix.name.contains("_backbone.") && matrix.name.ends_with(".3.weight")) ||
+                              (matrix.name.contains("_backbone.backbone.") && matrix.name.ends_with(".weight")) ||
+                              matrix.name.ends_with("_head.0.weight");
+        if (!expected) test::note(std::format("unexpected hidden matrix {}", matrix.name));
+        CHECK(expected);
+        CHECK(matrix.offset > previous_offset);
+        previous_offset = matrix.offset;
+        const ParamTensor *tensor = nullptr;
+        for (const ParamTensor &candidate : layout.tensors) {
+            if (candidate.name == matrix.name) tensor = &candidate;
+        }
+        REQUIRE(tensor != nullptr);
+        CHECK_EQ(tensor->offset, matrix.offset);
+        CHECK(tensor->shape == (std::vector<int64_t>{matrix.rows, matrix.cols}));
+    }
+}
+
 }  // namespace
 
 TEST_CASE(loss_gradients_match_autograd_small_network) { check_loss_kernels(golden::SMALL_PATH); }
-TEST_CASE(minibatch_gradient_matches_pytorch_small_network) { check_minibatch_gradient(golden::SMALL_PATH); }
+TEST_CASE(minibatch_gradient_matches_pytorch_small_network) { check_minibatch_gradient(golden::SMALL_PATH, true); }
 TEST_CASE(optimizer_steps_match_pytorch_small_network) { check_optimizer(golden::SMALL_PATH); }
 
 TEST_CASE(minibatch_gradient_of_a_shared_network_matches_the_reference) {
@@ -447,6 +662,30 @@ TEST_CASE(the_update_of_a_shared_network_is_the_update_of_two_networks_with_one_
 }
 TEST_CASE(the_update_of_a_shared_network_with_rms_norm_encoders) {
     check_shared_update_against_two_networks(golden::SMALL_DESIGN2_BF16_HEADS_PATH);
+}
+
+TEST_CASE(hidden_matrices_are_the_layers_between_activations) {
+    const PolicyShape two_networks = policy_shape(PolicyObservationLayout{}, PolicySizes{});
+    check_hidden_matrix_names(param_layout(two_networks), (int) two_networks.encoders.size(),
+                              two_networks.sizes.backbone_layer_count);
+    PolicyDesign shared_design;
+    shared_design.trunk_activation = TrunkActivation::relu;
+    shared_design.fp32_heads = false;
+    shared_design.shared_network = true;
+    const PolicyShape shared = policy_shape(PolicyObservationLayout{}, PolicySizes{}, shared_design);
+    check_hidden_matrix_names(param_layout(shared), (int) shared.encoders.size(), shared.sizes.backbone_layer_count);
+    // the production sizes: six encoders' second layers (128 or 256 wide), the trunk (1024 x 1152, 1024 x 1024 twice)
+    // and the heads' first layers (256 x 1024)
+    int64_t muon_parameters = 0;
+    for (const HiddenMatrix &matrix : policy_hidden_matrices(param_layout(shared))) {
+        muon_parameters += (int64_t) matrix.rows * matrix.cols;
+    }
+    CHECK_EQ(muon_parameters, int64_t{3 * 128 * 128 + 3 * 256 * 256 + 1024 * 1152 + 2 * 1024 * 1024 + 2 * 256 * 1024});
+}
+
+TEST_CASE(the_optimizer_step_with_muon_small_network) { check_muon_optimizer_step(golden::SMALL_PATH); }
+TEST_CASE(the_optimizer_step_with_muon_shared_network) {
+    check_muon_optimizer_step(golden::SMALL_DESIGN2_BF16_HEADS_SHARED_PATH);
 }
 
 TEST_CASE(cosine_schedule_matches_the_closed_form) {

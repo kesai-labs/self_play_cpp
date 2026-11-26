@@ -29,6 +29,7 @@ enum class Fp8EmulationKind { disabled, forward, all };
 enum class Fp8GradientFormat { e5m2, e4m3 };
 enum class Fp8KernelsKind { emulated, native };
 enum class Fp8ScalingKind { tensor, block, tensor_sticky, nvfp4 };
+enum class OptimizerKind { adamw, muon };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -218,6 +219,27 @@ struct ExtensionConfig {
     //           shared_network=true, and policy.backbone_hidden_size and the sum of the six encoder widths
     //           (policy.*_input_size) as multiples of 128.
     Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor_sticky;
+    // The optimizer (the user's ablation of 2026-11-26, README.md section 4.2):
+    //   adamw  AdamW for every parameter, as in the reference
+    //   muon   Muon for the weight matrices of the hidden layers (policy/policy.hpp, policy_hidden_matrices: the
+    //          encoders' second layers, the trunk, the heads' first layers) and AdamW for the rest (the encoders' first
+    //          layers, which read the observations, the heads' output layers, biases and norm weights), the split of
+    //          frontier LLM trainings (Moonshot's Moonlight and Kimi K2, DeepSeek-V4). Muon's step is torch.optim.Muon's
+    //          (Nesterov momentum, a Newton-Schulz iteration of bf16 products, decoupled weight decay) with PufferLib
+    //          5.0's coefficient schedule (gpu/muon.hpp), at train.learning_rate and its schedule, with
+    //          train.adam_weight_decay, from the gradient clipped as for AdamW. A model trained with it is a model like
+    //          any other; its trainer states record the optimizer, and a run continues only with the same one
+    //          (ppo/checkpoint.hpp).
+    OptimizerKind optimizer = OptimizerKind::adamw;
+    // Muon's momentum coefficient (torch.optim.Muon's and PufferLib 5.0's default).
+    [[=cfg::probability]] double muon_momentum = 0.95;
+    // The RMS of a Muon step per element, in units of the learning rate: the orthogonalised update of a [rows][cols]
+    // matrix is multiplied by muon_update_rms * sqrt(max(rows, cols)) (Moonshot's rule, arXiv 2502.16982, which lets
+    // Muon take AdamW's learning rate and weight decay). Moonshot's 0.2 was the RMS of AdamW's steps in their LLM
+    // trainings; this trainer's AdamW steps on the same matrices have an RMS of 0.33 to 0.48, 0.73 on the critic head's
+    // first layer and 0.39 weighted by size (job 10770's final trainer state, README.md section 4.2), so 0.4 keeps the
+    // step size of the baseline.
+    [[=cfg::positive]] double muon_update_rms = 0.4;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the

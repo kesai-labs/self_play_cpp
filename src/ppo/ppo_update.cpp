@@ -7,7 +7,7 @@
 namespace spc {
 
 void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, const Policy &policy, int chunk_rows,
-                             int64_t largest_reduction_count) {
+                             int64_t largest_reduction_count, bool muon) {
     SPC_CHECK(chunk_rows >= 1);
     workspace.chunk_rows = chunk_rows;
     train_workspace_create(device, workspace.train, policy.shape, chunk_rows, policy.fp8);
@@ -22,7 +22,24 @@ void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, co
     workspace.first_moment = gpu::device_alloc<float>(device, policy.layout.total_count, "update.adam_first_moment");
     workspace.second_moment = gpu::device_alloc<float>(device, policy.layout.total_count, "update.adam_second_moment");
     workspace.optimizer_step_count = 0;
+    if (!muon) return;
+    workspace.muon_matrices = policy_hidden_matrices(policy.layout);
+    SPC_CHECK(!workspace.muon_matrices.empty(), "the policy has no hidden weight matrix for Muon");
+    std::vector<uint8_t> skip(policy.layout.total_count, 0);
+    int64_t largest_matrix = 0;
+    int largest_short_side = 0;
+    for (const HiddenMatrix &matrix : workspace.muon_matrices) {
+        const int64_t count = (int64_t) matrix.rows * matrix.cols;
+        std::fill(skip.begin() + matrix.offset, skip.begin() + matrix.offset + count, uint8_t{1});
+        largest_matrix = std::max(largest_matrix, count);
+        largest_short_side = std::max(largest_short_side, std::min(matrix.rows, matrix.cols));
+    }
+    workspace.adamw_skip = gpu::device_alloc<uint8_t>(device, skip.size(), "update.adamw_skip");
+    gpu::device_upload(device, workspace.adamw_skip, skip);
+    gpu::muon_workspace_create(device, workspace.muon, largest_matrix, largest_short_side);
 }
+
+const char *optimizer_name(bool muon) { return muon ? "muon" : "adamw"; }
 
 void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, UpdateWorkspace &workspace,
                               const RolloutView &rollout, const int32_t *row_index, int64_t row_count,
@@ -174,6 +191,8 @@ void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateW
         group_count = 1;
     }
 
+    SPC_CHECK(!settings.muon || workspace.adamw_skip != nullptr,
+              "Muon needs an update workspace made for it (update_workspace_create with muon)");
     workspace.optimizer_step_count += 1;
     const double step = (double) workspace.optimizer_step_count;
     const double bias_correction1 = 1.0 - std::pow(settings.adam_beta1, step);
@@ -198,8 +217,34 @@ void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateW
             .step_size = (float) (learning_rate / bias_correction1),
             .bias_correction2_sqrt = (float) std::sqrt(bias_correction2),
             .eps = (float) settings.adam_eps,
+            .skip = settings.muon ? workspace.adamw_skip + begin : nullptr,
         };
         SPC_CUDA(spc_adamw_step(stream, &adamw));
+    }
+    if (settings.muon) {
+        // the hidden matrices, each clipped by the norm of the group it belongs to (both norms are final above)
+        gpu::device_stage(device, "optimizer step: muon");
+        for (const HiddenMatrix &matrix : workspace.muon_matrices) {
+            const int group = group_count == 2 && matrix.offset >= groups[1].begin ? 1 : 0;
+            SPC_CHECK(matrix.offset >= groups[group].begin &&
+                      matrix.offset + (int64_t) matrix.rows * matrix.cols <= groups[group].end);
+            gpu::MuonStep muon{
+                .params = policy.params + matrix.offset,
+                .grads = policy.grads + matrix.offset,
+                .momentum_buffer = workspace.first_moment + matrix.offset,
+                .grad_sum_squares = workspace.grad_sum_squares + group,
+                .rows = matrix.rows,
+                .cols = matrix.cols,
+                .max_grad_norm = settings.max_grad_norm,
+                .momentum = settings.muon_momentum,
+                .learning_rate = learning_rate,
+                .weight_decay = settings.adam_weight_decay,
+                .update_rms = settings.muon_update_rms,
+                .schedule = gpu::NEWTON_SCHULZ_PUFFERLIB,
+            };
+            gpu::muon_step(device, workspace.muon, muon);
+        }
+        gpu::device_stage(device, "optimizer step");
     }
     if (group_count == 1) {
         // one norm for everything: report it for both groups

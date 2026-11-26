@@ -207,9 +207,10 @@ release only). Each trace case runs twice: through `DriveWorker` + `sim_api.h` o
 protocol) and through the threaded `EnvPool`, and compares every recv's CRC32 of every stream plus the final metrics
 (bitwise).
 
-Trace cases (tools/export_sim_goldens.py ` (removed 2026-11-25; git history)TRACE_CASES`): float32 transport with a mid-run reset to a new seed; float16
-with pinned workers and cache-domain shares (derived from the topology when the machine's CPU affinity matches the
-recording, else replayed from the golden) and a reset without seed; one worker; six workers in three batches;
+Trace cases (`tests/golden/sim/trace_<case>.txt`; `TRACE_CASES` of the removed exporter `tools/export_sim_goldens.py`,
+git history): float32 transport with a mid-run reset to a new seed; float16 with pinned workers and cache-domain
+shares (derived from the topology when the machine's CPU affinity matches the recording, else replayed from the
+golden) and a reset without seed; one worker; six workers in three batches;
 resampling every 25 ticks without preload; the YAML default with 96 agents and short scenarios (128 maps, float16,
 pinned); and `default_scenario_end`, one training worker exactly as the full runs have it (the YAML default with
 nothing overridden: 1,024 agents in sub-environments of up to 150, scenarios of 1,200 steps that the simulator
@@ -217,27 +218,25 @@ restarts itself) for 1,350 steps, so that every sub-environment passes the end o
 scenario and the early ones the end of a full-length one. It is the only case at the full runs' size and the only one
 that runs past a full-length scenario.
 
-Regenerate (the exporter was removed on 2026-11-25; git history keeps it. It ran with the reference venv, from the
-reference root; wrote only into this repo, and Python must not write bytecode into the reference checkout):
-
-```
-cd /home/jaeger/ordnung/internal/PufferDrive && PYTHONDONTWRITEBYTECODE=1 systemd-run --user --scope \
-    -p MemoryMax=24G -p MemorySwapMax=0 \
-    .venv/bin/python -B /home/jaeger/ordnung/internal/self_play_cpp/tools/export_sim_goldens.py all [--dump-raw]
-```
-
-`--dump-raw` also writes the raw arrays to the gitignored `tests/golden_large/sim/` for debugging a mismatch;
-`--binding <so>` replays with another build of `binding.c` (the installed one and a rebuild from the commit's
-sources give identical traces); `--output-dir` writes elsewhere. `tests/env/env_throughput.cpp` and
-`tools/measure_reference_env_throughput.py` (removed 2026-11-25; git history) measure agent steps per second of this pool and of the reference.
+A trace file holds the case's inputs (the env overrides, the vec settings, the action seed, for pinned cases the
+recording machine's CPUs and map shares, the resets between the recvs) and its outputs (one recv line per recv with
+the CRC32 of every stream, the final metrics); `tests/env/trace_golden.hpp` documents the format. The committed
+outputs are the Python reference's, recorded by `tools/export_sim_goldens.py` until 2026-11-25 (git history).
+Regenerating them from this repository's code: `tools/regenerate_goldens.sh test_env_trace_parity` (both executables;
+`tests/golden/README.md`). In the golden update mode the drive-worker run writes the recv and metric lines and keeps
+the inputs; the `EnvPool` run then compares with them. Regenerated traces pin this code's earlier results, no longer
+the reference's: a change of what the simulator computes is a departure from the reference (README.md section 3,
+the simulator's rule). `tests/env/env_throughput.cpp` measures agent steps per second of this pool (its counterpart
+for the reference, `tools/measure_reference_env_throughput.py`, went on 2026-11-25; git history).
 
 ## Known limitations
 
 - The training pool is training mode only. The self-play evaluation has its own worker and pool (`eval_worker.hpp`,
   `eval_pool.hpp`, gigaflow benchmarks only), bit-identical to the reference's eval loop for equal actions
-  (`tests/env/test_eval_trace_parity.cpp`, goldens `tests/golden/eval/trace_*.txt` from
-  `tools/export_eval_goldens.py trace` (removed 2026-11-25; git history): every stream at every step and every episode summary, through the workers
-  directly and through the pool with one batch and with a batch per worker). The replay capture of the failure
+  (`tests/env/test_eval_trace_parity.cpp`, goldens `tests/golden/eval/trace_*.txt`, recorded from the reference by
+  `tools/export_eval_goldens.py trace` until 2026-11-25, git history; written by `test_eval_config` and this test in
+  the golden update mode: every stream at every step and every episode summary, through the workers directly and
+  through the pool with one batch and with a batch per worker). The replay capture of the failure
   re-runs is checked against the reference's capture in `tests/eval/test_eval_replay.cpp`. Co-simulation is not
   ported.
 - Hangs inside the simulator are not detected (the reference only detects dead processes); a crash in a worker

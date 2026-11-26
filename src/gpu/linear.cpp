@@ -313,4 +313,16 @@ void linear_backward_weight_f32(Device &device, const float *in, int in_width, i
                            grad_out, out_width, &ONE, grad_weight, in_width));
 }
 
+void matmul_bf16(Device &device, bool transpose_a, bool transpose_b, int m, int n, int k, float alpha,
+                 const uint16_t *a, const uint16_t *b, float beta, const uint16_t *c, uint16_t *d) {
+    SPC_CHECK(m >= 1 && n >= 1 && k >= 1, "a {} x {} x {} product", m, n, k);
+    SPC_CHECK(c != nullptr && d != nullptr && d != a && d != b);
+    const cublasOperation_t op_a = transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t op_b = transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const LtPlan &plan = lt_plan(device, CUDA_R_16BF, CUDA_R_16BF, op_a, op_b, m, n, k, CUBLASLT_EPILOGUE_DEFAULT, 0, true);
+    SPC_CUBLAS(cublasLtMatmul(device.lt_state->handle, plan.operation, &alpha, a, plan.a_layout, b, plan.b_layout, &beta,
+                              c, plan.c_layout, d, plan.c_layout, &plan.heuristic.algo, plan.workspace,
+                              plan.workspace_bytes, device.stream));
+}
+
 }  // namespace spc::gpu

@@ -1,6 +1,9 @@
-// The AlpaSim goldens (tests/golden/alpasim/, tools/export_alpasim_goldens.py) as the AlpaSim tests read them: the
-// expected lines and tensors of a scene, its recorded inputs as driver ticks, the reference's policy outputs in the
-// network's place, the golden run's settings.
+// The AlpaSim goldens (tests/golden/alpasim/; the committed ones are the reference's, recorded by
+// tools/export_alpasim_goldens.py until 2026-11-25, git history) as the AlpaSim tests read them: the expected lines
+// and tensors of a scene, its recorded inputs as driver ticks, the reference's policy outputs in the network's place,
+// the golden run's settings. <scene>.expected.txt is written by test_alpasim_driver in the golden update mode; the
+// inputs (<scene>.inputs.jsonl.gz, the scene bins, the recorded policy outputs of <scene>.expected.safetensors, run/,
+// scene_manifest.jsonl) never are.
 #pragma once
 #include "config/trainer_config.hpp"
 #include "cosim/alpasim_driver.hpp"
@@ -112,13 +115,15 @@ struct RecordedPolicy {
     size_t tick = 0;
     int row_mismatches = 0;
     int first_mismatch = -1;
+    std::vector<std::string> row_crcs;  // the CRC32 of every row given, in order
 
     spc::CosimPolicyStep operator()(std::span<const float> row, bool with_details) {
         const auto actions = tensor<float>(expected->tensors, "action", "F32");
         const auto index = tensor<int32_t>(expected->tensors, "action_index", "I32");
         const size_t ticks = index.size();
         REQUIRE(tick < ticks && expected->ticks.size() == ticks);
-        if (crc_hex(row.data(), row.size_bytes()) != expected->ticks[tick][23]) {
+        row_crcs.push_back(crc_hex(row.data(), row.size_bytes()));
+        if (row_crcs.back() != expected->ticks[tick][23]) {
             if (first_mismatch < 0) first_mismatch = static_cast<int>(tick);
             ++row_mismatches;
         }

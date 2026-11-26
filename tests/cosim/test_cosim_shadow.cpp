@@ -1,5 +1,8 @@
-// The C++ shadow ego and policy server (src/cosim) against the reference's (tests/golden/cosim/lb1_*, written by
-// tools/export_cosim_goldens.py): a synthetic Leaderboard 1.0 route through a Town01 junction, its messages replayed
+// The C++ shadow ego and policy server (src/cosim) against the goldens tests/golden/cosim/lb1_* (the committed ones
+// are the reference server's, recorded by tools/export_cosim_goldens.py until 2026-11-25, git history; inputs, never
+// written: the stream lb1_stream.jsonl and the recorded policy outputs of lb1_expected.safetensors; in the golden
+// update mode the first test case writes lb1_expected.txt, lb1_telemetry.csv and lb1_replay.txt): a synthetic
+// Leaderboard 1.0 route through a Town01 junction, its messages replayed
 // with the reference's policy outputs in place of the network (the network has its own test, test_cosim_policy), so
 // that everything else must agree bit for bit: the route's set-up, every observation row, every reply, the shadow
 // env's state after every tick, the telemetry file, the world log's arrays and the replay. The offset calibration's
@@ -10,6 +13,7 @@
 #include "cosim/cosim_server.hpp"
 #include "io/safetensors.hpp"
 #include "tests/env/crc32.hpp"
+#include "tests/env/golden_text.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <zlib.h>
@@ -179,22 +183,59 @@ std::vector<uint8_t> inflate_all(const std::string &compressed) {
     }
 }
 
-}  // namespace
+// Python's float.hex() of a value (the goldens' number text: equal text is equal bits).
+std::string hex_text(double value) { return golden::python_float_hex(value); }
 
-TEST_CASE(the_shadow_ego_reproduces_the_reference_server_on_the_golden_route) {
-    const Expected expected = load_expected();
-    const std::vector<spc::JsonValue> messages = stream_messages();
-    REQUIRE(messages.size() >= 3);
-    const std::string folder = kOutput + "/shadow";
+// The inverse of portable(): this checkout's root as "${REPO_ROOT}".
+std::string recorded(std::string text) {
+    const std::string root = SPC_REPO_ROOT;
+    for (size_t at = text.find(root); at != std::string::npos; at = text.find(root, at)) {
+        text.replace(at, root.size(), "${REPO_ROOT}");
+    }
+    return text;
+}
+
+// numpy's name of an array's dtype ("<f4" -> float32).
+std::string numpy_dtype(const std::string &descr) {
+    if (descr == "<f4") return "float32";
+    if (descr == "<f8") return "float64";
+    if (descr == "|i1") return "int8";
+    if (descr == "|u1") return "uint8";
+    if (descr == "<i2") return "int16";
+    if (descr == "<i4") return "int32";
+    if (descr == "<i8") return "int64";
+    REQUIRE(false);
+    return {};
+}
+
+// What one run of the golden route through the shadow ego makes, in the goldens' text: lb1_expected.txt's lines,
+// lb1_telemetry.csv and lb1_replay.txt; the calibration and transform also as numbers (the least squares are compared
+// with a tolerance).
+struct RouteRun {
+    spc::CarlaCalibration calibration{};
+    spc::CarlaTransform transform{};
+    std::map<std::string, std::string> setup;  // tag -> the rest of its line, for the tags of kSetupTags
+    std::vector<std::string> ticks;            // "tick <t> obs <row crc> control ..."
+    std::vector<std::string> world_log;        // "world_log <name> <dtype> [<shape>] <crc>", by name
+    std::string telemetry_csv;
+    std::string replay;                        // lb1_replay.txt
+};
+
+constexpr const char *kSetupTags[] = {"light_map",         "line_overrides", "stop_sign_lines", "num_traffic",
+                                      "route_goals",       "stop_line_centers", "partner_slots", "env"};
+
+// The route of lb1_stream.jsonl with the recorded policy outputs, in `folder` (telemetry, world log, replay).
+RouteRun run_golden_route(const Expected &expected, const std::vector<spc::JsonValue> &messages, const std::string &folder) {
     const spc::CosimSettings settings = settings_in(folder);
-    auto recorded = std::make_shared<RecordedPolicy>();
-    recorded->tensors = &expected.tensors;
+    auto recorded_policy = std::make_shared<RecordedPolicy>();
+    recorded_policy->tensors = &expected.tensors;
     auto created = spc::ShadowEgo::create(kModel, "route_golden", settings,
-                                          [recorded](std::span<const float> row, bool details) {
-                                              return (*recorded)(row, details);
+                                          [recorded_policy](std::span<const float> row, bool details) {
+                                              return (*recorded_policy)(row, details);
                                           });
     REQUIRE(created.has_value());
     spc::ShadowEgo &shadow = **created;
+    RouteRun run;
 
     // the route's set-up
     auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
@@ -202,76 +243,48 @@ TEST_CASE(the_shadow_ego_reproduces_the_reference_server_on_the_golden_route) {
     auto initialized = shadow.init_route(*route);
     if (!initialized) std::printf("init_route: %s\n", initialized.error().c_str());
     REQUIRE(initialized.has_value());
-    const auto &calibration = expected.lines.at("calibration");
-    CHECK_NEAR(shadow.calibration().tx, hex(calibration[0]), 1e-9);
-    CHECK_NEAR(shadow.calibration().ty, hex(calibration[1]), 1e-9);
-    CHECK_NEAR(shadow.calibration().z_offset, hex(calibration[2]), 1e-9);
-    CHECK_NEAR(shadow.calibration().residual_before_m, hex(calibration[3]), 1e-9);
-    CHECK_NEAR(shadow.calibration().residual_after_m, hex(calibration[4]), 1e-9);
-    const auto &transform = expected.lines.at("transform");
-    CHECK_NEAR(shadow.transform().tx, hex(transform[0]), 1e-9);
-    CHECK_NEAR(shadow.transform().ty, hex(transform[1]), 1e-9);
-    CHECK_NEAR(shadow.transform().tz, hex(transform[2]), 1e-9);
-    {
-        std::string light_map = "[";
-        for (size_t i = 0; i < shadow.light_map().size(); ++i) {
-            light_map += i == 0 ? "[" : ",[";
-            for (size_t k = 0; k < shadow.light_map()[i].size(); ++k) {
-                light_map += std::format("{}{}", k == 0 ? "" : ",", shadow.light_map()[i][k]);
-            }
-            light_map += "]";
+    run.calibration = shadow.calibration();
+    run.transform = shadow.transform();
+    std::string light_map = "[";
+    for (size_t i = 0; i < shadow.light_map().size(); ++i) {
+        light_map += i == 0 ? "[" : ",[";
+        for (size_t k = 0; k < shadow.light_map()[i].size(); ++k) {
+            light_map += std::format("{}{}", k == 0 ? "" : ",", shadow.light_map()[i][k]);
         }
-        CHECK_EQ(light_map + "]", expected.lines.at("light_map")[0]);
+        light_map += "]";
     }
-    {
-        const auto &overrides = expected.lines.at("line_overrides");
-        size_t bar = 0;
-        while (bar < overrides.size() && overrides[bar] != "|") ++bar;
-        REQUIRE(bar < overrides.size());
-        REQUIRE(shadow.line_overrides().indices.size() == bar);
-        for (size_t k = 0; k < bar; ++k) CHECK_EQ(shadow.line_overrides().indices[k], std::stoi(overrides[k]));
-        REQUIRE(shadow.line_overrides().lines.size() == overrides.size() - bar - 1);
-        for (size_t k = 0; k < shadow.line_overrides().lines.size(); ++k) {
-            CHECK_EQ(static_cast<double>(shadow.line_overrides().lines[k]), hex(overrides[bar + 1 + k]));
-        }
+    run.setup["light_map"] = light_map + "]";
+    std::string overrides;
+    for (int32_t index : shadow.line_overrides().indices) overrides += std::format("{} ", index);
+    overrides += "|";
+    for (float value : shadow.line_overrides().lines) overrides += " " + hex_text(value);
+    run.setup["line_overrides"] = overrides;
+    std::string stop_signs;
+    for (float value : shadow.stop_sign_lines().lines) stop_signs += (stop_signs.empty() ? "" : " ") + hex_text(value);
+    run.setup["stop_sign_lines"] = stop_signs;
+    run.setup["num_traffic"] = std::to_string(shadow.traffic_element_count());
+    std::string goals = std::to_string(shadow.goal_window().goals().size());
+    for (const spc::RouteGoal &goal : shadow.goal_window().goals()) {
+        for (float value : goal) goals += " " + hex_text(value);
     }
-    {
-        const auto &lines = expected.lines.at("stop_sign_lines");
-        REQUIRE(shadow.stop_sign_lines().lines.size() == lines.size());
-        for (size_t k = 0; k < lines.size(); ++k) CHECK_EQ(static_cast<double>(shadow.stop_sign_lines().lines[k]), hex(lines[k]));
+    run.setup["route_goals"] = goals;
+    std::vector<double> centers;
+    for (const auto &[x, y] : shadow.stop_line_centers()) {
+        centers.push_back(x);
+        centers.push_back(y);
     }
-    CHECK_EQ(shadow.traffic_element_count(), std::stoi(expected.lines.at("num_traffic")[0]));
-    {
-        const auto &goals = expected.lines.at("route_goals");
-        const auto &actual = shadow.goal_window().goals();
-        REQUIRE(actual.size() == static_cast<size_t>(std::stoi(goals[0])));
-        for (size_t g = 0; g < actual.size(); ++g) {
-            for (size_t c = 0; c < 5; ++c) CHECK_EQ(static_cast<double>(actual[g][c]), hex(goals[1 + 5 * g + c]));
-        }
-    }
-    {
-        std::vector<double> centers;
-        for (const auto &[x, y] : shadow.stop_line_centers()) {
-            centers.push_back(x);
-            centers.push_back(y);
-        }
-        CHECK_EQ(crc_hex(centers.data(), centers.size() * sizeof(double)), expected.lines.at("stop_line_centers")[0]);
-    }
-    CHECK_EQ(shadow.partner_slots(), std::stoi(expected.lines.at("partner_slots")[0]));
-    {
-        const auto &env = expected.lines.at("env");
-        CHECK_EQ(shadow.env_config().obs_slots_partners_n, std::stoi(env[1]));
-        CHECK_EQ(shadow.env_config().max_speed_mps.value, hex(env[3]));
-        CHECK_EQ(shadow.env_config().goal_radius, hex(env[5]));
-        CHECK_EQ(shadow.env_config().num_goals, std::stoi(env[7]));
-    }
+    run.setup["stop_line_centers"] = crc_hex(centers.data(), centers.size() * sizeof(double));
+    run.setup["partner_slots"] = std::to_string(shadow.partner_slots());
+    const SimEnvConfig &env = shadow.env_config();
+    run.setup["env"] = std::format("obs_slots_partners_n {} max_speed_mps {} goal_radius {} num_goals {}",
+                                   env.obs_slots_partners_n, hex_text(env.max_speed_mps.value),
+                                   hex_text(env.goal_radius), env.num_goals);
 
-    // every tick
+    // every tick (the stream: the route's message, one message per tick, the finish)
     std::optional<spc::LeaderboardOneGroundTruth> ground_truth;
     if (route->ground_truth) ground_truth.emplace(route->lights, route->stop_signs, route->ego.extent[0]);
-    REQUIRE(expected.ticks.size() + 2 == messages.size());
-    int mismatched_ticks = 0;
-    for (size_t t = 0; t < expected.ticks.size(); ++t) {
+    REQUIRE(ground_truth.has_value());
+    for (size_t t = 0; t + 2 < messages.size(); ++t) {
         const spc::JsonValue &message = messages[t + 1];
         auto snapshot = spc::cosim_snapshot_from_json(*spc::json_find(message, "snapshot"));
         REQUIRE(snapshot.has_value());
@@ -284,69 +297,127 @@ TEST_CASE(the_shadow_ego_reproduces_the_reference_server_on_the_golden_route) {
         for (const auto &[id, name] : snapshot->light_states) light_states[id] = name;
         const spc::InfractionFlags carla = ground_truth->update(snapshot->ego, light_states, *observation);
         shadow.telemetry(*result, carla);
-
-        const std::vector<std::string> &e = expected.ticks[t];
         const spc::InfractionFlags pd = *result->pd_flags;
-        const std::string actual = std::format(
-            "obs {} control {} {} {} pd {:.0f}{:.0f}{:.0f}{:.0f} carla {:.0f}{:.0f}{:.0f}{:.0f} target_speed {} goal {} "
-            "{} intent {} {} held {} gear {} lights {} {}",
-            recorded->row_crcs.back(), hex(e[5]) == result->control[0] ? e[5] : "x",
-            hex(e[6]) == result->control[1] ? e[6] : "x", hex(e[7]) == result->control[2] ? e[7] : "x", pd.collision,
-            pd.offroad, pd.red_light, pd.stop_sign, carla.collision, carla.offroad, carla.red_light, carla.stop_sign,
-            hex(e[13]) == shadow.target_speed_mps() ? e[13] : "x", shadow.goal_window().current_index(),
-            shadow.goal_window().window_start(), hex(e[18]) == shadow.intent_accel_mps2() ? e[18] : "x",
-            hex(e[19]) == shadow.intent_steering_rad() ? e[19] : "x", shadow.held() ? 1 : 0,
+        run.ticks.push_back(std::format(
+            "tick {} obs {} control {} {} {} pd {:.0f}{:.0f}{:.0f}{:.0f} carla {:.0f}{:.0f}{:.0f}{:.0f} target_speed {} "
+            "goal {} {} intent {} {} held {} gear {} lights {} {}",
+            t, recorded_policy->row_crcs.back(), hex_text(result->control[0]), hex_text(result->control[1]),
+            hex_text(result->control[2]), pd.collision, pd.offroad, pd.red_light, pd.stop_sign, carla.collision,
+            carla.offroad, carla.red_light, carla.stop_sign, hex_text(shadow.target_speed_mps()),
+            shadow.goal_window().current_index(), shadow.goal_window().window_start(),
+            hex_text(shadow.intent_accel_mps2()), hex_text(shadow.intent_steering_rad()), shadow.held() ? 1 : 0,
             shadow.controller().engaged_gear(),
             crc_hex(shadow.light_states().data(), shadow.light_states().size() * sizeof(int32_t)),
-            crc_hex(shadow.yellow_remaining_s().data(), shadow.yellow_remaining_s().size() * sizeof(float)));
-        std::string wanted;
-        for (size_t k = 2; k < e.size(); ++k) wanted += (k == 2 ? "" : " ") + e[k];
-        if (actual != wanted) {
-            if (mismatched_ticks < 5) std::printf("tick %zu\n  want %s\n  got  %s\n", t, wanted.c_str(), actual.c_str());
+            crc_hex(shadow.yellow_remaining_s().data(), shadow.yellow_remaining_s().size() * sizeof(float))));
+    }
+
+    // the outputs
+    for (const spc::NpyArray &array : shadow.world_log_arrays()) {
+        if (array.descr.starts_with("<U")) continue;  // text: the meta, which world_log_meta records
+        std::string shape;
+        for (size_t dim = 0; dim < array.shape.size(); ++dim) shape += std::format("{}{}", dim == 0 ? "" : ", ", array.shape[dim]);
+        run.world_log.push_back(std::format("world_log {} {} [{}] {}", array.name, numpy_dtype(array.descr), shape,
+                                            crc_hex(array.bytes.data(), array.bytes.size())));
+    }
+    std::ranges::sort(run.world_log);
+    auto finished = shadow.finish();
+    REQUIRE(finished.has_value());
+    run.telemetry_csv = read_file(settings.telemetry_dir + "/route_golden.csv");
+    REQUIRE(fs::is_regular_file(settings.world_log_dir + "/route_golden.npz"));
+    const std::vector<uint8_t> raw = inflate_all(read_file(settings.obs_html_dir + "/route_golden.replay.zlib"));
+    uint32_t header_length = 0;
+    std::memcpy(&header_length, raw.data(), 4);
+    const std::string header(reinterpret_cast<const char *>(raw.data()) + 4, header_length);
+    const size_t data_start = 4 + header_length + (4 - (4 + header_length) % 4) % 4;
+    run.replay = std::format("replay_data {}\nreplay_header {}\n", raw.size() - data_start, recorded(header));
+    auto parsed = spc::json_parse(header);
+    REQUIRE(parsed.has_value());
+    const spc::JsonValue *chunks = spc::json_find(*parsed, "chunks");
+    REQUIRE(chunks != nullptr);
+    for (const spc::JsonMember &chunk : chunks->object_members) {
+        const auto offset = static_cast<size_t>(spc::json_find(chunk.value, "offset")->integer_value);
+        const auto bytes = static_cast<size_t>(spc::json_find(chunk.value, "nbytes")->integer_value);
+        REQUIRE(data_start + offset + bytes <= raw.size());
+        run.replay += std::format("replay_chunk {} {} {}\n", chunk.key, bytes, crc_hex(raw.data() + data_start + offset, bytes));
+    }
+    run.replay += "end\n";
+    return run;
+}
+
+// lb1_expected.txt from a run: the calibration, the transform, the set-up lines, the ticks, then controller_stats and
+// world_log_meta as the golden has them (recorded by the reference and not compared here), the world log's arrays.
+std::string expected_text(const RouteRun &run, const std::string &golden_text) {
+    std::string text = std::format("calibration {} {} {} {} {}\n", hex_text(run.calibration.tx),
+                                   hex_text(run.calibration.ty), hex_text(run.calibration.z_offset),
+                                   hex_text(run.calibration.residual_before_m), hex_text(run.calibration.residual_after_m));
+    text += std::format("transform {} {} {}\n", hex_text(run.transform.tx), hex_text(run.transform.ty),
+                        hex_text(run.transform.tz));
+    for (const char *tag : kSetupTags) text += std::string(tag) + " " + run.setup.at(tag) + "\n";
+    for (const std::string &tick : run.ticks) text += tick + "\n";
+    for (const std::string &line : lines_of(golden_text)) {
+        if (line.starts_with("controller_stats ") || line.starts_with("world_log_meta ")) text += line + "\n";
+    }
+    for (const std::string &line : run.world_log) text += line + "\n";
+    return text + "end\n";
+}
+
+// The rest of a golden line after its tag, as load_expected split it.
+std::string joined(const std::vector<std::string> &tokens, size_t first = 0) {
+    std::string text;
+    for (size_t k = first; k < tokens.size(); ++k) text += (k == first ? "" : " ") + tokens[k];
+    return text;
+}
+
+}  // namespace
+
+// Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): lb1_expected.txt, lb1_telemetry.csv and
+// lb1_replay.txt are written first from a run of the route (the stream and the recorded policy outputs of
+// lb1_expected.safetensors are inputs and stay).
+TEST_CASE(the_shadow_ego_reproduces_the_reference_server_on_the_golden_route) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    REQUIRE(messages.size() >= 3);
+    Expected expected = load_expected();
+    if (test::updating_goldens()) {
+        const RouteRun written = run_golden_route(expected, messages, kOutput + "/shadow_update");
+        test::write_golden_file(kGolden + "/lb1_expected.txt", expected_text(written, read_file(kGolden + "/lb1_expected.txt")));
+        test::write_golden_file(kGolden + "/lb1_telemetry.csv", written.telemetry_csv);
+        test::write_golden_file(kGolden + "/lb1_replay.txt", written.replay);
+        expected = load_expected();
+    }
+    const RouteRun run = run_golden_route(expected, messages, kOutput + "/shadow");
+
+    // the route's set-up: the offset calibration's least squares to within 1e-9 (numpy's lstsq against the normal
+    // equations, cosim_bridge.hpp), everything else as the golden's text (a number's text is its bits)
+    const auto &calibration = expected.lines.at("calibration");
+    CHECK_NEAR(run.calibration.tx, hex(calibration[0]), 1e-9);
+    CHECK_NEAR(run.calibration.ty, hex(calibration[1]), 1e-9);
+    CHECK_NEAR(run.calibration.z_offset, hex(calibration[2]), 1e-9);
+    CHECK_NEAR(run.calibration.residual_before_m, hex(calibration[3]), 1e-9);
+    CHECK_NEAR(run.calibration.residual_after_m, hex(calibration[4]), 1e-9);
+    const auto &transform = expected.lines.at("transform");
+    CHECK_NEAR(run.transform.tx, hex(transform[0]), 1e-9);
+    CHECK_NEAR(run.transform.ty, hex(transform[1]), 1e-9);
+    CHECK_NEAR(run.transform.tz, hex(transform[2]), 1e-9);
+    for (const char *tag : kSetupTags) {
+        if (!CHECK_EQ(run.setup.at(tag), joined(expected.lines.at(tag)))) test::note(std::string("set-up line ") + tag);
+    }
+
+    // every tick
+    REQUIRE(run.ticks.size() == expected.ticks.size());
+    int mismatched_ticks = 0;
+    for (size_t t = 0; t < run.ticks.size(); ++t) {
+        const std::string wanted = joined(expected.ticks[t]);
+        if (run.ticks[t] != wanted) {
+            if (mismatched_ticks < 5) std::printf("tick %zu\n  want %s\n  got  %s\n", t, wanted.c_str(), run.ticks[t].c_str());
             ++mismatched_ticks;
         }
     }
     CHECK_EQ(mismatched_ticks, 0);
 
-    // the outputs
-    const std::vector<spc::NpyArray> world_log = shadow.world_log_arrays();
-    for (const std::string &line : expected.world_log) {
-        const std::vector<std::string> t = tokens_of(line);
-        const std::string &name = t[1];
-        const auto found = std::find_if(world_log.begin(), world_log.end(), [&](const auto &a) { return a.name == name; });
-        REQUIRE(found != world_log.end());
-        CHECK_EQ(crc_hex(found->bytes.data(), found->bytes.size()), t.back());
-    }
-    auto finished = shadow.finish();
-    REQUIRE(finished.has_value());
-    CHECK_EQ(read_file(settings.telemetry_dir + "/route_golden.csv"), read_file(kGolden + "/lb1_telemetry.csv"));
-    CHECK(fs::is_regular_file(settings.world_log_dir + "/route_golden.npz"));
-    {
-        const std::vector<uint8_t> raw = inflate_all(read_file(settings.obs_html_dir + "/route_golden.replay.zlib"));
-        uint32_t header_length = 0;
-        std::memcpy(&header_length, raw.data(), 4);
-        const std::string header(reinterpret_cast<const char *>(raw.data()) + 4, header_length);
-        const size_t data_start = 4 + header_length + (4 - (4 + header_length) % 4) % 4;
-        std::map<std::string, std::string> chunk_crcs;
-        std::string wanted_header;
-        for (const std::string &line : lines_of(read_file(kGolden + "/lb1_replay.txt"))) {
-            const std::vector<std::string> t = tokens_of(line);
-            if (t.empty()) continue;
-            if (t[0] == "replay_header") wanted_header = portable(line.substr(std::string("replay_header ").size()));
-            if (t[0] == "replay_data") CHECK_EQ(raw.size() - data_start, std::stoull(t[1]));
-            if (t[0] == "replay_chunk") chunk_crcs[t[1]] = t[3];
-        }
-        CHECK_EQ(header, wanted_header);
-        auto parsed = spc::json_parse(header);
-        REQUIRE(parsed.has_value());
-        const spc::JsonValue *chunks = spc::json_find(*parsed, "chunks");
-        REQUIRE(chunks != nullptr);
-        for (const spc::JsonMember &chunk : chunks->object_members) {
-            const auto offset = static_cast<size_t>(spc::json_find(chunk.value, "offset")->integer_value);
-            const auto bytes = static_cast<size_t>(spc::json_find(chunk.value, "nbytes")->integer_value);
-            CHECK_EQ(crc_hex(raw.data() + data_start + offset, bytes), chunk_crcs[chunk.key]);
-        }
-    }
+    // the outputs: the world log's arrays, the telemetry file, the replay's header, size and chunks
+    CHECK_EQ(run.world_log, expected.world_log);
+    CHECK_EQ(run.telemetry_csv, read_file(kGolden + "/lb1_telemetry.csv"));
+    CHECK_EQ(run.replay, read_file(kGolden + "/lb1_replay.txt"));
 }
 
 TEST_CASE(the_policy_server_answers_the_route_over_its_socket) {

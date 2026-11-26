@@ -14,6 +14,7 @@
 #pragma once
 
 #include "comm/comm.hpp"
+#include "gpu/muon.hpp"
 #include "policy/policy.hpp"
 
 #include <array>
@@ -32,6 +33,12 @@ struct PpoSettings {
     double adam_beta2 = 0.999;
     double adam_eps = 1e-8;
     double adam_weight_decay = 0.01;
+    // extensions.optimizer: false = AdamW for every parameter (the reference); true = Muon (gpu/muon.hpp) for the
+    // hidden layers' weight matrices (policy_hidden_matrices) at the same learning rate and weight decay
+    // (adam_weight_decay), AdamW for the rest. The workspace must have been made for it (update_workspace_create).
+    bool muon = false;
+    double muon_momentum = 0.95;    // extensions.muon_momentum
+    double muon_update_rms = 0.4;   // extensions.muon_update_rms
     // Several ranks: start the all-reduce of the gradients that are complete before the last backward pass of an
     // optimizer step has ended, so that it runs while the rest of that pass computes
     // (runtime.overlap_gradient_allreduce): with two networks the actor's while the critic's passes compute, with a
@@ -62,9 +69,16 @@ struct UpdateWorkspace {
     double *grad_sum_squares = nullptr;   // device f64 [2]: squared gradient norm of the actor and of the critic
     double *partial_scratch = nullptr;    // device f64 [partial_scratch_count], scratch of the reductions
     int64_t partial_scratch_count = 0;
-    float *first_moment = nullptr;        // device f32 [param count]: AdamW state
+    // device f32 [param count]: AdamW's state. With Muon, a Muon matrix's range of first_moment is its momentum buffer
+    // and its range of second_moment stays zero.
+    float *first_moment = nullptr;
     float *second_moment = nullptr;
     int64_t optimizer_step_count = 0;     // AdamW's t
+    // Muon (made with muon true; empty otherwise): the matrices it steps (policy_hidden_matrices), their elements marked
+    // in adamw_skip (device u8 [param count]) for the AdamW kernel, and the scratch of its steps.
+    std::vector<HiddenMatrix> muon_matrices;
+    uint8_t *adamw_skip = nullptr;
+    gpu::MuonWorkspace muon;
     // The range of policy.grads whose all-reduce over the ranks has been started for the pending optimizer step
     // (comm_allreduce_sum_device_f32_start): empty (begin == end), the actor's parameters (two networks), or the
     // trunk's and the heads' (shared network).
@@ -72,9 +86,13 @@ struct UpdateWorkspace {
 };
 
 // largest_reduction_count: the largest element count a reduction over this workspace's scratch will see (the
-// minibatch size; callers that reuse the scratch for other reductions pass their own maximum).
+// minibatch size; callers that reuse the scratch for other reductions pass their own maximum). muon: also the buffers
+// of Muon (PpoSettings::muon), a few MB plus a byte per parameter.
 void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, const Policy &policy, int chunk_rows,
-                             int64_t largest_reduction_count);
+                             int64_t largest_reduction_count, bool muon = false);
+
+// "adamw" or "muon" (PpoSettings::muon): the optimizer as trainer states record it (checkpoint.hpp).
+const char *optimizer_name(bool muon);
 
 // Adds the gradient of the PPO loss of one minibatch to policy.grads and the minibatch's loss means to
 // workspace.loss_stat_sums. Enqueues everything on the stream; does not wait.
@@ -90,7 +108,8 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
                               bool completes_optimizer_step = false);
 
 // Averages the gradients over the ranks, clips them (actor and critic separately, or together), applies one AdamW
-// step with the given learning rate, refreshes the policy's working weights and zeroes policy.grads.
+// step with the given learning rate (with Muon: one Muon step to each hidden matrix, AdamW to the rest), refreshes the
+// policy's working weights and zeroes policy.grads.
 void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateWorkspace &workspace,
                         const PpoSettings &settings, double learning_rate);
 

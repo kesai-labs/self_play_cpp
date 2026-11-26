@@ -2,8 +2,12 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <print>
+#include <system_error>
 
 namespace test {
 
@@ -13,11 +17,40 @@ struct RunState {
     const char *current_test_name = "";
     int check_count = 0;
     int failure_count = 0;
+    int golden_files_written = 0;
 };
 
 RunState run_state;
 
 }  // namespace
+
+bool updating_goldens() {
+    static const bool updating = [] {
+        const char *value = std::getenv("SPC_UPDATE_GOLDENS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return updating;
+}
+
+void write_golden_file(const std::string &path, std::string_view bytes) {
+    const std::string temporary_path = path + ".writing";
+    bool written = false;
+    {
+        std::ofstream file(temporary_path, std::ios::binary | std::ios::trunc);
+        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        file.close();
+        written = file.good();
+    }
+    std::error_code error;
+    if (written) std::filesystem::rename(temporary_path, path, error);
+    if (!written || error) {
+        std::filesystem::remove(temporary_path, error);
+        record_check(false, std::source_location::current(), std::format("cannot write the golden file {}", path));
+        throw AbortTestCase{};
+    }
+    ++run_state.golden_files_written;
+    note(std::format("golden file written: {}", path));
+}
 
 std::vector<TestCase> &registry() {
     static std::vector<TestCase> test_cases;
@@ -86,5 +119,9 @@ int main(int argc, char **argv) {
     }
     std::println("{} test cases, {} failed; {} checks, {} failed", test_count, failed_test_count,
                  test::run_state.check_count, test::run_state.failure_count);
+    if (test::updating_goldens()) {
+        std::println("golden update mode (SPC_UPDATE_GOLDENS=1): {} golden files written",
+                     test::run_state.golden_files_written);
+    }
     return test::run_state.failure_count == 0 ? 0 : 1;
 }

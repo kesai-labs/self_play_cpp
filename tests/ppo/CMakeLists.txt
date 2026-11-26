@@ -1,8 +1,12 @@
 if(NOT TARGET spc_ppo)
     return()
 endif()
-spc_add_test(test_ppo_update SOURCES test_ppo_update.cpp LIBS spc_ppo spc_comm_single LABELS gpu parity)
-spc_add_test(test_ppo_kernels SOURCES test_ppo_kernels.cpp LIBS spc_ppo spc_comm_single LABELS gpu parity)
+# golden: in the golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh) test_ppo_update writes
+# policy_small's loss, minibatch gradient and optimizer steps and the shared files' gradient group norms, after
+# test_policy_parity wrote the forward outputs it starts from; test_ppo_kernels writes the advantages
+spc_add_test(test_ppo_update SOURCES test_ppo_update.cpp LIBS spc_ppo spc_comm_single LABELS gpu parity golden)
+set_tests_properties(test_ppo_update PROPERTIES DEPENDS test_policy_parity)
+spc_add_test(test_ppo_kernels SOURCES test_ppo_kernels.cpp LIBS spc_ppo spc_comm_single LABELS gpu parity golden)
 spc_add_test(test_checkpoint SOURCES test_checkpoint.cpp LIBS spc_ppo spc_comm_single LABELS cpu)
 spc_add_test(test_ppo_epoch SOURCES test_ppo_epoch.cpp LIBS spc_ppo spc_comm_single LABELS gpu)
 # Runs the real simulator on the eight evaluation maps (maps/carla).
