@@ -474,40 +474,38 @@ def run_submit_run_evals(site, arguments, failing_call=0, **settings):
 
 def test_the_evaluations_of_a_run_are_submitted_all_at_once(site):
     """In parallel (user, 2026-11-23): each waits for the training alone, none for another evaluation, and no node
-    is named, so they spread over the free nodes."""
+    is named, so they spread over the free nodes. longest6 v1 only when it is named (user, 2026-11-26)."""
     run_dir = make_run(site["inside"])
     result, calls, report_settings = run_submit_run_evals(site, [], RUN_DIR=run_dir, AFTER_JOB="77")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls == [  # no AlpaSim
+    assert calls == [  # no longest6 v1, no AlpaSim
         "--parsable --dependency=afterok:77 scripts/kesai/3_eval_nuplan_reactive.sh",
         "--parsable --dependency=afterok:77 scripts/kesai/4_eval_nuplan_nonreactive.sh",
         "--parsable --dependency=afterok:77 scripts/kesai/6_eval_longest6_v2.sh",
-        "--parsable --dependency=afterok:77 scripts/kesai/5_eval_longest6_v1.sh",
         "--parsable --dependency=afterok:77 scripts/kesai/2_eval_selfplay.sh",
     ]
     assert result.stdout.splitlines() == [
         "3_eval_nuplan_reactive.sh: job 101, starts afterok:77",
         "4_eval_nuplan_nonreactive.sh: job 102, starts afterok:77",
         "6_eval_longest6_v2.sh: job 103, starts afterok:77",
-        "5_eval_longest6_v1.sh: job 104, starts afterok:77",
-        "2_eval_selfplay.sh: job 105, starts afterok:77",
+        "2_eval_selfplay.sh: job 104, starts afterok:77",
     ]
     # every job reports its own result to wandb at its end: there is no report job
-    assert report_settings == ["1"] * 5
+    assert report_settings == ["1"] * 4
 
 
 def test_the_evaluations_of_a_finished_run_start_at_once(site):
     run_dir = make_run(site["inside"])
-    chosen = "2_eval_selfplay.sh 3_eval_nuplan_reactive.sh"
+    chosen = "2_eval_selfplay.sh 5_eval_longest6_v1.sh"  # longest6 v1 runs when it is named
     result, calls, report_settings = run_submit_run_evals(
         site, ["-w", "some-node", "-p", "low"], RUN_DIR=run_dir, EVALUATIONS=chosen, REPORT_TO_WANDB=0
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls == [  # the sbatch options reach every job; nothing is waited for
         "--parsable -w some-node -p low scripts/kesai/2_eval_selfplay.sh",
-        "--parsable -w some-node -p low scripts/kesai/3_eval_nuplan_reactive.sh",
+        "--parsable -w some-node -p low scripts/kesai/5_eval_longest6_v1.sh",
     ]
-    assert result.stdout.splitlines() == ["2_eval_selfplay.sh: job 101", "3_eval_nuplan_reactive.sh: job 102"]
+    assert result.stdout.splitlines() == ["2_eval_selfplay.sh: job 101", "5_eval_longest6_v1.sh: job 102"]
     assert report_settings == ["0", "0"]  # the report can be switched off for all of them
 
 

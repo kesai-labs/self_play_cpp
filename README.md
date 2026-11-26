@@ -119,6 +119,7 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 - How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
   the square root of N, three seeds of one recipe gave 57, 120 and 136, and one longest6 evaluation resolves about 5
   DS.
+- Since 2026-11-26 longest6 v1 runs only when asked for (section 2.4), so later rows may leave its column empty.
 
 ### 1.3 What each step showed
 
@@ -299,7 +300,7 @@ A full 8-GPU run of the fastest configuration (each one needs the user's word; `
 ```
 sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:00 --requeue --open-mode=append \
        --job-name <job name> tools/cluster_train.sbatch \
-       train.seed=<seed> train.data_dir=experiments/<name> run_name=<name> tb=true \
+       train.seed=<seed> train.data_dir=experiments/k_<number>_<seed> run_name=k_<number>_<seed> tb=true \
        runtime.measure_simulator_peak_seconds=10 \
        policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false train.tf32=true \
        extensions.shared_network=true \
@@ -310,6 +311,13 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 - Without the design and FP8 lines this is the reference design with run 0085's recipe. `wandb=true` makes the run
   upload itself; there are no wandb jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
   "invalid tag") and the run would train without its upload, so the trainer refuses such a tag at the start.
+- **Run names** (user, 2026-11-26): new model runs are numbered as the reference's runs were (`k_scaled_0085_1000`):
+  `k_<number>_<seed>`, the number in four digits, then `train.seed`. The numbers go on from the reference's last
+  run, `k_scaled_0086_1000`, so the first new run is `k_0087_1000` and the next `k_0088_1000`. Another seed of a
+  run's configuration keeps its number (`k_0087_2000`), as the reference's seeds did. The name is the run directory
+  and `run_name`, which is the run's id on wandb (`src/wandb/README.md`), so a number is never used twice: take the
+  one after the highest in section 1.1 and in the project folder's `experiments/`. The name says nothing about the
+  configuration; section 1.1 records it. The runs before keep their names.
 - A larger minibatch needs both `train.minibatch_size` and `train.max_minibatch_size`: with the first alone the
   trainer accumulates pieces of 393,216 rows.
 - The batch scripts default to `dev`. Small jobs take `-p low` while 8-GPU jobs fill the account's allowance there
@@ -319,7 +327,8 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   restart with the clone's programs.
 - All evaluations of a finished run, side by side in `dev`, each reporting its result to wandb at its end:
   `RUN_DIR=<absolute run directory> AFTER_JOB=<training job id> bash eval/scripts/kesai/submit_run_evals.sh`
-  (`eval/README.md`, "On the cluster"). One self-play evaluation by hand:
+  (`eval/README.md`, "On the cluster"): nuPlan reactive and non-reactive, longest6 v2 and self-play. longest6 v1
+  runs only when `EVALUATIONS` names it (user, 2026-11-26). One self-play evaluation by hand:
   `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
 
 ## 3. Repository map and conventions
@@ -1045,9 +1054,11 @@ the update, and the rollout is the simulator-bound half of an epoch.
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 25 min |
 | AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
 
-Each job writes into `<run directory>/eval/` and reports its headline number to the run's wandb page as
-`final_eval/...`. `eval/README.md` has the jobs' settings, the environments they use outside the project folder (conda
-environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes inside.
+`submit_run_evals.sh` submits self-play, both nuPlan evaluations and longest6 v2; longest6 v1 only when asked for
+(since 2026-11-26, section 2.4). Each job writes into `<run directory>/eval/` and reports its headline number to the
+run's wandb page as `final_eval/...`. `eval/README.md` has the jobs' settings, the environments they use outside the
+project folder (conda environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes
+inside.
 
 ### 8.2 How the ports were validated
 
@@ -1253,6 +1264,10 @@ only read.
 - **The repository is standalone** (2026-11-25): "Now that we have finished the port I think we don't need reference
   files or checks comparing to the original anymore."
 - **Reports of runs:** "Run. SPS (whole run), MFU (whole run), final return", with the row names of section 1.1.
+- **Run names** (2026-11-26): "new model runs should have the same number scheme as they used to with the following
+  pattern. k_0085_1000 k_0086_1000 k_0087_1000 ...": `k_<number>_<seed>`, numbered on from the reference's last run
+  (section 2.4).
+- **longest6 v1 is not run by default** (2026-11-26): "I want to disable evals for longest6 v1 by default".
 
 ## 12. Open at the time of writing (2026-11-25, 19:45)
 
