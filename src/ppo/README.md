@@ -122,6 +122,12 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   in two ways. Masked transitions stay out. The last step of each agent's segment has advantage 0, because the
   reference's GAE takes no value after the segment, so that step's return is its own value; CaRL bootstraps it
   with the value of the next observation.
+- `losses/value_mean` is ours (2026-11-27, for the question whether the critic lags behind the policy): the mean,
+  over the same transitions, of the critic's values from the rollout (`EpochLosses::value_mean`, the mean return
+  minus the mean advantage), so next to `losses/discounted_returns` it shows what the critic predicts against what
+  it is trained toward. For a policy whose reward per step hardly changes over an episode (agents that stand still,
+  every episode running to the time limit, where the value is bootstrapped), a correct critic's mean is about the
+  reward per step, `environment/episode_return` / `environment/episode_length`, divided by 1 - `train.gamma`.
 - Two lines per rank in the log, for the question why ranks differ: at start "rank r: 128 workers on 60 hardware
   threads; workers / threads per cache domain: ..." (the pinning plan, `describe_worker_plan`), and at the end
   "rank r: a rollout took ... s on average" (all rollouts of the process but the first). The lines of ranks other

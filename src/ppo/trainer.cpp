@@ -79,6 +79,8 @@ std::vector<LossEntry> loss_entries(const EpochLosses &losses, bool separate_gra
     entries.push_back({"explained_variance", losses.explained_variance, true});
     // not the reference's: CaRL's mean return (EpochLosses::discounted_returns)
     entries.push_back({"discounted_returns", losses.discounted_returns, true});
+    // not the reference's: the critic's mean prediction (EpochLosses::value_mean)
+    entries.push_back({"value_mean", losses.value_mean, true});
     return entries;
 }
 

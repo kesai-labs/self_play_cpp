@@ -225,14 +225,14 @@ TEST_CASE(a_run_writes_its_directory_and_is_reproducible_bit_for_bit) {
     }
     CHECK(has_event_file);
 
-    // one metrics line per epoch, with the reference's metric names and CaRL's discounted_returns
+    // one metrics line per epoch, with the reference's metric names, CaRL's discounted_returns and our value_mean
     std::string metrics = read_file(first_dir + "/metrics.jsonl");
     CHECK_EQ(line_count(metrics), 3);
     for (const char *key : {"\"SPS\"", "\"learning_rate\"", "\"losses/policy_loss\"", "\"losses/value_loss\"",
                             "\"losses/entropy\"", "\"losses/approx_kl\"", "\"losses/clipfrac\"",
                             "\"losses/explained_variance\"", "\"losses/masked_fraction\"", "\"losses/ema_max\"",
                             "\"losses/kept_fraction\"", "\"losses/actor_grad_norm\"", "\"losses/critic_grad_norm\"",
-                            "\"losses/discounted_returns\""}) {
+                            "\"losses/discounted_returns\"", "\"losses/value_mean\""}) {
         if (metrics.find(key) == std::string::npos) test::note(std::format("metrics.jsonl has no {}", key));
         CHECK(metrics.find(key) != std::string::npos);
     }

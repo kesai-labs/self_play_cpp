@@ -144,16 +144,18 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
         losses.has_grad_norm = true;
     }
     // over the valid transitions: explained variance, 1 - var(returns - values) / var(returns) with biased
-    // variances, and the mean return (discounted_returns)
+    // variances, the mean return (discounted_returns) and the mean value (returns - advantages)
     const double n = valid_sums[0];
     losses.explained_variance = std::numeric_limits<double>::quiet_NaN();
     losses.discounted_returns = std::numeric_limits<double>::quiet_NaN();
+    losses.value_mean = std::numeric_limits<double>::quiet_NaN();
     if (n > 0.0) {
         double return_mean = valid_sums[1] / n, advantage_mean = valid_sums[3] / n;
         double return_variance = valid_sums[2] / n - return_mean * return_mean;
         double residual_variance = valid_sums[4] / n - advantage_mean * advantage_mean;
         if (return_variance > 0.0) losses.explained_variance = 1.0 - residual_variance / return_variance;
         losses.discounted_returns = return_mean;
+        losses.value_mean = return_mean - advantage_mean;
     }
     result.trained_transition_count = (int64_t) settings.update_epochs * retained_count;
     gpu::device_stage(device, "other");

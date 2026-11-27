@@ -1202,7 +1202,9 @@ approval of exactly this:
   job for training. We need to tune the hyperparameters to see if muon is better. The target metric is
   environment/episode_return not eval performance ... You have until next Tuesday 12:00"): 8-GPU trainings of Muon on
   top of job 10770's configuration in `dev`, all inside one job at a time (the study runs them one after another in
-  one job), until Tuesday 2026-12-01 12:00; no evaluations;
+  one job), until Tuesday 2026-12-01 12:00; no evaluations. In the same job also one AdamW training of job 10770's
+  command with the fixed action sampler (section 7) if the fix improves Muon noticeably (user, 2026-11-27, "Yes" to
+  that question);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -1419,19 +1421,33 @@ item here when it is settled.
       epochs (32 above 1e3) in its first 2,496, from epoch 335 on, where the 0.4 run had none: the sampler bug's
       damage grows with the step size, so this run says little about 0.8 itself. Stopped (by judgment, not the stop
       rule) for a run that the bug hardly touches.
-    - `k_0091_3000`, `extensions.muon_update_rms=0.2` (from 2026-11-27 06:02, step 11470.2, the unchanged tree
-      `muon`): brackets
-      the step size from below; at 0.2 the old sampler should matter even less than at 0.4, so the result holds for
-      either sampler. (0089 and 0090 are the on-policy study's.) At 2.5 h (343 B) level with 0.4: the 30-minute
-      mean was 4.82 against 0.4's 4.79 and job 10770's 3.89 over the same samples; by mark 0.50 at 30 B (0.4:
-      1.17), 3.67 at 100 B (3.56), 4.41 at 200 B (4.26), 4.67 at 300 B (4.69). Median KL 0.009 to 0.010 (0.4:
-      0.009 to 0.011), clip fraction 0.094; no KL outlier in its first 2,557 epochs (0.4's first came at epoch 2,774).
-    - `k_0094_3000`, `extensions.muon_update_rms=0.4` with the sampler fix (queued 2026-11-27 08:38; starts when
-      `k_0091_3000` ends, about 13:00): `k_0087_3000`'s command with the programs of the tree `muon_fix`, copied by
-      hand into its `programs/` (`built_from.txt`). Its difference to `k_0087_3000` is what the sampler bug cost the
+    - `k_0091_3000`, `extensions.muon_update_rms=0.2` (2026-11-27 06:02 to 12:52, 6 h 47 min, done, the unchanged
+      tree `muon`): **final return 6.044**, below 0.4's 6.187, above job 10770's 5.686. Level with 0.4 up to about
+      700 B (by mark 0.50 at 30 B, 3.67 at 100 B, 4.41 at 200 B, 4.67 at 300 B, 5.18 at 500 B, 5.56 at 700 B; 0.4:
+      1.17, 3.56, 4.26, 4.69, 5.12, 5.58), behind it from there (6.00 at 1 T against 6.16): the larger step pays in
+      the last third, where the cosine schedule has made the steps small. Not one KL outlier in the whole run (max
+      0.014); median KL 0.004 to 0.010, as 0.4's. (0089 and 0090 are the on-policy study's.)
+    - Step size so far: 0.4 is the best of 0.2, 0.4 and 0.8. 0.8 was behind 0.4 already at 30 B, before its first
+      KL outlier (epoch 335, 45 B), but the outliers confound the rest of it; 0.6 with the fixed sampler
+      (`k_0098_3000`) tells whether the best step lies above 0.4.
+    - `k_0094_3000`, `extensions.muon_update_rms=0.4` with the sampler fix (from 2026-11-27 12:52, step 11470.3,
+      ends about 19:45): `k_0087_3000`'s command with the programs of the tree `muon_fix`, copied by hand into its
+      `programs/` (`built_from.txt`); its `config_full.yaml` differs from `k_0087_3000`'s only in the names and in
+      `muon_weight_decay: null` (the start-up line says weight decay 0.01). Its difference to `k_0087_3000` is what the sampler bug cost the
       0.4 run plus run-to-run noise (the two runs draw the same random numbers, but the fix changes about 8 actions
       in the first epoch already, and the trajectories drift apart from there). (0092 and 0093 are the on-policy
-      study's.)
+      study's.) If it ends above 6.24 (`k_0087_3000`'s 6.187 plus the 0.05 spread of the AdamW seeds' final
+      returns), the fix counts as a noticeable gain and an AdamW run with the fix joins the queue (approved, section
+      9.2), so that the final comparison has both optimizers on the fixed sampler; then 0.8 with the fix is worth a
+      run as well.
+    - Queued (2026-11-27 13:10; programs copied by hand from the tree `muon_fix`, as for every run from
+      `k_0094_3000` on): `k_0097_3000`, 0.4 with `extensions.muon_weight_decay=0.1` (Moonshot's value; with job
+      10770's learning rates and step count the sum of learning rate times decay is 8.5 against 0.85 at 0.01, so a
+      weight without gradient shrinks to 2e-4 of its size over the run instead of to 0.43), then `k_0098_3000`, 0.6,
+      then `k_0099_3000`, 0.4 with `extensions.muon_momentum=0.9` (queued so that the node has work into Saturday
+      afternoon; a line that has not started can still be moved or changed). After them: the AdamW run if the fix
+      counts, combinations of what helped, and at the end seeds 1000 and 2000 of the best configuration (job
+      10770's seeds are runs 7498 and 7630). (0095 and 0096 are the on-policy study's.)
 
 - **On-policy study** (user, 2026-11-26; approval in section 9.2; ends Tuesday 2026-12-01 12:00). Question: does
   full on-policy PPO, one optimizer step per rollout, match or beat job 10770's final return (5.686) in the same
@@ -1470,6 +1486,9 @@ item here when it is settled.
     symbolic link `CLAIM` in the run directory), at most two jobs at a time. A `STOP` file in a run directory ends
     that run after its epoch (marked `STOPPED`), `END_<job id>` ends a job, and at 2026-12-01 10:00 both end, so that
     the best run's evaluations finish by 12:00. Jobs 11698 (after job 11622) and 11699 (after job 11624).
+  - From 2026-11-27 13:25 the tree also carries `value_logging.patch` (beside `TREE_COMMIT.txt`, sha256 314cbfae...):
+    the main tree's `losses/discounted_returns` and the new `losses/value_mean` (the critic's mean prediction,
+    `src/ppo/README.md`), logging only. Every run from `k_0095_3000` on has them.
   - Stage A (job 11414, `rtx-02`, 2026-11-26 20:10 to 20:45; `experiments/scratch/onpolicy_stage_a/`): every
     training from scratch aborted after 64 epochs: the cuBLASLt plan cache held at most 256 shapes and the step's
     row count changes every epoch (fixed since: section 7.2; the tree carries `plan_cache.patch`). The three from
@@ -1507,6 +1526,38 @@ item here when it is settled.
     steps): T 16 1e-4 -0.41, 3e-4 -0.43 (flat after 10 minutes), T 4 3e-5 -0.42, 1e-4 -0.36.
   - Stage A5 (job 11606, 2026-11-27 02:30): T 4 1e-4 at 0.03; T 4 3e-4 at 0.05; T 16 1e-4 at 0.05 with the
     threshold filter (0.01).
+  - Why one step per rollout ends standing still (2026-11-27): **a local optimum of the objective the trainer
+    optimizes, not a biased gradient** (measured by `onpolicy_diag_T16_lr1e-4_ent0.02`, job 11699, 14:08 to 14:31:
+    Stage A4's training that stood still within 4 minutes, 3,000 epochs, with `losses/value_mean`; 1-minute means):
+
+    | Minute | Speed | Episode length | `environment/episode_return` | `losses/value_mean` (the critic) | Correct value of standing |
+    |---|---|---|---|---|---|
+    | 1 | 1.43 | 16 | -0.81 | -1.79 | |
+    | 2 | 0.20 | 563 | -1.02 | -1.31 | |
+    | 3 | 0.00 | 1,175 | -1.39 | -1.09 | -1.19 |
+    | 4 | 0.00 | 1,199 | -1.37 | -1.11 | -1.15 |
+    | 10 to 18 | 0.00 | 1,199 | -1.36 | -1.10 to -1.12 | -1.13 |
+
+    The correct value of standing is the reward per step (episode return / episode length, about -0.00113, mostly
+    the lane-centre term) divided by 1 - gamma, as every episode runs to the time limit, where the value is
+    bootstrapped. The critic has it right the moment the agents stop, so it is not short-sighted (the explanation of
+    a slow-learning critic, written here before the test, is refuted). And the critic rates driving with random
+    steering worse than standing (-1.79 against -1.1): by the trainer's objective the stop is an improvement, which
+    the critic's mean shows (-1.79, -1.31, -1.09). The logged return says the opposite (-0.81 to -1.37) because it
+    counts something else. A crash (collision or off-road, 1.5 each) stops the agent for good, and a scenario resets
+    once 40 % of its agents have crashed (`env.termination_mode`, `env.inactive_agent_threshold: 0.4`); the agents
+    still driving then are truncated. The logged return stops counting them; the objective adds their value, the
+    crash they would still have had. So a policy that cannot steer yet is better off standing, by the objective, and
+    PPO's way out is to learn to steer before the brakes commit: job 10770 slowed down too (speed 1.51 at 1 minute,
+    0.64 at 10, episodes of 407 steps) and got out with lane keeping and goals from 10 minutes on. Braking is one
+    choice for every state, so every row's gradient agrees on it, while steering depends on the state; with about 40
+    steps per rollout PPO learns to steer in time, one step per rollout commits to the brakes first. A stopped policy
+    stays: the 12 actions are 4 longitudinal jerks (-15, -4, 0, +4 m/s^3) times 3 lateral ones
+    (`sim/drive/constants.h`), and at T 16 the entropy ended at 1.09 = ln 3 (the longitudinal choice fixed, steering
+    uniform: it does nothing at speed 0), at T 4 with 1e-3 at 0.0. A uniform choice brakes on average (mean jerk
+    -3.75 m/s^3), so a high entropy also slows the agents (the plateau's speed of about 0.5). Consequence: a critic
+    that learns faster (a higher learning rate for its head, which the user approved on the condition that the test
+    confirm the lag) has nothing to correct and was not built.
   - Runs (full length: `train.total_timesteps=1000000000000`, about 6.7 h at 44 M SPS; checkpoints every 6,000
     epochs):
 
@@ -1514,10 +1565,10 @@ item here when it is settled.
     |---|---|---|---|
     | `k_0089_3000` | 11605 | 128 workers, T 4 (524,288 rows per GPU), filter off, lr 1e-4, `train.ent_coef=0.05` | stopped at 1.0 h (2026-11-27 03:27): return -0.37 against 2.69 for job 10770 at 1 h, flat since 20 minutes, entropy fixed at 1.91, no goals, episodes 20 to 55 steps |
     | `k_0090_3000` | 11611 | as `k_0089` with `train.ent_coef=0.03`, `train.total_timesteps=1080000000000` (6.7 h at 45 M SPS) | stopped at 2.45 h (07:12): at 1 h -0.41, at 2 h -0.33, last 30 minutes -0.33 (job 10770: 2.69, 3.85, 3.86), entropy 1.64, off-road 0.29, episodes about 72 steps, no goals; 48 M SPS |
-    | `k_0092_3000` | 11622 | as `k_0090` with the entropy coefficient falling linearly from 0.04 to 0.01 over the run (`train.ent_coef_anneal=true train.ent_coef_anneal_start_frac=0 train.ent_coef_final=0.01`) | running since 07:08; at 1 h -0.33 (coefficient 0.035); from 80 minutes on it drove fast and crashed (speed 1.4, episodes of 15 steps, -0.46 at 100 minutes), as `k_0090` did for a while at 60 to 75 minutes; at 2.5 h -0.30 (job 10770: 4.25), recovered, episodes 63 steps, goals 0.011; at 4 h -0.24 (4.90; coefficient 0.021, entropy 1.54), episodes 140 steps, goals 0.03, off-road 0.23; runs to the end, about 13:30 (47.7 M SPS: 6.3 h) |
-    | `k_0093_3000` | 11624 | 128 workers, T 32 (4,194,304 rows per GPU, about 3 M trained), filter off, lr 3e-4, `train.ent_coef=0.03`, 1.05 T samples, checkpoints every 800 epochs | running since 07:48; **took off at about 2 h**: return (15-minute means) -0.36 at 1 h, -0.28 at 2 h, -0.20 at 2.5 h, -0.02 at 3.25 h (job 10770: 2.60, 3.79, 4.08, 4.41); over that time goals 0.01 to 0.54, episodes 110 to 393 steps, off-road 0.27 to 0.16, speed 0.47 to 1.87, entropy 1.92 to 1.81; 47 M SPS, ends about 14:05 (6.25 h) |
-    | `k_0095_3000` | 11698 | as `k_0093` at lr 6e-4, 1.12 T samples (about 6.6 h at 47.5 M SPS) | queued (2026-11-27 11:20), starts when job 11622 ends |
-    | `k_0096_3000` | 11699 | as `k_0093` with the threshold filter (0.01), 1.4 T samples (6.1 to 6.7 h at 58 to 64 M SPS), checkpoints every 1,200 epochs | queued (2026-11-27 11:20), starts when job 11624 ends |
+    | `k_0092_3000` | 11622 | as `k_0090` with the entropy coefficient falling linearly from 0.04 to 0.01 over the run (`train.ent_coef_anneal=true train.ent_coef_anneal_start_frac=0 train.ent_coef_final=0.01`) | running since 07:08; at 1 h -0.33 (coefficient 0.035); from 80 minutes on it drove fast and crashed (speed 1.4, episodes of 15 steps, -0.46 at 100 minutes), as `k_0090` did for a while at 60 to 75 minutes; at 2.5 h -0.30 (job 10770: 4.25), recovered, episodes 63 steps, goals 0.011; at 4 h -0.24 (4.90; coefficient 0.021, entropy 1.54), episodes 140 steps, goals 0.03, off-road 0.23; **done 13:31 after 6.34 h (1.08 T samples, 47 M SPS): final return -0.220** (last 100 epochs and last 5.4 min; job 10770: 5.686), goals 0.05, episodes 170 steps, entropy 1.27 with the coefficient at 0.01 at the end and no stand-still once the agents drove |
+    | `k_0093_3000` | 11624 | 128 workers, T 32 (4,194,304 rows per GPU, about 3 M trained), filter off, lr 3e-4, `train.ent_coef=0.03`, 1.05 T samples, checkpoints every 800 epochs | running since 07:48; **took off at about 2 h**: return (15-minute means) -0.36 at 1 h, -0.28 at 2 h, -0.20 at 2.5 h, -0.02 at 3.25 h (job 10770: 2.60, 3.79, 4.08, 4.41); over that time goals 0.01 to 0.54, episodes 110 to 393 steps, off-road 0.27 to 0.16, speed 0.47 to 1.87, entropy 1.92 to 1.81; 0.34 at 4.8 h (5.23) with goals 1.12; **done 14:08 after 6.30 h (1.05 T samples, 46 M SPS): final return 0.439** (last 100 epochs and last 5.4 min; job 10770: 5.686), goals 1.25, entropy 1.78; the best on-policy run so far |
+    | `k_0095_3000` | 11698 | as `k_0093` at lr 6e-4, 1.12 T samples (about 6.6 h at 47.5 M SPS) | running since 13:31 (`rtx-02`, the first run with `losses/value_mean`); no stand-still at 35 minutes: -0.38 over the last 100 epochs, entropy 1.90, episodes 100 to 130 steps, level with `k_0093` at that time |
+    | `k_0096_3000` | 11699 | as `k_0093` with the threshold filter (0.01), 1.4 T samples (6.1 to 6.7 h at 58 to 64 M SPS), checkpoints every 1,200 epochs | running since 14:31 (`rtx-03`, after the diagnostic), with `losses/value_mean` |
 
     (`k_0087`, `k_0088`, `k_0091` and `k_0094` are the Muon study's.) At 0.03 larger steps were worse at T 4 (job
     11621): 3e-4 stood still at 10 minutes, recovered by 14 (the entropy term pulled it out) and ended at -0.63;

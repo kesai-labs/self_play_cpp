@@ -144,6 +144,22 @@ double valid_return_mean(Fixture &fixture) {
     return return_sum / (double) valid_count;
 }
 
+// What EpochLosses::value_mean should be: the mean of the rollout's values over its valid transitions.
+double valid_value_mean(Fixture &fixture) {
+    const int64_t transitions = (int64_t) fixture.horizon * fixture.agents;
+    std::vector<float> values = gpu::device_download(fixture.device, fixture.rollout.values, transitions);
+    std::vector<uint8_t> masks = gpu::device_download(fixture.device, fixture.rollout.masks, transitions);
+    double value_sum = 0.0;
+    int64_t valid_count = 0;
+    for (int64_t index = 0; index < transitions; ++index) {
+        if (masks[index] == 0) continue;
+        value_sum += (double) values[index];
+        valid_count += 1;
+    }
+    REQUIRE(valid_count > 0);
+    return value_sum / (double) valid_count;
+}
+
 }  // namespace
 
 TEST_CASE(unfiltered_update_trains_every_valid_transition_in_full_minibatches) {
@@ -167,8 +183,11 @@ TEST_CASE(unfiltered_update_trains_every_valid_transition_in_full_minibatches) {
     CHECK(result.losses.entropy > 2.0 && result.losses.entropy < std::log(12.0) + 1e-3);
     CHECK(result.losses.has_grad_norm && result.losses.actor_grad_norm > 0.0 && result.losses.critic_grad_norm > 0.0);
     CHECK(std::isfinite(result.losses.explained_variance));
-    // the mean return of the valid transitions; the masked ones (advantage 0, a random value) stay out of it
+    // the mean return and the mean value of the valid transitions; the masked ones (advantage 0, a random value)
+    // stay out of both
     CHECK_NEAR(result.losses.discounted_returns, valid_return_mean(fixture), 1e-12);
+    CHECK_NEAR(result.losses.value_mean, valid_value_mean(fixture), 1e-12);
+    CHECK(result.losses.value_mean != result.losses.discounted_returns);
 
     // the parameters moved and the gradient buffer is left at zero
     std::vector<float> params = gpu::device_download(fixture.device, fixture.policy.params, fixture.policy.layout.total_count);
@@ -250,8 +269,9 @@ TEST_CASE(threshold_filter_keeps_large_advantages_and_tracks_the_running_maximum
     CHECK(expected_kept > 100 && expected_kept < 1371);
     int64_t retained = expected_kept % 256 == 1 ? expected_kept - 1 : expected_kept;
     CHECK_EQ(first.trained_transition_count, 3 * retained);
-    // the mean return covers every valid transition, also those the filter leaves out
+    // the mean return and the mean value cover every valid transition, also those the filter leaves out
     CHECK_NEAR(first.losses.discounted_returns, valid_return_mean(fixture), 1e-12);
+    CHECK_NEAR(first.losses.value_mean, valid_value_mean(fixture), 1e-12);
 
     // a later epoch blends the batch maximum into the running value: beta * max + (1 - beta) * previous
     double previous = ema_max;

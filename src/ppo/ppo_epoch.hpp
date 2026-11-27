@@ -55,6 +55,10 @@ struct EpochLosses {
     // discounted_returns (carla_closed_loop/team_code_roach/dd_ppo.py:1384; ppo.cpp src/carla/ac_ppo_carla.cpp:710).
     // NaN without a valid transition.
     double discounted_returns = 0.0;
+    // Mean over the same transitions of the critic's values from the rollout, sum(returns) - sum(advantages) of
+    // spc_valid_statistics: what the critic predicts next to what it is trained toward (discounted_returns). Ours,
+    // not the reference's or CaRL's (src/ppo/README.md). NaN without a valid transition.
+    double value_mean = 0.0;
 };
 
 struct EpochResult {
