@@ -42,9 +42,18 @@
 
 #include "gpu/device.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace spc::gpu {
+
+// The cuBLASLt plans a device keeps: one per product, shape and row count. A training with a fixed minibatch needs a
+// few dozen. One whose minibatch is all kept rows of a rollout (one optimizer step per rollout, README.md section
+// 12) meets new row counts every epoch: a full cache is emptied and plans are made again when they are needed, one
+// heuristic query each. A plan made again for the same shape picks the same algorithm, so results keep their bits.
+constexpr size_t LINEAR_MAX_PLANS = 256;
+// The plans the device holds now (for tests).
+size_t linear_plan_count(const Device &device);
 
 // out[rows][out_width] = in[rows][in_width] @ weight^T + bias   (out is overwritten)
 void linear_forward_bf16(Device &device, const uint16_t *weight, const uint16_t *bias, int in_width, int out_width,

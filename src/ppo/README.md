@@ -94,8 +94,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   network, 20 with two), a byte per parameter that tells the AdamW kernel to leave their elements alone, and the
   scratch of `gpu/muon.hpp`. `ppo_optimizer_step` computes both groups' gradient norms, runs AdamW on everything
   else, then one `gpu::muon_step` per matrix, clipped by its group's norm, with `train.learning_rate` at this step,
-  `train.adam_weight_decay`, `extensions.muon_momentum` and `extensions.muon_update_rms` and PufferLib 5.0's
-  Newton-Schulz schedule. A matrix's momentum buffer is its range of the first moment; its second moment stays zero.
+  `extensions.muon_weight_decay` (null: `train.adam_weight_decay`), `extensions.muon_momentum` and
+  `extensions.muon_update_rms` and PufferLib 5.0's Newton-Schulz schedule. A matrix's momentum buffer is its range of the first moment; its second moment stays zero.
   The trainer state records the optimizer (`checkpoint.hpp`). In the stage profile the matrices' steps are the stage
   "optimizer step: muon": 1.23 ms per optimizer step on an RTX 5090 for the shared network, and the update of a
   196,608-row minibatch took 0.8 to 1.2 ms (3 %) longer than with AdamW (`spc_bench ... native muon`, 2026-11-26).

@@ -57,6 +57,15 @@ LtState &lt_state(Device &device) {
     return *device.lt_state;
 }
 
+// The descriptors are host objects that cuBLASLt reads when a product is enqueued (PyTorch destroys its own right
+// after each call), so a plan can go while products made from it still run on the GPU.
+void destroy_plan(LtPlan &plan) {
+    cublasLtMatmulDescDestroy(plan.operation);
+    cublasLtMatrixLayoutDestroy(plan.a_layout);
+    cublasLtMatrixLayoutDestroy(plan.b_layout);
+    cublasLtMatrixLayoutDestroy(plan.c_layout);
+}
+
 void *reduction_workspace(Device &device) {
     LtState &state = lt_state(device);
     if (state.reduction_workspace == nullptr) {
@@ -165,8 +174,12 @@ const LtPlan &lt_plan(Device &device, cudaDataType data_type, cudaDataType resul
                   reduction_scheme, m, n, k);
     }
     SPC_CUBLAS(cublasLtMatmulPreferenceDestroy(preference));
-    // Plans are few (one per layer shape and batch size) and live as long as the device.
-    SPC_CHECK(state.plans.size() < 256, "unexpectedly many distinct matrix shapes: {}", state.plans.size());
+    // A full cache is emptied (LINEAR_MAX_PLANS, linear.hpp). No reference into it outlives the call that asked for
+    // the plan.
+    if (state.plans.size() >= LINEAR_MAX_PLANS) {
+        for (LtPlan &old_plan : state.plans) destroy_plan(old_plan);
+        state.plans.clear();
+    }
     state.plans.push_back(plan);
     return state.plans.back();
 }
@@ -196,15 +209,14 @@ void lt_matmul(Device &device, cudaDataType data_type, cudaDataType result_type,
 
 }  // namespace
 
+size_t linear_plan_count(const Device &device) {
+    return device.lt_state == nullptr ? 0 : device.lt_state->plans.size();
+}
+
 void lt_state_destroy(Device &device) {
     LtState *state = device.lt_state;
     if (state == nullptr) return;
-    for (LtPlan &plan : state->plans) {
-        cublasLtMatmulDescDestroy(plan.operation);
-        cublasLtMatrixLayoutDestroy(plan.a_layout);
-        cublasLtMatrixLayoutDestroy(plan.b_layout);
-        cublasLtMatrixLayoutDestroy(plan.c_layout);
-    }
+    for (LtPlan &plan : state->plans) destroy_plan(plan);
     cublasLtDestroy(state->handle);
     delete state;
     device.lt_state = nullptr;

@@ -42,7 +42,12 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
     const uint32_t agent_row = (uint32_t) (step.first_agent_row + row);
     const uint64_t rollout_step = step.rollout_step;
 
-    // inverse-CDF sampling; a NaN probability counts as 1e-8, as torch.nan_to_num does in sample_logits
+    // inverse-CDF sampling as torch.multinomial does it in sample_logits: a uniform in (0, 1] and the first action
+    // whose cumulative probability reaches it, so every action is drawn with its own probability, however small. A
+    // uniform in [0, 1) with ">" took the first action of any nonzero probability (even 1e-38) whenever the draw was
+    // exactly 0, in 1 of 2^24 rows, and stored a log-probability down to -87 for it, which can make a PPO ratio
+    // enormous (README.md section 12, the Muon study). The last sum equals total, so the default below is only for a
+    // NaN target. A NaN probability counts as 1e-8, as torch.nan_to_num does in sample_logits.
     PhiloxOutput random = philox4x32((uint32_t) step.seed, (uint32_t) (step.seed >> 32), agent_row,
                                      (uint32_t) rollout_step, (uint32_t) (rollout_step >> 32),
                                      PHILOX_STREAM_ACTION_SAMPLING);
@@ -53,12 +58,12 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
         distribution.probabilities[action] = probability;
         total += probability;
     }
-    float target = philox_uniform_float(random.v[0]) * total;
+    float target = philox_uniform_float_positive(random.v[0]) * total;
     int sampled = step.action_count - 1;
     float cumulative = 0.0f;
     for (int action = 0; action < step.action_count; action++) {
         cumulative += distribution.probabilities[action];
-        if (cumulative > target) {
+        if (cumulative >= target) {
             sampled = action;
             break;
         }

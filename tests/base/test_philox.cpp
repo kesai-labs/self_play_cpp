@@ -19,9 +19,11 @@ TEST_CASE(philox4x32_10_known_answers) {
           (std::array<uint32_t, 4>{0xd16cfe09u, 0x94fdccebu, 0x5001e420u, 0x24126ea1u}));
 }
 
-TEST_CASE(philox_uniforms_stay_in_the_half_open_unit_interval) {
-    CHECK_EQ(philox_uniform_float(0u), 0.0f);
-    CHECK(philox_uniform_float(0xffffffffu) < 1.0f);
+TEST_CASE(philox_uniforms_stay_in_their_half_open_unit_intervals) {
+    // the float uniform is in (0, 1] (curand_uniform's range), the double uniform in [0, 1)
+    CHECK_EQ(philox_uniform_float_positive(0u), 1.0f / 16777216.0f);
+    CHECK_EQ(philox_uniform_float_positive(0xffu), 1.0f / 16777216.0f);  // the low 8 bits are not used
+    CHECK_EQ(philox_uniform_float_positive(0xffffffffu), 1.0f);
     CHECK_EQ(philox_uniform_double(0u, 0u), 0.0);
     CHECK(philox_uniform_double(0xffffffffu, 0xffffffffu) < 1.0);
     // mean of many draws is near one half (a coarse check that the bits are used correctly)
@@ -29,7 +31,7 @@ TEST_CASE(philox_uniforms_stay_in_the_half_open_unit_interval) {
     const int draw_count = 100000;
     for (int draw = 0; draw < draw_count; ++draw) {
         PhiloxOutput output = philox4x32(42, 7, (uint32_t) draw, 0, 0, PHILOX_STREAM_ACTION_SAMPLING);
-        sum += philox_uniform_float(output.v[0]);
+        sum += philox_uniform_float_positive(output.v[0]);
     }
     CHECK_NEAR(sum / draw_count, 0.5, 0.005);
 }

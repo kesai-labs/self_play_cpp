@@ -619,11 +619,14 @@ TEST_CASE(the_optimizer_is_chosen_by_extension_keys_with_muons_settings) {
     CHECK(config.extensions.optimizer == OptimizerKind::adamw);  // the default: AdamW, as in the reference
     CHECK_EQ(config.extensions.muon_momentum, 0.95);
     CHECK_EQ(config.extensions.muon_update_rms, 0.4);
+    CHECK(!config.extensions.muon_weight_decay.has_value());  // null: train.adam_weight_decay
+    CHECK(config_to_yaml(config, true).find("  muon_update_rms: 0.4\n  muon_weight_decay: null\n") != std::string::npos);
     CHECK(!config_apply_override(config, "train.optimizer=muon").has_value());  // not a key of the reference
     CHECK(!config_apply_override(config, "extensions.optimizer=sgd").has_value());
     REQUIRE(config_apply_override(config, "extensions.optimizer=muon").has_value());
     REQUIRE(config_apply_override(config, "extensions.muon_momentum=0.9").has_value());
     REQUIRE(config_apply_override(config, "extensions.muon_update_rms=0.2").has_value());
+    REQUIRE(config_apply_override(config, "extensions.muon_weight_decay=0.05").has_value());
     CHECK(config.extensions.optimizer == OptimizerKind::muon);
     ConfigResult valid = config_validate(config);
     if (!valid) test::note(valid.error());
@@ -635,13 +638,18 @@ TEST_CASE(the_optimizer_is_chosen_by_extension_keys_with_muons_settings) {
         bad = config;
         bad.extensions.muon_update_rms = 0.0;
         CHECK(error_mentions(config_validate(bad), "extensions.muon_update_rms"));
+        bad = config;
+        bad.extensions.muon_weight_decay = -0.01;
+        CHECK(error_mentions(config_validate(bad), "extensions.muon_weight_decay"));
     }
     const std::string full_yaml = config_to_yaml(config, true);
-    CHECK(full_yaml.find("  optimizer: muon\n  muon_momentum: 0.9\n  muon_update_rms: 0.2\n") != std::string::npos);
+    CHECK(full_yaml.find("  optimizer: muon\n  muon_momentum: 0.9\n  muon_update_rms: 0.2\n  muon_weight_decay: 0.05\n") !=
+          std::string::npos);
     CHECK(config_to_yaml(config, false).find("optimizer") == std::string::npos);
     TrainerConfig reloaded;
     REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
     CHECK(reloaded.extensions.optimizer == OptimizerKind::muon);
     CHECK_EQ(reloaded.extensions.muon_momentum, 0.9);
     CHECK_EQ(reloaded.extensions.muon_update_rms, 0.2);
+    CHECK_EQ(reloaded.extensions.muon_weight_decay.value_or(-1.0), 0.05);
 }

@@ -227,8 +227,8 @@ struct ExtensionConfig {
     //          frontier LLM trainings (Moonshot's Moonlight and Kimi K2, DeepSeek-V4). Muon's step is torch.optim.Muon's
     //          (Nesterov momentum, a Newton-Schulz iteration of bf16 products, decoupled weight decay) with PufferLib
     //          5.0's coefficient schedule (gpu/muon.hpp), at train.learning_rate and its schedule, with
-    //          train.adam_weight_decay, from the gradient clipped as for AdamW. A model trained with it is a model like
-    //          any other; its trainer states record the optimizer, and a run continues only with the same one
+    //          muon_weight_decay, from the gradient clipped as for AdamW. A model trained with it is a model like any
+    //          other; its trainer states record the optimizer, and a run continues only with the same one
     //          (ppo/checkpoint.hpp).
     OptimizerKind optimizer = OptimizerKind::adamw;
     // Muon's momentum coefficient (torch.optim.Muon's and PufferLib 5.0's default).
@@ -240,6 +240,9 @@ struct ExtensionConfig {
     // first layer and 0.39 weighted by size (job 10770's final trainer state, README.md section 4.2), so 0.4 keeps the
     // step size of the baseline.
     [[=cfg::positive]] double muon_update_rms = 0.4;
+    // Muon's decoupled weight decay: each step multiplies its matrices by 1 - learning rate * muon_weight_decay.
+    // null = train.adam_weight_decay. The AdamW parameters keep train.adam_weight_decay either way.
+    [[=cfg::nonnegative]] std::optional<double> muon_weight_decay;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the

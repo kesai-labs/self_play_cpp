@@ -111,7 +111,7 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | new defaults, seed 3000 (10770) | 0.9063 | 0.8804 | 76.41 +- 3.54 | 90.84 +- 1.22 | 136 (128,529) | 0.8241 |
 | 1,048,576-row minibatches, learning rate 0.001 (11043) | 0.9095 | 0.8781 | 69.90 +- 0.75 | 90.40 +- 3.39 | 106 (160,089) | 0.8291 |
 | CaRL hyperparameters (11061) | 0.9248 | 0.8671 | 56.65 +- 2.14 | 82.72 +- 1.17 | 7,345 (2,456) | 0.7293 |
-| 2 T samples (11078 and 11320) | pending | pending | pending | pending | pending | |
+| 2 T samples (11078 and 11320) | 0.9065 | 0.8680 | 67.75 +- 2.20 | 89.15 +- 2.52 | 90 (199,530) | 0.7952 |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -205,8 +205,12 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   400 B, 5.02 against 5.52 at 800 B, 5.41 against 5.69 at 1 T, where its learning rate was still half the start
   value), job 10770's final return at about 1.4 T, 5.92 at 1.6 T and 6.07 at 1.8 T. 12 sudden score drops (the
   definition above) against job 10770's 6, all but one in its first 0.6 T, where its learning rate stayed higher.
-  478,986 optimizer steps. The resume at epoch 7,150 (section 12) shows as one more drop: every scenario starts
-  afresh, the score fell to 0.006 and was back at 0.76 after 9 epochs.
+  478,986 optimizer steps. The resume at epoch 7,150 shows as one more drop: every scenario starts afresh, the score
+  fell to 0.006 and was back at 0.76 after 9 epochs. The evaluations do not show the higher return beyond their noise
+  (section 8.3): nuPlan reactive 0.9065 and non-reactive 0.8680 against job 10770's 0.9063 and 0.8804, longest6 v2
+  67.8 and v1 89.2 against 76.4 and 90.8 (the native FP8 runs before had 65.0 and 65.6 in v2), self-play 90
+  infractions against 136 (the three seeds of the 1 T runs: 57 to 136). Its lane-centre rate, 0.795 against 0.824, is
+  the lowest of the runs with a normal return (the others 0.810 to 0.838).
 
 ### 1.4 Training return against samples, and what a run costs
 
@@ -450,8 +454,8 @@ and the evaluations run it with bf16 or float32 products.
   first layers (they read the observations), the heads' output layers, biases and norm weights, as Moonshot
   (Moonlight, Kimi K2) and DeepSeek-V4 keep embedding, output layer and vectors on AdamW.
 - The step is `torch.optim.Muon`'s (Nesterov momentum `extensions.muon_momentum` 0.95, a bf16 Newton-Schulz iteration,
-  decoupled weight decay `train.adam_weight_decay`) at `train.learning_rate` and its schedule, from the gradient
-  clipped by its group's norm as for AdamW. It differs from torch in two places:
+  decoupled weight decay `extensions.muon_weight_decay`, by default `train.adam_weight_decay`'s 0.01) at
+  `train.learning_rate` and its schedule, from the gradient clipped by its group's norm as for AdamW. It differs from torch in two places:
   - PufferLib 5.0's coefficient schedule (one triple per step): the update ends with singular values in [0.98, 1.03]
     instead of [0.68, 1.13], at the same cost.
   - Moonshot's step-size rule with `extensions.muon_update_rms` 0.4 in place of their 0.2: a step's RMS is 0.4 times
@@ -1057,7 +1061,10 @@ the update, and the rollout is the simulator-bound half of an epoch.
 - cuBLASLt's ReLU bit mask: one bit per value, bit `row * ld + column` with `ld` a multiple of 128 bits, least
   significant bit of a byte first. Ours follows PyTorch's rule (no gradient where the output is <= 0); cuBLAS's
   `RELU_AUX_BIAS` lets the gradient through an exact zero.
-- cuBLASLt keeps at most 256 plans per device.
+- Our cuBLASLt plan cache holds at most 256 plans per device (`LINEAR_MAX_PLANS`, `src/gpu/linear.hpp`). A full cache
+  is emptied and plans are made again on demand, with the same bits (`test_dense`). Until 2026-11-26 a full cache
+  stopped the trainer: with one optimizer step per rollout the row count changes every epoch, and the trainer
+  aborted after about 64 epochs (README.md section 12, Stage A).
 - **A cuBLAS upgrade costs bit parity:** with 13.10 in place of 13.1, `test_dense`, `test_policy_parity` and
   `test_trainer`'s native-against-emulation case fail. cuBLAS documents no bitwise reproducibility across versions.
 
@@ -1092,6 +1099,13 @@ the update, and the rollout is the simulator-bound half of an epoch.
   `src/cosim/cosim_numeric.hpp`); numpy's `np.sum(list)` is `0.0 + pairwise(all)`; pandas' parser must run with
   `float_precision="round_trip"`. The evaluation's mean action must be one bf16 tensor-core instruction, as cuBLAS
   computes it.
+- **Action sampling draws from (0, 1].** `torch.multinomial` takes curand's uniform in (0, 1] and the first class
+  whose cumulative probability reaches it, so a class of probability 1e-27 is never drawn in practice. The rollout's
+  inverse-CDF sampler (`src/gpu/kernels/ppo.cu`) drew from [0, 1) and compared with `>` until 2026-11-27: a draw of
+  exactly 0 (1 row in 2^24, about 8 rows of an epoch of job 10770's size) took the first class of any nonzero
+  probability and stored its log-probability, down to -87. Found through the Muon study's KL outliers (section 12);
+  `tests/ppo/test_ppo_kernels.cpp` (`rollout_step_never_takes_an_action_of_negligible_probability`) pins both ends
+  of the draw. Every run up to then, AdamW's baselines included, trained with the old sampler.
 - A new config key changes the golden configs: `tools/regenerate_goldens.sh 'test_trainer_config|eval_python_tests'`
   rewrites `tests/golden/config/` and, through `tools/make_wandb_golden.py` (needs `toolchain/python`), the wandb
   config goldens; then run the whole suite.
@@ -1206,6 +1220,15 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 - **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
   requeued job resumes with fresh simulator states. A check job therefore gets `--no-requeue` and one training per
   job, and the epoch count is read before any conclusion. `low` jobs lived 1 to 9 minutes on a busy night.
+- **A run whose job died resumes from its last checkpoint** (jobs 11078 and 11320, 2026-11-26): submit the same
+  command from the same tree, and the job takes the run directory's `programs/` and `trainer_state.safetensors` and
+  continues at the checkpoint's epoch with fresh simulator states (the score dips for about 10 epochs). First cut
+  `metrics.jsonl` to the checkpoint's epoch (`head -n <epoch>`; keep the cut lines): the trainer appends on a resume,
+  and the wandb server already has the lines past the checkpoint, so without the cut the folder's lines would no
+  longer be the server's by position. With it the uploader sends nothing until the folder passes the server's count,
+  and the server keeps the dead job's lines for the repeated epochs. A preempted or cancelled job needs no cut: it
+  writes its state at the end of its last epoch. Pending jobs that waited for the dead one:
+  `scontrol update JobId=<id> Dependency=afterok:<new job>`.
 - **The dev PC's suite does not cover a cluster node:** 2 cache domains against 15 per NUMA node, 32 against 95 GiB of
   GPU memory, another GPU model for cuBLAS. Two tests that expected "other maps with pinned workers on more than one
   cache domain" passed on the dev PC and failed on a node (corrected in commits 818d8ea and bb41014). After a change
@@ -1225,8 +1248,8 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   account that writes at that moment:** the 2 T training failed in the same second, without a line in its log,
   because the log is on the same file system. The quota is 5.0 TiB for `/cephfs/home/bjaeger`
   (`getfattr -n ceph.quota.max_bytes <folder>`; `ceph.dir.rbytes` gives a folder's size at once; 3.7 TiB were in
-  use after the pages were deleted). Trees from before the cap (such as `experiments/scratch/trees/run_2t`, commit
-  277ff0e) still render every failed episode: give their jobs `RENDER_FILTER=` for a weak policy.
+  use after the pages were deleted). Trees from before the cap (commit 2811827) still render every failed episode:
+  give their jobs `RENDER_FILTER=` for a weak policy.
 - **A small job gets whatever CPUs are free.** Read every rank's "bound to N CPUs" and worker-plan lines before
   trusting a timing; name an idle node with `-w` when the layout matters (`sinfo -N -n rtx-01,rtx-06 -o "%N %C %t"`).
 - **A pending small job may be waiting for memory,** not GPUs: another user's CPU-only array held 896 GB of a node's 1
@@ -1254,7 +1277,7 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 
 ### 9.4 Where the finished runs are
 
-Under `experiments/` in the project folder: the eleven finished run directories of section 1.1 (and
+Under `experiments/` in the project folder: the twelve finished run directories of section 1.1 (and
 `cpp_k_scaled_0085_2000`, cancelled at epoch 995), each with `slurm_logs/`, its evaluations in `eval/` and, except run
 1, the tree it was trained from in `checkout/`. Also `reference_runs/` (`k_scaled_0085_1000`, `k_scaled_0086_1000`
 with the AlpaSim result), `port_validation_run1/` (the validation results of the nuPlan port and the CARLA agent
@@ -1341,12 +1364,27 @@ item here when it is settled.
   - Setting: job 10770's command (section 2.4: seed 3000, 1 T samples, the design and FP8 options, learning rate
     5e-4 with the cosine schedule, AdamW on everything Muon does not step) with `extensions.optimizer=muon`. Tuned
     first: Muon's step size `extensions.muon_update_rms` (0.4 first, then 0.2 or 0.8 by what 0.4 shows, then between
-    the best two); then `extensions.muon_momentum` and the weight decay at the best step size.
+    the best two); then `extensions.muon_momentum` and Muon's own weight decay `extensions.muon_weight_decay` at the
+    best step size. That key came on 2026-11-26 for this study (null = `train.adam_weight_decay`, 0.01, which the
+    AdamW parameters keep): job 10770 makes 311k optimizer steps (three passes over the full minibatches of the rows
+    the advantage filter keeps), and at its learning rates a decay of 0.01 shrinks a weight without gradient to 0.43
+    of its size over the run.
   - Procedure: one job (`muon_study`) holds one 8-GPU node of `dev` and runs the queued trainings one after another, so
     the study waits for a node once: `experiments/scratch/muon_study/study.sbatch` in the project folder (its header
     says how), the queue `queue.txt` next to it, built from the tree `experiments/scratch/trees/muon` (commit 4911894).
+    A run that sets `extensions.muon_weight_decay` takes the programs of the tree `experiments/scratch/trees/muon_wd`
+    (commit 045707b with the uncommitted change; tarball and diff in `experiments/scratch/muon_study/`), built by
+    `experiments/scratch/muon_study/build_tree.sbatch` (a CPU-only job on `rtx-01`; job 11552 built it on 2026-11-26
+    at 20:49) and copied into the run's
+    `programs/` before the study job reaches it (the job copies its own build only into a run without programs).
+    The tree `experiments/scratch/trees/muon_fix` is that one with the sampler fix (section 7; `sampler_fix.diff`
+    beside the tarballs), built the same way by job 11610 on 2026-11-27.
     A run that at 2.5 h or later has a 30-minute mean return more than 0.6 below job 10770's at the same samples and
-    below the best Muon run's is stopped (a `STOP` file in its directory), as in the on-policy study. Run numbers are
+    below the best Muon run's is stopped (a `STOP` file in its directory), as in the on-policy study. In job 11470 a
+    `STOP` file kills the run at once: that copy of the script signals `srun`, which takes SIGTERM as an abort (exit
+    code 137; the last periodic checkpoint stays, the wandb run is not finished). `scancel --signal=TERM
+    11470.<step>` ends a run there cleanly (the job then marks it `DONE`); the script now signals the ranks for
+    later jobs. Run numbers are
     claimed with a plain `mkdir` of the next free `experiments/k_<n>_3000` when a run is queued (agreed with the
     on-policy study, which does the same); wandb group `muon`.
   - Local checks before the study (20 epochs of the fastest configuration with AdamW and with Muon at both step
@@ -1354,8 +1392,46 @@ item here when it is settled.
     `experiments/scratch/muon_study/compare.py` on the dev PC (with the baselines' `metrics.jsonl` beside it). The
     baselines' seed spread by sample mark (section 1.4's measure): 1.52 to 2.02 at 100 B, 3.00 to 3.19 at 200 B,
     4.54 to 4.63 at 500 B, 5.16 to 5.22 at 700 B, 5.665 to 5.695 at 1 T.
-  - Job 11470 (`muon_study`, submitted 2026-11-26 19:05, waiting for a node).
-  - Runs: `k_0087_3000` Muon with `extensions.muon_update_rms=0.4` (queued).
+  - Job 11470 (`muon_study`, submitted 2026-11-26 19:05, running on `rtx-07` since 2026-11-26 20:34; log
+    `experiments/logs/muon_study_11470.log`).
+  - Runs (mean return over the last 20 % of the samples before a mark, section 1.4; job 10770's three seeds: -0.19
+    to -0.14 at 30 B, 1.52 to 2.02 at 100 B, 3.00 to 3.19 at 200 B, 3.56 to 3.81 at 300 B):
+    - `k_0087_3000`, `extensions.muon_update_rms=0.4` (2026-11-26 20:36 to 2026-11-27 03:27, 6 h 51 min, done):
+      **final return 6.187 against job 10770's 5.686** (mean of the last 100 epochs; 6.162 at 1 T against
+      5.665 to 5.695), above even the 2 T run's 6.012. By mark: 1.17 at 30 B, 3.56 at 100 B, 4.26 at 200 B, 4.69 at
+      300 B, 5.12 at 500 B, 5.58 at 700 B. At 2.55 h (348 B) the 30-minute mean was 4.79 against job 10770's 3.91
+      over the same samples; job 10770's mean over as many epochs first reached 4.79 at 518 B (3.63 h). Median KL
+      0.003 to 0.011 over the run (job 10770 0.002 to 0.008), clip fraction 0.10 against 0.087 at 2.5 h; entropy
+      1.31 at the end (1.27); 38 to 46 M SPS, as job 10770.
+    - KL outliers in `k_0087_3000`: 48 epochs have an `approx_kl` above 0.05 (up to 6e22, with policy losses up to
+      6e9), from 37 % of the run on, while the median stays normal; job 10770 never exceeds 0.03, the other two
+      seeds 0.058 and 0.047, the 2 T run 0.11. An epoch's KL k from one row is a ratio of about k times 393,216
+      rows times the minibatches of a pass (about 11 late in the run): 0.05 is a log-ratio of 13, 6e22 one of 68, so
+      the rollout had given that action a probability of e^-13 down to e^-68. A run draws an action of probability
+      e^-30 legitimately about once in 10 runs, but the sampler's draw of exactly 0 took the first action of any
+      nonzero probability in about 8 rows of every epoch (section 7, "Action sampling draws from (0, 1]", fixed in the
+      working tree on 2026-11-27). The second ingredient, rollout and training disagreeing that much on such an
+      action's log-probability, appeared only with Muon (the AdamW runs had the same draws of 0). The clipped
+      gradient of such a minibatch is essentially that one row's.
+    - `k_0088_3000`, `extensions.muon_update_rms=0.8` (2026-11-27 03:27 to 06:02, stopped at 2.5 h): behind 0.4 at
+      every mark (0.46 at 30 B, 3.17 at 100 B, 3.88 at 200 B, 4.21 at 300 B), still ahead of AdamW; at 335 B the
+      30-minute mean was 4.34 against 0.4's 4.75 and job 10770's 3.88. Clip fraction 0.115. It had 82 KL outlier
+      epochs (32 above 1e3) in its first 2,496, from epoch 335 on, where the 0.4 run had none: the sampler bug's
+      damage grows with the step size, so this run says little about 0.8 itself. Stopped (by judgment, not the stop
+      rule) for a run that the bug hardly touches.
+    - `k_0091_3000`, `extensions.muon_update_rms=0.2` (from 2026-11-27 06:02, step 11470.2, the unchanged tree
+      `muon`): brackets
+      the step size from below; at 0.2 the old sampler should matter even less than at 0.4, so the result holds for
+      either sampler. (0089 and 0090 are the on-policy study's.) At 2.5 h (343 B) level with 0.4: the 30-minute
+      mean was 4.82 against 0.4's 4.79 and job 10770's 3.89 over the same samples; by mark 0.50 at 30 B (0.4:
+      1.17), 3.67 at 100 B (3.56), 4.41 at 200 B (4.26), 4.67 at 300 B (4.69). Median KL 0.009 to 0.010 (0.4:
+      0.009 to 0.011), clip fraction 0.094; no KL outlier in its first 2,557 epochs (0.4's first came at epoch 2,774).
+    - `k_0094_3000`, `extensions.muon_update_rms=0.4` with the sampler fix (queued 2026-11-27 08:38; starts when
+      `k_0091_3000` ends, about 13:00): `k_0087_3000`'s command with the programs of the tree `muon_fix`, copied by
+      hand into its `programs/` (`built_from.txt`). Its difference to `k_0087_3000` is what the sampler bug cost the
+      0.4 run plus run-to-run noise (the two runs draw the same random numbers, but the fix changes about 8 actions
+      in the first epoch already, and the trajectories drift apart from there). (0092 and 0093 are the on-policy
+      study's.)
 
 - **On-policy study** (user, 2026-11-26; approval in section 9.2; ends Tuesday 2026-12-01 12:00). Question: does
   full on-policy PPO, one optimizer step per rollout, match or beat job 10770's final return (5.686) in the same
@@ -1382,38 +1458,92 @@ item here when it is settled.
     winner; (3) the filter at the best size (threshold and top-k on a rollout about three times larger); (4) learning
     rate, entropy, `vf_coef`; (5) combination, a second seed if time is left. Final return: the mean of the last 100
     epochs and the mean over the last 5.4 min (the span of the baseline's last 100 epochs).
-  - Tree `experiments/scratch/trees/onpolicy` (commit 36ec38c); wandb `self_play_cpp`, group `onpolicy`; Stage A's
+  - Tree `experiments/scratch/trees/onpolicy` (commit 36ec38c with `plan_cache.patch`; it samples actions as job 10770
+    did, without the sampler fix of 2026-11-27 in section 7: every on-policy step so far had a clip fraction of 0,
+    so the rare draw of 0 cannot have blown up a step); wandb `self_play_cpp`, group `onpolicy`; Stage A's
     trainings in `experiments/scratch/onpolicy_stage_a/`. Run names: the next free `k_<n>_3000` from 0087 on, shared
     with the Muon study (its own item): a number is claimed by a plain `mkdir experiments/k_<n>_3000` in the project
     folder right before the run is queued (it fails when the folder exists), so the two studies' numbers interleave.
-  - Stage A: job 11414 (submitted 2026-11-26 17:40, waiting for a node), 13 short trainings, script
-    `experiments/scratch/onpolicy_stage_a/stage_a.sbatch`.
-  - Runs: none yet.
+  - From 2026-11-27 11:20 the trainings run through `experiments/scratch/onpolicy_study/study.sbatch` in the project
+    folder (the Muon study's script; its header says how): an 8-GPU job holds a node and trains the lines of
+    `queue.txt` beside it one after another, each job taking the first line that no other job has claimed (the
+    symbolic link `CLAIM` in the run directory), at most two jobs at a time. A `STOP` file in a run directory ends
+    that run after its epoch (marked `STOPPED`), `END_<job id>` ends a job, and at 2026-12-01 10:00 both end, so that
+    the best run's evaluations finish by 12:00. Jobs 11698 (after job 11622) and 11699 (after job 11624).
+  - Stage A (job 11414, `rtx-02`, 2026-11-26 20:10 to 20:45; `experiments/scratch/onpolicy_stage_a/`): every
+    training from scratch aborted after 64 epochs: the cuBLASLt plan cache held at most 256 shapes and the step's
+    row count changes every epoch (fixed since: section 7.2; the tree carries `plan_cache.patch`). The three from
+    job 10770's final model stopped at once: they load its counters, already at 1 T samples. Measured over the 64
+    epochs (128 workers unless named): T 4: 94 ms per epoch (rollout 45, update 49), 294k trained rows per GPU and
+    step, 44.5 M SPS; T 8: 187 ms, 689k, 44.9 M; T 16: 374 ms, 1.45 M, 44.9 M; T 32: 753 ms, 3.0 M, 43.7 M; T 16 with
+    the threshold filter: 245 ms, 616k (kept 0.40), 65.2 M; 64 workers T 4: 54 ms, 147k, 38.3 M; 64 workers T 8:
+    104 ms, 343k, 40.1 M; 32 workers T 8: 71 ms, 171k, 29.8 M; 32 workers T 16: 138 ms (123 ms with
+    `vec.batch_size=8`), 363k, 30.5 M (33.7 M). The fixed cost per epoch is about 0. **At learning rate 5e-4 the
+    policy collapsed in every shape:** entropy from 2.48 to 0.0 to 0.3 within 63 steps, against 1.60 for job 10770
+    after 63 epochs (about 2,400 steps). With Adam every step moves each weight by about the learning rate, and
+    on-policy nothing like the PPO clip stops steps that keep pointing the same way.
+  - Stage A2, the learning-rate scan (submitted 20:53): the first 20 minutes of full-length trainings (1 T samples
+    scheduled) at 1e-4, 3e-5 and 1e-5, for 128 workers with T 4 (job 11556) and T 16 (job 11557), in
+    `experiments/scratch/onpolicy_stage_a2/`. The whole suite on the patched tree (job 11558, `rtx-06`): 91 passed,
+    `eval_python_tests` skipped. At 1e-4 both shapes learned to stand still within 1 to 2 minutes (speed 0.00,
+    episodes of the full 1,200 steps, no goals, return -1.36 against +0.13 for job 10770 at 20 min; entropy 0.0 at
+    T 4, 1.0 at T 16 with the acceleration settled). Job 10770 slowed down too (speed 1.51 at 1 min, 0.49 at 5 min)
+    but kept its entropy near 1.5, found goals at 10 minutes and drove at speed 2.4 at 20 minutes. At 3e-5 and 1e-5
+    every training stood still too, only later: T 4 after about 2 minutes at both rates, T 16 after 2 to 3 (3e-5) and
+    3 to 5 minutes (1e-5); all at a return of about -1.35. A smaller step delays the collapse, it does not prevent it.
+  - Stage A3 (submitted 22:10, `experiments/scratch/onpolicy_stage_a3/`): two explanations, 20 minutes each at 3e-5.
+    Exploration dies before a goal is ever reached: `train.ent_coef` 0.05 and 0.2 at 128 workers, T 16 (job 11586).
+    Short rollouts bias the advantages toward the immediate crash penalties: the same 2.1 M rows per step as 32 workers
+    x T 64 and 16 workers x T 128, the baseline's length (job 11587). Result: **the rollout length is not the cause**
+    (T 64 and T 128 stood still after 2 to 3 minutes); **the entropy coefficient is**: at 0.05 and 0.2 the policy kept
+    its entropy (2.0 to 2.3) and its speed (0.7 to 1.0) and the return rose steadily (0.05: -0.89 at 1 min, -0.48 at
+    20 min; 0.2: -0.64), but slowly: no goals and 25-step episodes at 20 minutes. A reading: in PPO the clip ends a
+    row's policy gradient after the first few of job 10770's ~30 steps per rollout, while the entropy term acts in
+    all of them, so the 0.01 weighs far more there than in one unclipped step.
+  - Stage A4 (submitted 2026-11-27 00:05, `experiments/scratch/onpolicy_stage_a3/`, 20 minutes each): with the
+    entropy holding, faster rates. T 16: 1e-4 and 3e-4 at 0.05, 1e-4 at 0.02 (job 11594); T 4: 3e-5 and 1e-4 at
+    0.05, 3e-5 at 0.02 (job 11595). Result at 20 minutes (job 10770: +0.13): 0.02 stood still within 4 minutes in
+    both shapes; at 0.05 no training stood still and none reached a goal yet (entropy 1.9 to 2.0, episodes of 25 to 40
+    steps): T 16 1e-4 -0.41, 3e-4 -0.43 (flat after 10 minutes), T 4 3e-5 -0.42, 1e-4 -0.36.
+  - Stage A5 (job 11606, 2026-11-27 02:30): T 4 1e-4 at 0.03; T 4 3e-4 at 0.05; T 16 1e-4 at 0.05 with the
+    threshold filter (0.01).
+  - Runs (full length: `train.total_timesteps=1000000000000`, about 6.7 h at 44 M SPS; checkpoints every 6,000
+    epochs):
 
-- **The run of the new defaults over 2 T samples** (`cpp_design2_bf16heads_shared_fp8native_sticky_2t_0085_3000`;
-  the user, 2026-11-25: "Also queue one run on dev based on the default config above but training for 2T samples"):
-  job 10770's settings and seed with `train.total_timesteps=2000000000000`, 14,902 epochs. The cosine schedule spans
-  the 2 T, so it is not job 10770 continued: its learning rate is half the start value at 1 T.
-  - Its first job (11078, `rtx-03`, from 2026-11-25 22:20) failed at epoch 7,165 on 2026-11-26 at 05:01, when the
-    home quota was full (section 9.3). Up to there it ran like job 10770: 40.7 M SPS at epoch 82, score 0.784 at
-    epoch 7,150.
-  - **Resumed as job 11320** (submitted 2026-11-26 12:43 on the user's word, the same command from the same tree;
-    on `rtx-03` from 12:47, it ended at 19:23; sections 1.1 and 1.3). It continued from `trainer_state.safetensors` of
-    epoch 7,150 with the run directory's own programs ("no build") and fresh simulator states, the first real resume
-    in the new layout. Before the submission `metrics.jsonl` was cut to its first 7,150 lines, because the trainer
-    appends on a resume and wandb's server already held 7,165 lines: so a line's position stays its epoch on both
-    sides. The follower then sent nothing until the folder passed line 7,165, so on the server lines 7,151 to 7,165
-    are the first job's (they are in
-    `experiments/logs/train_11078_metrics_lines_7151_to_7165_cut_before_the_resume.jsonl`) and in the folder the
-    resumed job's. Its first epochs score low because every scenario starts afresh (0.006 at epoch 7,151, 0.767 at
-    7,244); the policy is unaffected.
-  - Its evaluation jobs 11079 to 11083 depend on the new job (`scontrol update ... Dependency=afterok:11320`); the
-    first started at 19:24.
-    11082 is longest6 v1, submitted before v1 left the default list; the user keeps it (2026-11-26).
-  - It trains from a tree of its own, `experiments/scratch/trees/run_2t` (commit 277ff0e), which has to stay until
-    its evaluations have ended and is deleted then. When they have ended, fill in section 1.2 and give the run
-    directory `slurm_logs/` (with `train_11078.log`, `train_11320.log` and the file of the cut lines) and
-    `checkout/`.
+    | Run | Job | Settings | State |
+    |---|---|---|---|
+    | `k_0089_3000` | 11605 | 128 workers, T 4 (524,288 rows per GPU), filter off, lr 1e-4, `train.ent_coef=0.05` | stopped at 1.0 h (2026-11-27 03:27): return -0.37 against 2.69 for job 10770 at 1 h, flat since 20 minutes, entropy fixed at 1.91, no goals, episodes 20 to 55 steps |
+    | `k_0090_3000` | 11611 | as `k_0089` with `train.ent_coef=0.03`, `train.total_timesteps=1080000000000` (6.7 h at 45 M SPS) | stopped at 2.45 h (07:12): at 1 h -0.41, at 2 h -0.33, last 30 minutes -0.33 (job 10770: 2.69, 3.85, 3.86), entropy 1.64, off-road 0.29, episodes about 72 steps, no goals; 48 M SPS |
+    | `k_0092_3000` | 11622 | as `k_0090` with the entropy coefficient falling linearly from 0.04 to 0.01 over the run (`train.ent_coef_anneal=true train.ent_coef_anneal_start_frac=0 train.ent_coef_final=0.01`) | running since 07:08; at 1 h -0.33 (coefficient 0.035); from 80 minutes on it drove fast and crashed (speed 1.4, episodes of 15 steps, -0.46 at 100 minutes), as `k_0090` did for a while at 60 to 75 minutes; at 2.5 h -0.30 (job 10770: 4.25), recovered, episodes 63 steps, goals 0.011; at 4 h -0.24 (4.90; coefficient 0.021, entropy 1.54), episodes 140 steps, goals 0.03, off-road 0.23; runs to the end, about 13:30 (47.7 M SPS: 6.3 h) |
+    | `k_0093_3000` | 11624 | 128 workers, T 32 (4,194,304 rows per GPU, about 3 M trained), filter off, lr 3e-4, `train.ent_coef=0.03`, 1.05 T samples, checkpoints every 800 epochs | running since 07:48; **took off at about 2 h**: return (15-minute means) -0.36 at 1 h, -0.28 at 2 h, -0.20 at 2.5 h, -0.02 at 3.25 h (job 10770: 2.60, 3.79, 4.08, 4.41); over that time goals 0.01 to 0.54, episodes 110 to 393 steps, off-road 0.27 to 0.16, speed 0.47 to 1.87, entropy 1.92 to 1.81; 47 M SPS, ends about 14:05 (6.25 h) |
+    | `k_0095_3000` | 11698 | as `k_0093` at lr 6e-4, 1.12 T samples (about 6.6 h at 47.5 M SPS) | queued (2026-11-27 11:20), starts when job 11622 ends |
+    | `k_0096_3000` | 11699 | as `k_0093` with the threshold filter (0.01), 1.4 T samples (6.1 to 6.7 h at 58 to 64 M SPS), checkpoints every 1,200 epochs | queued (2026-11-27 11:20), starts when job 11624 ends |
+
+    (`k_0087`, `k_0088`, `k_0091` and `k_0094` are the Muon study's.) At 0.03 larger steps were worse at T 4 (job
+    11621): 3e-4 stood still at 10 minutes, recovered by 14 (the entropy term pulled it out) and ended at -0.63;
+    1e-3 stood still within 4 minutes and stayed. T 32 at 3e-4: -0.39 at 20 minutes with episodes still growing (80
+    steps) and the off-road rate falling (0.29), the most promising trend of the scans with 32 workers x T 64.
+
+    Stage A5 (job 11606) at 20 minutes: T 4 1e-4 at 0.03 -0.38, entropy 1.70, slowing down (speed 0.5) with
+    episodes growing to 73 to 85 steps and the first goals (0.009), the path job 10770 took in its first 5 minutes;
+    T 4 3e-4 at 0.05 -0.42; T 16 1e-4 at 0.05 with the threshold filter -0.37 (kept fraction 0.75 falling to 0.44;
+    without the filter -0.41). Stage A6 (job 11607) at 20 minutes: T 4 1e-4 at 0.04 -0.35; T 16 1e-4 at 0.03
+    -0.37 (entropy 1.91). Every setting so far either stands still (0.02 and below) or sits on a plateau near -0.35
+    (0.03 to 0.05) at any rate from 3e-5 to 3e-4, T 4 to 16, with or without the filter: the agents do not learn to
+    stay on the road (off-road rate about 0.33 against 0.17 for job 10770 at 10 minutes, episodes of 25 to 70 steps)
+    and never reach goals. `k_0090` showed the same plateau for its first 45 minutes. Stage A7 (job 11620, after
+    job 11607): at 0.03, T 32 with 128 workers, T 64 with 32 workers, and T 16 with `train.vf_coef=2.0`; at 20
+    minutes -0.43, -0.39 (episodes still growing, 78 steps) and -0.41 (episodes shrinking): the same plateau. Stage A8
+    (job 11621, after job 11620): larger steps at 0.03: T 4 at 3e-4 and 1e-3, T 32 at 3e-4. For comparison, job 10770
+    clipped 18 % of the rows in its first epochs and 9 to 12 % later, with a KL of about 0.01 per epoch: its PPO steps
+    changed the policy little per rollout, and at an entropy like the plateau's (1.6) its agents learned to keep the
+    lane within 5 to 10 minutes. The difference looks like learning per wall-clock time: PPO uses each sample three
+    times at 5e-4, one step per rollout uses it once at a rate kept small by the collapse. In numbers: job 10770
+    makes about 42 optimizer steps per rollout of 16.8 M rows per GPU (311k steps over 7,450 rollouts of 3.05 s),
+    13.7 per second at 5e-4; `k_0093` makes 1.3 per second at 3e-4 and `k_0092` 10.6 at 1e-4 (both rates before
+    the cosine schedule). The full runs end after about 6.3 h, not 6.7: they run at 47 to 48 M SPS, not Stage A's 44
+    to 45 M.
+
 - **`train.adv_filter_fixed_minibatch_count` is not checked against the rollout.** The rollout must hold that many
   minibatches of valid transitions (14 to 36 % of a rollout are masked), and the validation compares the minibatches
   with the whole rollout, not with its valid part: a horizon too short for the count passes and trains fewer

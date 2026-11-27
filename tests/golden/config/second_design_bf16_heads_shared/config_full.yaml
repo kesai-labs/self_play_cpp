@@ -206,6 +206,7 @@ extensions:
   optimizer: adamw
   muon_momentum: 0.95
   muon_update_rms: 0.4
+  muon_weight_decay: null
 runtime:
   update_chunk_rows: auto
   pin_workers: auto

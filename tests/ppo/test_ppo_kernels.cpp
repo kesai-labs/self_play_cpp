@@ -11,6 +11,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <utility>
 
 namespace {
 
@@ -320,6 +321,35 @@ TEST_CASE(rollout_step_handles_peaked_distributions) {
     std::vector<float> logprobs = gpu::device_download(device, problem.logprobs, 4096);
     CHECK(std::all_of(actions.begin(), actions.end(), [](int32_t action) { return action == 7; }));
     CHECK(std::all_of(logprobs.begin(), logprobs.end(), [](float logprob) { return logprob == 0.0f; }));
+    gpu::device_close(device);
+}
+
+// The extreme draws: the agent rows whose uniform is the smallest and the largest value (found on the host) take
+// neither the first nor the last action when those have a probability of about 1e-27 (nonzero in float32) and the
+// others share the rest, as torch.multinomial never would. A uniform in [0, 1) with ">" took the first action on the
+// smallest draw; ">" with a draw of 1 would fall through to the last.
+TEST_CASE(rollout_step_never_takes_an_action_of_negligible_probability) {
+    std::vector<float> row_logits(12, 0.0f);
+    row_logits.front() = -60.0f;
+    row_logits.back() = -60.0f;
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    StepProblem problem = make_step(device, 1, row_logits, 33);
+    const uint64_t seed = problem.step.seed, rollout_step = problem.step.rollout_step;
+    int32_t smallest_row = -1, largest_row = -1;
+    for (uint32_t row = 0; row < (1u << 28) && (smallest_row < 0 || largest_row < 0); ++row) {
+        const PhiloxOutput random = philox4x32((uint32_t) seed, (uint32_t) (seed >> 32), row, (uint32_t) rollout_step,
+                                               (uint32_t) (rollout_step >> 32), PHILOX_STREAM_ACTION_SAMPLING);
+        if (random.v[0] >> 8 == 0u && smallest_row < 0) smallest_row = (int32_t) row;
+        if (random.v[0] >> 8 == 0xffffffu && largest_row < 0) largest_row = (int32_t) row;
+    }
+    REQUIRE(smallest_row >= 0 && largest_row >= 0);
+    for (auto [agent_row, expected] : {std::pair{smallest_row, 1}, std::pair{largest_row, 10}}) {
+        problem.step.first_agent_row = agent_row;
+        SPC_CUDA(spc_rollout_step(device.stream, &problem.step));
+        CHECK_EQ(gpu::device_download(device, problem.actions, 1)[0], expected);
+        CHECK(gpu::device_download(device, problem.logprobs, 1)[0] > -3.0f);  // log(1/10)
+    }
     gpu::device_close(device);
 }
 

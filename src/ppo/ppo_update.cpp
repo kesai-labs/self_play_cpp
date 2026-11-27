@@ -238,7 +238,7 @@ void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateW
                 .max_grad_norm = settings.max_grad_norm,
                 .momentum = settings.muon_momentum,
                 .learning_rate = learning_rate,
-                .weight_decay = settings.adam_weight_decay,
+                .weight_decay = settings.muon_weight_decay,
                 .update_rms = settings.muon_update_rms,
                 .schedule = gpu::NEWTON_SCHULZ_PUFFERLIB,
             };

@@ -768,6 +768,43 @@ TEST_CASE(the_forward_products_of_a_bf16_head_are_the_rounded_float64_products) 
     }
 }
 
+// One optimizer step per rollout puts all kept rows of a rollout into one minibatch, so the update's products meet a
+// new row count every epoch and fill the plan cache (gpu/linear.hpp, LINEAR_MAX_PLANS). Until 2026-11-26 a full
+// cache stopped the trainer after about 64 epochs; now it is emptied, and a plan made again gives the first one's bits.
+TEST_CASE(a_full_plan_cache_is_emptied_and_a_plan_made_again_gives_the_same_bits) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    const int in_width = 256, out_width = 64;
+    const int max_rows = (int) gpu::LINEAR_MAX_PLANS + 64;
+    const std::vector<uint16_t> input = random_bf16((size_t) max_rows * in_width, 1.0f, 301);
+    const std::vector<uint16_t> weight = random_bf16((size_t) out_width * in_width, 0.05f, 302);
+    const std::vector<uint16_t> bias = random_bf16(out_width, 0.2f, 303);
+    uint16_t *device_input = gpu::device_alloc<uint16_t>(device, input.size(), "plan_cache.input");
+    uint16_t *device_weight = gpu::device_alloc<uint16_t>(device, weight.size(), "plan_cache.weight");
+    uint16_t *device_bias = gpu::device_alloc<uint16_t>(device, bias.size(), "plan_cache.bias");
+    uint16_t *device_out = gpu::device_alloc<uint16_t>(device, (size_t) max_rows * out_width, "plan_cache.out");
+    gpu::device_upload(device, device_input, input);
+    gpu::device_upload(device, device_weight, weight);
+    gpu::device_upload(device, device_bias, bias);
+    auto product = [&](int rows) {
+        gpu::linear_forward_bf16(device, device_weight, device_bias, in_width, out_width, device_input, device_out, rows);
+        return gpu::device_download(device, device_out, (size_t) rows * out_width);
+    };
+    const std::vector<uint16_t> first_before = product(7);
+    const std::vector<uint16_t> last_before = product(max_rows);
+    // every row count from 1 to max_rows: more shapes than the cache holds
+    size_t largest_count = 0;
+    for (int rows = 1; rows <= max_rows; ++rows) {
+        gpu::linear_forward_bf16(device, device_weight, device_bias, in_width, out_width, device_input, device_out, rows);
+        largest_count = std::max(largest_count, gpu::linear_plan_count(device));
+    }
+    CHECK_EQ(largest_count, gpu::LINEAR_MAX_PLANS);
+    CHECK(gpu::linear_plan_count(device) < (size_t) max_rows);  // emptied on the way
+    // the plan of 7 rows went when the cache was emptied, the last one was made again after that
+    CHECK(product(7) == first_before);
+    CHECK(product(max_rows) == last_before);
+}
+
 TEST_CASE(the_relu_epilogue_gives_the_bits_of_the_product_followed_by_a_relu) {
     DeviceFixture fixture;
     for (LayerShape shape : RELU_LAYER_SHAPES) check_relu_epilogue(fixture.device, shape);

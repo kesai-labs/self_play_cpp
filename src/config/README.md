@@ -13,8 +13,9 @@ into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when th
 what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
 `extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, and the optimizer:
-`extensions.optimizer` `adamw` or `muon` with `extensions.muon_momentum` and `extensions.muon_update_rms`, valid with
-every design; root `README.md` section 4.2).
+`extensions.optimizer` `adamw` or `muon` with `extensions.muon_momentum`, `extensions.muon_update_rms` and
+`extensions.muon_weight_decay` (null: `train.adam_weight_decay`), valid with every design; root `README.md` section
+4.2).
 Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
 `config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
 

@@ -727,9 +727,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             int64_t muon_count = 0;
             for (const HiddenMatrix &matrix : trainer.update.muon_matrices) muon_count += (int64_t) matrix.rows * matrix.cols;
             std::println("optimizer: Muon on the {} hidden weight matrices ({} parameters; momentum {}, a step RMS of {} "
-                         "times the learning rate, PufferLib 5.0's Newton-Schulz schedule), AdamW on the other {}",
+                         "times the learning rate, weight decay {}, PufferLib 5.0's Newton-Schulz schedule), AdamW on "
+                         "the other {}",
                          trainer.update.muon_matrices.size(), muon_count, config.extensions.muon_momentum,
-                         config.extensions.muon_update_rms, trainer.policy.layout.total_count - muon_count);
+                         config.extensions.muon_update_rms,
+                         config.extensions.muon_weight_decay.value_or(config.train.adam_weight_decay),
+                         trainer.policy.layout.total_count - muon_count);
         }
         if (trainer.policy.fp8.emulation != Fp8Emulation::disabled) {
             std::println("FP8 emulation: the backbone's weights and activations are rounded to e4m3, its gradients {}",
@@ -861,6 +864,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         .muon = config.extensions.optimizer == OptimizerKind::muon,
         .muon_momentum = config.extensions.muon_momentum,
         .muon_update_rms = config.extensions.muon_update_rms,
+        .muon_weight_decay = config.extensions.muon_weight_decay.value_or(train.adam_weight_decay),
         .overlap_gradient_allreduce = config.runtime.overlap_gradient_allreduce,
     };
     auto learning_rate_at = [&](int64_t epoch) {

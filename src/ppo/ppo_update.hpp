@@ -34,11 +34,12 @@ struct PpoSettings {
     double adam_eps = 1e-8;
     double adam_weight_decay = 0.01;
     // extensions.optimizer: false = AdamW for every parameter (the reference); true = Muon (gpu/muon.hpp) for the
-    // hidden layers' weight matrices (policy_hidden_matrices) at the same learning rate and weight decay
-    // (adam_weight_decay), AdamW for the rest. The workspace must have been made for it (update_workspace_create).
+    // hidden layers' weight matrices (policy_hidden_matrices) at the same learning rate and its own weight decay
+    // (muon_weight_decay), AdamW for the rest. The workspace must have been made for it (update_workspace_create).
     bool muon = false;
-    double muon_momentum = 0.95;    // extensions.muon_momentum
-    double muon_update_rms = 0.4;   // extensions.muon_update_rms
+    double muon_momentum = 0.95;      // extensions.muon_momentum
+    double muon_update_rms = 0.4;     // extensions.muon_update_rms
+    double muon_weight_decay = 0.01;  // extensions.muon_weight_decay (train.adam_weight_decay when that is null)
     // Several ranks: start the all-reduce of the gradients that are complete before the last backward pass of an
     // optimizer step has ended, so that it runs while the rest of that pass computes
     // (runtime.overlap_gradient_allreduce): with two networks the actor's while the critic's passes compute, with a

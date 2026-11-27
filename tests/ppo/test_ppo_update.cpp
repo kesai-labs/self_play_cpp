@@ -523,8 +523,9 @@ void check_shared_gradient_groups(const char *golden_path) {
 // ---- Muon (extensions.optimizer: muon)
 
 // One optimizer step with Muon from PyTorch's gradients: every tensor outside the hidden matrices gets the bits of the
-// step without Muon (AdamW), every hidden matrix the bits of gpu::muon_step run on it alone with its group's gradient
-// norm and the trainer's settings, its first moment is Muon's momentum buffer and its second moment stays zero.
+// step without Muon (AdamW, with its own weight decay), every hidden matrix the bits of gpu::muon_step run on it alone
+// with its group's gradient norm and the trainer's settings (Muon's weight decay ten times AdamW's), its first moment
+// is Muon's momentum buffer and its second moment stays zero.
 void check_muon_optimizer_step(const char *golden_path) {
     Fixture fixture;
     open_fixture(fixture, golden_path);
@@ -546,6 +547,8 @@ void check_muon_optimizer_step(const char *golden_path) {
     policy_upload_params(device, fixture.policy, initial);
     PpoSettings settings = fixture.settings;
     settings.muon = true;
+    settings.muon_weight_decay = 10.0 * settings.adam_weight_decay;
+    REQUIRE(settings.muon_weight_decay > 0.0);
     UpdateWorkspace muon;
     update_workspace_create(device, muon, fixture.policy, fixture.row_count, fixture.row_count, true);
     REQUIRE(muon.muon_matrices.size() == expected_matrix_count);
@@ -609,7 +612,7 @@ void check_muon_optimizer_step(const char *golden_path) {
                            .max_grad_norm = settings.max_grad_norm,
                            .momentum = settings.muon_momentum,
                            .learning_rate = fixture.base_learning_rate,
-                           .weight_decay = settings.adam_weight_decay,
+                           .weight_decay = settings.muon_weight_decay,
                            .update_rms = settings.muon_update_rms,
                            .schedule = gpu::NEWTON_SCHULZ_PUFFERLIB,
                        });

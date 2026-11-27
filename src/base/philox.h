@@ -54,8 +54,11 @@ SPC_PHILOX_FUNCTION PhiloxOutput philox4x32(uint32_t key0, uint32_t key1, uint32
     return output;
 }
 
-// Uniform float in [0, 1) with 24 random bits.
-SPC_PHILOX_FUNCTION float philox_uniform_float(uint32_t bits) { return (float) (bits >> 8) * (1.0f / 16777216.0f); }
+// Uniform float in (0, 1] with 24 random bits: (bits >> 8) + 1 in steps of 2^-24, the range of curand_uniform (which
+// torch.multinomial draws from). Never 0, so inverse-CDF sampling cannot take a class of negligible probability.
+SPC_PHILOX_FUNCTION float philox_uniform_float_positive(uint32_t bits) {
+    return (float) ((bits >> 8) + 1u) * (1.0f / 16777216.0f);
+}
 
 // Uniform double in [0, 1) with 53 random bits from two outputs.
 SPC_PHILOX_FUNCTION double philox_uniform_double(uint32_t high_bits, uint32_t low_bits) {
