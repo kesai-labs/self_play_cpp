@@ -1,0 +1,26 @@
+diff --git a/src/py123d/parser/opendrive/utils/collection.py b/src/py123d/parser/opendrive/utils/collection.py
+index 859bf02..6149dca 100644
+--- a/src/py123d/parser/opendrive/utils/collection.py
++++ b/src/py123d/parser/opendrive/utils/collection.py
+@@ -1022,6 +1022,8 @@ def _collect_crosswalks(opendrive: XODR) -> Dict[int, OpenDriveObjectHelper]:
+         )
+         for object in road.objects:
+             if object.type in ["crosswalk"]:
++                if 0 < len(object.outline) <= 3:
++                    continue
+                 object_helper = get_object_helper(object, reference_line)
+                 object_helper_dict[object_helper.object_id] = object_helper
+ 
+diff --git a/src/py123d/parser/opendrive/xodr_parser/reference.py b/src/py123d/parser/opendrive/xodr_parser/reference.py
+index 4b0ef55..2f37795 100644
+--- a/src/py123d/parser/opendrive/xodr_parser/reference.py
++++ b/src/py123d/parser/opendrive/xodr_parser/reference.py
+@@ -15,7 +15,7 @@ from py123d.parser.opendrive.xodr_parser.geometry import XODRArc, XODRGeometry,
+ from py123d.parser.opendrive.xodr_parser.lane import XODRLaneOffset, XODRWidth
+ from py123d.parser.opendrive.xodr_parser.polynomial import XODRPolynomial
+ 
+-TOLERANCE: Final[float] = 1e-3
++TOLERANCE: Final[float] = 2e-2
+ 
+ 
+ @dataclass

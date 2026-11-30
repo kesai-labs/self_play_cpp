@@ -1,0 +1,30 @@
+diff --git a/src/bin_factory/transforms/carla_light_stop_lines.py b/src/bin_factory/transforms/carla_light_stop_lines.py
+index 4a8c69d..d09687c 100644
+--- a/src/bin_factory/transforms/carla_light_stop_lines.py
++++ b/src/bin_factory/transforms/carla_light_stop_lines.py
+@@ -8,6 +8,7 @@ data (data/carla_light_stop_points.json, written by tools/dump_carla_light_stop_
+ from __future__ import annotations
+ 
+ import json
++import logging
+ import math
+ from functools import cache
+ from importlib import resources
+@@ -18,6 +19,7 @@ from bin_factory import puffer_types, schema
+ 
+ 
+ SCORED_POINTS_FILE = "data/carla_light_stop_points.json"
++log = logging.getLogger(__name__)
+ ENTRY_SETBACK_M = 0.25  # a line ends up at least this far before the junction lanes it controls
+ MATCH_HEADING_MAX_RAD = math.radians(45.0)
+ MATCH_LATERAL_MARGIN_M = 0.5  # beyond the line's half length
+@@ -83,7 +85,8 @@ def _move_onto_scored_line(
+         & (np.abs(along) <= MATCH_ALONG_MAX_M)
+     )
+     if not len(candidates):
+-        raise ValueError(f"traffic light {control['id']}: no CARLA scored stop point at its stop line")
++        log.warning("traffic light %s: no CARLA scored stop point at its stop line, keeping the OpenDRIVE line", control["id"])
++        return
+     nearest_light = points[candidates[np.argmin(np.abs(along[candidates]))], POINT_LIGHT]
+     light_points = candidates[points[candidates, POINT_LIGHT] == nearest_light]
+     most_upstream = light_points[np.argmin(along[light_points])]

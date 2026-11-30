@@ -53,7 +53,6 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
 
 ## Git
 - Development happens on `main`.
-- Never commit. The user makes all commits.
 - Never push, create or switch branches, stash, reset, or otherwise change git state.
 - Read-only git commands (`status`, `diff`, `log`, `show`) are fine.
 - Leave your changes in the working tree and tell the user what changed.
