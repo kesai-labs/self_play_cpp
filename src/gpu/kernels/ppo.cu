@@ -46,7 +46,7 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
     // whose cumulative probability reaches it, so every action is drawn with its own probability, however small. A
     // uniform in [0, 1) with ">" took the first action of any nonzero probability (even 1e-38) whenever the draw was
     // exactly 0, in 1 of 2^24 rows, and stored a log-probability down to -87 for it, which can make a PPO ratio
-    // enormous (README.md section 12, the Muon study). The last sum equals total, so the default below is only for a
+    // enormous (README.md section 1.6, the Muon study). The last sum equals total, so the default below is only for a
     // NaN target. A NaN probability counts as 1e-8, as torch.nan_to_num does in sample_logits.
     PhiloxOutput random = philox4x32((uint32_t) step.seed, (uint32_t) (step.seed >> 32), agent_row,
                                      (uint32_t) rollout_step, (uint32_t) (rollout_step >> 32),

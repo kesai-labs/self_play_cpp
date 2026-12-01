@@ -76,8 +76,8 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 ## CaRL reward mode
 
 `env.reward_mode: carl` (ours, 2026-11-27; the user's design after CaRL, arXiv 2504.17838, for the on-policy study of
-README.md section 12). The default, `gigaflow`, is the reference's reward: `compute_rewards_gigaflow` is the old body
-of `compute_rewards`, moved, and that mode writes the same bits as before.
+README.md section 1.5; its runs: section 1.3). The default, `gigaflow`, is the reference's reward:
+`compute_rewards_gigaflow` is the old body of `compute_rewards`, moved, and that mode writes the same bits as before.
 - **Reward.** Only a reached goal pays: `reward_goal` times the factor of the ride to it (from the last goal or the
   episode's start), the product over the soft penalties of 1 - strength x share. It never falls below the product of
   (1 - strength). The last waypoint of a set pays nothing when reached faster than the goal speed (GigaFlow's rule).
@@ -92,7 +92,7 @@ of `compute_rewards`, moved, and that mode writes the same bits as before.
   - Hard infractions end the agent's episode (the infraction behaviours) and subtract `carl_terminal_penalty` at a
     collision or a red-light violation (CaRL's choice). Default 0, the user's decision: early in training a random
     driver earns about 0.002 per episode before it crashes, so a larger penalty makes standing still the better
-    choice again (README.md section 12).
+    choice again (README.md section 1.5, "Standing still").
   - `carl_gigaflow_penalties` (default false; user, 2026-11-29: "draw from the same uniform distribution as
     gigaflow"): also GigaFlow's own penalties, as `compute_rewards_gigaflow` charges them, at all four hard
     infractions: collision the collision coefficient + 0.1 per m/s of speed, off-road the off-road coefficient, red
