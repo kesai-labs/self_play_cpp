@@ -220,8 +220,26 @@ int main(int argc, char **argv) {
     std::iota(all_rows.begin(), all_rows.end(), 0);
     std::shuffle(all_rows.begin(), all_rows.end(), rng);
     std::copy_n(all_rows.begin(), minibatch_rows, row_index.begin());
+    const std::vector<uint16_t> host_observations = synthetic_observations(shape, transition_count, 3);
+    PolicySlotStats update_slot_stats, inference_slot_stats;
+    policy_accumulate_slot_stats(shape, host_observations.data(), row_index.data(), minibatch_rows, update_slot_stats);
+    policy_accumulate_slot_stats(shape, host_observations.data(), nullptr, inference_rows, inference_slot_stats);
+    const PolicyFlops update_flops_spec = policy_matmul_flops_per_transition(shape, fp8, &update_slot_stats);
+    const PolicyFlops inference_flops_spec = policy_matmul_flops_per_transition(shape, fp8, &inference_slot_stats);
+    double valid_sum = 0.0, cap_sum = 0.0;
+    for (size_t e = 0; e < shape.encoders.size(); ++e) {
+        if (shape.encoders[e].obs.count_column < 0) continue;
+        valid_sum += update_slot_stats.valid_slot_sum[e];
+        cap_sum += (double) update_slot_stats.row_count * (double) shape.encoders[e].obs.slot_count;
+    }
+    if (cap_sum > 0.0) {
+        std::println("true model FLOPs (observed {:.1f} % valid slots, 1-winner max-pool bwd): {:.2f} M fwd, {:.2f} M "
+                     "fwd+bwd per transition",
+                     100.0 * valid_sum / cap_sum, inference_flops_spec.forward / 1e6,
+                     update_flops_spec.forward_and_backward / 1e6);
+    }
     RolloutView rollout{
-        .observations = upload(device, synthetic_observations(shape, transition_count, 3), "observations"),
+        .observations = upload(device, host_observations, "observations"),
         .actions = upload(device, actions, "actions"),
         .logprobs = upload(device, logprobs, "logprobs"),
         .values = upload(device, values, "values"),
@@ -249,10 +267,11 @@ int main(int argc, char **argv) {
     gpu::device_synchronize(device);
 
     // ---- update
-    const double update_flops = (double) minibatch_rows * flops.forward_and_backward;
+    const double update_flops = (double) minibatch_rows * update_flops_spec.forward_and_backward;
     const double update_model_flops =
         (double) minibatch_rows *
-        peak_weighted(flops.forward_and_backward, flops.forward_and_backward_fp8, flops.forward_and_backward_fp4);
+        peak_weighted(update_flops_spec.forward_and_backward, update_flops_spec.forward_and_backward_fp8,
+                      update_flops_spec.forward_and_backward_fp4);
     double start = now_seconds();
     for (int repeat = 0; repeat < repeats; ++repeat) run_update();
     gpu::device_synchronize(device);
@@ -268,9 +287,10 @@ int main(int argc, char **argv) {
     print_profile(update_profile, repeats, update_flops, update_model_flops, peak);
 
     // ---- inference, with the trainer's default head (first layer on the tensor cores) and with the float32 head
-    const double inference_flops = (double) inference_rows * flops.forward;
+    const double inference_flops = (double) inference_rows * inference_flops_spec.forward;
     const double inference_model_flops =
-        (double) inference_rows * peak_weighted(flops.forward, flops.forward_fp8, flops.forward_fp4);
+        (double) inference_rows *
+        peak_weighted(inference_flops_spec.forward, inference_flops_spec.forward_fp8, inference_flops_spec.forward_fp4);
     const int inference_repeats = repeats * 20;
     std::println("");
     for (bool head_on_tensor_cores : {true, false}) {

@@ -205,7 +205,7 @@ void comm_allreduce_sum_device_f32(Comm &comm, gpu::Device &device, float *value
     comm_allreduce_join(comm, device);
 }
 
-void comm_allreduce_sum_device_f64(Comm &comm, gpu::Device &device, double *values, int64_t count) {
+void comm_allreduce_sum_device_f64_start(Comm &comm, gpu::Device &device, double *values, int64_t count) {
     if (comm.world_size == 1) return;
     CommBackend &backend = *comm.backend;
     if (backend.reduce_on_host) {
@@ -213,6 +213,10 @@ void comm_allreduce_sum_device_f64(Comm &comm, gpu::Device &device, double *valu
         return;
     }
     nccl_start(comm, device, values, count, ncclFloat64, "ncclAllReduce (float64)");
+}
+
+void comm_allreduce_sum_device_f64(Comm &comm, gpu::Device &device, double *values, int64_t count) {
+    comm_allreduce_sum_device_f64_start(comm, device, values, count);
     comm_allreduce_join(comm, device);
 }
 

@@ -42,9 +42,15 @@ void device_open(Device &device, int device_index, DeviceOptions options) {
     }
 }
 
+void device_own_graph(Device &device, cudaGraphExec_t graph) {
+    if (graph != nullptr) device.owned_graphs.push_back(graph);
+}
+
 void device_close(Device &device) {
     if (device.stream == nullptr) return;
     device_synchronize(device);
+    for (cudaGraphExec_t graph : device.owned_graphs) SPC_CUDA(cudaGraphExecDestroy(graph));
+    device.owned_graphs.clear();
     lt_state_destroy(device);
     for (DeviceAllocation &allocation : device.allocations) SPC_CUDA(cudaFree(allocation.pointer));
     device.allocations.clear();

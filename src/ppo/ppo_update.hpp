@@ -78,10 +78,17 @@ struct UpdateWorkspace {
     float *second_moment = nullptr;
     int64_t optimizer_step_count = 0;     // AdamW's t
     // Muon (made with muon true; empty otherwise): the matrices it steps (policy_hidden_matrices), their elements marked
-    // in adamw_skip (device u8 [param count]) for the AdamW kernel, and the scratch of its steps.
+    // in adamw_skip (device u8 [param count]) for the AdamW kernel, compact non-Muon parameter index lists per clipping
+    // group (adamw_indices), and the scratch of its steps (serial workspace plus concurrent CUDA-graph batch).
     std::vector<HiddenMatrix> muon_matrices;
     uint8_t *adamw_skip = nullptr;
+    int32_t *adamw_indices[2] = {nullptr, nullptr};
+    int64_t adamw_index_count[2] = {0, 0};
+    int32_t *adamw_indices_all = nullptr;
+    int64_t adamw_index_count_all = 0;
     gpu::MuonWorkspace muon;
+    gpu::MuonBatchWorkspace muon_batch;
+    bool muon_batch_separate_clip = true;
     // The range of policy.grads whose all-reduce over the ranks has been started for the pending optimizer step
     // (comm_allreduce_sum_device_f32_start): empty (begin == end), the actor's parameters (two networks), or the
     // trunk's and the heads' (shared network).

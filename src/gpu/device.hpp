@@ -76,11 +76,13 @@ struct Device {
     std::string name;
     std::vector<DeviceAllocation> allocations;
     size_t allocated_byte_count = 0;
+    std::vector<cudaGraphExec_t> owned_graphs;
     StageProfile *stage_profile = nullptr;  // not owned; see StageProfile
     LtState *lt_state = nullptr;            // created by the first cuBLASLt product, destroyed by device_close
 };
 
 void lt_state_destroy(Device &device);  // linear.cpp
+void device_own_graph(Device &device, cudaGraphExec_t graph);
 
 // Marks the start of the stage `name` (and the end of the previous one). No-op unless profiling is on.
 void device_stage_slow(const Device &device, const char *name);

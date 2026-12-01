@@ -268,11 +268,16 @@ const char *encoder_norm_name(EncoderNorm norm);
 const char *head_precision_name(bool fp32_heads);
 const char *shared_network_name(bool shared_network);  // "true" / "false"
 
-// Matmul FLOPs of one observation row through actor and critic: forward, and forward + backward. Same counting
-// rule as Drive.matmul_flops_per_transition in the reference (2 FLOPs per weight per slot row; an encoder's first
-// layer has no input gradient), so MFU values are comparable. A shared network counts its backbone once.
-// forward_fp8 and forward_and_backward_fp8: the parts of the two counts that the policy computes with FP8 products
-// (extensions.fp8_kernels: native); MFU counts them against the FP8 peak, the rest against the bf16 peak.
+// Matmul FLOPs of one observation row through actor and critic: forward, and forward + backward.
+// Counts true irreducible model FLOPs:
+//   - An encoder's first layer has no input gradient; its second layer feeds a max-pool over slots, so each output
+//     channel routes gradient to at most one winning slot per non-empty transition — both its input gradient and its
+//     weight gradient have 2 * D * D nonzero FLOPs per non-empty transition (not 2 * slot_count * D * D).
+//   - When slot_stats is supplied, encoder FLOPs use each encoder's observed mean valid-slot count and non-empty
+//     fraction instead of worst-case full slot_count, so MFU reflects true model FLOP utilization rather than dense
+//     padded upper bounds.
+//   - forward_fp8 / forward_and_backward_fp8 (and *_fp4 for NVFP4 trunks) count the products that run natively on
+//     FP8 / FP4 tensor cores (including the FP8 tensor-core encoder W2 weight-gradient kernel for widths 128 and 256).
 struct PolicyFlops {
     double forward = 0.0;
     double forward_and_backward = 0.0;
@@ -283,8 +288,18 @@ struct PolicyFlops {
     double forward_fp4 = 0.0;
     double forward_and_backward_fp4 = 0.0;
 };
-// fp8: the options the policy runs with (Policy::fp8); the FP8 parts are those of the products that run natively.
-PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8 = {});
+// Per-encoder valid-slot sums accumulated over host float16 observations for exact MFU accounting.
+struct PolicySlotStats {
+    std::array<double, SPC_PREPARE_MAX_ENCODERS> valid_slot_sum{};
+    std::array<double, SPC_PREPARE_MAX_ENCODERS> nonempty_row_sum{};
+    int64_t row_count = 0;
+};
+void policy_accumulate_slot_stats(const PolicyShape &shape, const uint16_t *observations, const int32_t *row_index,
+                                  int64_t row_count, PolicySlotStats &stats);
+void policy_add_slot_stats(PolicySlotStats &dst, const PolicySlotStats &src);
+// fp8: the options the policy runs with (Policy::fp8); slot_stats: optional observed valid-slot counts.
+PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8 = {},
+                                               const PolicySlotStats *slot_stats = nullptr);
 
 // ---- device state
 
@@ -358,6 +373,8 @@ struct Policy {
     uint32_t *fp8_amax = nullptr;  // device u32 [1]: scratch of spc_fp8_round_bf16 for the weights
     // per-block scaling: two scratch buffers of codes for the weights' refresh (the widest weight's bytes each)
     uint8_t *mx_scratch[2] = {nullptr, nullptr};
+    // precomputed bitmask of encoders dispatched to the side stream during shared-network inference
+    uint32_t inference_side_encoders = 0u;
 };
 
 // Allocates the parameter buffers (zero-filled) and the working copies.

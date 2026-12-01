@@ -84,45 +84,71 @@ __global__ void nvfp4_amax_kernel(const uint16_t *__restrict__ values, int64_t c
     if ((threadIdx.x & 31) == 0) atomicMax(amax_bits, largest);
 }
 
-// One thread per tile of 16 x 16 weights: the tile's scale from its largest magnitude, the codes by rows
-// ([out][in / 2], scales [out][in / 16]) and transposed ([in][out / 2], scales [in][out / 16]).
-__global__ void nvfp4_quantize_weight_kernel(const uint16_t *__restrict__ weight, int out_width, int in_width,
-                                             const uint32_t *__restrict__ amax_bits, uint8_t *__restrict__ codes,
-                                             uint8_t *__restrict__ scales, uint8_t *__restrict__ codes_transposed,
-                                             uint8_t *__restrict__ scales_transposed, int32_t *__restrict__ shift_out) {
-    const int tile = blockIdx.x * blockDim.x + threadIdx.x;
+// One warp (32 lanes) per 16 x 16 weight tile (4 warps = 128 threads/block): each lane loads 8 consecutive bf16
+// values (one coalesced 16-byte load), reduces the tile's amax across the warp, quantizes to 4 packed e2m1 bytes
+// (one 32-bit store to codes), stages nibbles in tiny shared memory, and writes the transposed 32-bit word to
+// codes_transposed. Eliminates the 256-byte per-thread local-memory array and scalar uncoalesced accesses.
+constexpr int WEIGHT_TILE_WARPS = 4;
+__global__ void __launch_bounds__(32 * WEIGHT_TILE_WARPS)
+nvfp4_quantize_weight_kernel(const uint16_t *__restrict__ weight, int out_width, int in_width,
+                             const uint32_t *__restrict__ amax_bits, uint8_t *__restrict__ codes,
+                             uint8_t *__restrict__ scales, uint8_t *__restrict__ codes_transposed,
+                             uint8_t *__restrict__ scales_transposed, int32_t *__restrict__ shift_out) {
+    __shared__ uint8_t sNibbles[WEIGHT_TILE_WARPS][16][17];  // +1 padding avoids bank conflicts on column read
+    const int warp = (int) threadIdx.y;
+    const int lane = (int) threadIdx.x;
+    const int tile = (int) blockIdx.x * WEIGHT_TILE_WARPS + warp;
     const int tiles_per_row = in_width / 16;
+    const int total_tiles = (out_width / 16) * tiles_per_row;
     const int shift = nvfp4_shift_of_amax_bits(*amax_bits);
-    if (tile == 0) *shift_out = shift;
-    if (tile >= (out_width / 16) * tiles_per_row) return;
-    const int row0 = tile / tiles_per_row * 16, column0 = tile % tiles_per_row * 16;
-    const Fp8Scale tensor = nvfp4_tensor_scale(shift);
+    if (blockIdx.x == 0 && warp == 0 && lane == 0) *shift_out = shift;
+    if (tile >= total_tiles) return;
+
+    const int row0 = (tile / tiles_per_row) * 16;
+    const int col0 = (tile % tiles_per_row) * 16;
+    const int r = lane >> 1;          // 0..15
+    const int half = lane & 1;        // 0..1 -> columns 0..7 or 8..15
+    const int c0 = half * 8;
+    const uint4 raw = *(const uint4 *) (weight + (int64_t) (row0 + r) * in_width + col0 + c0);
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+
     uint32_t largest = 0u;
-    for (int r = 0; r < 16; ++r)
-        for (int c = 0; c < 16; ++c) largest = max(largest, (uint32_t) weight[(int64_t) (row0 + r) * in_width + column0 + c] & 0x7FFFu);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        largest = max(largest, max(words[k] & 0x7FFFu, (words[k] >> 16) & 0x7FFFu));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) largest = max(largest, __shfl_xor_sync(0xffffffffu, largest, off));
+
+    const Fp8Scale tensor = nvfp4_tensor_scale(shift);
     const uint32_t scale_byte = nvfp4_block_scale_byte(bf16_bits_to_f32(largest), shift == SPC_NVFP4_SHIFT_NOT_FINITE, tensor);
     const float into_block = nvfp4_into_block(scale_byte, tensor);
-    uint8_t tile_codes[16][16];
-    for (int r = 0; r < 16; ++r)
-        for (int c = 0; c < 16; c += 2) {
-            const uint32_t pair = f32x2_to_e2m1x2(bf16_bits_to_f32(weight[(int64_t) (row0 + r) * in_width + column0 + c]) * into_block,
-                                                  bf16_bits_to_f32(weight[(int64_t) (row0 + r) * in_width + column0 + c + 1]) * into_block);
-            tile_codes[r][c] = (uint8_t) (pair & 15u);
-            tile_codes[r][c + 1] = (uint8_t) (pair >> 4);
-        }
-    for (int r = 0; r < 16; ++r) {
-        for (int c = 0; c < 16; c += 2) {
-            codes[(int64_t) (row0 + r) * (in_width / 2) + (column0 + c) / 2] = (uint8_t) (tile_codes[r][c] | (tile_codes[r][c + 1] << 4));
-        }
-        scales[(int64_t) (row0 + r) * (in_width / 16) + column0 / 16] = (uint8_t) scale_byte;
+
+    uint32_t row_packed = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float lo = bf16_bits_to_f32(words[k] & 0xFFFFu) * into_block;
+        const float hi = bf16_bits_to_f32(words[k] >> 16) * into_block;
+        const uint32_t byte = f32x2_to_e2m1x2(lo, hi);
+        row_packed |= byte << (8 * k);
+        sNibbles[warp][r][c0 + 2 * k] = (uint8_t) (byte & 15u);
+        sNibbles[warp][r][c0 + 2 * k + 1] = (uint8_t) (byte >> 4);
     }
-    for (int c = 0; c < 16; ++c) {
-        for (int r = 0; r < 16; r += 2) {
-            codes_transposed[(int64_t) (column0 + c) * (out_width / 2) + (row0 + r) / 2] =
-                (uint8_t) (tile_codes[r][c] | (tile_codes[r + 1][c] << 4));
-        }
-        scales_transposed[(int64_t) (column0 + c) * (out_width / 16) + row0 / 16] = (uint8_t) scale_byte;
+    *(uint32_t *) (codes + (int64_t) (row0 + r) * (in_width / 2) + (col0 + c0) / 2) = row_packed;
+    if (half == 0) scales[(int64_t) (row0 + r) * (in_width / 16) + col0 / 16] = (uint8_t) scale_byte;
+    __syncwarp();
+
+    const int tc = lane >> 1;         // 0..15 (transposed row = col0 + tc)
+    const int tr0 = half * 8;         // 0 or 8 (transposed col = row0 + tr0 .. +7)
+    uint32_t col_packed = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t n0 = sNibbles[warp][tr0 + 2 * k][tc];
+        const uint32_t n1 = sNibbles[warp][tr0 + 2 * k + 1][tc];
+        col_packed |= (n0 | (n1 << 4)) << (8 * k);
     }
+    *(uint32_t *) (codes_transposed + (int64_t) (col0 + tc) * (out_width / 2) + (row0 + tr0) / 2) = col_packed;
+    if (half == 0) scales_transposed[(int64_t) (col0 + tc) * (out_width / 16) + row0 / 16] = (uint8_t) scale_byte;
 }
 
 }  // namespace
@@ -196,8 +222,9 @@ int spc_nvfp4_quantize_weight(spc_stream_t stream, const uint16_t *weight, int32
     int error = spc_nvfp4_amax_bf16(stream, weight, (int64_t) out_width * in_width, amax_scratch);
     if (error != (int) cudaSuccess) return error;
     const int tiles = (out_width / 16) * (in_width / 16);
-    nvfp4_quantize_weight_kernel<<<(unsigned) ((tiles + 127) / 128), 128, 0, stream>>>(weight, out_width, in_width, amax_scratch, codes,
-                                                                                    scales, codes_transposed, scales_transposed, shift);
+    const unsigned blocks = (unsigned) ((tiles + WEIGHT_TILE_WARPS - 1) / WEIGHT_TILE_WARPS);
+    nvfp4_quantize_weight_kernel<<<blocks, dim3(32, WEIGHT_TILE_WARPS), 0, stream>>>(
+        weight, out_width, in_width, amax_scratch, codes, scales, codes_transposed, scales_transposed, shift);
     return (int) cudaGetLastError();
 }
 

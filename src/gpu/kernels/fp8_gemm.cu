@@ -57,26 +57,9 @@ __device__ __forceinline__ uint32_t tile_offset(int row, int column) {
     return (uint32_t) (row * 128 + ((((column >> 4) ^ row) & 7) << 4) + (column & 15));
 }
 
-// Byte offset of the 8 bytes of row `row` at columns `column` .. + 7 (column a multiple of 8: one n8 tile of the mma)
-// in the `in` tile. Per 32 rows (one k32 step) 16 lines of 256 bytes: line j holds, for each n8 tile t, the tile's 8
-// bytes of row j and then those of row j + 16 (one 16-byte chunk; the chunks permuted by j's low three bits for the
-// banks). The transposing load of the 16 lines of tile t then gives the tile's B registers b0 and b1 of the mma as
-// its first two registers (k 0-15 from bytes 0-7, k 16-31 from bytes 8-15), next to each other as the mma reads
-// them. Stored as the rows are (16-byte chunks of one row), the load gives b0 of two tiles and then b1 of both, and
-// the compiler moved every pair into place before every mma: 2 MOVs per mma (Nsight Compute, 2026-11-24).
-__device__ __forceinline__ uint32_t in_tile_offset(int row, int column) {
-    const int line = row & 15, tile = column >> 3;
-    return (uint32_t) ((row >> 5) * 4096 + line * 256 + ((tile ^ (line & 7)) << 4) + ((row >> 4) & 1) * 8);
-}
-
 // 16 bytes from global to shared memory, or 16 zero bytes when !valid (src is then not read)
 __device__ __forceinline__ void cp_async16_or_zero(uint32_t smem_addr, const void *src, bool valid) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr), "l"(src), "r"(valid ? 16 : 0));
-}
-
-// 8 bytes from global to shared memory, of which the first src_bytes (8 or 0) are read and the rest zeroed
-__device__ __forceinline__ void cp_async8(uint32_t smem_addr, const void *src, uint32_t src_bytes) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(smem_addr), "l"(src), "r"(src_bytes));
 }
 
 // mbarriers and TMA (the weight gradient's pipeline)
@@ -86,14 +69,15 @@ __device__ __forceinline__ void mbarrier_init(uint32_t barrier, uint32_t count) 
 __device__ __forceinline__ void mbarrier_expect_bytes(uint32_t barrier, uint32_t bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(barrier), "r"(bytes) : "memory");
 }
-// Waits until the barrier's phase of the given parity has completed (phases alternate 0, 1, 0, ...).
+// Waits until the barrier's phase of the given parity has completed (phases alternate 0, 1, 0, ...), suspending the
+// warp with a hardware timeout so sibling blocks on the SM keep full issue bandwidth instead of fighting a busy spin.
 __device__ __forceinline__ void mbarrier_wait(uint32_t barrier, uint32_t parity) {
     uint32_t done = 0;
     do {
         asm volatile(
             "{\n"
             ".reg .pred p;\n"
-            "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+            "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, 10000000;\n"
             "selp.u32 %0, 1, 0, p;\n"
             "}\n"
             : "=r"(done)
@@ -125,8 +109,8 @@ __device__ __forceinline__ void ldmatrix_b8_x2_trans(uint32_t r[4], uint32_t add
 template <int GRAD_FORMAT, bool MX>
 __global__ void __launch_bounds__(THREADS, BLOCKS_PER_SM)
 weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8_t *__restrict__ grad_scales,
-                       const uint8_t *__restrict__ in, const uint8_t *__restrict__ in_scales, int out_width,
-                       int in_width, int rows, int rows_per_split, float *__restrict__ partial,
+                       const __grid_constant__ CUtensorMap in_map, const uint8_t *__restrict__ in_scales,
+                       int out_width, int in_width, int rows, int rows_per_split, float *__restrict__ partial,
                        float *__restrict__ partial_bias) {
     extern __shared__ __align__(1024) uint8_t smem[];  // 1024: the unit of the 128-byte swizzle
     const int column = blockIdx.x, column_count = gridDim.x, split = blockIdx.z;
@@ -159,63 +143,27 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
         if (stage_count > 0) load_scale_words(0, a_scale_words, b_scale_words);
     }
 
-    // A stage: grad_out's BK rows of 128 columns by TMA (thread 0: one box, completing full[slot]), in's BK rows of
-    // 128 columns by every thread (cp.async: in_tile_offset's interleaved layout needs 8-byte pieces, which TMA does
-    // not write; per-thread copies cost about 4 to 5 tensor cycles each (Nsight Compute, 2026-11-24), so grad_out's
-    // tile goes by TMA). Thread t copies the same places of every stage: in rows b_row + 0, 1, 8, 9, 32, 33, 40 and
-    // 41, 8 bytes at piece lane % 16 (warp w fills lines 2w, 2w + 1, 2w + 8 and 2w + 9 of both k32 steps; lanes 0-15
-    // row j of a line, lanes 16-31 row j + 16). Zeros past the last row and past the widths (TMA: past the tensor;
-    // the copies: src-size 0; a part other than the last has whole stages).
+    // Both grad_out and in load BK rows of 128 columns by 2D TMA with 128-byte swizzle onto one mbarrier per slot
+    // (zeros past the ends). Eliminates 8 x cp_async8 per thread per stage; ldmatrix_b8_x2_trans on row-major tiles
+    // produces (r[0], r[2]) for tile 2*pair and (r[1], r[3]) for tile 2*pair+1 with zero register moves.
     const uint32_t tiles = smem_u32(smem), full = tiles + BARRIERS;
-    const int b_piece = lane & 15, b_row = (lane >> 4) * 16 + 2 * warp;
-    const bool b_inside = n0 + b_piece * 8 < in_width;
-    // rows b_row and b_row + 1; + 8 rows: + 2048 (line + 8, the same permutation), + 32 rows: + 4096 (next k32 step)
-    const uint32_t b_offset0 = in_tile_offset(b_row, b_piece * 8), b_offset1 = in_tile_offset(b_row + 1, b_piece * 8);
-    const uint32_t b_bytes = b_inside ? 8 : 0;  // bytes read per copy, rows permitting
-    const int64_t b_row1 = in_width, b_rows8 = (int64_t) 8 * in_width, b_rows32 = (int64_t) 32 * in_width;
-    // the next stage's first row of this thread (moved by BK rows per stage: per-stage products of the stage index
-    // cost about 110 instructions per warp)
-    const uint8_t *b_next = in + (int64_t) (row_begin + b_row) * in_width + n0 + (b_inside ? b_piece * 8 : 0);
-    int rows_left = row_end - row_begin;  // of the next stage on
     auto load_next_stage = [&](int stage, int slot) {
-        const uint32_t a_tile = tiles + slot * STAGE_BYTES, b_tile = a_tile + A_TILE_BYTES;
         if (tid == 0) {
+            const uint32_t a_tile = tiles + slot * STAGE_BYTES, b_tile = a_tile + A_TILE_BYTES;
             const uint32_t barrier = full + 8 * slot;
-            mbarrier_expect_bytes(barrier, A_TILE_BYTES);
-            tma_load_2d(a_tile, &grad_map, m0, row_begin + stage * BK, barrier);
+            mbarrier_expect_bytes(barrier, A_TILE_BYTES + B_TILE_BYTES);
+            const int y = row_begin + stage * BK;
+            tma_load_2d(a_tile, &grad_map, m0, y, barrier);
+            tma_load_2d(b_tile, &in_map, n0, y, barrier);
         }
-        const uint8_t *b[8];  // rows b_row + (q & 1) + 8 ((q >> 1) & 1) + 32 (q >> 2)
-        b[0] = b_next;
-        b[2] = b_next + b_rows8;
-        b[4] = b_next + b_rows32;
-        b[6] = b[4] + b_rows8;
-        #pragma unroll
-        for (int q = 1; q < 8; q += 2) b[q] = b[q - 1] + b_row1;
-        if (rows_left >= BK) {  // every row of the stage exists (all stages but a last part's last)
-            #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const uint32_t offset = ((q & 1) ? b_offset1 : b_offset0) + ((q >> 1) & 1) * 2048 + (q >> 2) * 4096;
-                cp_async8(b_tile + offset, b[q], b_bytes);
-            }
-        } else {  // zeros past the last row
-            #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const int row = b_row + (q & 1) + ((q >> 1) & 1) * 8 + (q >> 2) * 32;
-                const uint32_t offset = ((q & 1) ? b_offset1 : b_offset0) + ((q >> 1) & 1) * 2048 + (q >> 2) * 4096;
-                cp_async8(b_tile + offset, b[q], row < rows_left ? b_bytes : 0u);
-            }
-        }
-        b_next += BK * (int64_t) in_width;
-        rows_left -= BK;
     };
 
-    // the transposing loads' addresses (k = 0) in a stage's tiles: grad_out rows lane, the columns of the warp's m16
-    // tile i; in lines lane % 16 of n8 tile 2 pair (lanes 0-15) and of the next tile (lanes 16-31)
+    // the transposing loads' addresses (k = 0) in a stage's tiles (128-byte swizzled row-major for both A and B)
     uint32_t a_fragment[4], b_fragment[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) a_fragment[i] = tile_offset(lane, warp_m * 64 + i * 16);
     #pragma unroll
-    for (int pair = 0; pair < 4; ++pair) b_fragment[pair] = in_tile_offset(lane & 15, (warp_n * 8 + pair * 2 + (lane >> 4)) * 8);
+    for (int pair = 0; pair < 4; ++pair) b_fragment[pair] = tile_offset(lane, warp_n * 64 + pair * 16);
 
     float acc[4][8][4];
     #pragma unroll
@@ -239,18 +187,15 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
     #pragma unroll
     for (int stage = 0; stage < STAGES - 1; ++stage) {
         if (stage < stage_count) load_next_stage(stage, stage);
-        cp_async_commit();
     }
     int slot = 0, next_slot = STAGES - 1;  // the slots of this stage and of stage + STAGES - 1
     uint32_t phase = 0;                    // of this round of the slots
     for (int stage = 0; stage < stage_count; ++stage) {
-        cp_async_wait<STAGES - 2>();  // this thread's in pieces of the stage
-        __syncthreads();  // everyone's pieces are in shared memory, and every warp is done with the slot refilled next
+        if (stage > 0) __syncthreads();  // every warp is done with the slot refilled next
         const int next = stage + STAGES - 1;
         if (next < stage_count) load_next_stage(next, next_slot);
-        cp_async_commit();
         next_slot = next_slot == STAGES - 1 ? 0 : next_slot + 1;
-        mbarrier_wait(full + 8 * slot, phase);  // the stage's grad_out tile
+        mbarrier_wait(full + 8 * slot, phase);  // both grad_out and in tiles of this stage
 
         const uint8_t *a_tile = smem + slot * STAGE_BYTES;
         const uint32_t a_tile_address = tiles + slot * STAGE_BYTES, b_tile_address = a_tile_address + A_TILE_BYTES;
@@ -280,10 +225,10 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
                 #pragma unroll
                 for (int pair = 0; pair < 4; ++pair) {
                     uint32_t r[4];
-                    ldmatrix_b8_x2_trans(r, b_tile_address + b_fragment[pair] + (k / 32) * 4096);
+                    ldmatrix_b8_x2_trans(r, b_tile_address + b_fragment[pair] + k * 128);
                     b[2 * pair][0] = r[0];
-                    b[2 * pair][1] = r[1];
-                    b[2 * pair + 1][0] = r[2];
+                    b[2 * pair][1] = r[2];
+                    b[2 * pair + 1][0] = r[1];
                     b[2 * pair + 1][1] = r[3];
                 }
                 [[maybe_unused]] uint32_t a_scale[4], b_scale[8];  // MX only
@@ -330,7 +275,6 @@ weight_gradient_kernel(const __grid_constant__ CUtensorMap grad_map, const uint8
         if (bias_stage) stage_products(std::true_type{});
         else stage_products(std::false_type{});
     }
-    cp_async_wait<0>();
 
     float *out = partial + (int64_t) split * out_width * in_width;
     #pragma unroll
@@ -382,6 +326,50 @@ __global__ void weight_gradient_reduce_kernel(const float *__restrict__ partial,
             }
         grad_bias[bias_index] = (uint16_t) f32_to_bf16_bits(sum * bias_scale);
     }
+}
+
+// cuTensorMapEncodeTiled through the runtime (no link against the driver library); null when the driver lacks it
+PFN_cuTensorMapEncodeTiled_v12000 tensor_map_encoder() {
+    static const PFN_cuTensorMapEncodeTiled_v12000 encoder = [] {
+        void *function = nullptr;
+        cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &function, 12000, cudaEnableDefault, &found) !=
+                cudaSuccess ||
+            found != cudaDriverEntryPointSuccess) {
+            return (PFN_cuTensorMapEncodeTiled_v12000) nullptr;
+        }
+        return (PFN_cuTensorMapEncodeTiled_v12000) function;
+    }();
+    return encoder;
+}
+
+// The weight gradient's TMA map of a row-major [rows][width] byte matrix (width a multiple of 16, base 16-byte
+// aligned): boxes of 128 columns x BK rows into tiles of 128-byte rows with the 128-byte swizzle (tile_offset), zeros
+// past the ends. A matrix of no rows gets one (never read).
+bool encode_rows_map(CUtensorMap *map, const uint8_t *base, int32_t width, int32_t rows) {
+    const PFN_cuTensorMapEncodeTiled_v12000 encode = tensor_map_encoder();
+    if (encode == nullptr) return false;
+    const cuuint64_t dims[2] = {(cuuint64_t) width, (cuuint64_t) std::max(rows, 1)};
+    const cuuint64_t strides[1] = {(cuuint64_t) width};
+    const cuuint32_t box[2] = {128, BK};
+    const cuuint32_t element_strides[2] = {1, 1};
+    return encode(map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t *>(base), dims, strides, box,
+                  element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+// The forward / input-gradient TMA map of a row-major [rows][k_bytes] byte matrix: boxes of 64 bytes x box_rows into
+// tiles of 64-byte rows with 64-byte swizzle (tn::tile_offset), zeros past the ends.
+bool encode_tn_map(CUtensorMap *map, const uint8_t *base, int32_t k_bytes, int32_t rows, uint32_t box_rows) {
+    const PFN_cuTensorMapEncodeTiled_v12000 encode = tensor_map_encoder();
+    if (encode == nullptr) return false;
+    const cuuint64_t dims[2] = {(cuuint64_t) k_bytes, (cuuint64_t) std::max(rows, 1)};
+    const cuuint64_t strides[1] = {(cuuint64_t) k_bytes};
+    const cuuint32_t box[2] = {64u, box_rows};
+    const cuuint32_t element_strides[2] = {1, 1};
+    return encode(map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t *>(base), dims, strides, box,
+                  element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                  CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -511,16 +499,37 @@ struct SecondProduct {
 // b_scales [n_width][mx_scale_stride(k_width)] give every row of a and of b a scale per k32 block, applied by the
 // tensor core (mma_mx_16832). Each stage's two k32 blocks share one 32-bit word of scales (blocks 2 s and 2 s + 1
 // lie in word s / 2); a thread loads the words of the rows it supplies one stage ahead.
+// Byte offset of (row, column) in a tile of 32-byte rows (INPUT_GRADIENT_SUM: BK_SUM = 32 bytes = 16 bf16, two 16-byte
+// chunks permuted by bit 2 of row so 8 rows hit all 32 smem banks cleanly for ldmatrix_x4).
+constexpr int BK_SUM = 32;
+constexpr int SUM_A_BYTES = BM * BK_SUM;
+constexpr int SUM_B_BYTES = BN * BK_SUM;
+constexpr int SUM_STAGE_BYTES = SUM_A_BYTES + SUM_B_BYTES;
+constexpr int SUM_STAGES = 2;
+constexpr int TMA_BARRIERS = STAGES * STAGE_BYTES;
+constexpr int TMA_SMEM_BYTES = TMA_BARRIERS + STAGES * 8;
+constexpr int SUM_SMEM_BYTES = SUM_STAGES * SUM_STAGE_BYTES + BM * BN * 2;
+static_assert(TMA_SMEM_BYTES * BLOCKS_PER_SM <= 101376, "TMA TN kernel fits 2 blocks/SM on sm_120");
+static_assert(SUM_SMEM_BYTES * BLOCKS_PER_SM <= 101376, "sum kernel fits 2 blocks/SM on sm_120");
+
+__device__ __forceinline__ uint32_t sum_tile_offset(int row, int column) {
+    return (uint32_t) (row * BK_SUM + (((column >> 4) ^ ((row >> 2) & 1)) << 4));
+}
+
+template <int EPILOGUE>
+constexpr int KERNEL_SMEM_BYTES = EPILOGUE == INPUT_GRADIENT_SUM ? SUM_SMEM_BYTES : TMA_SMEM_BYTES;
+
 template <int A_FORMAT, int EPILOGUE, bool MX>
 __global__ void __launch_bounds__(THREADS, BLOCKS_PER_SM)
-linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift, const uint8_t *__restrict__ a_scales,
+linear_kernel(const __grid_constant__ CUtensorMap a_map, const __grid_constant__ CUtensorMap b_map,
+              const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift, const uint8_t *__restrict__ a_scales,
               const uint8_t *__restrict__ b, const int32_t *__restrict__ b_shift,
               const uint8_t *__restrict__ b_scales, const uint16_t *__restrict__ bias,
               const uint8_t *__restrict__ in_mask, int k_width, int n_width, int row_count,
               uint16_t *__restrict__ out, uint8_t *__restrict__ out_mask, uint32_t *__restrict__ amax_out,
               CodesOut codes_out, SecondProduct second) {
     static_assert(EPILOGUE != INPUT_GRADIENT_SUM || (A_FORMAT == BF16_OPERANDS && !MX), "the sum is of bf16 products");
-    extern __shared__ __align__(128) uint8_t smem[];
+    extern __shared__ __align__(1024) uint8_t smem[];
     const int n0 = blockIdx.x * BN, m0 = blockIdx.y * BM;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int warp_m = warp >> 2, warp_n = warp & 3;
@@ -618,34 +627,39 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
     };
     if constexpr (A_FORMAT == NVFP4_OPERANDS) load_nvfp4_words(0, a_nvfp4_words, b_nvfp4_words);
 
-    // the stage's tiles of the product of a_rows ([rows][k_bytes]) and b_rows ([n_width][k_bytes])
-    auto load_stage = [&](const uint8_t *a_rows, const uint8_t *b_rows, int k_bytes, int stage, int slot) {
-        uint8_t *a_tile = smem + slot * STAGE_BYTES, *b_tile = a_tile + A_TILE_BYTES;
-        const int k0 = stage * BK;
+    const uint32_t smem_base = smem_u32(smem);
+
+    // Precomputed ldmatrix byte offsets for k = 0; for BK = 64, k = 32 flips bit 5 (^ 32u) in tile_offset.
+    uint32_t a_ldm0[4], b_ldm0[2];
+    if constexpr (EPILOGUE == INPUT_GRADIENT_SUM) {
         #pragma unroll
-        for (int q = tid; q < BM * (BK / 16); q += THREADS) {
-            const int row = q >> 2, chunk = q & 3;
-            const bool a_valid = m0 + row < row_count;  // zeros past the end
-            int a_row_bytes = k_bytes;
-            if constexpr (EPILOGUE == INPUT_GRADIENT_SUM) {
-                if (second.a_row_bytes != 0) a_row_bytes = second.a_row_bytes;
-            }
-            const uint8_t *a_src = a_valid ? a_rows + (int64_t) (m0 + row) * a_row_bytes + k0 + chunk * 16 : a_rows;
-            cp_async16_or_zero(smem_u32(a_tile + tile_offset(row, chunk * 16)), a_src, a_valid);
+        for (int i = 0; i < 4; ++i) {
+            const int row = warp_m * 64 + i * 16 + (lane & 15);
+            a_ldm0[i] = sum_tile_offset(row, (lane >> 4) * 16);
         }
         #pragma unroll
-        for (int q = tid; q < BN * (BK / 16); q += THREADS) {
-            const int row = q >> 2, chunk = q & 3;
-            const bool b_valid = n0 + row < n_width;
-            const uint8_t *b_src = b_valid ? b_rows + (int64_t) (n0 + row) * k_bytes + k0 + chunk * 16 : b_rows;
-            cp_async16_or_zero(smem_u32(b_tile + tile_offset(row, chunk * 16)), b_src, b_valid);
+        for (int pair = 0; pair < 2; ++pair) {
+            const int matrix = lane >> 3;
+            const int row = warp_n * 32 + pair * 16 + (matrix >> 1) * 8 + (lane & 7);
+            b_ldm0[pair] = SUM_A_BYTES + sum_tile_offset(row, (matrix & 1) * 16);
         }
-    };
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = warp_m * 64 + i * 16 + (lane & 15);
+            a_ldm0[i] = tile_offset(row, (lane >> 4) * 16);
+        }
+        #pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            const int matrix = lane >> 3;
+            const int row = warp_n * 32 + pair * 16 + (matrix >> 1) * 8 + (lane & 7);
+            b_ldm0[pair] = A_TILE_BYTES + tile_offset(row, (matrix & 1) * 16);
+        }
+    }
 
     float acc[4][4][4];
-    // acc = the block's tile of the product of a_rows and b_rows, over k_bytes / BK stages
+    // acc = the block's tile of the product of a_rows and b_rows
     auto multiply = [&](const uint8_t *a_rows, const uint8_t *b_rows, int k_bytes) {
-        const int stage_count = k_bytes / BK;
         #pragma unroll
         for (int i = 0; i < 4; ++i)
             #pragma unroll
@@ -653,94 +667,167 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) acc[i][j][r] = 0.0f;
 
-        #pragma unroll
-        for (int stage = 0; stage < STAGES - 1; ++stage) {
-            if (stage < stage_count) load_stage(a_rows, b_rows, k_bytes, stage, stage);
+        if constexpr (EPILOGUE == INPUT_GRADIENT_SUM) {
+            // BK_SUM = 32 bytes (16 bf16), 2 stages (16 KiB) + 32 KiB first_smem = 48 KiB (2 blocks/SM).
+            // Each of the 256 threads copies exactly 1 chunk of A and 1 chunk of B per stage.
+            static_assert(BM == 128 && BN == 128 && THREADS == 256, "1 chunk per thread for 128x32");
+            const int stage_count = k_bytes / BK_SUM;
+            const int a_row_bytes = second.a_row_bytes != 0 ? second.a_row_bytes : k_bytes;
+            const int row = tid >> 1, chunk = tid & 1;
+            const bool a_valid = m0 + row < row_count;
+            const bool b_valid = n0 + row < n_width;
+            const uint8_t *a_ptr = a_valid ? a_rows + (int64_t) (m0 + row) * a_row_bytes + chunk * 16 : a_rows;
+            const uint8_t *b_ptr = b_valid ? b_rows + (int64_t) (n0 + row) * k_bytes + chunk * 16 : b_rows;
+            const uint32_t a_dst = sum_tile_offset(row, chunk * 16);
+            const uint32_t b_dst = SUM_A_BYTES + sum_tile_offset(row, chunk * 16);
+            auto load_next = [&](int slot) {
+                const uint32_t base = smem_base + (uint32_t) slot * SUM_STAGE_BYTES;
+                cp_async16_or_zero(base + a_dst, a_ptr, a_valid);
+                cp_async16_or_zero(base + b_dst, b_ptr, b_valid);
+                a_ptr += BK_SUM;
+                b_ptr += BK_SUM;
+            };
+            if (stage_count > 0) load_next(0);
             cp_async_commit();
-        }
-        for (int stage = 0; stage < stage_count; ++stage) {
-            cp_async_wait<STAGES - 2>();
-            __syncthreads();
-            const int next = stage + STAGES - 1;
-            if (next < stage_count) load_stage(a_rows, b_rows, k_bytes, next, next % STAGES);
-            cp_async_commit();
-            const uint8_t *a_tile = smem + (stage % STAGES) * STAGE_BYTES, *b_tile = a_tile + A_TILE_BYTES;
-            uint32_t a_words[4], b_words[4];  // MX: this stage's scale words; the next stage's are loaded meanwhile
-            if constexpr (MX) {
-                #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    a_words[t] = a_scale_words[t];
-                    b_words[t] = b_scale_words[t];
-                }
-                if (stage + 1 < stage_count) load_scale_words(stage + 1, a_scale_words, b_scale_words);
-            }
-            uint64_t a_stage_words[4], b_stage_words[4];  // NVFP4: the same, both k steps of the stage in a word
-            if constexpr (A_FORMAT == NVFP4_OPERANDS) {
-                #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    a_stage_words[t] = a_nvfp4_words[t];
-                    b_stage_words[t] = b_nvfp4_words[t];
-                }
-                // the last stage loads its own words again: no branch, and nothing read past a row's end
-                load_nvfp4_words(min(stage + 1, stage_count - 1), a_nvfp4_words, b_nvfp4_words);
-            }
-            #pragma unroll
-            for (int k = 0; k < BK; k += 32) {
+            int cur_slot = 0;
+            for (int stage = 0; stage < stage_count; ++stage) {
+                cp_async_wait<0>();
+                __syncthreads();
+                const int next_slot = cur_slot ^ 1;
+                if (stage + 1 < stage_count) load_next(next_slot);
+                cp_async_commit();
+                const uint32_t stage_base = smem_base + (uint32_t) cur_slot * SUM_STAGE_BYTES;
+                cur_slot = next_slot;
                 uint32_t afrag[4][4], bfrag[4][2];
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int row = warp_m * 64 + i * 16 + (lane & 15);
-                    ldmatrix_x4(afrag[i], smem_u32(a_tile + tile_offset(row, k + (lane >> 4) * 16)));
-                }
+                for (int i = 0; i < 4; ++i) ldmatrix_x4(afrag[i], stage_base + a_ldm0[i]);
                 #pragma unroll
                 for (int pair = 0; pair < 2; ++pair) {
                     uint32_t r[4];
-                    const int matrix = lane >> 3;
-                    const int row = warp_n * 32 + pair * 16 + (matrix >> 1) * 8 + (lane & 7);
-                    ldmatrix_x4(r, smem_u32(b_tile + tile_offset(row, k + (matrix & 1) * 16)));
+                    ldmatrix_x4(r, stage_base + b_ldm0[pair]);
                     bfrag[2 * pair][0] = r[0];
                     bfrag[2 * pair][1] = r[1];
                     bfrag[2 * pair + 1][0] = r[2];
                     bfrag[2 * pair + 1][1] = r[3];
                 }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) mma_16816(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1]);
+            }
+            cp_async_wait<0>();
+        } else {
+            // 2D TMA with 64-byte swizzle (tile_offset) into a 3-slot mbarrier pipeline.
+            const int stage_count = k_bytes / BK;
+            const uint32_t full = smem_base + TMA_BARRIERS;
+            if (tid == 0) {
+                #pragma unroll
+                for (int s = 0; s < STAGES; ++s) mbarrier_init(full + 8 * s, 1);
+                asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+            }
+            __syncthreads();
+            auto load_tma = [&](int stage, int slot) {
+                if (tid == 0) {
+                    const uint32_t a_tile = smem_base + (uint32_t) slot * STAGE_BYTES;
+                    const uint32_t b_tile = a_tile + A_TILE_BYTES;
+                    const uint32_t barrier = full + 8 * slot;
+                    mbarrier_expect_bytes(barrier, A_TILE_BYTES + B_TILE_BYTES);
+                    const int x = stage * BK;
+                    tma_load_2d(a_tile, &a_map, x, m0, barrier);
+                    tma_load_2d(b_tile, &b_map, x, n0, barrier);
+                }
+            };
+            #pragma unroll
+            for (int stage = 0; stage < STAGES - 1; ++stage) {
+                if (stage < stage_count) load_tma(stage, stage);
+            }
+            int cur_slot = 0, next_slot = STAGES - 1;
+            uint32_t phase = 0;
+            for (int stage = 0; stage < stage_count; ++stage) {
+                if (stage > 0) __syncthreads();
+                const int next = stage + STAGES - 1;
+                if (next < stage_count) load_tma(next, next_slot);
+                next_slot = next_slot == STAGES - 1 ? 0 : next_slot + 1;
+                mbarrier_wait(full + 8 * cur_slot, phase);
+                const uint32_t stage_base = smem_base + (uint32_t) cur_slot * STAGE_BYTES;
+                if (++cur_slot == STAGES) {
+                    cur_slot = 0;
+                    phase ^= 1u;
+                }
+                uint32_t a_words[4], b_words[4];  // MX: this stage's scale words; the next stage's are loaded meanwhile
                 if constexpr (MX) {
-                    // the byte of this k32 block (block 2 stage + k / 32 of the row) moved to byte 0
-                    const uint32_t selector = (uint32_t) ((stage * 2 + k / 32) & 3);
-                    uint32_t a_scale[4], b_scale[4];
                     #pragma unroll
                     for (int t = 0; t < 4; ++t) {
-                        a_scale[t] = __byte_perm(a_words[t], 0u, selector);
-                        b_scale[t] = __byte_perm(b_words[t], 0u, selector);
+                        a_words[t] = a_scale_words[t];
+                        b_words[t] = b_scale_words[t];
+                    }
+                    if (stage + 1 < stage_count) load_scale_words(stage + 1, a_scale_words, b_scale_words);
+                }
+                uint64_t a_stage_words[4], b_stage_words[4];  // NVFP4: the same, both k steps of the stage in a word
+                if constexpr (A_FORMAT == NVFP4_OPERANDS) {
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        a_stage_words[t] = a_nvfp4_words[t];
+                        b_stage_words[t] = b_nvfp4_words[t];
+                    }
+                    // the last stage loads its own words again: no branch, and nothing read past a row's end
+                    load_nvfp4_words(min(stage + 1, stage_count - 1), a_nvfp4_words, b_nvfp4_words);
+                }
+                #pragma unroll
+                for (int k = 0; k < BK; k += 32) {
+                    uint32_t afrag[4][4], bfrag[4][2];
+                    const uint32_t k_flip = (uint32_t) k;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        ldmatrix_x4(afrag[i], stage_base + (a_ldm0[i] ^ k_flip));
                     }
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i)
+                    for (int pair = 0; pair < 2; ++pair) {
+                        uint32_t r[4];
+                        ldmatrix_x4(r, stage_base + (b_ldm0[pair] ^ k_flip));
+                        bfrag[2 * pair][0] = r[0];
+                        bfrag[2 * pair][1] = r[1];
+                        bfrag[2 * pair + 1][0] = r[2];
+                        bfrag[2 * pair + 1][1] = r[3];
+                    }
+                    if constexpr (MX) {
+                        // the byte of this k32 block (block 2 stage + k / 32 of the row) moved to byte 0
+                        const uint32_t selector = (uint32_t) ((stage * 2 + k / 32) & 3);
+                        uint32_t a_scale[4], b_scale[4];
                         #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            mma_mx_16832<A_FORMAT>(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1], a_scale[i], b_scale[j]);
+                        for (int t = 0; t < 4; ++t) {
+                            a_scale[t] = __byte_perm(a_words[t], 0u, selector);
+                            b_scale[t] = __byte_perm(b_words[t], 0u, selector);
                         }
-                } else if constexpr (A_FORMAT == NVFP4_OPERANDS) {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i)
                         #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            // k is 0 or 32: the k step's four scale bytes are bits k to k + 31 of the stage's word
-                            mma_nvfp4_16864(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1],
-                                            (uint32_t) (a_stage_words[i] >> k), (uint32_t) (b_stage_words[j] >> k));
-                        }
-                } else if constexpr (A_FORMAT == BF16_OPERANDS) {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i)
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                mma_mx_16832<A_FORMAT>(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1], a_scale[i], b_scale[j]);
+                            }
+                    } else if constexpr (A_FORMAT == NVFP4_OPERANDS) {
                         #pragma unroll
-                        for (int j = 0; j < 4; ++j) mma_16816(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1]);
-                } else {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i)
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                // k is 0 or 32: the k step's four scale bytes are bits k to k + 31 of the stage's word
+                                mma_nvfp4_16864(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1],
+                                                (uint32_t) (a_stage_words[i] >> k), (uint32_t) (b_stage_words[j] >> k));
+                            }
+                    } else if constexpr (A_FORMAT == BF16_OPERANDS) {
                         #pragma unroll
-                        for (int j = 0; j < 4; ++j) mma_fp8_16832<A_FORMAT>(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1]);
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) mma_16816(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1]);
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) mma_fp8_16832<A_FORMAT>(acc[i][j], afrag[i], bfrag[j][0], bfrag[j][1]);
+                    }
                 }
             }
         }
-        cp_async_wait<0>();
     };
 
     // per tensor: the two shifts; MX: the tensor core applied the scales; bf16 operands: none
@@ -779,30 +866,28 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
 
     // one call site of multiply, so that it is inlined and acc stays in registers
     constexpr int PRODUCTS = EPILOGUE == INPUT_GRADIENT_SUM ? 2 : 1;
+    uint16_t *first_smem = reinterpret_cast<uint16_t *>(smem + SUM_STAGES * SUM_STAGE_BYTES);
     #pragma unroll
     for (int product = 0; product < PRODUCTS; ++product) {
         if (product == 1) {
-            // the first product's values wait in second.first_out; the same thread reads them back below
-            // (in the epilogue's layout: each lane 8 consecutive columns, see below)
-            uint16_t *first_out = opaque_pointer(second.first_out);
+            // Stage the first product's masked bf16 values in shared memory (32 KiB) instead of DRAM (805 MB write +
+            // 805 MB read); exact same rounding and layout, zero global round-trip.
             uint32_t first_mask_words[8];
             load_mask_words(opaque_pointer(in_mask), first_mask_words);
+            const int n_local = warp_n * 32 + (lane & 3) * 8;
             #pragma unroll
             for (int i = 0; i < 4; ++i)
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
-                    const int m = m0 + warp_m * 64 + i * 16 + (lane >> 2) + h * 8;
+                    const int m_local = warp_m * 64 + i * 16 + (lane >> 2) + h * 8;
                     uint32_t pairs[4], values[4];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         pairs[j] = masked_pair(first_mask_words[i * 2 + h], acc[i][j][h * 2], acc[i][j][h * 2 + 1], j);
                     }
                     quad_transpose(pairs, values);
-                    const int n_lane = n0 + warp_n * 32 + (lane & 3) * 8;
-                    if (m < row_count && n_lane < n_width) {
-                        *(uint4 *) (first_out + (int64_t) m * n_width + n_lane) =
-                            make_uint4(values[0], values[1], values[2], values[3]);
-                    }
+                    *(uint4 *) (first_smem + m_local * BN + n_local) =
+                        make_uint4(values[0], values[1], values[2], values[3]);
                 }
             __syncthreads();  // every warp is done with the pipeline's slots before they are filled again
         }
@@ -810,11 +895,10 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
     }
     // The epilogue takes one row m of the warp's tile at a time (i, h): the four lanes of a quad hold columns 2 q and
     // 2 q + 1 of each of the four 8-column blocks j; after quad_transpose lane q holds all 8 columns of block q and
-    // stores them in one piece: 8 codes, 8 bf16 values, one mask byte. (Stored as computed, the codes went out in
-    // 2-byte and the mask in 1-byte pieces: partial 32-byte sectors, a third of the forward product's L2 sector
-    // operations, while it runs at the L2's limit; PLAN.md 2026-11-24.)
+    // stores them in one piece: 8 codes, 8 bf16 values, one mask byte (combined to one 32-bit store per quad).
     const int quad = lane & 3;
-    const int n_lane = n0 + warp_n * 32 + quad * 8;  // this lane's 8 columns after the transpose
+    const int n_local = warp_n * 32 + quad * 8;
+    const int n_lane = n0 + n_local;  // this lane's 8 columns after the transpose
     const bool columns_inside = warp_columns_inside;
     uint32_t mask_words[8];
     if constexpr (EPILOGUE != FORWARD_RELU) load_mask_words(in_mask, mask_words);
@@ -832,7 +916,8 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
     for (int i = 0; i < 4; ++i) {
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int m = m0 + warp_m * 64 + i * 16 + (lane >> 2) + h * 8;
+            const int m_local = warp_m * 64 + i * 16 + (lane >> 2) + h * 8;
+            const int m = m0 + m_local;
             uint32_t pairs[4], values[4];  // two bf16 values each: pairs by block j, values by column pair k
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -844,10 +929,25 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
                 }
             }
             quad_transpose(pairs, values);  // all lanes, before any of them leaves the row
+            uint32_t packed_mask_word = 0u;
+            if (EPILOGUE == FORWARD_RELU && out_mask != nullptr && !resolving) {
+                // Pack 4 consecutive mask bytes across the quad into one aligned 32-bit store (4x fewer stores/sectors).
+                uint32_t mask_byte = 0u;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t lo = values[k] & 0xFFFFu;
+                    const uint32_t hi = values[k] >> 16;
+                    mask_byte |= ((lo > 0u && lo < 0x8000u) || lo > 0xFF80u ? 1u : 0u) << (2 * k);
+                    mask_byte |= ((hi > 0u && hi < 0x8000u) || hi > 0xFF80u ? 1u : 0u) << (2 * k + 1);
+                }
+                packed_mask_word = mask_byte;
+                packed_mask_word |= __shfl_xor_sync(0xffffffffu, packed_mask_word, 1) << 8;
+                packed_mask_word |= __shfl_xor_sync(0xffffffffu, packed_mask_word, 2) << 16;
+            }
             if (m >= row_count || !columns_inside) continue;
             if constexpr (EPILOGUE == INPUT_GRADIENT_SUM) {
-                // the first product's values of these 8 columns, stored by this lane in the same layout
-                const uint4 first = *(const uint4 *) (second.first_out + (int64_t) m * n_width + n_lane);
+                // the first product's values of these 8 columns, staged in shared memory in the same layout
+                const uint4 first = *(const uint4 *) (first_smem + m_local * BN + n_local);
                 const uint32_t first_pairs[4] = {first.x, first.y, first.z, first.w};
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
@@ -884,15 +984,8 @@ linear_kernel(const uint8_t *__restrict__ a, const int32_t *__restrict__ a_shift
             }
             #pragma unroll
             for (int k = 0; k < 4; ++k) largest = max(largest, max(values[k] & 0x7FFFu, (values[k] >> 16) & 0x7FFFu));
-            if (EPILOGUE == FORWARD_RELU && out_mask != nullptr) {
-                // the ReLU mask byte of these 8 columns (the rule of spc_relu_mask_bf16: above zero, NaN included)
-                uint32_t mask_byte = 0u;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    mask_byte |= (bf16_bits_to_f32(values[k] & 0xFFFFu) <= 0.0f ? 0u : 1u) << (2 * k);
-                    mask_byte |= (bf16_bits_to_f32(values[k] >> 16) <= 0.0f ? 0u : 1u) << (2 * k + 1);
-                }
-                out_mask[(int64_t) m * mask_row_bytes + n_lane / 8] = (uint8_t) mask_byte;
+            if (EPILOGUE == FORWARD_RELU && out_mask != nullptr && quad == 0) {
+                *(uint32_t *) (out_mask + (int64_t) m * mask_row_bytes + (n0 + warp_n * 32) / 8) = packed_mask_word;
             }
         }
     }
@@ -944,19 +1037,26 @@ int launch_linear(cudaStream_t stream, const uint8_t *a, const int32_t *a_shift,
         return (int) cudaErrorInvalidValue;
     }
     if (row_count == 0) return (int) cudaSuccess;
+    CUtensorMap a_map{}, b_map{};
+    if constexpr (EPILOGUE != INPUT_GRADIENT_SUM) {
+        if (!encode_tn_map(&a_map, a, k_width, row_count, BM) || !encode_tn_map(&b_map, b, k_width, n_width, BN)) {
+            return (int) cudaErrorInvalidValue;
+        }
+    }
     const dim3 grid((n_width + BN - 1) / BN, (row_count + BM - 1) / BM);
 #define SPC_LAUNCH_LINEAR(FORMAT, MX)                                                                              \
     {                                                                                                              \
         static bool shared_memory_allowed = false;                                                                 \
+        constexpr int smem_bytes = KERNEL_SMEM_BYTES<EPILOGUE>;                                                    \
         auto kernel = linear_kernel<FORMAT, EPILOGUE, MX>;                                                         \
         if (!shared_memory_allowed) {                                                                              \
-            cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES); \
+            cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes); \
             if (error != cudaSuccess) return (int) error;                                                          \
             shared_memory_allowed = true;                                                                          \
         }                                                                                                          \
-        kernel<<<grid, THREADS, SMEM_BYTES, stream>>>(a, a_shift, a_scales, b, b_shift, b_scales, bias, in_mask,   \
-                                                      k_width, n_width, row_count, out, out_mask, amax_out,        \
-                                                      codes_out, second);                                          \
+        kernel<<<grid, THREADS, smem_bytes, stream>>>(a_map, b_map, a, a_shift, a_scales, b, b_shift, b_scales,    \
+                                                      bias, in_mask, k_width, n_width, row_count, out, out_mask,   \
+                                                      amax_out, codes_out, second);                                \
     }
     if constexpr (EPILOGUE == INPUT_GRADIENT_SUM) {
         SPC_LAUNCH_LINEAR(BF16_OPERANDS, false)
@@ -981,36 +1081,6 @@ int launch_linear(cudaStream_t stream, const uint8_t *a, const int32_t *a_shift,
 
 }  // namespace tn
 
-// cuTensorMapEncodeTiled through the runtime (no link against the driver library); null when the driver lacks it
-PFN_cuTensorMapEncodeTiled_v12000 tensor_map_encoder() {
-    static const PFN_cuTensorMapEncodeTiled_v12000 encoder = [] {
-        void *function = nullptr;
-        cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &function, 12000, cudaEnableDefault, &found) !=
-                cudaSuccess ||
-            found != cudaDriverEntryPointSuccess) {
-            return (PFN_cuTensorMapEncodeTiled_v12000) nullptr;
-        }
-        return (PFN_cuTensorMapEncodeTiled_v12000) function;
-    }();
-    return encoder;
-}
-
-// The weight gradient's TMA map of a row-major [rows][width] byte matrix (width a multiple of 16, base 16-byte
-// aligned): boxes of 128 columns x BK rows into tiles of 128-byte rows with the 128-byte swizzle (tile_offset), zeros
-// past the ends. A matrix of no rows gets one (never read).
-bool encode_rows_map(CUtensorMap *map, const uint8_t *base, int32_t width, int32_t rows) {
-    const PFN_cuTensorMapEncodeTiled_v12000 encode = tensor_map_encoder();
-    if (encode == nullptr) return false;
-    const cuuint64_t dims[2] = {(cuuint64_t) width, (cuuint64_t) std::max(rows, 1)};
-    const cuuint64_t strides[1] = {(cuuint64_t) width};
-    const cuuint32_t box[2] = {128, BK};
-    const cuuint32_t element_strides[2] = {1, 1};
-    return encode(map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t *>(base), dims, strides, box,
-                  element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
-}
-
 // Both entry points: shifts (per tensor) or scales (MX, per block), the other pair NULL.
 int launch_weight_gradient(cudaStream_t stream, const uint8_t *grad_out, const int32_t *grad_out_shift,
                            const uint8_t *grad_scales, int32_t grad_out_format, const uint8_t *in,
@@ -1024,27 +1094,31 @@ int launch_weight_gradient(cudaStream_t stream, const uint8_t *grad_out, const i
     if (mx ? in_scales == nullptr : (grad_out_shift == nullptr || in_shift == nullptr || in_scales != nullptr)) {
         return (int) cudaErrorInvalidValue;
     }
-    CUtensorMap grad_map;
+    CUtensorMap grad_map, in_map;
     if (!encode_rows_map(&grad_map, grad_out, out_width, rows)) return (int) cudaErrorInvalidValue;
+    if (!encode_rows_map(&in_map, in, in_width, rows)) return (int) cudaErrorInvalidValue;
     const int column_count = (in_width + BN - 1) / BN;
     const int rows_per_split = ((rows + splits - 1) / splits + BK - 1) / BK * BK;
     float *partial = workspace, *partial_bias = workspace + (int64_t) splits * out_width * in_width;
     const dim3 grid(column_count, (out_width + BM - 1) / BM, splits);
-    const auto launch = [&](auto kernel) {
-        // more than the default 48 KiB of shared memory: allowed per kernel and device, so at every launch (a host
-        // call of microseconds; a static flag here was shared by all four kernels, whose function pointers have one
-        // type, and the second kernel launched failed)
-        const cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
-        if (error != cudaSuccess) return error;
-        kernel<<<grid, THREADS, SMEM_BYTES, stream>>>(grad_map, grad_scales, in, in_scales, out_width, in_width, rows,
+    const auto launch = [&](auto kernel, bool &smem_allowed) {
+        if (!smem_allowed) {
+            const cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+            if (error != cudaSuccess) return error;
+            smem_allowed = true;
+        }
+        kernel<<<grid, THREADS, SMEM_BYTES, stream>>>(grad_map, grad_scales, in_map, in_scales, out_width, in_width, rows,
                                                       rows_per_split, partial, partial_bias);
         return cudaGetLastError();
     };
+    static bool allowed_e5m2_mx = false, allowed_e5m2 = false, allowed_e4m3_mx = false, allowed_e4m3 = false;
     cudaError_t error;
     if (grad_out_format == SPC_FP8_E5M2) {
-        error = mx ? launch(weight_gradient_kernel<SPC_FP8_E5M2, true>) : launch(weight_gradient_kernel<SPC_FP8_E5M2, false>);
+        error = mx ? launch(weight_gradient_kernel<SPC_FP8_E5M2, true>, allowed_e5m2_mx)
+                   : launch(weight_gradient_kernel<SPC_FP8_E5M2, false>, allowed_e5m2);
     } else {
-        error = mx ? launch(weight_gradient_kernel<SPC_FP8_E4M3, true>) : launch(weight_gradient_kernel<SPC_FP8_E4M3, false>);
+        error = mx ? launch(weight_gradient_kernel<SPC_FP8_E4M3, true>, allowed_e4m3_mx)
+                   : launch(weight_gradient_kernel<SPC_FP8_E4M3, false>, allowed_e4m3);
     }
     if (error != cudaSuccess) return (int) error;
     const int64_t threads_needed = std::max<int64_t>((int64_t) out_width * in_width / 4, out_width);

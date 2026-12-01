@@ -97,4 +97,32 @@ const uint16_t *muon_step(Device &device, MuonWorkspace &workspace, const MuonSt
 const uint16_t *muon_newton_schulz(Device &device, MuonWorkspace &workspace, int rows, int cols,
                                    std::span<const NewtonSchulzStep> schedule);
 
+// Batched Muon across all hidden matrices: one fused launch each for momentum, norm reduction, normalization and
+// apply, plus one captured multi-stream CUDA graph that runs all matrices' Newton-Schulz iterations concurrently.
+struct MuonBatchMatrix {
+    float *params = nullptr;
+    const float *grads = nullptr;
+    float *momentum_buffer = nullptr;
+    const double *grad_sum_squares = nullptr;
+    int rows = 0, cols = 0;
+};
+
+struct MuonBatchWorkspace {
+    uint16_t *x[2] = {nullptr, nullptr};
+    uint16_t *gram = nullptr;
+    uint16_t *polynomial = nullptr;
+    double *partial_scratch = nullptr;
+    double *sum_squares = nullptr;
+    SpcMuonBatchEntry *entries = nullptr;
+    void *lt_workspace = nullptr;
+    int32_t entry_count = 0;
+    int32_t total_blocks = 0;
+    cudaGraphExec_t graph_exec = nullptr;
+};
+
+void muon_batch_create(Device &device, MuonBatchWorkspace &workspace, std::span<const MuonBatchMatrix> matrices,
+                       std::span<const NewtonSchulzStep> schedule);
+void muon_batch_step(Device &device, const MuonBatchWorkspace &workspace, float max_grad_norm, double momentum,
+                     double learning_rate, double weight_decay, double update_rms);
+
 }  // namespace spc::gpu

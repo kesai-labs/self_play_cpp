@@ -119,11 +119,18 @@ void rollout_buffer_create(gpu::Device &device, RolloutBuffer &rollout, EnvPool 
     }
     SPC_CUDA(cudaEventCreateWithFlags(&rollout.main_stream_event, cudaEventDisableTiming));
     SPC_CUDA(cudaHostAlloc((void **) &rollout.host_actions, batch * 2 * sizeof(float), cudaHostAllocDefault));
-    // Page-locking the pool's observation buffer lets the copy to the GPU run without a staging copy, as the
-    // reference does with vecenv.pin_observations().
-    EnvPoolObservationBuffer observations = env_pool_observation_buffer(pool);
-    SPC_CUDA(cudaHostRegister(observations.data, observations.byte_count, cudaHostRegisterDefault));
-    rollout.registered_observations = observations.data;
+    // Page-locking the pool's transport buffers (observations plus rewards/terminals/truncations/masks) lets every
+    // H2D copy run directly over PCIe DMA without synchronous pageable host staging.
+    EnvPoolPinnedBuffers pinned = env_pool_pinned_buffers(pool);
+    SPC_CUDA(cudaHostRegister(pinned.observations.data, pinned.observations.byte_count, cudaHostRegisterDefault));
+    rollout.registered_observations = pinned.observations.data;
+    const EnvPoolObservationBuffer meta[4] = {pinned.rewards, pinned.terminals, pinned.truncations, pinned.masks};
+    for (int i = 0; i < 4; ++i) {
+        if (meta[i].data != nullptr && meta[i].byte_count > 0) {
+            SPC_CUDA(cudaHostRegister(meta[i].data, meta[i].byte_count, cudaHostRegisterDefault));
+            rollout.registered_meta[i] = meta[i].data;
+        }
+    }
 }
 
 void rollout_buffer_release_host(gpu::Device &device, RolloutBuffer &rollout) {
@@ -142,6 +149,12 @@ void rollout_buffer_release_host(gpu::Device &device, RolloutBuffer &rollout) {
     if (rollout.registered_observations != nullptr) {
         SPC_CUDA(cudaHostUnregister(rollout.registered_observations));
         rollout.registered_observations = nullptr;
+    }
+    for (void *&ptr : rollout.registered_meta) {
+        if (ptr != nullptr) {
+            SPC_CUDA(cudaHostUnregister(ptr));
+            ptr = nullptr;
+        }
     }
     if (rollout.host_actions != nullptr) {
         SPC_CUDA(cudaFreeHost(rollout.host_actions));
@@ -201,6 +214,8 @@ int64_t rollout_collect(gpu::Device &device, const Policy &policy, InferenceWork
         // the main stream continues once this batch's observations have arrived
         SPC_CUDA(cudaStreamWaitEvent(stream, rollout.copy_done_events[batch_step % 2], 0));
         queue_batch_step(device, policy, inference, rollout, buffers, batch, batch_step / batch_count, settings);
+        // Count observed valid slots while the GPU runs forward+sampling (host buffer stays live until env_pool_send).
+        policy_accumulate_slot_stats(policy.shape, batch.observations_float16, nullptr, batch_rows, timings.slot_stats);
 
         // While the GPU computes this batch's actions: as soon as the next batch's workers have finished, its
         // observations start their way to the GPU (27 to 54 MB over PCIe per batch), instead of after this
@@ -316,6 +331,7 @@ void collector_run(Collector &collector, int batch_index, const Policy &policy, 
     const BatchStepBuffers buffers{collector.raw_rewards, collector.raw_terminals, collector.raw_truncations,
                                    collector.raw_masks, collector.continuous_actions, collector.host_actions};
     collector.env_wait_seconds = 0.0;
+    collector.slot_stats = PolicySlotStats{};
     collector.error.clear();
     try {
         for (int step = 0; step < rollout.horizon; ++step) {
@@ -332,6 +348,8 @@ void collector_run(Collector &collector, int batch_index, const Policy &policy, 
                                      cudaMemcpyHostToDevice, stream));
             scheduler_acquire(scheduler, batch_index);
             queue_batch_step(collector.device, policy, collector.inference, rollout, buffers, batch, step, settings);
+            policy_accumulate_slot_stats(policy.shape, batch.observations_float16, nullptr, rollout.batch_agent_count,
+                                         collector.slot_stats);
             // The wait frees this thread's CPU for the simulator (blocking waits) and guarantees that the copies
             // have finished reading the pool's buffers before the batch's workers overwrite them.
             SPC_CUDA(cudaStreamSynchronize(stream));
@@ -415,6 +433,7 @@ int64_t rollout_collect_concurrent(gpu::Device &device, const Policy &policy, Ro
     for (const std::unique_ptr<Collector> &collector : collectors.collectors) {
         if (!collector->error.empty()) throw EnvError(collector->error);
         env_wait_sum += collector->env_wait_seconds;
+        policy_add_slot_stats(timings.slot_stats, collector->slot_stats);
     }
     timings.env_wait += env_wait_sum / batch_count;
     timings.gpu += scheduler.busy_seconds;

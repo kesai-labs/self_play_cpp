@@ -86,5 +86,8 @@ void drive_worker_destroy(DriveWorker *worker);
 // Returns the number of live cache entries. Throws EnvError.
 int preload_map_cache(const SimEnvConfig &env_config, std::span<const std::string> map_files);
 void release_map_cache(const SimEnvConfig &env_config, std::span<const std::string> map_files);
+// Same for an explicit subset of map paths (e.g. a rank's dedicated-maps slice).
+int preload_map_list(const SimEnvConfig &env_config, std::span<const std::string> map_files);
+void release_map_list(const SimEnvConfig &env_config, std::span<const std::string> map_files);
 
 }  // namespace spc

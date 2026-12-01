@@ -1,5 +1,6 @@
 #include "policy/policy.hpp"
 
+#include "base/float_formats.hpp"
 #include "gpu/linear.hpp"
 #include "gpu/slot_encoder_layout.hpp"
 
@@ -389,23 +390,66 @@ std::vector<HiddenMatrix> policy_hidden_matrices(const ParamLayout &layout) {
     return matrices;
 }
 
-PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8) {
+void policy_accumulate_slot_stats(const PolicyShape &shape, const uint16_t *observations, const int32_t *row_index,
+                                  int64_t row_count, PolicySlotStats &stats) {
+    if (observations == nullptr || row_count <= 0) return;
+    const size_t encoder_count = std::min<size_t>(shape.encoders.size(), SPC_PREPARE_MAX_ENCODERS);
+    const int64_t stride = shape.observation.row_float_count;
+    for (size_t e = 0; e < encoder_count; ++e) {
+        const SpcObsBlock &obs = shape.encoders[e].obs;
+        if (obs.count_column < 0) {
+            stats.valid_slot_sum[e] += (double) row_count * (double) obs.slot_count;
+            stats.nonempty_row_sum[e] += (double) row_count;
+            continue;
+        }
+        int64_t valid_sum = 0, nonempty = 0;
+        const int max_slots = obs.slot_count;
+        const int col = obs.count_column;
+        for (int64_t i = 0; i < row_count; ++i) {
+            const int64_t r = row_index != nullptr ? (int64_t) row_index[i] : i;
+            const int c = std::min(std::max((int) f16_bits_to_f32(observations[r * stride + col]), 0), max_slots);
+            valid_sum += c;
+            nonempty += c > 0 ? 1 : 0;
+        }
+        stats.valid_slot_sum[e] += (double) valid_sum;
+        stats.nonempty_row_sum[e] += (double) nonempty;
+    }
+    stats.row_count += row_count;
+}
+
+void policy_add_slot_stats(PolicySlotStats &dst, const PolicySlotStats &src) {
+    if (src.row_count <= 0) return;
+    for (size_t e = 0; e < SPC_PREPARE_MAX_ENCODERS; ++e) {
+        dst.valid_slot_sum[e] += src.valid_slot_sum[e];
+        dst.nonempty_row_sum[e] += src.nonempty_row_sum[e];
+    }
+    dst.row_count += src.row_count;
+}
+
+PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const Fp8Options &fp8,
+                                               const PolicySlotStats *slot_stats) {
     constexpr double FLOPS_PER_MULTIPLY_ADD = 2.0;
     PolicyFlops flops;
     // native FP8: the encoders' second-layer product in the forward pass (SpcSlotEncoderWeights::fp8_normed 2); with
-    // fp8_native_trunk also the trunk's three products and the encoders' second-layer input gradient (their backward
-    // kernel with a SpcSlotEncoderFp8Gradient). The encoders' second-layer weight gradient stays a float32 sum on the
-    // CUDA cores (the W2 kernel).
+    // fp8_native_trunk also the trunk's three products, the encoders' second-layer input gradient, and (for non-MX
+    // widths 128/256 with slot_count <= 64) the packed FP8 tensor-core W2 weight-gradient kernel.
     const bool native_encoder_forward = fp8.native && fp8.emulation != Fp8Emulation::disabled;
     const bool native_trunk = fp8_native_trunk(fp8) && relu_trunk(shape);
-    // nvfp4: the layer's forward product and input gradient are FP4 products (its weight gradient stays FP8)
+    const bool use_stats = slot_stats != nullptr && slot_stats->row_count > 0;
+    // nvfp4: the layer's forward product and input gradient are FP4 products (its weight gradient stays FP8).
+    // backward_rows: when >= 0, overrides rows_per_transition for both backward products (input gradient and weight
+    // gradient). Used for max-pooled encoder W2, where max-pooling routes each output channel's gradient to at most
+    // 1 winning slot per non-empty row, so both dNormed = dY @ W2 and dW2 = dY^T @ normed have only 2 * D * D
+    // nonzero FLOPs per non-empty row regardless of slot count.
     auto add_layer = [&](double rows_per_transition, double in_width, double out_width, bool reads_observations,
                          bool fp8_forward, bool fp8_input_gradient = false, bool fp8_weight_gradient = false,
-                         bool nvfp4 = false) {
-        double layer_flops = FLOPS_PER_MULTIPLY_ADD * rows_per_transition * in_width * out_width;
-        double weight_gradient_flops = layer_flops;
+                         bool nvfp4 = false, double backward_rows = -1.0) {
+        const double layer_flops = FLOPS_PER_MULTIPLY_ADD * rows_per_transition * in_width * out_width;
+        const double bwd_rows = backward_rows >= 0.0 ? backward_rows : rows_per_transition;
+        const double bwd_flops = FLOPS_PER_MULTIPLY_ADD * bwd_rows * in_width * out_width;
         // observations need no gradient, so an encoder's first layer only computes its weight gradient
-        double input_gradient_flops = reads_observations ? 0.0 : layer_flops;
+        const double weight_gradient_flops = bwd_flops;
+        const double input_gradient_flops = reads_observations ? 0.0 : bwd_flops;
         flops.forward += layer_flops;
         flops.forward_and_backward += layer_flops + weight_gradient_flops + input_gradient_flops;
         if (fp8_forward) {
@@ -417,12 +461,23 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const F
     };
     for (Network network : {Network::actor, Network::critic}) {
         // a shared network runs its backbone once for both heads
-        for (const EncoderShape &encoder : shape.encoders) {
+        for (size_t e = 0; e < shape.encoders.size(); ++e) {
             if (!has_own_backbone(shape, network)) break;
-            // the reference counts the ego and context encoders as one row, like every non-slot layer
-            double rows = encoder.obs.slot_count;
-            add_layer(rows, encoder.obs.feature_count, encoder.width, true, false);
-            add_layer(rows, encoder.width, encoder.width, false, native_encoder_forward, native_trunk);
+            const EncoderShape &encoder = shape.encoders[e];
+            const double active_slots =
+                use_stats && e < SPC_PREPARE_MAX_ENCODERS
+                    ? slot_stats->valid_slot_sum[e] / (double) slot_stats->row_count
+                    : (double) encoder.obs.slot_count;
+            const double w2_grad_rows =
+                use_stats && e < SPC_PREPARE_MAX_ENCODERS
+                    ? slot_stats->nonempty_row_sum[e] / (double) slot_stats->row_count
+                    : 1.0;
+            const bool native_w2_grad = native_trunk && !fp8.block_scaling &&
+                                        (encoder.width == 128 || encoder.width == 256) &&
+                                        encoder.obs.slot_count <= 64;
+            add_layer(active_slots, encoder.obs.feature_count, encoder.width, true, false);
+            add_layer(active_slots, encoder.width, encoder.width, false, native_encoder_forward, native_trunk,
+                      native_w2_grad, false, w2_grad_rows);
         }
         for (int layer = 0; layer < shape.sizes.backbone_layer_count && has_own_backbone(shape, network); ++layer) {
             add_layer(1.0, trunk_input_width(shape, layer), shape.sizes.hidden_width, false, native_trunk, native_trunk,
@@ -555,6 +610,23 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
             }
         }
     }
+    // Precompute the shared-network inference side-stream encoder partition once (largest work first).
+    {
+        std::vector<size_t> order(shape.encoders.size());
+        for (size_t e = 0; e < order.size(); ++e) order[e] = e;
+        const auto work = [&](size_t e) { return (int64_t) shape.encoders[e].obs.slot_count * shape.encoders[e].width; };
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return work(a) > work(b); });
+        int64_t main_work = 0, side_work = 0;
+        policy.inference_side_encoders = 0u;
+        for (size_t e : order) {
+            if (side_work < main_work) {
+                policy.inference_side_encoders |= 1u << e;
+                side_work += work(e);
+            } else {
+                main_work += work(e);
+            }
+        }
+    }
 }
 
 void policy_refresh_weights(gpu::Device &device, Policy &policy) {
@@ -600,13 +672,14 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
                 // policy.fp8_amax then holds the largest magnitude of the unrounded weights (the cast's first pass, or
                 // the first rounding's), which is what each rounding's own first pass would find again
                 if (policy.fp8.native) {
+                    // w2_chunked is unused in native mode (w2_fp8_chunked is read); keep w2 rounded for parity tests
                     SPC_CUDA(spc_fp8_round_bf16_with_amax(device.stream, buffers.w2, weight_count, SPC_FP8_E4M3,
                                                           policy.fp8_amax));
                 } else {
                     fp8_round(device, buffers.w2, weight_count, SPC_FP8_E4M3, policy.fp8_amax);
+                    SPC_CUDA(spc_fp8_round_bf16_with_amax(device.stream, buffers.w2_chunked, weight_count, SPC_FP8_E4M3,
+                                                          policy.fp8_amax));
                 }
-                SPC_CUDA(spc_fp8_round_bf16_with_amax(device.stream, buffers.w2_chunked, weight_count, SPC_FP8_E4M3,
-                                                      policy.fp8_amax));
             }
         }
         for (int layer = 0; layer < shape.sizes.backbone_layer_count && own_backbone; ++layer) {
@@ -643,9 +716,6 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
                     SPC_CUDA(spc_fp8_transpose_codes(device.stream, weights.trunk_weight_codes[layer],
                                                      shape.sizes.hidden_width, in_width,
                                                      weights.trunk_weight_codes_transposed[layer]));
-                    // the cast's first pass found the largest magnitude of these values (policy.fp8_amax)
-                    SPC_CUDA(spc_fp8_round_bf16_with_amax(device.stream, weights.trunk_weight[layer], weight_count,
-                                                          SPC_FP8_E4M3, policy.fp8_amax));
                 } else {
                     fp8_round(device, weights.trunk_weight[layer], weight_count, SPC_FP8_E4M3, policy.fp8_amax);
                 }
@@ -943,22 +1013,7 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
         // less): each kernel's last wave leaves SMs idle that the other stream's kernels take. They write disjoint
         // columns and raise one amax word atomically.
         prepare_encoders(Network::actor, device.stream);
-        uint32_t side_encoders = 0u;
-        {
-            std::vector<size_t> order(shape.encoders.size());
-            for (size_t e = 0; e < order.size(); ++e) order[e] = e;
-            const auto work = [&](size_t e) { return (int64_t) shape.encoders[e].obs.slot_count * shape.encoders[e].width; };
-            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return work(a) > work(b); });
-            int64_t main_work = 0, side_work = 0;
-            for (size_t e : order) {
-                if (side_work < main_work) {
-                    side_encoders |= 1u << e;
-                    side_work += work(e);
-                } else {
-                    main_work += work(e);
-                }
-            }
-        }
+        const uint32_t side_encoders = policy.inference_side_encoders;
         launch_encoders(Network::actor, gpu::device_fork(device), workspace.features_a, side_encoders);
         launch_encoders(Network::actor, device.stream, workspace.features_a, all_encoders & ~side_encoders);
         gpu::device_join(device);

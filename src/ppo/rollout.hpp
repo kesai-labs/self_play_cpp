@@ -53,6 +53,7 @@ struct RolloutBuffer {
     // host
     float *host_actions = nullptr;          // page-locked [batch_agent_count][2]
     void *registered_observations = nullptr;  // the env pool's observation buffer, page-locked for this device
+    void *registered_meta[4] = {nullptr, nullptr, nullptr, nullptr};  // rewards, terminals, truncations, masks
 
     // The observation copies run on copy_stream; copy_done_events[i % 2] marks the end of batch step i's copy,
     // and the main stream waits for it before that batch's forward pass. main_stream_event orders the copy stream
@@ -92,6 +93,8 @@ struct RolloutTimings {
     // steps for which that is possible (all but the first of a rollout).
     int64_t batch_steps_received_ahead = 0;
     int64_t batch_steps_after_the_first = 0;
+    // Observed per-encoder valid-slot sums across collected transitions, for true hardware-utilization MFU.
+    PolicySlotStats slot_stats;
 };
 
 // Collects `horizon` steps for every agent into the buffer. Expects the pool in the state after
@@ -124,6 +127,7 @@ struct Collector {
     float *host_actions = nullptr;        // page-locked [batch_agent_count][2]
     // results of the last rollout
     double env_wait_seconds = 0.0;        // waiting for the batch's workers
+    PolicySlotStats slot_stats;           // valid-slot counts observed by this collector
     std::string error;                    // not empty: the batch's workers failed (EnvError text)
 };
 

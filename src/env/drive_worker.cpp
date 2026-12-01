@@ -208,4 +208,28 @@ void release_map_cache(const SimEnvConfig &env_config, std::span<const std::stri
     }
 }
 
+int preload_map_list(const SimEnvConfig &env_config, std::span<const std::string> map_files) {
+    SPC_CHECK(!map_files.empty(), "preload_map_list requires at least one map");
+    std::vector<const char *> pointers;
+    pointers.reserve(map_files.size());
+    for (const std::string &path : map_files) pointers.push_back(path.c_str());
+    char error[SIM_ERROR_CAPACITY] = {};
+    int cached = sim_map_cache_preload(&env_config, pointers.data(), static_cast<int>(pointers.size()), error,
+                                       sizeof error);
+    if (cached < 0) throw EnvError(error);
+    return cached;
+}
+
+void release_map_list(const SimEnvConfig &env_config, std::span<const std::string> map_files) {
+    if (map_files.empty()) return;
+    std::vector<const char *> pointers;
+    pointers.reserve(map_files.size());
+    for (const std::string &path : map_files) pointers.push_back(path.c_str());
+    char error[SIM_ERROR_CAPACITY] = {};
+    if (sim_map_cache_release(&env_config, pointers.data(), static_cast<int>(pointers.size()), error, sizeof error)
+        != 0) {
+        throw EnvError(error);
+    }
+}
+
 }  // namespace spc

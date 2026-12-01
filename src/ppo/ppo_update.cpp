@@ -36,7 +36,50 @@ void update_workspace_create(gpu::Device &device, UpdateWorkspace &workspace, co
     }
     workspace.adamw_skip = gpu::device_alloc<uint8_t>(device, skip.size(), "update.adamw_skip");
     gpu::device_upload(device, workspace.adamw_skip, skip);
+
+    // Compact index lists of non-Muon parameters (0.6 % of the model) so AdamW launches only over active params.
+    const NetworkParamOffsets &actor = policy.layout.networks[(int) Network::actor];
+    const NetworkParamOffsets &critic = policy.layout.networks[(int) Network::critic];
+    const std::array<std::pair<int64_t, int64_t>, 2> group_ranges = {{{actor.begin, actor.end}, {critic.begin, critic.end}}};
+    std::vector<int32_t> all_indices;
+    for (int g = 0; g < 2; ++g) {
+        std::vector<int32_t> group_indices;
+        const int64_t begin = group_ranges[(size_t) g].first, end = group_ranges[(size_t) g].second;
+        for (int64_t i = begin; i < end; ++i) {
+            if (skip[(size_t) i] == 0) {
+                group_indices.push_back((int32_t) (i - begin));
+                all_indices.push_back((int32_t) i);
+            }
+        }
+        workspace.adamw_index_count[g] = (int64_t) group_indices.size();
+        if (!group_indices.empty()) {
+            workspace.adamw_indices[g] = gpu::device_alloc<int32_t>(device, group_indices.size(), "update.adamw_indices");
+            gpu::device_upload(device, workspace.adamw_indices[g], group_indices);
+        }
+    }
+    workspace.adamw_index_count_all = (int64_t) all_indices.size();
+    if (!all_indices.empty()) {
+        workspace.adamw_indices_all = gpu::device_alloc<int32_t>(device, all_indices.size(), "update.adamw_indices_all");
+        gpu::device_upload(device, workspace.adamw_indices_all, all_indices);
+    }
+
     gpu::muon_workspace_create(device, workspace.muon, largest_matrix, largest_short_side);
+    // Batched concurrent CUDA-graph Muon for the standard separate-grad-clip layout (PpoSettings::separate_grad_clip).
+    std::vector<gpu::MuonBatchMatrix> batch_matrices;
+    batch_matrices.reserve(workspace.muon_matrices.size());
+    for (const HiddenMatrix &matrix : workspace.muon_matrices) {
+        const int group = matrix.offset >= critic.begin ? 1 : 0;
+        batch_matrices.push_back(gpu::MuonBatchMatrix{
+            .params = policy.params + matrix.offset,
+            .grads = policy.grads + matrix.offset,
+            .momentum_buffer = workspace.first_moment + matrix.offset,
+            .grad_sum_squares = workspace.grad_sum_squares + group,
+            .rows = matrix.rows,
+            .cols = matrix.cols,
+        });
+    }
+    gpu::muon_batch_create(device, workspace.muon_batch, batch_matrices, gpu::NEWTON_SCHULZ_PUFFERLIB);
+    workspace.muon_batch_separate_clip = true;
 }
 
 const char *optimizer_name(bool muon) { return muon ? "muon" : "adamw"; }
@@ -51,16 +94,21 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
     const int action_count = policy.shape.sizes.action_count;
 
     // ---- advantage mean and unbiased std over the minibatches of all ranks (rl.py:502-517)
+    // Single-pass float64 sum & sum-of-squares, started asynchronously on the comm stream so its NCCL all-reduce
+    // overlaps with the first chunk's input preparation and forward pass before spc_ppo_policy_loss reads it.
     gpu::device_stage(device, "advantage statistics");
     const int64_t total_count = row_count * comm.world_size;
-    SPC_CUDA(spc_indexed_sum(stream, rollout.advantages, row_index, row_count, workspace.partial_scratch,
-                             workspace.advantage_sums));
-    comm_allreduce_sum_device_f64(comm, device, workspace.advantage_sums, 1);
-    SPC_CUDA(spc_indexed_squared_deviation(stream, rollout.advantages, row_index, row_count, workspace.advantage_sums,
-                                           total_count, workspace.partial_scratch, workspace.advantage_sums + 1));
-    comm_allreduce_sum_device_f64(comm, device, workspace.advantage_sums + 1, 1);
-    SPC_CUDA(spc_finish_advantage_stats(stream, workspace.advantage_sums, workspace.advantage_sums + 1, total_count,
-                                        workspace.advantage_stats));
+    SPC_CUDA(spc_indexed_sum_and_sq(stream, rollout.advantages, row_index, row_count, workspace.partial_scratch,
+                                    workspace.advantage_sums));
+    const bool overlap_adv_reduce = comm.world_size > 1 && device.stage_profile == nullptr;
+    if (overlap_adv_reduce) {
+        comm_allreduce_sum_device_f64_start(comm, device, workspace.advantage_sums, 2);
+    } else {
+        comm_allreduce_sum_device_f64(comm, device, workspace.advantage_sums, 2);
+        SPC_CUDA(spc_finish_advantage_stats_from_moments(stream, workspace.advantage_sums, total_count,
+                                                         workspace.advantage_stats));
+    }
+    bool advantage_stats_ready = !overlap_adv_reduce;
 
     const float mean_scale = 1.0f / (float) row_count;
     // each rank contributes 1 / world_size of the averaged gradient
@@ -78,6 +126,12 @@ void ppo_accumulate_minibatch(gpu::Device &device, Comm &comm, Policy &policy, U
             policy_forward_train_shared(device, policy, workspace.train, chunk_row_count);
         } else {
             policy_forward_train(device, policy, Network::actor, workspace.train, chunk_row_count);
+        }
+        if (!advantage_stats_ready) {
+            comm_allreduce_join(comm, device);
+            SPC_CUDA(spc_finish_advantage_stats_from_moments(stream, workspace.advantage_sums, total_count,
+                                                             workspace.advantage_stats));
+            advantage_stats_ready = true;
         }
         SpcPolicyLoss policy_loss{
             .logits = workspace.train.head_out,
@@ -201,55 +255,85 @@ void ppo_optimizer_step(gpu::Device &device, Comm &comm, Policy &policy, UpdateW
         const int64_t begin = groups[group].begin, count = groups[group].end - groups[group].begin;
         SPC_CUDA(spc_sum_squares(stream, policy.grads + begin, count, workspace.partial_scratch,
                                  workspace.grad_sum_squares + group));
-        // PyTorch passes these Python floats to float32 tensor operations: computed in double, used as float32
-        SpcAdamW adamw{
-            .params = policy.params + begin,
-            .grads = policy.grads + begin,
-            .first_moment = workspace.first_moment + begin,
-            .second_moment = workspace.second_moment + begin,
-            .grad_sum_squares = workspace.grad_sum_squares + group,
-            .n = count,
-            .max_grad_norm = settings.max_grad_norm,
-            .decay_factor = (float) (1.0 - learning_rate * settings.adam_weight_decay),
-            .one_minus_beta1 = (float) (1.0 - settings.adam_beta1),
-            .beta2 = (float) settings.adam_beta2,
-            .one_minus_beta2 = (float) (1.0 - settings.adam_beta2),
-            .step_size = (float) (learning_rate / bias_correction1),
-            .bias_correction2_sqrt = (float) std::sqrt(bias_correction2),
-            .eps = (float) settings.adam_eps,
-            .skip = settings.muon ? workspace.adamw_skip + begin : nullptr,
-        };
-        SPC_CUDA(spc_adamw_step(stream, &adamw));
+        if (settings.muon) {
+            // Compact launch over only the ~0.6 % non-Muon parameters instead of scanning the whole skip array.
+            const int32_t *indices = group_count == 1 ? workspace.adamw_indices_all : workspace.adamw_indices[group];
+            const int64_t index_count =
+                group_count == 1 ? workspace.adamw_index_count_all : workspace.adamw_index_count[group];
+            SpcAdamWIndexed adamw{
+                .params = policy.params + begin,
+                .grads = policy.grads + begin,
+                .first_moment = workspace.first_moment + begin,
+                .second_moment = workspace.second_moment + begin,
+                .grad_sum_squares = workspace.grad_sum_squares + group,
+                .indices = indices,
+                .index_count = index_count,
+                .max_grad_norm = settings.max_grad_norm,
+                .decay_factor = (float) (1.0 - learning_rate * settings.adam_weight_decay),
+                .one_minus_beta1 = (float) (1.0 - settings.adam_beta1),
+                .beta2 = (float) settings.adam_beta2,
+                .one_minus_beta2 = (float) (1.0 - settings.adam_beta2),
+                .step_size = (float) (learning_rate / bias_correction1),
+                .bias_correction2_sqrt = (float) std::sqrt(bias_correction2),
+                .eps = (float) settings.adam_eps,
+            };
+            SPC_CUDA(spc_adamw_step_indexed(stream, &adamw));
+        } else {
+            // PyTorch passes these Python floats to float32 tensor operations: computed in double, used as float32
+            SpcAdamW adamw{
+                .params = policy.params + begin,
+                .grads = policy.grads + begin,
+                .first_moment = workspace.first_moment + begin,
+                .second_moment = workspace.second_moment + begin,
+                .grad_sum_squares = workspace.grad_sum_squares + group,
+                .n = count,
+                .max_grad_norm = settings.max_grad_norm,
+                .decay_factor = (float) (1.0 - learning_rate * settings.adam_weight_decay),
+                .one_minus_beta1 = (float) (1.0 - settings.adam_beta1),
+                .beta2 = (float) settings.adam_beta2,
+                .one_minus_beta2 = (float) (1.0 - settings.adam_beta2),
+                .step_size = (float) (learning_rate / bias_correction1),
+                .bias_correction2_sqrt = (float) std::sqrt(bias_correction2),
+                .eps = (float) settings.adam_eps,
+                .skip = nullptr,
+            };
+            SPC_CUDA(spc_adamw_step(stream, &adamw));
+        }
+    }
+    if (group_count == 1) {
+        // one norm for everything: report it for both groups (and let muon_batch read grad_sum_squares + 1 too)
+        SPC_CUDA(cudaMemcpyAsync(workspace.grad_sum_squares + 1, workspace.grad_sum_squares, sizeof(double),
+                                 cudaMemcpyDeviceToDevice, stream));
     }
     if (settings.muon) {
         // the hidden matrices, each clipped by the norm of the group it belongs to (both norms are final above)
         gpu::device_stage(device, "optimizer step: muon");
-        for (const HiddenMatrix &matrix : workspace.muon_matrices) {
-            const int group = group_count == 2 && matrix.offset >= groups[1].begin ? 1 : 0;
-            SPC_CHECK(matrix.offset >= groups[group].begin &&
-                      matrix.offset + (int64_t) matrix.rows * matrix.cols <= groups[group].end);
-            gpu::MuonStep muon{
-                .params = policy.params + matrix.offset,
-                .grads = policy.grads + matrix.offset,
-                .momentum_buffer = workspace.first_moment + matrix.offset,
-                .grad_sum_squares = workspace.grad_sum_squares + group,
-                .rows = matrix.rows,
-                .cols = matrix.cols,
-                .max_grad_norm = settings.max_grad_norm,
-                .momentum = settings.muon_momentum,
-                .learning_rate = learning_rate,
-                .weight_decay = settings.muon_weight_decay,
-                .update_rms = settings.muon_update_rms,
-                .schedule = gpu::NEWTON_SCHULZ_PUFFERLIB,
-            };
-            gpu::muon_step(device, workspace.muon, muon);
+        if (workspace.muon_batch.graph_exec != nullptr) {
+            gpu::muon_batch_step(device, workspace.muon_batch, settings.max_grad_norm, settings.muon_momentum,
+                                 learning_rate, settings.muon_weight_decay, settings.muon_update_rms);
+        } else {
+            for (const HiddenMatrix &matrix : workspace.muon_matrices) {
+                const int group = group_count == 2 && matrix.offset >= groups[1].begin ? 1 : 0;
+                SPC_CHECK(matrix.offset >= groups[group].begin &&
+                          matrix.offset + (int64_t) matrix.rows * matrix.cols <= groups[group].end);
+                gpu::MuonStep muon{
+                    .params = policy.params + matrix.offset,
+                    .grads = policy.grads + matrix.offset,
+                    .momentum_buffer = workspace.first_moment + matrix.offset,
+                    .grad_sum_squares = workspace.grad_sum_squares + group,
+                    .rows = matrix.rows,
+                    .cols = matrix.cols,
+                    .max_grad_norm = settings.max_grad_norm,
+                    .momentum = settings.muon_momentum,
+                    .learning_rate = learning_rate,
+                    .weight_decay = settings.muon_weight_decay,
+                    .update_rms = settings.muon_update_rms,
+                    .schedule = gpu::NEWTON_SCHULZ_PUFFERLIB,
+                };
+                gpu::muon_step(device, workspace.muon, muon);
+            }
         }
         gpu::device_stage(device, "optimizer step");
-    }
-    if (group_count == 1) {
-        // one norm for everything: report it for both groups
-        SPC_CUDA(cudaMemcpyAsync(workspace.grad_sum_squares + 1, workspace.grad_sum_squares, sizeof(double),
-                                 cudaMemcpyDeviceToDevice, stream));
     }
     policy_refresh_weights(device, policy);
     SPC_CUDA(spc_zero_f32(stream, policy.grads, layout.total_count));

@@ -484,11 +484,15 @@ int spc_valid_statistics(spc_stream_t stream, const float *advantages, const flo
 // partial_scratch: f64 [spc_reduce_partial_count(row_count)].
 int spc_indexed_sum(spc_stream_t stream, const float *values, const int32_t *row_index, int64_t row_count,
                     double *partial_scratch, double *sum_out);
+int spc_indexed_sum_and_sq(spc_stream_t stream, const float *values, const int32_t *row_index, int64_t row_count,
+                           double *partial_scratch, double *sums_out);
 int spc_indexed_squared_deviation(spc_stream_t stream, const float *values, const int32_t *row_index,
                                   int64_t row_count, const double *sum_in, int64_t total_count,
                                   double *partial_scratch, double *sum_out);
 int spc_finish_advantage_stats(spc_stream_t stream, const double *sum_in, const double *squared_deviation_in,
                                int64_t total_count, float *stats_out);
+int spc_finish_advantage_stats_from_moments(spc_stream_t stream, const double *sums_in, int64_t total_count,
+                                            float *stats_out);
 
 // Clipped policy loss and entropy bonus of one chunk of a minibatch: writes d loss / d logits and adds the chunk's
 // share of the minibatch means to stat_sums = { policy_loss, entropy, approx_kl, clipfrac }.
@@ -562,6 +566,25 @@ typedef struct SpcAdamW {
     const uint8_t *skip;          // u8 [n] or null
 } SpcAdamW;
 int spc_adamw_step(spc_stream_t stream, const SpcAdamW *step);
+// Indexed AdamW over only the non-Muon parameter indices (0..index_count) within params/grads/moments.
+typedef struct SpcAdamWIndexed {
+    float *params;
+    const float *grads;
+    float *first_moment;
+    float *second_moment;
+    const double *grad_sum_squares;  // device f64 [1]
+    const int32_t *indices;          // device i32 [index_count]
+    int64_t index_count;
+    float max_grad_norm;
+    float decay_factor;
+    float one_minus_beta1;
+    float beta2;
+    float one_minus_beta2;
+    float step_size;
+    float bias_correction2_sqrt;
+    float eps;
+} SpcAdamWIndexed;
+int spc_adamw_step_indexed(spc_stream_t stream, const SpcAdamWIndexed *step);
 
 // Muon's element-wise steps on one weight matrix of n values (gpu/muon.hpp runs the whole step: these, a Newton-Schulz
 // iteration of bf16 products, and the parameter update). The arithmetic is that of torch.optim.Muon (PyTorch 2.12,
@@ -597,6 +620,28 @@ int spc_muon_normalize(spc_stream_t stream, uint16_t *x, int64_t n, const double
 // (torch: param.mul_(1 - lr * weight_decay); param.add_(update, alpha=-adjusted_lr)).
 int spc_muon_apply(spc_stream_t stream, float *params, const uint16_t *orthogonalized, int64_t n, float decay_factor,
                    float step_size);
+
+// Batched Muon element-wise kernels: one launch across all hidden matrices.
+typedef struct SpcMuonBatchEntry {
+    float *params;
+    const float *grads;
+    float *momentum_buffer;
+    const double *grad_sum_squares;
+    uint16_t *x_in;
+    const uint16_t *x_out;
+    double *partial_scratch;
+    double *sum_squares;
+    double sqrt_max_side;
+    int64_t n;
+    int32_t block_offset;
+    int32_t block_count;
+} SpcMuonBatchEntry;
+int spc_muon_momentum_batch(spc_stream_t stream, const SpcMuonBatchEntry *entries, int32_t entry_count,
+                            int32_t total_blocks, float max_grad_norm, float first_weight, float momentum);
+int spc_muon_normalize_batch(spc_stream_t stream, const SpcMuonBatchEntry *entries, int32_t entry_count,
+                             int32_t total_blocks, float eps);
+int spc_muon_apply_batch(spc_stream_t stream, const SpcMuonBatchEntry *entries, int32_t entry_count,
+                         int32_t total_blocks, float decay_factor, double learning_rate, double update_rms);
 
 // values[i] = 0
 int spc_zero_f32(spc_stream_t stream, float *values, int64_t n);

@@ -383,8 +383,13 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     RankLogPayload payload;
     payload.sps = window_steps > 0 && window_seconds > 0.0 ? (double) window_steps / window_seconds : 0.0;
     payload.agent_steps = (double) trainer.counters.global_step;
+    const PolicyFlops window_flops =
+        trainer.window_rollout_timings.slot_stats.row_count > 0
+            ? policy_matmul_flops_per_transition(trainer.policy.shape, trainer.policy.fp8,
+                                                 &trainer.window_rollout_timings.slot_stats)
+            : trainer.flops;
     const FlopWindow flop_window =
-        trainer_flop_window(window_steps, trainer.window_trained_transitions, trainer.flops,
+        trainer_flop_window(window_steps, trainer.window_trained_transitions, window_flops,
                             trainer.peaks, window_seconds, trainer.window_rollout_seconds,
                             trainer.window_update_seconds);
     payload.flops[0] = flop_window.model;
@@ -934,6 +939,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         trainer.window_rollout_timings.cpu += timings.cpu;
         trainer.window_rollout_timings.batch_steps_received_ahead += timings.batch_steps_received_ahead;
         trainer.window_rollout_timings.batch_steps_after_the_first += timings.batch_steps_after_the_first;
+        policy_add_slot_stats(trainer.window_rollout_timings.slot_stats, timings.slot_stats);
 
         // ---- update (PPOTrainer.train)
         const Clock::time_point update_start = Clock::now();

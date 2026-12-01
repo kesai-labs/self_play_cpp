@@ -471,3 +471,94 @@ TEST_CASE(adamw_leaves_the_elements_of_muon_matrices_alone) {
     }
     gpu::device_close(device);
 }
+
+// Batched CUDA-graphed Muon (muon_batch_create / muon_batch_step) against sequential muon_step across wide, tall, and
+// square shapes over multiple steps with varying learning rates and gradient norms: every parameter and momentum
+// element must match bit for bit.
+TEST_CASE(muon_batch_step_matches_sequential_muon_step_bit_for_bit) {
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    struct Shape {
+        int rows, cols;
+    };
+    const std::vector<Shape> shapes = {
+        {1024, 1152}, {1024, 1024}, {256, 1024}, {256, 256}, {128, 128}, {300, 64},
+    };
+    int64_t max_n = 0;
+    int max_short = 0;
+    struct MatrixBuffers {
+        int rows = 0, cols = 0;
+        int64_t n = 0;
+        float *seq_params = nullptr, *seq_momentum = nullptr;
+        float *batch_params = nullptr, *batch_momentum = nullptr;
+        float *grads = nullptr;
+    };
+    std::vector<MatrixBuffers> bufs(shapes.size());
+    std::vector<gpu::MuonBatchMatrix> batch_matrices(shapes.size());
+    double *grad_sum_squares = upload(device, std::vector<double>{4.0}, "grad_sum_squares");
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const int rows = shapes[i].rows, cols = shapes[i].cols;
+        const int64_t n = (int64_t) rows * cols;
+        max_n = std::max(max_n, n);
+        max_short = std::max(max_short, std::min(rows, cols));
+        const std::vector<float> init_p = random_values(n, 0.1f, (uint32_t) (50 + i * 3));
+        const std::vector<float> init_m = random_values(n, 5e-5f, (uint32_t) (51 + i * 3));
+        bufs[i] = MatrixBuffers{
+            .rows = rows,
+            .cols = cols,
+            .n = n,
+            .seq_params = upload(device, init_p, "seq_params"),
+            .seq_momentum = upload(device, init_m, "seq_momentum"),
+            .batch_params = upload(device, init_p, "batch_params"),
+            .batch_momentum = upload(device, init_m, "batch_momentum"),
+            .grads = gpu::device_alloc<float>(device, n, "grads"),
+        };
+        batch_matrices[i] = gpu::MuonBatchMatrix{
+            .params = bufs[i].batch_params,
+            .grads = bufs[i].grads,
+            .momentum_buffer = bufs[i].batch_momentum,
+            .grad_sum_squares = grad_sum_squares,
+            .rows = rows,
+            .cols = cols,
+        };
+    }
+    gpu::MuonWorkspace seq_ws;
+    gpu::muon_workspace_create(device, seq_ws, max_n, max_short);
+    gpu::MuonBatchWorkspace batch_ws;
+    gpu::muon_batch_create(device, batch_ws, batch_matrices, gpu::NEWTON_SCHULZ_PUFFERLIB);
+
+    for (int step = 0; step < 2; ++step) {
+        const double lr = step == 0 ? 5e-4 : 2.5e-4;
+        const double norm_sq = step == 0 ? 9.0 : 0.16;  // clipped on step 0, unclipped on step 1
+        gpu::device_upload(device, grad_sum_squares, std::vector<double>{norm_sq});
+        for (size_t i = 0; i < bufs.size(); ++i) {
+            gpu::device_upload(device, bufs[i].grads,
+                               random_values(bufs[i].n, 1e-3f, (uint32_t) (200 + step * 32 + i)));
+        }
+        for (const MatrixBuffers &m : bufs) {
+            const gpu::MuonStep ms{
+                .params = m.seq_params,
+                .grads = m.grads,
+                .momentum_buffer = m.seq_momentum,
+                .grad_sum_squares = grad_sum_squares,
+                .rows = m.rows,
+                .cols = m.cols,
+                .max_grad_norm = 0.5f,
+                .momentum = 0.95,
+                .learning_rate = lr,
+                .weight_decay = 0.01,
+                .update_rms = 0.4,
+                .schedule = gpu::NEWTON_SCHULZ_PUFFERLIB,
+            };
+            gpu::muon_step(device, seq_ws, ms);
+        }
+        gpu::muon_batch_step(device, batch_ws, 0.5f, 0.95, lr, 0.01, 0.4);
+        for (const MatrixBuffers &m : bufs) {
+            CHECK_ARRAY_EQ(gpu::device_download(device, m.batch_momentum, m.n),
+                           gpu::device_download(device, m.seq_momentum, m.n));
+            CHECK_ARRAY_EQ(gpu::device_download(device, m.batch_params, m.n),
+                           gpu::device_download(device, m.seq_params, m.n));
+        }
+    }
+    gpu::device_close(device);
+}

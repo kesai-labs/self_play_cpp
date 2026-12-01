@@ -1,4 +1,5 @@
 // Initial parameters: orthogonality and gains as in the reference's layer_init, biases and LayerNorm values.
+#include "base/float_formats.hpp"
 #include "policy/policy_init.hpp"
 #include "tests/harness/test_harness.hpp"
 
@@ -216,25 +217,27 @@ TEST_CASE(a_shared_network_has_one_backbone) {
         CHECK_EQ(flops.forward, (two_flops.forward + heads_forward) / 2.0);
         CHECK_EQ(flops.forward_and_backward, (two_flops.forward_and_backward + 3.0 * heads_forward) / 2.0);
     }
-    // the sizes of the full runs: the numbers of PLAN.md's entry of 2026-11-22 23:36
+    // the sizes of the full runs: true irreducible model FLOPs (1-winner max-pool backward on encoder W2)
     const PolicyShape full = policy_shape(PolicyObservationLayout{}, PolicySizes{},
                                           PolicyDesign{TrunkActivation::relu, EncoderNorm::rms_norm, false, true});
     CHECK_EQ(param_layout(full).total_count, 4070925);
     CHECK_EQ(policy_matmul_flops_per_transition(full).forward, 19355648.0);
-    CHECK_EQ(policy_matmul_flops_per_transition(full).forward_and_backward, 57657856.0);
+    CHECK_EQ(policy_matmul_flops_per_transition(full).forward_and_backward, 35965440.0);
 
     // The FP8 share that MFU counts against the FP8 peak: native forward = the encoders' second-layer products of the
-    // forward pass (2 S D^2 per encoder); native all = those, the encoders' second-layer input gradients (the same
-    // count) and all three products of every trunk layer. The encoders' second-layer weight gradient (the W2 kernel,
-    // CUDA cores) and the heads stay bf16; the emulation alone has no FP8 products.
-    double encoder_second_layers = 0.0, trunk = 0.0;
+    // forward pass (2 S D^2 per encoder); native all = those, the encoders' second-layer 1-winner input and weight
+    // gradients (2 D^2 each for widths 128/256 with slot_count <= 64) and all three products of every trunk layer.
+    // The heads stay bf16; per-block scaling keeps W2 weight gradients non-FP8; emulation alone has no FP8 products.
+    double encoder_second_layers = 0.0, encoder_second_1winner = 0.0, trunk = 0.0;
     for (const EncoderShape &encoder : full.encoders) {
         encoder_second_layers += 2.0 * encoder.obs.slot_count * encoder.width * encoder.width;
+        encoder_second_1winner += 2.0 * encoder.width * encoder.width;
     }
     for (int layer = 0; layer < full.sizes.backbone_layer_count; ++layer) {
         trunk += 2.0 * (layer == 0 ? full.concat_width : full.sizes.hidden_width) * full.sizes.hidden_width;
     }
     CHECK_EQ(encoder_second_layers, 11337728.0);
+    CHECK_EQ(encoder_second_1winner, 491520.0);
     CHECK_EQ(trunk, 6553600.0);
     const PolicyFlops emulated = policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all});
     CHECK_EQ(emulated.forward_fp8, 0.0);
@@ -246,10 +249,14 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     const PolicyFlops native_all =
         policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all, .native = true});
     CHECK_EQ(native_all.forward_fp8, encoder_second_layers + trunk);
-    CHECK_EQ(native_all.forward_and_backward_fp8, 2.0 * encoder_second_layers + 3.0 * trunk);
-    CHECK_EQ(native_all.forward_and_backward, 57657856.0);  // the total does not change
+    CHECK_EQ(native_all.forward_and_backward_fp8, encoder_second_layers + 2.0 * encoder_second_1winner + 3.0 * trunk);
+    CHECK_EQ(native_all.forward_and_backward, 35965440.0);  // the total does not change
     CHECK_EQ(native_all.forward_fp4, 0.0);
     CHECK_EQ(native_all.forward_and_backward_fp4, 0.0);
+    const PolicyFlops native_mx = policy_matmul_flops_per_transition(
+        full, Fp8Options{.emulation = Fp8Emulation::all, .native = true, .block_scaling = true});
+    CHECK_EQ(native_mx.forward_fp8, encoder_second_layers + trunk);
+    CHECK_EQ(native_mx.forward_and_backward_fp8, encoder_second_layers + encoder_second_1winner + 3.0 * trunk);
     // An NVFP4 trunk: its forward products and input gradients are FP4 products, counted against the FP4 peak; its
     // weight gradients and the encoders' products stay FP8.
     const PolicyFlops nvfp4 = policy_matmul_flops_per_transition(
@@ -257,8 +264,62 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     CHECK_EQ(nvfp4.forward_fp4, trunk);
     CHECK_EQ(nvfp4.forward_and_backward_fp4, 2.0 * trunk);
     CHECK_EQ(nvfp4.forward_fp8, encoder_second_layers);
-    CHECK_EQ(nvfp4.forward_and_backward_fp8, 2.0 * encoder_second_layers + trunk);
-    CHECK_EQ(nvfp4.forward_and_backward, 57657856.0);
+    CHECK_EQ(nvfp4.forward_and_backward_fp8, encoder_second_layers + 2.0 * encoder_second_1winner + trunk);
+    CHECK_EQ(nvfp4.forward_and_backward, 35965440.0);
+
+    // Observed valid-slot statistics discount padded invalid slots and empty rows.
+    const int64_t stride = full.observation.row_float_count;
+    std::vector<uint16_t> obs(3 * (size_t) stride, 0);
+    // row 0: lane=-2 (clamped 0), boundary=15, partner=10, tc=99 (clamped 4)
+    // row 1: lane=10, boundary=15, partner=0, tc=0
+    // row 2 (unused via row_index): all max
+    auto set_counts = [&](int64_t row, float lane, float boundary, float partner, float tc) {
+        obs[(size_t) (row * stride + full.encoders[1].obs.count_column)] = f32_to_f16_bits(lane);
+        obs[(size_t) (row * stride + full.encoders[2].obs.count_column)] = f32_to_f16_bits(boundary);
+        obs[(size_t) (row * stride + full.encoders[3].obs.count_column)] = f32_to_f16_bits(partner);
+        obs[(size_t) (row * stride + full.encoders[4].obs.count_column)] = f32_to_f16_bits(tc);
+    };
+    set_counts(0, -2.0f, 15.0f, 10.0f, 99.0f);
+    set_counts(1, 10.0f, 15.0f, 0.0f, 0.0f);
+    set_counts(2, 35.0f, 30.0f, 20.0f, 4.0f);
+    const int32_t subset[2] = {0, 1};
+    PolicySlotStats stats_a, stats_b;
+    policy_accumulate_slot_stats(full, obs.data(), subset, 1, stats_a);
+    policy_accumulate_slot_stats(full, obs.data(), subset + 1, 1, stats_b);
+    policy_add_slot_stats(stats_a, stats_b);
+    CHECK_EQ(stats_a.row_count, 2);
+    CHECK_EQ(stats_a.valid_slot_sum[0], 2.0);
+    CHECK_EQ(stats_a.nonempty_row_sum[0], 2.0);
+    CHECK_EQ(stats_a.valid_slot_sum[1], 10.0);
+    CHECK_EQ(stats_a.nonempty_row_sum[1], 1.0);
+    CHECK_EQ(stats_a.valid_slot_sum[2], 30.0);
+    CHECK_EQ(stats_a.nonempty_row_sum[2], 2.0);
+    CHECK_EQ(stats_a.valid_slot_sum[3], 10.0);
+    CHECK_EQ(stats_a.nonempty_row_sum[3], 1.0);
+    CHECK_EQ(stats_a.valid_slot_sum[4], 4.0);
+    CHECK_EQ(stats_a.nonempty_row_sum[4], 1.0);
+    CHECK_EQ(stats_a.valid_slot_sum[5], 2.0);
+    CHECK_EQ(stats_a.nonempty_row_sum[5], 2.0);
+
+    const PolicyFlops observed =
+        policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all, .native = true}, &stats_a);
+    const double mean_slots[6] = {1.0, 5.0, 15.0, 5.0, 2.0, 1.0};
+    const double nonempty[6] = {1.0, 0.5, 1.0, 0.5, 0.5, 1.0};
+    double obs_enc1 = 0.0, obs_enc2_fwd = 0.0, obs_enc2_bwd = 0.0;
+    for (size_t e = 0; e < full.encoders.size(); ++e) {
+        obs_enc1 += 2.0 * mean_slots[e] * full.encoders[e].obs.feature_count * full.encoders[e].width;
+        obs_enc2_fwd += 2.0 * mean_slots[e] * full.encoders[e].width * full.encoders[e].width;
+        obs_enc2_bwd += 2.0 * nonempty[e] * full.encoders[e].width * full.encoders[e].width;
+    }
+    const double heads_fwd = 2.0 * (full.sizes.hidden_width * full.sizes.actor_head_width +
+                                    full.sizes.actor_head_width * full.sizes.action_count +
+                                    full.sizes.hidden_width * full.sizes.critic_head_width +
+                                    full.sizes.critic_head_width * 1);
+    CHECK_EQ(observed.forward, obs_enc1 + obs_enc2_fwd + trunk + heads_fwd);
+    CHECK_EQ(observed.forward_fp8, obs_enc2_fwd + trunk);
+    CHECK_EQ(observed.forward_and_backward,
+             2.0 * obs_enc1 + obs_enc2_fwd + 2.0 * obs_enc2_bwd + 3.0 * trunk + 3.0 * heads_fwd);
+    CHECK_EQ(observed.forward_and_backward_fp8, obs_enc2_fwd + 2.0 * obs_enc2_bwd + 3.0 * trunk);
 }
 
 TEST_CASE(flop_count_follows_the_reference_rule) {
@@ -278,10 +339,12 @@ TEST_CASE(flop_count_follows_the_reference_rule) {
             {(double) observation.traffic_control_slot_count, traffic_control_features, (double) sizes.traffic_control_width},
             {1.0, (double) observation.context_feature_count, (double) sizes.context_width},
         };
-        double first_encoder_layers = 0.0, second_encoder_layers = 0.0, concat_width = 0.0;
+        double first_encoder_layers = 0.0, second_encoder_layers = 0.0, second_encoder_1winner = 0.0,
+               concat_width = 0.0;
         for (const Encoder &encoder : encoders) {
             first_encoder_layers += encoder.slots * matmul_flops(encoder.features, encoder.width);
             second_encoder_layers += encoder.slots * matmul_flops(encoder.width, encoder.width);
+            second_encoder_1winner += matmul_flops(encoder.width, encoder.width);
             concat_width += encoder.width;
         }
         double backbone_layers = 0.0;
@@ -293,7 +356,8 @@ TEST_CASE(flop_count_follows_the_reference_rule) {
                              matmul_flops(sizes.hidden_width, sizes.critic_head_width) +
                              matmul_flops(sizes.critic_head_width, 1);
         const double forward = 2.0 * (first_encoder_layers + second_encoder_layers + backbone_layers) + heads;
-        const double backward = 2.0 * (first_encoder_layers + 2.0 * (second_encoder_layers + backbone_layers)) + 2.0 * heads;
+        const double backward =
+            2.0 * (first_encoder_layers + 2.0 * (second_encoder_1winner + backbone_layers)) + 2.0 * heads;
         return PolicyFlops{.forward = forward, .forward_and_backward = forward + backward};
     };
 
@@ -303,7 +367,7 @@ TEST_CASE(flop_count_follows_the_reference_rule) {
     CHECK_EQ(production.forward, expected.forward);
     CHECK_EQ(production.forward_and_backward, expected.forward_and_backward);
     CHECK_EQ(production.forward, 37656064.0);
-    CHECK_EQ(production.forward_and_backward, 112150016.0);
+    CHECK_EQ(production.forward_and_backward, 68765184.0);
 
     // another shape: fewer slots, mixed widths, one backbone layer
     PolicyObservationLayout observation;

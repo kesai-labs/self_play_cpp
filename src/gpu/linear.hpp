@@ -127,5 +127,12 @@ void linear_backward_weight_f32(Device &device, const float *in, int in_width, i
 // ReLU trunk's epilogues. For Muon's Newton-Schulz iteration (gpu/muon.hpp).
 void matmul_bf16(Device &device, bool transpose_a, bool transpose_b, int m, int n, int k, float alpha,
                  const uint16_t *a, const uint16_t *b, float beta, const uint16_t *c, uint16_t *d);
+// Pre-builds the cached cuBLASLt plan for matmul_bf16 (so later calls can be captured in a CUDA graph) and returns
+// the workspace bytes required by the chosen algorithm.
+size_t matmul_bf16_prepare(Device &device, bool transpose_a, bool transpose_b, int m, int n, int k);
+// Runs matmul_bf16 on an explicit stream and workspace (for concurrent multi-stream / CUDA-graph execution).
+void matmul_bf16_on_stream(Device &device, cudaStream_t stream, void *workspace, size_t workspace_bytes,
+                           bool transpose_a, bool transpose_b, int m, int n, int k, float alpha, const uint16_t *a,
+                           const uint16_t *b, float beta, const uint16_t *c, uint16_t *d);
 
 }  // namespace spc::gpu

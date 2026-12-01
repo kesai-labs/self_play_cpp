@@ -12,16 +12,24 @@
 constexpr int REDUCE_THREADS = 256;  // block size of every kernel that calls block_tree_sum
 
 // Sums value over the threads of the block (inactive threads pass 0) and returns the total in thread 0.
-// scratch: shared double [REDUCE_THREADS].
+// scratch: shared double [REDUCE_THREADS]. Preserves the exact binary addition tree while using warp shuffles
+// for the inner 32 lanes (4 barriers instead of 10).
 __device__ __forceinline__ double block_tree_sum(double value, double *scratch) {
     const int tid = threadIdx.x;
     scratch[tid] = value;
     __syncthreads();
-    for (int stride = REDUCE_THREADS / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) scratch[tid] += scratch[tid + stride];
-        __syncthreads();
+    if (tid < 128) scratch[tid] += scratch[tid + 128];
+    __syncthreads();
+    if (tid < 64) scratch[tid] += scratch[tid + 64];
+    __syncthreads();
+    double total = 0.0;
+    if (tid < 32) {
+        total = scratch[tid] + scratch[tid + 32];
+        #pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, stride);
+        }
     }
-    double total = scratch[0];
     __syncthreads();
     return total;
 }

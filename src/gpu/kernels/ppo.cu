@@ -15,29 +15,48 @@ constexpr int MAX_ACTION_COUNT = 64;
 inline int grid_for(int64_t n) { return (int) ((n + THREADS - 1) / THREADS); }
 
 // Softmax pieces of one logits row, computed the way torch.logsumexp and F.softmax do.
+template <int MAX_K>
 struct RowDistribution {
     float log_sum_exp;
-    float probabilities[MAX_ACTION_COUNT];
+    float logits[MAX_K];
+    float probabilities[MAX_K];
 };
 
-__device__ __forceinline__ void row_distribution(const float *logits, int action_count, RowDistribution &row) {
-    float max_logit = logits[0];
-    for (int action = 1; action < action_count; action++) max_logit = fmaxf(max_logit, logits[action]);
+template <int FIXED_ACTIONS, int MAX_K>
+__device__ __forceinline__ void row_distribution(const float *__restrict__ logits_in, int action_count,
+                                                 RowDistribution<MAX_K> &row) {
+    const int n = FIXED_ACTIONS > 0 ? FIXED_ACTIONS : action_count;
+    float max_logit = logits_in[0];
+    row.logits[0] = max_logit;
+    #pragma unroll
+    for (int action = 1; action < (FIXED_ACTIONS > 0 ? FIXED_ACTIONS : n); action++) {
+        float v = logits_in[action];
+        row.logits[action] = v;
+        max_logit = fmaxf(max_logit, v);
+    }
     float sum = 0.0f;
-    for (int action = 0; action < action_count; action++) {
-        row.probabilities[action] = expf(logits[action] - max_logit);
-        sum += row.probabilities[action];
+    #pragma unroll
+    for (int action = 0; action < (FIXED_ACTIONS > 0 ? FIXED_ACTIONS : n); action++) {
+        float p = expf(row.logits[action] - max_logit);
+        row.probabilities[action] = p;
+        sum += p;
     }
     row.log_sum_exp = max_logit + logf(sum);
-    for (int action = 0; action < action_count; action++) row.probabilities[action] /= sum;
+    #pragma unroll
+    for (int action = 0; action < (FIXED_ACTIONS > 0 ? FIXED_ACTIONS : n); action++) {
+        row.probabilities[action] /= sum;
+    }
 }
 
+template <int FIXED_ACTIONS>
 __global__ void rollout_step_kernel(SpcRolloutStep step) {
+    constexpr int MAX_K = FIXED_ACTIONS > 0 ? FIXED_ACTIONS : MAX_ACTION_COUNT;
+    const int n = FIXED_ACTIONS > 0 ? FIXED_ACTIONS : step.action_count;
     int row = blockIdx.x * THREADS + threadIdx.x;
     if (row >= step.row_count) return;
-    const float *logits = step.logits + (int64_t) row * step.action_count;
-    RowDistribution distribution;
-    row_distribution(logits, step.action_count, distribution);
+    const float *logits = step.logits + (int64_t) row * n;
+    RowDistribution<MAX_K> distribution;
+    row_distribution<FIXED_ACTIONS>(logits, n, distribution);
 
     const uint32_t agent_row = (uint32_t) (step.first_agent_row + row);
     const uint64_t rollout_step = step.rollout_step;
@@ -52,16 +71,18 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
                                      (uint32_t) rollout_step, (uint32_t) (rollout_step >> 32),
                                      PHILOX_STREAM_ACTION_SAMPLING);
     float total = 0.0f;
-    for (int action = 0; action < step.action_count; action++) {
+    #pragma unroll
+    for (int action = 0; action < (FIXED_ACTIONS > 0 ? FIXED_ACTIONS : n); action++) {
         float probability = distribution.probabilities[action];
         if (isnan(probability)) probability = 1e-8f;
         distribution.probabilities[action] = probability;
         total += probability;
     }
     float target = philox_uniform_float_positive(random.v[0]) * total;
-    int sampled = step.action_count - 1;
+    int sampled = n - 1;
     float cumulative = 0.0f;
-    for (int action = 0; action < step.action_count; action++) {
+    #pragma unroll
+    for (int action = 0; action < (FIXED_ACTIONS > 0 ? FIXED_ACTIONS : n); action++) {
         cumulative += distribution.probabilities[action];
         if (cumulative >= target) {
             sampled = action;
@@ -78,7 +99,7 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
     if (step.use_value_bootstrapping && truncation && !terminal) reward += step.gamma * value;
 
     step.actions_out[row] = sampled;
-    step.logprobs_out[row] = logits[sampled] - distribution.log_sum_exp;
+    step.logprobs_out[row] = distribution.logits[sampled] - distribution.log_sum_exp;
     step.rewards_out[row] = reward;
     step.values_out[row] = value;
     step.terminals_out[row] = (terminal || truncation) ? 1 : 0;
@@ -88,22 +109,30 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
 }
 
 // One thread per agent walks its segment backwards (custom_gae.cu, with the mask handling of
-// _compute_advantages folded in).
-__global__ void advantages_kernel(const float *values, const float *rewards, const uint8_t *terminals,
-                                  const uint8_t *masks, float *advantages, int horizon, int agent_count, float gamma,
+// _compute_advantages folded in). Keeps values[next] and masks[next] in registers across steps.
+__global__ void advantages_kernel(const float *__restrict__ values, const float *__restrict__ rewards,
+                                  const uint8_t *__restrict__ terminals, const uint8_t *__restrict__ masks,
+                                  float *__restrict__ advantages, int horizon, int agent_count, float gamma,
                                   float gae_lambda) {
     int agent = blockIdx.x * THREADS + threadIdx.x;
     if (agent >= agent_count) return;
-    advantages[(int64_t) (horizon - 1) * agent_count + agent] = 0.0f;
+    int64_t next = (int64_t) (horizon - 1) * agent_count + agent;
+    advantages[next] = 0.0f;
+    float val_next = values[next];
+    uint8_t mask_next = masks[next];
     float last = 0.0f;
     for (int step = horizon - 2; step >= 0; step--) {
-        int64_t here = (int64_t) step * agent_count + agent;
-        int64_t next = here + agent_count;
-        bool done_next = terminals[next] != 0 || masks[next] == 0;
+        int64_t here = next - agent_count;
+        float val_here = values[here];
+        uint8_t mask_here = masks[here];
+        bool done_next = terminals[next] != 0 || mask_next == 0;
         float next_nonterminal = done_next ? 0.0f : 1.0f;
-        float delta = rewards[next] + gamma * values[next] * next_nonterminal - values[here];
+        float delta = rewards[next] + gamma * val_next * next_nonterminal - val_here;
         last = delta + gamma * gae_lambda * last * next_nonterminal;
-        advantages[here] = masks[here] != 0 ? last : 0.0f;
+        advantages[here] = mask_here != 0 ? last : 0.0f;
+        next = here;
+        val_next = val_here;
+        mask_next = mask_here;
     }
 }
 
@@ -129,6 +158,17 @@ __global__ void indexed_sum_kernel(const float *values, const int32_t *row_index
     if (threadIdx.x == 0) partial[blockIdx.x] = total;
 }
 
+__global__ void indexed_sum_and_sq_kernel(const float *__restrict__ values, const int32_t *__restrict__ row_index,
+                                          int64_t row_count, double *__restrict__ partial) {
+    __shared__ double scratch[THREADS];
+    int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x;
+    double v = i < row_count ? (double) values[row_index[i]] : 0.0;
+    double sum = block_tree_sum(v, scratch);
+    if (threadIdx.x == 0) partial[(int64_t) blockIdx.x * 2] = sum;
+    double sum_sq = block_tree_sum(v * v, scratch);
+    if (threadIdx.x == 0) partial[(int64_t) blockIdx.x * 2 + 1] = sum_sq;
+}
+
 __global__ void indexed_squared_deviation_kernel(const float *values, const int32_t *row_index, int64_t row_count,
                                                  const double *sum_in, int64_t total_count, double *partial) {
     __shared__ double scratch[THREADS];
@@ -150,20 +190,34 @@ __global__ void finish_advantage_stats_kernel(const double *sum_in, const double
     stats_out[1] = (float) sqrt(*squared_deviation_in / (double) (total_count - 1));  // Bessel's correction
 }
 
+__global__ void finish_advantage_stats_from_moments_kernel(const double *sums_in, int64_t total_count,
+                                                           float *stats_out) {
+    if (threadIdx.x != 0) return;
+    const double sum = sums_in[0];
+    const double sum_sq = sums_in[1];
+    const double mean = sum / (double) total_count;
+    const double ss = fmax(sum_sq - sum * mean, 0.0);
+    stats_out[0] = (float) mean;
+    stats_out[1] = (float) sqrt(ss / (double) (total_count - 1));
+}
+
+template <int FIXED_ACTIONS>
 __global__ void policy_loss_kernel(SpcPolicyLoss loss) {
+    constexpr int MAX_K = FIXED_ACTIONS > 0 ? FIXED_ACTIONS : MAX_ACTION_COUNT;
+    const int n = FIXED_ACTIONS > 0 ? FIXED_ACTIONS : loss.action_count;
     __shared__ double scratch[THREADS];
     int row = blockIdx.x * THREADS + threadIdx.x;
     double stats[4] = {0.0, 0.0, 0.0, 0.0};
     if (row < loss.row_count) {
-        const float *logits = loss.logits + (int64_t) row * loss.action_count;
-        RowDistribution distribution;
-        row_distribution(logits, loss.action_count, distribution);
+        const float *logits = loss.logits + (int64_t) row * n;
+        RowDistribution<MAX_K> distribution;
+        row_distribution<FIXED_ACTIONS>(logits, n, distribution);
         int transition = loss.row_index[row];
         int action = loss.actions[transition];
 
         float normalized_advantage =
             (loss.advantages[transition] - loss.advantage_stats[0]) / (loss.advantage_stats[1] + 1e-8f);
-        float new_logprob = logits[action] - distribution.log_sum_exp;
+        float new_logprob = distribution.logits[action] - distribution.log_sum_exp;
         float log_ratio = new_logprob - loss.old_logprobs[transition];
         float ratio = expf(log_ratio);
         float clamped_ratio = fminf(fmaxf(ratio, 1.0f - loss.clip_coef), 1.0f + loss.clip_coef);
@@ -178,15 +232,17 @@ __global__ void policy_loss_kernel(SpcPolicyLoss loss) {
         float grad_logprob = grad_ratio * ratio;
 
         float entropy = 0.0f;
-        for (int k = 0; k < loss.action_count; k++) {
-            float normalized_logit = logits[k] - distribution.log_sum_exp;
+        #pragma unroll
+        for (int k = 0; k < (FIXED_ACTIONS > 0 ? FIXED_ACTIONS : n); k++) {
+            float normalized_logit = distribution.logits[k] - distribution.log_sum_exp;
             entropy -= distribution.probabilities[k] * normalized_logit;
         }
         float scale = loss.mean_scale * loss.grad_weight;
-        float *grad = loss.grad_logits_out + (int64_t) row * loss.action_count;
-        for (int k = 0; k < loss.action_count; k++) {
+        float *grad = loss.grad_logits_out + (int64_t) row * n;
+        #pragma unroll
+        for (int k = 0; k < (FIXED_ACTIONS > 0 ? FIXED_ACTIONS : n); k++) {
             float probability = distribution.probabilities[k];
-            float normalized_logit = logits[k] - distribution.log_sum_exp;
+            float normalized_logit = distribution.logits[k] - distribution.log_sum_exp;
             float grad_policy = grad_logprob * ((k == action ? 1.0f : 0.0f) - probability);
             // loss has -ent_coef * entropy, and d entropy / d logit_k = -p_k * (log p_k + entropy)
             float grad_entropy = loss.ent_coef * probability * (normalized_logit + entropy);
@@ -247,7 +303,11 @@ int spc_rollout_step(spc_stream_t stream, const SpcRolloutStep *step) {
     if (step->row_count <= 0 || step->action_count < 1 || step->action_count > MAX_ACTION_COUNT) {
         return (int) cudaErrorInvalidValue;
     }
-    rollout_step_kernel<<<grid_for(step->row_count), THREADS, 0, stream>>>(*step);
+    if (step->action_count == 12) {
+        rollout_step_kernel<12><<<grid_for(step->row_count), THREADS, 0, stream>>>(*step);
+    } else {
+        rollout_step_kernel<0><<<grid_for(step->row_count), THREADS, 0, stream>>>(*step);
+    }
     return (int) cudaGetLastError();
 }
 
@@ -278,6 +338,15 @@ int spc_indexed_sum(spc_stream_t stream, const float *values, const int32_t *row
     return (int) launch_reduce_partials(stream, partial_scratch, grid_for(row_count), 1, sum_out, false);
 }
 
+int spc_indexed_sum_and_sq(spc_stream_t stream, const float *values, const int32_t *row_index, int64_t row_count,
+                           double *partial_scratch, double *sums_out) {
+    if (row_count <= 0) return (int) cudaErrorInvalidValue;
+    indexed_sum_and_sq_kernel<<<grid_for(row_count), THREADS, 0, stream>>>(values, row_index, row_count, partial_scratch);
+    cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) return (int) error;
+    return (int) launch_reduce_partials(stream, partial_scratch, grid_for(row_count), 2, sums_out, false);
+}
+
 int spc_indexed_squared_deviation(spc_stream_t stream, const float *values, const int32_t *row_index,
                                   int64_t row_count, const double *sum_in, int64_t total_count,
                                   double *partial_scratch, double *sum_out) {
@@ -295,11 +364,21 @@ int spc_finish_advantage_stats(spc_stream_t stream, const double *sum_in, const 
     return (int) cudaGetLastError();
 }
 
+int spc_finish_advantage_stats_from_moments(spc_stream_t stream, const double *sums_in, int64_t total_count,
+                                            float *stats_out) {
+    finish_advantage_stats_from_moments_kernel<<<1, 32, 0, stream>>>(sums_in, total_count, stats_out);
+    return (int) cudaGetLastError();
+}
+
 int spc_ppo_policy_loss(spc_stream_t stream, const SpcPolicyLoss *loss) {
     if (loss->row_count <= 0 || loss->action_count < 1 || loss->action_count > MAX_ACTION_COUNT) {
         return (int) cudaErrorInvalidValue;
     }
-    policy_loss_kernel<<<grid_for(loss->row_count), THREADS, 0, stream>>>(*loss);
+    if (loss->action_count == 12) {
+        policy_loss_kernel<12><<<grid_for(loss->row_count), THREADS, 0, stream>>>(*loss);
+    } else {
+        policy_loss_kernel<0><<<grid_for(loss->row_count), THREADS, 0, stream>>>(*loss);
+    }
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
     return (int) launch_reduce_partials(stream, loss->partial_scratch, grid_for(loss->row_count), 4,

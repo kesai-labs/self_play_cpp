@@ -37,7 +37,8 @@ Sections 1 to 5 are the overview. Sections 6 to 10 are reference material: read 
 All runs: 8 RTX PRO 6000, one rank (process) per GPU with 60 CPUs, the recipe of the reference's run `k_scaled_0085`,
 whose sizes are this trainer's defaults: 128 workers of 1,024 agents and 128 steps per rank and epoch (16,777,216
 transitions per rank, 134,217,728 per epoch), threshold advantage filter, 1e12 agent steps = 7,451 epochs. On wandb:
-`bern_jaeger-ke-sai/self_play_cpp`, group `k_scaled_0085`. On the cluster: `experiments/<run directory>`.
+`bern_jaeger-ke-sai/self_play_cpp`, group `k_scaled_0085`. On the cluster only three of these run directories are
+left, with their models and evaluations (section 9.4).
 
 Definitions, which reports keep (user, 2026-11-23): **SPS (whole run)** is the transitions per epoch divided by the
 mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean reads about 0.1 M higher). **MFU
@@ -1660,8 +1661,10 @@ inside.
 
 ### 9.1 Layout and limits
 
-- Login node `kesai-00`; project folder `/cephfs/home/bjaeger/self_play_cpp`: a git clone of this repository (the user
-  sets it up and updates it; section 12) with `toolchain/`, `.wandb_key` and `experiments/`. Nodes `rtx-00` to
+- Login node `kesai-00`; project folder `/cephfs/home/bjaeger/self_play_cpp`: a git clone of this repository since
+  2026-12-01 (the user clones and updates it) with `toolchain/`, `tests/golden_large/`, `.wandb_key` and
+  `experiments/`, which came from the folder before it (copied by jobs 12321 and 12322 and compared file by file, the
+  key moved by the user; most of `experiments/` was deleted afterwards, section 9.4). Nodes `rtx-00` to
   `rtx-07`: `rtx-01` and `rtx-06` have 7 GPUs and are for development, the others have 8.
 - Partitions: `dev` allows this account 32 GPUs and 1,920 CPUs, shared with the user's own jobs; four 8-GPU jobs of
   480 CPUs fill it, and one more job of any size then waits (`QOSMaxCpuPerUserLimit`). `low` has no such limit and is
@@ -1741,11 +1744,12 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   GPU memory, another GPU model for cuBLAS. Two tests that expected "other maps with pinned workers on more than one
   cache domain" passed on the dev PC and failed on a node (corrected in commits 818d8ea and bb41014). After a change
   to worker placement, memory sizing or a test whose expectation depends on the machine, run the whole suite in a
-  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000 (job 11077): commit 00d4832
-  with the eleven source and test files of the chunk-sizing fix as they are in bb41014, 91 passed and 1 skipped
-  (`eval_python_tests`); commit 818d8ea's removal of the production-size parity cases was not in that tree. Its logs
-  and those of the minibatch-size check (section 6.8, jobs 11035 to 11041, 11046, 11062) are in
-  `experiments/logs/minibatch_check_2026-11-25/` of the project folder.
+  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12323 (2026-12-01,
+  `rtx-01`, the fresh clone at commit 7b76c0b with the copied toolchain; 12 minutes with the build), 95 passed and 1
+  skipped (`eval_python_tests`). The one before, job 11077 (commit 00d4832 with the chunk-sizing fix), had 91 passed
+  and 1 skipped. Their logs and those of the minibatch-size check (section 6.8) were deleted on 2026-12-01. The
+  suite writes its runs into `build/test_scratch/` (2.1 GB after a whole suite); every test empties its own folder
+  there before it writes, so the folder can be deleted at any time.
 - **The self-play evaluation writes a replay page of 430 to 770 MB for each failed episode it renders**
   (`RENDER_FILTER=all_infractions`, the default of `eval/scripts/slurm/eval_selfplay_cpp.sh`). Since 2026-11-26
   `spc_eval` renders at most the first 20 per shard (`eval.max_rendered_failures`, the job's `MAX_RENDERED_FAILURES`;
@@ -1785,51 +1789,40 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 
 ### 9.4 Where the finished runs are
 
-Under `experiments/` in the project folder: the twelve finished run directories of section 1.1 (and
-`cpp_k_scaled_0085_2000`, cancelled at epoch 995), each with `slurm_logs/`, its evaluations in `eval/` and, except run
-1, the tree it was trained from in `checkout/`. Also `reference_runs/` (`k_scaled_0085_1000`, `k_scaled_0086_1000`
-with the AlpaSim result), `port_validation_run1/` (the validation results of the nuPlan port and the CARLA agent
-merge), `wandb_ref/` (the reference's three seeds as uploaded) and `exp_misc/` (the scripts of the trainer comparison
-among it). The reference's own runs and evaluations are in `/cephfs/home/bjaeger/PufferDrive/experiments/` and are
-only read.
+On 2026-12-01 the user kept four models and the evaluations of three of them; the rest of `experiments/` in the
+project folder was deleted (job 12337; user: "I only need the best models 114, 109,
+cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000 and the original 0085 model, since the logs are in wandb").
+What is left under `experiments/` there:
+- `k_0114_3000`, `k_0109_3000` and `cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000` (job 10770):
+  `final_model.safetensors`, `best_models/`, `config.yaml` and `config_full.yaml` (the evaluation tools read the
+  model's design from them), `trainer_state.safetensors`, and in `eval/` every evaluation of section 1.2 without the
+  replay pages (HTML) of its failed episodes.
+- `reference_runs/k_scaled_0085_1000`: the reference's run 0085, seed 1000 (`final_model.pt`, `config.yaml`).
 
-The on-policy study's runs (section 1.5, the CaRL runs of section 1.3) are there too: `k_0089_3000`,
-`k_0090_3000`, `k_0092_3000`, `k_0093_3000`, `k_0095_3000`, `k_0096_3000`, `k_0100_3000` to `k_0103_3000`,
-`k_0105_3000`, `k_0106_3000`, `k_0111_3000`, `k_0113_3000`, `onpolicy_diag_T16_lr1e-4_ent0.02` and
-`carl_diag_T16_lr1e-4_ent0.02` (the `k_` numbers in between are the Muon study's), each with the `spc_train` it ran
-in `programs/`, from `k_0095` on with `slurm_logs/`, and the evaluated ones (`k_0101`, `k_0105`, `k_0111`, `k_0113`)
-with their evaluations in `eval/`. Its 20-minute scans are in `experiments/scratch/onpolicy_stage_a*/`; its job
-scripts and queues in `experiments/scratch/onpolicy_study/` (GigaFlow reward) and `experiments/scratch/carl_study/`
-(CaRL reward; its Muon lines name `extensions.optimizer=muon`, which the binaries refuse since 2026-12-01: drop it,
-and pass `extensions.muon_momentum=0.95` to match these runs); the trees it was built from in
-`experiments/scratch/trees/`: `onpolicy` (commit 36ec38c with `plan_cache.patch` and `value_logging.patch`), and
-`carl`, `carl_gf`, `carl_len` (commit d69a53f with the CaRL reward, then its GigaFlow penalties, then its fixed
-length), each with a
-`TREE_COMMIT.txt` that names its diffs and their checksums, and the logs of the evaluation jobs run from it in
-`eval/experiments/logs/`. On the dev PC, `experiments/scratch/onpolicy_study/scratchpad/` holds the scripts of the
-session that ran the study: the analysis scripts named in sections 1.3 and 1.5, the watchers, and in `trees/` each
-tree's `TREE_COMMIT.txt` with the new files its diff leaves out, so commit, diff and those files rebuild the tree.
+Every other run directory of sections 1.1, 1.5 and 1.6, the studies' trees and job scripts in `scratch/`, the Slurm
+logs, `wandb_ref/`, `port_validation_run1/`, `exp_misc/` and `tests/golden_large/` are gone, so a path into the
+project folder that this file names elsewhere and that is not listed here names deleted data. The runs' metrics are
+in wandb (`bern_jaeger-ke-sai/self_play_cpp`), the evaluations' headline numbers there and in section 1.2. The
+reference's own runs and evaluations (all three seeds of run 0085, and run 86's model of section 1.2's AlpaSim score)
+stay in `/cephfs/home/bjaeger/PufferDrive/experiments/`, which is only read.
 
-The Muon study's runs (section 1.6) are there too: `k_0087_3000`, `k_0088_3000` (stopped), `k_0091_3000`,
-`k_0094_3000`, `k_0094_1000`, `k_0094_2000`, `k_0097_3000` to `k_0099_3000`, `k_0104_3000`, `k_0107_3000` to
-`k_0110_3000`, `k_0109_1000`, `k_0112_3000` and `k_0114_3000`, each with `slurm_logs/` and the `spc_train` and
-`spc_wandb` it ran in `programs/` (`built_from.txt` names the tree), the evaluated ones (`k_0094_3000`,
-`k_0109_3000`, `k_0114_3000`) with their evaluations in `eval/`. They ran in job 11470 (log
-`experiments/logs/muon_study_11470.log`; script and queue `experiments/scratch/muon_study/study.sbatch` and
-`queue.txt`, whose header says how a run is queued, stopped or the job ended). The trees in
-`experiments/scratch/trees/`: `muon` (commit 4911894; `k_0087`, `k_0088`, `k_0091`), `muon_wd` (commit 045707b with
-`muon_wd_045707b.diff`; no run used it) and `muon_fix` (that with `sampler_fix.diff`; every run from `k_0094_3000`
-on, its programs copied by hand into the run's `programs/`, and `k_0094_3000`'s evaluations), each with a
-`TREE_COMMIT.txt`; their tarballs and diffs and the build scripts (`build_tree.sbatch`, jobs 11552 and 11610;
-`build_eval_programs.sbatch`, job 11719; logs `experiments/logs/muon_build_*` and `muon_evalbuild_11719.log`) are in
-`experiments/scratch/muon_study/`. The evaluations of `k_0109_3000` and `k_0114_3000` ran from the on-policy study's
-tree `carl_gf`, with their logs in its `eval/experiments/logs/`. On the dev PC, `experiments/scratch/muon_study/`
-holds the same scripts, tarballs and diffs, the analysis scripts (`compare.py` against the baselines in
-`baseline/`, `run_row.py` for the rows of section 1.1, `longest6_spread.py`, `adam_update_rms.py`), each run's
-`metrics.jsonl`, and in `scratchpad/` the other scripts of the session that ran the study (the watchers, the KL,
-Newton-Schulz and weight-norm analyses) with the 2 T run's `metrics.jsonl` (`run_2t_metrics.jsonl`). The local
-checks before the study (20 epochs with AdamW, with Muon at steps 0.4 and 0.2, and a resume) are the dev PC's
-`experiments/adamw_smoke`, `muon_smoke` and `muon_smoke_rms02`.
+On the dev PC the studies' records remain:
+- The on-policy study (sections 1.3 and 1.5): `experiments/scratch/onpolicy_study/scratchpad/` holds the scripts of
+  the session that ran it (the analysis scripts named in sections 1.3 and 1.5, the watchers, the job scripts and
+  queues in `carl_study/`), and in `trees/` each of its trees' `TREE_COMMIT.txt` with the new files its diff leaves
+  out, so commit, diff and those files rebuild the tree: `onpolicy` (commit 36ec38c with `plan_cache.patch` and
+  `value_logging.patch`), and `carl`, `carl_gf`, `carl_len` (commit d69a53f with the CaRL reward, then its GigaFlow
+  penalties, then its fixed length). Its Muon job lines name `extensions.optimizer=muon`, which the binaries refuse
+  since 2026-12-01: drop it, and pass `extensions.muon_momentum=0.95` to match those runs.
+- The Muon study (section 1.6): `experiments/scratch/muon_study/` holds its job scripts (`study.sbatch`, `queue.txt`,
+  `build_tree.sbatch`, `build_eval_programs.sbatch`), the tarballs and diffs of its trees (`muon`: commit 4911894;
+  `muon_wd`: commit 045707b with `muon_wd_045707b.diff`; `muon_fix`: that with `sampler_fix.diff`, the programs of
+  every run from `k_0094_3000` on), the analysis scripts (`compare.py` against the baselines in `baseline/`,
+  `run_row.py` for the rows of section 1.1, `longest6_spread.py`, `adam_update_rms.py`), each run's
+  `metrics.jsonl`, and in `scratchpad/` the other scripts of the session that ran it (the watchers, the KL,
+  Newton-Schulz and weight-norm analyses) with the 2 T run's `metrics.jsonl` (`run_2t_metrics.jsonl`). The local
+  checks before the study (20 epochs with AdamW, with Muon at steps 0.4 and 0.2, and a resume) are
+  `experiments/adamw_smoke`, `muon_smoke` and `muon_smoke_rms02`.
 
 ## 10. Toolchain
 
@@ -1924,12 +1917,10 @@ item here when it is settled.
 - **A hyperparameter sweep over sample budgets** (rungs of 1 B to 1 T samples, the training return as the target) was
   reviewed and the user declined the proposal: "too much compute for too little potential gain". Section 1.4 holds
   what the review measured.
-- **The cluster's project folder is not a git clone yet.** The user sets it up (`git init`, `git remote add`,
-  `git fetch`, `git checkout -f main` in the folder; the ignored parts are in place). Until then uncommitted and
-  committed trees alike run from `experiments/scratch/trees/<name>`. A real requeue by Slurm and two jobs building at
-  the same time are untested in the new layout.
-- **`tests/golden_large/`** (514 MB on the dev PC and in the cluster's project folder) is read by nothing any more
-  (section 2.2, commit 818d8ea); deleting the folders is the user's call.
+- **The cluster's project folder became a git clone on 2026-12-01** (section 9.1). The whole suite passed there
+  (section 9.3), but a real requeue by Slurm and two jobs building at the same time are untested in this layout.
+- **`tests/golden_large/`** (514 MB on the dev PC; the cluster's copy was deleted on 2026-12-01) is read by nothing
+  any more (section 2.2, commit 818d8ea); deleting the dev PC's is the user's call.
 - **`toolchain/python`** does not exist yet on either machine (`tools/setup_toolchain.sh python`; on the cluster
   `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`), so CTest skips `eval_python_tests`. On the dev PC an
   agent's attempt to install it was refused by the permission check (2026-11-26): the user runs it.

@@ -360,7 +360,7 @@ __global__ void add_bf16_kernel(const uint16_t *a, const uint16_t *b, uint16_t *
 // ---- column sums: partial[row_chunk][c] = sum, in row order, of in[r][c] over the chunk's rows, then the fixed
 // tree of launch_column_reduce over the chunks. Every step adds in a fixed order, so the result does not depend on
 // scheduling.
-constexpr int COLUMN_SUM_ROWS_PER_CHUNK = 64;
+constexpr int COLUMN_SUM_ROWS_PER_CHUNK = 256;
 
 inline int64_t column_sum_chunk_count(int64_t row_count) {
     return (row_count + COLUMN_SUM_ROWS_PER_CHUNK - 1) / COLUMN_SUM_ROWS_PER_CHUNK;

@@ -57,6 +57,7 @@ void comm_allreduce_sum_device_f64(Comm &comm, gpu::Device &device, double *valu
 // at the same points of its program. With a single rank both are no-ops; with the host reduction (tests on one
 // GPU) the whole reduction happens inside start.
 void comm_allreduce_sum_device_f32_start(Comm &comm, gpu::Device &device, float *values, int64_t count);
+void comm_allreduce_sum_device_f64_start(Comm &comm, gpu::Device &device, double *values, int64_t count);
 void comm_allreduce_join(Comm &comm, gpu::Device &device);
 
 // Reductions of host values over all ranks.

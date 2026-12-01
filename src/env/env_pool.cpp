@@ -138,6 +138,7 @@ struct EnvPool {
     EnvPoolConfig pool_config;
     ObservationLayout layout{};
     std::vector<std::string> map_files;
+    std::vector<std::string> preloaded_map_files;
     bool map_cache_preloaded = false;
     int agents_per_worker = 0;
     int agent_count = 0;
@@ -434,7 +435,7 @@ void teardown(EnvPool *pool) {
     if (pool->driver_bound) env_pool_release_driver_thread(pool);
     if (pool->map_cache_preloaded) {
         try {
-            release_map_cache(pool->env_config, pool->map_files);
+            release_map_list(pool->env_config, pool->preloaded_map_files);
         } catch (const EnvError &error) {
             fatal("map cache release failed: {}", error.what());
         }
@@ -585,7 +586,22 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
                                                        pool_config.map_shard_count);
         }
         if (env_config.preload_map_cache) {
-            preload_map_cache(env_config, pool->map_files);  // drive.py preload_shared_resources, before the workers
+            // Only preload maps this rank's workers actually use (e.g. 1/8 of maps with dedicated_maps).
+            const std::span<const std::string> active_maps =
+                std::span<const std::string>(pool->map_files).first(static_cast<size_t>(env_config.num_maps));
+            if (pool_config.dedicated_maps && !pool->worker_shares.empty()) {
+                for (const CacheDomainShare &share : pool->worker_shares) {
+                    for (const std::string &path : cache_domain_map_files(active_maps, share)) {
+                        if (std::find(pool->preloaded_map_files.begin(), pool->preloaded_map_files.end(), path) ==
+                            pool->preloaded_map_files.end()) {
+                            pool->preloaded_map_files.push_back(path);
+                        }
+                    }
+                }
+            } else {
+                pool->preloaded_map_files.assign(active_maps.begin(), active_maps.end());
+            }
+            preload_map_list(env_config, pool->preloaded_map_files);
             pool->map_cache_preloaded = true;
         }
         start_workers(pool);
@@ -793,6 +809,16 @@ EnvPoolObservationBuffer env_pool_observation_buffer(EnvPool *pool) {
     const PageBuffer &buffer = pool->pool_config.observations_float16 ? pool->observations_float16
                                                                       : pool->observations_float32;
     return EnvPoolObservationBuffer{buffer.data, buffer.byte_count};
+}
+
+EnvPoolPinnedBuffers env_pool_pinned_buffers(EnvPool *pool) {
+    return EnvPoolPinnedBuffers{
+        .observations = env_pool_observation_buffer(pool),
+        .rewards = {pool->rewards.data, pool->rewards.byte_count},
+        .terminals = {pool->terminals.data, pool->terminals.byte_count},
+        .truncations = {pool->truncations.data, pool->truncations.byte_count},
+        .masks = {pool->masks.data, pool->masks.byte_count},
+    };
 }
 
 const std::vector<int> &env_pool_worker_cpus(const EnvPool *pool) {

@@ -106,6 +106,16 @@ struct EnvPoolObservationBuffer {
     size_t byte_count;  // a multiple of the page size; data is page-aligned
 };
 
+// All host-to-device transport buffers of the pool (observations, rewards, terminals, truncations, masks) for
+// page-locking via cudaHostRegister so step copies avoid pageable host staging.
+struct EnvPoolPinnedBuffers {
+    EnvPoolObservationBuffer observations;
+    EnvPoolObservationBuffer rewards;
+    EnvPoolObservationBuffer terminals;
+    EnvPoolObservationBuffer truncations;
+    EnvPoolObservationBuffer masks;
+};
+
 struct EnvPool;
 
 // Validates the config (env_config_error), lists the maps, preloads the map cache when env.preload_map_cache,
@@ -152,6 +162,7 @@ ObservationLayout env_pool_observation_layout(const EnvPool *pool);
 int env_pool_agent_count(const EnvPool *pool);     // worker_count * env.num_agents
 int env_pool_batch_agent_count(const EnvPool *pool);  // workers_per_batch * env.num_agents
 EnvPoolObservationBuffer env_pool_observation_buffer(EnvPool *pool);
+EnvPoolPinnedBuffers env_pool_pinned_buffers(EnvPool *pool);
 const std::vector<int> &env_pool_worker_cpus(const EnvPool *pool);   // empty unless pin_workers
 const std::vector<int> &env_pool_driver_cpus(const EnvPool *pool);   // empty unless pin_workers and > 1 core
 // describe_worker_plan of the pool's pinning plan (cpu_topology.hpp), for the log; empty unless pin_workers
