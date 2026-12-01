@@ -30,6 +30,7 @@ ObservationLayout observation_layout(const SimEnvConfig &env_config) {
         .traffic_control_type_count = sim_layout.traffic_control_type_count,
         .traffic_control_state_count = sim_layout.traffic_control_state_count,
         .valid_count_feature_count = sim_layout.valid_count_feature_count,
+        .critic_feature_count = sim_layout.critic_feature_count,
         .row_float_count = sim_layout.row_float_count,
     };
 }
@@ -107,6 +108,14 @@ std::string field_constraint_error(const SimEnvConfig &c) {
         finite_number("reward_reverse", c.reward_reverse),
         finite_number("reward_timestep", c.reward_timestep),
         finite_number("reward_overspeed", c.reward_overspeed),
+        probability("carl_lane_center_strength", c.carl_lane_center_strength),
+        probability("carl_wrong_way_strength", c.carl_wrong_way_strength),
+        probability("carl_overspeed_strength", c.carl_overspeed_strength),
+        probability("carl_reverse_strength", c.carl_reverse_strength),
+        probability("carl_comfort_strength", c.carl_comfort_strength),
+        nonnegative_number("carl_terminal_penalty", c.carl_terminal_penalty),
+        nonnegative_number("carl_velocity_reward", c.carl_velocity_reward),
+        nonnegative_number("carl_share_length_m", c.carl_share_length_m),
         positive_int("num_maps", c.num_maps),
         nonnegative_int("obs_slots_lane_n", c.obs_slots_lane_n),
         nonnegative_int("obs_slots_boundary_n", c.obs_slots_boundary_n),

@@ -7,15 +7,23 @@
 | `trainer_config.{hpp,cpp}` | The config structs (`vec`, `policy`, `train`, `extensions`, `runtime`; `env` is `SimEnvConfig` in `sim/sim_env_config.h`), YAML loading, `section.key=value` overrides, validation, YAML output, derived sizes. |
 
 Adding a parameter = adding one member with its default (and an annotation if it has a range). Parameters of the
-reference go into the section they have there, in the YAML's order; `tests/config/test_trainer_config.cpp` fails if
-names, order or defaults differ from `opengigaflow/config/opengigaflow.yaml`. Parameters that exist only here go
+reference go into the section they have there, in the YAML's order (`opengigaflow/config/opengigaflow.yaml`), with
+the reference's default, except the design: since 2026-12-01 the defaults are this trainer's best configuration
+(root `README.md` section 4.3), and `config_set_reference_design` sets the seven settings that differ back to the
+reference's values. The golden files of `tests/golden/config/` pin every default. Parameters that exist only here go
 into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
 what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
-`extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, and the optimizer:
-`extensions.optimizer` `adamw` or `muon` with `extensions.muon_momentum`, `extensions.muon_update_rms` and
-`extensions.muon_weight_decay` (null: `train.adam_weight_decay`), valid with every design; root `README.md` section
-4.2).
+`extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, and Muon's
+`extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
+`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2).
+
+A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
+name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`
+(`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon). `config_load_run_settings` is how the
+evaluation programs read a finished run's settings (`config_full.yaml`, else `config.yaml`): from the reference's
+design for the seven design keys, so a file without one of them (written before the key existed, or the reference's
+own `config.yaml`) reads as the design its run trained.
 Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
 `config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
 

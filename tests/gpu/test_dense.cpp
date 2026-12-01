@@ -380,6 +380,75 @@ TEST_CASE(add_bf16_is_the_rounded_float32_sum) {
     }
 }
 
+// Value-head-only inputs (policy/policy.hpp): the gather of observation columns into a padded bf16 matrix, from
+// f16 or f32 rows, with and without a row index, and the critic head's add-and-ReLU kernel, both exact against the
+// host.
+TEST_CASE(value_head_inputs_gather_and_their_product_match_the_host_bit_for_bit) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    const int64_t stride = 37, rows = 1031;
+    const int32_t column = 30, count = 7, pad = 8, width = 96;
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> uniform(-2.0f, 2.0f);
+    std::vector<float> rows_f32((size_t) (rows * stride));
+    std::vector<uint16_t> rows_f16(rows_f32.size());
+    for (size_t i = 0; i < rows_f32.size(); ++i) {
+        rows_f16[i] = f32_to_f16_bits(uniform(rng));
+        rows_f32[i] = uniform(rng);
+    }
+    std::vector<int32_t> row_index((size_t) rows);
+    for (int64_t b = 0; b < rows; ++b) row_index[(size_t) b] = (int32_t) ((b * 389) % rows);
+    uint16_t *f16_device = gpu::device_alloc<uint16_t>(device, rows_f16.size(), "gather.f16");
+    float *f32_device = gpu::device_alloc<float>(device, rows_f32.size(), "gather.f32");
+    int32_t *index_device = gpu::device_alloc<int32_t>(device, row_index.size(), "gather.index");
+    uint16_t *gathered = gpu::device_alloc<uint16_t>(device, (size_t) (rows * pad), "gather.out");
+    gpu::device_upload(device, f16_device, rows_f16);
+    gpu::device_upload(device, f32_device, rows_f32);
+    gpu::device_upload(device, index_device, row_index);
+    for (const bool use_f32 : {false, true}) {
+        for (const bool use_index : {false, true}) {
+            std::vector<uint16_t> expected((size_t) (rows * pad), 0);
+            for (int64_t b = 0; b < rows; ++b) {
+                const int64_t row = use_index ? row_index[(size_t) b] : b;
+                for (int32_t c = 0; c < count; ++c) {
+                    const size_t at = (size_t) (row * stride + column + c);
+                    const float value = use_f32 ? rows_f32[at] : f16_bits_to_f32(rows_f16[at]);
+                    expected[(size_t) (b * pad + c)] = f32_to_bf16_bits(value);
+                }
+            }
+            SPC_CUDA(spc_gather_columns_bf16(device.stream, use_f32 ? nullptr : f16_device, use_f32 ? f32_device : nullptr,
+                                             use_index ? index_device : nullptr, stride, column, count, pad, rows,
+                                             gathered));
+            CHECK_ARRAY_EQ(gpu::device_download(device, gathered, (size_t) (rows * pad)), expected);
+        }
+    }
+
+    // hidden = bf16(relu(hidden + sum_k inputs[k] * weight[j][k])), one fused multiply-add per k in k order
+    const std::vector<uint16_t> inputs = gpu::device_download(device, gathered, (size_t) (rows * pad));
+    const std::vector<uint16_t> weight = random_bf16((size_t) (width * pad), 1.0f, 78);
+    const int64_t hidden_stride = width + 32;  // a head's columns of a wider buffer
+    const std::vector<uint16_t> hidden = random_bf16((size_t) (rows * hidden_stride), 3.0f, 79);
+    std::vector<uint16_t> expected = hidden;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int32_t j = 0; j < width; ++j) {
+            float sum = 0.0f;
+            for (int32_t k = 0; k < pad; ++k) {
+                sum = std::fma(bf16_bits_to_f32(inputs[(size_t) (r * pad + k)]),
+                               bf16_bits_to_f32(weight[(size_t) (j * pad + k)]), sum);
+            }
+            uint16_t &value = expected[(size_t) (r * hidden_stride + j)];
+            value = f32_to_bf16_bits(std::max(bf16_bits_to_f32(value) + sum, 0.0f));
+        }
+    }
+    uint16_t *hidden_device = gpu::device_alloc<uint16_t>(device, hidden.size(), "add_inputs.hidden");
+    uint16_t *weight_device = gpu::device_alloc<uint16_t>(device, weight.size(), "add_inputs.weight");
+    gpu::device_upload(device, hidden_device, hidden);
+    gpu::device_upload(device, weight_device, weight);
+    SPC_CUDA(spc_add_inputs_product_relu_bf16(device.stream, hidden_device, hidden_stride, width, gathered,
+                                              weight_device, pad, rows));
+    CHECK_ARRAY_EQ(gpu::device_download(device, hidden_device, hidden.size()), expected);
+}
+
 TEST_CASE(the_cast_to_bf16_rounds_to_nearest_even) {
     DeviceFixture fixture;
     gpu::Device &device = fixture.device;

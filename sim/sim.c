@@ -55,8 +55,11 @@ _Static_assert(SIM_GOAL_SOURCE_MAP == GOAL_SOURCE_MAP, "goal_source");
 _Static_assert(SIM_GOAL_SOURCE_GT == GOAL_SOURCE_GT, "goal_source");
 _Static_assert(SIM_GOAL_SOURCE_EXTERNAL == GOAL_SOURCE_EXTERNAL, "goal_source");
 _Static_assert(SIM_GOAL_SOURCE_GT_MAP == GOAL_SOURCE_GT_MAP, "goal_source");
+_Static_assert(SIM_REWARD_MODE_GIGAFLOW == REWARD_MODE_GIGAFLOW, "reward_mode");
+_Static_assert(SIM_REWARD_MODE_CARL == REWARD_MODE_CARL, "reward_mode");
 /* C and C++ must lay SimEnvConfig out identically: every enum field is int-sized in both languages. */
 _Static_assert(sizeof(SimSimulationMode) == sizeof(int), "enum size");
+_Static_assert(sizeof(SimRewardMode) == sizeof(int), "enum size");
 _Static_assert(sizeof(SimNonVehicleController) == sizeof(int), "enum size");
 /* vec_log and my_log treat Log as an array of floats. */
 _Static_assert(sizeof(Log) % sizeof(float) == 0, "Log must hold only floats");
@@ -146,11 +149,13 @@ void sim_observation_layout(const SimEnvConfig *config, SimObservationLayout *la
     layout->traffic_control_type_count = NUM_TRAFFIC_CONTROL_TYPES;
     layout->traffic_control_state_count = NUM_TRAFFIC_CONTROL_STATES;
     layout->valid_count_feature_count = OBS_VALID_COUNT_FEATURES;
+    layout->critic_feature_count = config->reward_mode == SIM_REWARD_MODE_CARL ? CARL_CRITIC_FEATURES : 0;
     layout->row_float_count = layout->ego_feature_count + layout->context_feature_count
         + layout->partner_slot_count * layout->partner_feature_count
         + layout->lane_slot_count * layout->lane_feature_count
         + layout->boundary_slot_count * layout->boundary_feature_count
-        + layout->traffic_control_slot_count * layout->traffic_control_feature_count + layout->valid_count_feature_count;
+        + layout->traffic_control_slot_count * layout->traffic_control_feature_count + layout->valid_count_feature_count
+        + layout->critic_feature_count;
 
     /* The simulator's own size formula (drive.h compute_observation_size) must agree: it sizes what c_step writes. */
     Drive probe;
@@ -162,6 +167,7 @@ void sim_observation_layout(const SimEnvConfig *config, SimObservationLayout *la
     probe.obs_traffic_light_yellow_remaining = (int) config->obs_traffic_light_yellow_remaining;
     probe.reward_conditioning = (int) config->reward_conditioning;
     probe.num_goals = config->num_goals;
+    probe.reward_mode = (int) config->reward_mode;
     if (compute_observation_size(&probe) != layout->row_float_count) {
         fprintf(stderr, "sim_observation_layout: row size %d differs from compute_observation_size %d\n",
                 layout->row_float_count, compute_observation_size(&probe));
@@ -226,7 +232,8 @@ int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t erro
         || !sim_enum_in_range((int) c->init_mode, SIM_INIT_MODE_CREATE_ALL_VALID,
                               SIM_INIT_MODE_CREATE_CONTROLLABLE_TYPES)
         || !sim_enum_in_range((int) c->goal_regen_mode, SIM_GOAL_REGEN_MODE_FINITE, SIM_GOAL_REGEN_MODE_ROLLING)
-        || !sim_enum_in_range((int) c->goal_source, SIM_GOAL_SOURCE_ROUTE, SIM_GOAL_SOURCE_GT_MAP)) {
+        || !sim_enum_in_range((int) c->goal_source, SIM_GOAL_SOURCE_ROUTE, SIM_GOAL_SOURCE_GT_MAP)
+        || !sim_enum_in_range((int) c->reward_mode, SIM_REWARD_MODE_GIGAFLOW, SIM_REWARD_MODE_CARL)) {
         return sim_fail(error, error_capacity, "an enum option of the env config holds an unknown value");
     }
     if (memchr(c->map_dir, '\0', SIM_PATH_CAPACITY) == NULL) {
@@ -412,6 +419,32 @@ int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t erro
     if (!(partner_blindness_prob_min >= 0.0f && partner_blindness_prob_min <= partner_blindness_prob)) {
         return sim_fail(error, error_capacity, "partner_blindness_prob_min must be within [0, partner_blindness_prob]");
     }
+    /* CaRL mode (ours): a strength above 1 would turn a factor negative */
+    const struct {
+        const char *name;
+        double value;
+    } carl_strengths[] = {
+        {"carl_lane_center_strength", c->carl_lane_center_strength},
+        {"carl_wrong_way_strength", c->carl_wrong_way_strength},
+        {"carl_overspeed_strength", c->carl_overspeed_strength},
+        {"carl_reverse_strength", c->carl_reverse_strength},
+        {"carl_comfort_strength", c->carl_comfort_strength},
+    };
+    for (size_t k = 0; k < sizeof carl_strengths / sizeof carl_strengths[0]; k++) {
+        if (!(carl_strengths[k].value >= 0.0 && carl_strengths[k].value <= 1.0)) {
+            return sim_fail(error, error_capacity, "%s must be within [0, 1], got %g", carl_strengths[k].name,
+                            carl_strengths[k].value);
+        }
+    }
+    if (!(c->carl_terminal_penalty >= 0.0) || !isfinite(c->carl_terminal_penalty)) {
+        return sim_fail(error, error_capacity, "carl_terminal_penalty must be finite and >= 0");
+    }
+    if (!(c->carl_velocity_reward >= 0.0) || !isfinite(c->carl_velocity_reward)) {
+        return sim_fail(error, error_capacity, "carl_velocity_reward must be finite and >= 0");
+    }
+    if (!(c->carl_share_length_m >= 0.0) || !isfinite(c->carl_share_length_m)) {
+        return sim_fail(error, error_capacity, "carl_share_length_m must be finite and >= 0");
+    }
     return 0;
 }
 
@@ -452,6 +485,16 @@ static int sim_init_drive(Drive *env, const SimEnvConfig *c, const SimCosimSetti
     env->reward_stop_line = (float) c->reward_stop_line;
     env->reward_timestep = (float) c->reward_timestep;
     env->reward_overspeed = (float) c->reward_overspeed;
+    env->reward_mode = (int) c->reward_mode;
+    env->carl_strength[CARL_LANE_CENTER] = (float) c->carl_lane_center_strength;
+    env->carl_strength[CARL_WRONG_WAY] = (float) c->carl_wrong_way_strength;
+    env->carl_strength[CARL_OVERSPEED] = (float) c->carl_overspeed_strength;
+    env->carl_strength[CARL_REVERSE] = (float) c->carl_reverse_strength;
+    env->carl_comfort_strength = (float) c->carl_comfort_strength;
+    env->carl_terminal_penalty = (float) c->carl_terminal_penalty;
+    env->carl_gigaflow_penalties = (int) c->carl_gigaflow_penalties;
+    env->carl_velocity_reward = (float) c->carl_velocity_reward;
+    env->carl_share_length_m = (float) c->carl_share_length_m;
     env->collision_behavior = (int) c->collision_behavior;
     env->offroad_behavior = (int) c->offroad_behavior;
     env->disable_red_light_infractions = (int) c->disable_red_light_infractions;
@@ -1352,11 +1395,17 @@ static const char *const SIM_LOG_KEY_NAMES[SIM_LOG_KEY_CAPACITY] = {
     "comfort_score",
     "multi_lane_time",
     "multi_lane_score",
+    /* reward_mode carl only (ours; sim_api.h) */
+    "carl/lane_center_share",
+    "carl/wrong_way_share",
+    "carl/overspeed_share",
+    "carl/reverse_share",
 };
 #define SIM_LOG_TRAINING_KEY_COUNT 32
+#define SIM_LOG_EVAL_KEY_COUNT 40
 
 int sim_log_key_count(int compute_eval_metrics) {
-    return compute_eval_metrics ? SIM_LOG_KEY_CAPACITY : SIM_LOG_TRAINING_KEY_COUNT;
+    return compute_eval_metrics ? SIM_LOG_EVAL_KEY_COUNT : SIM_LOG_TRAINING_KEY_COUNT;
 }
 
 const char *sim_log_key_name(int key_idx) {
@@ -1414,6 +1463,14 @@ static void sim_my_log(SimLogValues *values, const Drive *env, const Log *log, f
         out[k++] = log->comfort_score;
         out[k++] = log->multi_lane_time;
         out[k++] = log->multi_lane_score;
+    }
+    if (env->reward_mode == REWARD_MODE_CARL) {
+        while (k < SIM_LOG_EVAL_KEY_COUNT) {
+            out[k++] = NAN; /* an eval-only key without compute_eval_metrics: no metric */
+        }
+        for (int penalty = 0; penalty < CARL_STATE_PENALTIES; penalty++) {
+            out[k++] = log->carl_share[penalty];
+        }
     }
     values->count = k;
 }

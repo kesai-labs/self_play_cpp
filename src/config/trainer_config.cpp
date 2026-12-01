@@ -3,6 +3,7 @@
 #include "config/yaml_subset.hpp"
 
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -12,6 +13,55 @@ namespace {
 
 // Top-level entries of the reference's config files that belong to the Python tooling.
 constexpr std::array<std::string_view, 3> IGNORED_YAML_KEYS = {"eval", "git", "no_model_upload"};
+
+// Settings this trainer had and removed. The saved settings of older runs still hold them: config_load_run_settings
+// drops them; as a setting for training they are errors that say what happened.
+struct RemovedSetting {
+    std::string_view path;
+    std::string_view note;
+};
+constexpr std::array<RemovedSetting, 1> REMOVED_SETTINGS = {{
+    {"extensions.optimizer",
+     "was removed on 2026-12-01: every run steps the hidden layers' weight matrices with Muon and the other parameters "
+     "with AdamW (extensions.muon_*, train.adam_*; README.md section 4.2)"},
+}};
+
+const RemovedSetting *removed_setting(std::string_view path) {
+    for (const RemovedSetting &removed : REMOVED_SETTINGS) {
+        if (removed.path == path) return &removed;
+    }
+    return nullptr;
+}
+
+// Sets the parsed entries on config; drop_removed: skip the removed settings instead of refusing them.
+ConfigResult apply_yaml_entries(TrainerConfig &config, const std::vector<cfg::YamlEntry> &entries,
+                                std::string_view source_name, bool drop_removed) {
+    for (const cfg::YamlEntry &entry : entries) {
+        if (const RemovedSetting *removed = removed_setting(entry.path)) {
+            if (drop_removed) continue;
+            return std::unexpected(std::format("{}: line {}: the setting '{}' {}", source_name, entry.line_number,
+                                               entry.path, removed->note));
+        }
+        cfg::SetResult result = cfg::set_by_path(config, entry.path, entry.value_text);
+        if (result.status == cfg::SetStatus::unknown_key) {
+            return std::unexpected(
+                std::format("{}: line {}: unknown setting '{}'", source_name, entry.line_number, entry.path));
+        }
+        if (result.status == cfg::SetStatus::bad_value) {
+            return std::unexpected(
+                std::format("{}: line {}: {}: {}", source_name, entry.line_number, entry.path, result.message));
+        }
+    }
+    return {};
+}
+
+std::expected<std::string, std::string> read_text_file(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return std::unexpected(std::format("cannot open config file '{}'", path));
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return buffer.str();
+}
 
 std::string join_lines(const std::vector<std::string> &lines, std::string_view separator) {
     std::string joined;
@@ -208,26 +258,13 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
 ConfigResult config_load_yaml_text(TrainerConfig &config, std::string_view text, std::string_view source_name) {
     auto entries = cfg::parse_yaml_subset(text, IGNORED_YAML_KEYS);
     if (!entries) return std::unexpected(std::format("{}: {}", source_name, entries.error()));
-    for (const cfg::YamlEntry &entry : *entries) {
-        cfg::SetResult result = cfg::set_by_path(config, entry.path, entry.value_text);
-        if (result.status == cfg::SetStatus::unknown_key) {
-            return std::unexpected(
-                std::format("{}: line {}: unknown setting '{}'", source_name, entry.line_number, entry.path));
-        }
-        if (result.status == cfg::SetStatus::bad_value) {
-            return std::unexpected(
-                std::format("{}: line {}: {}: {}", source_name, entry.line_number, entry.path, result.message));
-        }
-    }
-    return {};
+    return apply_yaml_entries(config, *entries, source_name, false);
 }
 
 ConfigResult config_load_yaml_file(TrainerConfig &config, const std::string &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return std::unexpected(std::format("cannot open config file '{}'", path));
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    return config_load_yaml_text(config, buffer.str(), path);
+    auto text = read_text_file(path);
+    if (!text) return std::unexpected(text.error());
+    return config_load_yaml_text(config, *text, path);
 }
 
 ConfigResult config_apply_override(TrainerConfig &config, std::string_view assignment) {
@@ -237,6 +274,9 @@ ConfigResult config_apply_override(TrainerConfig &config, std::string_view assig
     }
     std::string_view path = assignment.substr(0, equals);
     std::string_view value_text = assignment.substr(equals + 1);
+    if (const RemovedSetting *removed = removed_setting(path)) {
+        return std::unexpected(std::format("override '{}': the setting '{}' {}", assignment, path, removed->note));
+    }
     cfg::SetResult result = cfg::set_by_path(config, path, value_text);
     if (result.status == cfg::SetStatus::unknown_key) {
         return std::unexpected(std::format("override '{}': unknown setting '{}'", assignment, path));
@@ -245,6 +285,31 @@ ConfigResult config_apply_override(TrainerConfig &config, std::string_view assig
         return std::unexpected(std::format("override '{}': {}", assignment, result.message));
     }
     return {};
+}
+
+void config_set_reference_design(TrainerConfig &config) {
+    config.policy.backbone_activation = Activation::gelu;
+    config.policy.fp32_heads = true;
+    config.train.tf32 = false;
+    config.extensions.encoder_norm = EncoderNormKind::layer_norm;
+    config.extensions.shared_network = false;
+    config.extensions.fp8_emulation = Fp8EmulationKind::disabled;
+    config.extensions.fp8_kernels = Fp8KernelsKind::emulated;
+}
+
+std::expected<RunSettings, std::string> config_load_run_settings(const std::string &run_dir) {
+    RunSettings settings;
+    settings.path = run_dir + "/config_full.yaml";
+    if (!std::filesystem::is_regular_file(settings.path)) settings.path = run_dir + "/config.yaml";
+    auto text = read_text_file(settings.path);
+    if (!text) return std::unexpected(text.error());
+    auto entries = cfg::parse_yaml_subset(*text, IGNORED_YAML_KEYS);
+    if (!entries) return std::unexpected(std::format("{}: {}", settings.path, entries.error()));
+    config_set_reference_design(settings.config);
+    if (ConfigResult applied = apply_yaml_entries(settings.config, *entries, settings.path, true); !applied) {
+        return std::unexpected(applied.error());
+    }
+    return settings;
 }
 
 ConfigResult config_validate(const TrainerConfig &config) {

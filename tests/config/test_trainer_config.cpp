@@ -40,8 +40,24 @@ TrainerConfig small_valid_config() {
     return config;
 }
 
+// small_valid_config with the reference's design (config_set_reference_design): the start of the tests that walk from
+// the reference's design to this trainer's options, which were the defaults' way until 2026-12-01.
+TrainerConfig small_reference_config() {
+    TrainerConfig config = small_valid_config();
+    config_set_reference_design(config);
+    return config;
+}
+
 bool error_mentions(const ConfigResult &result, std::string_view text) {
     return !result.has_value() && result.error().find(text) != std::string::npos;
+}
+
+// A fresh, empty directory under the build tree's scratch area.
+std::string scratch_dir(const char *name) {
+    std::filesystem::path path = std::filesystem::path(SPC_REPO_ROOT) / "build" / "test_scratch" / name;
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+    return path.string();
 }
 
 }  // namespace
@@ -63,6 +79,48 @@ TEST_CASE(default_config_is_valid_and_resolves_the_reference_sizes) {
     CHECK_EQ(sizes.schedule_epochs, (int64_t) 1000000000000 / 16777216);
     // DDP divides total_timesteps by the world size
     CHECK_EQ(config_resolve_sizes(config, 8).rank_total_timesteps, (int64_t) 125000000000);
+}
+
+// The defaults are this trainer's best configuration since 2026-12-01 (the user: "Make the best config the default"):
+// run k_0109_3000's, the Muon study's best (README.md section 1.3). config_set_reference_design gives the reference's
+// design, which differs in exactly seven keys and is valid too.
+TEST_CASE(the_defaults_are_the_best_configuration_and_the_reference_design_is_seven_keys_away) {
+    TrainerConfig config;
+    CHECK(config.policy.backbone_activation == Activation::relu);
+    CHECK(!config.policy.fp32_heads);
+    CHECK(config.train.tf32);
+    CHECK(config.extensions.encoder_norm == EncoderNormKind::rms_norm);
+    CHECK(config.extensions.shared_network);
+    CHECK(config.extensions.fp8_emulation == Fp8EmulationKind::all);
+    CHECK(config.extensions.fp8_gradient_format == Fp8GradientFormat::e5m2);
+    CHECK(config.extensions.fp8_kernels == Fp8KernelsKind::native);
+    CHECK(config.extensions.fp8_scaling == Fp8ScalingKind::tensor_sticky);
+    CHECK_EQ(config.extensions.muon_momentum, 0.98);
+    CHECK_EQ(config.extensions.muon_update_rms, 0.4);
+    CHECK(!config.extensions.muon_weight_decay.has_value());
+
+    TrainerConfig reference;
+    config_set_reference_design(reference);
+    CHECK(reference.policy.backbone_activation == Activation::gelu);
+    CHECK(reference.policy.fp32_heads);
+    CHECK(!reference.train.tf32);
+    CHECK(reference.extensions.encoder_norm == EncoderNormKind::layer_norm);
+    CHECK(!reference.extensions.shared_network);
+    CHECK(reference.extensions.fp8_emulation == Fp8EmulationKind::disabled);
+    CHECK(reference.extensions.fp8_kernels == Fp8KernelsKind::emulated);
+    ConfigResult valid = config_validate(reference);
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+    const std::map<std::string, std::string> defaults = key_values_of(config);
+    const std::map<std::string, std::string> reference_values = key_values_of(reference);
+    std::vector<std::string> differing;
+    for (const auto &[path, value] : defaults) {
+        if (reference_values.at(path) != value) differing.push_back(path);
+    }
+    const std::vector<std::string> expected = {"extensions.encoder_norm",  "extensions.fp8_emulation",
+                                               "extensions.fp8_kernels",   "extensions.shared_network",
+                                               "policy.backbone_activation", "policy.fp32_heads", "train.tf32"};
+    CHECK(differing == expected);
 }
 
 TEST_CASE(accumulation_and_auto_horizon_resolve_like_the_reference) {
@@ -131,27 +189,32 @@ TEST_CASE(yaml_output_reads_back_to_the_same_configuration) {
 }
 
 // The two files a run directory gets (config.yaml: only keys the reference knows; config_full.yaml: everything),
-// for the four network designs, as files in tests/golden/config/<design>/. They pin every default and the writer's
-// text; tools/make_wandb_golden.py reads the same files with PyYAML for the wandb goldens (tests/golden/wandb/,
-// eval/tests/spc/test_wandb_config_golden.py and tests/wandb/test_wandb_run_data.cpp). After a deliberate change of
-// the writer or of a default, the golden update mode writes them anew (SPC_UPDATE_GOLDENS=1,
-// tools/regenerate_goldens.sh, which then also writes the wandb goldens).
+// for the defaults and four network designs, as files in tests/golden/config/<design>/. They pin every default and
+// the writer's text; tools/make_wandb_golden.py reads the same files with PyYAML for the wandb goldens
+// (tests/golden/wandb/, eval/tests/spc/test_wandb_config_golden.py and tests/wandb/test_wandb_run_data.cpp). After a
+// deliberate change of the writer or of a default, the golden update mode writes them anew (SPC_UPDATE_GOLDENS=1,
+// tools/regenerate_goldens.sh, which then also writes the wandb goldens). default_design is the defaults (since
+// 2026-12-01 the best configuration: native FP8 on the second design with bf16 heads and a shared network); the four
+// others start from the reference's design (config_set_reference_design) and have bf16 products.
 TEST_CASE(the_config_files_of_a_run_are_the_golden_files) {
     struct Design {
         const char *name;
+        bool from_reference_design;
         std::vector<const char *> overrides;
     };
     const std::vector<Design> designs = {
-        {"reference_design", {}},
-        {"second_design", {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm"}},
-        {"second_design_bf16_heads",
+        {"default_design", false, {}},
+        {"reference_design", true, {}},
+        {"second_design", true, {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm"}},
+        {"second_design_bf16_heads", true,
          {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm", "policy.fp32_heads=false", "train.tf32=true"}},
-        {"second_design_bf16_heads_shared",
+        {"second_design_bf16_heads_shared", true,
          {"policy.backbone_activation=relu", "extensions.encoder_norm=rms_norm", "policy.fp32_heads=false", "train.tf32=true",
           "extensions.shared_network=true"}},
     };
     for (const Design &design : designs) {
         TrainerConfig config;
+        if (design.from_reference_design) config_set_reference_design(config);
         for (const char *assignment : design.overrides) REQUIRE(config_apply_override(config, assignment).has_value());
         ConfigResult valid = config_validate(config);
         if (!valid) test::note(valid.error());
@@ -310,8 +373,8 @@ TEST_CASE(validation_ports_the_reference_cross_field_rules) {
 }
 
 TEST_CASE(the_second_network_design_is_selected_by_two_keys) {
-    TrainerConfig config = small_valid_config();
-    CHECK(config.policy.backbone_activation == Activation::gelu);            // the defaults are the reference's
+    TrainerConfig config = small_reference_config();
+    CHECK(config.policy.backbone_activation == Activation::gelu);
     CHECK(config.extensions.encoder_norm == EncoderNormKind::layer_norm);
     REQUIRE(config_apply_override(config, "policy.backbone_activation=relu").has_value());
     REQUIRE(config_apply_override(config, "extensions.encoder_norm=rms_norm").has_value());
@@ -321,10 +384,10 @@ TEST_CASE(the_second_network_design_is_selected_by_two_keys) {
     if (!result) test::note(result.error());
     CHECK(result.has_value());
     // each part alone is valid too
-    TrainerConfig relu_only = small_valid_config();
+    TrainerConfig relu_only = small_reference_config();
     relu_only.policy.backbone_activation = Activation::relu;
     CHECK(config_validate(relu_only).has_value());
-    TrainerConfig rms_only = small_valid_config();
+    TrainerConfig rms_only = small_reference_config();
     rms_only.extensions.encoder_norm = EncoderNormKind::rms_norm;
     CHECK(config_validate(rms_only).has_value());
     CHECK(!config_apply_override(config, "extensions.encoder_norm=batch_norm").has_value());
@@ -333,7 +396,7 @@ TEST_CASE(the_second_network_design_is_selected_by_two_keys) {
 }
 
 TEST_CASE(bf16_heads_are_selected_by_the_reference_key_and_need_the_relu_trunk) {
-    TrainerConfig config = small_valid_config();
+    TrainerConfig config = small_reference_config();
     CHECK(config.policy.fp32_heads);  // the reference's default
     REQUIRE(config_apply_override(config, "policy.fp32_heads=false").has_value());
     ConfigResult with_gelu = config_validate(config);
@@ -353,7 +416,7 @@ TEST_CASE(bf16_heads_are_selected_by_the_reference_key_and_need_the_relu_trunk) 
     CHECK(reference_yaml.find("fp32_heads: false") != std::string::npos);
     CHECK(reference_yaml.find("tf32: true") != std::string::npos);
     // with float32 heads TensorFloat-32 products would be needed, which this trainer does not have
-    TrainerConfig float32_heads = small_valid_config();
+    TrainerConfig float32_heads = small_reference_config();
     float32_heads.train.tf32 = true;
     CHECK(error_mentions(config_validate(float32_heads), "train.tf32"));
 }
@@ -364,8 +427,8 @@ TEST_CASE(bf16_heads_are_selected_by_the_reference_key_and_need_the_relu_trunk) 
 TEST_CASE(a_shared_network_is_selected_by_one_key_and_needs_the_relu_trunk_and_bf16_heads) {
     const char *requirement = "extensions.shared_network: true (one backbone for actor and critic) is implemented for "
                               "policy.backbone_activation=relu with policy.fp32_heads=false only";
-    TrainerConfig config = small_valid_config();
-    CHECK(!config.extensions.shared_network);  // the default: two networks, as in the reference
+    TrainerConfig config = small_reference_config();
+    CHECK(!config.extensions.shared_network);  // two networks, as in the reference
     CHECK(!config_apply_override(config, "policy.shared_network=true").has_value());  // not a key of the reference
     REQUIRE(config_apply_override(config, "extensions.shared_network=true").has_value());
     CHECK(config.extensions.shared_network);
@@ -394,11 +457,10 @@ TEST_CASE(a_shared_network_is_selected_by_one_key_and_needs_the_relu_trunk_and_b
     REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
     CHECK(reloaded.extensions.shared_network);
     CHECK(key_values_of(reloaded) == key_values_of(config));
-    // a config_full.yaml written before the option existed has no such key and means two networks
-    TrainerConfig older;
-    REQUIRE(config_load_yaml_text(older, "extensions:\n  encoder_norm: rms_norm\n", "f.yaml").has_value());
-    CHECK(!older.extensions.shared_network);
-    CHECK(error_mentions(config_load_yaml_text(older, "extensions:\n  shared_network: both\n", "f.yaml"), "f.yaml: line 2"));
+    // (a config_full.yaml written before the option existed has no such key and means two networks:
+    // config_load_run_settings, a_runs_settings_read_as_the_design_it_trained)
+    CHECK(error_mentions(config_load_yaml_text(reloaded, "extensions:\n  shared_network: both\n", "f.yaml"),
+                         "f.yaml: line 2"));
 }
 
 // extensions.fp8_emulation and extensions.fp8_gradient_format: the FP8 emulation of the backbone's matrix products
@@ -408,8 +470,8 @@ TEST_CASE(a_shared_network_is_selected_by_one_key_and_needs_the_relu_trunk_and_b
 TEST_CASE(the_fp8_emulation_is_selected_by_two_keys_and_needs_the_relu_trunk_and_bf16_heads) {
     const char *requirement = "extensions.fp8_emulation: forward and all are implemented for "
                               "policy.backbone_activation=relu with policy.fp32_heads=false only";
-    TrainerConfig config = small_valid_config();
-    CHECK(config.extensions.fp8_emulation == Fp8EmulationKind::disabled);  // the default: bf16 products
+    TrainerConfig config = small_reference_config();
+    CHECK(config.extensions.fp8_emulation == Fp8EmulationKind::disabled);  // bf16 products
     CHECK(config.extensions.fp8_gradient_format == Fp8GradientFormat::e5m2);
     // the gradient format alone changes nothing and is valid with every design
     REQUIRE(config_apply_override(config, "extensions.fp8_gradient_format=e4m3").has_value());
@@ -444,22 +506,20 @@ TEST_CASE(the_fp8_emulation_is_selected_by_two_keys_and_needs_the_relu_trunk_and
     CHECK(!config_apply_override(config, "extensions.fp8_emulation=off").has_value());
     CHECK(!config_apply_override(config, "extensions.fp8_emulation=true").has_value());
     CHECK(!config_apply_override(config, "extensions.fp8_gradient_format=bf16").has_value());
-    // a config_full.yaml written before the options existed has no such keys and means bf16 products
-    TrainerConfig older;
-    REQUIRE(config_load_yaml_text(older, "extensions:\n  encoder_norm: rms_norm\n  shared_network: true\n", "f.yaml").has_value());
-    CHECK(older.extensions.fp8_emulation == Fp8EmulationKind::disabled);
-    // the default is written as a word no YAML reader takes for a boolean
-    CHECK(config_to_yaml(TrainerConfig{}, true).find("  fp8_emulation: disabled\n  fp8_gradient_format: e5m2\n")
-          != std::string::npos);
+    // (a config_full.yaml written before the options existed has no such keys and means bf16 products:
+    // config_load_run_settings, a_runs_settings_read_as_the_design_it_trained)
+    // "no emulation" is written as a word no YAML reader takes for a boolean
+    const std::string reference_yaml = config_to_yaml(small_reference_config(), true);
+    CHECK(reference_yaml.find("  fp8_emulation: disabled\n  fp8_gradient_format: e5m2\n") != std::string::npos);
 }
 
-// extensions.fp8_kernels (native FP8 products, policy/policy.hpp Fp8Options::native): emulated by default; native
-// computes the emulation's numbers natively, so it needs an emulation mode, and a config_full.yaml written before the
-// key existed means emulated.
+// extensions.fp8_kernels (native FP8 products, policy/policy.hpp Fp8Options::native): native by default (since
+// 2026-12-01; emulated in the reference's design); native computes the emulation's numbers natively, so it needs an
+// emulation mode, and a config_full.yaml written before the key existed means emulated (config_load_run_settings).
 TEST_CASE(native_fp8_kernels_are_a_third_key_and_need_an_emulation_mode) {
     const char *requirement = "extensions.fp8_kernels: native computes the FP8 emulation's numbers natively: it needs "
                               "extensions.fp8_emulation forward or all";
-    TrainerConfig config = small_valid_config();
+    TrainerConfig config = small_reference_config();
     CHECK(config.extensions.fp8_kernels == Fp8KernelsKind::emulated);
     for (const char *assignment : {"policy.backbone_activation=relu", "policy.fp32_heads=false", "train.tf32=true",
                                    "extensions.fp8_kernels=native"}) {
@@ -480,15 +540,12 @@ TEST_CASE(native_fp8_kernels_are_a_third_key_and_need_an_emulation_mode) {
         CHECK(reloaded.extensions.fp8_kernels == Fp8KernelsKind::native);
     }
     CHECK(!config_apply_override(config, "extensions.fp8_kernels=fp8").has_value());
-    TrainerConfig older;
-    REQUIRE(config_load_yaml_text(older, "extensions:\n  fp8_emulation: all\n", "f.yaml").has_value());
-    CHECK(older.extensions.fp8_kernels == Fp8KernelsKind::emulated);
 }
 
 TEST_CASE(fp8_scaling_is_a_fourth_key_sticky_tensor_scales_are_the_default_and_block_needs_native_kernels_with_all) {
     const char *requirement = "extensions.fp8_scaling: block is implemented for extensions.fp8_kernels=native with "
                               "extensions.fp8_emulation=all only";
-    TrainerConfig config = small_valid_config();
+    TrainerConfig config = small_reference_config();
     // The default (user decision of 2026-11-25) asks for nothing, like tensor: it applies to the native trunk's
     // gradient products and is tensor everywhere else (trainer_fp8_options, tests/ppo/test_trainer.cpp).
     CHECK(config.extensions.fp8_scaling == Fp8ScalingKind::tensor_sticky);
@@ -551,7 +608,7 @@ TEST_CASE(fp8_scaling_is_a_fourth_key_sticky_tensor_scales_are_the_default_and_b
 TEST_CASE(nvfp4_scaling_needs_native_kernels_with_all_a_shared_network_and_widths_that_are_multiples_of_128) {
     const char *requirement = "extensions.fp8_scaling: nvfp4 is implemented for extensions.fp8_kernels=native with "
                               "extensions.fp8_emulation=all and extensions.shared_network=true";
-    TrainerConfig config = small_valid_config();
+    TrainerConfig config = small_reference_config();
     for (const char *assignment : {"policy.backbone_activation=relu", "policy.fp32_heads=false", "train.tf32=true",
                                    "extensions.fp8_scaling=nvfp4"}) {
         REQUIRE(config_apply_override(config, assignment).has_value());
@@ -587,8 +644,8 @@ TEST_CASE(nvfp4_scaling_needs_native_kernels_with_all_a_shared_network_and_width
 }
 
 TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
-    auto rejects = [](auto &&change, std::string_view key) {
-        TrainerConfig config = small_valid_config();
+    auto rejects = [](auto &&change, std::string_view key) {  // from the reference's design: GELU, float32 heads
+        TrainerConfig config = small_reference_config();
         change(config);
         ConfigResult result = config_validate(config);
         bool rejected = error_mentions(result, key);
@@ -612,25 +669,34 @@ TEST_CASE(validation_rejects_settings_this_trainer_does_not_implement) {
     CHECK(config_validate(with_wandb).has_value());
 }
 
-// extensions.optimizer (the user's ablation of 2026-11-26): Muon for the hidden matrices with two settings of its own.
-// The keys belong to this trainer's section: config_full.yaml carries them, config.yaml does not.
-TEST_CASE(the_optimizer_is_chosen_by_extension_keys_with_muons_settings) {
+// The optimizer is Muon for the hidden matrices (AdamW for the rest) with three settings of its own. The setting
+// extensions.optimizer (adamw or muon, the user's ablation of 2026-11-26) was removed on 2026-12-01: as a setting for
+// training it is an error that says so (config_load_run_settings drops it from a finished run's file). The keys
+// belong to this trainer's section: config_full.yaml carries them, config.yaml does not.
+TEST_CASE(muon_is_the_optimizer_with_three_settings_and_the_optimizer_setting_is_gone) {
     TrainerConfig config = small_valid_config();
-    CHECK(config.extensions.optimizer == OptimizerKind::adamw);  // the default: AdamW, as in the reference
-    CHECK_EQ(config.extensions.muon_momentum, 0.95);
+    CHECK_EQ(config.extensions.muon_momentum, 0.98);  // the Muon study's best (user, 2026-12-01)
     CHECK_EQ(config.extensions.muon_update_rms, 0.4);
     CHECK(!config.extensions.muon_weight_decay.has_value());  // null: train.adam_weight_decay
-    CHECK(config_to_yaml(config, true).find("  muon_update_rms: 0.4\n  muon_weight_decay: null\n") != std::string::npos);
-    CHECK(!config_apply_override(config, "train.optimizer=muon").has_value());  // not a key of the reference
-    CHECK(!config_apply_override(config, "extensions.optimizer=sgd").has_value());
-    REQUIRE(config_apply_override(config, "extensions.optimizer=muon").has_value());
+    CHECK(config_to_yaml(config, true).find("  muon_momentum: 0.98\n  muon_update_rms: 0.4\n  muon_weight_decay: null\n")
+          != std::string::npos);
+    for (const char *value : {"muon", "adamw"}) {
+        CHECK(error_mentions(config_apply_override(config, std::format("extensions.optimizer={}", value)),
+                             "the setting 'extensions.optimizer' was removed on 2026-12-01"));
+        const std::string file_text = std::format("extensions:\n  optimizer: {}\n", value);
+        CHECK(error_mentions(config_load_yaml_text(config, file_text, "f.yaml"),
+                             "f.yaml: line 2: the setting 'extensions.optimizer' was removed on 2026-12-01"));
+    }
+    CHECK(!config_apply_override(config, "train.optimizer=muon").has_value());  // never a key of the reference
     REQUIRE(config_apply_override(config, "extensions.muon_momentum=0.9").has_value());
     REQUIRE(config_apply_override(config, "extensions.muon_update_rms=0.2").has_value());
     REQUIRE(config_apply_override(config, "extensions.muon_weight_decay=0.05").has_value());
-    CHECK(config.extensions.optimizer == OptimizerKind::muon);
     ConfigResult valid = config_validate(config);
     if (!valid) test::note(valid.error());
-    CHECK(valid.has_value());  // with every design: Muon steps the float32 master weights
+    CHECK(valid.has_value());
+    TrainerConfig reference_design = config;  // with every design: Muon steps the float32 master weights
+    config_set_reference_design(reference_design);
+    CHECK(config_validate(reference_design).has_value());
     {
         TrainerConfig bad = config;
         bad.extensions.muon_momentum = 1.5;
@@ -643,13 +709,79 @@ TEST_CASE(the_optimizer_is_chosen_by_extension_keys_with_muons_settings) {
         CHECK(error_mentions(config_validate(bad), "extensions.muon_weight_decay"));
     }
     const std::string full_yaml = config_to_yaml(config, true);
-    CHECK(full_yaml.find("  optimizer: muon\n  muon_momentum: 0.9\n  muon_update_rms: 0.2\n  muon_weight_decay: 0.05\n") !=
-          std::string::npos);
-    CHECK(config_to_yaml(config, false).find("optimizer") == std::string::npos);
+    CHECK(full_yaml.find("  fp8_scaling: tensor_sticky\n  muon_momentum: 0.9\n  muon_update_rms: 0.2\n"
+                         "  muon_weight_decay: 0.05\n") != std::string::npos);
+    CHECK(full_yaml.find("optimizer") == std::string::npos);
+    CHECK(config_to_yaml(config, false).find("muon") == std::string::npos);
     TrainerConfig reloaded;
     REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
-    CHECK(reloaded.extensions.optimizer == OptimizerKind::muon);
     CHECK_EQ(reloaded.extensions.muon_momentum, 0.9);
     CHECK_EQ(reloaded.extensions.muon_update_rms, 0.2);
     CHECK_EQ(reloaded.extensions.muon_weight_decay.value_or(-1.0), 0.05);
+}
+
+// config_load_run_settings: what the evaluation programs read of a finished run. config_full.yaml comes first; a key
+// the file lacks takes the reference's value where config_set_reference_design sets one (a file from before the key
+// existed: the design it trained), any other its default; extensions.optimizer, which the files of 2026-11-26 to
+// 2026-11-30 hold, is dropped.
+TEST_CASE(a_runs_settings_read_as_the_design_it_trained) {
+    const std::string dir = scratch_dir("config_run_settings");
+    auto write = [&](const char *name, const std::string &text) { std::ofstream(dir + "/" + name) << text; };
+    auto read = [&](std::string_view expected_file) {
+        auto settings = config_load_run_settings(dir);
+        if (!settings) test::note(settings.error());
+        REQUIRE(settings.has_value());
+        CHECK_EQ(settings->path, dir + "/" + std::string(expected_file));
+        return settings->config;
+    };
+    auto check_reference_design_but = [](const TrainerConfig &config, bool relu, bool rms_norm) {
+        CHECK(config.policy.backbone_activation == (relu ? Activation::relu : Activation::gelu));
+        CHECK(config.extensions.encoder_norm == (rms_norm ? EncoderNormKind::rms_norm : EncoderNormKind::layer_norm));
+        CHECK(config.policy.fp32_heads);
+        CHECK(!config.train.tf32);
+        CHECK(!config.extensions.shared_network);
+        CHECK(config.extensions.fp8_emulation == Fp8EmulationKind::disabled);
+        CHECK(config.extensions.fp8_kernels == Fp8KernelsKind::emulated);
+    };
+
+    // a run of this trainer as it is: both files, and config_full.yaml gives back every setting
+    TrainerConfig trained = small_valid_config();
+    trained.run_name = "today";
+    write("config_full.yaml", config_to_yaml(trained, true));
+    write("config.yaml", config_to_yaml(trained, false));
+    CHECK(key_values_of(read("config_full.yaml")) == key_values_of(trained));
+
+    // a Muon run of 2026-11-30 (the study's k_0109_3000): its design, momentum and the dropped optimizer setting
+    write("config_full.yaml",
+          "policy:\n  backbone_activation: relu\n  fp32_heads: false\ntrain:\n  tf32: true\nextensions:\n"
+          "  encoder_norm: rms_norm\n  shared_network: true\n  fp8_emulation: all\n  fp8_gradient_format: e5m2\n"
+          "  fp8_kernels: native\n  fp8_scaling: tensor_sticky\n  optimizer: muon\n  muon_momentum: 0.98\n"
+          "  muon_update_rms: 0.4\n  muon_weight_decay: null\n");
+    TrainerConfig muon_run = read("config_full.yaml");
+    CHECK(muon_run.extensions.shared_network);
+    CHECK(muon_run.extensions.fp8_emulation == Fp8EmulationKind::all);
+    CHECK(muon_run.extensions.fp8_kernels == Fp8KernelsKind::native);
+    CHECK_EQ(muon_run.extensions.muon_momentum, 0.98);
+
+    // the files of runs from before the keys: run 1 (2026-11-20; the reference's keys only, no extensions design key),
+    // the second design (2026-11-21; RMSNorm named, nothing about bf16 heads, sharing or FP8) and an AdamW run
+    write("config_full.yaml", "policy:\n  backbone_activation: gelu\n  fp32_heads: true\ntrain:\n  tf32: false\n");
+    check_reference_design_but(read("config_full.yaml"), false, false);
+    write("config_full.yaml", "policy:\n  backbone_activation: relu\nextensions:\n  encoder_norm: rms_norm\n");
+    check_reference_design_but(read("config_full.yaml"), true, true);
+    write("config_full.yaml", "extensions:\n  encoder_norm: layer_norm\n  optimizer: adamw\n");
+    check_reference_design_but(read("config_full.yaml"), false, false);
+
+    // the reference's own run: only config.yaml, with no extensions section at all
+    std::filesystem::remove(dir + "/config_full.yaml");
+    TrainerConfig reference_run = small_reference_config();
+    write("config.yaml", config_to_yaml(reference_run, false));
+    CHECK(key_values_of(read("config.yaml")) == key_values_of(reference_run));
+
+    // errors name the file and the line
+    write("config.yaml", "train:\n  learning_rat: 1\n");
+    CHECK(error_mentions(config_load_run_settings(dir).transform([](const RunSettings &) {}),
+                         "config.yaml: line 2: unknown setting 'train.learning_rat'"));
+    CHECK(error_mentions(config_load_run_settings(dir + "/missing").transform([](const RunSettings &) {}),
+                         "cannot open config file"));
 }

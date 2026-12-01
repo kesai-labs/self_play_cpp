@@ -85,6 +85,16 @@ env:
   reward_reverse: 0.005
   reward_timestep: 2.5e-05
   reward_overspeed: 0.005
+  reward_mode: gigaflow
+  carl_lane_center_strength: 0.5
+  carl_wrong_way_strength: 0.5
+  carl_overspeed_strength: 0.5
+  carl_reverse_strength: 0.5
+  carl_comfort_strength: 0.5
+  carl_terminal_penalty: 0.0
+  carl_gigaflow_penalties: false
+  carl_velocity_reward: 0.0
+  carl_share_length_m: 0.0
   map_dir: maps/carla_128_affine_aug
   num_maps: 128
   allow_map_subset: false
@@ -203,8 +213,7 @@ extensions:
   fp8_gradient_format: e5m2
   fp8_kernels: emulated
   fp8_scaling: tensor_sticky
-  optimizer: adamw
-  muon_momentum: 0.95
+  muon_momentum: 0.98
   muon_update_rms: 0.4
   muon_weight_decay: null
 runtime:

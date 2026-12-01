@@ -53,7 +53,7 @@ Kinds of file:
 
 | Folder | Files | Kind | Read by | Written by |
 |---|---|---|---|---|
-| `config/<design>/` | `config.yaml`, `config_full.yaml` of four designs | written | `test_trainer_config`, `test_wandb_run_data`, `tools/make_wandb_golden.py` | `test_trainer_config` |
+| `config/<design>/` | `config.yaml`, `config_full.yaml` of the defaults (`default_design`, the best configuration since 2026-12-01) and of four designs from the reference's | written | `test_trainer_config`, `test_wandb_run_data`, `tools/make_wandb_golden.py` | `test_trainer_config` |
 | `wandb/` | `<design>.config.json` | written (PyYAML's reading of `config/`) | `test_wandb_run_data`, `eval/tests/spc/test_wandb_config_golden.py` | `eval_python_tests` (`tools/make_wandb_golden.py`) |
 | `io/` | `converter_all_dtypes.safetensors`, `tensorboard_scalars.tfevents` | fixed reference (Python's converter, TensorBoard's writer) | `test_safetensors_golden`, `test_tensorboard_golden` | — |
 | `sim/` | `trace_carla8_*.txt` (5 cases) | written: the recv and metric lines; the other lines are the case's inputs | `test_env_trace_parity` | `test_env_trace_parity` (the drive-worker run) |

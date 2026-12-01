@@ -312,6 +312,7 @@ TEST_CASE(validation_rejects_what_the_reference_rejects) {
         {[](SimEnvConfig &c) { c.partner_blindness_prob_min = 0.5; }, "partner_blindness_prob_min"},
         {[](SimEnvConfig &c) { c.max_speed_mps = SimOptionalDouble{true, -1.0}; }, "max_speed_mps"},
         {[](SimEnvConfig &c) { c.goal_source = static_cast<SimGoalSource>(9); }, "enum"},
+        {[](SimEnvConfig &c) { c.carl_share_length_m = -1.0; }, "carl_share_length_m must be finite and >= 0"},
     };
     for (const Case &test_case : cases) {
         SimEnvConfig config{};
@@ -342,7 +343,24 @@ TEST_CASE(log_keys_follow_my_log) {
     CHECK_EQ(std::string(sim_log_key_name(18)), "total_distance_travelled_sum");
     CHECK_EQ(std::string(sim_log_key_name(31)), "reward_components/overspeed");
     CHECK_EQ(std::string(sim_log_key_name(39)), "multi_lane_score");
-    CHECK(sim_log_key_name(40) == nullptr);
+    // ours: the reward_mode carl keys behind the eval-only ones (sim_api.h)
+    CHECK_EQ(std::string(sim_log_key_name(40)), "carl/lane_center_share");
+    CHECK_EQ(std::string(sim_log_key_name(43)), "carl/reverse_share");
+    CHECK(sim_log_key_name(44) == nullptr);
+}
+
+// reward_mode carl (ours): the value head's columns at the end of the row; none in the reference's mode
+TEST_CASE(the_carl_reward_mode_adds_the_value_head_columns_to_the_layout) {
+    SimEnvConfig config{};
+    SimObservationLayout gigaflow{}, carl{};
+    sim_observation_layout(&config, &gigaflow);
+    config.reward_mode = SIM_REWARD_MODE_CARL;
+    sim_observation_layout(&config, &carl);
+    CHECK_EQ(gigaflow.critic_feature_count, 0);
+    CHECK_EQ(gigaflow.row_float_count, 824);
+    CHECK_EQ(carl.critic_feature_count, 9);
+    CHECK_EQ(carl.row_float_count, gigaflow.row_float_count + 9);
+    CHECK_EQ(carl.valid_count_feature_count, gigaflow.valid_count_feature_count);
 }
 
 TEST_CASE(gigaflow_partition_covers_every_agent_within_the_bounds) {

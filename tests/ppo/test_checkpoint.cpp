@@ -326,8 +326,9 @@ TEST_CASE(a_shared_network_is_stored_once_and_not_exchanged_with_two_backbones) 
     }
 }
 
-// extensions.optimizer: a trainer state records its optimizer and is refused for another one (with Muon the first moment
-// of a hidden matrix is Muon's momentum buffer); a state written before the record existed is AdamW's.
+// A trainer state records its optimizer and is refused for another one (with Muon the first moment of a hidden matrix
+// is Muon's momentum buffer; the trainer asks for muon, so the states of the AdamW runs from before 2026-12-01 are
+// refused); a state written before the record existed is AdamW's.
 TEST_CASE(trainer_states_record_their_optimizer) {
     ParamLayout layout = small_layout();
     std::string dir = scratch_dir("checkpoint_optimizer");
@@ -344,7 +345,9 @@ TEST_CASE(trainer_states_record_their_optimizer) {
     CHECK_ARRAY_EQ(loaded->tensors.first_moment, tensors.first_moment);
     auto as_adamw = checkpoint_load_trainer_state(path, layout);  // the default: adamw
     CHECK(!as_adamw.has_value());
-    if (!as_adamw) CHECK(as_adamw.error().find("extensions.optimizer") != std::string::npos);
+    if (!as_adamw) {
+        CHECK(as_adamw.error().find("holds the state of the optimizer muon, not adamw") != std::string::npos);
+    }
 
     REQUIRE(checkpoint_save_trainer_state(dir, layout, tensors, TrainerCounters{}, "run").has_value());
     file = safetensors_read(path);

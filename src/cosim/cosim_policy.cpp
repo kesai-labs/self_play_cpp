@@ -196,12 +196,22 @@ std::vector<float> run_backbone(const CosimPolicy &policy, const NetworkParamOff
     return features;
 }
 
-// build_mlp_head with one hidden layer: Linear -> ReLU -> Linear.
+// build_mlp_head with one hidden layer: Linear -> ReLU -> Linear. critic_inputs: the value head's own observation
+// columns (env.reward_mode carl; policy/policy.hpp "Value-head-only inputs"), empty for the actor and without them:
+// Wc [head_width][critic_input_pad] times them is added to the hidden layer before its ReLU (Wc's padding columns
+// meet no input).
 std::vector<float> run_head(const CosimPolicy &policy, const NetworkParamOffsets &net, const std::vector<float> &hidden,
-                            int head_width, int output_count) {
+                            int head_width, int output_count, std::span<const float> critic_inputs = {}) {
     const float *p = policy.params.data();
     std::vector<float> head(head_width), output(output_count);
     linear(p + net.head_w1, p + net.head_b1, hidden.data(), static_cast<int>(hidden.size()), head_width, head.data());
+    if (!critic_inputs.empty()) {
+        const int pad = policy.shape.critic_input_pad;
+        for (int o = 0; o < head_width; ++o) {
+            head[o] += cosim_dot_f32(p + net.head_wc + static_cast<int64_t>(o) * pad, critic_inputs.data(),
+                                     static_cast<int>(critic_inputs.size()));
+        }
+    }
     relu_in_place(head.data(), head_width);
     linear(p + net.head_w2, p + net.head_b2, head.data(), head_width, output_count, output.data());
     return output;
@@ -284,7 +294,11 @@ void cosim_policy_forward(const CosimPolicy &policy, std::span<const float> obse
                                                  ? actor_hidden
                                                  : run_backbone(policy, critic, observation_row, nullptr);
     output.logits = run_head(policy, actor, actor_hidden, policy.shape.sizes.actor_head_width, policy.action_count);
-    output.value = run_head(policy, critic, critic_hidden, policy.shape.sizes.critic_head_width, 1)[0];
+    const std::span<const float> critic_inputs =
+        critic.head_wc >= 0 ? observation_row.subspan(static_cast<size_t>(policy.shape.critic_input_column),
+                                                      static_cast<size_t>(policy.shape.observation.critic_feature_count))
+                            : std::span<const float>{};
+    output.value = run_head(policy, critic, critic_hidden, policy.shape.sizes.critic_head_width, 1, critic_inputs)[0];
 
     // softmax, logsumexp and the entropy as torch computes them (max-shifted), in float32
     const int n = policy.action_count;

@@ -156,6 +156,7 @@ TEST_CASE(schema_rules_of_the_env_section) {
         {[](SimEnvConfig &c) { c.preload_map_cache = true; c.use_map_cache = false; }, "env.preload_map_cache"},
         {[](SimEnvConfig &c) { c.speed_limit_random_delta_mps = INFINITY; }, "speed_limit_random_delta_mps"},
         {[](SimEnvConfig &c) { c.conditioning_speed_scale = 0.5; }, "conditioning_speed_scale must be finite and >= 1"},
+        {[](SimEnvConfig &c) { c.carl_share_length_m = -1.0; }, "env.carl_share_length_m: must be non-negative"},
     };
     for (const Case &test_case : cases) {
         SimEnvConfig config{};

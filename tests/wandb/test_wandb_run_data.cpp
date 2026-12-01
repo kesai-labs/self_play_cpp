@@ -152,8 +152,8 @@ TEST_CASE(one_setting_can_be_read_by_its_path) {
 
 TEST_CASE(settings_of_every_design_are_what_pyyaml_reads) {
     // tests/golden/wandb/*.config.json: made by tools/make_wandb_golden.py with PyYAML from the same YAML files
-    for (const char *design :
-         {"reference_design", "second_design", "second_design_bf16_heads", "second_design_bf16_heads_shared"}) {
+    for (const char *design : {"default_design", "reference_design", "second_design", "second_design_bf16_heads",
+                               "second_design_bf16_heads_shared"}) {
         std::string yaml = wandb_test::read_file(std::format("{}/tests/golden/config/{}/config_full.yaml", SPC_REPO_ROOT, design));
         std::string golden = wandb_test::read_file(std::format("{}/tests/golden/wandb/{}.config.json", SPC_REPO_ROOT, design));
         REQUIRE(!yaml.empty());

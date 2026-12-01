@@ -175,13 +175,13 @@ inline spc::AlpasimTick tick_from_json(const std::string &line) {
     return tick;
 }
 
+// The golden run's settings as spc_alpasim reads them (config_load_run_settings: the file has none of the extensions
+// design keys, which read as the reference's design it trained).
 inline spc::TrainerConfig golden_run() {
-    spc::TrainerConfig run;
-    const std::string path = kGolden + "/run/config_full.yaml";
-    spc::ConfigResult loaded = spc::config_load_yaml_file(run, path);
+    auto loaded = spc::config_load_run_settings(kGolden + "/run");
     if (!loaded) test::note(loaded.error());
     REQUIRE(loaded.has_value());
-    return run;
+    return loaded->config;
 }
 
 inline std::vector<std::pair<std::string, std::string>> golden_scenes() {

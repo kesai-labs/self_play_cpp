@@ -26,11 +26,17 @@ struct RunResult {
     std::string output;
 };
 
+// The reference's design (config_set_reference_design's seven settings; the defaults are the best configuration since
+// 2026-12-01), from which the design tests below walk to this trainer's options.
+constexpr const char *REFERENCE_DESIGN =
+    "policy.backbone_activation=gelu policy.fp32_heads=true train.tf32=false extensions.encoder_norm=layer_norm "
+    "extensions.shared_network=false extensions.fp8_emulation=disabled extensions.fp8_kernels=emulated";
+
 // The tiny configuration of test_trainer.cpp. extra_environment: "NAME=value " pairs in front of the command;
-// extra_overrides: further "section.key=value" arguments. --oversubscribe: inside a one-task Slurm job mpirun sees a
-// single slot.
+// extra_overrides: further "section.key=value" arguments, after REFERENCE_DESIGN unless reference_design is false
+// (then the defaults' design). --oversubscribe: inside a one-task Slurm job mpirun sees a single slot.
 RunResult run_two_ranks(const std::string &name, const std::string &extra_environment, int epochs,
-                        const std::string &extra_overrides = "") {
+                        const std::string &extra_overrides = "", bool reference_design = true) {
     fs::path directory = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / name;
     fs::remove_all(directory);
     fs::create_directories(directory);
@@ -43,9 +49,9 @@ RunResult run_two_ranks(const std::string &name, const std::string &extra_enviro
         "policy.partner_input_size=64 policy.lane_input_size=64 policy.boundary_input_size=64 "
         "policy.traffic_control_input_size=64 policy.context_input_size=64 policy.backbone_hidden_size=64 "
         "policy.actor_hidden_size=64 policy.critic_hidden_size=64 runtime.measure_tensor_core_peak=false "
-        "runtime.pin_workers=false train.stop_after_epochs={} train.data_dir='{}' run_name={} {} > '{}' 2>&1",
+        "runtime.pin_workers=false train.stop_after_epochs={} train.data_dir='{}' run_name={} {} {} > '{}' 2>&1",
         extra_environment, SPC_REPO_ROOT, SPC_MPIEXEC, SPC_TRAIN_BINARY, epochs, (directory / "run").string(), name,
-        extra_overrides, log_path.string());
+        reference_design ? REFERENCE_DESIGN : "", extra_overrides, log_path.string());
     RunResult result{};
     // exit code 75: Open MPI's start-up did not finish in time (src/comm/README.md); it is safe to try again
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -59,10 +65,15 @@ RunResult run_two_ranks(const std::string &name, const std::string &extra_enviro
 
 }  // namespace
 
+// The defaults (the best configuration: the shared second design with bf16 heads, native FP8 and Muon) on two ranks.
 TEST_CASE(two_ranks_train_and_stay_in_sync) {
-    RunResult result = run_two_ranks("multi_rank_ok", "", 3);
+    RunResult result = run_two_ranks("multi_rank_ok", "", 3, "", false);
     if (result.exit_code != 0) test::note(result.output);
     REQUIRE(result.exit_code == 0);
+    CHECK(result.output.find("(relu trunk, rms_norm encoders, bfloat16 heads, one backbone shared by actor and "
+                             "critic)") != std::string::npos);
+    CHECK(result.output.find("optimizer: Muon on the ") != std::string::npos);
+    CHECK(result.output.find("the ranks' parameters differ") == std::string::npos);
     CHECK(result.output.find("epoch      3") != std::string::npos);
     // every rank reports its own mean rollout time at the end (three epochs: two rollouts after the first)
     for (const char *rank : {"rank 0", "rank 1"}) {

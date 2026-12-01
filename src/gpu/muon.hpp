@@ -1,5 +1,5 @@
-// Muon on one weight matrix (the optimizer of the hidden layers' weights with extensions.optimizer: muon; ppo_update.hpp
-// picks the matrices and runs AdamW on everything else). Keller Jordan et al. 2024 (kellerjordan.github.io/posts/muon),
+// Muon on one weight matrix (the trainer's optimizer of the hidden layers' weights; ppo_update.hpp picks the matrices
+// and runs AdamW on everything else). Keller Jordan et al. 2024 (kellerjordan.github.io/posts/muon),
 // in the form of torch.optim.Muon (PyTorch 2.12, torch/optim/_muon.py) with nesterov=True:
 //   g = clipped gradient                       (clip_grad_norm_ over the matrix's clipping group, as for AdamW)
 //   m = lerp(m, g, 1 - momentum)               (the momentum buffer, an exponential mean)

@@ -306,13 +306,12 @@ std::expected<EvalSetup, std::string> eval_setup(const EvalArguments &arguments,
         return std::unexpected(std::format("load_model_path {} is not a file", setup.model_path));
     }
 
-    // 1. the run's own settings
+    // 1. the run's own settings (config_full.yaml, else config.yaml: config_load_run_settings)
     setup.run_dir = eval_resolve_run_dir(setup.model_path);
-    setup.run_config_path = setup.run_dir + "/config_full.yaml";
-    if (!std::filesystem::is_regular_file(setup.run_config_path)) setup.run_config_path = setup.run_dir + "/config.yaml";
-    if (ConfigResult loaded = config_load_yaml_file(setup.run_config, setup.run_config_path); !loaded) {
-        return std::unexpected(std::format("the run's settings: {}", loaded.error()));
-    }
+    auto run_settings = config_load_run_settings(setup.run_dir);
+    if (!run_settings) return std::unexpected(std::format("the run's settings: {}", run_settings.error()));
+    setup.run_config = std::move(run_settings->config);
+    setup.run_config_path = std::move(run_settings->path);
     TrainerConfig holder = arguments.trainer;  // the env being resolved lives in holder.env
     holder.env = setup.run_config.env;
 

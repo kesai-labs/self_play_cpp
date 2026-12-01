@@ -520,7 +520,7 @@ void check_shared_gradient_groups(const char *golden_path) {
     gpu::device_close(device);
 }
 
-// ---- Muon (extensions.optimizer: muon)
+// ---- Muon (the trainer's optimizer: PpoSettings::muon)
 
 // One optimizer step with Muon from PyTorch's gradients: every tensor outside the hidden matrices gets the bits of the
 // step without Muon (AdamW, with its own weight decay), every hidden matrix the bits of gpu::muon_step run on it alone

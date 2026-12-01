@@ -39,6 +39,7 @@ std::string make_run_dir() {
     if (std::filesystem::exists(run_dir + "/final_model.safetensors")) return run_dir;
     std::filesystem::create_directories(run_dir);
     TrainerConfig config;
+    config_set_reference_design(config);  // the design of the trace goldens (the defaults until 2026-12-01)
     std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(config, true);
     std::ofstream(run_dir + "/config.yaml") << config_to_yaml(config, false);
     const ParamLayout layout = param_layout(trainer_policy_shape(config, observation_layout(config.env)));
@@ -353,6 +354,7 @@ TEST_CASE(a_run_trained_with_the_fp8_emulation_is_evaluated_without_it) {
     const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/run_fp8";
     std::filesystem::create_directories(run_dir);
     TrainerConfig config;
+    config_set_reference_design(config);  // then the ReLU trunk and bf16 heads, which the emulation needs
     config.policy.backbone_activation = Activation::relu;
     config.policy.fp32_heads = false;
     config.train.tf32 = true;
@@ -375,6 +377,66 @@ TEST_CASE(a_run_trained_with_the_fp8_emulation_is_evaluated_without_it) {
     for (const NetworkWeights &weights : policy.weights) {
         for (const SpcSlotEncoderWeights &encoder : weights.encoders) CHECK_EQ(encoder.fp8_normed, 0);
     }
+    gpu::device_close(device);
+}
+
+// A run trained with the CaRL reward (env.reward_mode carl, sim/README.md "CaRL reward mode": one network, the value
+// head's own observation columns, policy/policy.hpp "Value-head-only inputs") is evaluated: the evaluation's env keeps
+// the reward mode, so its rows carry those columns and the policy loads with the run's extra weight; the episodes are
+// the benchmark's scenarios, and each reports the evaluation's keys and the four CaRL shares.
+TEST_CASE(a_run_trained_with_the_carl_reward_is_evaluated) {
+    const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/run_carl";
+    std::filesystem::create_directories(run_dir);
+    TrainerConfig config;
+    config.policy.backbone_activation = Activation::relu;
+    config.policy.fp32_heads = false;
+    config.extensions.encoder_norm = EncoderNormKind::rms_norm;
+    config.extensions.shared_network = true;
+    config.env.reward_mode = SIM_REWARD_MODE_CARL;
+    std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(config, true);
+    std::ofstream(run_dir + "/config.yaml") << config_to_yaml(config, false);
+    const ParamLayout layout = param_layout(trainer_policy_shape(config, observation_layout(config.env)));
+    REQUIRE(std::ranges::any_of(layout.tensors, [](const ParamTensor &tensor) {
+        return tensor.name.ends_with("critic_head.value_inputs.weight");
+    }));
+    auto model = checkpoint_save_model(run_dir, layout, policy_init_params(layout, 7), 0);
+    REQUIRE(model.has_value());
+    REQUIRE(checkpoint_copy_file(*model, run_dir + "/final_model.safetensors").has_value());
+
+    const golden::EvalTraceCase trace = golden::load_eval_trace_case("selfplay_small");
+    const EvalSetup setup = trace_setup(trace, run_dir);
+    CHECK(setup.env.reward_mode == SIM_REWARD_MODE_CARL);
+    CHECK_EQ(observation_layout(setup.env).critic_feature_count, 9);
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    Policy policy;
+    eval_load_policy(device, policy, setup);
+    CHECK_EQ(policy.shape.observation.critic_feature_count, 9);
+    const EvalRunResult result = eval_run(device, policy, setup, false, {});
+    REQUIRE(result.rows.size() == trace.episodes.size());
+    for (size_t row = 0; row < result.rows.size(); ++row) {
+        const SimLogValues &values = result.rows[row].values;
+        REQUIRE(values.count == SIM_LOG_KEY_CAPACITY);
+        for (int key = SIM_LOG_KEY_CAPACITY - 12; key < SIM_LOG_KEY_CAPACITY - 4; ++key) {
+            CHECK(!std::isnan(values.values[key]));  // the evaluation's keys
+        }
+        for (int key = SIM_LOG_KEY_CAPACITY - 4; key < SIM_LOG_KEY_CAPACITY; ++key) {
+            CHECK(std::string_view(sim_log_key_name(key)).starts_with("carl/"));
+            CHECK(values.values[key] >= 0.0f && values.values[key] <= 1.0f);
+        }
+        for (const golden::EvalTraceField &field : trace.episodes[row].fields) {
+            if (field.key == "seed") CHECK_EQ(std::to_string(result.rows[row].seed), field.value);
+            if (field.key == "map_name") CHECK_EQ(result.rows[row].map_name, eval_map_name(field.value));
+        }
+    }
+    const std::string results = std::string(SPC_TEST_OUTPUT_DIR) + "/results_carl_" + std::to_string(getpid());
+    REQUIRE(eval_create_results_directory(results).has_value());
+    REQUIRE(eval_write_results(results, result.rows, setup.num_scenarios, eval_setup_to_yaml(setup), nullptr)
+                .has_value());
+    std::ifstream csv(results + "/details/episode_metrics.csv");
+    std::string header;
+    std::getline(csv, header);
+    CHECK(header.find("carl/reverse_share") != std::string::npos);
     gpu::device_close(device);
 }
 

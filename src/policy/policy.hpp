@@ -55,6 +55,16 @@
 // formed them by name ("critic" in the parameter's name). Implemented for the ReLU trunk with bf16 heads only
 // (policy_shape checks it), with either encoder norm.
 //
+// Value-head-only inputs (PolicyObservationLayout::critic_feature_count; ours, for env.reward_mode carl, after CaRL's
+// value measurements, arXiv 2504.17838 appendix B.3): a few observation columns behind the valid counts that only
+// the critic head reads, the state of the reward that the actor must not see (sim/drive/drive.h
+// write_carl_critic_obs). The critic head's first layer then computes relu(trunk_out @ W1^T + b1 + inputs @ Wc^T):
+// the product with W1 and the bias as before (without the fused ReLU), then one kernel adds the inputs' product with
+// Wc ("critic_head.value_inputs.weight", [head width][critic_input_pad], zero at the start) and applies the ReLU
+// (spc_add_inputs_product_relu_bf16). The backward pass adds Wc's gradient, the product of the head's hidden
+// gradient and the inputs; the inputs get none. Implemented for the shared network, whose heads then compute one
+// after the other instead of side by side (shared_heads_side_by_side), which reads the trunk's output once more.
+//
 // FP8 emulation (Policy::fp8, extensions.fp8_emulation; the user's experiment of 2026-11-23, PLAN.md section 10):
 // what the passes would compute if the backbone's matrix products read 8-bit float operands, on the bf16 products
 // that exist (gpu_api.h, "FP8 emulation", says why that gives the same bits). The operands of these products are
@@ -85,8 +95,8 @@
 namespace spc {
 
 // Where the pieces of an observation row are (column order: ego, context, partners, lanes, boundaries, traffic
-// controls, valid counts in the order lane, boundary, partner, traffic control). Same fields as the env module's
-// ObservationLayout.
+// controls, valid counts in the order lane, boundary, partner, traffic control, and the value head's own columns).
+// Same fields as the env module's ObservationLayout.
 struct PolicyObservationLayout {
     int ego_feature_count = 11;
     int context_feature_count = 27;
@@ -96,6 +106,9 @@ struct PolicyObservationLayout {
     int traffic_control_slot_count = 4, traffic_control_feature_count = 8;
     int traffic_control_type_count = 4, traffic_control_state_count = 5;
     int valid_count_feature_count = 4;
+    // the value head's own inputs at the end of the row (env.reward_mode carl: the CaRL reward's state, which the
+    // actor must not see; file comment, "Value-head-only inputs"); 0: none
+    int critic_feature_count = 0;
     int row_float_count = 824;
 };
 
@@ -187,6 +200,10 @@ struct PolicyShape {
     PolicyDesign design;
     std::vector<EncoderShape> encoders;  // concatenation order
     int concat_width = 0;                // 1152 with the default config
+    // the value head's own inputs (observation.critic_feature_count): their first column, and the width of their bf16
+    // copy, padded with zeros to a multiple of 8 for the tensor cores (0 without them)
+    int critic_input_column = 0;
+    int critic_input_pad = 0;
 };
 PolicyShape policy_shape(const PolicyObservationLayout &observation, const PolicySizes &sizes,
                          const PolicyDesign &design = {});
@@ -213,6 +230,9 @@ struct NetworkParamOffsets {
     std::vector<int64_t> trunk_weight;          // [backbone_layer_count], each [hidden][in]
     std::vector<int64_t> trunk_bias;
     int64_t head_w1 = 0, head_b1 = 0, head_w2 = 0, head_b2 = 0;
+    // the critic head's weight of the value head's own inputs, [head width][critic_input_pad] (its padding columns
+    // stay 0); -1 for the actor and without such inputs
+    int64_t head_wc = -1;
     // This network's contiguous range, its gradient clipping group. With a shared network the critic's encoder and
     // trunk offsets are the actor's (the same tensors), the actor's range is the backbone and the actor head, and
     // the critic's range is the critic head.
@@ -231,9 +251,9 @@ ParamLayout param_layout(const PolicyShape &shape);
 
 // The weight matrices of the hidden layers: the layers that map the network's own activations to activations, the
 // encoders' second layers, the trunk's layers and the heads' first layers. Not among them: the encoders' first layers
-// (they read the observations), the heads' output layers (the logits, the value), biases and the norms' weights. With
-// extensions.optimizer: muon these are the matrices Muon steps (ppo/ppo_update.hpp), as frontier LLM trainings keep
-// their embedding, output layer and vectors on AdamW. In flat-buffer order; a shared network's backbone once.
+// (they read the observations), the heads' output layers (the logits, the value), biases and the norms' weights. These
+// are the matrices Muon steps (ppo/ppo_update.hpp; the trainer's optimizer), as frontier LLM trainings keep their
+// embedding, output layer and vectors on AdamW. In flat-buffer order; a shared network's backbone once.
 struct HiddenMatrix {
     std::string name;    // its tensor's state_dict name
     int64_t offset = 0;  // first element in the flat buffer
@@ -302,6 +322,8 @@ struct NetworkWeights {
     // shared network whose heads compute side by side (null otherwise): head_w1 transposed, [hidden][head width],
     // for the kernel that gives both heads' gradient of the trunk's output
     uint16_t *head_w1_transposed = nullptr;
+    // bf16 copy of NetworkParamOffsets::head_wc (null where that is -1)
+    uint16_t *head_wc = nullptr;
     // slot encoder buffers that are written by policy_refresh_weights (the pointers above are const views)
     struct EncoderBuffers {
         uint16_t *w1_padded, *w2, *w2_chunked;
@@ -378,6 +400,8 @@ struct InferenceWorkspace {
     float *head_hidden = nullptr;    // f32 [rows][head width]; null with bf16 heads
     float *logits = nullptr;         // f32 [rows][action_count]  (output of the actor)
     float *values = nullptr;         // f32 [rows]                (output of the critic)
+    // bf16 [rows][critic_input_pad]: the value head's own inputs of the rows (null without them)
+    uint16_t *critic_inputs = nullptr;
     uint32_t *fp8_amax = nullptr;    // u32 [1]: scratch of spc_fp8_round_bf16 (FP8 emulation)
     // NVFP4 trunk (Fp8Options::nvfp4_trunk): the layers' inputs as packed e2m1 codes ([rows][widest / 2]) with their
     // block scales ([rows][widest / 16]), two buffers that alternate from layer to layer (layer 0's from a pass over
@@ -415,6 +439,8 @@ void policy_forward_inference_f32(gpu::Device &device, const Policy &policy, Inf
 struct TrainWorkspace {
     int row_capacity = 0;
     EncoderInputs inputs;            // this chunk's encoder inputs
+    // bf16 [rows][critic_input_pad]: this chunk's value-head-only inputs (null without them; policy_prepare_chunk)
+    uint16_t *critic_inputs = nullptr;
     // per encoder: the second layer's inputs [rows * slots][D], as bf16 values, or (normed_codes[encoder] 1: native
     // FP8, SpcSlotEncoderWeights::normed_codes) as their e4m3 codes, one byte each. The format is fixed when the
     // workspace is made (from the FP8 options); the policy's encoders must have the same (backbone_forward_train).

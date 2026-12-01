@@ -10,6 +10,8 @@
 //   -> concatenation [ego, lane, boundary, partner, traffic control, context]
 //   -> (activation -> Linear) x backbone_num_layers -> activation      (GELU, exact erf form, or ReLU)
 //   -> Linear -> ReLU -> Linear                                         actor head: logits; critic head: the value
+// A run of env.reward_mode carl has the value head's own columns at the end of the row (policy/policy.hpp
+// "Value-head-only inputs"): the critic head adds Wc times them before its ReLU; the actor never reads them.
 // The actor and the critic have a backbone each, or share the actor's (extensions.shared_network). Every value is
 // float32, bf16-head designs included: the reference's co-sims run the heads in float32 on the CPU too.
 //

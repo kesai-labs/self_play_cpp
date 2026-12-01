@@ -5,7 +5,8 @@ The self-play benchmark of a trained run without Python: the port of the referen
 `ocean/evaluation_utils/evaluation_utils.py`, `utils.py reduce_environment_metrics`, `scripts/parallel_eval.py`) for
 the benchmarks whose code path is self-play in gigaflow simulation (`selfplay`, `selfplay_fast` of
 `src/eval/benchmark.yaml`, the reference's benchmark file, with its maps in `maps/`). It reads the run directory as the trainer wrote it
-(`config.yaml`, `config_full.yaml`, `final_model.safetensors`) and writes the results in the layout of the Python
+(`config.yaml`, `config_full.yaml`, `final_model.safetensors`; the settings through `config_load_run_settings`, which
+reads a key that an older file lacks as the reference's design, `src/config/README.md`) and writes the results in the layout of the Python
 path's tidied output (the reference's `scripts/eval/tidy_selfplay_eval.py`), which the wandb report reads, with the replay pages of the
 failed episodes (`rl.py _render_eval_failures`, `eval_replay.py`, `viz.py`). The nuPlan, CARLA and AlpaSim evaluations
 stay in Python (`eval/`).
@@ -97,6 +98,10 @@ and `runtime.pin_workers` (auto: pin when the rank was bound to its GPU's socket
   winners as a plain double-precision model of `pool_slot_counts` wherever no two slots are within 1e-4 of a
   feature's maximum (`test_eval_runner`; the reference computes them with TF32 products when `train.tf32` is on).
   A re-run repeats the benchmark's episode bit for bit, with and without observations (`test_eval_runner`).
+- **A CaRL-reward run** (`env.reward_mode carl`, `sim/README.md`) is evaluated like any other: the benchmark's env
+  keeps the run's reward mode, so its rows carry the value head's own columns and the policy loads with the run's
+  extra weight; the episodes are the benchmark's scenarios, and each reports the evaluation's keys and the four
+  `carl/*_share` keys, also in `details/episode_metrics.csv` (`a_run_trained_with_the_carl_reward_is_evaluated`).
 
 ## Not ported
 

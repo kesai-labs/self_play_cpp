@@ -70,6 +70,10 @@ struct Log {
     float pedestrian_collision_rate;
     float pedestrian_crossings;
     float pedestrian_bystanders;
+    // CaRL reward mode: an agent's log holds its distance and its severity-weighted distances in the state penalties
+    // (CARL_* order), the episode's log in carl_share the sum over its agents of each agent's share (add_log)
+    float carl_distance;
+    float carl_share[CARL_STATE_PENALTIES];
 };
 
 struct GridMapEntity {
@@ -228,6 +232,13 @@ struct Drive {
     float reward_stop_line;
     float reward_timestep;
     float reward_overspeed;
+    int reward_mode;                                  // REWARD_MODE_GIGAFLOW or REWARD_MODE_CARL
+    float carl_strength[CARL_STATE_PENALTIES];        // the state penalties' strengths (CARL_* order)
+    float carl_comfort_strength;
+    float carl_terminal_penalty;
+    int carl_gigaflow_penalties; // GigaFlow's four infraction penalties too (compute_rewards_carl)
+    float carl_velocity_reward;
+    float carl_share_length_m; // wrong way and overspeed: shares over this fixed length, 0 the ride's (carl_ride_share)
     int reward_conditioning;
     int reward_randomization;
     float goal_radius;
@@ -320,6 +331,60 @@ static const RewardBound REWARD_BOUNDS[NUM_REWARD_COEFS] = {
     {0.666f, 1.5f},     // REWARD_COEF_ACC             C_acc
     {0.666f, 1.5f},     // REWARD_COEF_SPEED           C_vel
 };
+
+// CaRL reward mode: the reward coefficient that holds each state penalty's strength (CARL_* order); comfort's is
+// REWARD_COEF_COMFORT. The slots of GigaFlow's terms of the same kind, so the observation keeps its columns.
+static const int CARL_STATE_COEF[CARL_STATE_PENALTIES]
+    = {REWARD_COEF_LANE_CENTER, REWARD_COEF_LANE_ALIGN, REWARD_COEF_OVERSPEED, REWARD_COEF_REVERSE};
+
+// CaRL reward mode: the configured strength (the draw's maximum) that reward coefficient coef_idx holds, or -1 for a
+// coefficient that holds none
+static float carl_strength_of_coef(const Drive *env, int coef_idx) {
+    if (coef_idx == REWARD_COEF_COMFORT) {
+        return env->carl_comfort_strength;
+    }
+    for (int k = 0; k < CARL_STATE_PENALTIES; k++) {
+        if (CARL_STATE_COEF[k] == coef_idx) {
+            return env->carl_strength[k];
+        }
+    }
+    return -1.0f;
+}
+
+// The range of reward coefficient coef_idx: of its draw with reward_randomization (generate_reward_coefs) and of its
+// observation's normalization (write_reward_target_obs). REWARD_BOUNDS, but [0, the configured strength] for a
+// strength in CaRL mode.
+static void reward_coef_bounds(const Drive *env, int coef_idx, float *lo, float *hi) {
+    *lo = REWARD_BOUNDS[coef_idx].min_val;
+    *hi = REWARD_BOUNDS[coef_idx].max_val;
+    float strength = env->reward_mode == REWARD_MODE_CARL ? carl_strength_of_coef(env, coef_idx) : -1.0f;
+    if (strength >= 0.0f) {
+        *lo = 0.0f;
+        *hi = strength;
+    }
+}
+
+// CaRL reward mode, after the coefficients are set: GigaFlow's terms that CaRL mode does not have get 0, the velocity
+// term carl_velocity_reward, and without reward_randomization the strengths are the configured ones (with it they
+// were drawn from reward_coef_bounds). With carl_gigaflow_penalties the collision, off-road and stop-line
+// coefficients stay as generate_reward_coefs set them, GigaFlow's draws or (without reward_randomization) the
+// reward_* values; without it they are 0. They are drawn either way, so the random stream does not depend on it.
+static void carl_set_reward_coefs(const Drive *env, Agent *agent) {
+    if (!env->carl_gigaflow_penalties) {
+        agent->reward_coefs[REWARD_COEF_COLLISION] = 0.0f;
+        agent->reward_coefs[REWARD_COEF_OFFROAD] = 0.0f;
+        agent->reward_coefs[REWARD_COEF_STOP_LINE] = 0.0f;
+    }
+    agent->reward_coefs[REWARD_COEF_VEL_ALIGN] = 0.0f;
+    agent->reward_coefs[REWARD_COEF_TIMESTEP] = 0.0f;
+    agent->reward_coefs[REWARD_COEF_VELOCITY] = env->carl_velocity_reward;
+    if (!env->reward_randomization) {
+        for (int k = 0; k < CARL_STATE_PENALTIES; k++) {
+            agent->reward_coefs[CARL_STATE_COEF[k]] = env->carl_strength[k];
+        }
+        agent->reward_coefs[REWARD_COEF_COMFORT] = env->carl_comfort_strength;
+    }
+}
 
 static float compute_euclidean_distance(float x1, float y1, float x2, float y2) {
     float dx = x2 - x1;
@@ -436,7 +501,18 @@ static void reset_agent_metrics(Drive *env, int agent_idx) {
     }
 }
 
+// CaRL reward mode: a new ride begins (at a goal and at the episode's start)
+static void reset_carl_ride(Agent *agent) {
+    agent->ride_distance_m = 0.0f;
+    for (int k = 0; k < CARL_STATE_PENALTIES; k++) {
+        agent->ride_violation_m[k] = 0.0f;
+    }
+    agent->ride_comfort_parts = 0;
+}
+
 static void reset_agent_state(Agent *agent) {
+    reset_carl_ride(agent);
+    agent->lane_width_m = 0.0f;
     agent->cumulative_displacement = 0.0f;
     agent->displacement_sample_count = 0;
     agent->stopped = 0;
@@ -2098,6 +2174,13 @@ static void add_log(Drive *env) {
             float making_progress = (env->logs[i].progress_ratio > 0.2f) ? 1.0f : 0.0f;
             episode_log.making_progress_rate += making_progress;
         }
+        if (env->reward_mode == REWARD_MODE_CARL) {
+            // each state penalty's share of the agent's distance (an agent that never moved has none)
+            float distance = env->logs[i].carl_distance;
+            for (int k = 0; k < CARL_STATE_PENALTIES; k++) {
+                episode_log.carl_share[k] += distance > 0.0f ? env->logs[i].carl_share[k] / distance : 0.0f;
+            }
+        }
         episode_log.n += 1;
     }
 
@@ -2135,8 +2218,9 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
         };
         for (int i = 0; i < (int) (sizeof(random_coefs) / sizeof(random_coefs[0])); i++) {
             int c = random_coefs[i];
-            agent->reward_coefs[c]
-                = sample_uniform(&env->rng_state, REWARD_BOUNDS[c].min_val, REWARD_BOUNDS[c].max_val);
+            float lo, hi;
+            reward_coef_bounds(env, c, &lo, &hi);
+            agent->reward_coefs[c] = sample_uniform(&env->rng_state, lo, hi);
         }
         // pinned (GIGAFLOW v_goal); its draw above stays so the RNG stream is unchanged
         agent->reward_coefs[REWARD_COEF_GOAL_SPEED] = env->goal_speed;
@@ -2168,6 +2252,9 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
         agent->reward_coefs[REWARD_COEF_STEER] = 1.0f;
         agent->reward_coefs[REWARD_COEF_ACC] = env->conditioning_accel_scale;
         agent->reward_coefs[REWARD_COEF_SPEED] = env->max_speed_mps / env->base_max_speed_mps;
+    }
+    if (env->reward_mode == REWARD_MODE_CARL) {
+        carl_set_reward_coefs(env, agent);
     }
 }
 
@@ -3517,11 +3604,16 @@ static inline int traffic_control_feature_count(const Drive *env) {
         + (env->obs_traffic_light_yellow_remaining ? TRAFFIC_CONTROL_YELLOW_REMAINING_FEATURES : 0);
 }
 
+// The value head's own columns at the end of a row (write_carl_critic_obs): CaRL mode only
+static inline int critic_feature_count(const Drive *env) {
+    return env->reward_mode == REWARD_MODE_CARL ? CARL_CRITIC_FEATURES : 0;
+}
+
 static int compute_observation_size(Drive *env) {
     return EGO_FEATURES + PARTNER_ROW_FEATURES * env->obs_slots_partners_n
         + LANE_ROW_FEATURES * env->obs_slots_lane_kept + BOUNDARY_FEATURES * env->obs_slots_boundary_kept
         + traffic_control_feature_count(env) * env->obs_slots_traffic_controls_n + OBS_VALID_COUNT_FEATURES
-        + env->reward_conditioning * NUM_REWARD_COEFS + env->num_goals * GOAL_FEATURES;
+        + env->reward_conditioning * NUM_REWARD_COEFS + env->num_goals * GOAL_FEATURES + critic_feature_count(env);
 }
 
 int get_track_id_or_placeholder(Drive *env, int agent_idx) {
@@ -3803,8 +3895,12 @@ static void set_lane_association(
         agent->metrics_array[LANE_ANGLE_IDX] = 0.0f;
         agent->lane_heading_error_rad = 0.0f;
         agent->lane_curvature = 0.0f;
+        agent->lane_width_m = 0.0f;
         return;
     }
+    const float *lane_widths = env->road_elements[lane_idx].widths;
+    agent->lane_width_m
+        = (lane_widths != NULL && lane_widths[lane_seg_idx] > 0.0f) ? lane_widths[lane_seg_idx] : LANE_WIDTH;
     agent->metrics_array[LANE_DIST_IDX] = signed_lane_distance;
     float theta_f = compute_heading_diff(agent->sim_heading, lane_heading);
     agent->metrics_array[LANE_ANGLE_IDX] = cosf(theta_f);
@@ -4263,11 +4359,9 @@ static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
     }
 }
 
-static void compute_rewards(Drive *env, int i) {
-    int agent_idx = env->active_agent_indices[i];
-    Agent *agent = &env->agents[agent_idx];
-    Log *agent_log = &env->logs[i];
-
+// The reference's reward (reward_mode gigaflow): every term every step, summed into env->rewards[i]; the terms' sums
+// and some metrics go to the agent's log.
+static void compute_rewards_gigaflow(Drive *env, int i, Agent *agent, Log *agent_log) {
     if (agent->metrics_array[COLLISION_IDX] > 0.0f) {
         // grows with speed (-2 extra at 20 m/s), so braking before an unavoidable collision pays
         float reward_collision = -(agent->reward_coefs[REWARD_COEF_COLLISION] + 0.1f * agent->sim_speed);
@@ -4358,6 +4452,192 @@ static void compute_rewards(Drive *env, int i) {
     float speed_reward = -agent->reward_coefs[REWARD_COEF_OVERSPEED] * env->dt * agent->metrics_array[SPEED_LIMIT_IDX];
     env->rewards[i] += speed_reward;
     agent_log->reward_overspeed += speed_reward;
+}
+
+// ---- CaRL reward mode (reward_mode carl; ours, after CaRL, arXiv 2504.17838; sim/README.md "CaRL reward mode")
+// Only a reached goal pays: reward_goal times the factor of the ride to it (since the last goal or the episode's
+// start), the product over the soft penalties of 1 - strength * share. A state penalty's share is the part of the
+// ride's distance spent in it, weighted by its severity in [0, 1] (wrong way and overspeed: of carl_share_length_m
+// instead when it is set, at most 1; carl_ride_share); a comfort part counts once per ride. The strengths
+// are the agent's reward coefficients (generate_reward_coefs), so the factor never falls below the product of
+// (1 - strength). Hard infractions end the agent's episode (the infraction behaviours) and subtract
+// carl_terminal_penalty at a collision or a red-light violation, and with carl_gigaflow_penalties also
+// compute_rewards_gigaflow's penalty at each of the four (collision, off-road, red light, stop sign), the agent's
+// coefficients drawn from GigaFlow's ranges (carl_set_reward_coefs). The ride's state is the value head's own input
+// (write_carl_critic_obs): the actor does not see it. The strengths' slots: CARL_STATE_COEF.
+
+// compute_metrics' target speed: the lane's limit, or UNKNOWN_LANE_SPEED_LIMIT_MPS without a lane or a limit
+static float agent_speed_limit_mps(const Drive *env, const Agent *agent) {
+    int lane_idx = agent->current_lane_idx;
+    if (lane_idx != -1 && env->lane_speed_limit_mps[lane_idx] > 0) {
+        return env->lane_speed_limit_mps[lane_idx];
+    }
+    return UNKNOWN_LANE_SPEED_LIMIT_MPS;
+}
+
+// The severity in [0, 1] of each state penalty at the agent's state after compute_metrics (CARL_* order):
+//   lane centre  beyond CARL_LANE_CENTER_GRACE_M from the lane centre (shifted by the agent's center bias), rising
+//                linearly to 1 at the lane marking (CaRL's nuPlan rule), where GigaFlow's lane-centre term applies
+//                (heading within 60 degrees of the lane);
+//   wrong way    -cos(heading to the lane), GigaFlow's lane-alignment penalty;
+//   overspeed    the speed above the limit / CARL_OVERSPEED_FULL_MPS, at most 1 (CaRL's rule);
+//   reverse      1 while reversing (compute_rewards_gigaflow's test).
+static void carl_state_severities(const Drive *env, const Agent *agent, float severity[CARL_STATE_PENALTIES]) {
+    bool on_lane = agent->current_lane_idx != -1;
+    float cos_theta = agent->metrics_array[LANE_ANGLE_IDX];
+    severity[CARL_LANE_CENTER] = 0.0f;
+    if (on_lane && cos_theta > 0.5f) {
+        float offset = fabsf(agent->metrics_array[LANE_DIST_IDX] - agent->reward_coefs[REWARD_COEF_CENTER_BIAS]);
+        float span = fmaxf(0.5f * agent->lane_width_m - CARL_LANE_CENTER_GRACE_M, 0.1f);
+        severity[CARL_LANE_CENTER] = clip((offset - CARL_LANE_CENTER_GRACE_M) / span, 0.0f, 1.0f);
+    }
+    severity[CARL_WRONG_WAY] = on_lane ? fmaxf(-cos_theta, 0.0f) : 0.0f;
+    severity[CARL_OVERSPEED]
+        = clip((agent->sim_speed - agent_speed_limit_mps(env, agent)) / CARL_OVERSPEED_FULL_MPS, 0.0f, 1.0f);
+    severity[CARL_REVERSE] = agent->sim_speed_signed < -CARL_REVERSE_SPEED_MPS ? 1.0f : 0.0f;
+}
+
+// The comfort parts violated in this step, bit k for part k: compute_metrics' three tests
+static int carl_comfort_parts(const Agent *agent) {
+    int parts = 0;
+    if (fabsf(agent->accel_long) > COMFORT_ACCEL_THRESHOLD_MPS2) parts |= 1;
+    if (fabsf(agent->accel_lat) > COMFORT_ACCEL_THRESHOLD_MPS2) parts |= 2;
+    if (fabsf(agent->jerk_long) > COMFORT_JERK_THRESHOLD_MPS3 || fabsf(agent->jerk_lat) > COMFORT_JERK_THRESHOLD_MPS3) {
+        parts |= 4;
+    }
+    return parts;
+}
+
+// This step's part of the ride: its distance, the state penalties' severity-weighted distances (also into the
+// agent's episode log, for the carl/* log keys) and the comfort parts.
+static void accumulate_carl_ride(const Drive *env, Agent *agent, Log *agent_log) {
+    agent->ride_comfort_parts |= carl_comfort_parts(agent);
+    float step_m = agent->sim_speed * env->dt;
+    if (!(step_m > 0.0f)) {
+        return;
+    }
+    float severity[CARL_STATE_PENALTIES];
+    carl_state_severities(env, agent, severity);
+    agent->ride_distance_m += step_m;
+    agent_log->carl_distance += step_m;
+    for (int k = 0; k < CARL_STATE_PENALTIES; k++) {
+        agent->ride_violation_m[k] += severity[k] * step_m;
+        agent_log->carl_share[k] += severity[k] * step_m;
+    }
+}
+
+// The share of state penalty k in the ride so far, in [0, 1]: its severity-weighted metres over the ride's distance;
+// with carl_share_length_m > 0 wrong way and overspeed count theirs over that fixed length instead, at most 1, so
+// that a metre costs the same on a short ride as on a long one (user, 2026-11-30)
+static float carl_ride_share(const Drive *env, const Agent *agent, int k) {
+    if (env->carl_share_length_m > 0.0f && (k == CARL_WRONG_WAY || k == CARL_OVERSPEED)) {
+        return fminf(agent->ride_violation_m[k] / env->carl_share_length_m, 1.0f);
+    }
+    return agent->ride_distance_m > 0.0f ? agent->ride_violation_m[k] / agent->ride_distance_m : 0.0f;
+}
+
+// The factor of the ride so far: what a goal reached now would pay per unit of reward_goal
+static float carl_ride_factor(const Drive *env, const Agent *agent) {
+    float factor = 1.0f;
+    for (int k = 0; k < CARL_STATE_PENALTIES; k++) {
+        factor *= 1.0f - agent->reward_coefs[CARL_STATE_COEF[k]] * carl_ride_share(env, agent, k);
+    }
+    float comfort_parts = (float) __builtin_popcount((unsigned) agent->ride_comfort_parts);
+    factor *= 1.0f - agent->reward_coefs[REWARD_COEF_COMFORT] * comfort_parts / (float) CARL_COMFORT_PARTS;
+    return clip(factor, 0.0f, 1.0f);
+}
+
+static void compute_rewards_carl(Drive *env, int i, Agent *agent, Log *agent_log) {
+    // the infractions' logs as compute_rewards_gigaflow writes them, and their penalties: carl_terminal_penalty at a
+    // collision or a red light, plus with carl_gigaflow_penalties compute_rewards_gigaflow's term at all four (adding
+    // 0 otherwise keeps the bits)
+    const bool gigaflow = env->carl_gigaflow_penalties;
+    if (agent->metrics_array[COLLISION_IDX] > 0.0f) {
+        float penalty = env->carl_terminal_penalty
+            + (gigaflow ? agent->reward_coefs[REWARD_COEF_COLLISION] + 0.1f * agent->sim_speed : 0.0f);
+        env->rewards[i] -= penalty;
+        agent_log->collision_rate = 1.0f;
+        agent_log->pedestrian_collision_rate
+            = env->agents[agent->first_collision_partner_idx].type == PEDESTRIAN ? 1.0f : 0.0f;
+        agent_log->reward_collision -= penalty;
+    }
+    if (agent->metrics_array[OFFROAD_IDX] > 0.0f) {
+        float penalty = gigaflow ? agent->reward_coefs[REWARD_COEF_OFFROAD] : 0.0f;
+        env->rewards[i] -= penalty;
+        agent_log->offroad_rate = 1.0f;
+        agent_log->reward_offroad -= penalty;
+    }
+    if (agent->metrics_array[RED_LIGHT_IDX] > 0.0f) {
+        float penalty = env->carl_terminal_penalty + (gigaflow ? agent->reward_coefs[REWARD_COEF_STOP_LINE] : 0.0f);
+        env->rewards[i] -= penalty;
+        agent_log->red_light_violation_rate = 1.0f;
+        agent_log->reward_red_light -= penalty;
+    }
+    if (agent->metrics_array[STOP_SIGN_IDX] > 0.0f) {
+        float penalty = gigaflow ? agent->reward_coefs[REWARD_COEF_STOP_LINE] : 0.0f;
+        env->rewards[i] -= penalty;
+        agent_log->stop_sign_violation_rate = 1.0f;
+        agent_log->reward_stop_sign -= penalty;
+    }
+
+    accumulate_carl_ride(env, agent, agent_log);
+    if (agent->metrics_array[REACHED_GOAL_IDX] > 0.0f) {
+        // compute_rewards_gigaflow's rule: the last waypoint of a set pays nothing when reached too fast
+        bool final_waypoint = (agent->current_goal_idx == agent->goal_count);
+        bool speeding = (agent->sim_speed > agent->reward_coefs[REWARD_COEF_GOAL_SPEED]);
+        float reward_goal = (final_waypoint && speeding) ? 0.0f : env->reward_goal * carl_ride_factor(env, agent);
+        env->rewards[i] += reward_goal;
+        agent_log->reward_goal += reward_goal;
+        reset_carl_ride(agent);
+    }
+
+    // optional dense term: GigaFlow's velocity term (reward_coefs[REWARD_COEF_VELOCITY] = carl_velocity_reward) times
+    // the ride's factor; standing still earns nothing
+    float velocity_progress = agent->metrics_array[VELOCITY_PROGRESS_IDX];
+    if (agent->reward_coefs[REWARD_COEF_VELOCITY] > 0.0f) {
+        float velocity_reward
+            = agent->reward_coefs[REWARD_COEF_VELOCITY] * env->dt * velocity_progress * carl_ride_factor(env, agent);
+        env->rewards[i] += velocity_reward;
+        agent_log->reward_velocity += velocity_reward;
+    }
+
+    // the metrics compute_rewards_gigaflow logs beside its terms
+    float lane_center_offset
+        = fabsf(agent->metrics_array[LANE_DIST_IDX] - agent->reward_coefs[REWARD_COEF_CENTER_BIAS]);
+    agent_log->lane_center_rate += lane_center_offset < 0.5f ? 1.0f : 0.0f;
+    agent_log->comfort_violation_count += agent->metrics_array[COMFORT_VIOLATION_IDX];
+    agent_log->velocity_progress_sum += velocity_progress;
+}
+
+// The value head's own observation columns (CaRL mode, behind the valid counts; CARL_CRITIC_FEATURES): the ride's
+// distance / CARL_RIDE_DISTANCE_NORM_M (at most CARL_RIDE_DISTANCE_INPUT_MAX), the four state shares, the three
+// comfort part flags and the ride's factor so far. The reward depends on them and the actor's columns do not show
+// them (CaRL gives its value head such inputs too). Nothing in GigaFlow mode.
+static int write_carl_critic_obs(Drive *env, Agent *ego, float *obs, int obs_idx) {
+    if (env->reward_mode != REWARD_MODE_CARL) {
+        return obs_idx;
+    }
+    obs[obs_idx++] = fminf(ego->ride_distance_m / CARL_RIDE_DISTANCE_NORM_M, CARL_RIDE_DISTANCE_INPUT_MAX);
+    for (int k = 0; k < CARL_STATE_PENALTIES; k++) {
+        obs[obs_idx++] = carl_ride_share(env, ego, k);
+    }
+    for (int part = 0; part < CARL_COMFORT_PARTS; part++) {
+        obs[obs_idx++] = (ego->ride_comfort_parts >> part) & 1 ? 1.0f : 0.0f;
+    }
+    obs[obs_idx++] = carl_ride_factor(env, ego);
+    return obs_idx;
+}
+
+static void compute_rewards(Drive *env, int i) {
+    int agent_idx = env->active_agent_indices[i];
+    Agent *agent = &env->agents[agent_idx];
+    Log *agent_log = &env->logs[i];
+
+    if (env->reward_mode == REWARD_MODE_CARL) {
+        compute_rewards_carl(env, i, agent, agent_log);
+    } else {
+        compute_rewards_gigaflow(env, i, agent, agent_log);
+    }
 
     agent_log->episode_return += env->rewards[i];
 
@@ -4411,8 +4691,8 @@ static int write_ego_obs(Drive *env, Agent *ego, float *obs, int obs_idx) {
 static int write_reward_target_obs(Drive *env, Agent *ego, float *obs, int obs_idx) {
     if (env->reward_conditioning) {
         for (int coef_idx = 0; coef_idx < NUM_REWARD_COEFS; coef_idx++) {
-            float lo = REWARD_BOUNDS[coef_idx].min_val;
-            float hi = REWARD_BOUNDS[coef_idx].max_val;
+            float lo, hi;
+            reward_coef_bounds(env, coef_idx, &lo, &hi);
             if (coef_idx == REWARD_COEF_SPEED) {
                 lo = 1.0f / env->conditioning_speed_scale;
                 hi = env->conditioning_speed_scale;
@@ -4843,6 +5123,7 @@ static void compute_observations(Drive *env) {
         obs[obs_idx++] = (float) boundary_count;
         obs[obs_idx++] = (float) partner_count;
         obs[obs_idx++] = (float) traffic_control_count;
+        obs_idx = write_carl_critic_obs(env, ego, obs, obs_idx);
         assert(obs_idx == obs_per_agent);
     }
 }

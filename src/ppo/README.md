@@ -88,7 +88,9 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   every rollout as a share of it (`profile/rollout_simulator_utilization`); `profile/rollout_gpu_busy_fraction` is
   the GPU's side. `profile/rollout_cpu_utilization` (busy hardware threads) is not a measure of capacity: 70 %
   busy threads were 94 % of the ceiling.
-- Muon (`extensions.optimizer: muon`; the user's ablation of 2026-11-26, root `README.md` section 4.2): the update
+- Muon (the user's ablation of 2026-11-26, root `README.md` section 4.2; the trainer's only optimizer since
+  2026-12-01, when the setting `extensions.optimizer` went: the trainer always sets `PpoSettings::muon`, whose false,
+  AdamW for every parameter, remains for the tests against PyTorch and `spc_bench ... adamw`): the update
   workspace is made with it (`update_workspace_create(..., muon)`): the hidden matrices
   (`policy_hidden_matrices`: the encoders' second layers, the trunk, the heads' first layers; 11 with a shared
   network, 20 with two), a byte per parameter that tells the AdamW kernel to leave their elements alone, and the

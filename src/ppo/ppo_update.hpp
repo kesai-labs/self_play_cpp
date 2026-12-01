@@ -33,11 +33,13 @@ struct PpoSettings {
     double adam_beta2 = 0.999;
     double adam_eps = 1e-8;
     double adam_weight_decay = 0.01;
-    // extensions.optimizer: false = AdamW for every parameter (the reference); true = Muon (gpu/muon.hpp) for the
-    // hidden layers' weight matrices (policy_hidden_matrices) at the same learning rate and its own weight decay
-    // (muon_weight_decay), AdamW for the rest. The workspace must have been made for it (update_workspace_create).
+    // true = Muon (gpu/muon.hpp) for the hidden layers' weight matrices (policy_hidden_matrices) at the same learning
+    // rate and its own weight decay (muon_weight_decay), AdamW for the rest: what the trainer always runs (since
+    // 2026-12-01, when the setting extensions.optimizer went). false = AdamW for every parameter, the reference's
+    // update, which the tests compare with PyTorch's outputs (tests/ppo/test_ppo_update.cpp) and spc_bench can time.
+    // The workspace must have been made for Muon (update_workspace_create).
     bool muon = false;
-    double muon_momentum = 0.95;      // extensions.muon_momentum
+    double muon_momentum = 0.98;      // extensions.muon_momentum
     double muon_update_rms = 0.4;     // extensions.muon_update_rms
     double muon_weight_decay = 0.01;  // extensions.muon_weight_decay (train.adam_weight_decay when that is null)
     // Several ranks: start the all-reduce of the gradients that are complete before the last backward pass of an

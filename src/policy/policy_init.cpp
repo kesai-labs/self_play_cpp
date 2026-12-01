@@ -78,7 +78,10 @@ std::vector<float> policy_init_params(const ParamLayout &layout, uint64_t seed) 
             stream += backbone_positions;
             at_critic_head = true;
         }
-        if (tensor.shape.size() == 2) {
+        if (tensor.name == "critic_head.value_inputs.weight") {
+            // ours (policy.hpp, "Value-head-only inputs"): 0, so the network starts as one without these inputs and
+            // the padding columns stay 0; it is the last tensor, so no other tensor's stream moves
+        } else if (tensor.shape.size() == 2) {
             double gain = std::numbers::sqrt2;
             if (tensor.name == "actor_head.2.weight") gain = 0.01;
             if (tensor.name == "critic_head.2.weight") gain = 1.0;

@@ -1,9 +1,10 @@
 # self_play_cpp
 
 C, C++ and CUDA port of the OpenGigaFlow PPO trainer: multi-agent self-play PPO for driving, ported from the Python
-package `opengigaflow/` of PufferDrive (commit `c36636c5`). No Python runs at training time. With its defaults it
-trains the reference's model: same architecture, hyperparameters and learning behaviour, equal within seed noise.
-Options trade that equality for speed.
+package `opengigaflow/` of PufferDrive (commit `c36636c5`). No Python runs at training time. It trains the reference's
+model with the same hyperparameters and learning behaviour, equal within seed noise (section 4.4). Since 2026-12-01
+its defaults are its best configuration instead (section 4.3): a faster design with FP8 products and the Muon
+optimizer, which ends 10 % higher in return; seven settings give the reference's design back.
 
 On 8 RTX PRO 6000 Blackwell GPUs the reference trainer runs at 10.5 M agent steps per second (SPS) over a whole run.
 This trainer runs the same model at 14.4 M SPS and its fastest configuration at 41.3 M SPS (section 1).
@@ -34,8 +35,8 @@ Sections 1 to 5 are the overview. Sections 6 to 10 are reference material: read 
 ### 1.1 Full runs
 
 All runs: 8 RTX PRO 6000, one rank (process) per GPU with 60 CPUs, the recipe of the reference's run `k_scaled_0085`,
-which is this trainer's defaults: 128 workers of 1,024 agents and 128 steps per rank and epoch (16,777,216 transitions
-per rank, 134,217,728 per epoch), threshold advantage filter, 1e12 agent steps = 7,451 epochs. On wandb:
+whose sizes are this trainer's defaults: 128 workers of 1,024 agents and 128 steps per rank and epoch (16,777,216
+transitions per rank, 134,217,728 per epoch), threshold advantage filter, 1e12 agent steps = 7,451 epochs. On wandb:
 `bern_jaeger-ke-sai/self_play_cpp`, group `k_scaled_0085`. On the cluster: `experiments/<run directory>`.
 
 Definitions, which reports keep (user, 2026-11-23): **SPS (whole run)** is the transitions per epoch divided by the
@@ -59,6 +60,12 @@ variants of it.
 | 1,048,576-row minibatches, learning rate 0.001 (job 11043) | `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000` | new defaults with `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001` (commit 277ff0e) | 3000 | 6 h 44 min | 41.49 M | 44.1 % | 5.110 |
 | CaRL hyperparameters (job 11061) | `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000` | new defaults with the eleven settings named in section 1.3 (commit 277ff0e) | 3000 | 6 h 31 min | 42.91 M | 43.4 % | 2.605 |
 | 2 T samples (jobs 11078 and 11320) | `cpp_design2_bf16heads_shared_fp8native_sticky_2t_0085_3000` | new defaults with `train.total_timesteps=2000000000000` (commit 277ff0e) | 3000 | 13 h 18 min (two jobs, resumed at epoch 7,150) | 42.20 M | 42.8 % | 6.012 |
+| Muon, step 0.4 (job 11470, section 12) | `k_0094_3000` | new defaults with `extensions.optimizer=muon extensions.muon_update_rms=0.4`, fixed action sampler (the code of commit 2edddd5) | 3000 | 6 h 53 min | 40.60 M | 42.3 % | 6.212 |
+| Muon, step 0.4, seed 1000 | `k_0094_1000` | the same | 1000 | 6 h 50 min | 40.90 M | 42.2 % | 6.212 |
+| Muon, step 0.4, seed 2000 | `k_0094_2000` | the same | 2000 | 6 h 49 min | 41.03 M | 42.5 % | 6.228 |
+| Muon, momentum 0.98 | `k_0109_3000` | `k_0094_3000` with `extensions.muon_momentum=0.98` | 3000 | 6 h 45 min | 41.41 M | 42.6 % | 6.267 |
+| Muon, momentum 0.98, seed 1000 | `k_0109_1000` | the same | 1000 | 6 h 48 min | 41.13 M | 42.4 % | 6.259 |
+| Muon, momentum 0.98, 500 B samples | `k_0114_3000` | `k_0109_3000` with `train.total_timesteps=500000000000` (3,726 epochs) | 3000 | 3 h 32 min | 39.90 M | 42.7 % | 6.004 |
 
 - MFU compares runs only where the counted FLOPs and the number formats are the same. A shared backbone halves the
   FLOPs per transition while the rollout stays bound by the simulator, and FP8 products are counted against the FP8
@@ -85,10 +92,19 @@ contains each rank's wait for the slowest rank's rollout):
 | 1,048,576-row minibatches (11043) | 1.28 s (slowest rank 1.31 s) | 1.95 s | 3.24 s | 0.375 |
 | CaRL hyperparameters (11061), epochs of half the length | 0.64 s | 0.92 s | 1.56 s | 0.319 |
 | 2 T samples (11078 and 11320) | 1.31 s (slowest rank 1.34 s) | 1.87 s | 3.18 s | 0.319 |
+| Muon, step 0.4 (`k_0094_3000`) | 1.30 s (slowest rank 1.33 s) | 2.00 s | 3.30 s | 0.330 |
+| Muon, seed 1000 (`k_0094_1000`) | 1.30 s (slowest rank 1.32 s) | 1.97 s | 3.27 s | 0.326 |
+| Muon, seed 2000 (`k_0094_2000`) | 1.29 s (slowest rank 1.31 s) | 1.98 s | 3.27 s | 0.328 |
+| Muon, momentum 0.98 (`k_0109_3000`) | 1.29 s (slowest rank 1.31 s) | 1.95 s | 3.24 s | 0.323 |
+| Muon, momentum 0.98, seed 1000 (`k_0109_1000`) | 1.30 s (slowest rank 1.32 s) | 1.96 s | 3.26 s | 0.324 |
+| Muon, momentum 0.98, 500 B samples (`k_0114_3000`) | 1.29 s (slowest rank 1.32 s) | 2.07 s | 3.36 s | 0.343 |
 
 Last 100 epochs, where the filter keeps least and SPS is highest: 0085 11.4 to 11.5 M SPS (MFU 31.0 %, rollout 23 %,
 update 39 %); run 3 16.06 M (43.9 %, 50.2 %, 41.0 %); ReLU + RMS norm 17.10 M (47.9 %); + bf16 heads 18.31 M (51.2 %);
-+ shared 24.73 M (37.0 %); 7498 28.00 M; 7630 34.44 M; 10770 44.67 M (42.7 %).
++ shared 24.73 M (37.0 %); 7498 28.00 M; 7630 34.44 M; 10770 44.67 M (42.7 %); Muon 45.99, 46.11 and 46.00 M (41.3,
+41.4 and 41.3 %; seeds 3000, 1000 and 2000), with momentum 0.98 46.59 and 46.30 M (41.8 and 41.5 %; seeds 3000 and
+1000), with 500 B samples 45.21 M (41.8 %; its filter keeps more, 0.343 of the transitions over the run against
+0.323).
 
 ### 1.2 Evaluations
 
@@ -96,29 +112,39 @@ Self-play: 80,000 scenarios of 50 agents on the 8 CARLA towns. nuPlan: Val14, 1,
 longest6: 36 routes with 3 traffic seeds, driving score (DS). Reference columns: the user's evaluations of run 0085's
 seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 
-| Run | nuPlan reactive | nuPlan non-reactive | longest6 v2 DS | longest6 v1 DS | Self-play infractions (km per infraction) | Self-play lane-centre rate |
-|---|---|---|---|---|---|---|
-| 0085, seeds 1000 / 2000 / 3000 | 0.9176 / 0.9177 / 0.9202 | 0.8763 / 0.8697 / 0.8792 | 55.37 (seed 1000) | 86.14 (seed 1000) | 19 to 32 (561,000 to 949,000) | 0.8401 / 0.8450 / 0.8308 |
-| the reference's ten finished runs 0078 to 0085 | 0.9166 to 0.9298 | 0.8526 to 0.8864 | | | | mean 0.836, standard deviation 0.009 |
-| run 1 | 0.9122 | 0.8671 | 60.49 | 90.80 | 38 (479,788) | 0.8104 |
-| C++ (run 3) | 0.9183 | 0.8782 | 64.36 | 89.31 | 45 (399,986); `spc_eval`: 33 (545,395) | 0.8298 |
-| ReLU + RMS norm | 0.9201 | 0.8699 | 65.32 | 89.92 | 22 (802,514) | 0.8293 |
-| + bf16 heads | 0.9165 | 0.8735 | 62.70 | 88.15 | 53 (330,523) | 0.8315 |
-| + shared backbone | 0.9121 | 0.8808 | 73.13 | 91.67 | 71 (254,114); `spc_eval`: 58 (311,082) | 0.8214 |
-| + FP8 emulation | 0.9064 | 0.8851 | 69.66 +- 5.36 | 89.39 +- 0.73 | 77 (225,712) | 0.838 |
-| + native FP8, seed 1000 (7498) | 0.9093 | 0.8747 | 64.97 | 89.77 +- 1.96 | 120 (146,282) | |
-| native FP8, tuned, seed 2000 (7630) | 0.9035 | 0.8739 | 65.58 +- 2.77 | 90.09 +- 2.33 | 57 (307,443) | |
-| new defaults, seed 3000 (10770) | 0.9063 | 0.8804 | 76.41 +- 3.54 | 90.84 +- 1.22 | 136 (128,529) | 0.8241 |
-| 1,048,576-row minibatches, learning rate 0.001 (11043) | 0.9095 | 0.8781 | 69.90 +- 0.75 | 90.40 +- 3.39 | 106 (160,089) | 0.8291 |
-| CaRL hyperparameters (11061) | 0.9248 | 0.8671 | 56.65 +- 2.14 | 82.72 +- 1.17 | 7,345 (2,456) | 0.7293 |
-| 2 T samples (11078 and 11320) | 0.9065 | 0.8680 | 67.75 +- 2.20 | 89.15 +- 2.52 | 90 (199,530) | 0.7952 |
+| Run | nuPlan reactive | nuPlan non-reactive | longest6 v2 DS | longest6 v1 DS | Self-play infractions (km per infraction) | Self-play lane-centre rate | AlpaSim score |
+|---|---|---|---|---|---|---|---|
+| 0085, seeds 1000 / 2000 / 3000 | 0.9176 / 0.9177 / 0.9202 | 0.8763 / 0.8697 / 0.8792 | 55.37 (seed 1000) | 86.14 (seed 1000) | 19 to 32 (561,000 to 949,000) | 0.8401 / 0.8450 / 0.8308 | |
+| the reference's ten finished runs 0078 to 0085 | 0.9166 to 0.9298 | 0.8526 to 0.8864 | | | | mean 0.836, standard deviation 0.009 | |
+| run 1 | 0.9122 | 0.8671 | 60.49 | 90.80 | 38 (479,788) | 0.8104 | |
+| C++ (run 3) | 0.9183 | 0.8782 | 64.36 | 89.31 | 45 (399,986); `spc_eval`: 33 (545,395) | 0.8298 | |
+| ReLU + RMS norm | 0.9201 | 0.8699 | 65.32 | 89.92 | 22 (802,514) | 0.8293 | |
+| + bf16 heads | 0.9165 | 0.8735 | 62.70 | 88.15 | 53 (330,523) | 0.8315 | |
+| + shared backbone | 0.9121 | 0.8808 | 73.13 | 91.67 | 71 (254,114); `spc_eval`: 58 (311,082) | 0.8214 | |
+| + FP8 emulation | 0.9064 | 0.8851 | 69.66 +- 5.36 | 89.39 +- 0.73 | 77 (225,712) | 0.838 | |
+| + native FP8, seed 1000 (7498) | 0.9093 | 0.8747 | 64.97 | 89.77 +- 1.96 | 120 (146,282) | | |
+| native FP8, tuned, seed 2000 (7630) | 0.9035 | 0.8739 | 65.58 +- 2.77 | 90.09 +- 2.33 | 57 (307,443) | | |
+| new defaults, seed 3000 (10770) | 0.9063 | 0.8804 | 76.41 +- 3.54 | 90.84 +- 1.22 | 136 (128,529) | 0.8241 | 0.7427 |
+| 1,048,576-row minibatches, learning rate 0.001 (11043) | 0.9095 | 0.8781 | 69.90 +- 0.75 | 90.40 +- 3.39 | 106 (160,089) | 0.8291 | |
+| CaRL hyperparameters (11061) | 0.9248 | 0.8671 | 56.65 +- 2.14 | 82.72 +- 1.17 | 7,345 (2,456) | 0.7293 | |
+| 2 T samples (11078 and 11320) | 0.9065 | 0.8680 | 67.75 +- 2.20 | 89.15 +- 2.52 | 90 (199,530) | 0.7952 | |
+| Muon, step 0.4 (`k_0094_3000`) | 0.9017 | 0.8649 | 68.75 +- 0.29 | 88.63 +- 1.38 | 32 (564,025) | 0.8150 | |
+| CaRL-style reward (`env.reward_mode=carl`, `k_0101_3000`) | 0.8830 | 0.8492 | 58.13 +- 4.60 | | 806 (22,386) | 0.8766 | |
+| CaRL reward with Muon, overspeed and wrong-way strengths 0.9 (`k_0105_3000`) | 0.9049 | 0.8587 | 59.96 +- 2.23 | | 682 (26,072) | 0.9054 | 0.7498 |
+| the same with GigaFlow's infraction penalties (`k_0111_3000`) | 0.8891 | 0.8497 | 63.17 +- 2.34 | | 78 (227,443) | 0.8760 | 0.7218 |
+| the same with wrong way and overspeed priced over a fixed 30 m (`k_0113_3000`, stopped by the study's deadline at 877 B samples) | 0.9021 | 0.8507 | 66.63 +- 1.51 | | 73 (236,763) | 0.9045 | 0.7218 |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
   Job 7498's CARLA evaluations ran with the Python policy server, those of job 7630 and of every later run with the
   C++ servers.
-- AlpaSim: only the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) has a full evaluation here:
-  official score 0.7901 on 400 scenes, with the reference's pipeline (the user's job 6823) and with `spc_alpasim`.
+- AlpaSim (official score, 400 scenes): the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) 0.7901,
+  with the reference's pipeline (the user's job 6823) and with `spc_alpasim`; since 2026-11-29 in every evaluation
+  suite (user). Job 10770's run 0.7427 (5.83 km per at-fault incident, a collision in 11.5 % of the scenes) and
+  `k_0105_3000` 0.7498 (5.19 km, 14.0 %), jobs 11980 and 11979 with the tree `carl_gf`'s `spc_alpasim`: the CaRL
+  reward and the GigaFlow reward score alike here (run 86: 8.3 % of scenes with a collision, relative progress 0.79
+  against 0.74 in both). `k_0111_3000` 0.7218 (4.74 km, 15.0 %, relative progress 0.71; job 11983). AlpaSim's
+  resolution is not measured; a count of N scenes carries an error of about the square root of N.
 - How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
   the square root of N, three seeds of one recipe gave 57, 120 and 136, and one longest6 evaluation resolves about 5
   DS.
@@ -211,6 +237,137 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   67.8 and v1 89.2 against 76.4 and 90.8 (the native FP8 runs before had 65.0 and 65.6 in v2), self-play 90
   infractions against 136 (the three seeds of the 1 T runs: 57 to 136). Its lane-centre rate, 0.795 against 0.824, is
   the lowest of the runs with a normal return (the others 0.810 to 0.838).
+- **Muon** (`extensions.optimizer=muon` with step 0.4, momentum 0.95 and weight decay 0.01, its first defaults; three
+  seeds against the configuration's three AdamW seeds, 2026-11-27 to 29; the study in section 12): final return
+  6.212, 6.212 and 6.228 (seeds 3000, 1000 and 2000) against 5.686, 5.636 and 5.633, so **+0.566 (+10.0 %)**; every
+  Muon seed ends at least 0.525 above every AdamW seed, ten times the AdamW seeds' range of 0.053. Ahead at every
+  mark (0.29 to 1.03 against -0.19 to -0.14 at 30 B, 3.1 to 3.5 against 1.5 to 2.0 at 100 B); its 50 B mean reaches
+  the AdamW seeds' mean final return (5.652) at 680 to 696 B. AdamW with 2 T samples (above) ended at 6.012. Cost:
+  SPS 40.60 to 41.03 M against job 10770's 41.25 M (update 1.97 to 2.00 s against 1.96 s). The tuning, one seed
+  each: step 0.2 6.044, 0.6 6.224, 0.8 6.203 (flat from 0.4 to 0.8, 0.4 fastest on the way), weight decay 0.1
+  6.205 and 0 6.150 (0.01 stays), the AdamW part's learning rate halved 6.147 and doubled 6.230 (5e-4 stays),
+  momentum 0.9 6.074, **0.98 6.267 and 6.259** (seeds 3000 and 1000: mean 6.263, +0.046 over 0.95's three seeds,
+  both above all three and ahead of them from 500 B on) and 0.99 6.235 (the lowest entropy at the end, 1.19 against
+  1.30 to 1.35). So the best setting is momentum 0.98 with the rest unchanged; since 2026-12-01 this whole
+  configuration is the default (section 4.3). **With 500 B samples** (`k_0114_3000`, the cosine schedule over the
+  500 B; 3 h 32 min) it ends at **6.004**: 0.35 above AdamW's 1 T seeds, level with AdamW's 2 T run (6.012) and 0.26
+  below its own 1 T run; over 100 epochs the 1 T Muon seeds pass 6.004 at 769 and 780 B, the AdamW 1 T seeds never.
+  The evaluations
+  of momentum 0.95's seed 3000 (`k_0094_3000`): self-play 564,025 km per infraction, 4.4 times job 10770's and 1.8
+  times the best AdamW seed's; nuPlan and CARLA the same within what one
+  evaluation and the seeds resolve (nuPlan non-reactive at the low edge, 0.8649 against 0.8739 to 0.8804). The
+  AdamW seeds drew their actions with the old sampler, the Muon seeds with the fixed one (section 7): in Muon the
+  fix moved seed 3000's return by +0.025, and in the AdamW runs the sampler's draws of 0 caused no KL outliers.
+- **A CaRL-style reward** (`k_0101_3000` against job 10770, same command and seed with `env.reward_mode=carl`,
+  2026-11-28; the user's design, `sim/README.md` "CaRL reward mode": a goal pays 1 times the soft-penalty factors of
+  the ride to it, strengths drawn up to 0.5, terminal penalty 0, the ride's state in the value head's own inputs):
+  more goals and more infractions. In training 16 % more goals per episode at job 10770's wall time (7.88 against
+  6.80; 8.06 after its 1 T samples, which took 8.1 h at 34.5 M SPS: the threshold filter keeps more rows, 52 to 62 %
+  early on), faster (speed 6.19 against 5.85), at about twice the off-road and collision rates (0.029 against 0.015,
+  0.134 against 0.074); its wrong-way and overspeed shares rose through the run (0.14 and 0.23 at the end), and a
+  paid goal kept 0.86 of its value. Every evaluation is worse: nuPlan reactive 0.8830 against 0.9063 (below in
+  at-fault collisions, driving direction, speed limit, TTC; above in route progress), non-reactive 0.8492 against
+  0.8804; longest6 v2 58.1 against 76.4 (route completion 78 % against 96 %; per km 3 times the off-road
+  infractions, 5 to 8 times the blocked agents and scenario timeouts); self-play 806 infractions against 136 (22,386
+  against 128,529 km per infraction; driving-direction score 0.28 against 0.75, speed-limit compliance 0.894 against
+  0.9996), with a better lane-centre rate (0.877 against 0.824) and comfort score (0.66 against 0.61). At these
+  strengths the soft penalties let the infractions through; for that case the user's plan named a larger overspeed
+  strength. On-policy training with this reward: section 12.
+- **The CaRL reward with Muon and the overspeed and wrong-way strengths at 0.9** (`k_0105_3000` against `k_0101_3000`
+  and job 10770, 2026-11-29; the user's choice of 2026-11-28, both changes in one run, training in section 12): the
+  larger strengths fixed what they price, not the hard infractions. The evaluations run at the strengths' maximum:
+  speed-limit compliance 0.9947 against 0.894 (job 10770: 0.9996), driving-direction score 0.53 against 0.28 (0.75),
+  overspeed share 0.003 against 0.057 and wrong-way share 0.002 against 0.013, lane-centre rate 0.905 against 0.877
+  (0.824; all self-play). nuPlan reactive 0.9049 against 0.8830 (0.9063): driving direction (DDC 0.987 against
+  0.980), speed limit (SLC 0.993 against 0.977), TTC (0.942 against 0.926) and progress made (EIMP 0.981 against
+  0.971) recovered, at-fault collisions did not (NAC 0.972 in both; 0.987); non-reactive 0.8587 against 0.8492
+  (0.8804). longest6 v2 59.96 +- 2.23 against 58.13 (76.41), within what one evaluation resolves: route completion
+  78 % in both (96 %), off-road per km halved (0.95 against 1.90; 0.65), but more agent-blocked events (0.24 against
+  0.19 per km; 0.035) and scenario timeouts (0.23 against 0.19; 0.023). Self-play 682 infractions against 806
+  (26,072 against 22,386 km per infraction; job 10770: 136 and 128,529; `k_0094_3000`, Muon with the GigaFlow
+  reward: 32 and 564,025): collision rate 3.0e-4 against 3.2e-4 (5.6e-5), at fault 1.4e-4 against 1.7e-4 (3.0e-5),
+  off-road 1.2e-5 against 3.7e-5 (5e-6). What is left of the gap to job 10770 is collisions (5.4 times its
+  self-play rate, NAC) and getting stuck in CARLA (blocked agents, scenario timeouts), which no term of this reward
+  prices while the terminal penalty is 0; the terminal penalty is tuned next (user, 2026-11-28).
+- **GigaFlow's infraction penalties in the CaRL reward** (`k_0111_3000` against `k_0105_3000` and job 10770,
+  2026-11-29; the user's choice, `env.carl_gigaflow_penalties=true`: collision U(0, 3) + 0.1 per m/s, off-road
+  U(0, 3), red light and stop sign U(0, 1), drawn per agent and seen by the actor, 3, 3 and 1 in the evaluations;
+  training in section 12): self-play's hard infractions fell to the GigaFlow reward's level, the other evaluations
+  did not follow, and wrong-way driving doubled. Self-play 78 infractions against 682 (227,443 against 26,072 km per
+  infraction; job 10770 136 and 128,529, its recipe's three seeds 128,529 to 307,443): collision rate 2.9e-5 against
+  3.0e-4 (5.6e-5), at fault 1.5e-5 against 1.4e-4 (3.0e-5), off-road 4e-6 against 1.2e-5 (5e-6); but
+  driving-direction score 0.43 against 0.53 (0.75) at twice the wrong-way share (0.0034 against 0.0017),
+  speed-limit compliance 0.9925 against 0.9947 (0.9996), lane-centre rate 0.876 against 0.905 (0.824). nuPlan,
+  scenario by scenario (mean difference +- its standard error): reactive 0.8891 against 0.9049 (0.9063), -0.016 +-
+  0.006, from TTC (-0.020 +- 0.007) and route progress (EPAR -0.012 +- 0.005), at-fault collisions the same (NAC
+  +0.004 +- 0.004; against job 10770 -0.010 +- 0.004); non-reactive 0.8497 against 0.8587 (0.8804), -0.009 +- 0.009:
+  fewer at-fault collisions (NAC +0.015 +- 0.008), less progress (EPAR -0.029 +- 0.005, EIMP -0.013 +- 0.005);
+  against job 10770 -0.031 +- 0.009 (driving direction -0.020 +- 0.004, comfort -0.039 +- 0.010). longest6 v2 63.17
+  +- 2.34 against 59.96 (76.41), per route +3.2 +- 3.9 (against job 10770 -13.2 +- 4.1): route completion 82 % (78 %;
+  96 %), per km fewer vehicle collisions (0.19 against 0.28; 0.22) and blocked agents (0.17 against 0.24; 0.035),
+  more off-road (1.63 against 0.95; 0.65). AlpaSim 0.7218 against 0.7498 (0.7427): a collision in 15.0 % of the
+  scenes (14.0 %; 11.5 %), in front in 11.5 % (6.75 %; 9.0 %: 46 scenes against 27), relative progress 0.710 (0.739;
+  0.735). A reading, not checked: a collision now costs up to 3 goals plus 0.1 per m/s, while CaRL prices wrong-way
+  driving at about 1 % of a goal per metre (GigaFlow 2.75 %, with the same collision penalty), so swerving into the
+  oncoming lane became the cheap way out.
+  Where nuPlan reactive loses against job 10770 (-0.0172; `nuplan_breakdown_nocoll.py` in the session's scratchpad:
+  a scenario with an at-fault collision in either run counts wholly as collisions, because nuPlan also sets TTC to 0
+  at one, and the other scenarios' score differences are split exactly over the metrics by Shapley values; `k_0105`
+  in brackets): collisions -0.0098 +- 0.0032 (-0.0098; an at-fault collision in 28 scenarios against 16, `k_0105`
+  32: a trait of the CaRL reward, not of the penalties, `k_0111` against `k_0105` -0.0002 +- 0.0035, although
+  `k_0111` collides half as often as job 10770 in self-play; 8 of its 15 extra vehicle collisions in slow, dense
+  traffic), TTC -0.0041 +- 0.0019 (+0.0010; TTC 0 without a collision in 59 scenarios against 43, `k_0105` 33: new
+  with the penalties, `k_0111` against `k_0105` -0.0052 +- 0.0017; nuPlan skips TTC while the ego stands still, so
+  these happen while moving, mostly in slow traffic: pickup and drop-off, stationary in traffic, right turns,
+  waiting for pedestrians), no progress -0.0038 +- 0.0030 (+0.0008; in 9 of 98 starting_right_turn scenarios the ego
+  covers only 6 to 18 % of the expert route, of which job 10770 fails 2 and `k_0105` 1), driving direction -0.0030
+  (-0.0007), speed limit -0.0014 (-0.0011), comfort -0.0011 (-0.0001), drivable area +0.0006 (+0.0009), route
+  progress +0.0056 +- 0.0012 (+0.0076). Braking hardly differs (below -6 m/s^2 in 1.5 % of the scenarios against
+  0.4 %, median strongest braking -1.2 m/s^2 in all three runs). A reading for the stalls, not checked: only a
+  reached goal pays, so waiting costs nothing but time, while the penalty makes a gap in crossing traffic expensive;
+  GigaFlow's velocity term pays for every second of driving. It explains neither the collisions (`k_0105` has as
+  many without stalling) nor the TTC failures (none while standing); creeping towards other cars at low speed would
+  fail TTC and also leave a right turn unfinished, which the metrics cannot show. Replays of the worst scenarios: the
+  evaluation folder's `obs_html` (`s0.00_STALL_starting_right_turn_*.html`, `s0.00_COL_stationary_in_traffic_*.html`).
+  nuPlan non-reactive, split the same way (-0.0307 against job 10770; `k_0105` -0.0217 in brackets): driving
+  direction -0.0128 +- 0.0029 (-0.0098), no progress -0.0071 +- 0.0034 (+0.0016), TTC -0.0053 +- 0.0025 (-0.0027),
+  comfort -0.0035 +- 0.0010 (-0.0023), route progress -0.0011 (+0.0046), speed limit -0.0009 (-0.0009), collisions
+  -0.0006 +- 0.0060 (-0.0122; an at-fault collision in 45 scenarios against 48, `k_0105` 62).
+- **Wrong way and overspeed priced over a fixed 30 m** (`k_0113_3000` against `k_0111_3000` and job 10770,
+  2026-12-01; the user's choice, `env.carl_share_length_m=30`: a metre of full wrong-way driving costs 3 % of the goal
+  at the evaluation's strength 0.9; the model of 10:00, when the study's deadline stopped the training at 877 B of its
+  1 T samples, the learning rate at 4 % of its start; `k_0111` at the same samples had 0.14 less return than at its
+  end; training in section 12). nuPlan reactive 0.9021 against 0.8891 (0.9063), +0.0129 (`nuplan_breakdown_nocoll.py`,
+  split as for `k_0111`): TTC without a collision +0.0047 +- 0.0018 (TTC 0 in 41 scenarios against 59; job 10770
+  43), collisions +0.0047 +- 0.0038 (an at-fault collision in 23 scenarios against 28; job 10770 16), no progress
+  +0.0035 +- 0.0028, driving direction +0.0020 +- 0.0022, speed limit +0.0011 +- 0.0002, route progress -0.0029 +-
+  0.0011. Against job 10770 -0.0042: collisions -0.0040 +- 0.0029, comfort -0.0011, driving direction -0.0009, no
+  progress -0.0009, route progress +0.0026, the rest within 0.0005. Components (k_0113 / k_0111 / job 10770): NAC
+  0.981 / 0.976 / 0.987, DDC 0.988 / 0.983 / 0.988, TTC 0.943 / 0.922 / 0.947, EPAR 0.862 / 0.870 / 0.856, SLC 0.997
+  / 0.992 / 0.998, EIC 0.940 / 0.937 / 0.948. longest6 v2 66.63 +- 1.51 against 63.17 (76.41; the +- of the table:
+  the population standard deviation over the three traffic seeds), per route (each route's mean over the seeds,
+  mean +- standard error over the 36 routes; `longest6_compare.py` in the session's scratchpad) +3.5 +- 3.6 against
+  `k_0111`, +6.7 +- 3.6 against `k_0105`, -9.8 +- 3.6 against job 10770: route completion 88 % (82 %; 96 %), per km
+  vehicle collisions 0.27 (0.19; 0.22), off-road 0.77 (1.63; 0.65), blocked 0.09 (0.17; 0.035). AlpaSim 0.7218,
+  the same as `k_0111` (0.7218; `k_0105` 0.7498, job 10770 0.7427): fewer collisions (in 13.3 % of the scenes
+  against 15.0 %; `k_0105` 14.0 %, job 10770 11.5 %; in front 10.3 % against 11.5 %), 6.77 km per at-fault incident
+  (4.74; 5.19; 5.83), left the corridor laterally in 15.0 % (17.3 %; 15.3 %; 15.5 %), relative progress 0.707
+  (0.710; 0.739; 0.735). nuPlan non-reactive 0.8507 against 0.8497 (0.8804), +0.0010, split as above: driving
+  direction +0.0098 +- 0.0029 (DDC 0.983 against 0.972; job 10770 0.992), no progress +0.0041 +- 0.0028, comfort
+  +0.0021 +- 0.0009, speed limit +0.0009, against collisions -0.0085 +- 0.0057 (an at-fault collision in 54 scenarios
+  against 45; `k_0105` 62, job 10770 48), route progress -0.0040 +- 0.0010, drivable area -0.0029 +- 0.0014. Against
+  job 10770 -0.0296 (`k_0111` -0.0307): collisions -0.0081 +- 0.0062, driving direction -0.0060 +- 0.0026 (`k_0111`
+  -0.0128), route progress -0.0052, TTC -0.0043 (TTC 0 without a collision in 75 scenarios against 62), no
+  progress -0.0033, drivable area -0.0015, comfort -0.0011. Self-play: 73 infractions against 78 (236,763 against
+  227,443 km per infraction, the same within the counting error; job 10770 136 and 128,529), at-fault collision rate
+  1.5e-5 (1.5e-5; 3.0e-5), off-road 2.8e-6 (4e-6; 5e-6); driving-direction score 0.72 against 0.43 (`k_0105` 0.53,
+  job 10770 0.75) at a fifth of the wrong-way share (0.00065 against 0.0034), speed-limit compliance 0.9997 against
+  0.9925 (0.9996; overspeed share 0.00015 against 0.0039), lane-centre rate 0.904 (0.876; 0.824), goals 40.2 (41.1;
+  40.2), progress ratio 0.720 (0.739; 0.728), comfort 0.581 (0.577; 0.615). In sum: the fixed length did what it was
+  for (driving direction and speed limit in self-play, driving direction in nuPlan non-reactive), kept `k_0111`'s
+  low self-play infraction rate, and gained in nuPlan reactive (+0.013, now within 0.004 of job 10770) and longest6
+  v2 (+3.5 per route); nuPlan non-reactive stayed level (more at-fault collisions), AlpaSim too. The GigaFlow reward
+  (job 10770) still leads nuPlan non-reactive (+0.030), longest6 v2 (+9.8 per route) and AlpaSim (+0.021).
 
 ### 1.4 Training return against samples, and what a run costs
 
@@ -298,6 +455,9 @@ build/release/tests/env/env_throughput peak 32 15                               
   `extensions` sections), `metrics.jsonl` (one line per epoch, about 60 keys), `trainer_state.safetensors`, the newest
   model in `models/` (every `train.checkpoint_interval` epochs, default 50), the best ones in `best_models/` and, at
   the end, `final_model.safetensors`.
+- The defaults train the best configuration (section 4.3), whose native FP8 products need FP8 tensor cores (sm_120
+  here); `spc_bench`'s design, FP8 mode and optimizer default to the trainer's too (`second_bf16_heads_shared native
+  muon`; its measurements from before 2026-12-01 name them or had `reference disabled adamw`).
 - `runtime.profile_interval_epochs=N` prints the GPU stage table of every N-th epoch;
   `runtime.measure_simulator_peak_seconds=10` measures each rank's simulator ceiling at start-up and logs every
   rollout as a share of it (`profile/rollout_simulator_utilization`).
@@ -318,21 +478,24 @@ sbatch -w rtx-06 --ntasks=2 --gres=gpu:2 --cpus-per-task=64 --mem=64G --time=60 
        tools/cluster_train.sbatch train.data_dir=experiments/<name> run_name=<name> <settings>
 ```
 
-A full 8-GPU run of the fastest configuration (each one needs the user's word; `dev`, any 8-GPU node):
+A full 8-GPU run of the best configuration, the defaults (each one needs the user's word; `dev`, any 8-GPU node):
 
 ```
 sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:00 --requeue --open-mode=append \
        --job-name <job name> tools/cluster_train.sbatch \
        train.seed=<seed> train.data_dir=experiments/k_<number>_<seed> run_name=k_<number>_<seed> tb=true \
        runtime.measure_simulator_peak_seconds=10 \
-       policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false train.tf32=true \
-       extensions.shared_network=true \
-       extensions.fp8_emulation=all extensions.fp8_gradient_format=e5m2 extensions.fp8_kernels=native \
        wandb=true wandb_project=self_play_cpp wandb_group=<group> tag=<tag>
 ```
 
-- Without the design and FP8 lines this is the reference design with run 0085's recipe. `wandb=true` makes the run
-  upload itself; there are no wandb jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
+- Since 2026-12-01 the defaults are the best configuration (section 4.3), so the command names no design: the runs
+  before named `policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false
+  train.tf32=true extensions.shared_network=true extensions.fp8_emulation=all extensions.fp8_gradient_format=e5m2
+  extensions.fp8_kernels=native` and, for Muon, `extensions.optimizer=muon`. **A binary built from an older tree
+  trains the reference design with AdamW with this command**: before queueing, check that `spc_train
+  --print-config` prints `shared_network: true` and no `optimizer` key. The seven settings of section 4.3 give the
+  reference design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
+  jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
   "invalid tag") and the run would train without its upload, so the trainer refuses such a tag at the start.
 - **Run names** (user, 2026-11-26): new model runs are numbered as the reference's runs were (`k_scaled_0085_1000`):
   `k_<number>_<seed>`, the number in four digits, then `train.seed`. The numbers go on from the reference's last
@@ -350,8 +513,9 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   restart with the clone's programs.
 - All evaluations of a finished run, side by side in `dev`, each reporting its result to wandb at its end:
   `RUN_DIR=<absolute run directory> AFTER_JOB=<training job id> bash eval/scripts/kesai/submit_run_evals.sh`
-  (`eval/README.md`, "On the cluster"): nuPlan reactive and non-reactive, longest6 v2 and self-play. longest6 v1
-  runs only when `EVALUATIONS` names it (user, 2026-11-26). One self-play evaluation by hand:
+  (`eval/README.md`, "On the cluster"): nuPlan reactive and non-reactive, longest6 v2, self-play and AlpaSim
+  (user, 2026-11-29: "when you run eval suites include alpasim"). longest6 v1 runs only when `EVALUATIONS` names it
+  (user, 2026-11-26). One self-play evaluation by hand:
   `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
 
 ## 3. Repository map and conventions
@@ -421,9 +585,13 @@ Conventions:
   1024, heads 1024 -> 256 -> 12 logits or 1 value. Actor and critic each have a backbone. Backbones compute in
   bfloat16, heads in float32, observations travel as float16. 7.6 M parameters; 37.66 M matmul FLOPs per transition
   forward and 112.15 M forward plus backward.
+- **Policy (the defaults since 2026-12-01, section 4.3):** the reference design with a ReLU trunk, RMSNorm encoders,
+  bf16 heads and one backbone for actor and critic, 4,070,925 parameters and 57.66 M matmul FLOPs per transition
+  forward plus backward; the backbone's products run on FP8 operands (section 4.2).
 - **PPO:** GAE (gamma 0.999, lambda 0.95), an advantage filter that keeps `|advantage| >= 0.01 x` an EMA of the batch
   maximum, 3 update epochs over the kept transitions in minibatches of 393,216, clipped policy loss, value loss,
-  entropy, gradient norm clipped at 0.5 per group, AdamW with a cosine schedule from 5e-4 to 0.
+  entropy, gradient norm clipped at 0.5 per group, a cosine schedule from 5e-4 to 0. The reference steps every
+  parameter with AdamW; this trainer (since 2026-12-01) the hidden weight matrices with Muon and the rest with AdamW.
 - **What the filter does to speed:** it keeps about 0.9 of the transitions in the first epochs and 0.24 to 0.29 at the
   end. Early epochs are therefore mostly update, SPS climbs over the first epochs, and a late epoch of the fastest
   configuration has 10 whole minibatches per pass, 30 optimizer steps.
@@ -433,7 +601,7 @@ Conventions:
 
 | Option | What it does | Measured (one RTX PRO 6000, update of a 393,216-row minibatch) | Numbers |
 |---|---|---|---|
-| defaults | the reference's design | 214.0 ms | the reference's |
+| the reference's design (the seven settings of section 4.3; the defaults until 2026-12-01) | GELU trunk, LayerNorm encoders, float32 heads, two backbones, bf16 products | 214.0 ms | the reference's |
 | `policy.backbone_activation=relu` | ReLU trunk: activations inside the products, no GELU passes | 202.9 ms | a model the reference can build (its own key) |
 | `extensions.encoder_norm=rms_norm` | RMSNorm in the encoders: two row reductions instead of four | 199.5 ms; with the ReLU trunk 187.9 ms | another model |
 | `policy.fp32_heads=false train.tf32=true` | bf16 heads (ReLU trunk only) | 169.8 ms | the reference's key; `train.tf32` is a label without effect that the validation demands |
@@ -443,19 +611,22 @@ Conventions:
 | `extensions.fp8_scaling=tensor_sticky` (default) | the native trunk's gradient scales stay while they are at most two binades too coarse | 3.8 to 4.2 % less per optimizer step in training | not the emulation's bits |
 | `extensions.fp8_scaling=nvfp4` | NVFP4 operands for the trunk's forward products and input gradients | 51.1 ms | another model; never run at full scale (section 6.6) |
 | `extensions.fp8_scaling=block` | MXFP8-style scales per block of 32 | slower as built (unfused) | kept as a tested option, unused |
-| `extensions.optimizer=muon` | Muon for the hidden layers' weight matrices, AdamW for the rest (below) | +0.8 to 1.2 ms per optimizer step (RTX 5090, 196,608 rows, shared network; the stage "optimizer step: muon" 1.23 ms) | another optimizer; the same model files; never run at full scale |
+| Muon (no setting since 2026-12-01; `extensions.optimizer=muon` before) | Muon for the hidden layers' weight matrices, AdamW for the rest (below) | +0.8 to 1.2 ms per optimizer step (RTX 5090, 196,608 rows, shared network; the stage "optimizer step: muon" 1.23 ms) | another optimizer; the same model files; in 1 T runs a final return of 6.263 (momentum 0.98) against AdamW's 5.652 (section 1.3) |
 
-The design table with what each part changes is in `src/policy/README.md`. A model trained with FP8 loads without it,
-and the evaluations run it with bf16 or float32 products.
+The defaults (since 2026-12-01) are the rows down to `extensions.fp8_kernels=native`, with `tensor_sticky` scales and
+Muon. The design table with what each part changes is in `src/policy/README.md`. A model trained with FP8 loads
+without it, and the evaluations run it with bf16 or float32 products.
 
-**Muon** (`extensions.optimizer=muon`, the user's ablation of 2026-11-26; `src/gpu/muon.hpp`, `src/ppo/README.md`):
+**Muon** (the user's ablation of 2026-11-26, then the setting `extensions.optimizer=muon`; since 2026-12-01 the
+optimizer of every run, when that setting and AdamW for every parameter went; `src/gpu/muon.hpp`, `src/ppo/README.md`):
 - Muon steps the 2-D weights between activations (`policy_hidden_matrices`): the encoders' second layers, the trunk
   and the heads' first layers, 4,046,848 of the shared network's 4,070,925 parameters. AdamW keeps the encoders'
   first layers (they read the observations), the heads' output layers, biases and norm weights, as Moonshot
   (Moonlight, Kimi K2) and DeepSeek-V4 keep embedding, output layer and vectors on AdamW.
-- The step is `torch.optim.Muon`'s (Nesterov momentum `extensions.muon_momentum` 0.95, a bf16 Newton-Schulz iteration,
-  decoupled weight decay `extensions.muon_weight_decay`, by default `train.adam_weight_decay`'s 0.01) at
-  `train.learning_rate` and its schedule, from the gradient clipped by its group's norm as for AdamW. It differs from torch in two places:
+- The step is `torch.optim.Muon`'s (Nesterov momentum `extensions.muon_momentum`, by default 0.98 since 2026-12-01,
+  the study's best, where torch has 0.95 (section 1.3); a bf16 Newton-Schulz iteration; decoupled weight decay
+  `extensions.muon_weight_decay`, by default `train.adam_weight_decay`'s 0.01) at `train.learning_rate` and its
+  schedule, from the gradient clipped by its group's norm as for AdamW. It differs from torch in two places:
   - PufferLib 5.0's coefficient schedule (one triple per step): the update ends with singular values in [0.98, 1.03]
     instead of [0.68, 1.13], at the same cost.
   - Moonshot's step-size rule with `extensions.muon_update_rms` 0.4 in place of their 0.2: a step's RMS is 0.4 times
@@ -468,7 +639,7 @@ and the evaluations run it with bf16 or float32 products.
   minibatches of 65,536 rows, seed 1000, the fastest configuration; `experiments/{adamw,muon}_smoke*`) their RMS is
   0.11 to 0.21 (0.13 weighted). There, over epochs 16 to 20, AdamW had a KL of 0.0079 and a clip fraction of 0.105,
   Muon at 0.2 0.0090 and 0.125, and Muon at 0.4 0.0161 and 0.229; the return was the same in all three (-0.46 to
-  -0.48, from -1.02). No full run has decided between 0.2 and 0.4.
+  -0.48, from -1.02). The full runs decided for 0.4 (section 1.3): 0.2 ended at 6.044, 0.4 at 6.212 to 6.228.
 - PufferLib 5.0's own Muon (its native trainer, `src/algo.cu`) differs in more ways: Muon on every matrix (input and
   output layers too), heavy-ball momentum, no weight decay, plain Nesterov SGD for vectors at the same learning rate
   (0.015 by default, 0.001 for its Drive environment), and Keller Jordan's step factor sqrt(max(1, rows/cols)), which
@@ -478,7 +649,29 @@ and the evaluations run it with bf16 or float32 products.
 
 ### 4.3 Defaults that differ from the reference
 
-Each changes speed, or numbers at seed level, and has a setting that gives the reference's behaviour:
+**The design.** Since 2026-12-01 the defaults are this trainer's best configuration, run `k_0109_3000`'s (user: "Make
+the best config the default", section 11). Its design differs from the reference's in seven settings, which
+`config_set_reference_design` (`src/config/trainer_config.hpp`) sets back:
+
+| Default here | The reference's value | What differs |
+|---|---|---|
+| `policy.backbone_activation=relu` | `gelu` | another model (section 4.2) |
+| `extensions.encoder_norm=rms_norm` | `layer_norm` | another model |
+| `policy.fp32_heads=false`, `train.tf32=true` | `true`, `false` | bf16 heads; `train.tf32` is a label that the validation demands |
+| `extensions.shared_network=true` | `false` | one backbone for actor and critic |
+| `extensions.fp8_emulation=all`, `extensions.fp8_kernels=native` | `disabled`, `emulated` | the backbone's products on FP8 operands, on the FP8 tensor cores (sm_120 here); the same model files |
+
+- A run's saved settings that lack one of these keys read as the reference's value (`config_load_run_settings`, which
+  `spc_eval` and the co-simulations' policy servers use): a file lacks the keys that came after it was written (the
+  first runs' `config_full.yaml` has no `extensions` design key, the reference's `config.yaml` no `extensions`
+  section), so every run evaluates as the design it trained.
+- **The optimizer has no setting back:** Muon steps the hidden weight matrices and AdamW the rest (section 4.2). AdamW
+  for every parameter, the reference's, was `extensions.optimizer=adamw` until 2026-12-01 (user: "you can remove the
+  old option"); it remains only as the update's mode for the tests against PyTorch (`PpoSettings::muon`) and in
+  `spc_bench ... adamw`. The setting is refused in a config file or override with that note, read past in a run's
+  saved settings, and a trainer state of AdamW is refused (`src/ppo/checkpoint.hpp`).
+
+**The rest.** Each changes speed, or numbers at seed level, and has a setting that gives the reference's behaviour:
 
 | Default here | The reference's behaviour | What differs |
 |---|---|---|
@@ -1101,7 +1294,8 @@ the update, and the rollout is the simulator-bound half of an epoch.
   computes it.
 - **Action sampling draws from (0, 1].** `torch.multinomial` takes curand's uniform in (0, 1] and the first class
   whose cumulative probability reaches it, so a class of probability 1e-27 is never drawn in practice. The rollout's
-  inverse-CDF sampler (`src/gpu/kernels/ppo.cu`) drew from [0, 1) and compared with `>` until 2026-11-27: a draw of
+  inverse-CDF sampler (`src/gpu/kernels/ppo.cu`) drew from [0, 1) and compared with `>` until commit 2edddd5
+  (2026-11-27): a draw of
   exactly 0 (1 row in 2^24, about 8 rows of an epoch of job 10770's size) took the first class of any nonzero
   probability and stored its log-probability, down to -87. Found through the Muon study's KL outliers (section 12);
   `tests/ppo/test_ppo_kernels.cpp` (`rollout_step_never_takes_an_action_of_negligible_probability`) pins both ends
@@ -1121,8 +1315,8 @@ the update, and the rollout is the simulator-bound half of an epoch.
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 25 min |
 | AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
 
-`submit_run_evals.sh` submits self-play, both nuPlan evaluations and longest6 v2; longest6 v1 only when asked for
-(since 2026-11-26, section 2.4). Each job writes into `<run directory>/eval/` and reports its headline number to the
+`submit_run_evals.sh` submits self-play, both nuPlan evaluations, longest6 v2 and AlpaSim (since 2026-11-29: "when
+you run eval suites include alpasim"); longest6 v1 only when asked for (since 2026-11-26, section 2.4). Each job writes into `<run directory>/eval/` and reports its headline number to the
 run's wandb page as `final_eval/...`. `eval/README.md` has the jobs' settings, the environments they use outside the
 project folder (conda environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes
 inside.
@@ -1149,8 +1343,11 @@ inside.
 
 ### 8.3 How to read the numbers
 
+- **Self-play's primary metric is km per infraction**, not the infraction count (user, 2026-11-27: different
+  policies drive different total distances). Section 1.2 gives it in parentheses: job 10770 128,529, the three seeds
+  of that recipe 128,529 to 307,443.
 - **Self-play infractions:** a count of N carries a sampling error of about the square root of N even for one fixed
-  policy. A change in the last bits of the logits leaves the rates alone and replaces nearly all failing episodes. Two
+  policy, so km per infraction carries a relative error of about 1 / sqrt(N). A change in the last bits of the logits leaves the rates alone and replaces nearly all failing episodes. Two
   implementations of one policy gave 45 and 33, and 71 and 58; three seeds of one recipe 57, 120 and 136. The
   reference's run 81 seeds had 44, 18 and 55.
 - **longest6:** one evaluation resolves about 5.5 DS (paired per route); the spread over the three traffic seeds
@@ -1198,13 +1395,34 @@ approval of exactly this:
   approval so far named one run and is used up; a full run to confirm an optimization needs the user's word again;
 - the on-policy study (user, 2026-11-26, section 12): any number of 8-GPU trainings in `dev`, at most two jobs at a
   time (16 GPUs, its evaluations included), until Tuesday 2026-12-01 12:00, and the evaluations of its best run only;
+  within it (user, 2026-11-27, "Yes" to "Do you approve the two full runs and the CaRL baseline's evaluations?"): the
+  CaRL-reward baseline (job 10770's command with `env.reward_mode=carl`), the CaRL-reward on-policy run, and the
+  evaluations of the CaRL-reward baseline; and (user, 2026-11-28, "yes" to "Do you approve both runs and `k_0105`'s
+  evaluations?", "yes lets try" to the overspeed and wrong-way strengths of 0.9) `k_0105_3000` (the CaRL baseline
+  with Muon and those strengths), `k_0106_3000` (the CaRL on-policy run with the same) and the evaluations of
+  `k_0105_3000` (nuPlan reactive and non-reactive, longest6 v2, self-play); and (user, 2026-11-29, "Yes to 1 and 2,
+  no to 3") `k_0111_3000` (`k_0105_3000`'s command with `env.carl_gigaflow_penalties=true`) with its five
+  evaluations (nuPlan reactive and non-reactive, longest6 v2, self-play, AlpaSim), and the AlpaSim evaluations of
+  `k_0105_3000` and of job 10770's run; not the parallel run with the velocity term ("We will only add the velocity
+  term if it becomes clear the training is getting stuck in a local minimum"); and (user, 2026-11-30, "Yes and yes"
+  to "Do I start k_0113_3000? And should its five evaluations ... run right after training, as for k_0111?")
+  `k_0113_3000` (`k_0111_3000`'s command with `env.carl_share_length_m=30`) with its five evaluations (nuPlan
+  reactive and non-reactive, longest6 v2, self-play, AlpaSim), of the model the study's deadline leaves (about
+  0.88 T; user, 2026-12-01: "No evaluate the model we want to know whether it does well."); and (user, 2026-11-30, "Then queue it" to the
+  on-policy test with 8.4 M rows per step) `k_0115_3000` (`k_0106_3000`'s command with 32 instead of 128
+  environments per GPU), no evaluations;
 - the Muon study (user, 2026-11-26, section 12: "Ablate it ontop of the config from above. You may run at most 1 8 GPU
   job for training. We need to tune the hyperparameters to see if muon is better. The target metric is
   environment/episode_return not eval performance ... You have until next Tuesday 12:00"): 8-GPU trainings of Muon on
   top of job 10770's configuration in `dev`, all inside one job at a time (the study runs them one after another in
   one job), until Tuesday 2026-12-01 12:00; no evaluations. In the same job also one AdamW training of job 10770's
   command with the fixed action sampler (section 7) if the fix improves Muon noticeably (user, 2026-11-27, "Yes" to
-  that question);
+  that question), and the evaluations of `k_0094_3000` once it has finished (user, 2026-11-27: "After k_0094_3000
+  finishes training also run a full evaluation suite on the model"); and (user, 2026-11-30: "after you are done
+  tuning later run a run with the best found configuration and 500B samples, including all evals (with alpasim).
+  ... Also do all evals on the best run with 1T samples so we can compare") in the same job one training of the
+  best setting with 500 B samples (`k_0114_3000`), its five evaluations (nuPlan reactive and non-reactive,
+  longest6 v2, self-play, AlpaSim), and the same five of the best setting's 1 T run;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -1353,6 +1571,18 @@ only read.
   pattern. k_0085_1000 k_0086_1000 k_0087_1000 ...": `k_<number>_<seed>`, numbered on from the reference's last run
   (section 2.4).
 - **longest6 v1 is not run by default** (2026-11-26): "I want to disable evals for longest6 v1 by default".
+- **AlpaSim belongs to every evaluation suite** (2026-11-29): "when you run eval suites include alpasim it seems to be
+  missing in your analysis" (`submit_run_evals.sh` submits it by default since).
+- **CaRL's wrong-way and overspeed shares over a fixed 30 m** (2026-11-30), of two proposals (the other: GigaFlow's
+  additive overspeed and lane-alignment terms in their place): "Keep CaRL's multiplicative form but count wrong-way and
+  overspeed metres against a fixed 30 m instead of the ride's length ... Implement this." (`env.carl_share_length_m`,
+  sim/README.md "CaRL reward mode").
+- **The defaults are the best configuration** (2026-12-01; section 4.3). First "Yes make the best config you found the
+  default" (Muon's momentum 0.98), then "No we do not need to keep training a reference model. Our initial goal was
+  to reproduce opengigaflow but now that we have it we want to improve it. Make the best config the default. Also you
+  can remove the old option (AdamW I guess)." So the defaults are run `k_0109_3000`'s settings (the second design
+  with bf16 heads and one shared network, native FP8, Muon at step 0.4, momentum 0.98 and weight decay 0.01), the
+  setting `extensions.optimizer` is gone, and the reference's design is the seven settings of section 4.3.
 
 ## 12. Open at the time of writing (2026-11-25, 19:45)
 
@@ -1362,7 +1592,12 @@ item here when it is settled.
 - **Muon study** (user, 2026-11-26; approval in section 9.2; ends Tuesday 2026-12-01 12:00). Question: does Muon
   (section 4.2), with its hyperparameters tuned, beat AdamW in `environment/episode_return` on job 10770's
   configuration? Baseline: job 10770, final return 5.686 (mean of the last 100 epochs, section 1.1); the
-  configuration's three FP8 seeds ended between 5.633 and 5.686.
+  configuration's three FP8 seeds ended between 5.633 and 5.686. **Answered 2026-11-29: yes**, Muon with its
+  defaults ends at 6.217 on three seeds against AdamW's 5.652 (+10.0 %, every seed far outside the other's range;
+  section 1.3). Tuning found more in the momentum: 0.98 ended at 6.267 and 6.259 (`k_0109_3000` and
+  `k_0109_1000`; mean 6.263, +0.046 over 0.95's three seeds), 0.99 at 6.235; tuning done 2026-12-01. The best
+  setting with 500 B samples (user, 2026-11-30: whether Muon needs fewer samples) ended at 6.004, level with AdamW's
+  2 T run; open: its evaluations and those of the best 1 T run (`k_0109_3000`).
   - Setting: job 10770's command (section 2.4: seed 3000, 1 T samples, the design and FP8 options, learning rate
     5e-4 with the cosine schedule, AdamW on everything Muon does not step) with `extensions.optimizer=muon`. Tuned
     first: Muon's step size `extensions.muon_update_rms` (0.4 first, then 0.2 or 0.8 by what 0.4 shows, then between
@@ -1380,7 +1615,9 @@ item here when it is settled.
     at 20:49) and copied into the run's
     `programs/` before the study job reaches it (the job copies its own build only into a run without programs).
     The tree `experiments/scratch/trees/muon_fix` is that one with the sampler fix (section 7; `sampler_fix.diff`
-    beside the tarballs), built the same way by job 11610 on 2026-11-27.
+    beside the tarballs), built the same way by job 11610 on 2026-11-27. Both changes are in commit 2edddd5: the
+    tree's changed code files are byte-identical to that commit's, whose one other code change (the plan cache of
+    `src/gpu/linear.*`) acts only past 256 cuBLASLt plans, which a training with fixed minibatches never reaches.
     A run that at 2.5 h or later has a 30-minute mean return more than 0.6 below job 10770's at the same samples and
     below the best Muon run's is stopped (a `STOP` file in its directory), as in the on-policy study. In job 11470 a
     `STOP` file kills the run at once: that copy of the script signals `srun`, which takes SIGTERM as an abort (exit
@@ -1411,8 +1648,8 @@ item here when it is settled.
       rows times the minibatches of a pass (about 11 late in the run): 0.05 is a log-ratio of 13, 6e22 one of 68, so
       the rollout had given that action a probability of e^-13 down to e^-68. A run draws an action of probability
       e^-30 legitimately about once in 10 runs, but the sampler's draw of exactly 0 took the first action of any
-      nonzero probability in about 8 rows of every epoch (section 7, "Action sampling draws from (0, 1]", fixed in the
-      working tree on 2026-11-27). The second ingredient, rollout and training disagreeing that much on such an
+      nonzero probability in about 8 rows of every epoch (section 7, "Action sampling draws from (0, 1]", fixed in
+      commit 2edddd5 on 2026-11-27). The second ingredient, rollout and training disagreeing that much on such an
       action's log-probability, appeared only with Muon (the AdamW runs had the same draws of 0). The clipped
       gradient of such a minibatch is essentially that one row's.
     - `k_0088_3000`, `extensions.muon_update_rms=0.8` (2026-11-27 03:27 to 06:02, stopped at 2.5 h): behind 0.4 at
@@ -1427,27 +1664,188 @@ item here when it is settled.
       1.17, 3.56, 4.26, 4.69, 5.12, 5.58), behind it from there (6.00 at 1 T against 6.16): the larger step pays in
       the last third, where the cosine schedule has made the steps small. Not one KL outlier in the whole run (max
       0.014); median KL 0.004 to 0.010, as 0.4's. (0089 and 0090 are the on-policy study's.)
-    - Step size so far: 0.4 is the best of 0.2, 0.4 and 0.8. 0.8 was behind 0.4 already at 30 B, before its first
-      KL outlier (epoch 335, 45 B), but the outliers confound the rest of it; 0.6 with the fixed sampler
-      (`k_0098_3000`) tells whether the best step lies above 0.4.
-    - `k_0094_3000`, `extensions.muon_update_rms=0.4` with the sampler fix (from 2026-11-27 12:52, step 11470.3,
-      ends about 19:45): `k_0087_3000`'s command with the programs of the tree `muon_fix`, copied by hand into its
-      `programs/` (`built_from.txt`); its `config_full.yaml` differs from `k_0087_3000`'s only in the names and in
-      `muon_weight_decay: null` (the start-up line says weight decay 0.01). Its difference to `k_0087_3000` is what the sampler bug cost the
-      0.4 run plus run-to-run noise (the two runs draw the same random numbers, but the fix changes about 8 actions
-      in the first epoch already, and the trajectories drift apart from there). (0092 and 0093 are the on-policy
-      study's.) If it ends above 6.24 (`k_0087_3000`'s 6.187 plus the 0.05 spread of the AdamW seeds' final
-      returns), the fix counts as a noticeable gain and an AdamW run with the fix joins the queue (approved, section
-      9.2), so that the final comparison has both optimizers on the fixed sampler; then 0.8 with the fix is worth a
-      run as well.
-    - Queued (2026-11-27 13:10; programs copied by hand from the tree `muon_fix`, as for every run from
-      `k_0094_3000` on): `k_0097_3000`, 0.4 with `extensions.muon_weight_decay=0.1` (Moonshot's value; with job
-      10770's learning rates and step count the sum of learning rate times decay is 8.5 against 0.85 at 0.01, so a
-      weight without gradient shrinks to 2e-4 of its size over the run instead of to 0.43), then `k_0098_3000`, 0.6,
-      then `k_0099_3000`, 0.4 with `extensions.muon_momentum=0.9` (queued so that the node has work into Saturday
-      afternoon; a line that has not started can still be moved or changed). After them: the AdamW run if the fix
-      counts, combinations of what helped, and at the end seeds 1000 and 2000 of the best configuration (job
-      10770's seeds are runs 7498 and 7630). (0095 and 0096 are the on-policy study's.)
+    - Step size (final return): 0.2 6.044, 0.4 6.187 and with the fixed sampler 6.212, 0.6 6.224, 0.8 6.203 (both
+      with the fixed sampler). The optimum is flat from 0.4 to 0.8: a larger step is behind in the middle of the run
+      and catches up in its last fifth, a smaller one (0.2) is ahead from 100 B to 500 B and falls behind in the
+      last third, where the cosine schedule has made the steps small. 0.4 learns fastest on the way at the same end.
+    - `k_0094_3000`, `extensions.muon_update_rms=0.4` with the sampler fix (2026-11-27 12:52 to 19:45, 6 h 53 min,
+      done, step 11470.3): **final return 6.212** against `k_0087_3000`'s 6.187 (6.165 at 1 T against 6.162). By
+      mark 1.03 at 30 B, 3.46 at 100 B, 4.24 at 200 B, 4.62 at 300 B, 5.05 at 500 B, 5.55 at 700 B: a little behind
+      `k_0087_3000` at every mark before the end. Not one KL outlier (max 0.022, job 10770's 0.030; median KL 0.003
+      to 0.011 as in `k_0087_3000`): the fix removed them, but they had cost the 0.4 run no return that shows. The
+      +0.025 is inside the 0.05 spread of the AdamW seeds' final returns, and the two runs together give a first
+      measure of Muon's own run-to-run spread at 0.4. So the criterion for the AdamW run with the fix (above 6.24,
+      `k_0087_3000`'s 6.187 plus that 0.05) is not met: that run is not queued, the AdamW runs with the old sampler
+      stay the baseline, and 0.8 with the fix waits for 0.6's result. The run is `k_0087_3000`'s command with the
+      programs of the tree `muon_fix`, copied by hand into its `programs/` (`built_from.txt`); its
+      `config_full.yaml` differs from `k_0087_3000`'s only in the names and in `muon_weight_decay: null` (the
+      start-up line says weight decay 0.01); the two runs draw the same random numbers, but the fix changes about 8
+      actions in the first epoch already, and the trajectories drift apart from there. (0092 and 0093 are the
+      on-policy study's.) Evaluations (user, 2026-11-27, section 9.2): the full suite, submitted 2026-11-27 19:53
+      from the tree `muon_fix`'s `eval/` as earlier runs' were from their trees: jobs 11723 (nuPlan reactive), 11724
+      (nuPlan non-reactive), 11725 (self-play), 11726 (longest6 v2), 11727 (longest6 v1, so that every column of job
+      10770's row in section 1.2 has its counterpart); AlpaSim has no number of job 10770 to compare with. Logs in
+      the tree's `eval/experiments/logs/`, results in the run's `eval/`, each job reports to wandb at its end. With
+      three other 8-GPU jobs of this account in `dev` they get one node at a time. Results so far: nuPlan reactive
+      0.9017 (job 10770: 0.9063; nuPlan is deterministic, the reference's ten runs span 0.013), non-reactive 0.8649
+      (job 10770: 0.8804, the recipe's other seeds 0.8747 and 0.8739; the reference's ten runs 0.8526 to 0.8864),
+      **self-play 564,025 km per infraction** (32 infractions in 18.05 M km, so about +-18 %; job 10770: 128,529,
+      136 in 17.48 M km; the recipe's best seed 307,443; run 0085's seeds 561,000 to 949,000), collision rate
+      1.3e-5 (5.6e-5), at fault 6e-6 (3e-5), progress ratio 0.752 (0.728), lane-centre rate 0.815 (0.824), comfort
+      score 0.523 (0.615); 38 min. longest6 v2 DS 68.75 +- 0.29 (job 10770: 76.41 +- 3.54; the recipe's other
+      seeds 64.97 and 65.58; route completion 88.6 % against 96.2 %, 86.7 % and 81.9 %; agent blocked 0.152 per
+      km against 0.035, 0.131 and 0.199): inside the recipe's seed range, where job 10770 is the high end.
+      longest6 v1 DS 88.63 +- 1.38 (job 10770: 90.84 +- 1.22, the other seeds 89.77 and 90.09). All five ended by
+      2026-11-28 05:11 and reported themselves to wandb; the run's rows are in sections 1.1 and 1.2. In short: far
+      better in self-play (4.4 times job 10770's km per infraction, 1.8 times the recipe's best seed), the same in
+      nuPlan and CARLA within what one evaluation and the seeds resolve (non-reactive nuPlan at the low edge). Job 11719
+      (`experiments/scratch/muon_study/build_eval_programs.sbatch`, CPU only on `rtx-01`) built the evaluation
+      programs in that tree beforehand, under the lock the evaluation jobs take (2026-11-27 18:14, 39 s; `spc_train`
+      and `spc_wandb` were left as they were).
+    - `k_0097_3000`, 0.4 with `extensions.muon_weight_decay=0.1` (Moonshot's value; with job 10770's learning rates
+      and step count the sum of learning rate times decay is 8.5 against 0.85 at 0.01, so a weight without gradient
+      shrinks to 2e-4 of its size over the run instead of to 0.43; 2026-11-27 19:45 to 2026-11-28 02:35, 6 h 50 min,
+      done, step 11470.4, sampler fix): **final return 6.205** against `k_0094_3000`'s 6.212, the same within the
+      noise, but behind it for nine tenths of the run: by mark 0.92 at 30 B, 3.45 at 100 B, 3.93 at 200 B, 4.23 at
+      300 B, 4.76 at 500 B, 5.41 at 700 B, 6.11 at 1 T (0.01: 1.03, 3.46, 4.24, 4.62, 5.05, 5.55, 6.17); by 50 B
+      window from 700 B 5.69, 5.82, 5.96, 6.09, 6.19, 6.21 against 5.85, 5.93, 6.06, 6.16, 6.22, 6.23, so it caught
+      up only in the last 100 B, where the learning rate and with it the decay have nearly vanished. Entropy over
+      the last 100 epochs 1.346 against 1.320. No KL outlier (max 0.016). So the stronger decay slows the learning
+      and buys nothing at the end: Muon's weight decay stays at 0.01 (null).
+    - `k_0098_3000`, 0.6 with the sampler fix (2026-11-28 02:35 to 09:33, 6 h 58 min, done, step 11470.5): **final
+      return 6.224** against 0.4's 6.212 (`k_0094_3000`), level within the noise. By mark 0.54 at 30 B, 3.43 at
+      100 B, 4.11 at 200 B, 4.48 at 300 B, 4.99 at 500 B, 5.46 at 700 B, 6.17 at 1 T (0.4: 1.03, 3.46, 4.24, 4.62,
+      5.05, 5.55, 6.17); by 50 B window from 700 B 5.76, 5.93, 6.05, 6.17, 6.23, 6.25 against 0.4's 5.85, 5.93,
+      6.06, 6.16, 6.22, 6.23: behind in the middle, level from 750 B, a little ahead in the last 100 B. No KL outlier
+      (max 0.018); entropy over the last 100 epochs 1.321 (1.320). SPS 40.09 M, MFU 42.4 %.
+    - `k_0099_3000`, 0.4 with `extensions.muon_momentum=0.9` (2026-11-28 09:33 to 16:23, 6 h 49 min, done, step
+      11470.6, sampler fix): **final return 6.074** against 0.95's 6.212 (`k_0094_3000`). Behind from 30 B on: by
+      mark 0.65 at 30 B, 3.35 at 100 B, 4.08 at 200 B, 4.41 at 300 B, 5.02 at 500 B, 5.42 at 700 B, 6.02 at 1 T
+      (0.95: 1.03, 3.46, 4.24, 4.62, 5.05, 5.55, 6.17); by 50 B window from 700 B 5.68, 5.81, 5.91, 6.01, 6.08,
+      6.09 against 5.85, 5.93, 6.06, 6.16, 6.22, 6.23. Unlike the larger decay and the larger step it does not
+      catch up at the end: 0.14 behind, nearly three times the AdamW seeds' spread. Entropy over the last 100
+      epochs 1.319 (1.320). One KL outlier epoch (0.055 at epoch 2900, 389 B; otherwise at most 0.042), where the
+      0.95 runs with the fix have none. So the momentum stays at 0.95; the other side, 0.98, is untested. SPS
+      41.00 M, MFU 42.4 %.
+    - `k_0104_3000`, 0.8 with the sampler fix (2026-11-28 16:23 to 23:25, 7 h 02 min, done, step 11470.7): **final
+      return 6.203**, level with 0.4's 6.212 and 0.6's 6.224. By mark 0.41 at 30 B, 3.36 at 100 B, 3.91 at 200 B,
+      4.28 at 300 B, 4.83 at 500 B, 5.35 at 700 B, 6.14 at 1 T (0.4: 1.03, 3.46, 4.24, 4.62, 5.05, 5.55, 6.17); by
+      50 B window from 700 B 5.65, 5.82, 6.00, 6.12, 6.21, 6.22 against 0.4's 5.85, 5.93, 6.06, 6.16, 6.22, 6.23
+      and 0.6's 5.76, 5.93, 6.05, 6.17, 6.23, 6.25: the furthest behind in the middle, level only in the last
+      100 B. So the end gain does not go on above 0.6, and twice Muon's step relative to AdamW's buys nothing. No
+      KL outlier (max 0.021, where the old sampler had given the first 0.8 run 82). Median clip fraction 0.140,
+      0.119 and 0.108 in the first tenth, the next two tenths and the two after (0.4: 0.122, 0.107, 0.096), the same
+      as 0.4's from the middle on (0.026 against 0.028 in the last twentieth); entropy over the last 100 epochs
+      1.316. SPS 39.73 M, MFU 42.6 %, update 2.07 s (0.4: 2.00 s).
+    - `k_0094_1000`, seed 1000 of the default 0.4 (2026-11-28 23:25 to 2026-11-29 06:15, 6 h 50 min, done, step
+      11470.8): **final return 6.212**, the same as seed 3000's 6.212; the AdamW seed 1000 (job 7498) ended at
+      5.636, so +0.576 (seed 3000: +0.526 over job 10770's 5.686). The two Muon seeds part early (0.29 against 1.03
+      at 30 B, 3.15 against 3.46 at 100 B, 3.97 against 4.24 at 200 B) and are level from 300 B on (4.58, 5.08,
+      5.55, 6.17 at 300 B, 500 B, 700 B and 1 T against 4.62, 5.05, 5.55, 6.17); by 50 B window from 700 B 5.85,
+      5.95, 6.07, 6.16, 6.22, 6.24 against seed 3000's 5.85, 5.93, 6.06, 6.16, 6.22, 6.23 and AdamW seed 1000's
+      5.42, 5.51, 5.61, 5.67, 5.71, 5.69. One KL outlier epoch (0.073 at epoch 1736, 233 B, policy loss 0.010), in
+      the range of the AdamW seeds' maxima (0.030, 0.058, 0.047). Entropy over the last 100 epochs 1.321 (AdamW
+      seed 1000: 1.297). SPS 40.90 M, MFU 42.2 %.
+    - `k_0094_2000`, seed 2000 of the default 0.4 (2026-11-29 06:15 to 13:04, 6 h 49 min, done, step 11470.9):
+      **final return 6.228**; the AdamW seed 2000 (job 7630) ended at 5.633, so +0.595. By mark 0.64 at 30 B, 3.49
+      at 100 B, 4.10 at 200 B, 4.57 at 300 B, 5.11 at 500 B, 5.59 at 700 B, 6.19 at 1 T; by 50 B window from 700 B
+      5.89, 5.98, 6.09, 6.19, 6.24, 6.25 against AdamW seed 2000's 5.39, 5.52, 5.59, 5.66, 5.72, 5.68. No KL
+      outlier (max 0.015). Entropy over the last 100 epochs 1.317 (AdamW seed 2000: 1.304). SPS 41.03 M, MFU 42.5 %.
+    - **Answer on three seeds** (section 1.3): Muon 6.212, 6.212, 6.228 (mean 6.217, standard deviation 0.009)
+      against AdamW 5.686, 5.636, 5.633 (mean 5.652, 0.030): +0.566, +10.0 %, per seed +0.526, +0.576, +0.595.
+      The Muon seeds' 50 B means reach AdamW's mean final return at 680 to 696 B (68 to 70 % of the samples).
+    - `k_0107_3000`, the AdamW part's learning rate halved with Muon's step and every decay as at 0.4
+      (`train.learning_rate=0.00025 extensions.muon_update_rms=0.8 train.adam_weight_decay=0.02`, checked in its
+      `config_full.yaml`; 2026-11-29 13:04 to 19:58, 6 h 54 min, done, step 11470.10): **final return 6.147**
+      against the default's three seeds 6.212 to 6.228, so 0.07 behind, four times their range. Level with them up
+      to 800 B: by 100 B window from 500 B 5.35 and 5.62 against 5.32 to 5.38 and 5.60 to 5.64, by 50 B window
+      from 700 B 5.83, 5.94 against 5.85 to 5.89, 5.93 to 5.98; behind from there: 6.04, 6.12, 6.18, 6.18 against
+      6.06 to 6.09, 6.16 to 6.19, 6.22 to 6.24, 6.23 to 6.25. The pattern of Muon's smaller step 0.2: the loss
+      comes in the last fifth, where the schedule has made the steps small. Entropy (1.320), value loss (0.144
+      against 0.146 to 0.147) and explained variance (0.989) over the last 100 epochs as the defaults'; no KL
+      outlier (max 0.016). So the colleague's "higher learning rate for Muon than for Adam" does not pay here
+      either way: raising Muon's step (`k_0104_3000`, 0.8) ended level, lowering AdamW's costs 0.07; what the
+      AdamW part (the input and output layers, biases, norms) needs is its own step at the end, which
+      `k_0108_3000` (doubled) tests. SPS 40.50 M, MFU 42.4 %.
+    - `k_0108_3000`, the AdamW part's learning rate doubled with Muon's step and every decay as at 0.4
+      (`train.learning_rate=0.001 extensions.muon_update_rms=0.2 train.adam_weight_decay=0.005`, checked in its
+      `config_full.yaml`; 2026-11-29 19:58 to 2026-11-30 02:45, 6 h 46 min, done, step 11470.11): **final return
+      6.230**, level with the default's three seeds (6.212 to 6.228, mean 6.217). Behind them on the way: 4.34 at
+      300 B against 4.57 to 4.62, by 50 B window from 700 B 5.81, 5.90, 6.02 against 5.85 to 5.89, 5.93 to 5.98,
+      6.06 to 6.09; level in the last 150 B (6.13, 6.21, 6.24 against 6.16 to 6.19, 6.22 to 6.24, 6.23 to 6.25).
+      The pattern of Muon's larger steps (0.6, 0.8). Entropy over the last 100 epochs 1.312 (1.317 to 1.321), value
+      loss and explained variance as the defaults'; no KL outlier (max 0.017). So the AdamW part's learning rate has
+      the flat optimum that Muon's step has: half costs 0.07 at the end, twice ends level and learns more slowly on
+      the way; 5e-4 stays. SPS 41.31 M, MFU 42.5 %.
+    - `k_0109_3000`, 0.4 with `extensions.muon_momentum=0.98` (checked in its `config_full.yaml`; 2026-11-30 02:45
+      to 09:30, 6 h 45 min, done, step 11470.12): **final return 6.267**, the first setting above the default's
+      three seeds (6.212 to 6.228, mean 6.217): +0.050 over their mean, +0.039 over the best. Ahead of them at every
+      mark: 1.53 at 30 B (0.29 to 1.03), 3.79 at 100 B (3.15 to 3.49), 4.38 at 200 B (3.97 to 4.24), 4.76 at
+      300 B (4.57 to 4.62), 5.24 at 500 B (5.05 to 5.11), 5.74 at 700 B (5.55 to 5.59), 6.22 at 1 T (6.17 to
+      6.19); by 100 B window from 500 B 5.53, 5.79 against 5.32 to 5.38, 5.60 to 5.64, by 50 B window from 700 B
+      5.93, 6.03, 6.12, 6.21, 6.27, 6.29 against 5.85 to 5.89, 5.93 to 5.98, 6.06 to 6.09, 6.16 to 6.19, 6.22 to
+      6.24, 6.23 to 6.25. With momentum 0.9's 6.074 a steady trend: 0.9 6.074, 0.95 6.217, 0.98 6.267. Entropy over
+      the last 100 epochs 1.304, the lowest of the Muon runs (the defaults 1.317 to 1.321); value loss and explained
+      variance as the defaults'; no KL outlier (max 0.023). SPS 41.41 M, MFU 42.6 %, update 1.95 s. One seed: seed
+      1000 is queued, and 0.99 after it.
+    - `k_0110_3000`, 0.4 with `extensions.muon_weight_decay=0` (the AdamW part keeps 0.01; 2026-11-30 09:30 to
+      16:25, 6 h 55 min, done, step 11470.13): **final return 6.150**, 0.067 below the default's three seeds (6.212
+      to 6.228), four times their range. Level with them to 500 B (0.89 at 30 B, 3.51 at 100 B, 4.20 at 200 B,
+      4.66 at 300 B, 5.09 at 500 B; they 0.29 to 1.03, 3.15 to 3.49, 3.97 to 4.24, 4.57 to 4.62, 5.05 to 5.11),
+      behind from 700 B on: 5.50 at 700 B, 6.13 at 1 T (5.55 to 5.59, 6.17 to 6.19); by 50 B window from 700 B
+      5.81, 5.91, 6.03, 6.13, 6.18, 6.17 against 5.85 to 5.89, 5.93 to 5.98, 6.06 to 6.09, 6.16 to 6.19, 6.22 to
+      6.24, 6.23 to 6.25. Entropy (1.319), value loss (0.147) and explained variance (0.989) over the last 100
+      epochs as the defaults'; no KL outlier (max 0.023). The loss at the end is that of the smaller steps (Muon's
+      0.2, the AdamW part's half): Muon's update has a fixed size, so weights that no decay holds back take
+      relatively smaller steps as they grow. Weight decay (final return): 0 6.150, 0.01 6.217 (three seeds), 0.1
+      6.205 (slower on the way); 0.01 (null) stays. SPS 40.42 M, MFU 42.3 %.
+    - `k_0109_1000`, seed 1000 of momentum 0.98 (2026-11-30 16:25 to 23:13, 6 h 48 min, done, step 11470.14):
+      **final return 6.259**, next to seed 3000's 6.267, so 0.98 holds: mean 6.263 against the default's 6.217
+      (three seeds, 6.212 to 6.228), +0.046; per seed +0.047 (against `k_0094_1000`'s 6.212) and +0.055. By mark
+      0.56 at 30 B, 3.55 at 100 B, 4.26 at 200 B, 4.61 at 300 B, 5.16 at 500 B, 5.71 at 700 B, 6.21 at 1 T (the
+      default's seed 1000: 0.29, 3.15, 3.97, 4.58, 5.08, 5.55, 6.17; the three at 300 B 4.57 to 4.62): ahead of
+      all three default seeds from 500 B on; by 100 B window from 500 B 5.50, 5.75 against 5.32 to 5.38, 5.60 to
+      5.64, by 50 B window from 700 B 5.93, 6.00, 6.11, 6.19, 6.25, 6.28 against 5.85 to 5.89, 5.93 to 5.98, 6.06
+      to 6.09, 6.16 to 6.19, 6.22 to 6.24, 6.23 to 6.25. Entropy over the last 100 epochs 1.311 (seed 3000 1.304,
+      the defaults 1.317 to 1.321); value loss (0.145) and explained variance (0.989) as the defaults'; no KL
+      outlier (max 0.019). SPS 41.13 M, MFU 42.4 %, update 1.96 s.
+    - `k_0112_3000`, 0.4 with `extensions.muon_momentum=0.99` (2026-11-30 23:13 to 2026-12-01 06:08, 6 h 55 min,
+      done, step 11470.15; 0111 is another study's): **final return 6.235**, below both 0.98 seeds (6.267, 6.259),
+      at the top of the default's (6.212 to 6.228). The fastest start of all runs (1.64 at 30 B, 3.80 at 100 B),
+      then behind 0.98: 4.25 at 200 B, 4.56 at 300 B, 5.20 at 500 B, 5.64 at 700 B, 6.13 at 1 T (0.98: 4.26 to
+      4.38, 4.61 to 4.76, 5.16 to 5.24, 5.71 to 5.74, 6.21 to 6.22); by 50 B window from 700 B 5.84, 5.90, 6.00,
+      6.08, 6.18, 6.24 against 0.98's 5.93, 6.00 to 6.03, 6.11 to 6.12, 6.19 to 6.21, 6.25 to 6.27, 6.28 to 6.29.
+      Entropy over the last 100 epochs 1.187, far below every other Muon run (1.30 to 1.35), with a higher clip
+      fraction at the end (median 0.040 in the last twentieth, the defaults about 0.027); value loss and explained
+      variance as the defaults'; no KL outlier (max 0.034). SPS 40.48 M, MFU 42.3 %. Momentum (final return): 0.9
+      6.074, 0.95 6.217 (three seeds), 0.98 6.263 (two seeds), 0.99 6.235: the optimum is near 0.98.
+    - **Tuning done** (2026-12-01 06:08): the best setting is step 0.4, momentum 0.98, weight decay 0.01, the AdamW
+      part at the learning rate 5e-4 (`extensions.optimizer=muon extensions.muon_update_rms=0.4
+      extensions.muon_momentum=0.98`), 6.263 on two seeds against 0.95's 6.217 on three and AdamW's 5.652; the
+      code's default since 2026-12-01 (section 11). An AdamW run with the fixed sampler would need the user's go (its
+      criterion of 2026-11-27 was not met) and the tree `muon_fix`: AdamW alone left the code on 2026-12-01. Every
+      run from `k_0094_3000` on took the programs of the tree
+      `muon_fix`, copied by hand, and was checked with `spc_train --print-config` before it was queued. (0095,
+      0096, 0100 to 0103, 0105, 0106, 0111, 0113 and 0115 are other studies'.)
+    - **500 B run and evaluations** (user, 2026-11-30: "after you are done tuning later run a run with the best
+      found configuration and 500B samples, including all evals (with alpasim). I would like to know if we can
+      reduce samples with the better optimizer. Also do all evals on the best run with 1T samples so we can
+      compare."): `k_0114_3000`, the best setting with `train.total_timesteps=500000000000` (the cosine schedule
+      spans the 500 B), seed 3000, momentum 0.98 (the best setting, above), queued 2026-11-30 14:05; ran 2026-12-01
+      06:08 to 09:39 (step 11470.16, 3 h 32 min, done): **final return 6.004** (section 1.3). The 1 T run evaluated
+      is the best setting's seed 3000, `k_0109_3000`, the seed of job 10770 and of
+      `k_0114_3000`: its five evaluations were submitted 2026-12-01 06:10, jobs 12249 (nuPlan reactive), 12250
+      (nuPlan non-reactive), 12251 (longest6 v2), 12252 (self-play) and 12253 (AlpaSim). Both runs get
+      `submit_run_evals.sh`'s five (nuPlan reactive and non-reactive, longest6 v2, self-play, AlpaSim) from the tree
+      `experiments/scratch/trees/carl_gf`, whose `spc_alpasim` gave job 10770's AlpaSim score: its changes against
+      `muon_fix` touch only the CaRL reward mode (the default writes the same bits, `sim/README.md`) and the value
+      head's own inputs of CaRL runs. The 500 B run's were submitted 2026-12-01 09:46: jobs 12261 (nuPlan
+      reactive), 12262 (nuPlan non-reactive), 12263 (longest6 v2), 12264 (self-play) and 12265 (AlpaSim); the study
+      job was ended with its `END` file at 09:46. Open: the ten evaluations, then rows in section 1.2.
+      Expectation was 5.7: in the AdamW runs, ending the schedule at 1 T instead of 2 T was worth +0.28 at 1 T (job
+      10770's 5.686 against the 2 T run's 5.408 over the last 100 epochs before 1 T), and `k_0109_3000` had 5.40
+      over the last 100 epochs before 500 B (momentum 0.95: 5.17 to 5.19). Ending the schedule at 500 B was worth
+      +0.60 to Muon.
 
 - **On-policy study** (user, 2026-11-26; approval in section 9.2; ends Tuesday 2026-12-01 12:00). Question: does
   full on-policy PPO, one optimizer step per rollout, match or beat job 10770's final return (5.686) in the same
@@ -1558,6 +1956,92 @@ item here when it is settled.
     -3.75 m/s^3), so a high entropy also slows the agents (the plateau's speed of about 0.5). Consequence: a critic
     that learns faster (a higher learning rate for its head, which the user approved on the condition that the test
     confirm the lag) has nothing to correct and was not built.
+  - What the trap compares (reward terms per episode, `environment/reward_*`): standing (the diagnostic, minutes 10
+    to 18) -1.36 = lane centre -1.07 (charged every step, also at speed 0), off-road -0.24 (before the stop), lane
+    align -0.03, collision -0.01, goals +0.005; driving at random (`k_0093` at 2 minutes, 16-step episodes) -0.75 =
+    off-road -0.48, collision -0.18, comfort -0.07, velocity +0.001, goals +0.006. Early on the trainer weighs the
+    lane-centre charge of standing against the crash penalty; the positive terms are too small to count. With
+    `env.reward_randomization` on (the training default) the collision, off-road and stop-line coefficients are
+    drawn per agent from `REWARD_BOUNDS` (U(0, 3), U(0, 3), U(0, 1); `sim/drive/drive.h`), and `env.reward_collision`
+    and its siblings apply only with it off; the collision penalty adds -0.1 x speed outside its coefficient. A
+    crashed agent gets no reward after the crash, so with crashes free, crashing would end the lane-centre charge
+    and become the cheaper choice instead. CaRL (arXiv 2504.17838, Sec. 3 and Table 3) reports the same trap for
+    Roach's summed reward at 4x larger minibatches with 4x fewer iterations (DS 34 to 2, "stuck in the local
+    minimum of not driving"), while its own reward (route completion times factors in [0, 1], hard infractions end
+    the episode, terminal penalty at most 1 of 100) rose (21 to 38).
+  - CaRL-style reward as an ablation of the GigaFlow reward (the user's idea and design, 2026-11-27, approved with
+    "start working and afterwards running experiments"): a baseline with job 10770's recipe on it, then on-policy
+    training on it. Built 2026-11-27 (`sim/README.md` "CaRL reward mode", `src/policy/README.md`
+    "Value-head-only inputs"): `env.reward_mode=carl`; the goal reward stays 1 at goal collection, times the factors
+    of the ride there; no dense progress term, since that would need a route to each goal (A*), as CaRL has; no TTC.
+    The user's decisions: the four state penalties (lane centre, wrong way, overspeed, reversing) count by the share
+    of the ride's distance in violation, weighted by severity, the comfort parts once per goal; strengths up to 0.5
+    each (the overspeed one may have to rise if the policy ignores it); terminal penalty 0; no reward change during
+    a training unless absolutely necessary; GigaFlow's velocity term (`env.carl_velocity_reward`) only if the agents
+    do not start moving early. The time limit, the early reset and the resample stay truncations that the trainer
+    bootstraps with the value of the pre-reset state (`train.use_value_bootstrapping`), so the critic needs no time
+    left (CaRL's CARLA timeout is a termination, hence its remaining-time input); the ride's state reaches the
+    critic head only, in nine observation columns written with the pre-reset observation. It replaced the
+    zero-crash-penalty test. Measured locally (RTX 5090): with the new weight at zero the outputs are the
+    network's without the inputs bit for bit; the fast simulator paths equal the reference functions in this mode.
+  - CaRL runs: tree `experiments/scratch/trees/carl` (commit d69a53f with the working tree of 2026-11-27 18:44,
+    `TREE_COMMIT.txt`, `carl_tree.diff`), queue `experiments/scratch/carl_study/queue.txt`, script
+    `carl_study.sbatch` (the on-policy study's with a queue of its own, so that jobs built from the GigaFlow tree never
+    take a CaRL line). Job 11721 starts when one of the jobs 11698 and 11699 ends, job 11722 when both have; a
+    watcher on the dev PC (`end_old_jobs.sh` in the session's scratchpad) writes `END_<job>` for job 11699 or 11698
+    once `k_0095` and `k_0096` are done (the one not running `k_0100`) and for the other once `k_0100` is done, so the
+    study stays at two dev jobs. Job 11720 (`low`, `rtx-06`) builds the tree and runs the suite there.
+    `carl_diag_T16_lr1e-4_ent0.02` first: the stand-still diagnostic's setting with the CaRL reward; then
+    `k_0101_3000`, the CaRL baseline (job 10770's command with `env.reward_mode=carl`, wandb group `carl`); then
+    `k_0102_3000`, the CaRL on-policy run (`k_0100`'s setting with the CaRL reward). Job 11720 passed the suite
+    (96 of 96). Job 11699 ended 2026-11-27 20:47; job 11721 then waited for a dev node until 01:12. For the CaRL
+    baseline's evaluations the tree got `carl_tree_eval_fix.diff` (2026-11-28 02:46, noted in `TREE_COMMIT.txt`;
+    `spc_train` unchanged): the co-sims' CPU network adds the value-head-only inputs in its value head (their actions
+    were right before, the value on their replay pages was not), and tests that a CaRL run is evaluated
+    (`src/eval/README.md`, `src/cosim/README.md`); job 11786 (`low`, `rtx-06`) built that tree and passed the suite
+    (96 of 96). The CaRL baseline's evaluations, submitted 2026-11-28 03:00 from that tree, run one after the other
+    (the study's two dev jobs): 11787 nuPlan reactive once job 11721 has ended successfully, then 11788 nuPlan
+    non-reactive, 11789 longest6 v2 and 11790 self-play, each after the one before (afterany); a watcher on the dev
+    PC (`end_k0101_job.sh`) writes `END_11721` once `k_0101` is done, and cancels the four if it ends otherwise.
+    Job 11722 ended 2026-11-28 09:40 after `k_0103` (`END_11722` written by hand: no approved run was left in its
+    queue), job 11721 at 09:44 after `k_0101`; 11787 ran 09:44 to 09:57 (`rtx-02`), all 1,118 scenarios: nuPlan reactive
+    CLS 0.8830 (job 10770: 0.9063), lower in at-fault collisions (NAC 0.972 against 0.987), driving direction (DDC
+    0.980 against 0.988), speed limit (SLC 0.977 against 0.998), TTC (0.926 against 0.947) and progress made (EIMP
+    0.971 against 0.981), a little higher in route progress (EPAR 0.867 against 0.856): the infractions of the
+    training, which the soft penalties at strengths up to 0.5 let through. 11788 (nuPlan non-reactive, 0.8492), 11789
+    (longest6 v2, 58.13 +- 4.60) and 11790 (self-play, 806 infractions) followed; all four ended with exit code 0 by
+    11:10 and reported to wandb (section 1.2, section 1.3). A further CaRL on-policy run (horizon T 8, entropy 0.01)
+    was refused by the permission check on 2026-11-28 03:55; the step-count test below the table replaced it and was
+    not run: the user chose Muon runs instead (2026-11-28, section 9.2). `k_0105_3000` and `k_0106_3000` (rows in
+    the table) were queued 2026-11-28 15:29 in `queue.txt` and started at once: job 11824 (`rtx-04`) runs `k_0105`,
+    job 11823 (`rtx-03`) `k_0106`. `k_0105`'s evaluations wait in two chains, so that the study never holds more
+    than two dev jobs: 11825 nuPlan reactive (afterok 11824), then 11826 longest6 v2; 11827 nuPlan non-reactive
+    (afterok 11824 and afterany 11823), then 11828 self-play. A watcher on the dev PC (`watch_k0105_k0106.sh` in the
+    session's scratchpad) writes `k_0106`'s STOP at 22:16:58 (6 h 47 min after its claim) unless it has ended, then
+    `END_11823` once `k_0106` has ended, and `END_11824` once `k_0105` has ended (cancelling 11825 to 11828 first if
+    `k_0105` did not end with DONE). Both ended with DONE: `k_0106` at 22:16 after its 1.45 T samples (before the STOP
+    time), `k_0105` at 23:57; job 11824 ended at 23:58 (COMPLETED), 11825 started on `rtx-04` right after, 11827 waited
+    for a free node. The four then ran one after the other on `rtx-04` from 23:57 to 01:25 (nuPlan reactive 14 min,
+    longest6 v2 21 min, nuPlan non-reactive 12 min, self-play 41 min), all with exit code 0, each reporting itself to
+    wandb (`final_eval/*` of the run `k_0105_3000`); results in sections 1.2 and 1.3.
+    `k_0111_3000` (2026-11-29, section 9.2; row in the table): tree `experiments/scratch/trees/carl_gf` (commit d69a53f
+    with the working tree of 2026-11-29 13:27, `TREE_COMMIT.txt`, `carl_gf_tree.diff`: the CaRL tree plus
+    `env.carl_gigaflow_penalties` and AlpaSim in `submit_run_evals.sh`), queued 13:31 in `queue.txt`. Job 11977
+    (`low`, `rtx-06`) built the tree and passed the suite there (96 of 96, the Python tests skipped, no warnings; 11.5
+    minutes); job 11978 trained `k_0111` from 13:31 to 21:10 (`rtx-05`, ended with DONE; the watcher wrote
+    `END_11978` at 21:11, the job ended COMPLETED at 21:12). Its five
+    evaluations wait in two chains behind it (afterok 11978): 11981 nuPlan reactive, then 11982 longest6 v2, then 11983
+    AlpaSim; 11984 nuPlan non-reactive, then 11985 self-play. All five ran from 21:12 and ended with exit code 0, each
+    reporting itself to wandb (`final_eval/*` of the run `k_0111_3000`): 11981 (13 min), 11982 (21 min) and 11983 (39
+    min) on `rtx-04` until 22:25, 11984 (12 min) and 11985 (39 min) on `rtx-05` until 22:03; results in sections 1.2
+    and 1.3. The AlpaSim evaluations for comparison run in the
+    other slot meanwhile: 11979 `k_0105_3000`, then 11980 job 10770's run
+    (`cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000`); both ran on `rtx-04` from 13:30 to 14:46 (38 and 37
+    minutes), ended with exit code 0 and reported to wandb: 0.7498 and 0.7427 (section 1.2). Watchers on the dev PC (session scratchpad,
+    `carl_study/`): `watch_k0111.sh` writes `END_11978` once `k_0111` has ended (cancelling 11981 to 11985 first if
+    it did not end with DONE); `wait_minute60.sh` shows the session `k_0111` at 62 minutes for the stop rule (below
+    0.1 goals per episode at 60 minutes: stop; the velocity term only once it is clear that the training is stuck in
+    a local minimum, user 2026-11-29).
   - Runs (full length: `train.total_timesteps=1000000000000`, about 6.7 h at 44 M SPS; checkpoints every 6,000
     epochs):
 
@@ -1567,10 +2051,233 @@ item here when it is settled.
     | `k_0090_3000` | 11611 | as `k_0089` with `train.ent_coef=0.03`, `train.total_timesteps=1080000000000` (6.7 h at 45 M SPS) | stopped at 2.45 h (07:12): at 1 h -0.41, at 2 h -0.33, last 30 minutes -0.33 (job 10770: 2.69, 3.85, 3.86), entropy 1.64, off-road 0.29, episodes about 72 steps, no goals; 48 M SPS |
     | `k_0092_3000` | 11622 | as `k_0090` with the entropy coefficient falling linearly from 0.04 to 0.01 over the run (`train.ent_coef_anneal=true train.ent_coef_anneal_start_frac=0 train.ent_coef_final=0.01`) | running since 07:08; at 1 h -0.33 (coefficient 0.035); from 80 minutes on it drove fast and crashed (speed 1.4, episodes of 15 steps, -0.46 at 100 minutes), as `k_0090` did for a while at 60 to 75 minutes; at 2.5 h -0.30 (job 10770: 4.25), recovered, episodes 63 steps, goals 0.011; at 4 h -0.24 (4.90; coefficient 0.021, entropy 1.54), episodes 140 steps, goals 0.03, off-road 0.23; **done 13:31 after 6.34 h (1.08 T samples, 47 M SPS): final return -0.220** (last 100 epochs and last 5.4 min; job 10770: 5.686), goals 0.05, episodes 170 steps, entropy 1.27 with the coefficient at 0.01 at the end and no stand-still once the agents drove |
     | `k_0093_3000` | 11624 | 128 workers, T 32 (4,194,304 rows per GPU, about 3 M trained), filter off, lr 3e-4, `train.ent_coef=0.03`, 1.05 T samples, checkpoints every 800 epochs | running since 07:48; **took off at about 2 h**: return (15-minute means) -0.36 at 1 h, -0.28 at 2 h, -0.20 at 2.5 h, -0.02 at 3.25 h (job 10770: 2.60, 3.79, 4.08, 4.41); over that time goals 0.01 to 0.54, episodes 110 to 393 steps, off-road 0.27 to 0.16, speed 0.47 to 1.87, entropy 1.92 to 1.81; 0.34 at 4.8 h (5.23) with goals 1.12; **done 14:08 after 6.30 h (1.05 T samples, 46 M SPS): final return 0.439** (last 100 epochs and last 5.4 min; job 10770: 5.686), goals 1.25, entropy 1.78; the best on-policy run so far |
-    | `k_0095_3000` | 11698 | as `k_0093` at lr 6e-4, 1.12 T samples (about 6.6 h at 47.5 M SPS) | running since 13:31 (`rtx-02`, the first run with `losses/value_mean`); no stand-still at 35 minutes: -0.38 over the last 100 epochs, entropy 1.90, episodes 100 to 130 steps, level with `k_0093` at that time |
-    | `k_0096_3000` | 11699 | as `k_0093` with the threshold filter (0.01), 1.4 T samples (6.1 to 6.7 h at 58 to 64 M SPS), checkpoints every 1,200 epochs | running since 14:31 (`rtx-03`, after the diagnostic), with `losses/value_mean` |
+    | `k_0095_3000` | 11698 | as `k_0093` at lr 6e-4, 1.12 T samples (about 6.6 h at 47.5 M SPS) | running since 13:31 (`rtx-02`, the first run with `losses/value_mean`); no stand-still at 35 minutes: -0.38 over the last 100 epochs, entropy 1.90, episodes 100 to 130 steps, level with `k_0093` at that time; took off at about 2 h like `k_0093`, at 2.5 h -0.11 (30-minute mean; `k_0093` -0.22), about 30 minutes ahead; **done 20:20 after 6.77 h (1.12 T samples, 46 M SPS): final return 0.859** (last 100 epochs; job 10770: 5.686), goals 1.77, entropy 1.78; at 4, 5 and 6 h 0.47, 0.74, 0.84 (12-minute means; `k_0093` 0.25, 0.40, 0.44) |
+    | `k_0096_3000` | 11699 | as `k_0093` with the threshold filter (0.01), 1.4 T samples (6.1 to 6.7 h at 58 to 64 M SPS), checkpoints every 1,200 epochs | running since 14:31 (`rtx-03`, after the diagnostic), with `losses/value_mean`; at 1.5 h -0.24 (30-minute mean; `k_0093` -0.35), speed 1.11, about 45 minutes ahead of `k_0093`; 62 to 67 M SPS (the filter halves the update, see below the table); ahead per optimizer step too (500-epoch means at epoch 16,000: 0.19, `k_0093` -0.03, `k_0095` 0.30; at 14,000: 0.08, -0.14, 0.08); **done 20:43 after 6.16 h (1.4 T samples, 63 M SPS): final return 2.019** (last 100 epochs), goals 3.29, entropy 1.69, episodes 1,084 steps, speed 3.96; at 3, 4, 5 and 6 h 0.81, 1.48, 1.92, 2.02 |
+    | `k_0100_3000` | 11698 | as `k_0096` at lr 6e-4: the two changes that beat `k_0093`, combined | ran from 20:20 (`rtx-02`); at 1, 2, 3, 4 and 5 h -0.23, 0.34, 1.32, 2.26, 2.78 (`k_0096` -0.30, 0.10, 0.81, 1.48, 1.92), 2.84 at 5.5 h; **done 2026-11-28 02:29 after 6.10 h (1.4 T samples, 63.8 M SPS): final return 2.839** (last 100 epochs; job 10770: 5.686), goals 4.20, entropy 1.67, episodes 1,191 steps, speed 4.54; flat over its last 40 minutes; the best on-policy run with the GigaFlow reward |
+    | `carl_diag_T16_lr1e-4_ent0.02` | 11721 | the stand-still diagnostic's setting (T 16, lr 1e-4, ent 0.02, filter off, 3,000 epochs) with `env.reward_mode=carl` | done 2026-11-28 01:35 (20 minutes, 50 B samples, `rtx-05`): no stand-still, and no learning either: entropy 2.43 to 2.37, speed 1.4 to 1.1, episodes 16 to 18 steps (the early reset ends an episode once 40 % of its agents have crashed or left the road), goals 0.006 per episode throughout, value 0.002; with the GigaFlow reward this setting stood still within 2 minutes |
+    | `k_0101_3000` | 11721 | job 10770's command with `env.reward_mode=carl`: the CaRL baseline, wandb group `carl` | ran 2026-11-28 01:35 to 09:42 (`rtx-05`); at 14 minutes the agents drive (speed 2.2 and rising), off-road 0.38 to 0.13, collisions 0.06 to 0.27 (free at terminal penalty 0; off-road plus collisions is the 0.4 of the early reset, so episodes last 34 steps), goals 0.018 and rising (job 10770 at 15 minutes: 0.17, episodes 655 steps), entropy 0.92 at 7 minutes and 1.42 at 14; the agents move, so no velocity term; took off at 25 minutes: at 70 minutes goals 3.5 (job 10770 at 60 minutes: 3.41), speed 4.08 (4.08), episodes 894 steps (1,153), off-road 0.10 (0.05), collisions 0.20 to 0.25 (0.09 to 0.14), and the overspeed share rising (0.06 at 20 minutes, 0.12 at 30, 0.19 at 73: the case the user named for a larger overspeed strength), wrong way 0.01 to 0.07, factor of a paid goal 0.87; 30 M SPS against job 10770's 38 M at that time: the threshold filter keeps 52 to 62 % of the rows (job 10770: 38 to 48 %), so the update takes 3.0 to 3.5 s (2.2 to 2.6 s), and the rollout is about 8 % slower (1.37 s against 1.27 s): 1 T samples take about 9 h; at 130 minutes goals 5.8 (job 10770: 4.7), speed 4.9 (4.7), collisions 0.15 to 0.20 (0.12), off-road 0.07 (0.03), wrong-way share 0.115 (0.014 at 30 minutes), overspeed share 0.20: more goals than the GigaFlow reward, bought with infractions that the soft penalties at strengths up to 0.5 charge little (factor of a paid goal 0.86); **done 09:42 after 8.06 h (1 T samples, 34.5 M SPS on average): return 6.960 (last 100 epochs, CaRL units), goals 8.06 per episode** (job 10770 at its end: 6.80), speed 6.19 (5.85), episodes 1,196 steps (1,200), off-road 0.029 (0.015), collisions 0.134 (0.074), entropy 1.32, wrong-way share 0.14, overspeed share 0.23, reverse 0.02, factor of a paid goal 0.86; at job 10770's wall time (6 h 44 min) return 6.88 and goals 7.88: 16 % more goals than with the GigaFlow reward, at about twice its off-road and collision rates; its evaluations (11787 to 11790) start after job 11721 |
+    | `k_0102_3000` | 11722 | `k_0100` with `env.reward_mode=carl`: the CaRL on-policy run, 1.55 T samples (6.8 h at `k_0100`'s 63.5 M SPS), wandb group `carl` | ran 02:33 to 02:49 (`rtx-02`), stopped: at 85 to 88 M SPS 1.55 T would have taken about 5 h, since the threshold filter kept 2 to 6 % of the rows (`losses/kept_fraction`; `k_0100` 44 to 61 %): the CaRL reward's advantages are near zero away from goals; at 13 minutes no stand-still and no learning yet: speed 1.0, episodes 16 to 24 steps, off-road 0.30 (`k_0101` 0.13), goals 0.006, entropy 1.6 to 2.1 |
+    | `k_0103_3000` | 11722 | `k_0102` with 2.0 T samples (6.4 h at 87 M SPS); a watcher on the dev PC (`stop_k0103.sh`) writes its STOP file at the baseline's 6 h 47 min (2026-11-28 09:36) if it has not ended | ran 2026-11-28 02:49 to 09:38 (`rtx-02`); the same `spc_train` as `k_0101` and `k_0102`; no stand-still, and at 15 minutes it had learned to stay on the road (off-road 0.29 to 0.10, `k_0100` 0.24 at 60 minutes) but drove backwards (reverse share 0.95 at 15 minutes, 0.80 at 60: the CaRL reward charges reversing only through the factor of a goal, and goals are rare) and collided (0.25 to 0.30); entropy stuck at 2.1 (ln 12 = 2.48; `k_0101` 1.39, `k_0100` 1.65): at 0.03 the entropy term outweighs the sparse reward's gradient; at 60 minutes goals 0.034 and rising (`k_0100` 0.031, then took off at 70 minutes; `k_0101` 2.98), value 0.10; SPS 87 M at first, 66.5 M on average by 60 minutes (the filter keeps more rows once the agents stay on the road): 2.0 T would take about 8.4 h, so the STOP at 09:36 applied; took off at 70 to 90 minutes like `k_0100` (goals over minutes 60 to 90: 0.37, `k_0100` 0.23; at 120 minutes 1.97, `k_0100` 1.06) and stopped reversing as it did (reverse share 0.38 over minutes 60 to 90, 0.11 over 90 to 120, 0.03 at the end), entropy 1.97 then, 1.83 at the end; **stopped at the baseline's 6 h 47 min (09:38, 1.43 T samples, 58.9 M SPS on average): return 3.61 over the last 5.4 minutes (3.41 over the last 100 epochs, which span 1 minute; CaRL units; `k_0101` at the same wall time 6.88), goals 4.78 per episode** (`k_0101` 7.88; `k_0100` 4.21 at its end), off-road 0.066 (0.031; 0.049), collisions 0.20 (0.13; 0.12), speed 4.39, episodes 1,069 steps, wrong-way share 0.17, overspeed share 0.19, reverse 0.03, factor of a paid goal 0.75 (`k_0101` 0.86); per optimizer step ahead of `k_0101`, per sample and per second behind (below the table) |
+    | `k_0105_3000` | 11824 | `k_0101` with `extensions.optimizer=muon` (the Muon study's best: step 0.4, momentum 0.95, weight decay 0.01) and the overspeed and wrong-way strengths at 0.9 (U(0, 0.9), 0.9 in the evaluations): the CaRL baseline with Muon, 1 T samples | ran 2026-11-28 15:29 to 23:57 (`rtx-04`, 8.4 h, 33 M SPS on average: the threshold filter kept 37 to 45 % of the rows); took off at 10 minutes and 7.8 k optimizer steps (goals 0.1; `k_0101` 24 minutes, 16.1 k); **done: goals 8.25 per episode** (15-minute means; `k_0101` 8.09, job 10770 6.80), return 7.06 (CaRL units at strengths up to 0.9, not comparable with `k_0101`'s), speed 6.27 (6.19), off-road 0.024 (0.028), collisions 0.126 (0.131), wrong-way share 0.116 (0.140), overspeed share 0.196 (0.231), lane centre 0.231 (0.205), factor of a paid goal 0.855 (0.865), entropy 1.34; at job 10770's wall time goals 7.33 (`k_0101` 7.85); evaluations (sections 1.2 and 1.3): nuPlan reactive 0.9049 (`k_0101` 0.8830), non-reactive 0.8587 (0.8492), longest6 v2 59.96 +- 2.23 (58.13), self-play 682 infractions, 26,072 km per infraction (806, 22,386) |
+    | `k_0106_3000` | 11823 | `k_0103` with the same changes and 1.45 T samples | ran 2026-11-28 15:29 to 22:16 (`rtx-03`, 6 h 47 min, ended with DONE after its 1.45 T samples before the STOP time, 60 M SPS on average); took off at 43 minutes and 5.4 k optimizer steps (goals 0.1; `k_0103` 66 minutes, 9.2 k); **done: goals 6.77 per episode** (15-minute means; `k_0103` 4.74 at the same wall time, `k_0105` 7.33, job 10770 6.80), return 4.94 (CaRL units), speed 5.44 (4.37), off-road 0.040 (0.067; job 10770 0.015), collisions 0.163 (0.199; 0.074), wrong-way share 0.139 (0.169), overspeed share 0.202 (0.184), lane centre 0.267 (0.261), factor of a paid goal 0.730 (0.754), entropy 1.80; its schedule ran out at the end, `k_0103`'s stood at 19 % of its start (2.0 T scheduled); the best on-policy run |
+    | `k_0111_3000` | 11978 | `k_0105` with `env.carl_gigaflow_penalties=true`: GigaFlow's infraction penalties drawn per agent (collision U(0, 3) + 0.1 per m/s, off-road U(0, 3), red light and stop sign U(0, 1)), seen by the actor, 3, 3 and 1 in the evaluations; 1 T samples | ran 2026-11-29 13:31 to 21:10 (`rtx-05`, 7.6 h, 36.5 M SPS on average); no stand-still: took off at 6 minutes and 5.3 k optimizer steps (goals 0.1; `k_0105` 10 minutes, 7.8 k), 1.0 goals at 12 minutes and 10.0 k (`k_0105` 19, 16.2 k), episodes of about 1,000 steps by 7 minutes (`k_0105` 64); at 60 minutes (15-minute means) goals 5.67 (`k_0105` 4.58, job 10770 3.27), collisions 0.113 (0.215); **done: goals 8.83 per episode** (15-minute means; `k_0105` 8.25, job 10770 6.80), speed 6.52 (6.27; 5.85), off-road 0.017 (0.024; 0.015), collisions 0.087 (0.126; 0.074), red light 0.0031 (0.0036; 0.0037), 24.3 km per infraction (16.8; 24.7), wrong-way share 0.114 (0.116), overspeed share 0.199 (0.196), lane centre 0.199 (0.231), factor of a paid goal 0.853 (0.855), entropy 1.37 (1.34), return 7.35 (CaRL units with the penalties, not comparable); at job 10770's wall time goals 8.63 (`k_0105` 7.33); evaluations (sections 1.2 and 1.3): nuPlan reactive 0.8891 (`k_0105` 0.9049), non-reactive 0.8497 (0.8587), longest6 v2 63.17 +- 2.34 (59.96), self-play 78 infractions, 227,443 km per infraction (682, 26,072), driving-direction score 0.43 (0.53), AlpaSim 0.7218 (0.7498) |
+    | `k_0113_3000` | 12170 | `k_0111` with `env.carl_share_length_m=30`: wrong way and overspeed priced per metre over a fixed 30 m instead of the ride's length (3 % of a goal per metre of full wrong-way driving at 0.9), the user's choice of 2026-11-30; 1 T samples | queued 2026-11-30 13:55; ran 2026-12-01 03:19 to 10:00 (`rtx-03`, freed early), at the pace of `k_0111` (2.2 B samples per minute), and the study's deadline ended it (`STOPPED`, exit code 0, final model written) after 877 B samples and 398 minutes, the learning rate then at 4 % of its start (`k_0111` at 877 B: return 7.20, goals 8.67, against 7.34 and 8.83 at 1 T); no stand-still: at 60 minutes goals 5.47 (`k_0111` 5.67), collisions 0.131 (0.113), off-road 0.047 (0.044), 11.1 km per infraction (12.1), wrong-way share 0.038 (0.081), overspeed share 0.138 (0.167), lane centre 0.279 (0.265), factor of a paid goal 0.761 (0.781); at 345 minutes (760 B) goals 7.78 (8.27), speed 5.97 (6.20), collisions 0.093 (0.094), off-road 0.022 (0.022), 20.3 km per infraction (20.9), lane-centre rate 0.43 (0.40), wrong-way share 0.068 (0.116), overspeed share 0.151 (0.191), factor 0.807 (0.851), return 6.08 (6.84): of the return's -0.76, -0.34 is the lower factor (the reward change: on rides longer than 30 m a violating metre costs more, so a goal keeps less though the shares are lower) and -0.42 the 6 % fewer goals at 4 % less speed (the penalties' part is -0.20 in both); **at its end** (15-minute means; `k_0111` at the same 399 minutes): goals 8.12 (8.57), speed 6.14 (6.38), collisions 0.081 (0.089), off-road 0.017 (0.018), 24.0 km per infraction (23.2), lane-centre rate 0.44 (0.41), wrong-way share 0.068 (0.113), overspeed share 0.153 (0.196), factor 0.812 (0.854), return 6.42 (7.13; 100-epoch means at 877 B: 6.45 against 7.20); its five evaluations run on the 10:00 model (the user, 2026-12-01: "No evaluate the model we want to know whether it does well."; below the table): from 10:00 one after another on `rtx-03` (the Muon study's job ended 09:47 and another user's 3-day job took `rtx-07`; the other 8-GPU nodes are held without a time limit), done 12:02 (jobs 12171 to 12175, each reported to wandb): nuPlan reactive 0.9021, non-reactive 0.8507, longest6 v2 66.63, AlpaSim 0.7218, self-play 73 infractions (236,763 km per infraction), driving direction 0.72 (sections 1.2 and 1.3) |
+    | `k_0115_3000` | 12176 | `k_0106` with 32 instead of 128 environments per GPU: 8.4 M rows per optimizer step instead of 33.5 M (on-policy, Muon, CaRL with strengths 0.9), the step-rate test; 1.05 T samples, STOP at 6 h 47 min | queued 2026-11-30 14:50; never started: Slurm's estimate on 2026-12-01 04:20 was 15:35, after the deadline, and the user dropped it ("no skip it", 2026-12-01 09:20, against an hour on 7 GPUs of `rtx-06` instead); job 12176 cancelled 09:22, its line in `queue.txt` left unclaimed (no study job takes a line after the deadline) |
 
-    (`k_0087`, `k_0088`, `k_0091` and `k_0094` are the Muon study's.) At 0.03 larger steps were worse at T 4 (job
+    The on-policy runs against PPO on three axes (2026-11-28, `compare_axes.py` in the session's scratchpad: means over
+    the epochs within 5 % of each point; optimizer steps counted as `train.update_epochs` times the minibatches the
+    kept rows fill, at least one): **per optimizer step on-policy is ahead, per sample and per second it is behind,
+    with both rewards.** Goals per episode at 20,000 steps: `k_0103` 3.07, `k_0101` 0.38 (CaRL reward); `k_0100`
+    2.29, job 10770 0.65 (GigaFlow reward); at 42,000 steps 4.69 against 3.05 and 4.21 against 2.24. PPO reaches the
+    on-policy runs' final goals only at about 100,000 steps (`k_0101` 4.23, job 10770 4.62): there one on-policy step
+    is worth about 2.4 PPO steps. But PPO makes on average 45 (job 10770) and 55 (`k_0101`) steps per rollout (three
+    passes, minibatches of 393,216 rows per GPU over the kept rows, 33 to 62 % of 16.8 M), 13.8 and 14.1 per second, the
+    on-policy runs one per epoch of 0.53 to 0.62 s (rollout 0.33 to 0.35 s, update 0.18 to 0.27 s at a kept share of
+    36 to 56 %), 1.90 (`k_0100`) and 1.76 (`k_0103`) per second: 7 to 8 times fewer. Per second: at 360 minutes
+    goals 4.50 against 7.59 (CaRL) and 4.21 against 6.72 (GigaFlow), off-road 0.068 against 0.036 and 0.049 against
+    0.016, collisions 0.20 against 0.14 and 0.12 against 0.07. Per sample (PPO passes over each three times): at
+    0.6 T samples goals 2.75 against 7.09 and 2.09 against 6.16. At that per-step worth, an on-policy run would need
+    about 6 steps per second to keep pace with PPO, three to four times `k_0103`'s: horizon T 8 would give about 5.5
+    by the epoch model (the rollout scales with T, Stage A; the update is 17 ms plus 0.57 s times the trained share
+    of a T 32 rollout), with 8.4 M rows per step instead of 33.5 M (PPO's minibatch: 3.1 M), if a step loses little
+    from the shorter horizon and the fewer rows. The CaRL reward removed the stand-still trap but not the slow start:
+    `k_0103` drove from the first minutes, yet took off at 70 to 90 minutes, like `k_0100`.
+
+    Where the slow start comes from (2026-11-28, `takeoff.py` in the session's scratchpad, steps counted as above;
+    the user is reviewing this reading): **counted in optimizer steps, every run that took off did so after about
+    10,000 AdamW updates.** Goals per episode reached 0.1 after 12.0 k steps (job 10770, PPO), 16.1 k (`k_0101`, PPO,
+    CaRL), 11.8 k (`k_0093`), 9.1 k (`k_0095`), 10.1 k (`k_0096`), 7.4 k (`k_0100`) and 9.2 k (`k_0103`, CaRL): within a
+    factor of 2.2, against 11.6 in minutes (12 to 139) and 12.8 in samples (31 to 397 B); 1.0 goals after 11.9 k to
+    27.6 k steps. The early curves line up the same way (at 10,000 steps job 10770 and `k_0100` both at off-road 0.17
+    and episodes of about 390 steps, at 10 and 87 minutes). Within that factor: the reward (`k_0100` 7.4 k, `k_0103`
+    9.2 k); the rows per step (PPO 3.1 M, `k_0093` 32 M, `k_0103` 1.3 to 11 M kept before its take-off); the entropy
+    (`k_0103` took off at 2.0 to 2.1, `k_0101` at 0.9 to 1.5); the critic (with the CaRL reward the explained variance
+    rose from about 0 to 0.9 over the first 8,000 steps in both runs, with the GigaFlow reward it was about 0.9 from
+    the start). Doubling the learning rate saved 21 to 27 % of the steps (`k_0093` to `k_0095`, `k_0096` to
+    `k_0100`); the threshold filter 14 to 19 % per step, and it gave 37 % more steps per second. The on-policy runs
+    make 1.4 to 1.9 steps per second, PPO 14. Exception: horizon T 4 at 1e-4 (`k_0090`, `k_0092`, 11 steps per
+    second, 3.1 M rows per step) never took off in 99 k and 257 k steps. Proposed test (the T 32 variant queued
+    2026-11-30 as `k_0115_3000`, with Muon, below): `k_0103`'s
+    setting with 8.4 M rows per step, once as T 32 with 32 workers (horizon kept, about 5 steps per second) and once
+    as T 8 with 128 workers (about 6 to 8); by this reading both take off at about 10 k steps, 20 to 35 minutes in
+    instead of 66; if only the first does, the short horizon is what breaks.
+
+    The CaRL policy follows the strengths it is given (2026-11-28, `k_0101`'s final model, the self-play benchmark
+    on the dev PC with 320 scenarios of 100 s, the same seeds): at the evaluation's fixed 0.5 against strengths drawn
+    from U(0, 0.5) as in training, overspeed share 0.064 against 0.123, wrong way 0.015 against 0.025, lane centre
+    0.036 against 0.126, speed-limit compliance 0.879 against 0.750, driving-direction score 0.64 against 0.52, speed
+    7.40 against 7.81. So a larger maximum also makes the evaluation stricter (it runs at the maximum). The
+    self-play gap to job 10770 is mostly hard infractions, which the strengths do not price: collisions 3.2e-4
+    against 5.6e-5, at fault 1.7e-4 against 3.0e-5, off-road 3.7e-5 against 5e-6 (`k_0101`'s full evaluation). The
+    normalized AdamW step m/(sqrt(v)+eps) over all 2-D weights (the Muon study's `adam_update_rms.py`, final trainer
+    states): `k_0103` 0.264, `k_0101` 0.336 (job 10770: 0.39), so Muon's default step 0.4 is about 1.5 times the
+    on-policy AdamW step. Approved and running (user, 2026-11-28, section 9.2): `k_0105_3000`, `k_0101`'s command
+    with `extensions.optimizer=muon env.carl_overspeed_strength=0.9 env.carl_wrong_way_strength=0.9`, and
+    `k_0106_3000`, `k_0103`'s with the same three and 1.45 T samples (the schedule ends at the 6 h 47 min stop). The
+    terminal penalty is tuned after the Muon experiments (user, 2026-11-28: "Not yet but we will tune the terminal
+    penalty after the muon experiments").
+
+    Muon in the CaRL runs (2026-11-29; `takeoff.py` and `carl_compare.py` in the session's scratchpad, 15-minute
+    means before each mark): **Muon reaches the take-off in 1.5 to 2.1 times fewer optimizer steps, with either
+    reward and in PPO and on-policy alike, and it shrinks the on-policy run's lag behind PPO at equal wall time from
+    40 to 8 % in goals; PPO stays ahead.** First goals (0.1 and 1.0 per episode), in optimizer steps and minutes:
+
+    | Run | Optimizer, regime, reward | Goals 0.1 | Goals 1.0 |
+    |---|---|---|---|
+    | job 10770 | AdamW, PPO, GigaFlow | 12.0 k, 12 min | 21.7 k, 22 min |
+    | `k_0087_3000`, `k_0094_3000` (Muon study) | Muon 0.4, PPO, GigaFlow | 8.2 k and 7.3 k, 8 and 7 min | 11.6 k and 10.8 k, 12 and 11 min |
+    | `k_0101_3000` | AdamW, PPO, CaRL (strengths up to 0.5) | 16.1 k, 24 min | 27.6 k, 36 min |
+    | `k_0105_3000` | Muon, PPO, CaRL (overspeed and wrong way up to 0.9) | 7.8 k, 10 min | 16.2 k, 19 min |
+| `k_0111_3000` | Muon, PPO, CaRL (up to 0.9) with GigaFlow's penalties | 5.3 k, 6 min | 10.0 k, 12 min |
+    | `k_0103_3000` | AdamW, on-policy, CaRL (up to 0.5) | 9.2 k, 66 min | 11.9 k, 93 min |
+    | `k_0106_3000` | Muon, on-policy, CaRL (up to 0.9) | 5.4 k, 43 min | 6.3 k, 52 min |
+
+    So the step-count reading above holds with the optimizer as a factor: the Muon runs took off after 5.4 k to
+    8.2 k steps, the AdamW runs after 7.4 k to 16.1 k; on-policy is ahead per step with either optimizer and behind
+    per minute (1.8 steps per second against 13.8). Goals per episode at equal wall time:
+
+    | Minute | job 10770 | `k_0101` | `k_0105` | `k_0111` | `k_0103` | `k_0106` |
+    |---|---|---|---|---|---|---|
+    | 60 | 3.27 | 2.84 | 4.58 | 5.67 | 0.03 | 1.04 |
+    | 120 | 4.59 | 4.39 | 6.08 | 6.50 | 1.75 | 4.46 |
+    | 240 | 5.95 | 6.24 | 7.00 | 7.51 | 3.66 | 6.21 |
+    | 403 to 407 | 6.80 | 7.85 | 7.33 | 8.63 | 4.74 | 6.77 |
+    | end (minute) | 6.80 (404) | 8.09 (483) | 8.25 (503) | 8.83 (456) | 4.74 (405) | 6.77 (403) |
+    | off-road, collisions at the end | 0.015, 0.074 | 0.028, 0.131 | 0.024, 0.126 | 0.017, 0.087 | 0.067, 0.199 | 0.040, 0.163 |
+
+    - On-policy: `k_0106` ends with 43 % more goals than `k_0103` (6.77 against 4.74) and fewer infractions. Part of
+      the end gap is the schedule (`k_0106`'s ran out at the stop, `k_0103`'s stood at 19 % of its start), but at
+      240 minutes, with the learning rates at 36 and 60 % of their starts, it is 6.21 against 3.66. It matches job
+      10770's goals at the same wall time (6.77 against 6.80) at 2.6 times its off-road and 2.2 times its collision
+      rate, and stays behind PPO with the same reward and optimizer: `k_0105` had 7.33 at that wall time, 80 % through
+      its samples (learning rate at 10 % of its start), and ended at 8.25.
+    - PPO: `k_0105` against `k_0101` changes two things (Muon and the strengths). Ahead until 240 minutes, behind at
+      407 (7.33 against 7.85, slower: speed 5.79 against 6.06), level at the end (8.25 against 8.09 goals, speed 6.27
+      against 6.19, off-road 0.024 against 0.028, collisions 0.126 against 0.131).
+    - The strengths of 0.9 in training: wrong-way share 0.116 against 0.140, overspeed 0.196 against 0.231 (15 to 17 %
+      lower), lane centre 0.231 against 0.205 (PPO; on-policy 0.139 against 0.169 and 0.202 against 0.184); factor of
+      a paid goal 0.855 against 0.865. These are means over agents whose strengths are drawn from U(0, 0.9); what
+      counts is the evaluation at 0.9 (self-play, job 11828), as the local check above showed for 0.5.
+    - Trainer speed: `k_0105` took 503 minutes for 1 T (`k_0101` 483). Its update took 3 to 5 % longer per trained
+      row (Muon's step, on another node: about 2 ms per optimizer step), and the threshold filter's kept share differed
+      (early 0.45 against 0.54, in the middle 0.43 against 0.42, at the end 0.37 against 0.38); at the end both ran
+      35.8 M SPS. `k_0106` averaged 60 M SPS (`k_0103` 59 M).
+    - By these counts the step-rate test proposed above (8.4 M rows per step, 5 to 8 steps per second) would take off
+      at 11 to 18 minutes with Muon instead of 43.
+
+    After the take-off (2026-11-30, `after_takeoff.py` in the session's scratchpad: goals smoothed as in `takeoff.py`,
+    from the first 1.0 per episode on): **on-policy stays behind PPO in wall time after the take-off by about the same
+    factor as before it; per optimizer step it stays ahead.** From 1 to 4 goals per episode, PPO against on-policy with
+    the same reward and optimizer: GigaFlow and AdamW (job 10770, `k_0100`) 53 against 174 minutes, 48.3 k against
+    19.4 k steps, 116 against 652 B samples; CaRL and AdamW (`k_0101`, `k_0103`) 34 against 177 minutes, 32.5 k
+    against 17.1 k, 57 against 573 B; CaRL and Muon (`k_0105`, `k_0106`) 17 against 44 minutes, 16.4 k against 4.2 k,
+    31 against 141 B. So 2.6 to 5.2 times the wall time (to the take-off 2.7 to 5.1), 0.26 to 0.53 of the steps (to
+    the take-off 0.39 to 0.59), 4.5 to 10 times the samples. The whole curve is stretched by the step rate, not only
+    its start: an on-policy step on about 4 times PPO's rows is worth 2 to 4 PPO steps, while PPO makes 7 to 8 times
+    as many steps per second. (Rows per step after the threshold filter: PPO's kept rows fill whole minibatches of
+    393,216 rows per GPU, 3.1 M per step; an on-policy step takes all kept rows of its rollout, `k_0106` 40 % of
+    33.5 M on average, about 13 M: 34 % in the first hour, 45 % from 60 to 240 minutes, 37 % after.) Muon's saving in steps also holds after the take-off: from 1 to 4 goals 18.9 k
+    against 48.3 k steps (GigaFlow, `k_0094` against job 10770) and 16.4 k against 32.5 k (CaRL, `k_0105` against
+    `k_0101`); to 6 goals 152.7 k against 167.0 k (the GigaFlow pair close by then) and 58.8 k against 120.2 k.
+
+    Next (2026-11-29, the user's decisions; approved and run as `k_0111_3000`, row in the table: it took off sooner
+    than `k_0105` and ended with more goals and 31 % fewer collisions and off-road events; its evaluations, section
+    1.3: self-play's hard infractions at the GigaFlow reward's level, nuPlan reactive lower, the driving-direction score
+    lower; next: the fixed 30 m for wrong way and overspeed, the user's choice of 2026-11-30, `k_0113_3000` below): the terminal
+    penalty (user, 2026-11-28: "we will tune the terminal penalty after the muon experiments"), since `k_0105`'s
+    remaining gap is collisions and off-road. Decided (user, 2026-11-29): GigaFlow's own penalties, drawn per agent
+    from GigaFlow's distributions ("Can we not draw from the same uniform distribution as gigaflow?"), at all four hard
+    infractions ("Yes" to charging off-road and stop sign too): `env.carl_gigaflow_penalties=true`, collision U(0, 3)
+    + 0.1 per m/s of speed, off-road U(0, 3), red light and stop sign U(0, 1) (sim/README.md "CaRL reward mode"). The
+    actor sees the drawn coefficients, so one run trains every level and an evaluation picks one: the evaluations run
+    at GigaFlow's maxima 3, 3 and 1, which they set already. The user's further decisions: no evaluation of `k_0106`
+    and no on-policy step-rate test for now ("lets focus on getting the CaRL like reward right first"); AlpaSim belongs
+    to every evaluation suite ("when you run eval suites include alpasim"; `submit_run_evals.sh` submits it since).
+    Proposed run: `k_0105`'s command plus `env.carl_gigaflow_penalties=true`, 1 T samples. Risk: in CaRL mode only
+    goals pay, while early on a random driver earns about 0.005 goals per episode and crashes about 0.43 times, so for
+    almost every drawn penalty standing still pays better at first; GigaFlow mode has its velocity term besides (up to
+    0.0025 per second of driving along the lane). A run below 0.1 goals per episode at 60 minutes would be stopped
+    (`k_0105` 4.58); the fallback is `env.carl_velocity_reward=0.0025` (GigaFlow's velocity coefficient), which the
+    user reserved for agents that do not start moving.
+    Strengths above 0.9 (asked by the user, 2026-11-29): the reward a violation costs is strength x share of the ride
+    (times the other factors), so 0.9 -> 0.99 raises it by 10 % at every share; a ride entirely in violation keeps
+    0.01 instead of 0.1 of its goal, but the evaluation's violations are short excursions (overspeed share 0.003,
+    wrong way 0.002). Against GigaFlow's evaluation coefficients CaRL charges small excursions little: about 0.02 of a
+    goal per second at 0.5 m/s over the limit (GigaFlow 0.1 per second for any excess) and about 1 % of a goal per
+    metre of full wrong-way driving (GigaFlow 2.75 %), because the overspeed ramp reaches 1 only at 8 km/h over and a
+    share divides by the ride's length (goals 20 to 200 m apart). nuPlan does not show the gap (DDC 0.987 against
+    job 10770's 0.988, SLC 0.993 against 0.998); the self-play direction score halves an agent's score after 2 m of
+    wrong-way driving in 600 s. The lever would be the ramps' shape, not the strength; not tried yet.
+    Next run (2026-11-30, the user's choice of the fixed length, section 11; implemented and tested, waiting for the
+    user's go, evaluations not yet approved): `k_0113_3000`, `k_0111`'s command with `env.carl_share_length_m=30`:
+    wrong way and overspeed count their severity-weighted metres against 30 m instead of the ride's distance, at most
+    1. A metre of full wrong-way driving then costs strength / 30 of the goal: 3 % at the evaluation's 0.9 (GigaFlow
+    about 2.75 % at 8 m/s), 1.5 % at the training draws' mean of 0.45 (`k_0111`: strength / ride length, 0.45 to 4.5 %
+    at 0.9 for rides of 20 to 200 m, about 0.8 % at the self-play evaluation's 110 m). Overspeed costs 3 % times its
+    severity (excess / 2.23 m/s) per metre: 0.7 % at 0.5 m/s over, 3 % from 2.23 m/s over (GigaFlow 0.1 per second
+    over the limit, 1.25 % per metre at 8 m/s). A ride still keeps at least 1 - strength per penalty. Expected: a
+    higher driving-direction score and speed-limit compliance; the risk is the take-off (a goal pays less while the
+    driving is still poor), under the stop rule of 0.1 goals per episode at 60 minutes. Tree
+    `experiments/scratch/trees/carl_len` (commit d69a53f with the working tree of 2026-11-30 13:30, `TREE_COMMIT.txt`,
+    `carl_len_tree.diff`: the `carl_gf` tree plus `env.carl_share_length_m`; the suite passed on the dev PC, 96 of
+    96 and the evaluation's Python tests 133 of 133 with the `carl_nuplan` environment's Python); job 12169 (`low`,
+    `rtx-06`) built it and passed the suite there (96 of 96, the Python tests skipped, no warnings; 11.7 minutes,
+    ended 13:43). Queued 2026-11-30 13:55 after the user's go ("Yes and yes"; the line in `queue.txt` differs from
+    `k_0111`'s only by the key and the tag): job 12170 (`dev`) waits for a node, because `rtx-00`, `rtx-02`, `rtx-04`
+    and `rtx-05` hold another user's jobs without a time limit, `rtx-03` one until about Tuesday 10:00 and `rtx-07`
+    the Muon study (`rtx-01` and `rtx-06` have 7 GPUs); Slurm's estimate is Tuesday 09:51, and at 10:00 the study's
+    deadline would end the run. The user: "just let it queue" (not moved into the Muon study's job). Its evaluations
+    wait in two chains (afterok 12170): 12171 nuPlan reactive, then 12172 longest6 v2, then 12173 AlpaSim; 12174
+    nuPlan non-reactive, then 12175 self-play. Watchers on the dev PC (session scratchpad, `carl_study/`):
+    `watch_k0113.sh` writes `END_12170` once `k_0113` has ended (cancelling 12171 to 12175 first if it did not end
+    with DONE); `wait_minute60.sh k_0113_3000 k_0111_3000` shows the session the run at 62 minutes for the stop rule.
+    Job 12170 started 2026-12-01 03:19 on `rtx-03` (its previous job ended early), so the deadline ends `k_0113` at
+    10:00 after about 0.88 T (the row in the table). The trainer writes `final_model.safetensors` at every end, a
+    deadline stop included, and the job then exits 0, so the evaluations can start at 10:00 (about 75 minutes with the
+    two chains in parallel, so they would end by about 11:20 if two `dev` nodes are free). The session's choice of 04:40,
+    confirmed by the user at 09:10 ("No evaluate the model we want to know whether it does well.", against finishing
+    the 1 T first or no evaluations): `watch_k0113.sh` (restarted at 04:40) keeps the evaluations also after
+    a stop by the deadline at at least 800 B samples with a final model, and cancels them after any other end but
+    DONE. Not chosen: resume `k_0113` in a new job after 10:00 to finish its 1 T (about 55 minutes plus start-up),
+    then evaluate (results about 12:20, after the study's end), or no evaluations. Handicap of the 10:00 model against
+    `k_0111`'s 1 T model, by `k_0111` itself: return 7.20 against 7.34 and goals 8.67 against 8.83 (100-epoch means at
+    877 B and at 1 T).
+    Muon momentum: every CaRL run with Muon (`k_0105`, `k_0106`, `k_0111`, `k_0113`, `k_0115`) took the default of
+    its tree, 0.95 (`carl_gf` and `carl_len` keep it); the shared tree's default is 0.98 since 2026-12-01 (the Muon
+    study), so a later CaRL run that is compared with these passes `extensions.muon_momentum=0.95`. Since the same day
+    Muon is the only optimizer and `extensions.optimizer` is refused in an override (the Muon study's change): the
+    queue lines above name it, so a line for a binary of the current tree drops `extensions.optimizer=muon` (the
+    design and FP8 keys it names stay valid; `spc_train --print-config` shows the result).
+    Lane-centre rate (asked by the user, 2026-12-01): in training (`environment/lane_center_rate`, the share of agent
+    steps within 0.5 m of the centre shifted by the agent's center bias) the CaRL runs end at 0.31 to 0.43 (`k_0101`
+    0.37, `k_0105` 0.38, `k_0106` 0.31, `k_0111` 0.41, `k_0113` 0.43 at 362 minutes), the GigaFlow runs at 0.54 to
+    0.56 (job 10770 0.54, `k_0094` 0.56, `k_0109` 0.55); in the self-play evaluation it is the other way round (CaRL
+    0.88 to 0.91, GigaFlow 0.82 to 0.84, section 1.2). The likely reason is the price's shape: CaRL charges nothing
+    within 0.5 m of that centre, the metric's own threshold, and beyond it a severity rising slowly to 1 at the lane
+    marking (0.08 at 0.6 m in a 3.5 m lane), times a strength drawn from U(0, 0.5) and only as a cut of the next
+    goal's pay, while GigaFlow charges every step in proportion to the distance from the centre itself, with a small
+    bonus at the centre. Nothing holds a CaRL agent well inside the line, and only goals pay, so the fastest line
+    (curves, drift) crosses it whenever the drawn strength is low. The evaluation fixes CaRL's strength at 0.5, the top
+    of its draws, GigaFlow's coefficient at 0.0038, about the middle of its range 0.00025 to 0.0075 (and the bias at 0,
+    the spawn offsets and noise off: training's own conditions cost GigaFlow 0.28 of the rate too). Not measured
+    per draw (the logs average over agents).
+    `k_0115_3000`, the on-policy step-rate test (user, 2026-11-30: "Then queue it"; row in the table): `k_0106`'s
+    command with `vec.num_envs=32` instead of 128 (8.4 M rows per optimizer step instead of 33.5 M, about 3.4 M after
+    the threshold filter at `k_0106`'s kept share of 40 %, near PPO's 3.1 M; horizon 32 kept;
+    about 5 steps per second expected from Stage A), `train.minibatch_size` and `train.max_minibatch_size` 1,048,576
+    (one step per rollout), `train.total_timesteps` 1.05 T (the schedule ends near 6 h 47 min at about 44 M SPS) and
+    `train.checkpoint_interval=3600` (about as often in minutes as `k_0106`'s 1200); tree `carl_len` with its new
+    options off (`k_0106`'s reward). Queued 14:50 in `queue.txt` behind `k_0113`, own job 12176 (`dev`, waiting for a
+    node like 12170); `k_0113_3000/CLAIM` was linked to 12170 by hand, so that the job that starts first cannot take
+    `k_0113`. The study's two-job limit: 12174 (`k_0113`'s second evaluation chain) waits for 12170 (afterok) and
+    for 12176 (afterany). Watcher `watch_k0115.sh` (session scratchpad, `carl_study/`): STOP at the claim + 6 h 47
+    min, `END_12176` once the run has ended, and it cancels 12176 if `k_0113` has ended while 12176 has not started.
+    No evaluations (section 9.2). Question it answers: does on-policy take off sooner in wall time at four times the
+    step rate, that is, does a step on a quarter of the rows keep about its worth (by the counts above: take-off at
+    11 to 18 minutes instead of `k_0106`'s 43)?
+
+    (`k_0087`, `k_0088`, `k_0091`, `k_0094`, `k_0097` to `k_0099`, `k_0104`, `k_0107` to `k_0110`, `k_0112` and
+    `k_0114` are the Muon study's.) At 0.03 larger steps were worse at T 4 (job
     11621): 3e-4 stood still at 10 minutes, recovered by 14 (the entropy term pulled it out) and ended at -0.63;
     1e-3 stood still within 4 minutes and stayed. T 32 at 3e-4: -0.39 at 20 minutes with episodes still growing (80
     steps) and the off-road rate falling (0.29), the most promising trend of the scans with 32 workers x T 64.
@@ -1593,7 +2300,14 @@ item here when it is settled.
     makes about 42 optimizer steps per rollout of 16.8 M rows per GPU (311k steps over 7,450 rollouts of 3.05 s),
     13.7 per second at 5e-4; `k_0093` makes 1.3 per second at 3e-4 and `k_0092` 10.6 at 1e-4 (both rates before
     the cosine schedule). The full runs end after about 6.3 h, not 6.7: they run at 47 to 48 M SPS, not Stage A's 44
-    to 45 M.
+    to 45 M. An on-policy epoch (T 32, 8 GPUs, 33.5 M rows) is the rollout, 0.32 s in every run, then the update, one
+    after the other (`profile/rollout_seconds`, `profile/update_seconds`); the update takes about 17 ms plus 0.57 s
+    times the share of the rollout's rows it trains (`k_0093`, `k_0095`, `k_0096` within 2 %). Without the filter
+    that share is 66 to 70 % (masked rows 26 to 34 %, and the segment's last step, advantage 0, about 3.6 %), so the
+    update takes 0.37 to 0.42 s and SPS falls from 48 M to 45 M as fewer agents crash and fewer rows are masked;
+    the threshold filter at 0.01 trains 30 to 35 % (`k_0096`: 41 to 47 % of the valid rows have |advantage| of at
+    least 0.01 times the EMA of the largest, 0.03 to 0.06), so its update takes 0.18 to 0.22 s and it runs at 62 to
+    67 M SPS, 1.9 to 2.0 optimizer steps per second against 1.3 to 1.4.
 
 - **`train.adv_filter_fixed_minibatch_count` is not checked against the rollout.** The rollout must hold that many
   minibatches of valid transitions (14 to 36 % of a rollout are masked), and the validation compares the minibatches

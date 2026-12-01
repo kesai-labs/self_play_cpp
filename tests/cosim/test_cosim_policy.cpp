@@ -1,27 +1,32 @@
 // The co-sims' CPU policy (src/cosim/cosim_policy.hpp) against the outputs of the same networks for the same
 // observation rows (tests/golden/cosim/policy_<run>.safetensors; the committed outputs are PyTorch's float32 CPU ones,
 // recorded by tools/export_cosim_goldens.py until 2026-11-25, git history): the reference design and the second design
-// with bf16 heads and one shared backbone, both small. Golden update mode (SPC_UPDATE_GOLDENS=1,
-// tools/regenerate_goldens.sh): the outputs are written from this policy first (write_outputs; obs_rows is the input).
+// with bf16 heads and one shared backbone, both small; and the value head's own inputs of a CaRL-reward run. Golden
+// update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): the outputs are written from this policy first
+// (write_outputs; obs_rows is the input).
 #include "cosim/cosim_env.hpp"
 #include "cosim/cosim_policy.hpp"
 #include "io/safetensors.hpp"
+#include "ppo/policy_config.hpp"
 #include "tests/harness/test_harness.hpp"
 #include "tests/io/golden_safetensors.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace {
 
 constexpr const char *kGoldenDir = "tests/golden/cosim";
 
-// The run's settings as the co-sim reads them.
+// The run's settings as the co-sim reads them (config_load_run_settings: the files lack the keys that came later, and
+// those read as the design the run trained).
 spc::TrainerConfig run_config(const std::string &run) {
-    spc::TrainerConfig config;
-    auto loaded = spc::config_load_yaml_file(config, std::format("{}/run_{}/config_full.yaml", kGoldenDir, run));
+    auto loaded = spc::config_load_run_settings(std::format("{}/run_{}", kGoldenDir, run));
+    if (!loaded) test::note(loaded.error());
     REQUIRE(loaded.has_value());
-    return config;
+    return loaded->config;
 }
 
 // The shadow env's observation layout (the clean-eval profile keeps every lane and boundary slot; 40 partner slots).
@@ -172,6 +177,86 @@ TEST_CASE(the_dot_product_sums_in_its_documented_order) {
     a[16] = 0.0f;
     a[1] = 1.0f;
     CHECK_EQ(spc::cosim_dot_f32(a.data(), b.data(), 17), 1.0f);
+}
+
+// A run trained with the CaRL reward (env.reward_mode carl; policy/policy.hpp "Value-head-only inputs"): the shadow
+// env's rows end in the value head's own columns, which the actor never reads and the value head adds as Wc times
+// them before its ReLU, as a bias of that size would. The network: the shared golden run's weights, with a random Wc.
+TEST_CASE(the_value_head_adds_its_own_inputs_and_the_actor_ignores_them) {
+    const spc::TrainerConfig config = run_config("shared");
+    const spc::ObservationLayout layout = shadow_layout(config);
+    auto plain = spc::cosim_policy_load(config, layout, std::format("{}/run_shared/final_model.safetensors", kGoldenDir));
+    REQUIRE(plain.has_value());
+    spc::TrainerConfig carl_config = config;
+    carl_config.env.reward_mode = SIM_REWARD_MODE_CARL;
+    const spc::ObservationLayout carl_layout = shadow_layout(carl_config);
+    const int inputs = carl_layout.critic_feature_count;
+    REQUIRE(inputs == 9);
+    REQUIRE(carl_layout.row_float_count == layout.row_float_count + inputs);
+
+    spc::CosimPolicy carl = *plain;
+    carl.shape = spc::trainer_policy_shape(carl_config, carl_layout);
+    carl.layout = spc::param_layout(carl.shape);
+    const spc::NetworkParamOffsets &critic = carl.layout.networks[static_cast<int>(spc::Network::critic)];
+    REQUIRE(critic.head_wc >= 0);
+    REQUIRE(carl.shape.critic_input_column == layout.row_float_count);
+    const int width = carl.shape.sizes.critic_head_width;
+    const int pad = carl.shape.critic_input_pad;
+    REQUIRE(pad >= inputs);
+    carl.params.assign(static_cast<size_t>(carl.layout.total_count), 0.0f);
+    for (const spc::ParamTensor &tensor : carl.layout.tensors) {
+        const auto same = std::ranges::find(plain->layout.tensors, tensor.name, &spc::ParamTensor::name);
+        if (same == plain->layout.tensors.end()) continue;  // Wc
+        REQUIRE(same->element_count == tensor.element_count);
+        std::copy_n(plain->params.begin() + same->offset, tensor.element_count, carl.params.begin() + tensor.offset);
+    }
+    uint32_t state = 12345;
+    auto uniform = [&state] {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(state >> 8) / static_cast<float>(1u << 24);  // [0, 1)
+    };
+
+    auto rows = spc::safetensors_read(std::format("{}/policy_shared.safetensors", kGoldenDir));
+    REQUIRE(rows.has_value());
+    const auto obs_rows = golden_tensor<float>(*rows, "obs_rows", "F32");
+    const size_t row_floats = static_cast<size_t>(layout.row_float_count);
+    for (size_t r = 0; r < 4; ++r) {
+        const std::span<const float> row = obs_rows.subspan(r * row_floats, row_floats);
+        std::vector<float> carl_row(row.begin(), row.end());
+        for (int k = 0; k < inputs; ++k) carl_row.push_back(uniform());
+        const std::span<const float> critic_inputs(carl_row.data() + row_floats, static_cast<size_t>(inputs));
+        spc::CosimPolicyOutput expected, actual;
+
+        // Wc zero: the run's network without the inputs, bit for bit
+        for (int o = 0; o < width; ++o) {
+            for (int k = 0; k < pad; ++k) carl.params[critic.head_wc + static_cast<int64_t>(o) * pad + k] = 0.0f;
+        }
+        spc::cosim_policy_forward(*plain, row, false, expected);
+        spc::cosim_policy_forward(carl, carl_row, false, actual);
+        CHECK(actual.logits == expected.logits);
+        CHECK_EQ(actual.value, expected.value);
+
+        // Wc random (its padding columns too: they meet no input): the value of a network whose first critic bias
+        // holds Wc times the inputs; the logits keep their bits
+        for (int o = 0; o < width; ++o) {
+            for (int k = 0; k < pad; ++k) {
+                carl.params[critic.head_wc + static_cast<int64_t>(o) * pad + k] = uniform() - 0.5f;
+            }
+        }
+        spc::CosimPolicy shifted = *plain;
+        const spc::NetworkParamOffsets &plain_critic = plain->layout.networks[static_cast<int>(spc::Network::critic)];
+        for (int o = 0; o < width; ++o) {
+            shifted.params[plain_critic.head_b1 + o] += spc::cosim_dot_f32(
+                carl.params.data() + critic.head_wc + static_cast<int64_t>(o) * pad, critic_inputs.data(), inputs);
+        }
+        spc::cosim_policy_forward(shifted, row, false, expected);
+        spc::cosim_policy_forward(carl, carl_row, false, actual);
+        CHECK(actual.logits == expected.logits);
+        CHECK(close(actual.value, expected.value, 1e-5f));
+        spc::CosimPolicyOutput without_inputs;
+        spc::cosim_policy_forward(*plain, row, false, without_inputs);
+        CHECK(!close(actual.value, without_inputs.value, 1e-3f));  // the inputs count
+    }
 }
 
 TEST_CASE(a_run_with_continuous_actions_is_refused) {

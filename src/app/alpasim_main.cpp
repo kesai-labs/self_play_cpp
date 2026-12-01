@@ -186,13 +186,9 @@ int run_evaluate(Options options) {
     std::error_code error;
     const std::string checkpoint = fs::weakly_canonical(fs::absolute(text["checkpoint"]), error).string();
     if (error || !fs::is_regular_file(checkpoint)) return fail(std::format("no checkpoint file at {}", text["checkpoint"]));
-    const std::string run_dir = spc::eval_resolve_run_dir(checkpoint);
-    std::string config_path = run_dir + "/config_full.yaml";
-    if (!fs::is_regular_file(config_path)) config_path = run_dir + "/config.yaml";
-    spc::TrainerConfig run;
-    if (spc::ConfigResult loaded = spc::config_load_yaml_file(run, config_path); !loaded) {
-        return fail(std::format("the run's settings ({}): {}", config_path, loaded.error()));
-    }
+    auto run_settings = spc::config_load_run_settings(spc::eval_resolve_run_dir(checkpoint));
+    if (!run_settings) return fail(std::format("the run's settings: {}", run_settings.error()));
+    const spc::TrainerConfig &run = run_settings->config;
     auto manifest = spc::alpasim_manifest_read(text["bins"]);
     if (!manifest) return fail(manifest.error());
     auto first_bin = spc::alpasim_scene_bin(text["bins"], scene_ids.front());

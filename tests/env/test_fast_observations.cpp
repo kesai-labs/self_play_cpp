@@ -454,6 +454,20 @@ TEST_CASE(float16_transport_equals_the_references) {
     CHECK_EQ(differing_steps_with_float16_transport(base_config(), 8, 400), 0);
 }
 
+TEST_CASE(the_carl_reward_mode_equals_the_references) {
+    // ours (sim/README.md "CaRL reward mode"): the value head's columns at the end of every row (the wrong-way and
+    // overspeed shares over carl_share_length_m), the rewards of the goal payouts and of GigaFlow's infraction
+    // penalties, and the strengths and those penalties in the reward coefficients, in both transports
+    SimEnvConfig config = base_config();
+    config.reward_mode = SIM_REWARD_MODE_CARL;
+    config.carl_velocity_reward = 0.0025;
+    config.carl_terminal_penalty = 0.1;
+    config.carl_gigaflow_penalties = true;
+    config.carl_share_length_m = 30.0;
+    check_identical(config, 9, 400, "carl reward mode");
+    CHECK_EQ(differing_steps_with_float16_transport(config, 10, 300), 0);
+}
+
 TEST_CASE(more_partner_slots_than_the_one_pass_selection_holds_equal_the_references) {
     // 40 slots: the one-pass selection declines (its buffer has 32 lanes) and the vector selection with the
     // reference's swaps runs inside a simulation, not only on the synthetic lists above

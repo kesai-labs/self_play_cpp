@@ -29,6 +29,7 @@ bool relu_trunk(const PolicyShape &shape) { return shape.design.trunk_activation
 bool rms_norm(const PolicyShape &shape) { return shape.design.encoder_norm == EncoderNorm::rms_norm; }
 bool fp32_heads(const PolicyShape &shape) { return shape.design.fp32_heads; }
 bool shared_network(const PolicyShape &shape) { return shape.design.shared_network; }
+bool has_critic_inputs(const PolicyShape &shape) { return shape.observation.critic_feature_count > 0; }
 bool fp8_on(const Policy &policy) { return policy.fp8.emulation != Fp8Emulation::disabled; }
 
 // FP8 emulation: values[0..n) become the format's values at the tensor's own power-of-two scale (gpu_api.h).
@@ -76,10 +77,23 @@ int widest_feature_row(const PolicyShape &shape) {
 // Numbers (user, 2026-11-24: "this is just numerics change"): every product is still a float32 sum rounded once to
 // bf16, but cuBLASLt picks its algorithm by shape, so the product over both heads' outputs can add a sum's terms in
 // another order than a head's own product did (tests/gpu/test_dense.cpp counts the values that differ).
+// Value-head-only inputs (policy.hpp file comment) keep the heads apart: the critic's first layer adds their product
+// in front of its ReLU, which the fused product of both heads cannot.
 bool shared_heads_side_by_side(const PolicyShape &shape) {
     const int actor = shape.sizes.actor_head_width, critic = shape.sizes.critic_head_width;
     return shared_network(shape) && !fp32_heads(shape) && shape.sizes.hidden_width % 64 == 0 && actor % 32 == 0 &&
-           critic % 32 == 0 && actor + critic <= widest_feature_row(shape);
+           critic % 32 == 0 && actor + critic <= widest_feature_row(shape) && !has_critic_inputs(shape);
+}
+
+// The value head's own inputs of a batch of rows (policy.hpp, "Value-head-only inputs") as bf16 [rows][pad]
+void critic_inputs_prepare(gpu::Device &device, const PolicyShape &shape, uint16_t *critic_inputs,
+                           const uint16_t *observation_rows, const float *rows_f32, const int32_t *row_index,
+                           int row_count) {
+    if (!has_critic_inputs(shape)) return;
+    SPC_CUDA(spc_gather_columns_bf16(device.stream, observation_rows, rows_f32, row_index,
+                                     shape.observation.row_float_count, shape.critic_input_column,
+                                     shape.observation.critic_feature_count, shape.critic_input_pad, row_count,
+                                     critic_inputs));
 }
 
 void encoder_inputs_create(gpu::Device &device, EncoderInputs &inputs, const PolicyShape &shape, size_t rows,
@@ -142,16 +156,35 @@ void head_forward(gpu::Device &device, const Policy &policy, Network network, co
                             head_hidden, out, rows);
 }
 
-// The bf16 head (PolicyDesign::fp32_heads == false), shared by both passes: the same two layers as two bf16
-// products, each rounded once, as torch.addmm computes them under bf16 autocast. head_in is the trunk's bf16 output;
-// out may be head_in's buffer (the second product no longer reads it).
-void head_forward_bf16(gpu::Device &device, const Policy &policy, Network network, const uint16_t *head_in,
-                       uint16_t *head_hidden, uint16_t *out, int rows) {
+// A bf16 head's first layer, relu(head_in @ W1^T + b1): one product with the fused ReLU; for the critic with
+// value-head-only inputs (policy.hpp file comment; critic_inputs [rows][critic_input_pad]) the product without it,
+// then the inputs' product and the ReLU in one kernel. head_hidden's rows are head width values apart.
+void head_first_layer_bf16(gpu::Device &device, const Policy &policy, Network network, const uint16_t *head_in,
+                           const uint16_t *critic_inputs, uint16_t *head_hidden, int rows) {
     const PolicyShape &shape = policy.shape;
     const NetworkWeights &weights = policy.weights[network_index(network)];
     const int width = head_width(shape, network);
-    gpu::linear_forward_relu_bf16(device, weights.head_w1, weights.head_b1, shape.sizes.hidden_width, width, head_in,
-                                  head_hidden, rows);
+    if (weights.head_wc == nullptr) {
+        gpu::linear_forward_relu_bf16(device, weights.head_w1, weights.head_b1, shape.sizes.hidden_width, width, head_in,
+                                      head_hidden, rows);
+        return;
+    }
+    SPC_CHECK(critic_inputs != nullptr, "the critic head needs its value-head-only inputs");
+    gpu::linear_forward_bf16(device, weights.head_w1, weights.head_b1, shape.sizes.hidden_width, width, head_in,
+                             head_hidden, rows);
+    SPC_CUDA(spc_add_inputs_product_relu_bf16(device.stream, head_hidden, width, width, critic_inputs, weights.head_wc,
+                                              shape.critic_input_pad, rows));
+}
+
+// The bf16 head (PolicyDesign::fp32_heads == false), shared by both passes: the same two layers as two bf16
+// products, each rounded once, as torch.addmm computes them under bf16 autocast. head_in is the trunk's bf16 output;
+// out may be head_in's buffer (the second product no longer reads it). critic_inputs: head_first_layer_bf16.
+void head_forward_bf16(gpu::Device &device, const Policy &policy, Network network, const uint16_t *head_in,
+                       uint16_t *head_hidden, uint16_t *out, int rows, const uint16_t *critic_inputs) {
+    const PolicyShape &shape = policy.shape;
+    const NetworkWeights &weights = policy.weights[network_index(network)];
+    const int width = head_width(shape, network);
+    head_first_layer_bf16(device, policy, network, head_in, critic_inputs, head_hidden, rows);
     gpu::linear_forward_bf16(device, weights.head_w2, weights.head_b2, width, head_output_width(shape, network),
                              head_hidden, out, rows);
 }
@@ -181,10 +214,17 @@ PolicyShape policy_shape(const PolicyObservationLayout &observation, const Polic
     const int traffic_column = boundary_column + observation.boundary_slot_count * observation.boundary_feature_count;
     const int count_column =
         traffic_column + observation.traffic_control_slot_count * observation.traffic_control_feature_count;
-    SPC_CHECK(count_column + observation.valid_count_feature_count == observation.row_float_count,
+    const int critic_column = count_column + observation.valid_count_feature_count;
+    SPC_CHECK(observation.critic_feature_count >= 0, "{} value-head-only columns", observation.critic_feature_count);
+    SPC_CHECK(critic_column + observation.critic_feature_count == observation.row_float_count,
               "observation blocks end at column {} but a row has {} values",
-              count_column + observation.valid_count_feature_count, observation.row_float_count);
+              critic_column + observation.critic_feature_count, observation.row_float_count);
     SPC_CHECK(observation.valid_count_feature_count == 4, "expected four valid-count columns");
+    SPC_CHECK(observation.critic_feature_count == 0 || design.shared_network,
+              "value-head-only inputs (env.reward_mode: carl) are implemented for the shared network only "
+              "(extensions.shared_network: true)");
+    shape.critic_input_column = critic_column;
+    shape.critic_input_pad = (observation.critic_feature_count + 7) / 8 * 8;
 
     auto add_encoder = [&](const char *name, int width, int column, int slot_count, int raw_feature_count,
                            int one_hot_type_count, int one_hot_state_count, int count_column_or_minus_one) {
@@ -318,6 +358,10 @@ ParamLayout param_layout(const PolicyShape &shape) {
         offsets.head_b1 = add(head + "0.bias", {width});
         offsets.head_w2 = add(head + "2.weight", {out_width, width});
         offsets.head_b2 = add(head + "2.bias", {out_width});
+        if (network == Network::critic && has_critic_inputs(shape)) {
+            // ours: the weight of the value head's own inputs in its first layer (policy.hpp file comment)
+            offsets.head_wc = add(head + "value_inputs.weight", {width, shape.critic_input_pad});
+        }
         offsets.end = layout.total_count;
     }
     return layout;
@@ -386,6 +430,10 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const F
         }
         add_layer(1.0, shape.sizes.hidden_width, head_width(shape, network), false, false);
         add_layer(1.0, head_width(shape, network), head_output_width(shape, network), false, false);
+        if (network == Network::critic && has_critic_inputs(shape)) {
+            // the value-head-only inputs' product (read from the observation: no input gradient), padded as computed
+            add_layer(1.0, shape.critic_input_pad, head_width(shape, network), true, false);
+        }
     }
     return flops;
 }
@@ -501,6 +549,10 @@ void policy_create(gpu::Device &device, Policy &policy, const PolicyShape &shape
             }
             weights.head_w2 = gpu::device_alloc<uint16_t>(device, out_width * width, prefix + "head.w2");
             weights.head_b2 = gpu::device_alloc<uint16_t>(device, out_width, prefix + "head.b2");
+            if (offsets.head_wc >= 0) {
+                weights.head_wc =
+                    gpu::device_alloc<uint16_t>(device, width * (size_t) shape.critic_input_pad, prefix + "head.wc");
+            }
         }
     }
 }
@@ -615,6 +667,10 @@ void policy_refresh_weights(gpu::Device &device, Policy &policy) {
             }
             SPC_CUDA(spc_cast_linear_bf16(device.stream, policy.params + offsets.head_w2, policy.params + offsets.head_b2,
                                           (int64_t) out_width * width, out_width, weights.head_w2, weights.head_b2));
+            if (offsets.head_wc >= 0) {
+                SPC_CUDA(spc_f32_to_bf16(device.stream, policy.params + offsets.head_wc, weights.head_wc,
+                                         (int64_t) width * shape.critic_input_pad));
+            }
         }
     }
 }
@@ -706,6 +762,10 @@ void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspa
     }
     workspace.logits = gpu::device_alloc<float>(device, rows * shape.sizes.action_count, "inference.logits");
     workspace.values = gpu::device_alloc<float>(device, rows, "inference.values");
+    if (has_critic_inputs(shape)) {
+        workspace.critic_inputs =
+            gpu::device_alloc<uint16_t>(device, rows * shape.critic_input_pad, "inference.critic_inputs");
+    }
     workspace.fp8_amax = gpu::device_alloc<uint32_t>(device, 1, "inference.fp8_amax");
     if (relu_trunk(shape)) {
         // native FP8 trunk (small: a rollout batch of codes)
@@ -872,6 +932,7 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
     // both networks read the same decoded inputs: prepared on the main stream, in front of the fork
     device_stage(device, "inference inputs");
     encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, rows_f32, row_index, row_count);
+    critic_inputs_prepare(device, shape, workspace.critic_inputs, observation_rows, rows_f32, row_index, row_count);
     device_stage(device, "inference encoders");
     const uint32_t all_encoders = (uint32_t) ((1ull << shape.encoders.size()) - 1);
     if (shared_network(shape)) {
@@ -931,7 +992,8 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
         }
         for (Network network : {Network::actor, Network::critic}) {
             float *out = network == Network::actor ? workspace.logits : workspace.values;
-            head_forward_bf16(device, policy, network, current, next, workspace.features_critic, row_count);
+            head_forward_bf16(device, policy, network, current, next, workspace.features_critic, row_count,
+                              workspace.critic_inputs);
             SPC_CUDA(spc_bf16_to_f32(device.stream, workspace.features_critic, row_count,
                                      head_output_width(shape, network), out, nullptr));
         }
@@ -982,7 +1044,7 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
         if (!fp32_heads(shape)) {
             // bf16 heads: both layers in the trunk's two buffers (the output over the trunk's output, which nothing
             // reads any more), then the cast of the logits or values
-            head_forward_bf16(device, policy, network, current, next, current, row_count);
+            head_forward_bf16(device, policy, network, current, next, current, row_count, nullptr);
             SPC_CUDA(spc_bf16_to_f32(device.stream, current, row_count, head_output_width(shape, network), out, nullptr));
         } else if (policy.inference_head_on_tensor_cores) {
             // the head's first layer reads the trunk's bf16 output directly (current, after the last swap)
@@ -1020,7 +1082,7 @@ int64_t train_workspace_bytes_per_row(const PolicyShape &shape, const Fp8Options
     const int64_t hidden = shape.sizes.hidden_width;
     const int64_t head = widest_head_width(shape);
     const int64_t out = widest_head_output_width(shape);
-    int64_t bytes = 0;
+    int64_t bytes = 2 * (int64_t) shape.critic_input_pad;  // the value-head-only inputs (bf16)
     const bool block = fp8_block_scaling(fp8) && relu_trunk(shape);
     if (fp8_native_trunk(fp8) && relu_trunk(shape)) {
         for (int layer = 0; layer < shape.sizes.backbone_layer_count; ++layer) bytes += trunk_input_width(shape, layer);
@@ -1108,6 +1170,9 @@ void train_workspace_create(gpu::Device &device, TrainWorkspace &workspace, cons
     const size_t out = widest_head_output_width(shape);
     workspace.row_capacity = row_capacity;
     encoder_inputs_create(device, workspace.inputs, shape, rows, "train.");
+    if (has_critic_inputs(shape)) {
+        workspace.critic_inputs = gpu::device_alloc<uint16_t>(device, rows * shape.critic_input_pad, "train.critic_inputs");
+    }
     int max_encoder_width = 0, max_feature_pad = 0, max_slot_count = 0;
     const bool block = fp8_block_scaling(fp8) && relu_trunk(shape);
     for (const EncoderShape &encoder : shape.encoders) {
@@ -1267,6 +1332,7 @@ void policy_prepare_chunk(gpu::Device &device, const Policy &policy, TrainWorksp
               row_count, workspace.row_capacity);
     device_stage(device, "prepare encoder inputs");
     encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, nullptr, row_index, row_count);
+    critic_inputs_prepare(device, shape, workspace.critic_inputs, observation_rows, nullptr, row_index, row_count);
     device_stage(device, "other");
 }
 
@@ -1317,16 +1383,15 @@ void heads_forward_train_side_by_side(gpu::Device &device, const Policy &policy,
 
 // The bf16 head of one network in the training pass: it reads the trunk's bf16 output; the loss reads the output
 // as float32 (the reference's logits.float() and value.float()). The backward pass takes the hidden layer's ReLU
-// mask from its stored output (spc_head_output_backward_bf16).
+// mask from its stored output (spc_head_output_backward_bf16). critic_inputs: head_first_layer_bf16.
 void head_forward_train_bf16(gpu::Device &device, const Policy &policy, Network network, const uint16_t *trunk_out,
-                             const HeadBuffersBf16 &head, int row_count) {
+                             const HeadBuffersBf16 &head, int row_count, const uint16_t *critic_inputs) {
     const PolicyShape &shape = policy.shape;
     const NetworkWeights &weights = policy.weights[network_index(network)];
     const int width = head_width(shape, network);
     // head_forward_bf16's two products, each a stage of its own
     device_stage(device, "forward head");
-    gpu::linear_forward_relu_bf16(device, weights.head_w1, weights.head_b1, shape.sizes.hidden_width, width, trunk_out,
-                                  head.hidden, row_count);
+    head_first_layer_bf16(device, policy, network, trunk_out, critic_inputs, head.hidden, row_count);
     device_stage(device, "forward head output layer");
     gpu::linear_forward_bf16(device, weights.head_w2, weights.head_b2, width, head_output_width(shape, network),
                              head.hidden, head.out_bf16, row_count);
@@ -1544,7 +1609,7 @@ void policy_forward_train(gpu::Device &device, const Policy &policy, Network net
         head_forward(device, policy, network, workspace.head_in, workspace.head_hidden, workspace.head_out, row_count);
     } else {
         head_forward_train_bf16(device, policy, network, workspace.trunk_in[shape.sizes.backbone_layer_count],
-                                head_buffers_bf16(workspace, false), row_count);
+                                head_buffers_bf16(workspace, false), row_count, nullptr);
     }
     device_stage(device, "other");
 }
@@ -1560,8 +1625,10 @@ void policy_forward_train_shared(gpu::Device &device, const Policy &policy, Trai
     if (shared_heads_side_by_side(shape)) {
         heads_forward_train_side_by_side(device, policy, trunk_out, workspace, row_count);
     } else {
-        head_forward_train_bf16(device, policy, Network::actor, trunk_out, head_buffers_bf16(workspace, false), row_count);
-        head_forward_train_bf16(device, policy, Network::critic, trunk_out, head_buffers_bf16(workspace, true), row_count);
+        head_forward_train_bf16(device, policy, Network::actor, trunk_out, head_buffers_bf16(workspace, false), row_count,
+                                nullptr);
+        head_forward_train_bf16(device, policy, Network::critic, trunk_out, head_buffers_bf16(workspace, true), row_count,
+                                workspace.critic_inputs);
     }
     device_stage(device, "other");
 }
@@ -1609,6 +1676,14 @@ void head_backward_bf16(gpu::Device &device, Policy &policy, Network network, Tr
     SPC_CUDA(spc_accumulate_bf16(device.stream, workspace.grad_weight, grads + offsets.head_w1,
                                  (int64_t) width * hidden));
     SPC_CUDA(spc_accumulate_bf16(device.stream, workspace.grad_bias, grads + offsets.head_b1, width));
+    if (offsets.head_wc >= 0) {
+        // the weight of the value-head-only inputs: the same product with the inputs in place of the trunk's output
+        // (the bias gradient it writes again is head_b1's, added above)
+        gpu::linear_backward_weight_bias_bf16(device, workspace.critic_inputs, shape.critic_input_pad, width,
+                                              grad_hidden, workspace.grad_weight, workspace.grad_bias, row_count);
+        SPC_CUDA(spc_accumulate_bf16(device.stream, workspace.grad_weight, grads + offsets.head_wc,
+                                     (int64_t) width * shape.critic_input_pad));
+    }
     device_stage(device, "backward head input gemm");
     gpu::linear_backward_input_drelu_bf16(device, weights.head_w1, hidden, width, grad_hidden,
                                           workspace.trunk_mask[layer_count], grad_trunk_out, row_count);

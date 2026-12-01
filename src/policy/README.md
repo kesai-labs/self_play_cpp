@@ -10,11 +10,13 @@ Port of `opengigaflow/ocean/torch.py` (`Drive`, `DriveBackbone`) and `opengigafl
 
 ## Network designs
 `PolicyDesign` (in `PolicyShape`, from the config) selects between the reference's design and the parts of the
-second one, which exists because it is faster on the GPU (user's ablation of 2026-11-21):
+second one, which exists because it is faster on the GPU (user's ablation of 2026-11-21). Since 2026-12-01 the
+config's defaults are all parts of the second design with native FP8 (root `README.md` section 4.3);
+`config_set_reference_design` gives the reference's:
 
 | Part | Config key | What changes | Update step on an RTX PRO 6000 (393,216 rows) |
 |---|---|---|---|
-| reference | defaults | GELU trunk, LayerNorm encoders | 214.0 ms, MFU 44.3 % |
+| reference | `config_set_reference_design` (the defaults until 2026-12-01) | GELU trunk, LayerNorm encoders | 214.0 ms, MFU 44.3 % |
 | ReLU trunk | `policy.backbone_activation=relu` (the reference has this key) | no pass over the activations for the activation: the first ReLU is the encoder kernels' last store, the others are epilogues of the matrix products (`gpu/linear.hpp`), the backward pass masks inside the input-gradient products, which read ReLU bit masks; the bias gradients come out of the weight-gradient products. The encoder kernels write the first mask. Left: one pass per hidden layer that writes its mask, and the two casts at the float32 head | 202.9 ms, MFU 46.7 % |
 | RMSNorm encoders | `extensions.encoder_norm=rms_norm` (this trainer only) | `torch.nn.RMSNorm(width, eps=1e-5)` in place of `nn.LayerNorm`: no mean, no bias. The parameters `<encoder>.1.bias` do not exist (2,304 fewer; 80 tensors instead of 92). The backward kernel needs two row reductions instead of four | 199.5 ms, MFU 47.4 % |
 | second design | both | | **187.9 ms, MFU 50.5 %**; rollout inference of 32,768 rows 5.03 -> 4.53 ms. In a 300-epoch run on 7 GPUs: 201 against 228 ms per minibatch step, epoch MFU 49.0 against 44.5 % |
@@ -28,6 +30,14 @@ second one, which exists because it is faster on the GPU (user's ablation of 202
   backbone and both heads of the design with two networks.
 - Checkpoints record the design, including the heads' precision and whether the backbone is shared, and refuse to
   load into another one (`ppo/checkpoint.hpp`).
+- **Value-head-only inputs** (ours, 2026-11-27, for `env.reward_mode: carl`; `policy.hpp` file comment): the
+  observation's last `critic_feature_count` columns (9, the CaRL reward's state: `sim/README.md` "CaRL reward mode")
+  reach only the critic head, `relu(trunk_out @ W1^T + b1 + inputs @ Wc^T)` with `critic_head.value_inputs.weight`
+  [256][16] (zero at the start, padding columns stay 0, AdamW like the encoders' first layers). Shared network only;
+  its heads then compute one after the other instead of side by side, and the NVFP4 trunk (side by side only) is
+  unavailable. Tests: `tests/policy/test_critic_inputs.cpp` (layout and initialization; logits keep their bits
+  whatever the inputs; with a zero weight the outputs are the network's without the inputs, bit-identical on an RTX
+  5090; the weight's gradient against a host sum) and `tests/gpu/test_dense.cpp` (both kernels bit for bit).
 - The ReLU trunk's forward pass is bit-identical to the reference's (`backbone_activation: relu` there). Its weight
   gradients are too while cuBLASLt makes one pass over the rows; for large batches it splits the rows into groups
   and adds the groups in float32, which is closer to the exactly rounded product than what PyTorch calls (98.5 %

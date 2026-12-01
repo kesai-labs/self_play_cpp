@@ -148,8 +148,9 @@ std::expected<LoadedTrainerState, std::string> checkpoint_load_trainer_state(con
     std::string recorded_optimizer = metadata_value(*file, "optimizer");
     if (recorded_optimizer.empty()) recorded_optimizer = "adamw";  // states written before the key existed
     if (recorded_optimizer != optimizer) {
-        return std::unexpected(std::format("{}: the file holds the state of the optimizer {}, the configuration says {} "
-                                           "(extensions.optimizer)",
+        return std::unexpected(std::format("{}: the file holds the state of the optimizer {}, not {}: a run continues "
+                                           "only with its own optimizer (the trainer steps with muon; adamw alone was "
+                                           "the setting extensions.optimizer=adamw until 2026-12-01)",
                                            path, recorded_optimizer, optimizer));
     }
     LoadedTrainerState state;

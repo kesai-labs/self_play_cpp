@@ -39,7 +39,8 @@ extern "C" {
 
 /* One agent's observation row (drive.py num_obs, drive.h compute_observation_size), float32, column order:
  * ego, context (reward coefficients when reward_conditioning, then num_goals * goal features), partner slots,
- * lane slots, boundary slots, traffic-control slots, valid counts (lane, boundary, partner, traffic control). */
+ * lane slots, boundary slots, traffic-control slots, valid counts (lane, boundary, partner, traffic control), and
+ * in reward_mode carl the value head's own columns (drive.h write_carl_critic_obs; not the reference's). */
 typedef struct SimObservationLayout {
     int ego_feature_count;                 /* EGO_FEATURES */
     int reward_coefficient_count;          /* NUM_REWARD_COEFS when reward_conditioning, else 0 */
@@ -57,6 +58,8 @@ typedef struct SimObservationLayout {
     int traffic_control_type_count;        /* NUM_TRAFFIC_CONTROL_TYPES */
     int traffic_control_state_count;       /* NUM_TRAFFIC_CONTROL_STATES */
     int valid_count_feature_count;         /* OBS_VALID_COUNT_FEATURES */
+    int critic_feature_count;              /* CARL_CRITIC_FEATURES in reward_mode carl, else 0: for the value head
+                                              only, never the actor's input */
     int row_float_count;                   /* sum of all the above blocks */
 } SimObservationLayout;
 
@@ -216,9 +219,13 @@ float sim_test_average_nearest_z(int reference, const float *dist, const float *
 int sim_test_subsample_road_rows(int reference, uint64_t seed, int *lane_order, int lanes_found, int lanes_kept,
                                  int *edge_order, int edges_found, int edges_kept, uint64_t state_after[4]);
 
-/* Log keys of my_log, in its insertion order; the eval-only keys come last and are present only when
- * compute_eval_metrics is set. */
-#define SIM_LOG_KEY_CAPACITY 40
+/* Log keys of my_log, in its insertion order; the eval-only keys come next and are present only when
+ * compute_eval_metrics is set. Ours, not the reference's: in reward_mode carl the four keys carl/<penalty>_share
+ * come last (the mean over agents of the share of an agent's distance spent in that state penalty, weighted by
+ * severity: drive.h carl_state_severities), and the eval-only keys before them are NaN without compute_eval_metrics
+ * (keys are positional; a NaN value is no metric: env/env_metrics.cpp). sim_log_key_count gives the reference's
+ * counts; a carl-mode log has SIM_LOG_KEY_CAPACITY values. */
+#define SIM_LOG_KEY_CAPACITY 44
 int sim_log_key_count(int compute_eval_metrics);
 const char *sim_log_key_name(int key_idx);
 /* Values of one my_log dict, as the float32 values the binding hands to Python: values[k] belongs to key k. */

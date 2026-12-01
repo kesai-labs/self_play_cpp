@@ -350,6 +350,26 @@ static const int ROAD_OFFSETS[ROAD_QUERY_CELL_COUNT][2]
 #define COMFORT_ACCEL_THRESHOLD_MPS2 3.0f
 #define COMFORT_JERK_THRESHOLD_MPS3 5.0f
 
+// Reward mode (env.reward_mode; sim/README.md "CaRL reward mode")
+#define REWARD_MODE_GIGAFLOW 0 // the reference's summed reward
+#define REWARD_MODE_CARL 1     // the goal reward times the factors of the ride's soft penalties
+// The soft penalties that are states, counted per ride by the share of its distance spent in them (Agent.ride_*)
+#define CARL_LANE_CENTER 0
+#define CARL_WRONG_WAY 1
+#define CARL_OVERSPEED 2
+#define CARL_REVERSE 3
+#define CARL_STATE_PENALTIES 4
+// The comfort parts, compute_metrics' three tests (longitudinal accel, lateral accel, jerk); each counts once per ride
+#define CARL_COMFORT_PARTS 3
+#define CARL_LANE_CENTER_GRACE_M 0.5f    // CaRL (nuPlan): no lane-centre penalty within 0.5 m of the centre
+#define CARL_OVERSPEED_FULL_MPS 2.23f    // CaRL: the speeding penalty is full at 8 km/h over the limit
+#define CARL_REVERSE_SPEED_MPS 0.01f     // compute_rewards' reversing test (sim_speed_signed below its negative)
+#define CARL_RIDE_DISTANCE_NORM_M 100.0f // the critic's ride-distance input: metres / 100, capped at 4
+#define CARL_RIDE_DISTANCE_INPUT_MAX 4.0f
+// The value-head-only observation columns behind the valid counts: ride distance, the four state shares, the three
+// comfort part flags, the ride's factor so far (write_carl_critic_obs)
+#define CARL_CRITIC_FEATURES 9
+
 // obs_html_frame array field counts
 #define AGENT_F32_GOAL_RADIUS_IDX 12
 // sim_x/y/z, heading, length, width, speed, steering, accel_long, accel_lat, jerk_long, jerk_lat, goal_radius

@@ -3,6 +3,7 @@
 #include "base/check.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace spc {
@@ -47,6 +48,8 @@ void env_metric_sums_accumulate(EnvMetricSums &sums, const SimLogValues &log) {
     const double weight = static_cast<double>(log.values[special_keys().episode_count]);  // float(i.get("n", 1.0))
     for (int key_idx = 0; key_idx < log.count; ++key_idx) {
         const double value = static_cast<double>(log.values[key_idx]);
+        // a key the configuration does not compute (sim_api.h: the eval-only keys of a reward_mode carl training)
+        if (std::isnan(value)) continue;
         sums.present[key_idx] = true;
         if (is_episode_sum_key(key_idx)) {
             sums.value_sum[key_idx] += value;

@@ -5,15 +5,19 @@
   repository, whose `maps/` holds the default training set, `maps/README.md`), `SPC_NUMA_BIND=0` (no NUMA binding), `SPC_COMM_GPU_REDUCE`, `SPC_MPI_INIT_TIMEOUT_SECONDS` (see
   `src/comm/README.md`). SIGINT or SIGTERM ends the run after the current epoch with a checkpoint.
 - `spc_bench` (`bench_update.cpp`): stage-by-stage GPU timing of the update and of the inference pass on synthetic
-  data. `spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design]`, design = `reference`
-  (default), `relu`, `rms`, `second` (the second network design: ReLU trunk and RMSNorm encoders),
+  data. `spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8] [optimizer]`; the
+  defaults of the last three are the trainer's (since 2026-12-01; before they were `reference disabled adamw`).
+  design = `reference`, `relu`, `rms`, `second` (the second network design: ReLU trunk and RMSNorm encoders),
   `second_bf16_heads` (the second design with `policy.fp32_heads=false`) or `second_bf16_heads_shared` (that with
-  `extensions.shared_network=true`: one backbone for actor and critic). A sixth argument `disabled` (default),
-  `emulated`, `native`, `native_tensor` or `nvfp4` runs the FP8 emulation (`fp8_emulation=all`), its native products
+  `extensions.shared_network=true`: one backbone for actor and critic; the default). fp8 = `disabled` (the default
+  for the designs with float32 heads), `emulated`, `native` (the default for the designs with bf16 heads),
+  `native_tensor` or `nvfp4`: the FP8 emulation (`fp8_emulation=all`), its native products
   (`fp8_kernels=native`, with the trainer's default scales `fp8_scaling=tensor_sticky`), the native products
   with `fp8_scaling=tensor` (the emulation's numbers) or the NVFP4 trunk (`fp8_scaling=nvfp4`, shared design
-  only); the options come from `trainer_fp8_options`, so the
-  benchmark times what a training with these settings runs. MFU then counts native products against the FP8 peak. The stage
+  only); the options come from `trainer_fp8_options`, so the benchmark times what a training with these settings
+  runs. optimizer = `muon` (the default: the trainer's Muon and AdamW, the stage "optimizer step: muon") or
+  `adamw` (AdamW for every parameter, the reference's update, which the trainer no longer runs). MFU counts native
+  products against the FP8 peak. The stage
   table runs the stages one by one; the `inference of ... rows` line below it is the real, overlapped inference
   pass. `spc_bench peak [seconds]` repeats the bf16 and FP8 peak measurements; `spc_bench fp8 [rows] [repeats]`
   (`bench_fp8.cpp`) times the trunk's weight gradients as bf16, native FP8 and cuBLASLt FP8 (the gate of the native

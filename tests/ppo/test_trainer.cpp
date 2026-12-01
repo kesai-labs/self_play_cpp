@@ -36,8 +36,20 @@ constexpr const char *TINY_OVERRIDES[] = {
     "runtime.measure_tensor_core_peak=false", "runtime.pin_workers=false", "tb=true",
 };
 
+// The reference's design as overrides: config_set_reference_design's seven keys (the defaults are the best
+// configuration since 2026-12-01). The tests walk from it to this trainer's design options, as the defaults did before;
+// the binary gets it on its command line (run_trainer_binary). the_defaults_train_the_best_configuration_... checks
+// that the two agree.
+constexpr const char *REFERENCE_DESIGN_OVERRIDES[] = {
+    "policy.backbone_activation=gelu", "policy.fp32_heads=true",         "train.tf32=false",
+    "extensions.encoder_norm=layer_norm", "extensions.shared_network=false", "extensions.fp8_emulation=disabled",
+    "extensions.fp8_kernels=emulated",
+};
+
+// The tiny configuration with the reference's design (and Muon, the trainer's only optimizer).
 TrainerConfig tiny_config(const std::string &data_dir) {
     TrainerConfig config;
+    config_set_reference_design(config);
     for (const char *override_text : TINY_OVERRIDES) {
         ConfigResult result = config_apply_override(config, override_text);
         if (!result) test::note(result.error());
@@ -79,9 +91,14 @@ struct BinaryRun {
 };
 
 // Starts the trainer binary on the tiny configuration for one epoch: for runs that must end with an error, which
-// ends the process. extra_overrides: further "section.key=value" arguments.
-BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &extra_overrides) {
+// ends the process. extra_overrides: further "section.key=value" arguments. reference_design: the reference's design
+// first (as tiny_config), else the defaults' (the best configuration).
+BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &extra_overrides,
+                             bool reference_design = true) {
     std::string command = std::format("SPC_RESOURCE_ROOT='{}' '{}' train", SPC_REPO_ROOT, SPC_TRAIN_BINARY);
+    if (reference_design) {
+        for (const char *override_text : REFERENCE_DESIGN_OVERRIDES) command += std::format(" {}", override_text);
+    }
     for (const char *override_text : TINY_OVERRIDES) command += std::format(" {}", override_text);
     const std::string log_path = data_dir + "_binary.log";
     command += std::format(" train.data_dir='{}' run_name={} train.stop_after_epochs=1 {} > '{}' 2>&1", data_dir,
@@ -591,42 +608,64 @@ TEST_CASE(bf16_heads_train_reproducibly_and_keep_their_precision) {
 #endif
 }
 
-// One backbone for actor and critic (extensions.shared_network=true) on top of the second design with bf16 heads,
-// through the whole trainer: it trains, is reproducible bit for bit, writes its one backbone once, resumes, starts a
-// new run from its model file, and is not exchanged with a run of two backbones.
-// extensions.optimizer=muon: a run trains reproducibly, another model than AdamW's, records its optimizer (Muon's
-// momentum in the first moments of the hidden matrices, their second moments zero), continues on a relaunch, and is
-// not continued by a relaunch with AdamW.
-TEST_CASE(muon_trains_reproducibly_records_its_optimizer_and_is_not_continued_by_adamw) {
-    auto muon = [](const std::string &dir) {
-        TrainerConfig config = tiny_config(dir);
-        REQUIRE(config_apply_override(config, "extensions.optimizer=muon").has_value());
-        REQUIRE(config_validate(config).has_value());
+// The defaults (since 2026-12-01 the best configuration: the second design with bf16 heads and one shared network,
+// native FP8, Muon) through the whole trainer: a run trains reproducibly, writes its design and settings, keeps
+// Muon's momentum in the first moments of the hidden matrices (their second moments zero), records its optimizer and
+// continues on a relaunch. The trainer state of an AdamW run (the setting extensions.optimizer=adamw until
+// 2026-12-01) is refused, and REFERENCE_DESIGN_OVERRIDES are config_set_reference_design's design.
+TEST_CASE(the_defaults_train_the_best_configuration_with_muon_reproducibly) {
+    {
+        TrainerConfig by_overrides, by_call;
+        for (const char *override_text : REFERENCE_DESIGN_OVERRIDES) {
+            REQUIRE(config_apply_override(by_overrides, override_text).has_value());
+        }
+        config_set_reference_design(by_call);
+        CHECK(config_to_yaml(by_overrides, true) == config_to_yaml(by_call, true));
+    }
+    auto defaults = [](const std::string &dir) {
+        TrainerConfig config;
+        for (const char *override_text : TINY_OVERRIDES) {
+            REQUIRE(config_apply_override(config, override_text).has_value());
+        }
+        config.train.data_dir = dir;
+        config.run_name = fs::path(dir).filename().string();
+        ConfigResult valid = config_validate(config);
+        if (!valid) test::note(valid.error());
+        REQUIRE(valid.has_value());
         return config;
     };
-    const std::string first_dir = fresh_dir("trainer_muon_first"), second_dir = fresh_dir("trainer_muon_second");
-    const std::string adamw_dir = fresh_dir("trainer_muon_adamw");
-    run(muon(first_dir), 3);
-    run(muon(second_dir), 3);
-    run(tiny_config(adamw_dir), 3);
+    const std::string first_dir = fresh_dir("trainer_defaults_first");
+    const std::string second_dir = fresh_dir("trainer_defaults_second");
+    run(defaults(first_dir), 3);
+    run(defaults(second_dir), 3);
     const std::string first_model = read_file(first_dir + "/final_model.safetensors");
     CHECK(first_model.size() > 100000);
     CHECK(first_model == read_file(second_dir + "/final_model.safetensors"));
-    CHECK(first_model != read_file(adamw_dir + "/final_model.safetensors"));
     const std::string metrics = read_file(first_dir + "/metrics.jsonl");
     CHECK_EQ(line_count(metrics), 3);
     for (const char *not_a_number : {":nan", ":-nan", ":inf", ":-inf", ":NaN", ":Infinity", ":-Infinity", ":null"}) {
         if (metrics.find(not_a_number) != std::string::npos) test::note(std::format("metrics.jsonl has a '{}'", not_a_number));
         CHECK(metrics.find(not_a_number) == std::string::npos);
     }
-    CHECK(read_file(first_dir + "/config_full.yaml").find("  optimizer: muon\n") != std::string::npos);
+    CHECK(metrics.find("\"losses/policy_loss\":") != std::string::npos);
 
+    // the design in the model file; the settings in config_full.yaml, which has no optimizer setting any more
+    auto model = safetensors_read(first_dir + "/final_model.safetensors");
+    REQUIRE(model.has_value());
+    CHECK_EQ(metadata_value(*model, "design.trunk_activation"), "relu");
+    CHECK_EQ(metadata_value(*model, "design.encoder_norm"), "rms_norm");
+    CHECK_EQ(metadata_value(*model, "design.head_precision"), "bfloat16");
+    CHECK_EQ(metadata_value(*model, "design.shared_network"), "true");
+    const std::string full_yaml = read_file(first_dir + "/config_full.yaml");
+    CHECK(full_yaml.find("  shared_network: true\n  fp8_emulation: all\n  fp8_gradient_format: e5m2\n"
+                         "  fp8_kernels: native\n  fp8_scaling: tensor_sticky\n  muon_momentum: 0.98\n")
+          != std::string::npos);
+    CHECK(full_yaml.find("optimizer") == std::string::npos);
+
+    // Muon's momentum in the first moments of the hidden matrices, their second moments zero
     auto state = safetensors_read(first_dir + "/trainer_state.safetensors");
     REQUIRE(state.has_value());
     CHECK_EQ(metadata_value(*state, "optimizer"), "muon");
-    auto adamw_state = safetensors_read(adamw_dir + "/trainer_state.safetensors");
-    REQUIRE(adamw_state.has_value());
-    CHECK_EQ(metadata_value(*adamw_state, "optimizer"), "adamw");
     for (const char *name : {"actor_backbone.backbone.1.weight", "critic_head.0.weight", "actor_backbone.lane_encoder.3.weight"}) {
         const TensorEntry *first = state->find(std::string("adam_first_moment/") + name);
         const TensorEntry *second = state->find(std::string("adam_second_moment/") + name);
@@ -637,23 +676,37 @@ TEST_CASE(muon_trains_reproducibly_records_its_optimizer_and_is_not_continued_by
         CHECK(std::all_of(second_moment.begin(), second_moment.end(), [](float value) { return value == 0.0f; }));
     }
 
-    // a relaunch with the same setting continues the run
-    run(muon(first_dir), 1);
+    // a relaunch continues the run
+    run(defaults(first_dir), 1);
     state = safetensors_read(first_dir + "/trainer_state.safetensors");
     REQUIRE(state.has_value());
     CHECK_EQ(metadata_value(*state, "epoch"), "4");
 #ifdef SPC_TRAIN_BINARY
-    // a relaunch with AdamW is refused with a message that names the setting, and leaves the run as it was
-    const BinaryRun relaunch = run_trainer_binary(first_dir, "");
-    const bool refused = relaunch.exit_code != 0 && relaunch.output.find("extensions.optimizer") != std::string::npos;
+    // the trainer state of an AdamW run (this one, recorded as AdamW's) is refused with a message that names both
+    // optimizers, and stays as it was
+    const std::string adamw_dir = fresh_dir("trainer_defaults_adamw_state");
+    fs::create_directories(adamw_dir);
+    std::vector<std::pair<std::string, std::string>> adamw_metadata;
+    for (std::pair<std::string, std::string> entry : state->metadata) {
+        if (entry.first == "optimizer") entry.second = "adamw";
+        adamw_metadata.push_back(std::move(entry));
+    }
+    REQUIRE(safetensors_write(adamw_dir + "/trainer_state.safetensors", state->tensors, adamw_metadata).has_value());
+    const BinaryRun relaunch = run_trainer_binary(adamw_dir, "", false);
+    const bool refused = relaunch.exit_code != 0 &&
+                         relaunch.output.find("holds the state of the optimizer adamw, not muon") != std::string::npos;
     if (!refused) test::note(relaunch.output);
     CHECK(refused);
-    auto untouched = safetensors_read(first_dir + "/trainer_state.safetensors");
+    auto untouched = safetensors_read(adamw_dir + "/trainer_state.safetensors");
     REQUIRE(untouched.has_value());
     CHECK_EQ(metadata_value(*untouched, "epoch"), "4");
+    CHECK_EQ(metadata_value(*untouched, "optimizer"), "adamw");
 #endif
 }
 
+// One backbone for actor and critic (extensions.shared_network=true) on top of the second design with bf16 heads,
+// through the whole trainer: it trains, is reproducible bit for bit, writes its one backbone once, resumes, starts a
+// new run from its model file, and is not exchanged with a run of two backbones.
 TEST_CASE(a_shared_network_trains_reproducibly_and_keeps_its_one_backbone) {
     auto bf16_heads = [](const std::string &dir, bool shared_network = true) {
         TrainerConfig config = tiny_config(dir);

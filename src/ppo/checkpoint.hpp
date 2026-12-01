@@ -19,10 +19,11 @@
 // without a recorded design given to an RMSNorm layout (its norm biases would otherwise be ignored). What cannot be
 // caught is a file without a recorded design whose trunk activation differs from the configuration's.
 //
-// A trainer state also records its optimizer (metadata "optimizer": "adamw" or "muon", extensions.optimizer), and
-// loading refuses a state of another optimizer than the configured one: with Muon the first moment of a hidden weight
-// matrix is Muon's momentum buffer and its second moment is zero (ppo/ppo_update.hpp), which AdamW would misread.
-// States written before the key existed (2026-11-26) are AdamW's.
+// A trainer state also records its optimizer (metadata "optimizer": "adamw" or "muon"), and loading refuses a state
+// of another optimizer than the caller's: with Muon the first moment of a hidden weight matrix is Muon's momentum
+// buffer and its second moment is zero (ppo/ppo_update.hpp), which AdamW would misread. The trainer writes and
+// expects "muon" (since 2026-12-01; until then the setting extensions.optimizer chose), so it refuses the states of
+// AdamW runs. States written before the key existed (2026-11-26) are AdamW's.
 #pragma once
 
 #include "policy/policy.hpp"

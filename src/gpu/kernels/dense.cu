@@ -690,6 +690,39 @@ __global__ void split_f32_bf16x3_kernel(const float *values, uint16_t *high_out,
     low_out[i] = (uint16_t) f32_to_bf16_bits(low);
 }
 
+// spc_gather_columns_bf16: one thread per value of out ([row_count][pad])
+__global__ void gather_columns_bf16_kernel(const uint16_t *rows, const float *rows_f32, const int32_t *row_index,
+                                           int64_t row_stride, int32_t column, int32_t count, int32_t pad,
+                                           uint16_t *out, int64_t n) {
+    int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x;
+    if (i >= n) return;
+    const int64_t batch_row = i / pad;
+    const int32_t c = (int32_t) (i % pad);
+    float value = 0.0f;
+    if (c < count) {
+        const int64_t row = row_index != nullptr ? (int64_t) row_index[batch_row] : batch_row;
+        const int64_t at = row * row_stride + column + c;
+        value = rows_f32 != nullptr ? rows_f32[at] : f16_bits_to_f32(rows[at]);
+    }
+    out[i] = (uint16_t) f32_to_bf16_bits(value);
+}
+
+// spc_add_inputs_product_relu_bf16: one thread per hidden value ([row_count][width])
+__global__ void add_inputs_product_relu_bf16_kernel(uint16_t *hidden, int64_t hidden_stride, int32_t width,
+                                                    const uint16_t *inputs, const uint16_t *weight, int32_t pad,
+                                                    int64_t n) {
+    int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x;
+    if (i >= n) return;
+    const int64_t row = i / width;
+    const int32_t j = (int32_t) (i % width);
+    const uint16_t *x = inputs + row * pad;
+    const uint16_t *w = weight + (int64_t) j * pad;
+    float sum = 0.0f;
+    for (int32_t k = 0; k < pad; ++k) sum = fmaf(bf16_bits_to_f32(x[k]), bf16_bits_to_f32(w[k]), sum);
+    uint16_t *value = hidden + row * hidden_stride + j;
+    *value = (uint16_t) f32_to_bf16_bits(fmaxf(bf16_bits_to_f32(*value) + sum, 0.0f));
+}
+
 }  // namespace
 
 extern "C" {
@@ -789,6 +822,27 @@ int spc_f32_to_bf16(spc_stream_t stream, const float *in, uint16_t *out, int64_t
 
 int spc_accumulate_bf16(spc_stream_t stream, const uint16_t *in, float *out, int64_t n) {
     SPC_LAUNCH_VECTOR(accumulate_bf16_kernel, n, is_aligned16_host(in) && is_aligned16_host(out), in, out);
+}
+
+int spc_gather_columns_bf16(spc_stream_t stream, const uint16_t *rows, const float *rows_f32, const int32_t *row_index,
+                            int64_t row_stride, int32_t column, int32_t count, int32_t pad, int64_t row_count,
+                            uint16_t *out) {
+    if (count < 0 || pad <= 0 || count > pad || (rows == nullptr && rows_f32 == nullptr) || out == nullptr ||
+        row_count < 0) {
+        return (int) cudaErrorInvalidValue;
+    }
+    SPC_LAUNCH_ELEMENTWISE(gather_columns_bf16_kernel, row_count * pad, rows, rows_f32, row_index, row_stride, column,
+                           count, pad, out);
+}
+
+int spc_add_inputs_product_relu_bf16(spc_stream_t stream, uint16_t *hidden, int64_t hidden_stride, int32_t width,
+                                     const uint16_t *inputs, const uint16_t *weight, int32_t pad, int64_t row_count) {
+    if (width <= 0 || pad <= 0 || hidden_stride < width || hidden == nullptr || inputs == nullptr ||
+        weight == nullptr || row_count < 0) {
+        return (int) cudaErrorInvalidValue;
+    }
+    SPC_LAUNCH_ELEMENTWISE(add_inputs_product_relu_bf16_kernel, row_count * width, hidden, hidden_stride, width, inputs,
+                           weight, pad);
 }
 
 int spc_add_bf16(spc_stream_t stream, const uint16_t *a, const uint16_t *b, uint16_t *out, int64_t n) {

@@ -474,24 +474,27 @@ def run_submit_run_evals(site, arguments, failing_call=0, **settings):
 
 def test_the_evaluations_of_a_run_are_submitted_all_at_once(site):
     """In parallel (user, 2026-11-23): each waits for the training alone, none for another evaluation, and no node
-    is named, so they spread over the free nodes. longest6 v1 only when it is named (user, 2026-11-26)."""
+    is named, so they spread over the free nodes. longest6 v1 only when it is named (user, 2026-11-26); AlpaSim
+    since 2026-11-29 (user: "when you run eval suites include alpasim")."""
     run_dir = make_run(site["inside"])
     result, calls, report_settings = run_submit_run_evals(site, [], RUN_DIR=run_dir, AFTER_JOB="77")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls == [  # no longest6 v1, no AlpaSim
+    assert calls == [  # no longest6 v1
         "--parsable --dependency=afterok:77 scripts/kesai/3_eval_nuplan_reactive.sh",
         "--parsable --dependency=afterok:77 scripts/kesai/4_eval_nuplan_nonreactive.sh",
         "--parsable --dependency=afterok:77 scripts/kesai/6_eval_longest6_v2.sh",
         "--parsable --dependency=afterok:77 scripts/kesai/2_eval_selfplay.sh",
+        "--parsable --dependency=afterok:77 scripts/kesai/7_eval_alpasim.sh",
     ]
     assert result.stdout.splitlines() == [
         "3_eval_nuplan_reactive.sh: job 101, starts afterok:77",
         "4_eval_nuplan_nonreactive.sh: job 102, starts afterok:77",
         "6_eval_longest6_v2.sh: job 103, starts afterok:77",
         "2_eval_selfplay.sh: job 104, starts afterok:77",
+        "7_eval_alpasim.sh: job 105, starts afterok:77",
     ]
     # every job reports its own result to wandb at its end: there is no report job
-    assert report_settings == ["1"] * 4
+    assert report_settings == ["1"] * 5
 
 
 def test_the_evaluations_of_a_finished_run_start_at_once(site):

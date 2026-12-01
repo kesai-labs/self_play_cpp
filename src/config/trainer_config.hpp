@@ -1,7 +1,11 @@
-// The trainer's configuration: one struct per section of the reference's opengigaflow.yaml, plus `runtime` for
-// settings that exist only in this C++ trainer. Each parameter is declared once, here (the env section in
-// sim/sim_env_config.h, which the simulator shares). Names, order and defaults equal the reference YAML
-// (PufferDrive/opengigaflow/config/opengigaflow.yaml); tests/config/test_trainer_config.cpp asserts that.
+// The trainer's configuration: one struct per section of the reference's opengigaflow.yaml, plus `runtime` and
+// `extensions` for settings that exist only in this C++ trainer. Each parameter is declared once, here (the env
+// section in sim/sim_env_config.h, which the simulator shares). Names and order equal the reference YAML
+// (PufferDrive/opengigaflow/config/opengigaflow.yaml), and so do the defaults except the design's: since 2026-12-01
+// (the user: "Make the best config the default") they give this trainer's best configuration, the one of run
+// k_0109_3000 (README.md section 4.3): ReLU trunk, RMSNorm encoders, bf16 heads, one shared network, native FP8 and
+// Muon. config_set_reference_design() gives the reference's model. The golden files of tests/golden/config pin every
+// default.
 //
 // Parameters the reference has but this trainer cannot honour are still declared, so reference config files load;
 // config_validate() rejects values this trainer does not implement instead of silently ignoring them.
@@ -29,7 +33,6 @@ enum class Fp8EmulationKind { disabled, forward, all };
 enum class Fp8GradientFormat { e5m2, e4m3 };
 enum class Fp8KernelsKind { emulated, native };
 enum class Fp8ScalingKind { tensor, block, tensor_sticky, nvfp4 };
-enum class OptimizerKind { adamw, muon };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -69,9 +72,10 @@ struct PolicyConfig {
     // Backbone MLP; the actor and the critic each own one of this shape.
     [[=cfg::positive]] int backbone_hidden_size = 1024;
     [[=cfg::nonnegative]] int backbone_num_layers = 3;
-    // gelu (the reference's default) or relu. relu is the first part of the second network design: the activation
-    // then runs inside the matrix products instead of as passes over the activations (policy/policy.hpp).
-    Activation backbone_activation = Activation::gelu;
+    // relu (the default since 2026-12-01) or gelu (the reference's default). relu is the first part of the second
+    // network design: the activation then runs inside the matrix products instead of as passes over the activations
+    // (policy/policy.hpp).
+    Activation backbone_activation = Activation::relu;
     bool backbone_layer_norm = false;
     [[=cfg::positive]] int actor_hidden_size = 256;
     [[=cfg::nonnegative]] int actor_num_layers = 1;
@@ -79,11 +83,11 @@ struct PolicyConfig {
     [[=cfg::positive]] int critic_hidden_size = 256;
     [[=cfg::nonnegative]] int critic_num_layers = 1;
     bool critic_head_layer_norm = false;
-    // Heads compute in float32 while the backbones compute in bfloat16. false: the heads compute in bfloat16 too
-    // (two more tensor-core products, logits and values rounded to bf16 before the float32 loss); this trainer
-    // implements that for backbone_activation relu only (policy/policy.hpp, "bf16 heads"), and the reference's rule
-    // then wants train.tf32=true.
-    bool fp32_heads = true;
+    // true (the reference's default): the heads compute in float32 while the backbones compute in bfloat16. false (the
+    // default since 2026-12-01): the heads compute in bfloat16 too (two more tensor-core products, logits and values
+    // rounded to bf16 before the float32 loss); this trainer implements that for backbone_activation relu only
+    // (policy/policy.hpp, "bf16 heads"), and the reference's rule then wants train.tf32=true.
+    bool fp32_heads = false;
     // Fused CUDA kernels for the per-slot encoders and their max-pool.
     bool fused_slot_encoder = true;
     ActionType action_type = ActionType::discrete;
@@ -99,7 +103,10 @@ struct TrainConfig {
     // Cosine annealing of the learning rate to 0 over total_timesteps / batch_size epochs.
     bool anneal_lr = true;
     Precision precision = Precision::bfloat16;
-    bool tf32 = false;
+    // TensorFloat-32 for float32 matrix products. This trainer has none with policy.fp32_heads=false, so the value
+    // changes nothing; the reference's rule (config_validate) wants true with bf16 heads, hence the default (since
+    // 2026-12-01; the reference's is false) and false with float32 heads.
+    bool tf32 = true;
     RolloutDtype rollout_dtype = RolloutDtype::float16;
     // Agent steps to train for, summed over all ranks.
     [[=cfg::positive]] int64_t total_timesteps = 1000000000000;
@@ -158,31 +165,34 @@ struct TrainConfig {
     [[=cfg::positive]] std::optional<int> stop_after_epochs;
 };
 
-// Model options that the reference does not have. The defaults give the reference's model. Any other value trains
-// a model that the reference's Python code cannot build (the evaluation's copy in eval/ can: eval/README.md), and its
-// checkpoints load only with the same setting.
+// Model and training options that the reference does not have. The defaults (since 2026-12-01) are this trainer's best
+// configuration; the values that config_set_reference_design() sets give the reference's model. A model trained with
+// encoder_norm=rms_norm or shared_network=true is one that the reference's Python code cannot build (the
+// evaluation's copy in eval/ can: eval/README.md), and its checkpoints load only with the same setting.
 struct ExtensionConfig {
     // The norm between an encoder's two layers (policy.encoder_layer_norm must be true):
     //   layer_norm  nn.LayerNorm, as in the reference
     //   rms_norm    torch.nn.RMSNorm(width, eps=1e-5): no mean subtraction and no bias. The second part of the
-    //               second network design; the encoder kernels need two row reductions instead of four with it.
-    EncoderNormKind encoder_norm = EncoderNormKind::layer_norm;
-    // true: one backbone (the six encoders and the trunk) for actor and critic, with separate heads. The reference had
-    // it as policy.shared_network until its commit cda8d310 removed the option. One backbone pass per transition
-    // instead of two, in the rollout and in the update. Needs policy.backbone_activation=relu and
-    // policy.fp32_heads=false (policy/policy.hpp, "Shared network").
-    bool shared_network = false;
+    //               second network design; the encoder kernels need two row reductions instead of four with it. The
+    //               default since 2026-12-01.
+    EncoderNormKind encoder_norm = EncoderNormKind::rms_norm;
+    // true (the default since 2026-12-01): one backbone (the six encoders and the trunk) for actor and critic, with
+    // separate heads. The reference had it as policy.shared_network until its commit cda8d310 removed the option. One
+    // backbone pass per transition instead of two, in the rollout and in the update. Needs
+    // policy.backbone_activation=relu and policy.fp32_heads=false (policy/policy.hpp, "Shared network"). false: a
+    // backbone each for actor and critic, as in the reference.
+    bool shared_network = true;
     // FP8 emulation (policy/policy.hpp, "FP8 emulation"; the user's experiment of 2026-11-23): the inputs of the
     // backbone's matrix products are rounded to 8-bit float values at power-of-two scales, so the training computes
     // what FP8 tensor-core products would compute, at the speed of the bf16 products plus the rounding passes.
     //   disabled  bf16 products, as in the reference (not "off" or "none": YAML readers take those for a
     //             boolean or for null)
     //   forward   weights and activations are rounded (e4m3), gradients are not
-    //   all       gradients too, in fp8_gradient_format
+    //   all       gradients too, in fp8_gradient_format; the default since 2026-12-01
     // Needs policy.backbone_activation=relu and policy.fp32_heads=false. Unlike the two settings above it changes
     // neither the parameters nor the files: a model trained with it loads without it, and the evaluations in eval/
     // run it with bf16 products.
-    Fp8EmulationKind fp8_emulation = Fp8EmulationKind::disabled;
+    Fp8EmulationKind fp8_emulation = Fp8EmulationKind::all;
     // The format of the gradients with fp8_emulation=all:
     //   e5m2  2 mantissa bits, 30 binades of normal values (the usual choice for gradients, which spread widely)
     //   e4m3  3 mantissa bits, 15 binades
@@ -191,10 +201,11 @@ struct ExtensionConfig {
     //   emulated  bf16 products of the rounded values, plus the rounding passes
     //   native    the same numbers from 8-bit operands on the FP8 tensor cores, where a native kernel exists (so
     //             far the encoders' second-layer product in the forward pass, and with fp8_emulation=all the
-    //             trunk's three products); the rest stays emulated. Needs fp8_emulation forward or all. MFU counts
-    //             the native products against the FP8 peak. "The same numbers" holds with fp8_scaling=tensor: the
-    //             default scaling, tensor_sticky, lets the native trunk's gradient scales stay (below).
-    Fp8KernelsKind fp8_kernels = Fp8KernelsKind::emulated;
+    //             trunk's three products); the rest stays emulated. Needs fp8_emulation forward or all, and a GPU
+    //             with FP8 tensor cores (sm_120 here). MFU counts the native products against the FP8 peak. "The
+    //             same numbers" holds with fp8_scaling=tensor: the default scaling, tensor_sticky, lets the native
+    //             trunk's gradient scales stay (below). The default since 2026-12-01.
+    Fp8KernelsKind fp8_kernels = Fp8KernelsKind::native;
     // The scales of the FP8 operands (gpu/gpu_api.h, "Per-block scaling"):
     //   tensor  one power-of-two scale per tensor: the emulation's rule (and, with native kernels, its numbers)
     //   block   one power-of-two scale per block of 32 values along the dimension a product sums over (MXFP8), applied
@@ -219,29 +230,31 @@ struct ExtensionConfig {
     //           shared_network=true, and policy.backbone_hidden_size and the sum of the six encoder widths
     //           (policy.*_input_size) as multiples of 128.
     Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor_sticky;
-    // The optimizer (the user's ablation of 2026-11-26, README.md section 4.2):
-    //   adamw  AdamW for every parameter, as in the reference
-    //   muon   Muon for the weight matrices of the hidden layers (policy/policy.hpp, policy_hidden_matrices: the
-    //          encoders' second layers, the trunk, the heads' first layers) and AdamW for the rest (the encoders' first
-    //          layers, which read the observations, the heads' output layers, biases and norm weights), the split of
-    //          frontier LLM trainings (Moonshot's Moonlight and Kimi K2, DeepSeek-V4). Muon's step is torch.optim.Muon's
-    //          (Nesterov momentum, a Newton-Schulz iteration of bf16 products, decoupled weight decay) with PufferLib
-    //          5.0's coefficient schedule (gpu/muon.hpp), at train.learning_rate and its schedule, with
-    //          muon_weight_decay, from the gradient clipped as for AdamW. A model trained with it is a model like any
-    //          other; its trainer states record the optimizer, and a run continues only with the same one
-    //          (ppo/checkpoint.hpp).
-    OptimizerKind optimizer = OptimizerKind::adamw;
-    // Muon's momentum coefficient (torch.optim.Muon's and PufferLib 5.0's default).
-    [[=cfg::probability]] double muon_momentum = 0.95;
+    // The optimizer (README.md section 4.2) is Muon for the weight matrices of the hidden layers (policy/policy.hpp,
+    // policy_hidden_matrices: the encoders' second layers, the trunk, the heads' first layers) and AdamW (the
+    // train.adam_* settings) for the rest (the encoders' first layers, which read the observations, the heads' output
+    // layers, biases and norm weights), the split of frontier LLM trainings (Moonshot's Moonlight and Kimi K2,
+    // DeepSeek-V4). Muon's step is torch.optim.Muon's (Nesterov momentum, a Newton-Schulz iteration of bf16 products,
+    // decoupled weight decay) with PufferLib 5.0's coefficient schedule (gpu/muon.hpp), at train.learning_rate and its
+    // schedule, with muon_weight_decay, from the gradient clipped as for AdamW. It came as the user's ablation of
+    // 2026-11-26, as the value muon of the setting extensions.optimizer, whose other value adamw stepped every parameter
+    // with AdamW as the reference does; Muon ended 10 % higher in return (README.md section 1.3), and the setting was
+    // removed on 2026-12-01 (the user: "you can remove the old option"). Trainer states record the optimizer, and one
+    // of AdamW is refused (ppo/checkpoint.hpp).
+    // Muon's momentum coefficient. 0.98 by the user's decision of 2026-12-01, the best of the Muon study on job 10770's
+    // configuration (README.md section 1.3; final return over the last 100 epochs): 0.98 6.263 on two seeds, 0.95
+    // (torch.optim.Muon's and PufferLib 5.0's default) 6.217 on three, 0.9 6.074, 0.99 6.235.
+    [[=cfg::probability]] double muon_momentum = 0.98;
     // The RMS of a Muon step per element, in units of the learning rate: the orthogonalised update of a [rows][cols]
     // matrix is multiplied by muon_update_rms * sqrt(max(rows, cols)) (Moonshot's rule, arXiv 2502.16982, which lets
     // Muon take AdamW's learning rate and weight decay). Moonshot's 0.2 was the RMS of AdamW's steps in their LLM
     // trainings; this trainer's AdamW steps on the same matrices have an RMS of 0.33 to 0.48, 0.73 on the critic head's
     // first layer and 0.39 weighted by size (job 10770's final trainer state, README.md section 4.2), so 0.4 keeps the
-    // step size of the baseline.
+    // step size of the baseline. The Muon study kept it: 0.2 6.044, 0.4 6.217, 0.6 6.224, 0.8 6.203.
     [[=cfg::positive]] double muon_update_rms = 0.4;
     // Muon's decoupled weight decay: each step multiplies its matrices by 1 - learning rate * muon_weight_decay.
-    // null = train.adam_weight_decay. The AdamW parameters keep train.adam_weight_decay either way.
+    // null = train.adam_weight_decay. The AdamW parameters keep train.adam_weight_decay either way. The Muon study
+    // kept null (0.01): 0 ended at 6.150, 0.1 at 6.205.
     [[=cfg::nonnegative]] std::optional<double> muon_weight_decay;
 };
 
@@ -377,12 +390,35 @@ struct TrainerConfig {
 using ConfigResult = std::expected<void, std::string>;
 
 // Applies YAML text in the reference's file format on top of config. Unknown keys are errors. The sections `eval`
-// and `git` and the key `no_model_upload` belong to the Python tooling: they are accepted and ignored.
+// and `git` and the key `no_model_upload` belong to the Python tooling: they are accepted and ignored. A setting this
+// trainer had and removed (extensions.optimizer, 2026-12-01) is an error that says so; only
+// config_load_run_settings reads past it.
 ConfigResult config_load_yaml_text(TrainerConfig &config, std::string_view text, std::string_view source_name);
 ConfigResult config_load_yaml_file(TrainerConfig &config, const std::string &path);
 
-// Applies one command-line override of the form "section.key=value" or "key=value".
+// Applies one command-line override of the form "section.key=value" or "key=value". Removed settings are errors, as
+// in config_load_yaml_text.
 ConfigResult config_apply_override(TrainerConfig &config, std::string_view assignment);
+
+// Sets the settings whose defaults are not the reference's (since 2026-12-01) to the reference's values: the
+// reference's model (GELU trunk, LayerNorm encoders, float32 heads, a backbone each for actor and critic) with bf16
+// products (policy.backbone_activation=gelu, policy.fp32_heads=true, train.tf32=false,
+// extensions.encoder_norm=layer_norm, extensions.shared_network=false, extensions.fp8_emulation=disabled,
+// extensions.fp8_kernels=emulated). The optimizer stays Muon: AdamW for every parameter is no longer a setting.
+void config_set_reference_design(TrainerConfig &config);
+
+// The settings of a finished run, for the programs that evaluate its models (spc_eval, the co-simulations' policy
+// servers): <run_dir>/config_full.yaml, else <run_dir>/config.yaml (the reference's own runs write only that).
+// A key the file does not hold takes the reference's value where config_set_reference_design sets one, so that every
+// file reads as the design its run trained: a file lacks the keys that did not exist when it was written (the
+// reference's config.yaml lacks all of `extensions`; run 1's config_full.yaml has no `extensions` design keys either),
+// and each of these keys had the reference's value as its default until 2026-12-01. Every other missing key takes
+// its default. Removed settings (extensions.optimizer) are read and dropped.
+struct RunSettings {
+    TrainerConfig config;
+    std::string path;  // the file read
+};
+std::expected<RunSettings, std::string> config_load_run_settings(const std::string &run_dir);
 
 // Checks every annotated constraint, the cross-field rules of the reference (config_schema.py) and the limits of
 // this trainer. The error text lists every violation, one per line.

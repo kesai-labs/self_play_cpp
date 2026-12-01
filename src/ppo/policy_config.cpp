@@ -17,6 +17,7 @@ PolicyShape trainer_policy_shape(const TrainerConfig &config, const ObservationL
         .traffic_control_type_count = layout.traffic_control_type_count,
         .traffic_control_state_count = layout.traffic_control_state_count,
         .valid_count_feature_count = layout.valid_count_feature_count,
+        .critic_feature_count = layout.critic_feature_count,
         .row_float_count = layout.row_float_count,
     };
     const PolicyConfig &policy = config.policy;

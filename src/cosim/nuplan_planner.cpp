@@ -74,12 +74,10 @@ std::expected<std::unique_ptr<NuplanPlanner>, std::string> NuplanPlanner::create
     planner->model_path_ = checkpoint.string();
     planner->settings_ = settings;
     // the run's settings: config_full.yaml beside the model (or one level up), else config.yaml
-    const std::string run_dir = eval_resolve_run_dir(planner->model_path_);
-    std::string config_path = run_dir + "/config_full.yaml";
-    if (!fs::is_regular_file(config_path)) config_path = run_dir + "/config.yaml";
-    if (ConfigResult loaded = config_load_yaml_file(planner->run_config_, config_path); !loaded) {
-        return std::unexpected(std::format("the run's settings ({}): {}", config_path, loaded.error()));
-    }
+    // (config_load_run_settings)
+    auto run_settings = config_load_run_settings(eval_resolve_run_dir(planner->model_path_));
+    if (!run_settings) return std::unexpected(std::format("the run's settings: {}", run_settings.error()));
+    planner->run_config_ = std::move(run_settings->config);
     sim_cosim_constants(&planner->constants_);
     if (policy) planner->policy_ = std::move(*policy);
     return planner;

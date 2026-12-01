@@ -1,20 +1,24 @@
 // spc_bench: times the GPU side of the trainer on synthetic data, stage by stage.
 //
 //   spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8] [optimizer]
-//     fp8: disabled (the default), emulated (extensions.fp8_emulation=all), native (and fp8_kernels=native, with
-//     the trainer's default scales, fp8_scaling=tensor_sticky), native_tensor (native with fp8_scaling=tensor:
-//     the emulation's numbers) or nvfp4 (native with fp8_scaling=nvfp4: the trunk's forward products and input
-//     gradients on 4-bit operands; needs the shared design); the FP8 modes need a design with the ReLU trunk and
-//     bf16 heads
-//     optimizer: adamw (the default) or muon (extensions.optimizer=muon; its steps show as the stage
-//     "optimizer step: muon")
+//     The defaults of design, fp8 and optimizer are the trainer's (since 2026-12-01): second_bf16_heads_shared,
+//     native and muon. (Measurements from before 2026-12-01 name all three or had reference, disabled and adamw.)
+//     fp8: disabled (extensions.fp8_emulation=disabled; the default for the designs with float32 heads), emulated
+//     (extensions.fp8_emulation=all), native (and fp8_kernels=native, with the trainer's default scales,
+//     fp8_scaling=tensor_sticky; the default for the designs with bf16 heads),
+//     native_tensor (native with fp8_scaling=tensor: the emulation's numbers) or nvfp4 (native with
+//     fp8_scaling=nvfp4: the trunk's forward products and input gradients on 4-bit operands; needs the shared
+//     design); the FP8 modes need a design with the ReLU trunk and bf16 heads
+//     optimizer: muon (the trainer's: Muon for the hidden matrices, AdamW for the rest; its steps show as the stage
+//     "optimizer step: muon"; the default) or adamw (AdamW for every parameter: the reference's update, which the
+//     trainer no longer runs, for comparison)
 //   spc_bench peak [seconds]       the tensor-core peak measurements repeated back to back (see run_peak)
 //   spc_bench fp8 [rows] [repeats] the trunk's weight gradients: bf16, native FP8, cuBLASLt FP8 (bench_fp8.cpp)
 //
-// design (policy/policy.hpp, PolicyDesign): reference (the default: GELU trunk, LayerNorm encoders), relu (ReLU
-// trunk), rms (RMSNorm encoders), second (both: the second network design), second_bf16_heads (the second design
-// with policy.fp32_heads: false), second_bf16_heads_shared (that with one backbone for actor and critic,
-// extensions.shared_network: true).
+// design (policy/policy.hpp, PolicyDesign): reference (GELU trunk, LayerNorm encoders), relu (ReLU trunk), rms
+// (RMSNorm encoders), second (both: the second network design), second_bf16_heads (the second design with
+// policy.fp32_heads: false), second_bf16_heads_shared (that with one backbone for actor and critic,
+// extensions.shared_network: true; the default).
 //
 // Prints, for the PPO update of one minibatch and for the rollout's inference pass, the wall time of every stage
 // (gpu::device_stage) and the resulting model-FLOP utilisation against the measured tensor-core peak. Stage
@@ -128,7 +132,7 @@ int main(int argc, char **argv) {
     const int chunk_rows = argc > 2 ? std::atoi(argv[2]) : 65536;
     const int inference_rows = argc > 3 ? std::atoi(argv[3]) : 8192;
     const int repeats = argc > 4 ? std::atoi(argv[4]) : 5;
-    const std::string_view design_name = argc > 5 ? argv[5] : "reference";
+    const std::string_view design_name = argc > 5 ? argv[5] : "second_bf16_heads_shared";
     PolicyDesign design;
     const bool shared = design_name == "second_bf16_heads_shared";
     const bool bf16_heads = design_name == "second_bf16_heads" || shared;
@@ -147,8 +151,10 @@ int main(int argc, char **argv) {
     // native_tensor (native with extensions.fp8_scaling=tensor). The options are the trainer's for these settings
     // (trainer_fp8_options), so every setting that is not named has the trainer's default and the benchmark times
     // what a training runs: native lets the trunk's gradient scales stay, as fp8_scaling=tensor_sticky does.
-    const std::string_view fp8_name = argc > 6 ? argv[6] : "disabled";
-    TrainerConfig fp8_config;
+    const std::string_view fp8_name = argc > 6 ? argv[6] : (bf16_heads ? "native" : "disabled");
+    TrainerConfig fp8_config;  // from disabled (the defaults are native FP8), then the mode's settings
+    fp8_config.extensions.fp8_emulation = Fp8EmulationKind::disabled;
+    fp8_config.extensions.fp8_kernels = Fp8KernelsKind::emulated;
     if (fp8_name == "emulated" || fp8_name == "native" || fp8_name == "native_tensor" || fp8_name == "nvfp4") {
         fp8_config.extensions.fp8_emulation = Fp8EmulationKind::all;
         if (fp8_name != "emulated") fp8_config.extensions.fp8_kernels = Fp8KernelsKind::native;
@@ -159,7 +165,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     const Fp8Options fp8 = trainer_fp8_options(fp8_config);
-    const std::string_view optimizer = argc > 7 ? argv[7] : "adamw";
+    const std::string_view optimizer = argc > 7 ? argv[7] : "muon";
     if (optimizer != "adamw" && optimizer != "muon") {
         std::println(stderr, "unknown optimizer '{}': adamw or muon", optimizer);
         return 2;

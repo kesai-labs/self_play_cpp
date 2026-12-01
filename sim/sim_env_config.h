@@ -90,6 +90,12 @@ typedef enum SimGoalSource {
     SIM_GOAL_SOURCE_GT_MAP = 4,
 } SimGoalSource;
 
+typedef enum SimRewardMode {
+    SIM_REWARD_MODE_GIGAFLOW = 0, /* the reference's reward: the reward_* terms summed every step */
+    SIM_REWARD_MODE_CARL = 1,     /* CaRL-style (sim/README.md "CaRL reward mode"): only goals pay, times the
+                                     factors of the soft penalties of the ride to the goal */
+} SimRewardMode;
+
 typedef struct SimEnvConfig {
     /* --- Simulation --- */
     SimSimulationMode simulation_mode SIM_DEFAULT(SIM_SIMULATION_MODE_GIGAFLOW); /* gigaflow or replay */
@@ -167,6 +173,26 @@ typedef struct SimEnvConfig {
     double reward_reverse SIM_DEFAULT(0.005);
     double reward_timestep SIM_DEFAULT(2.5e-05);
     double reward_overspeed SIM_DEFAULT(0.005);
+    /* Ours, not the reference's (sim/README.md "CaRL reward mode"). carl: the reward_* keys above except reward_goal
+       are not used (with carl_gigaflow_penalties and without reward_randomization reward_collision, reward_offroad
+       and reward_stop_line are); the observation's reward coefficients are the carl_* strengths. */
+    SimRewardMode reward_mode SIM_DEFAULT(SIM_REWARD_MODE_GIGAFLOW); /* gigaflow or carl */
+    /* carl: each soft penalty's strength s, the goal reward's factor 1 - s * (share of the ride in violation); the
+       maximum of the per-agent draw U(0, s) with reward_randomization, the strength itself without it (evaluation) */
+    double carl_lane_center_strength SIM_DEFAULT(0.5);
+    double carl_wrong_way_strength SIM_DEFAULT(0.5);
+    double carl_overspeed_strength SIM_DEFAULT(0.5);
+    double carl_reverse_strength SIM_DEFAULT(0.5);
+    double carl_comfort_strength SIM_DEFAULT(0.5); /* factor 1 - s * (comfort parts violated in the ride) / 3 */
+    double carl_terminal_penalty SIM_DEFAULT(0.0); /* carl: subtracted at a collision or a red-light violation */
+    /* carl: GigaFlow's infraction penalties too, as compute_rewards_gigaflow charges them: collision (+ 0.1 per m/s),
+       off-road, and red light and stop sign (stop line), drawn per agent from GigaFlow's ranges and observed */
+    bool carl_gigaflow_penalties SIM_DEFAULT(false);
+    double carl_velocity_reward SIM_DEFAULT(0.0);  /* carl: GigaFlow's velocity term times the ride's factor; 0 off */
+    /* carl: wrong way and overspeed count their severity-weighted metres against this fixed length instead of the
+       ride's distance (their share at most 1), so a metre costs the same on any ride: at 30 m and strength 0.9 a
+       metre of full wrong-way driving costs 3 % of the goal (user, 2026-11-30); 0: the ride's distance */
+    double carl_share_length_m SIM_DEFAULT(0.0);
     /* --- Map --- */
     /* directory of .bin maps (or one .bin file); relative paths resolve against $SPC_RESOURCE_ROOT, else this
        repository's root (src/env/env_config.hpp: resolve_resource_path); the default is maps/README.md's

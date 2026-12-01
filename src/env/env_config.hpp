@@ -22,7 +22,8 @@ struct EnvError : std::runtime_error {
 };
 
 // One agent's observation row, float32; blocks in this column order: ego, context, partners, lanes, boundaries,
-// traffic controls, valid counts (lane, boundary, partner, traffic control). Mirrors SimObservationLayout.
+// traffic controls, valid counts (lane, boundary, partner, traffic control), the value head's own columns
+// (env.reward_mode carl). Mirrors SimObservationLayout.
 struct ObservationLayout {
     int ego_feature_count;              // 11
     int reward_coefficient_count;       // 18 with reward_conditioning, else 0
@@ -34,6 +35,7 @@ struct ObservationLayout {
     int traffic_control_slot_count, traffic_control_feature_count;   // 4, 8 (last two columns: type and state index)
     int traffic_control_type_count, traffic_control_state_count;     // 4, 5
     int valid_count_feature_count;                                   // 4
+    int critic_feature_count;                                        // 9 in reward_mode carl, else 0
     int row_float_count;                                             // 824 by default
 };
 ObservationLayout observation_layout(const SimEnvConfig &env_config);

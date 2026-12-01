@@ -73,6 +73,64 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 - **Defaults** of `SimEnvConfig` exist only in C++ (`SIM_DEFAULT`); C code always receives a filled struct.
   Enum values equal the simulator's `#define`s (`_Static_assert`s at the top of `sim.c`).
 
+## CaRL reward mode
+
+`env.reward_mode: carl` (ours, 2026-11-27; the user's design after CaRL, arXiv 2504.17838, for the on-policy study of
+README.md section 12). The default, `gigaflow`, is the reference's reward: `compute_rewards_gigaflow` is the old body
+of `compute_rewards`, moved, and that mode writes the same bits as before.
+- **Reward.** Only a reached goal pays: `reward_goal` times the factor of the ride to it (from the last goal or the
+  episode's start), the product over the soft penalties of 1 - strength x share. It never falls below the product of
+  (1 - strength). The last waypoint of a set pays nothing when reached faster than the goal speed (GigaFlow's rule).
+  - State penalties count by the share of the ride's distance spent in them, each metre weighted by its severity in
+    [0, 1] (`carl_state_severities`): lane centre beyond 0.5 m from the lane centre plus the agent's center bias,
+    rising linearly to 1 at the lane marking (the lane's width at the agent, `Agent.lane_width_m`), where GigaFlow's
+    lane-centre term applies (heading within 60 degrees of the lane); wrong way -cos(heading to the lane), GigaFlow's
+    lane-alignment penalty; overspeed (speed - limit) / 2.23 m/s, at most 1 (CaRL: full at 8 km/h over); reverse 1
+    while reversing.
+  - Comfort: `compute_metrics`' three tests (longitudinal acceleration above 3 m/s^2, lateral above 3, jerk above 5
+    m/s^3), each part once per ride; factor 1 - strength x parts / 3.
+  - Hard infractions end the agent's episode (the infraction behaviours) and subtract `carl_terminal_penalty` at a
+    collision or a red-light violation (CaRL's choice). Default 0, the user's decision: early in training a random
+    driver earns about 0.002 per episode before it crashes, so a larger penalty makes standing still the better
+    choice again (README.md section 12).
+  - `carl_gigaflow_penalties` (default false; user, 2026-11-29: "draw from the same uniform distribution as
+    gigaflow"): also GigaFlow's own penalties, as `compute_rewards_gigaflow` charges them, at all four hard
+    infractions: collision the collision coefficient + 0.1 per m/s of speed, off-road the off-road coefficient, red
+    light and stop sign the stop-line coefficient. The coefficients are GigaFlow's: drawn per agent and episode from
+    `REWARD_BOUNDS` (U(0, 3), U(0, 3), U(0, 1)) with `reward_randomization`, `reward_collision`, `reward_offroad`
+    and `reward_stop_line` without it (the evaluations: 3, 3 and 1), and the actor sees them in their observation
+    columns over GigaFlow's ranges, so one run trains every level and an evaluation picks one. The draws are taken
+    with the switch off too (and then set to 0), so the random stream does not depend on it.
+  - `carl_velocity_reward` (default 0, off): GigaFlow's velocity term (dt x max(cos, 0) per step above 2.5 m/s) times
+    the ride's factor, for the case that agents do not start moving early in training; nothing for standing still.
+  - `carl_share_length_m` (default 0, off; user, 2026-11-30): wrong way and overspeed count their severity-weighted
+    metres against this fixed length instead of the ride's distance, at most 1 (`carl_ride_share`), so a metre costs
+    the same on any ride. At 30 m and strength 0.9 a metre of full wrong-way driving costs 0.9 / 30 = 3 % of the goal
+    (GigaFlow's lane-alignment term about 2.75 % at 8 m/s with the evaluation's coefficients); over the ride's
+    distance it cost 0.45 to 4.5 % (rides of 20 to 200 m in training). The factor still never falls below the
+    product of (1 - strength). Lane centre and reverse keep the ride's distance.
+- **Strengths** `carl_<penalty>_strength` (default 0.5 each): with `reward_randomization` an agent draws U(0,
+  strength) per episode, without it (evaluation) it takes the strength. They sit in the reward-coefficient slots of
+  GigaFlow's terms of the same kind (`CARL_STATE_COEF`; comfort's slot for comfort), normalized over [0, strength]
+  in the observation (`reward_coef_bounds`); the slots of GigaFlow's other terms hold 0 (with
+  `carl_gigaflow_penalties` the collision, off-road and stop-line slots hold GigaFlow's coefficients), the velocity
+  slot `carl_velocity_reward`. The observation keeps its columns.
+- **Value-head-only columns.** The reward depends on the ride's state, which the actor's columns do not show. Nine
+  columns behind the valid counts hold it for the critic head only (`write_carl_critic_obs`, like CaRL's value
+  measurements): the ride's distance / 100 m (at most 4), the four shares (those the factor uses, so with
+  `carl_share_length_m` the fixed-length ones), the three comfort flags and the factor so
+  far; `SimObservationLayout.critic_feature_count`, and `src/policy/policy.hpp` ("Value-head-only inputs"). A
+  truncation writes them with the pre-reset observation, so the bootstrap value sees the ride. As in GigaFlow mode the
+  time limit, the early reset and the resample are truncations the trainer bootstraps, so the critic needs no time
+  left (CaRL's CARLA timeout is a termination and needs one).
+- **Logs.** The infractions' rates as in GigaFlow mode; `reward_components/goal` is the paid goal reward,
+  `reward_components/collision` and `red_light` the terminal penalty (with `carl_gigaflow_penalties` plus GigaFlow's,
+  which also fills `offroad` and `stop_sign`), `reward_components/velocity` the velocity term, the other components 0. Four more keys, `carl/<penalty>_share` (sim_api.h): the mean over agents of the share of an
+  agent's distance spent in that state penalty (over the distance also with `carl_share_length_m`, so runs compare).
+  The mean factor of a paid goal is `reward_components/goal` /
+  `num_goals_reached` (with `reward_goal` 1).
+- **Tests:** `tests/sim/c_tests/test_drive_carl_reward.c`.
+
 ## Fast paths
 
 Replacements for the hottest functions of the reference's step that give its results bit for bit. Each file's
@@ -208,7 +266,8 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
 
 - `tests/sim/`: the simulator's 16 C tests (`c_tests/`: the reference's `tests/drive/*.c`, copied on 2026-11-25
   without the five cases that needed a nuPlan scenario map; they compile `drive/drive.h` by itself, without the fast
-  paths, and read `maps/carla`), `test_sim_api.cpp` (SimEnvConfig vs the YAML via reflection, enum naming, layout,
+  paths, and read `maps/carla`) and ours, `test_drive_carl_reward.c` (the CaRL reward mode), `test_sim_api.cpp`
+  (SimEnvConfig vs the YAML via reflection, enum naming, layout,
   action tables, validation, partition, map cache, map-load failures).
 - Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`); they
   run the fast paths on every machine of this project.

@@ -28,14 +28,13 @@
 # A long run must keep its binary although this script builds in the checkout it is submitted from: the first
 # start copies the programs into the run directory and a requeued job takes them from there (see below). So
 # several runs can be submitted from the one checkout, and the checkout can be updated while they train.
-# The second network design (ablation run) is the same command with
-#          policy.backbone_activation=relu extensions.encoder_norm=rms_norm
-# and bf16 heads on top of it (third ablation run) with also
-#          policy.fp32_heads=false train.tf32=true
-# and one backbone for actor and critic on top of that (fourth ablation run, user 2026-11-22) with also
-#          extensions.shared_network=true
-# and the FP8 emulation of the backbone's matrix products on top of that (user 2026-11-23) with also
-#          extensions.fp8_emulation=all        (extensions.fp8_gradient_format=e5m2 is the default)
+# The settings above train the defaults, which since 2026-12-01 are the best configuration (README.md section 4.3:
+# the second network design with bf16 heads and one shared backbone, native FP8, Muon). The reference's design is
+# the same command with
+#          policy.backbone_activation=gelu extensions.encoder_norm=layer_norm policy.fp32_heads=true train.tf32=false
+#          extensions.shared_network=false extensions.fp8_emulation=disabled extensions.fp8_kernels=emulated
+# (a checkout from before 2026-12-01 trains the reference's design with AdamW by default: check the defaults with
+# build/release/src/app/spc_train --print-config).
 # The build is brought up to date first (on the first node; the folder is shared). With more than one rank the
 # trainer is started through `srun --mpi=pmix --cpu-bind=none`: every rank sees all GPUs of its node and binds
 # itself to the CPUs of its GPU's NUMA node, as the reference does under torchrun. Exit code 75 (MPI start-up

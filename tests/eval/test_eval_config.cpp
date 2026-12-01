@@ -44,12 +44,15 @@ BenchmarkFile reference_benchmark_file() {
 }
 
 // A run directory whose settings are the reference's defaults (what the trace goldens' evaluations ran with: the
-// exporter starts from the defaults instead of a checkpoint's config) and a model file to point at.
+// exporter starts from the defaults instead of a checkpoint's config; since 2026-12-01 the reference's design is
+// config_set_reference_design's) and a model file to point at.
 std::string make_default_run_dir(const std::string &name) {
     const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/" + name;
     std::filesystem::create_directories(run_dir);
-    std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(TrainerConfig{}, true);  // as the trainer
-    std::ofstream(run_dir + "/config.yaml") << config_to_yaml(TrainerConfig{}, false);      // writes both
+    TrainerConfig reference;
+    config_set_reference_design(reference);
+    std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(reference, true);  // as the trainer
+    std::ofstream(run_dir + "/config.yaml") << config_to_yaml(reference, false);      // writes both
     std::ofstream(run_dir + "/final_model.safetensors") << "not read by eval_setup";
     return run_dir;
 }

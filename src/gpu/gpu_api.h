@@ -323,6 +323,20 @@ int spc_relu_backward_from_f32(spc_stream_t stream, const float *grad_out, const
 int spc_f32_to_bf16(spc_stream_t stream, const float *in, uint16_t *out, int64_t n);
 // out[i] += (float) in[i]
 int spc_accumulate_bf16(spc_stream_t stream, const uint16_t *in, float *out, int64_t n);
+// Value-head-only inputs (policy/policy.hpp, "Value-head-only inputs"). spc_gather_columns_bf16 writes columns
+// [column, column + count) of a batch of observation rows as a bf16 matrix [row_count][pad], zeros in columns count
+// .. pad - 1: out[b][c] = bf16(row[column + c]) with row = the observation row row_index ? row_index[b] : b of rows
+// (IEEE half bits) or of rows_f32 (read instead when not NULL), row_stride values apart. count <= pad.
+int spc_gather_columns_bf16(spc_stream_t stream, const uint16_t *rows, const float *rows_f32, const int32_t *row_index,
+                            int64_t row_stride, int32_t column, int32_t count, int32_t pad, int64_t row_count,
+                            uint16_t *out);
+// hidden[r][j] = bf16(max((float) hidden[r][j] + s, 0)) with s = the float32 sum over k < pad of
+// (float) inputs[r][k] * (float) weight[j][k], one fused multiply-add per k in k order from 0: the critic head's
+// first layer with value-head-only
+// inputs, on the bf16 output of its product with the trunk's output and the bias (rows hidden_stride values apart).
+// inputs [row_count][pad], weight [width][pad].
+int spc_add_inputs_product_relu_bf16(spc_stream_t stream, uint16_t *hidden, int64_t hidden_stride, int32_t width,
+                                     const uint16_t *inputs, const uint16_t *weight, int32_t pad, int64_t row_count);
 // out[i] = bf16((float) a[i] + (float) b[i]), round to nearest even: torch.add on two bf16 tensors, the way autograd
 // adds the gradients of a bf16 tensor that has two consumers (the shared backbone's output under the two heads,
 // policy_backward_shared). out may be a or b.
@@ -529,7 +543,7 @@ int spc_sum_squares(spc_stream_t stream, const float *values, int64_t n, double 
 //   p *= 1 - lr * weight_decay;  m += (1 - beta1) * (g - m);  v = v * beta2 + (1 - beta2) * g * g
 //   p -= (lr / bias_correction1) * m / (sqrt(v) / sqrt(bias_correction2) + eps)
 // An element i with skip[i] != 0 is left alone (its parameter and both moments): the weight matrices that Muon steps
-// (extensions.optimizer: muon, gpu/muon.hpp). skip null: none.
+// (gpu/muon.hpp; the trainer's optimizer). skip null: none (AdamW for every parameter, the reference's update).
 typedef struct SpcAdamW {
     float *params;
     const float *grads;

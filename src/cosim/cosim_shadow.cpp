@@ -166,12 +166,10 @@ std::expected<std::unique_ptr<ShadowEgo>, std::string> ShadowEgo::create(const s
     shadow->route_tag_ = route_tag;
     shadow->settings_ = settings;
     // the run's settings: config_full.yaml beside the model (or one level up), else config.yaml
-    const std::string run_dir = eval_resolve_run_dir(shadow->model_path_);
-    std::string config_path = run_dir + "/config_full.yaml";
-    if (!fs::is_regular_file(config_path)) config_path = run_dir + "/config.yaml";
-    if (ConfigResult loaded = config_load_yaml_file(shadow->run_config_, config_path); !loaded) {
-        return std::unexpected(std::format("the run's settings ({}): {}", config_path, loaded.error()));
-    }
+    // (config_load_run_settings)
+    auto run_settings = config_load_run_settings(eval_resolve_run_dir(shadow->model_path_));
+    if (!run_settings) return std::unexpected(std::format("the run's settings: {}", run_settings.error()));
+    shadow->run_config_ = std::move(run_settings->config);
     // ShadowEgo.__init__ checks the speed cap against the run's trained range at once
     CosimCarlaSettings check{.town_bin = "unused.bin", .tick_dt = 0.05, .max_speed_mps = settings.max_speed_mps,
                              .obs_slots_partners_n = settings.obs_slots_partners_n};

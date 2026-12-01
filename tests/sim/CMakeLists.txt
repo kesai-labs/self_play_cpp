@@ -2,7 +2,8 @@
 
 # ---- The simulator's 16 C tests (c_tests/: the reference's tests/drive at the commit sim/drive came from, copied on
 # 2026-11-25 when the repository stopped reading the reference's checkout; the five cases that needed a nuPlan scenario
-# map went with that map). They compile sim/drive/drive.h by itself, without sim.c's fast paths, so they test the
+# map went with that map) and ours, test_drive_carl_reward (the CaRL reward mode, 2026-11-27). They compile
+# sim/drive/drive.h by itself, without sim.c's fast paths, so they test the
 # simulator's own functions; tests/env/test_fast_observations.cpp checks that the fast paths give the same bits. Flags
 # of the reference's Makefile; the maps come from maps/carla (SPC_REPO_ROOT), and the tests write no files.
 set(SPC_SIM_C_TESTS
@@ -21,7 +22,8 @@ set(SPC_SIM_C_TESTS
     test_drive_speed_limits
     test_drive_cosim_setters
     test_drive_pedestrians
-    test_drive_env_smoke)
+    test_drive_env_smoke
+    test_drive_carl_reward)
 foreach(test_name IN LISTS SPC_SIM_C_TESTS)
     set(target_name sim_c_${test_name})
     add_executable(${target_name} "${CMAKE_CURRENT_SOURCE_DIR}/c_tests/${test_name}.c")

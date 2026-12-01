@@ -106,6 +106,13 @@ struct Agent {
     int partner_blindness_counter;   // steps left in the current blind interval, 0 = sees partners normally
     unsigned char is_blind_partner;  // episode-level flag: agent may restrict partner visibility
     unsigned char is_phantom_braker; // episode-level flag: agent may phantom-brake
+
+    float lane_width_m; // width of the current lane at the agent (set_lane_association); 0 without a lane
+    // CaRL reward mode: the ride to the current goal, from the last goal reached or the episode's start
+    // (reset_carl_ride); unused in GigaFlow mode
+    float ride_distance_m;                          // distance driven
+    float ride_violation_m[CARL_STATE_PENALTIES];   // distance driven in each state penalty, weighted by severity
+    int ride_comfort_parts;                         // bit k: comfort part k (CARL_COMFORT_PARTS) violated
 };
 
 struct ScriptedPedestrian {

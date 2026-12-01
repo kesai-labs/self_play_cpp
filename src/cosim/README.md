@@ -54,7 +54,7 @@ The agents start it; the job scripts build it and name it: `eval/scripts/slurm/e
 `SPC_COSIM_SERVER` (default: the repository's build, `eval/scripts/slurm/build_spc_program.sh`), and for a single route
 on this machine `carla/lb1/run_leaderboard.sh` and the two `run_evaluator.py` of `eval/`. The agents' `--agent-config`
 is the run's `final_model.safetensors`, next to its `config.yaml` / `config_full.yaml` (or one level up for
-`models/*`); no `.pt` file is needed. The options are the reference's environment variables (`CosimSettings` in `cosim_shadow.hpp`):
+`models/*`; read through `config_load_run_settings`, `src/config/README.md`); no `.pt` file is needed. The options are the reference's environment variables (`CosimSettings` in `cosim_shadow.hpp`):
 `COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1), `COSIM_VRU_SIZE_PAD_M` (0.8),
 `COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_TOWN_BIN_DIR`
 (`maps/carla` of the repository, `resolve_resource_path`), the outputs `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`,
@@ -90,6 +90,13 @@ gets hit), with two small runs (the reference design; the second design with bf1
   network in place, the pedals over the golden route are the reference's within 1e-7, in process and through the
   agent's link into the real `spc_cosim_server` (`the_network_drives_the_golden_route_like_the_reference`,
   `eval/tests/cosim/test_server_link.py`).
+- **A CaRL-reward run** (`env.reward_mode carl`, `sim/README.md`): the shadow env keeps the run's reward mode, so its
+  rows end in the value head's own nine columns and the network loads with the run's `critic_head.value_inputs.weight`
+  (`src/policy/README.md`); the actor never reads them (logits bit for bit those of the network without them), the
+  value head adds Wc times them before its ReLU, as a bias of that size would
+  (`the_value_head_adds_its_own_inputs_and_the_actor_ignores_them`). The shadow env steps the simulator every policy
+  step (`drive_worker_step`), so the ride those columns describe follows the ego as in training; only the value on
+  the replay pages depends on them.
 - **The agent** (`eval/tests/cosim/test_carla_agent.py`): on a stand-in CARLA world, driven the way each leaderboard
   drives an agent, it sends the route and tick messages, returns the controls and changes the world exactly as the
   two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`; its exporter

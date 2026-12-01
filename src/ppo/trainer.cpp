@@ -294,7 +294,7 @@ void save_checkpoint(Trainer &trainer) {
     trainer.counters.optimizer_step_count = trainer.update.optimizer_step_count;
     expect(trainer,
            checkpoint_save_trainer_state(data_dir, trainer.policy.layout, tensors, trainer.counters, config.run_name,
-                                         optimizer_name(config.extensions.optimizer == OptimizerKind::muon)),
+                                         optimizer_name(true)),
            "saving the trainer state");
     if (new_best) {
         namespace fs = std::filesystem;
@@ -328,7 +328,7 @@ void initialise_parameters(Trainer &trainer, int64_t train_seed) {
         }
     }
 
-    const std::string optimizer = optimizer_name(config.extensions.optimizer == OptimizerKind::muon);
+    const std::string optimizer = optimizer_name(true);  // Muon, the trainer's only optimizer (since 2026-12-01)
     auto restore_optimizer = [&](const LoadedTrainerState &state) {
         gpu::device_upload(trainer.device, trainer.update.first_moment, state.tensors.first_moment);
         gpu::device_upload(trainer.device, trainer.update.second_moment, state.tensors.second_moment);
@@ -707,8 +707,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     policy_prime_training(trainer.device, trainer.policy);
     int chunk_rows = choose_chunk_rows(trainer);
     // Muon's buffers (a byte per parameter and a few MB of scratch) fit into the reserve choose_chunk_rows keeps
-    const bool muon = config.extensions.optimizer == OptimizerKind::muon;
-    update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size, muon);
+    update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size, true);
     // NVFP4 trunk: every rank rounds its gradients with offsets of its own (TrainWorkspace::nvfp4_stream)
     trainer.update.train.nvfp4_stream = (uint32_t) (trainer.sampling_seed ^ (trainer.sampling_seed >> 32));
     trainer.param_checksum = gpu::device_alloc<double>(trainer.device, 1, "trainer.param_checksum");
@@ -725,7 +724,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                      trainer.policy.shape.design.shared_network ? "one backbone shared by actor and critic"
                                                                 : "a backbone each for actor and critic",
                      trainer.flops.forward / 1e6, trainer.flops.forward_and_backward / 1e6);
-        if (muon) {
+        {
             int64_t muon_count = 0;
             for (const HiddenMatrix &matrix : trainer.update.muon_matrices) muon_count += (int64_t) matrix.rows * matrix.cols;
             std::println("optimizer: Muon on the {} hidden weight matrices ({} parameters; momentum {}, a step RMS of {} "
@@ -863,7 +862,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         .adam_beta2 = train.adam_beta2,
         .adam_eps = train.adam_eps,
         .adam_weight_decay = train.adam_weight_decay,
-        .muon = config.extensions.optimizer == OptimizerKind::muon,
+        .muon = true,  // the trainer's only optimizer; AdamW alone remains for the update's tests (ppo_update.hpp)
         .muon_momentum = config.extensions.muon_momentum,
         .muon_update_rms = config.extensions.muon_update_rms,
         .muon_weight_decay = config.extensions.muon_weight_decay.value_or(train.adam_weight_decay),
