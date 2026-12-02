@@ -208,14 +208,13 @@ int64_t rollout_collect(gpu::Device &device, const Policy &policy, InferenceWork
 
     const BatchStepBuffers buffers{rollout.raw_rewards, rollout.raw_terminals, rollout.raw_truncations,
                                    rollout.raw_masks, rollout.continuous_actions, rollout.host_actions};
+    inference_slot_stats_reset(device, inference);
     EnvBatch batch = receive(0);
     for (int batch_step = 0; batch_step < batch_step_count; ++batch_step) {
         const auto gpu_start = std::chrono::steady_clock::now();
         // the main stream continues once this batch's observations have arrived
         SPC_CUDA(cudaStreamWaitEvent(stream, rollout.copy_done_events[batch_step % 2], 0));
         queue_batch_step(device, policy, inference, rollout, buffers, batch, batch_step / batch_count, settings);
-        // Count observed valid slots while the GPU runs forward+sampling (host buffer stays live until env_pool_send).
-        policy_accumulate_slot_stats(policy.shape, batch.observations_float16, nullptr, batch_rows, timings.slot_stats);
 
         // While the GPU computes this batch's actions: as soon as the next batch's workers have finished, its
         // observations start their way to the GPU (27 to 54 MB over PCIe per batch), instead of after this
@@ -247,6 +246,7 @@ int64_t rollout_collect(gpu::Device &device, const Policy &policy, InferenceWork
         if (has_next) batch = next_received ? next_batch : receive(batch_step + 1);
     }
     timings.batch_steps_after_the_first += batch_step_count - 1;
+    inference_slot_stats_collect(device, inference, timings.slot_stats);
     env_pool_release_driver_thread(pool);
     timings.total += seconds_since(rollout_start);
     timings.cpu += process_cpu_seconds() - cpu_start;
@@ -333,6 +333,7 @@ void collector_run(Collector &collector, int batch_index, const Policy &policy, 
     collector.env_wait_seconds = 0.0;
     collector.slot_stats = PolicySlotStats{};
     collector.error.clear();
+    inference_slot_stats_reset(collector.device, collector.inference);
     try {
         for (int step = 0; step < rollout.horizon; ++step) {
             const auto wait_start = std::chrono::steady_clock::now();
@@ -348,14 +349,13 @@ void collector_run(Collector &collector, int batch_index, const Policy &policy, 
                                      cudaMemcpyHostToDevice, stream));
             scheduler_acquire(scheduler, batch_index);
             queue_batch_step(collector.device, policy, collector.inference, rollout, buffers, batch, step, settings);
-            policy_accumulate_slot_stats(policy.shape, batch.observations_float16, nullptr, rollout.batch_agent_count,
-                                         collector.slot_stats);
             // The wait frees this thread's CPU for the simulator (blocking waits) and guarantees that the copies
             // have finished reading the pool's buffers before the batch's workers overwrite them.
             SPC_CUDA(cudaStreamSynchronize(stream));
             scheduler_release(scheduler, batch_index, true);
             env_pool_send_batch(pool, batch_index, collector.host_actions);
         }
+        inference_slot_stats_collect(collector.device, collector.inference, collector.slot_stats);
     } catch (const EnvError &error) {
         collector.error = error.what();
         // nobody may wait for this batch any more (a failed recv holds no slot)

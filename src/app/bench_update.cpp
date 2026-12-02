@@ -54,9 +54,11 @@ Element *upload(gpu::Device &device, const std::vector<Element> &host, const cha
     return pointer;
 }
 
-// Observation rows with plausible content: values in [-1, 1], valid traffic-control indices, slot counts spread
-// over their range.
-std::vector<uint16_t> synthetic_observations(const PolicyShape &shape, int64_t rows, uint32_t seed) {
+// Observation rows with plausible content: values in [-1, 1], valid traffic-control indices, and valid-slot counts.
+// When realistic_occupancy is true (default), valid-slot counts match real training rows (README section 4.1:
+// lanes ~34.8/35, boundaries ~30.0/30, partners ~17.1/20, traffic controls ~3.5/4) rather than half-empty rows.
+std::vector<uint16_t> synthetic_observations(const PolicyShape &shape, int64_t rows, uint32_t seed,
+                                             bool realistic_occupancy = true) {
     const PolicyObservationLayout &layout = shape.observation;
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
@@ -70,7 +72,28 @@ std::vector<uint16_t> synthetic_observations(const PolicyShape &shape, int64_t r
         for (int64_t row = 0; row < rows; ++row) {
             uint16_t *values = &observations[(size_t) row * layout.row_float_count];
             if (block.count_column >= 0) {
-                values[block.count_column] = f32_to_f16_bits((float) (rng() % (uint32_t) (block.slot_count + 1)));
+                int count = 0;
+                if (!realistic_occupancy) {
+                    count = (int) (rng() % (uint32_t) (block.slot_count + 1));
+                } else if (block.slot_count == 35) {
+                    // lane: mean ~34.8 / 35
+                    const uint32_t draw = rng() % 100u;
+                    count = draw < 90u ? 35 : (draw < 97u ? 34 : 30 + (int) (draw % 4u));
+                } else if (block.slot_count == 30) {
+                    // boundary: mean ~30.0 / 30
+                    count = (rng() % 100u) == 0u ? 29 : 30;
+                } else if (block.slot_count == 20) {
+                    // partner: mean ~17.1 / 20
+                    const uint32_t draw = rng() % 100u;
+                    count = draw < 30u ? 20 : (draw < 80u ? 15 + (int) (draw % 5u) : 10 + (int) (draw % 6u));
+                } else if (block.slot_count == 4) {
+                    // traffic control: mean ~3.5 / 4
+                    const uint32_t draw = rng() % 10u;
+                    count = draw < 6u ? 4 : (draw < 9u ? 3 : 2);
+                } else {
+                    count = block.slot_count;
+                }
+                values[block.count_column] = f32_to_f16_bits((float) count);
             }
             if (block.one_hot_type_count == 0) continue;
             for (int slot = 0; slot < block.slot_count; ++slot) {
@@ -170,6 +193,12 @@ int main(int argc, char **argv) {
         std::println(stderr, "unknown optimizer '{}': adamw or muon", optimizer);
         return 2;
     }
+    const std::string_view occupancy = argc > 8 ? argv[8] : "real";
+    if (occupancy != "real" && occupancy != "half") {
+        std::println(stderr, "unknown occupancy '{}': real or half", occupancy);
+        return 2;
+    }
+    const bool realistic_occupancy = occupancy == "real";
     const int64_t transition_count = std::max<int64_t>(minibatch_rows * 2, inference_rows);
 
     gpu::Device device;
@@ -220,7 +249,8 @@ int main(int argc, char **argv) {
     std::iota(all_rows.begin(), all_rows.end(), 0);
     std::shuffle(all_rows.begin(), all_rows.end(), rng);
     std::copy_n(all_rows.begin(), minibatch_rows, row_index.begin());
-    const std::vector<uint16_t> host_observations = synthetic_observations(shape, transition_count, 3);
+    const std::vector<uint16_t> host_observations =
+        synthetic_observations(shape, transition_count, 3, realistic_occupancy);
     PolicySlotStats update_slot_stats, inference_slot_stats;
     policy_accumulate_slot_stats(shape, host_observations.data(), row_index.data(), minibatch_rows, update_slot_stats);
     policy_accumulate_slot_stats(shape, host_observations.data(), nullptr, inference_rows, inference_slot_stats);

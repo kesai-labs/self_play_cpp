@@ -110,11 +110,11 @@ void encoder_inputs_create(gpu::Device &device, EncoderInputs &inputs, const Pol
 }
 
 // Decodes every encoder's block of the rows (row b is observation_rows[row_index ? row_index[b] : b]): f16 rows, or
-// f32 rows when rows_f32 is set.
+// f32 rows when rows_f32 is set. When slot_stats_device is non-null, also accumulates observed valid-slot counts on GPU.
 void encoder_inputs_prepare(gpu::Device &device, const PolicyShape &shape, EncoderInputs &inputs,
                             const uint16_t *observation_rows, const float *rows_f32, const int32_t *row_index,
-                            int row_count) {
-    // every encoder in one pass over the rows (spc_slot_encoder_prepare_inputs)
+                            int row_count, uint64_t *slot_stats_device = nullptr) {
+    // every encoder in one pass over the rows (spc_slot_encoder_prepare_inputs_stats)
     const int count = (int) shape.encoders.size();
     SPC_CHECK(count <= SPC_PREPARE_MAX_ENCODERS, "{} encoders, the preparation takes at most {}", count,
               SPC_PREPARE_MAX_ENCODERS);
@@ -129,8 +129,8 @@ void encoder_inputs_prepare(gpu::Device &device, const PolicyShape &shape, Encod
         obs[encoder_idx].row_stride = shape.observation.row_float_count;
         feature_pad[encoder_idx] = encoder.feature_pad;
     }
-    SPC_CUDA(spc_slot_encoder_prepare_inputs(device.stream, obs.data(), count, row_count, feature_pad.data(),
-                                             inputs.x_by_block.data(), inputs.counts.data()));
+    SPC_CUDA(spc_slot_encoder_prepare_inputs_stats(device.stream, obs.data(), count, row_count, feature_pad.data(),
+                                                   inputs.x_by_block.data(), inputs.counts.data(), slot_stats_device));
 }
 
 SpcSlotInput encoder_input(const EncoderShape &encoder, const EncoderInputs &inputs, size_t encoder_idx) {
@@ -862,6 +862,29 @@ void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspa
         workspace.nvfp4_shifts = gpu::device_alloc<int32_t>(device, nvfp4_shift_count, "inference.nvfp4_shifts");
         SPC_CUDA(cudaMemsetAsync(workspace.nvfp4_shifts, 0, sizeof(int32_t) * nvfp4_shift_count, device.stream));
     }
+    workspace.slot_stats_device =
+        gpu::device_alloc<uint64_t>(device, 2 * SPC_PREPARE_MAX_ENCODERS + 1, "inference.slot_stats");
+    SPC_CUDA(cudaMemsetAsync(workspace.slot_stats_device, 0, sizeof(uint64_t) * (2 * SPC_PREPARE_MAX_ENCODERS + 1),
+                             device.stream));
+}
+
+void inference_slot_stats_reset(gpu::Device &device, InferenceWorkspace &workspace) {
+    if (workspace.slot_stats_device == nullptr) return;
+    SPC_CUDA(cudaMemsetAsync(workspace.slot_stats_device, 0, sizeof(uint64_t) * (2 * SPC_PREPARE_MAX_ENCODERS + 1),
+                             device.stream));
+}
+
+void inference_slot_stats_collect(gpu::Device &device, InferenceWorkspace &workspace, PolicySlotStats &stats) {
+    if (workspace.slot_stats_device == nullptr) return;
+    constexpr size_t COUNT = 2 * SPC_PREPARE_MAX_ENCODERS + 1;
+    std::vector<uint64_t> host = gpu::device_download(device, workspace.slot_stats_device, COUNT);
+    const int64_t rows = (int64_t) host[2 * SPC_PREPARE_MAX_ENCODERS];
+    if (rows <= 0) return;
+    for (size_t e = 0; e < SPC_PREPARE_MAX_ENCODERS; ++e) {
+        stats.valid_slot_sum[e] += (double) host[2 * e];
+        stats.nonempty_row_sum[e] += (double) host[2 * e + 1];
+    }
+    stats.row_count += rows;
 }
 
 namespace {
@@ -1001,7 +1024,8 @@ void forward_inference(gpu::Device &device, const Policy &policy, InferenceWorks
     // networks instead of two each).
     // both networks read the same decoded inputs: prepared on the main stream, in front of the fork
     device_stage(device, "inference inputs");
-    encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, rows_f32, row_index, row_count);
+    encoder_inputs_prepare(device, shape, workspace.inputs, observation_rows, rows_f32, row_index, row_count,
+                           workspace.slot_stats_device);
     critic_inputs_prepare(device, shape, workspace.critic_inputs, observation_rows, rows_f32, row_index, row_count);
     device_stage(device, "inference encoders");
     const uint32_t all_encoders = (uint32_t) ((1ull << shape.encoders.size()) - 1);

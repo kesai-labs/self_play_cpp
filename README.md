@@ -1793,7 +1793,9 @@ approval of exactly this:
   8-GPU trainings of commit 249b514 in `dev`, one job each: `k_0116_3000` (`k_0114_3000`'s settings, 500 B samples)
   and `k_0117_3000`, `k_0118_3000`, `k_0119_3000` (the same with 300, 200 and 100 B), and the five evaluations of
   `k_0116_3000` (nuPlan reactive and non-reactive, longest6 v2, self-play, AlpaSim); the plan left the evaluations of
-  the three shorter runs for later;
+  the three shorter runs for later. None of them ran to an end (section 12), and after the fix of the hang (user,
+  2026-12-02: "i pushed and pulled restart all the jobs that crashed before") the same four trainings and the same
+  five evaluations were submitted again with commit 235d073;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -1831,9 +1833,10 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   GPU memory, another GPU model for cuBLAS. Two tests that expected "other maps with pinned workers on more than one
   cache domain" passed on the dev PC and failed on a node (corrected in commits 818d8ea and bb41014). After a change
   to worker placement, memory sizing or a test whose expectation depends on the machine, run the whole suite in a
-  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12343 (2026-12-01,
-  `rtx-06`, commit 249b514; 10 minutes with the build), 95 passed and 1 skipped (`eval_python_tests`). Before it,
-  job 12323 (commit 7b76c0b, the fresh clone with the copied toolchain) had the same, and job 11077 (commit 00d4832
+  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12475 (2026-12-02,
+  `rtx-06`, commit 235d073; 9 minutes with the build), 95 passed and 1 skipped (`eval_python_tests`). Before it,
+  jobs 12343 (2026-12-01, commit 249b514) and 12323 (commit 7b76c0b, the fresh clone with the copied toolchain) had
+  the same, and job 11077 (commit 00d4832
   with the chunk-sizing fix) 91 passed and 1 skipped. Their logs and those of the minibatch-size check (section 6.8) were deleted on 2026-12-01. The
   suite writes its runs into `build/test_scratch/` (2.1 GB after a whole suite); every test empties its own folder
   there before it writes, so the folder can be deleted at any time.
@@ -2037,23 +2040,31 @@ item here when it is settled.
   inference trunk -19 ms, inference encoders +99 ms (+20 %), and the new MFU's valid-slot count on the host +0.32 ms
   per batch step, inside a collector's GPU slot. Skipping empty slots pays only on half-empty rows; real rows are
   nearly full (section 4.1). The user will revise the code with the other model (2026-12-02).
-  **None of the four runs produced anything, and nothing of them is queued any more.** `k_0116_3000` (job 12344)
-  started 2026-12-01 20:13 on `rtx-07` and hung in its first update: a race in commit 249b514's second native
-  backward kernel of the encoders (section 6.12); cancelled 2026-12-02 13:16 after 17 hours without an epoch (the
-  user noticed that the wandb run stayed empty), its evaluations 12368 to 12372 with it. `k_0117_3000` to
-  `k_0119_3000` (jobs 12345 to 12347) started 23:57 one after the other on `rtx-03` and each failed within 2 seconds:
-  `cudaGetDeviceCount` gave error 999 there (the node, not the program: another user's job that started on it right
-  after failed too; section 9.3). The run directories hold only `programs/` (and `k_0116_3000` an empty
-  `metrics.jsonl`, config files and its wandb run without history). The fix is in the working tree, not committed
-  (`slot_encoder_native_backward.cu`, `slot_encoder_native_forward.cu`, the new test in `tests/gpu/test_fp8.cpp`,
-  `tools/proc_stack_scan.py`), and checked: the old program hung in 3 of 3 trials on `rtx-06`, the fixed one in 0 of
-  16 (job 12462, section 6.12). To run the four again: the user commits and pulls on the cluster, the build and whole
-  suite run there (`tools/cluster_build_test.sbatch`), and the runs are submitted as before after the user's word
-  (the approval of section 9.2 named commit 249b514). Each run directory's `programs/` still holds commit 249b514's
-  programs, which hang: replace them or remove the folder before a run of that name starts.
+  **The first attempt produced nothing.** `k_0116_3000` (job 12344) started 2026-12-01 20:13 on `rtx-07` and hung in
+  its first update: a race in commit 249b514's second native backward kernel of the encoders (section 6.12);
+  cancelled 2026-12-02 13:16 after 17 hours without an epoch (the user noticed that the wandb run stayed empty), its
+  evaluations 12368 to 12372 with it. `k_0117_3000` to `k_0119_3000` (jobs 12345 to 12347) started 23:57 one after
+  the other on `rtx-03` and each failed within 2 seconds: `cudaGetDeviceCount` gave error 999 there (the node, not
+  the program: another user's job that started on it right after failed too; section 9.3).
+  **Submitted again on 2026-12-02 15:14 to 15:24 with commit 235d073** (249b514 plus the fix; the old program hung in
+  3 of 3 trials on `rtx-06`, the fixed one in 0 of 16, job 12462, section 6.12; user: "i pushed and pulled restart
+  all the jobs that crashed before"): build and whole suite job 12475 (`rtx-06`, 95 passed, 1 skipped); `k_0116_3000`
+  (500 B, job 12476), `k_0117_3000` (300 B, 12477), `k_0118_3000` (200 B, 12478), `k_0119_3000` (100 B, 12479), the
+  commands of the first attempt but with time limits of 6, 4, 3 and 2 hours instead of 3 days (1.7 to 2.8 times the
+  expected 3 h 35 min, 2 h 9 min, 1 h 26 min and 43 min at 249b514's speed), so that a hang ends by itself;
+  the evaluations of `k_0116_3000`, jobs 12488 to 12492 (`afterok:12476`). The run folders were emptied first (the
+  hung start's four files in `k_0116_3000`, and the pinned programs of commit 249b514, which hang), and after job
+  12475 its programs were copied into every run's `programs/` and the evaluation programs into
+  `k_0116_3000/programs/`, as in the first attempt: the runs train commit 235d073 whatever the clone holds when they
+  start. The wandb run `k_0116_3000` of the first attempt has no history and is the run the new training fills.
+  Slurm's estimate at submission: `k_0116_3000` 18:24 the same day on `rtx-03` (the node of the GPU fault; other
+  users' jobs have run on it since), the others one after the other behind it unless another node frees up. When
+  each has started: first epochs in `metrics.jsonl` within minutes (section 9.3). When they end: as above.
 - **Nothing notices a run that stops logging.** Job 12344 held an 8-GPU node for 17 hours while another user's 8-GPU
   job waited. A watch in `tools/cluster_train.sbatch` (no new line in `metrics.jsonl` for some minutes after the
-  first epoch is due: print where the ranks stand and end the job) has been proposed to the user, not built.
+  first epoch is due: print where the ranks stand and end the job) has been proposed to the user, not built. Until
+  then a time limit of about twice the expected duration bounds a hang (the runs of 2026-12-02 above); the 3 days of
+  section 2.4's command do not.
 
 - **`train.adv_filter_fixed_minibatch_count` is not checked against the rollout.** The rollout must hold that many
   minibatches of valid transitions (14 to 36 % of a rollout are masked), and the validation compares the minibatches

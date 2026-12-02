@@ -438,9 +438,14 @@ struct InferenceWorkspace {
     uint32_t *trunk_amax = nullptr;  // u32 [2]
     uint32_t *encoder_amax = nullptr;  // u32 [2]: the largest magnitude of each network's encoder outputs (by Network)
     uint8_t *trunk_scales = nullptr;   // per-block scaling: trunk_codes' scales by rows [rows][stride(widest input)]
+    // GPU-side observed slot-stat accumulators for zero-overhead true MFU ([2 * SPC_PREPARE_MAX_ENCODERS + 1] u64)
+    uint64_t *slot_stats_device = nullptr;
 };
 void inference_workspace_create(gpu::Device &device, InferenceWorkspace &workspace, const PolicyShape &shape,
                                 int row_capacity);
+// Resets / reads back the workspace's GPU-accumulated observed valid-slot stats (once per rollout, off the hot path).
+void inference_slot_stats_reset(gpu::Device &device, InferenceWorkspace &workspace);
+void inference_slot_stats_collect(gpu::Device &device, InferenceWorkspace &workspace, PolicySlotStats &stats);
 // Runs both networks on row_count observation rows (row b is observation_rows[row_index ? row_index[b] : b]) and
 // leaves the logits and values in the workspace. A shared network runs its backbone once and both heads on it.
 void policy_forward_inference(gpu::Device &device, const Policy &policy, InferenceWorkspace &workspace,

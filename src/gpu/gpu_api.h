@@ -80,6 +80,12 @@ int spc_slot_encoder_prepare_input(spc_stream_t stream, const SpcObsBlock *obs, 
 int spc_slot_encoder_prepare_inputs(spc_stream_t stream, const SpcObsBlock *obs, int32_t count, int32_t row_count,
                                     const int32_t *feature_pad, uint16_t *const *x_by_block_out,
                                     int32_t *const *counts_out);
+// Same as spc_slot_encoder_prepare_inputs, additionally accumulating per-encoder valid-slot sums and non-empty row
+// counts on the GPU into slot_stats_out ([2 * SPC_PREPARE_MAX_ENCODERS + 1] uint64_t: [2*e]=valid_slot_sum,
+// [2*e+1]=nonempty_row_sum, [2*MAX]=row_count) when slot_stats_out is non-null. Zero host overhead.
+int spc_slot_encoder_prepare_inputs_stats(spc_stream_t stream, const SpcObsBlock *obs, int32_t count, int32_t row_count,
+                                          const int32_t *feature_pad, uint16_t *const *x_by_block_out,
+                                          int32_t *const *counts_out, uint64_t *slot_stats_out);
 // row_count rounded up to whole blocks of the forward kernel.
 static inline int64_t spc_slot_input_block_rows(int64_t row_count) {
     return (row_count + SPC_SLOT_INPUT_BLOCK_ROWS - 1) / SPC_SLOT_INPUT_BLOCK_ROWS * SPC_SLOT_INPUT_BLOCK_ROWS;
