@@ -49,10 +49,24 @@ struct alignas(16) TileMeta {
     uint8_t b_slo[TILE_ROWS];   // inclusive start slot of batch bi in this tile
     uint8_t b_shi[TILE_ROWS];   // exclusive end slot (clamped to valid_count) of batch bi in this tile
     int n_batches;              // number of distinct batch rows in this tile (1..32)
-    int _pad[3];
+    int queue_pos;              // QueueState::q_pos behind this tile: what the refill decision of its tile reads
+    int _pad[2];
 };
 
-// Per-group shared queue state written by gtid == 0 before Barrier A and read by all group threads next tile.
+// Per-group shared queue state. Thread 0 of the group (gtid == 0) is its only writer between two refills, while it
+// builds the next tile's metadata (build_tile_meta), and its only reader there. The other threads read it in
+// refill_batch_buf alone, which they enter together and where it is at rest until the first barrier.
+//
+// No thread may steer its control flow by a read of this state in the tile loop. The loop's refill decision did
+// (`q_count - sState->q_pos < TILE_ROWS`) until 2026-12-02, in the same barrier interval in which thread 0 advances
+// q_pos: at the one tile of a refill cycle whose successor takes the queue below TILE_ROWS, a warp that reached the
+// decision after thread 0 had built that successor saw the advanced position and refilled alone. (In the hang whose
+// block was read out it was the group's second warp, whose cp.async copies bring the later rows of a tile and with
+// them, more often than the first warp's, a batch row that is new.) The named barrier of a group counts arrivals,
+// whatever their place in the code, so from there on that warp ran out of step with its group, and the block never
+// left the kernel: every rank of a training then waited in the next all-reduce (job 12344, README.md section 6.12).
+// The decision reads TileMeta::queue_pos of the tile at work instead: written before the barrier that every thread
+// passed to get here, and not written again before every thread has passed barrier A of this tile.
 struct alignas(16) QueueState {
     int q_pos;     // index of current batch row in sBatchB / sBatchVC
     int cur_s;     // next slot to emit from sBatchB[q_pos]
@@ -127,7 +141,8 @@ __device__ __forceinline__ uint32_t bytes_equal_mask(uint32_t a, uint32_t b) {
 __device__ __forceinline__ float bf16_low(uint32_t pair) { return __uint_as_float(pair << 16); }
 __device__ __forceinline__ float bf16_high(uint32_t pair) { return __uint_as_float(pair & 0xFFFF0000u); }
 
-// Builds TileMeta for the next packed 32-row tile purely from shared-memory sBatchB / sBatchVC (called by gtid == 0).
+// Builds TileMeta for the next packed 32-row tile purely from shared-memory sBatchB / sBatchVC (called by gtid == 0),
+// and leaves the queue position behind that tile in it (TileMeta::queue_pos, see QueueState).
 __device__ __forceinline__ void build_tile_meta(TileMeta *meta, QueueState *state, const int32_t *sBatchB,
                                                 const uint8_t *sBatchVC, int q_count, const SpcSlotInput &input, int S,
                                                 bool not_finite) {
@@ -167,6 +182,7 @@ __device__ __forceinline__ void build_tile_meta(TileMeta *meta, QueueState *stat
         meta->row_s[r] = 0u;
     }
     meta->n_batches = n_batches;
+    meta->queue_pos = q_pos;
     state->q_pos = q_pos;
     state->cur_s = cur_s;
 }
@@ -430,9 +446,10 @@ backward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float
                               sCodesHi + base_bi * D + piece * 8);
             }
         }
-        // Build next_meta purely from shared-memory sBatchB/sBatchVC (refill only once every ~50 tiles).
+        // Build next_meta purely from shared-memory sBatchB/sBatchVC (refill only once every ~50 tiles). The queue
+        // position comes from this tile's metadata, never from sState, which thread 0 advances below (QueueState).
         if (group_tile + 1 < my_tiles) {
-            if (q_count - sState->q_pos < TILE_ROWS && scan_b < group_b_end) refill_batch_buf();
+            if (q_count - meta->queue_pos < TILE_ROWS && scan_b < group_b_end) refill_batch_buf();
             if (gtid == 0) {
                 build_tile_meta(next_meta, sState, sBatchB, sBatchVC, q_count, input, S, grad_scale.not_finite);
             }

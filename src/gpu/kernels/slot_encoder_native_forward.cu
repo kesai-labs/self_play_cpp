@@ -199,7 +199,15 @@ forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float 
                 mma_fp8_16832<SPC_FP8_E4M3>(acc[2 * jj + 1], a, b[2], b[3]);
             }
         }
+        // The rows' owners, as one 16-byte load. Inference (STORE == 0) reads them in front of the barrier: the list
+        // is one of two that the group's first warp fills in turn (fill_next_owners), and it fills this one again,
+        // as the tile after next's, as soon as it is behind this barrier. A load behind the barrier would share its
+        // barrier interval with that write (the fault of the backward kernel's queue position until 2026-12-02,
+        // slot_encoder_native_backward.cu, QueueState); in front of it, the first warp cannot be behind the barrier
+        // before every thread has arrived at it, which is after this load.
+        uint4 owners = make_uint4(0u, 0u, 0u, 0u);
         if constexpr (STORE == 0) {
+            owners = *(const uint4 *) owner_r;
             group_barrier(group);  // all warps finished reading sAct before sAct is reused as sWarpOut
         }
         #pragma unroll
@@ -214,8 +222,10 @@ forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1, const float 
             }
         }
         __syncwarp();
-        // One 16-byte load for all 16 owner_r bytes + branchless 4-byte equality masks.
-        const uint4 owners = *(const uint4 *) owner_r;
+        // Branchless 4-byte equality masks on the owners. Training (STORE == 2) loads them here: its list is written
+        // in front of the barrier that precedes this call and not again before the next one (the overflow rows'
+        // owners behind a barrier of their own).
+        if constexpr (STORE != 0) owners = *(const uint4 *) owner_r;
         #pragma unroll
         for (int h = 0; h < 2; h++) {
             const uint32_t tgt4 = (uint32_t) (g + 8 * h) * 0x01010101u;

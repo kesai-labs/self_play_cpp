@@ -75,6 +75,10 @@ variants of it.
   steps per epoch. The like-for-like numbers are the rollout time and the time per optimizer step (section 6.11).
 - The rows of jobs 7630 and 10770 were computed on 2026-11-25 from the runs' `metrics.jsonl` with the definitions
   above; the same computation reproduces the rows of run 6 and job 7498.
+- From commit 249b514 (2026-12-01) on, the trainer and `spc_bench` count the FLOPs of the valid slots only (each
+  encoder's observed mean) and, in the encoders' second-layer backward, of one winning slot per output channel,
+  where the rows above count every slot (the reference's rule): the same work gives a lower MFU, so compare runs of
+  that code with the rows above by SPS.
 
 Per epoch, means over the whole run (`profile/rollout_seconds` is the mean over the ranks; `profile/update_seconds`
 contains each rank's wait for the slowest rank's rollout):
@@ -827,7 +831,7 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 | `tests/` | One folder per module, the harness (`tests/harness/`), the golden files (`tests/golden/<module>/`) | `tests/golden/README.md` |
 | `eval/` | The evaluation jobs' scripts, the Python that CARLA and nuPlan load (`eval/cosim/`), result tools | `eval/README.md`, `eval/cosim/README.md` |
 | `maps/` | The 128 training maps and the 8 CARLA towns | `maps/README.md` |
-| `tools/` | Toolchain setup, cluster batch scripts, the build lock | the scripts' headers |
+| `tools/` | Toolchain setup, cluster batch scripts, the build lock, a stack reader for hung runs | the scripts' headers |
 | `third_party/alpasim_grpc/` | AlpaSim's `.proto` files (verbatim, Apache-2.0) | |
 | `experiments/` | Everything a run or a job writes; its contents are gitignored | `CLAUDE.md` |
 
@@ -1428,7 +1432,9 @@ the update, and the rollout is the simulator-bound half of an epoch.
 - `spc_bench <minibatch rows> <chunk rows> <inference rows> <repeats> <design> [<FP8 mode>]`, with the mode one of
   `disabled`, `emulated`, `native`, `native_tensor` and `nvfp4`, times one minibatch stage by stage. Its stage table
   is sequential; only the headline shows overlapping streams. Its synthetic rows are half empty and it repeats one
-  minibatch, so a training step costs more (sections 5 and 6.5).
+  minibatch, so a training step costs more (sections 5 and 6.5). Kernels that skip empty slots gain there and not in
+  training, where rows are nearly full: commit 249b514 measured 17 % less update time in `spc_bench` and was 2.8 %
+  slower in the half-scale copy (2026-12-01, section 12). Judge such changes by the half-scale copy.
 - Compare variants as saved binaries in alternating back-to-back runs, three rounds, on a PRO 6000. The run-to-run
   spread of the update is about 0.3 ms; other users' jobs on the node move it, so only back-to-back pairs compare.
   `tools/cluster_bench.sbatch` builds macro variants (`SPC_BENCH_VARIANT_FLAGS`) and alternates them.
@@ -1456,7 +1462,10 @@ the update, and the rollout is the simulator-bound half of an epoch.
   run's final model (`load_model_path=<run>/final_model.safetensors`), `train.total_timesteps` set so that the
   learning-rate schedule sits at 99 %, `train.stop_after_epochs=8`, `runtime.measure_simulator_peak_seconds=8`, means
   of epochs 3 to 8. Twice its SPS predicted a full run to about 1 % (job 7630's binary: 16.93 M in the copy, 34.07 M
-  logged at the run's end). The script that ran such sweeps was removed with the reference tooling:
+  logged at the run's end). `load_model_path` also loads the `trainer_state.safetensors` beside the model (optimizer
+  and epoch counter), so `k_0114_3000`'s final state (epoch 3,726) sits at 99 % with
+  `train.total_timesteps=252597764096` at 4 ranks; `experiments/scratch/opt_check_249b514/half_scale.sbatch` in the
+  project folder is such a job, with two saved binaries in turns. The script that ran such sweeps was removed with the reference tooling:
   `git show 277ff0e:tools/cluster_collect_sweep.sbatch`.
 - **Compare updates per optimizer step:** (epoch time - slowest rank's rollout) / optimizer steps. SPS,
   `profile/update_seconds` and `MFU_train` are confounded by the kept fraction and by the wait for the slowest rank:
@@ -1497,6 +1506,69 @@ the update, and the rollout is the simulator-bound half of an epoch.
   intrinsics.
 - The dev PC cannot reproduce rank pacing or the cost of executor help. Decide cache-domain questions on the cluster
   with regular slices.
+
+### 6.12 A training that hangs
+
+**The hang of 2026-12-01** (job 12344, `k_0116_3000`, commit 249b514: 17 hours on an 8-GPU node, no epoch). The second
+native backward kernel of the 256-wide encoders (`slot_encoder_native_backward.cu`, rewritten in that commit) packs
+valid slots into tiles from a queue of batch rows per warp group. Every thread decided from shared memory whether
+the queue needs a refill (`q_count - sState->q_pos < TILE_ROWS`), in the barrier interval in which the group's thread 0
+advances that position for the next tile. At one tile of every refill cycle the value before and after differ in
+their answer. A warp that got there late refilled alone (in the hang that was read out it was the group's second
+warp, whose `cp.async` copies bring the later rows of a tile). A named barrier counts arrivals wherever they stand in
+the code, so that warp ran out of step with its group from then on, the two groups' hand-over barriers never
+filled, and the block stayed in the kernel.
+- What it looks like: one rank's update never ends; every other rank waits in the next all-reduce; each host stops at
+  its next CUDA call that needs the GPU (a stream synchronization, or inside `cudaLaunchKernel` or `cublasLtMatmul`,
+  where the main thread spins at 100 % CPU). Every GPU shows 100 % utilization at about 107 W (a PRO 6000 that
+  computes draws several times that), `metrics.jsonl` stays empty, the wandb run has no history.
+- Fix (2026-12-02): the decision reads the queue position from the metadata of the tile at work
+  (`TileMeta::queue_pos`; the reasoning is at `QueueState`). The inference forward kernel had the same pattern with a
+  narrower window (a tile's owner list read behind a barrier, in the interval in which the group's first warp fills
+  that list again): the read moved in front of the barrier. Results are the same bits; update and inference times on
+  the dev PC are unchanged (fixed against old, 131,072 rows, three alternating rounds: update 16.71 against 16.70 ms,
+  inference 0.704 against 0.708 ms).
+- Why nothing caught it: it needs timing. The whole suite passed and so did 2- and 4-rank trainings of the commit
+  (section 12). The unit tests gave a warp group at most 3 batch rows, so no test ever reached a refill; now
+  `the_second_native_encoder_backward_kernel_refills_its_row_queue` (`tests/gpu/test_fp8.cpp`) covers the refill
+  paths against the first kernel. It cannot force the race: on the dev PC 17,000 launches of the old kernel (sparse
+  and dense rows, alone, beside a second process, beside 2 GiB memory copies) never hung.
+- Where it reproduces: a fresh training whose GPUs another process keeps busy, so that the contexts take turns.
+  Inside job 12344's allocation, beside the hung run, 2 of 3 fresh 8-rank trainings of commit 249b514 hung within two
+  minutes (64 environments per rank; commit 7b76c0b the same way: 3 epochs in 87 s). In the one read out with the
+  debugger seven GPUs ran `ncclDevKernel_AllReduce_f32_RING` and rank 7's ran `native_bwd::backward_kernel<1>`, one
+  block of 188 left, its first warp group at one hand-over barrier, three warps of the second at the other and the
+  fourth in the refill loop. In job 12344 itself rank 7's host was also the one that had stopped before the others.
+- The check of the fix (job 12462, `rtx-06`, `experiments/scratch/fix_native_bwd/fix_ab.sbatch`): trials of two fresh
+  7-rank trainings at once (64 environments, 4 epochs) with an update benchmark running on every GPU beside them.
+  Commit 249b514: 3 of 3 trials hung (one of the two trainings logged no epoch in 240 s each time). The same commit
+  with the fix: 0 of 16, every trial done in 90 s. The same job ran `test_fp8` and `test_slot_encoder` on the PRO
+  6000; the whole suite passed on the dev PC.
+
+**Rule for kernels with warp groups.** Between two barriers of a group, shared memory that steers control flow is
+read or written, not both. What one thread decides for its group reaches the others through memory written before a
+barrier that all of them have passed since (the tile metadata), or stays in a register of every thread. A group out
+of step does not fail at once: its barriers pair with the wrong code, so what it writes until it hangs is wrong.
+
+**Finding where a run hangs.** The nodes have no `gdb`, and `perf record` on a process of another job step was
+refused. Run every command as a step of the job (`srun --jobid=<job> --overlap -N1 -n1 -w <node> ...`); in a script
+give such an `srun` `< /dev/null`, because it hands the rest of the script to the step as its input.
+- Is it hung: no new line in `metrics.jsonl`, and `nvidia-smi` shows every GPU at 100 % and about 107 W.
+- Where the hosts stand: `tools/proc_stack_scan.py <pid>` (reads the main thread's stack from `/proc`, the process
+  keeps running), then `addr2line` on the addresses in `spc_train`. Hosts in different places are the rule, not
+  the finding: each stops where it next needs its GPU.
+- What a GPU runs: `/usr/local/cuda/bin/cuda-gdb -nx -q -p <pid>` with the commands on standard input after about 20 s
+  (the attach takes that long): `info cuda kernels`, `info cuda threads`, `x/40i $pc-0x200`. The ranks that wait show
+  `ncclDevKernel_AllReduce_*`; the rank with another kernel is the cause, `info cuda threads` gives the block and
+  each warp's PC, and the `BAR.SYNC.DEFER_BLOCKING <barrier>,<threads>` in front of a PC is the barrier that warp
+  waits at. This works while the main thread sleeps in a stream synchronization. With the main thread spinning
+  inside a launch (the hung job's ranks) the attach never came back and left a spinning thread in the process.
+- If the debugger cannot attach: a small fresh run of the same program fits beside the hung one (64 environments
+  take 39 of 97 GiB per GPU): `srun --jobid=<job> --overlap --mpi=pmix --cpu-bind=none -n 8 <run>/programs/spc_train
+  vec.num_envs=64 train.stop_after_epochs=3 train.data_dir=<elsewhere> tb=false wandb=false ...` with the NCCL
+  variables of `tools/cluster_train.sbatch`. Its ranks stop in a synchronization, where the debugger attaches.
+- A hung run holds its node until its time limit: neither the trainer nor the job script notices that no epoch ends
+  (section 12).
 
 ## 7. Exactness and numerics facts
 
@@ -1669,6 +1741,9 @@ inside.
 - Partitions: `dev` allows this account 32 GPUs and 1,920 CPUs, shared with the user's own jobs; four 8-GPU jobs of
   480 CPUs fill it, and one more job of any size then waits (`QOSMaxCpuPerUserLimit`). `low` has no such limit and is
   preempted and requeued by any `dev` job.
+- The queue is first come, first served for every user (2026-12-01: each job's priority is one below that of the job
+  submitted before it), so a job's place is fixed when it is submitted, also while it waits for a dependency. When
+  the 8-GPU nodes are taken, submit early.
 - A tree that is not committed goes to the cluster as a copy under `experiments/scratch/trees/<name>` with a link to
   the project folder's `toolchain`, and is deleted after its jobs. Unpack with `tar xzmf`: plain `tar xzf` restores
   the dev PC's modification times, and a file that then looks older than its object file is silently not rebuilt.
@@ -1714,6 +1789,11 @@ approval of exactly this:
   ... Also do all evals on the best run with 1T samples so we can compare") in the same job one training of the
   best setting with 500 B samples (`k_0114_3000`), its five evaluations (nuPlan reactive and non-reactive,
   longest6 v2, self-play, AlpaSim), and the same five of the best setting's 1 T run;
+- (user, 2026-12-01, "ok, lets do this: (b) four separate jobs ... you can start", to the plan that named them) four
+  8-GPU trainings of commit 249b514 in `dev`, one job each: `k_0116_3000` (`k_0114_3000`'s settings, 500 B samples)
+  and `k_0117_3000`, `k_0118_3000`, `k_0119_3000` (the same with 300, 200 and 100 B), and the five evaluations of
+  `k_0116_3000` (nuPlan reactive and non-reactive, longest6 v2, self-play, AlpaSim); the plan left the evaluations of
+  the three shorter runs for later;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -1731,6 +1811,13 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 - **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
   requeued job resumes with fresh simulator states. A check job therefore gets `--no-requeue` and one training per
   job, and the epoch count is read before any conclusion. `low` jobs lived 1 to 9 minutes on a busy night.
+- **A node with a GPU fault takes every queued job in turn.** On 2026-12-01 23:57 `rtx-03` gave
+  `cudaGetDeviceCount` error 999; three queued 8-GPU trainings started there one after the other and each failed
+  within 2 seconds (jobs 12345 to 12347), as did another user's job. A failed job is not requeued. After a start,
+  look at `sacct` and the log, not only at the queue.
+- **A started run is not a running run.** Look for the first epochs in `metrics.jsonl` a few minutes after the start:
+  a training can hang without an error and hold its node until the time limit (section 6.12 has the signs and the
+  way to find where).
 - **A run whose job died resumes from its last checkpoint** (jobs 11078 and 11320, 2026-11-26): submit the same
   command from the same tree, and the job takes the run directory's `programs/` and `trainer_state.safetensors` and
   continues at the checkpoint's epoch with fresh simulator states (the score dips for about 10 epochs). First cut
@@ -1744,10 +1831,10 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   GPU memory, another GPU model for cuBLAS. Two tests that expected "other maps with pinned workers on more than one
   cache domain" passed on the dev PC and failed on a node (corrected in commits 818d8ea and bb41014). After a change
   to worker placement, memory sizing or a test whose expectation depends on the machine, run the whole suite in a
-  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12323 (2026-12-01,
-  `rtx-01`, the fresh clone at commit 7b76c0b with the copied toolchain; 12 minutes with the build), 95 passed and 1
-  skipped (`eval_python_tests`). The one before, job 11077 (commit 00d4832 with the chunk-sizing fix), had 91 passed
-  and 1 skipped. Their logs and those of the minibatch-size check (section 6.8) were deleted on 2026-12-01. The
+  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12343 (2026-12-01,
+  `rtx-06`, commit 249b514; 10 minutes with the build), 95 passed and 1 skipped (`eval_python_tests`). Before it,
+  job 12323 (commit 7b76c0b, the fresh clone with the copied toolchain) had the same, and job 11077 (commit 00d4832
+  with the chunk-sizing fix) 91 passed and 1 skipped. Their logs and those of the minibatch-size check (section 6.8) were deleted on 2026-12-01. The
   suite writes its runs into `build/test_scratch/` (2.1 GB after a whole suite); every test empties its own folder
   there before it writes, so the folder can be deleted at any time.
 - **The self-play evaluation writes a replay page of 430 to 770 MB for each failed episode it renders**
@@ -1771,6 +1858,14 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 - `#SBATCH --exclusive` in an evaluation script cannot be taken back by any option; for a try-out on part of a node
   use `sbatch <options> --wrap="bash scripts/kesai/<script>"`. The wrapped line runs under dash: no `source`.
 - Two CARLA jobs on one node need different `PORT_BASE` values.
+- `submit_eval.sh` (so also `submit_run_evals.sh`) refuses a run directory that does not exist. To queue the
+  evaluations of a training that has not started yet, make its run directory first, empty: the trainer starts afresh
+  in it (it resumes only from a `trainer_state.safetensors`).
+- **A queued training builds the clone's code when it starts,** and its evaluations build theirs when they run. To
+  keep a queued run on the commit it was meant for while the clone moves on, copy `spc_train` and `spc_wandb` (and a
+  `built_from.txt`) into `<run directory>/programs/` before it starts, and give its evaluations their programs at
+  submission: `SPC_EVAL`, `SPC_NUPLAN_SERVER`, `SPC_COSIM_SERVER`, `SPC_COSIM_PAGES`, `SPC_ALPASIM`,
+  `SPC_WANDB_BINARY` (2026-12-01, the runs of section 12).
 - Chain jobs with `--dependency`; never let two chained 4-GPU jobs become eligible at once (the 7-GPU limit).
   `scontrol update JobId=<id> Dependency=... ReqNodeList=...` changes a pending job.
 - A clean end under `scancel` needs `trap ':' TERM INT` in the batch script, a step shell that hands SIGTERM to its
@@ -1907,6 +2002,58 @@ On the dev PC the studies' records remain:
 
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
+
+- **The runs of commit 249b514** ("tune kernels with Gemini 4 Neon": another model's tuning of the kernels and the
+  update, faster on the dev PC), queued 2026-12-01 18:08 to 18:12 (user: a 500 B run "based on k_0114_3000 for fair
+  comparison", and 300, 200 and 100 B runs "to see how many samples we actually need with the new muon to reach the
+  old opengigaflow return"; approval in section 9.2): build and whole suite job 12343 (`rtx-06`); `k_0116_3000`
+  (500 B, job 12344), `k_0117_3000` (300 B, 12345), `k_0118_3000` (200 B, 12346), `k_0119_3000` (100 B, 12347),
+  each `afterok:12343`, wandb group `muon_samples`, tags `optimized_500b` to `optimized_100b`; the evaluations of
+  `k_0116_3000`, jobs 12368 to 12372 (`afterok:12344`; its run directory was made beforehand, as `submit_eval.sh`
+  wants it to exist). After the measurements below the user decided "Keep 249b514 as is ... the runs still answer the
+  sample question", so 249b514's programs (build of job 12343) were copied into every run's `programs/` (with
+  `built_from.txt`), and the evaluation programs into `k_0116_3000/programs/`, which the evaluation jobs name by
+  `SPC_EVAL`, `SPC_NUPLAN_SERVER`, `SPC_COSIM_SERVER`, `SPC_COSIM_PAGES`, `SPC_ALPASIM` and `SPC_WANDB_BINARY` (they
+  replaced jobs 12348 to 12352): the runs and their evaluations use 249b514 whatever the clone holds when they start.
+  Check job 12353 (`experiments/scratch/opt_check_249b514/check.sbatch`: the
+  update against commit 7b76c0b's `spc_bench`, kept in `experiments/scratch/bin_7b76c0b`, and two 2-rank trainings
+  that must log equal values with and without the new overlap of the advantage statistics' all-reduce). At
+  submission every 8-GPU node ran other users' jobs with limits of 3 days, 4 days or none, and another user's 8-GPU
+  job waited ahead (Slurm's estimate from the time limits: 2026-12-04 09:47); `dev` starts jobs in submission
+  order. The code is not bit-identical to `k_0114_3000`'s (one-pass advantage statistics, column sums over 256-row
+  chunks, the encoders' second-layer weight gradient as an FP8 tensor-core product, Muon batched in a CUDA graph),
+  so `k_0116_3000` compares with it (6.004, 39.90 M SPS, 3 h 32 min) as another seed would. The shorter runs'
+  target: the reference's run 0085, 5.87 to 5.93. When they end: rows for sections 1.1, 1.2 and 1.6
+  (`experiments/scratch/muon_study/run_row.py` on the dev PC), the speed into section 5, the MFU note of section 1.1.
+  Measured on `rtx-06` the same evening: the whole suite passed (job 12343); the overlap is exact (job 12353: the
+  2-rank models with and without it are byte-identical); `spc_bench` (synthetic, half-empty rows) 44.7 against
+  53.8 ms per 393,216-row update. **On real rows 249b514 is slower:** the half-scale copy (job 12355, section 6.11,
+  `k_0114_3000`'s final state, old and new twice) 21.30 against 21.91 M SPS (-2.8 %), rollout 1.47 against 1.40 s
+  (GPU slots held 1.44 against 1.30 s, 89 against 93 % of the simulator's ceiling), update 1.68 against 1.66 s at the
+  same kept fraction. Stage profile (job 12356, per optimizer step): faster are Muon batched (-0.93 ms), the trunk's
+  forward and input-gradient products (-1.17 ms) and the partner and traffic-control encoders' weight gradients
+  (-0.84 ms); slower are the lane, boundary and partner encoders' forward kernels (+27 %, +2.54 ms), the lane
+  encoder's weight gradient (+0.28 ms) and the trunk's weight gradient (+0.33 ms). Per rollout: copies -61 ms,
+  inference trunk -19 ms, inference encoders +99 ms (+20 %), and the new MFU's valid-slot count on the host +0.32 ms
+  per batch step, inside a collector's GPU slot. Skipping empty slots pays only on half-empty rows; real rows are
+  nearly full (section 4.1). The user will revise the code with the other model (2026-12-02).
+  **None of the four runs produced anything, and nothing of them is queued any more.** `k_0116_3000` (job 12344)
+  started 2026-12-01 20:13 on `rtx-07` and hung in its first update: a race in commit 249b514's second native
+  backward kernel of the encoders (section 6.12); cancelled 2026-12-02 13:16 after 17 hours without an epoch (the
+  user noticed that the wandb run stayed empty), its evaluations 12368 to 12372 with it. `k_0117_3000` to
+  `k_0119_3000` (jobs 12345 to 12347) started 23:57 one after the other on `rtx-03` and each failed within 2 seconds:
+  `cudaGetDeviceCount` gave error 999 there (the node, not the program: another user's job that started on it right
+  after failed too; section 9.3). The run directories hold only `programs/` (and `k_0116_3000` an empty
+  `metrics.jsonl`, config files and its wandb run without history). The fix is in the working tree, not committed
+  (`slot_encoder_native_backward.cu`, `slot_encoder_native_forward.cu`, the new test in `tests/gpu/test_fp8.cpp`,
+  `tools/proc_stack_scan.py`), and checked: the old program hung in 3 of 3 trials on `rtx-06`, the fixed one in 0 of
+  16 (job 12462, section 6.12). To run the four again: the user commits and pulls on the cluster, the build and whole
+  suite run there (`tools/cluster_build_test.sbatch`), and the runs are submitted as before after the user's word
+  (the approval of section 9.2 named commit 249b514). Each run directory's `programs/` still holds commit 249b514's
+  programs, which hang: replace them or remove the folder before a run of that name starts.
+- **Nothing notices a run that stops logging.** Job 12344 held an 8-GPU node for 17 hours while another user's 8-GPU
+  job waited. A watch in `tools/cluster_train.sbatch` (no new line in `metrics.jsonl` for some minutes after the
+  first epoch is due: print where the ranks stand and end the job) has been proposed to the user, not built.
 
 - **`train.adv_filter_fixed_minibatch_count` is not checked against the rollout.** The rollout must hold that many
   minibatches of valid transitions (14 to 36 % of a rollout are masked), and the validation compares the minibatches

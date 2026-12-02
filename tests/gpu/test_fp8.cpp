@@ -17,9 +17,15 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <print>
 #include <random>
+#include <string_view>
+#include <thread>
 
 namespace {
 
@@ -1036,6 +1042,196 @@ TEST_CASE(the_block_scaled_encoder_multiplies_its_block_values) {
                 CHECK(equal * 10 >= run.grads_block.size() * 8);
             }
         }
+    }
+}
+
+// The second native backward kernel packs the valid slots of its batch rows into tiles from a queue of batch rows
+// that every warp group refills as it goes (slot_encoder_native_backward.cu, refill_batch_buf). The comparison above
+// gives a group a handful of batch rows, which never reaches a refill. Here every group gets several hundred, with
+// valid-slot counts that move the queue in its different ways: rows about as full as the lanes' (a refill every
+// hundred tiles or so, at most three batch rows per tile), rows with one to three valid slots between empty ones
+// (more than eight batch rows per tile, a refill every few tiles), and long runs of empty rows (refills that scan
+// several times before they find a row). The first kernel is the reference, as above.
+//
+// The fault this follows (2026-12-02, QueueState in the kernel's file) was a race in the refill decision: it needs a
+// warp that arrives late at one tile of a refill cycle, which a test cannot force, and it never showed on the
+// development machine in 17,000 launches of this kind. What a test can hold on to: every path the decision takes
+// gives the first kernel's gradients, and repeated launches end and give the same bits. A warp group out of step
+// with its barriers leaves the kernel running for good: a launch that has not ended after a minute fails the test
+// and ends the process, because nothing else stops such a kernel.
+TEST_CASE(the_second_native_encoder_backward_kernel_refills_its_row_queue) {
+    DeviceFixture fixture;
+    gpu::Device &device = fixture.device;
+    const int width = 256, features = 10, slots = 16;
+    const int rows_per_group = 600;
+    const int rows = device.sm_count * 2 * rows_per_group + 37;  // the kernel has one block of two groups per SM
+    EncoderProblem problem = make_encoder_problem(width, slots, rows, true, 2026, features);
+    const gpu::SlotEncoderHostLayout layout = gpu::slot_encoder_host_layout(
+        width, features, problem.w1.data(), problem.b1.data(), problem.w2.data(), problem.b2.data());
+    const auto upload = [&]<class Element>(const std::vector<Element> &host, const char *name) {
+        Element *pointer = gpu::device_alloc<Element>(device, host.size(), name);
+        gpu::device_upload(device, pointer, host);
+        return pointer;
+    };
+    // the weights as run_encoder prepares them for the native kernels (the order of policy_refresh_weights)
+    uint16_t *w2_chunked = upload(layout.w2_chunked, "w2_chunked");
+    uint16_t *w2 = upload(layout.w2, "w2");
+    uint8_t *w2_fp8_chunked = gpu::device_alloc<uint8_t>(device, layout.w2_chunked.size(), "w2_fp8_chunked");
+    uint8_t *w2t_fp8_chunked = gpu::device_alloc<uint8_t>(device, layout.w2_chunked.size(), "w2t_fp8_chunked");
+    int32_t *w2_fp8_shift = gpu::device_alloc<int32_t>(device, 1, "w2_fp8_shift");
+    uint32_t *amax = gpu::device_alloc<uint32_t>(device, 1, "amax");
+    SPC_CUDA(spc_fp8_cast_bf16(device.stream, w2_chunked, (int64_t) layout.w2_chunked.size(), SPC_FP8_E4M3,
+                               w2_fp8_chunked, w2_fp8_shift, amax));
+    SPC_CUDA(spc_fp8_transpose_chunked_codes(device.stream, w2_fp8_chunked, width, w2t_fp8_chunked));
+    SPC_CUDA(spc_fp8_round_bf16(device.stream, w2_chunked, (int64_t) layout.w2_chunked.size(), SPC_FP8_E4M3, amax));
+    SPC_CUDA(spc_fp8_round_bf16(device.stream, w2, (int64_t) layout.w2.size(), SPC_FP8_E4M3, amax));
+    SpcSlotEncoderWeights weights{
+        .width = width,
+        .feature_pad = layout.feature_pad,
+        .norm = SPC_ENCODER_NORM_RMS,
+        .relu_pooled = 1,
+        .w1_padded = upload(layout.w1_padded, "w1_padded"),
+        .b1 = upload(layout.b1, "b1"),
+        .gamma = upload(problem.gamma, "gamma"),
+        .beta = nullptr,
+        .w2 = w2,
+        .w2_chunked = w2_chunked,
+        .b2 = upload(layout.b2, "b2"),
+        .fp8_normed = 2,
+        .w2_fp8_chunked = w2_fp8_chunked,
+        .w2_fp8_shift = w2_fp8_shift,
+        .w2t_fp8_chunked = w2t_fp8_chunked,
+        .normed_codes = 1,
+        .w2_mx_scales = nullptr,
+        .w2t_mx_scales = nullptr,
+        .kernel = SPC_ENCODER_KERNELS_FASTEST,
+    };
+    const int row_stride = slots * features + 1;
+    uint16_t *observations = gpu::device_alloc<uint16_t>(device, problem.observations.size(), "observations");
+    const SpcObsBlock obs{
+        .rows = observations,
+        .rows_f32 = nullptr,
+        .row_index = nullptr,
+        .row_stride = row_stride,
+        .column_offset = 0,
+        .slot_count = slots,
+        .raw_feature_count = features,
+        .feature_count = features,
+        .one_hot_type_count = 0,
+        .one_hot_state_count = 0,
+        .count_column = row_stride - 1,
+    };
+    uint16_t *x_by_block = gpu::device_alloc<uint16_t>(
+        device, (size_t) spc_slot_input_block_rows(rows) * slots * layout.feature_pad, "x_by_block");
+    int32_t *counts = gpu::device_alloc<int32_t>(device, rows, "counts");
+    const SpcSlotInput input{
+        .x_by_block = x_by_block,
+        .counts = counts,
+        .slot_count = slots,
+        .feature_count = features,
+        .feature_pad = layout.feature_pad,
+    };
+    // the forward pass's outputs that the backward pass reads: the arg-max slots (and, unused here, the codes)
+    uint16_t *pooled = gpu::device_alloc<uint16_t>(device, (size_t) rows * width, "pooled");
+    uint8_t *normed = gpu::device_alloc<uint8_t>(device, (size_t) rows * slots * width, "normed");
+    uint8_t *argmax = gpu::device_alloc<uint8_t>(device, (size_t) rows * width, "argmax");
+    const std::vector<uint16_t> gradient = encoder_gradient(problem);
+    const uint16_t *grad_pooled = upload(gradient, "grad_pooled");
+    uint16_t *rounded = upload(gradient, "rounded_gradient");
+    uint32_t *grad_amax = gpu::device_alloc<uint32_t>(device, 1, "grad_amax");
+    SPC_CUDA(spc_fp8_round_bf16(device.stream, rounded, (int64_t) gradient.size(), SPC_FP8_E5M2, grad_amax));
+    const SpcSlotEncoderFp8Gradient fp8_gradient{.format = SPC_FP8_E5M2, .amax_bits = grad_amax, .block_scaling = 0};
+    const SpcSlotEncoderScratchSizes sizes = spc_slot_encoder_backward_scratch_sizes(rows, slots, device.sm_count);
+    const SpcSlotEncoderScratch scratch{
+        .w1_partial = gpu::device_alloc<float>(device, (size_t) sizes.block_capacity * width * layout.feature_pad,
+                                               "w1_partial"),
+        .vec_partial = gpu::device_alloc<float>(device, (size_t) 4 * sizes.block_capacity * width, "vec_partial"),
+        .w2_partial = gpu::device_alloc<float>(device, 16, "w2_partial"),  // the second layer's kernel does not run
+        .block_capacity = sizes.block_capacity,
+        .w2_block_capacity = sizes.w2_block_capacity,
+    };
+    // the gradients of w1, b1, gamma and b2 (the main kernel's; w2's come from a kernel of their own)
+    const size_t w1_count = (size_t) width * features, grad_count = w1_count + 3 * (size_t) width;
+    float *grads = gpu::device_alloc<float>(device, grad_count, "grads");
+    const SpcSlotEncoderGrads grad_buffers{
+        .w1 = grads,
+        .b1 = grads + w1_count,
+        .gamma = grads + w1_count + width,
+        .beta = nullptr,
+        .w2 = nullptr,
+        .b2 = grads + w1_count + 2 * width,
+    };
+    const auto main_gradients = [&](int kernel) {
+        gpu::device_upload(device, grads, std::vector<float>(grad_count, 0.0f));  // the reduction adds to the buffers
+        weights.kernel = kernel;
+        int32_t blocks = 0;
+        SPC_CUDA(spc_slot_encoder_backward_main(device.stream, &weights, &input, rows, grad_pooled, width,
+                                                &fp8_gradient, argmax, &scratch, device.sm_count, &blocks));
+        const auto launched = std::chrono::steady_clock::now();
+        while (cudaStreamQuery(device.stream) == cudaErrorNotReady) {
+            if (std::chrono::steady_clock::now() - launched > std::chrono::seconds(60)) {
+                std::println(stderr, "the encoder's backward kernel ({} blocks, kernel option {}) has not ended after "
+                                     "60 s: a warp group is out of step with its barriers",
+                             blocks, kernel);
+                std::fflush(stderr);
+                std::_Exit(3);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        SPC_CUDA(spc_slot_encoder_backward_reduce(device.stream, &weights, &input, &scratch, blocks, 0, &grad_buffers));
+        return gpu::device_download(device, grads, grad_count);
+    };
+    struct Part {
+        const char *name;
+        size_t begin, count;
+        bool bf16;  // rounded to bf16 by the reduction
+    };
+    const Part parts[] = {
+        {"w1", 0, w1_count, true},
+        {"b1", w1_count, (size_t) width, true},
+        {"gamma", w1_count + width, (size_t) width, false},
+        {"b2", w1_count + 2 * (size_t) width, (size_t) width, true},
+    };
+    std::mt19937 rng(7);
+    std::vector<int> valid(rows);
+    for (const char *pattern : {"full rows", "few valid slots", "runs of empty rows"}) {
+        const std::string_view name = pattern;
+        for (int row = 0; row < rows; ++row) {
+            const uint32_t draw = rng();
+            if (name == "full rows") {
+                valid[row] = slots / 2 + (int) (draw % (uint32_t) (slots / 2 + 1));
+            } else if (name == "few valid slots") {
+                valid[row] = draw % 5u < 3u ? 0 : 1 + (int) ((draw >> 8) % 3u);
+            } else {
+                valid[row] = row % 340 < 300 ? 0 : (int) (draw % (uint32_t) (slots + 1));
+            }
+        }
+        set_valid_counts(problem, valid);
+        gpu::device_upload(device, observations, problem.observations);
+        SPC_CUDA(spc_slot_encoder_prepare_input(device.stream, &obs, rows, layout.feature_pad, x_by_block, counts));
+        weights.kernel = SPC_ENCODER_KERNELS_FASTEST;
+        SPC_CUDA(spc_slot_encoder_forward(device.stream, &weights, &input, rows, pooled, width, normed, argmax));
+        const std::vector<float> second = main_gradients(SPC_ENCODER_KERNELS_FASTEST);
+        const std::vector<float> first = main_gradients(SPC_ENCODER_KERNELS_FIRST);
+        for (const Part &part : parts) {
+            const std::vector<float> a(second.begin() + (std::ptrdiff_t) part.begin,
+                                       second.begin() + (std::ptrdiff_t) (part.begin + part.count));
+            const std::vector<float> b(first.begin() + (std::ptrdiff_t) part.begin,
+                                       first.begin() + (std::ptrdiff_t) (part.begin + part.count));
+            double largest = 0.0;
+            size_t equal = 0;
+            for (size_t index = 0; index < b.size(); ++index) {
+                largest = std::max(largest, (double) std::fabs(b[index]));
+                equal += a[index] == b[index];
+            }
+            CHECK(largest > 0.0);
+            // float32 sums in two orders, as in the comparison above
+            CHECK_ARRAY_NEAR(a, b, (test::Tolerance{.abs = 1e-4 * largest, .rel = part.bf16 ? 1.0 / 128.0 : 1e-5}));
+            test::note(std::format("{}, {} rows: {} equal in {:.2f} % of the values", pattern, rows, part.name,
+                                   100.0 * (double) equal / (double) b.size()));
+        }
+        // every launch ends, with the same bits
+        for (int launch = 0; launch < 25; ++launch) CHECK_ARRAY_EQ(main_gradients(SPC_ENCODER_KERNELS_FASTEST), second);
     }
 }
 
