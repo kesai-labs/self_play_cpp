@@ -1682,7 +1682,8 @@ filled, and the block stayed in the kernel.
   in `experiments/scratch/muon_samples/`; 7 GPUs, 90 s per trial, exit code 1 when a trial hung or failed). There is
   no guard around a run and none is wanted (section 11), so a commit that changes how a kernel's threads wait for
   each other gets the whole suite on a cluster node and several trials of this check before a full run. Commit
-  c8c1548 had one trial, clean (section 12).
+  c8c1548 had one trial, clean (section 12); commit 2de5c1b, whose kernels are b5a2a35's, six (job 12744,
+  `rtx-01`, 2026-12-03: none hung, 86 to 88 s each).
 
 **Rule for kernels with warp groups.** Between two barriers of a group, shared memory that steers control flow is
 read or written, not both. What one thread decides for its group reaches the others through memory written before a
@@ -1950,7 +1951,10 @@ approval of exactly this:
   runs; that the evaluations move with the 500 B run is this file's reading of the plan they replace); and (user,
   2026-12-03: "I would like you to run the full eval suite on the 300B on since its similar to the baseline") the
   five evaluations of the 300 B run `k_0117_3000` (nuPlan reactive and non-reactive, longest6 v2, self-play,
-  AlpaSim: the suite `submit_run_evals.sh` submits; longest6 v1 runs only when it is named);
+  AlpaSim: the suite `submit_run_evals.sh` submits; longest6 v1 runs only when it is named); and (user,
+  2026-12-03: "I updated the cluster repo with a new code that should be a few % faster. Can you requeue a run
+  based on k_0114_3000 maybe with another seed, so I can compare the SPS.") one 8-GPU training of commit 2de5c1b
+  with `k_0114_3000`'s settings (500 B samples), `k_0121_1000`; the user named no evaluations for it;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -1988,10 +1992,10 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   GPU memory, another GPU model for cuBLAS. Two tests that expected "other maps with pinned workers on more than one
   cache domain" passed on the dev PC and failed on a node (corrected in commits 818d8ea and bb41014). After a change
   to worker placement, memory sizing or a test whose expectation depends on the machine, run the whole suite in a
-  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12539 (2026-12-02,
-  `rtx-06`, commit c8c1548; 10 minutes with the build), 95 passed and 1 skipped (`eval_python_tests`). Before it,
-  jobs 12475 (commit 235d073), 12343 (2026-12-01, commit 249b514) and 12323 (commit 7b76c0b, the fresh clone with
-  the copied toolchain) had the same, and job 11077 (commit 00d4832
+  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12743 (2026-12-03,
+  `rtx-01`, commit 2de5c1b; 10 minutes with the build), 95 passed and 1 skipped (`eval_python_tests`). Before it,
+  jobs 12539 (2026-12-02, commit c8c1548), 12475 (commit 235d073), 12343 (2026-12-01, commit 249b514) and 12323
+  (commit 7b76c0b, the fresh clone with the copied toolchain) had the same, and job 11077 (commit 00d4832
   with the chunk-sizing fix) 91 passed and 1 skipped. Their logs and those of the minibatch-size check (section 6.8) were deleted on 2026-12-01. The
   suite writes its runs into `build/test_scratch/` (2.1 GB after a whole suite); every test empties its own folder
   there before it writes, so the folder can be deleted at any time.
@@ -2041,6 +2045,11 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   newer job of this project start before older ones that keep their place, give the older ones
   `Dependency=after:<newer job>`: they become eligible when it starts. A fresh training cannot take over a wandb run
   that has lines (the run id is `run_name`, `src/wandb/README.md`), so a replacement gets a new name.
+- **A `dev` job on a 7-GPU node ends another user's `low` job there** (2026-12-03, `rtx-01`). `sinfo` showed the
+  node idle, a `low` job of another user took its 7 GPUs two minutes later, and Slurm preempted that job after 6
+  minutes for the 1-GPU build job 12743, as it had its predecessor for job 12741 (`sacct -a`: PREEMPTED one
+  minute before each started; its owner submits it again). That is what `low` is for. Look at `squeue -w
+  rtx-01,rtx-06` right before submitting; with `-p low` a check queues behind such a job instead of ending it.
 - **Another session may be using `rtx-06` for short benchmark jobs** (`low`, one GPU, seconds each; 2026-12-02): a
   7-GPU job there makes them wait. Look at `sacct -u bjaeger -S <an hour ago> -X` before taking the whole node.
 - Chain jobs with `--dependency`; never let two chained 4-GPU jobs become eligible at once (the 7-GPU limit).
@@ -2200,6 +2209,41 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
+- **A 500 B run of commit 2de5c1b is queued: `k_0121_1000`, job 12745** (user, 2026-12-03: "I updated the cluster
+  repo with a new code that should be a few % faster. Can you requeue a run based on k_0114_3000 maybe with another
+  seed, so I can compare the SPS."; section 9.2). It is `k_0120_3000`'s command, so `k_0114_3000`'s settings, with
+  `train.seed=1000` and the tag `optimized_2de5c1b_500b` (group `muon_samples`); the seed, the new number (the code
+  is another commit's) and the tag are this file's choices. No evaluations: the user asked for the speed.
+  Submitted 2026-12-03 13:32 with `--time=6:00:00`, behind two jobs on `rtx-01` that have both passed:
+  - job 12743, `tools/cluster_build_test.sbatch`: the build and the whole suite of commit 2de5c1b, 95 passed and 1
+    skipped (section 9.3). Its update benchmark against job 12539's for commit c8c1548 (another node, the same
+    GPU model): a 393,216-row minibatch in 55.12 against 59.24 ms (-7.0 %), a 65,536-row one in 10.00 against
+    10.67 ms (-6.3 %); inference of 16,384 rows in 0.734 against 0.750 ms, of 32,768 rows in 1.389 against 1.373 ms.
+  - job 12744, section 6.12's hang check with that build's `spc_train`, because commit b5a2a35 rewrote kernels
+    whose warps wait for each other: 0 of 6 trials hung, 86 to 88 s each.
+  The run trains commit 2de5c1b whatever the clone holds when it starts: `experiments/k_0121_1000/programs/` holds
+  job 12743's `spc_train` and `spc_wandb` (`built_from.txt`, section 9.3), and its five evaluation programs in
+  case the run is evaluated. To train what the clone holds at the start instead, remove that folder while the job
+  is pending. The commits since c8c1548 change no setting and no default (kernels, the simulator's fast paths, the
+  FLOP count of one kernel in `policy.cpp`, tests), so the configuration is `k_0120_3000`'s: compare the run's
+  `config_full.yaml` with that run's when it has started (seed, names and tag differ).
+  In the queue the job stands behind the three evaluations of the next item and another user's 3-day job. The
+  8-GPU nodes are held by other users' jobs with time limits from 2026-12-05 15:06 (`rtx-02`) and 17:25 (`rtx-04`)
+  to 2026-12-06 13:42, so by those limits it starts in the evening of 2026-12-05, sooner if a job ends early
+  (`rtx-07` came free two days before its job's time limit on 2026-12-03), on whichever node is free then.
+  **Reading its speed, which is what the run is for:** name its node (`sacct -j 12745 -X -o NodeList`).
+  `k_0114_3000` ran on `rtx-07` and `k_0120_3000` on `rtx-03`, and those two differ by 1.3 % in SPS for one code
+  (section 6.11). The update compares between nodes as it is (the GPUs are the same), at an equal kept fraction
+  (`like_for_like.py`); the rollout does not. A run measures its simulator's peak itself (every rank's line at the
+  end of its log), but commit 2de5c1b's simulator is faster, 6.1 % in the peak on one node (job 12741, below), so
+  the node's share is what is left of the difference in the peaks after that factor. On one node the half-scale
+  copies below gave +3.0 % SPS for b5a2a35 against 7b76c0b and +1.7 % for 2de5c1b against b5a2a35. The scripts
+  are on the dev PC in `experiments/scratch/muon_samples/` (`compare_runs.py`, `like_for_like.py`, `ceiling.py`,
+  `marks.py`, each over the runs' `metrics.jsonl`). The run gets a row in both tables of section 1.1.
+  The session that submitted it waits with a background watcher on the dev PC (`POLL_SECONDS=300 bash
+  experiments/scratch/muon_samples/watch_job_start.sh 12745 k_0121_1000 8000`, which reports the node and the first
+  epochs six minutes after the start); `squeue -u bjaeger` and `sacct -j 12745 -X` tell the same. A started run is
+  not a running run (section 9.3): look for the first epochs in `experiments/k_0121_1000/metrics.jsonl`.
 - **Three of the five evaluations of the 300 B run `k_0117_3000` are queued** (user, 2026-12-03: "I would like you to
   run the full eval suite on the 300B on since its similar to the baseline"; section 9.2). Submitted 2026-12-03
   10:16 with the evaluation programs of commit c8c1548 (copied from `k_0120_3000/programs/` into
