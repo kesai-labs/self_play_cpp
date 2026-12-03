@@ -415,12 +415,7 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
     }
 
     // The x tile of a slot is BLOCK_B rows of F_PAD bf16 values: in input.x_by_block one contiguous run, the tiles
-    // of this block's slots one after the other (rows past the batch end are zero there). It is copied to sX in
-    // 16-byte pieces by cp.async, as its own group; piece e is piece e % (F_PAD / 8) of block row e / (F_PAD / 8).
-    // The copy is asynchronous on purpose: the tile of the next slot is requested as soon as GEMM1 is done with
-    // the current one and has the whole LayerNorm phase to arrive from global memory. Loading it into registers
-    // and storing it right after GEMM1 instead (as this kernel once did) made every slot wait for that load at
-    // the barrier in front of LayerNorm: 9 % of the kernel's time on an RTX PRO 6000 (Nsight Compute, 2026-11-21).
+    // of this block's slots back to back.
     const uint16_t *x_block = input.x_by_block + (int64_t) blockIdx.x * S * (BLOCK_B * F_PAD);
     auto issue_x = [&](int slot) {
         #pragma unroll
@@ -450,10 +445,15 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
     const uint32_t sX_base = smem_u32(sX);
     const uint32_t sW1_base = smem_u32(sW1);
     const uint32_t sW2_base = smem_u32(sW2);
-    // mode 2: GEMM2's float32 sums are of codes; times 2^(normed's shift + W2's shift) they are mode 1's sums (mode 3:
-    // the tensor core applied the block scales)
     const float gemm2_scale = NATIVE && !MX ? ldexpf(1.0f, SPC_FP8_NORMED_SHIFT + *w2_fp8_shift) : 1.0f;
-    cp_async_wait<0>();  // the first x tile (and the first W2 chunk) landed
+    uint32_t largest = 0u;  // bf16 bits of the largest |pooled| this thread stores (pooled_amax_out)
+    const bool mask_vec_ok = pooled_mask_out != nullptr &&
+                             (((uintptr_t) pooled_mask_out | (uintptr_t) pooled_mask_row_bytes) & 3u) == 0;
+    const Fp8Scale codes_scale = pooled_codes.codes != nullptr ? fp8_scale(pooled_codes.shift[1]) : Fp8Scale{};
+    const int nvfp4_shift = pooled_codes.nvfp4_codes != nullptr ? pooled_codes.nvfp4_shift[1] : 0;
+    const Fp8Scale nvfp4_scale = nvfp4_tensor_scale(nvfp4_shift);
+
+    cp_async_wait<0>();  // first W2 chunk (or all of W2 if resident) and first x tile landed
     __syncthreads();
 
     for (int slot = 0; slot < S; slot++) {
@@ -819,13 +819,6 @@ slot_encoder_forward_kernel(SpcSlotInput input, const uint16_t *__restrict__ w1,
     // magnitude; the stored values' e4m3 codes at the predicted scale (pooled_codes). One row (i, h) and 32 columns
     // (four 8-column blocks) at a time: quad_transpose gives lane q all 8 columns of block q, which it stores in one
     // piece (16 bytes of pooled values, 8 of arg-max slots and of codes, the mask byte), whole sectors per quad.
-    uint32_t largest = 0u;  // bf16 bits of the largest |pooled| this thread stores (pooled_amax_out)
-    const bool mask_vec_ok = pooled_mask_out != nullptr &&
-                             (((uintptr_t) pooled_mask_out | (uintptr_t) pooled_mask_row_bytes) & 3u) == 0;
-    const Fp8Scale codes_scale = pooled_codes.codes != nullptr ? fp8_scale(pooled_codes.shift[1]) : Fp8Scale{};
-    // ... and their NVFP4 codes at the predicted tensor shift (SpcPooledCodes::nvfp4_codes)
-    const int nvfp4_shift = pooled_codes.nvfp4_codes != nullptr ? pooled_codes.nvfp4_shift[1] : 0;
-    const Fp8Scale nvfp4_scale = nvfp4_tensor_scale(nvfp4_shift);
     #pragma unroll
     for (int i = 0; i < MT; i++)
         #pragma unroll
@@ -1795,7 +1788,7 @@ slot_encoder_w2_kernel(SpcSlotInput input, const void *__restrict__ normed, cons
     constexpr int INPUT_GROUPS = D / IPT;
     constexpr int FEATURE_RANGES = D / FEATURES_PER_BLOCK;
     constexpr int64_t VALUE_BYTES = CODES ? 1 : 2;
-    static_assert(INPUT_GROUPS * (FEATURES_PER_BLOCK / FPT) == D, "D threads cover a block's features and inputs");
+    static_assert(INPUT_GROUPS * (FEATURES_PER_BLOCK / FPT) == D, "D threads cover 64 features and D inputs");
     constexpr int GATHERS = IPT * (int) VALUE_BYTES / 16;  // 16-byte loads per feature and batch row
     static_assert(GATHERS * 16 == IPT * VALUE_BYTES && (GATHERS == 1 || GATHERS == 2), "16 or 32 bytes per gather");
     static_assert(STORED != 2 || IPT <= 32, "a thread's inputs lie in one block of 32 (one scale)");
@@ -1998,30 +1991,20 @@ slot_encoder_w2_kernel(SpcSlotInput input, const void *__restrict__ normed, cons
     }
 }
 
-// Tensor-core W2 weight gradient kernel for stored e4m3 normed codes (STORED == 1, D in {128, 256}, GRAD_FP8 >= 0).
-// Reformulates grad_w2[n, k] = sum_b grad_pooled[b, n] * normed[b, argmax[b, n], k] as a packed valid-slot FP8 GEMM
-// G^T @ normed over only the valid (b, slot) pairs. For D == 256 we tile as BM = 256, BN = 64 (1 M-tile x 4 N-tiles,
-// WINDOW = 8, 45 KiB smem -> 2 blocks/SM) so every 256-byte row of normed is read from HBM exactly ONCE instead of
-// twice (halving DRAM traffic on full lane/boundary rows). For D == 128 we use BM = 128, BN = 128 (1x1 tile, WINDOW = 32).
+// Tensor-core W2 weight gradient kernel for stored e4m3 normed codes (STORED == 1, D in {128, 256}, GRAD_FP8 >= 0,
+// S <= TC_MAX_SLOTS). Reformulates grad_w2[n, k] = sum_b grad_pooled[b, n] * normed[b, argmax[b, n], k] as a packed
+// valid-slot FP8 GEMM G^T @ normed over only the valid (b, slot) pairs, tiled at 128x128 (WINDOW = 32, 44.1 KiB smem,
+// 2 blocks/SM). Limited to S <= 24 (partner, traffic_control, ego, context): on nearly-full S >= 30 encoders (lane,
+// boundary) reading normed twice across the 2x2 tile grid costs more than the sparse CUDA-core gather kernel.
+constexpr int TC_BM = 128;
+constexpr int TC_BN = 128;
 constexpr int TC_BK = 64;
 constexpr int TC_THREADS = 256;
-constexpr int TC_MAX_SLOTS = 64;
+constexpr int TC_WINDOW = 32;
+constexpr int TC_MAX_SLOTS = 24;
 
-template <int D> constexpr int TC_BM_FOR = D;
-template <int D> constexpr int TC_BN_FOR = (D == 256) ? 64 : 128;
-template <int D> constexpr int TC_WINDOW_FOR = (D == 256) ? 8 : 32;
-
-__device__ __forceinline__ uint32_t tc_b128_offset(int row, int col_byte) {
-    return (uint32_t) (row * 128 + (((col_byte >> 4) ^ (row & 7)) << 4));
-}
-// 64-byte row swizzle: 8 consecutive rows hit all 32 smem banks cleanly for ldmatrix_b8_x2_trans (0 bank conflicts).
-__device__ __forceinline__ uint32_t tc_b64_offset(int row, int col_byte) {
-    return (uint32_t) (row * 64 + (((col_byte >> 4) ^ ((row >> 1) & 3)) << 4));
-}
-template <int BN>
 __device__ __forceinline__ uint32_t tc_b_offset(int row, int col_byte) {
-    if constexpr (BN == 64) return tc_b64_offset(row, col_byte);
-    else return tc_b128_offset(row, col_byte);
+    return (uint32_t) (row * 128 + (((col_byte >> 4) ^ (row & 7)) << 4));
 }
 __device__ __forceinline__ void tc_cp_async16_cg(uint32_t smem_addr, const void *src, bool valid) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_addr), "l"(src), "r"(valid ? 16 : 0));
@@ -2042,8 +2025,8 @@ __device__ __noinline__ void w2_tc_not_finite_fallback(SpcSlotInput input, const
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int warp_m = (D == 256) ? warp : (warp >> 1);
-    const int warp_n = (D == 256) ? 0 : (warp & 1);
+    const int warp_m = warp >> 1;
+    const int warp_n = warp & 1;
     const float grad_scale = fp8_scale(SPC_FP8_NORMED_SHIFT).from_format;
     const int n_lane = warp_n * 64 + lane * 2;
     float acc_nf[32][2];
@@ -2078,24 +2061,21 @@ slot_encoder_w2_tc_kernel(SpcSlotInput input, const uint8_t *__restrict__ normed
                           float *__restrict__ grad_w2_partial, int B, int64_t stride_grad_row, int rows_per_block) {
     static_assert(D == 256 || D == 128, "width 128 or 256");
     static_assert(GRAD_FP8 >= 0, "requires native FP8 gradient");
-    constexpr int BM = TC_BM_FOR<D>;
-    constexpr int BN = TC_BN_FOR<D>;
-    constexpr int WINDOW = TC_WINDOW_FOR<D>;
-    constexpr int TILES_N = D / BN;  // 4 for D=256, 1 for D=128
-    constexpr int A_CHUNK_BYTES = BM * 32;  // 8192 for D=256, 4096 for D=128
-    constexpr int B_CHUNK_BYTES = 32 * BN;  // 2048 for D=256, 4096 for D=128
+    constexpr int TILES_M = D / TC_BM;
+    constexpr int TILES_N = D / TC_BN;
+    constexpr int TILES_PER_RB = TILES_M * TILES_N;
 
     const int S = input.slot_count;
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int warp_m = (D == 256) ? warp : (warp >> 1);  // 32 features/warp (2 x m16)
-    const int warp_n = (D == 256) ? 0 : (warp & 1);      // 64 inputs/warp (8 x n8)
+    const int warp_m = warp >> 1;  // 0..3 -> 32 features/warp (2 x m16)
+    const int warp_n = warp & 1;   // 0..1 -> 64 inputs/warp (8 x n8)
 
-    const int row_block = (int) blockIdx.x / TILES_N;
-    const int tile_id = (int) blockIdx.x % TILES_N;
-    const int m0 = 0;
-    const int n0 = tile_id * BN;
+    const int row_block = (int) blockIdx.x / TILES_PER_RB;
+    const int tile_id = (int) blockIdx.x % TILES_PER_RB;
+    const int m0 = (tile_id / TILES_N) * TC_BM;
+    const int n0 = (tile_id % TILES_N) * TC_BN;
     const int b_start = row_block * rows_per_block;
     const int b_end = min(B, b_start + rows_per_block);
 
@@ -2106,14 +2086,13 @@ slot_encoder_w2_tc_kernel(SpcSlotInput input, const uint8_t *__restrict__ normed
         return;
     }
 
-    // D=256: 32 KiB (sA) + 8 KiB (sB) + 2 KiB + 2 KiB + 1 KiB + 36 B = 45.0 KiB -> 2 blocks/SM.
-    // D=128: 16 KiB (sA) + 16 KiB (sB) + 4 KiB + 4 KiB + 4 KiB + 132 B = 44.1 KiB -> 2 blocks/SM.
-    __shared__ __align__(16) uint8_t sA[2][BM * TC_BK];
-    __shared__ __align__(16) uint8_t sB[2][TC_BK * BN];
-    __shared__ __align__(16) uint8_t sWinArgmax[WINDOW][BM];
-    __shared__ __align__(16) uint8_t sWinGrad[WINDOW][BM];
-    __shared__ uint16_t sSlotRS[WINDOW * TC_MAX_SLOTS];  // (r << 8) | s for each packed valid slot in the window
-    __shared__ int sPrefix[WINDOW + 1];
+    // 16 KiB (sA) + 16 KiB (sB) + 4 KiB (argmax) + 4 KiB (grad) + 1.5 KiB (slot map) + 132 B = 41.6 KiB -> 2 blocks/SM.
+    __shared__ __align__(16) uint8_t sA[2][TC_BM * TC_BK];
+    __shared__ __align__(16) uint8_t sB[2][TC_BK * TC_BN];
+    __shared__ __align__(16) uint8_t sWinArgmax[TC_WINDOW][TC_BM];
+    __shared__ __align__(16) uint8_t sWinGrad[TC_WINDOW][TC_BM];
+    __shared__ uint16_t sSlotRS[TC_WINDOW * TC_MAX_SLOTS];  // (r << 8) | s for each packed valid slot in the window
+    __shared__ int sPrefix[TC_WINDOW + 1];
 
     const uint32_t sA_u32[2] = {smem_u32(sA[0]), smem_u32(sA[1])};
     const uint32_t sB_u32[2] = {smem_u32(sB[0]), smem_u32(sB[1])};
@@ -2126,23 +2105,19 @@ slot_encoder_w2_tc_kernel(SpcSlotInput input, const uint8_t *__restrict__ normed
     uint32_t b_frag[4];
     #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
-        b_frag[pair] = tc_b_offset<BN>(lane, warp_n * 64 + pair * 16);
+        b_frag[pair] = tc_b_offset(lane, warp_n * 64 + pair * 16);
     }
 
-    // Precomputed sB cp_async16_cg coordinates:
-    //   BN == 64  (D=256): 256 threads copy 64 x 64 B = 1 row x 16 B per thread!
-    //   BN == 128 (D=128): 256 threads copy 64 x 128 B = 2 rows x 16 B per thread!
-    const int b_row0 = BN == 64 ? (tid >> 2) : (tid >> 3);
-    const int b_col_off = BN == 64 ? ((tid & 3) * 16) : ((tid & 7) * 16);
-    const uint32_t b_off0 = tc_b_offset<BN>(b_row0, b_col_off);
-    const uint32_t b_off1 = b_off0 + 32 * BN;
+    // Precomputed sB cp_async16_cg coordinates (256 threads x 2 rows x 16 B = 8192 B = 64 x 128 B).
+    const int b_row0 = tid >> 3;           // 0..31
+    const int b_col_off = (tid & 7) * 16;  // 0, 16, ..., 112
+    const uint32_t b_off0 = tc_b_offset(b_row0, b_col_off);
+    const uint32_t b_off1 = b_off0 + 32 * 128;
     const int b_col = n0 + b_col_off;
 
-    // sA zeroing/scattering offsets:
-    //   D == 256: 256 threads, each owns 1 feature m_local = tid across both 32-byte chunks (c = 0, 1).
-    //   D == 128: 256 threads, each owns feature m_local = tid & 127 in chunk half_tid = tid >> 7.
-    const int m_local = D == 256 ? tid : (tid & 127);
-    const int half_tid = D == 256 ? 0 : (tid >> 7);
+    // Precomputed sA zeroing/scattering offsets: 256 threads cover 128 features x 2 K-chunks of 32 bytes.
+    const int m_local = tid & 127;
+    const int half_tid = tid >> 7;
     const uint32_t sa_base_lo = w2_code_offset(m_local, 0);
     const uint32_t sa_base_hi = w2_code_offset(m_local, 1);
 
@@ -2156,78 +2131,53 @@ slot_encoder_w2_tc_kernel(SpcSlotInput input, const uint8_t *__restrict__ normed
 
     const float into_format = grad_rounding.scale.into_format;
 
-    for (int b_win = b_start; b_win < b_end; b_win += WINDOW) {
-        const int win_rows = min(WINDOW, b_end - b_win);
-        // Warp 0 computes the prefix sum of valid counts over this window.
+    for (int b_win = b_start; b_win < b_end; b_win += TC_WINDOW) {
+        const int win_rows = min(TC_WINDOW, b_end - b_win);
+        // Warp 0 computes the prefix sum of valid counts over this 32-row window.
         if (warp == 0) {
             int v = lane < win_rows ? input_valid_count(input, b_win + lane) : 0;
             v = v < 0 ? 0 : (v > S ? S : v);
             #pragma unroll
-            for (int off = 1; off < WINDOW; off <<= 1) {
+            for (int off = 1; off < 32; off <<= 1) {
                 const int t = __shfl_up_sync(0xffffffffu, v, off);
                 if (lane >= off) v += t;
             }
             if (lane == 0) sPrefix[0] = 0;
-            if (lane < WINDOW) sPrefix[lane + 1] = v;
+            sPrefix[lane + 1] = v;
         }
-        // Concurrently, all 256 threads preload argmax and pre-quantize grad_pooled for this window into smem.
-        if constexpr (D == 256) {
-            // 8 rows x 256 features = 256 threads x 8 features each (all 256 threads active!)
-            const int pre_r = tid >> 5;         // 0..7
-            const int pre_f = (tid & 31) * 8;   // 0, 8, ..., 248
-            if (pre_r < win_rows) {
-                const int b = b_win + pre_r;
-                *(uint2 *) &sWinArgmax[pre_r][pre_f] = *(const uint2 *) (argmax + (int64_t) b * D + pre_f);
-                const uint4 g = *(const uint4 *) (grad_pooled + (int64_t) b * stride_grad_row + pre_f);
-                const uint32_t gp[4] = {g.x, g.y, g.z, g.w};
-                uint32_t packed[2];
-                #pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                    const float l0 = __uint_as_float(gp[q * 2] << 16), h0 = __uint_as_float(gp[q * 2] & 0xFFFF0000u);
-                    const float l1 = __uint_as_float(gp[q * 2 + 1] << 16), h1 = __uint_as_float(gp[q * 2 + 1] & 0xFFFF0000u);
-                    const uint32_t c0 = GRAD_FP8 == SPC_FP8_E4M3 ? f32x2_to_e4m3x2(l0 * into_format, h0 * into_format)
-                                                                 : f32x2_to_e5m2x2(l0 * into_format, h0 * into_format);
-                    const uint32_t c1 = GRAD_FP8 == SPC_FP8_E4M3 ? f32x2_to_e4m3x2(l1 * into_format, h1 * into_format)
-                                                                 : f32x2_to_e5m2x2(l1 * into_format, h1 * into_format);
-                    packed[q] = c0 | (c1 << 16);
-                }
-                *(uint2 *) &sWinGrad[pre_r][pre_f] = make_uint2(packed[0], packed[1]);
+        // Concurrently, all 256 threads preload argmax and pre-quantize grad_pooled for this 32-row window into smem
+        // (32 rows x 128 features = 256 threads x 16 features each).
+        const int pre_r = tid >> 3;        // 0..31
+        const int pre_f = (tid & 7) * 16;  // 0, 16, ..., 112
+        if (pre_r < win_rows) {
+            const int b = b_win + pre_r;
+            *(uint4 *) &sWinArgmax[pre_r][pre_f] = *(const uint4 *) (argmax + (int64_t) b * D + m0 + pre_f);
+            const uint4 g_lo = *(const uint4 *) (grad_pooled + (int64_t) b * stride_grad_row + m0 + pre_f);
+            const uint4 g_hi = *(const uint4 *) (grad_pooled + (int64_t) b * stride_grad_row + m0 + pre_f + 8);
+            const uint32_t gp[8] = {g_lo.x, g_lo.y, g_lo.z, g_lo.w, g_hi.x, g_hi.y, g_hi.z, g_hi.w};
+            uint32_t packed[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float l0 = __uint_as_float(gp[q * 2] << 16), h0 = __uint_as_float(gp[q * 2] & 0xFFFF0000u);
+                const float l1 = __uint_as_float(gp[q * 2 + 1] << 16), h1 = __uint_as_float(gp[q * 2 + 1] & 0xFFFF0000u);
+                const uint32_t c0 = GRAD_FP8 == SPC_FP8_E4M3 ? f32x2_to_e4m3x2(l0 * into_format, h0 * into_format)
+                                                             : f32x2_to_e5m2x2(l0 * into_format, h0 * into_format);
+                const uint32_t c1 = GRAD_FP8 == SPC_FP8_E4M3 ? f32x2_to_e4m3x2(l1 * into_format, h1 * into_format)
+                                                             : f32x2_to_e5m2x2(l1 * into_format, h1 * into_format);
+                packed[q] = c0 | (c1 << 16);
             }
-        } else {
-            // 32 rows x 128 features = 256 threads x 16 features each
-            const int pre_r = tid >> 3;         // 0..31
-            const int pre_f = (tid & 7) * 16;   // 0, 16, ..., 112
-            if (pre_r < win_rows) {
-                const int b = b_win + pre_r;
-                *(uint4 *) &sWinArgmax[pre_r][pre_f] = *(const uint4 *) (argmax + (int64_t) b * D + pre_f);
-                const uint4 g_lo = *(const uint4 *) (grad_pooled + (int64_t) b * stride_grad_row + pre_f);
-                const uint4 g_hi = *(const uint4 *) (grad_pooled + (int64_t) b * stride_grad_row + pre_f + 8);
-                const uint32_t gp[8] = {g_lo.x, g_lo.y, g_lo.z, g_lo.w, g_hi.x, g_hi.y, g_hi.z, g_hi.w};
-                uint32_t packed[4];
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const float l0 = __uint_as_float(gp[q * 2] << 16), h0 = __uint_as_float(gp[q * 2] & 0xFFFF0000u);
-                    const float l1 = __uint_as_float(gp[q * 2 + 1] << 16), h1 = __uint_as_float(gp[q * 2 + 1] & 0xFFFF0000u);
-                    const uint32_t c0 = GRAD_FP8 == SPC_FP8_E4M3 ? f32x2_to_e4m3x2(l0 * into_format, h0 * into_format)
-                                                                 : f32x2_to_e5m2x2(l0 * into_format, h0 * into_format);
-                    const uint32_t c1 = GRAD_FP8 == SPC_FP8_E4M3 ? f32x2_to_e4m3x2(l1 * into_format, h1 * into_format)
-                                                                 : f32x2_to_e5m2x2(l1 * into_format, h1 * into_format);
-                    packed[q] = c0 | (c1 << 16);
-                }
-                *(uint4 *) &sWinGrad[pre_r][pre_f] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-            }
+            *(uint4 *) &sWinGrad[pre_r][pre_f] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
         }
         __syncthreads();
-        const int total_valid = sPrefix[WINDOW];
+        const int total_valid = sPrefix[TC_WINDOW];
         if (total_valid == 0) continue;
-        // Expand flat valid-slot lookup table sSlotRS[0..total_valid-1] in parallel.
+        // Expand flat valid-slot lookup table sSlotRS[0..total_valid-1] in parallel (8 threads per row).
         {
-            const int r_exp = D == 256 ? (tid >> 5) : (tid >> 3);
-            const int s_lane = D == 256 ? (tid & 31) : (tid & 7);
-            const int s_stride = D == 256 ? 32 : 8;
+            const int r_exp = tid >> 3;
+            const int s_lane = tid & 7;
             const int p0 = sPrefix[r_exp], p1 = sPrefix[r_exp + 1];
             const int valid_r = p1 - p0;
-            for (int s = s_lane; s < valid_r; s += s_stride) {
+            for (int s = s_lane; s < valid_r; s += 8) {
                 sSlotRS[p0 + s] = (uint16_t) ((r_exp << 8) | s);
             }
         }
@@ -2247,62 +2197,34 @@ slot_encoder_w2_tc_kernel(SpcSlotInput input, const uint8_t *__restrict__ normed
             } else {
                 tc_cp_async16_cg(dst_base + b_off0, normed_win, false);
             }
-            if constexpr (BN == 128) {
-                const int p1 = p0 + 32;
-                if (p1 < total_valid) {
-                    const uint32_t rs = (uint32_t) sSlotRS[p1];
-                    const int off = (int) (rs >> 8) * S + (int) (rs & 0xFFu);
-                    tc_cp_async16_cg(dst_base + b_off1, normed_win + (int64_t) off * D, true);
-                } else {
-                    tc_cp_async16_cg(dst_base + b_off1, normed_win, false);
-                }
+            const int p1 = p0 + 32;
+            if (p1 < total_valid) {
+                const uint32_t rs = (uint32_t) sSlotRS[p1];
+                const int off = (int) (rs >> 8) * S + (int) (rs & 0xFFu);
+                tc_cp_async16_cg(dst_base + b_off1, normed_win + (int64_t) off * D, true);
+            } else {
+                tc_cp_async16_cg(dst_base + b_off1, normed_win, false);
             }
             cp_async_commit();
         };
 
         const auto build_sA = [&](int tile, int stage) {
-            uint8_t *dst_stage = sA[stage];
-            if constexpr (D == 256) {
-                *(uint4 *) (dst_stage + sa_base_lo) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4 *) (dst_stage + sa_base_hi) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4 *) (dst_stage + A_CHUNK_BYTES + sa_base_lo) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4 *) (dst_stage + A_CHUNK_BYTES + sa_base_hi) = make_uint4(0u, 0u, 0u, 0u);
-                const int t_start = tile * TC_BK;
-                if (t_start >= total_valid) return;
-                const int t_end = min(t_start + TC_BK, total_valid);
-                const int r_first = (int) (sSlotRS[t_start] >> 8);
-                const int r_last = (int) (sSlotRS[t_end - 1] >> 8);
-                for (int r = r_first; r <= r_last; ++r) {
-                    const int p0 = sPrefix[r], p1 = sPrefix[r + 1];
-                    const int slot = (int) sWinArgmax[r][m_local];
-                    const int pos = p0 + slot;
-                    if (slot < (p1 - p0) && pos >= t_start && pos < t_end) {
-                        const int k_local = pos - t_start;
-                        const int c = k_local >> 5;
-                        const int k_in = k_local & 31;
-                        const uint32_t off = (uint32_t) (c * A_CHUNK_BYTES) + (k_in < 16 ? sa_base_lo : sa_base_hi) +
-                                             (uint32_t) (k_in & 15);
-                        dst_stage[off] = sWinGrad[r][m_local];
-                    }
-                }
-            } else {
-                *(uint4 *) (dst_stage + (uint32_t) (half_tid * A_CHUNK_BYTES) + sa_base_lo) = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4 *) (dst_stage + (uint32_t) (half_tid * A_CHUNK_BYTES) + sa_base_hi) = make_uint4(0u, 0u, 0u, 0u);
-                const int half_start = tile * TC_BK + half_tid * 32;
-                if (half_start >= total_valid) return;
-                const int half_end = min(half_start + 32, total_valid);
-                const int r_first = (int) (sSlotRS[half_start] >> 8);
-                const int r_last = (int) (sSlotRS[half_end - 1] >> 8);
-                uint8_t *chunk_dst = dst_stage + half_tid * A_CHUNK_BYTES;
-                for (int r = r_first; r <= r_last; ++r) {
-                    const int p0 = sPrefix[r], p1 = sPrefix[r + 1];
-                    const int slot = (int) sWinArgmax[r][m_local];
-                    const int pos = p0 + slot;
-                    if (slot < (p1 - p0) && pos >= half_start && pos < half_end) {
-                        const int k_local = pos - half_start;
-                        const uint32_t off = (k_local < 16 ? sa_base_lo : sa_base_hi) + (uint32_t) (k_local & 15);
-                        chunk_dst[off] = sWinGrad[r][m_local];
-                    }
+            uint8_t *chunk_dst = sA[stage] + half_tid * (TC_BM * 32);
+            *(uint4 *) (chunk_dst + sa_base_lo) = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4 *) (chunk_dst + sa_base_hi) = make_uint4(0u, 0u, 0u, 0u);
+            const int half_start = tile * TC_BK + half_tid * 32;
+            if (half_start >= total_valid) return;
+            const int half_end = min(half_start + 32, total_valid);
+            const int r_first = (int) (sSlotRS[half_start] >> 8);
+            const int r_last = (int) (sSlotRS[half_end - 1] >> 8);
+            for (int r = r_first; r <= r_last; ++r) {
+                const int p0 = sPrefix[r], p1 = sPrefix[r + 1];
+                const int slot = (int) sWinArgmax[r][m_local];
+                const int pos = p0 + slot;
+                if (slot < (p1 - p0) && pos >= half_start && pos < half_end) {
+                    const int k_local = pos - half_start;
+                    const uint32_t off = (k_local < 16 ? sa_base_lo : sa_base_hi) + (uint32_t) (k_local & 15);
+                    chunk_dst[off] = sWinGrad[r][m_local];
                 }
             }
         };
@@ -2326,12 +2248,12 @@ slot_encoder_w2_tc_kernel(SpcSlotInput input, const uint8_t *__restrict__ normed
             #pragma unroll
             for (int c = 0; c < 2; ++c) {
                 uint32_t a[2][4], b[8][2];
-                ldmatrix_x4(a[0], a_base + (uint32_t) (c * A_CHUNK_BYTES) + a_frag[0]);
-                ldmatrix_x4(a[1], a_base + (uint32_t) (c * A_CHUNK_BYTES) + a_frag[1]);
+                ldmatrix_x4(a[0], a_base + (uint32_t) (c * TC_BM * 32) + a_frag[0]);
+                ldmatrix_x4(a[1], a_base + (uint32_t) (c * TC_BM * 32) + a_frag[1]);
                 #pragma unroll
                 for (int pair = 0; pair < 4; ++pair) {
                     uint32_t r[4];
-                    tc_ldmatrix_b8_x2_trans(r, b_base + (uint32_t) (c * B_CHUNK_BYTES) + b_frag[pair]);
+                    tc_ldmatrix_b8_x2_trans(r, b_base + (uint32_t) (c * 32 * TC_BN) + b_frag[pair]);
                     b[2 * pair][0] = r[0];
                     b[2 * pair][1] = r[2];
                     b[2 * pair + 1][0] = r[1];
@@ -2450,7 +2372,7 @@ static cudaError_t launch_w2(cudaStream_t stream, const SpcSlotEncoderWeights &w
                            ((uintptr_t) normed & 15u) == 0 && ((uintptr_t) argmax & 15u) == 0 &&
                            ((uintptr_t) grad_pooled & 15u) == 0 && (grad_row_stride & 7) == 0;
         if (tc_ok) {
-            constexpr int tiles_per_rb = (D / w2grad::TC_BM_FOR<D>) * (D / w2grad::TC_BN_FOR<D>);
+            constexpr int tiles_per_rb = (D / w2grad::TC_BM) * (D / w2grad::TC_BN);
             const int tc_grid = row_blocks * tiles_per_rb;
             if (format == SPC_FP8_E5M2) {
                 w2grad::slot_encoder_w2_tc_kernel<D, SPC_FP8_E5M2><<<tc_grid, w2grad::TC_THREADS, 0, stream>>>(
@@ -2466,7 +2388,7 @@ static cudaError_t launch_w2(cudaStream_t stream, const SpcSlotEncoderWeights &w
         }
     }
 #define SPC_LAUNCH_W2(STORED, FORMAT)                                                                              \
-    w2grad::slot_encoder_w2_kernel<D, STORED, FORMAT><<<grid, D, 0, stream>>>(                                    \
+    w2grad::slot_encoder_w2_kernel<D, STORED, FORMAT><<<grid, D, 0, stream>>>(                                     \
         input, normed, argmax, grad_pooled, amax, scratch.w2_partial, row_count, grad_row_stride, rows_per_block)
     if (stored == 2) {
         SPC_LAUNCH_W2(2, -1);
@@ -2755,16 +2677,23 @@ extern "C" int spc_slot_encoder_backward_reduce(spc_stream_t stream, const SpcSl
         {vec + 3 * vec_stride, block_count, 1, D, D, grads->b1, true},
         {scratch->w2_partial, row_block_count, D, D, D, grads->w2, true},
     };
+    ColumnReduceSpec specs[COLUMN_REDUCE_BATCH_MAX];
+    int spec_count = 0;
     for (const Reduction &reduction : reductions) {
         // skipped: the second layer's weight gradient when the caller computed it itself, beta with RMSNorm
         if (reduction.block_count == 0) continue;
-        cudaError_t error = launch_column_reduce(stream, reduction.partial, reduction.block_count,
-                                                 reduction.row_count * reduction.partial_cols, reduction.partial_cols,
-                                                 reduction.out_cols, reduction.row_count * reduction.out_cols,
-                                                 reduction.out, reduction.round_to_bf16);
-        if (error != cudaSuccess) return error;
+        specs[spec_count++] = ColumnReduceSpec{
+            reduction.partial,
+            reduction.block_count,
+            reduction.row_count * reduction.partial_cols,
+            reduction.partial_cols,
+            reduction.out_cols,
+            reduction.row_count * reduction.out_cols,
+            reduction.out,
+            reduction.round_to_bf16,
+        };
     }
-    return cudaSuccess;
+    return launch_column_reduce_batch(stream, specs, spec_count);
 }
 
 extern "C" int spc_slot_encoder_backward(spc_stream_t stream, const SpcSlotEncoderWeights *weights,

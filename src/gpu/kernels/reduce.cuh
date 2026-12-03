@@ -163,3 +163,138 @@ static inline cudaError_t launch_column_reduce(cudaStream_t stream, float *parti
                                                                      out_cols, out_count, out, round_to_bf16);
     return cudaGetLastError();
 }
+
+// Batched column reduction: runs up to COLUMN_REDUCE_BATCH_MAX independent reductions in one kernel per level and
+// one final kernel, preserving the exact fan-in-32 row-order addition tree of launch_column_reduce.
+constexpr int COLUMN_REDUCE_BATCH_MAX = 8;
+
+struct ColumnReduceSpec {
+    float *partial;
+    int64_t row_count;
+    int column_count;
+    int partial_cols;
+    int out_cols;
+    int out_count;
+    float *out;
+    bool round_to_bf16;
+};
+
+struct ColumnReduceLevelTask {
+    const float *in;
+    float *out;
+    int64_t row_count;
+    int column_count;
+    int blocks_per_group;
+    int block_end;
+};
+
+struct ColumnReduceLevelBatch {
+    ColumnReduceLevelTask tasks[COLUMN_REDUCE_BATCH_MAX];
+    int task_count;
+};
+
+struct ColumnReduceFinalTask {
+    const float *in;
+    float *out;
+    int row_count;
+    int column_count;
+    int partial_cols;
+    int out_cols;
+    int out_count;
+    int block_end;
+    bool round_to_bf16;
+};
+
+struct ColumnReduceFinalBatch {
+    ColumnReduceFinalTask tasks[COLUMN_REDUCE_BATCH_MAX];
+    int task_count;
+};
+
+static __global__ void column_reduce_level_batch_kernel(ColumnReduceLevelBatch batch) {
+    const int bid = (int) blockIdx.x;
+    int t = 0;
+    int prev_end = 0;
+    while (t + 1 < batch.task_count && bid >= batch.tasks[t].block_end) {
+        prev_end = batch.tasks[t].block_end;
+        t++;
+    }
+    const ColumnReduceLevelTask task = batch.tasks[t];
+    const int local_bid = bid - prev_end;
+    const int64_t group = local_bid / task.blocks_per_group;
+    const int column = (local_bid % task.blocks_per_group) * COLUMN_REDUCE_THREADS + (int) threadIdx.x;
+    if (column >= task.column_count) return;
+    const int64_t row_begin = group * COLUMN_REDUCE_FAN_IN;
+    int64_t row_end = row_begin + COLUMN_REDUCE_FAN_IN;
+    if (row_end > task.row_count) row_end = task.row_count;
+    float sum = 0.0f;
+    if (row_end - row_begin == COLUMN_REDUCE_FAN_IN) {
+        const float *base = task.in + row_begin * task.column_count + column;
+        #pragma unroll 4
+        for (int i = 0; i < COLUMN_REDUCE_FAN_IN; i++) sum += base[(int64_t) i * task.column_count];
+    } else {
+        for (int64_t row = row_begin; row < row_end; row++) sum += task.in[row * task.column_count + column];
+    }
+    task.out[group * task.column_count + column] = sum;
+}
+
+static __global__ void column_reduce_final_batch_kernel(ColumnReduceFinalBatch batch) {
+    const int bid = (int) blockIdx.x;
+    int t = 0;
+    int prev_end = 0;
+    while (t + 1 < batch.task_count && bid >= batch.tasks[t].block_end) {
+        prev_end = batch.tasks[t].block_end;
+        t++;
+    }
+    const ColumnReduceFinalTask task = batch.tasks[t];
+    const int element = (bid - prev_end) * COLUMN_REDUCE_THREADS + (int) threadIdx.x;
+    if (element >= task.out_count) return;
+    const int64_t column = (int64_t) (element / task.out_cols) * task.partial_cols + element % task.out_cols;
+    float sum = 0.0f;
+    for (int64_t row = 0; row < task.row_count; row++) sum += task.in[row * task.column_count + column];
+    task.out[element] += task.round_to_bf16 ? bf16_round(sum) : sum;
+}
+
+static inline cudaError_t launch_column_reduce_batch(cudaStream_t stream, const ColumnReduceSpec *specs,
+                                                     int spec_count) {
+    if (spec_count <= 0) return cudaSuccess;
+    if (spec_count > COLUMN_REDUCE_BATCH_MAX) return cudaErrorInvalidValue;
+    float *levels[COLUMN_REDUCE_BATCH_MAX];
+    int64_t counts[COLUMN_REDUCE_BATCH_MAX];
+    int blocks_per_group[COLUMN_REDUCE_BATCH_MAX];
+    for (int i = 0; i < spec_count; i++) {
+        levels[i] = specs[i].partial;
+        counts[i] = specs[i].row_count;
+        blocks_per_group[i] = (specs[i].column_count + COLUMN_REDUCE_THREADS - 1) / COLUMN_REDUCE_THREADS;
+    }
+    while (true) {
+        ColumnReduceLevelBatch batch{};
+        int total_blocks = 0;
+        for (int i = 0; i < spec_count; i++) {
+            if (counts[i] <= COLUMN_REDUCE_FAN_IN) continue;
+            const int64_t group_count = (counts[i] + COLUMN_REDUCE_FAN_IN - 1) / COLUMN_REDUCE_FAN_IN;
+            float *next = levels[i] + counts[i] * specs[i].column_count;
+            total_blocks += (int) (group_count * blocks_per_group[i]);
+            batch.tasks[batch.task_count++] = ColumnReduceLevelTask{
+                levels[i], next, counts[i], specs[i].column_count, blocks_per_group[i], total_blocks,
+            };
+            levels[i] = next;
+            counts[i] = group_count;
+        }
+        if (batch.task_count == 0) break;
+        column_reduce_level_batch_kernel<<<(unsigned) total_blocks, COLUMN_REDUCE_THREADS, 0, stream>>>(batch);
+        cudaError_t error = cudaGetLastError();
+        if (error != cudaSuccess) return error;
+    }
+    ColumnReduceFinalBatch final_batch{};
+    int total_final_blocks = 0;
+    for (int i = 0; i < spec_count; i++) {
+        const int blocks = (specs[i].out_count + COLUMN_REDUCE_THREADS - 1) / COLUMN_REDUCE_THREADS;
+        total_final_blocks += blocks;
+        final_batch.tasks[final_batch.task_count++] = ColumnReduceFinalTask{
+            levels[i], specs[i].out, (int) counts[i], specs[i].column_count, specs[i].partial_cols,
+            specs[i].out_cols, specs[i].out_count, total_final_blocks, specs[i].round_to_bf16,
+        };
+    }
+    column_reduce_final_batch_kernel<<<(unsigned) total_final_blocks, COLUMN_REDUCE_THREADS, 0, stream>>>(final_batch);
+    return cudaGetLastError();
+}

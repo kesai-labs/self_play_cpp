@@ -432,7 +432,7 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const F
     PolicyFlops flops;
     // native FP8: the encoders' second-layer product in the forward pass (SpcSlotEncoderWeights::fp8_normed 2); with
     // fp8_native_trunk also the trunk's three products, the encoders' second-layer input gradient, and (for non-MX
-    // widths 128/256 with slot_count <= 64) the packed FP8 tensor-core W2 weight-gradient kernel.
+    // widths 128/256 with slot_count <= 24) the packed FP8 tensor-core W2 weight-gradient kernel.
     const bool native_encoder_forward = fp8.native && fp8.emulation != Fp8Emulation::disabled;
     const bool native_trunk = fp8_native_trunk(fp8) && relu_trunk(shape);
     const bool use_stats = slot_stats != nullptr && slot_stats->row_count > 0;
@@ -474,7 +474,7 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const F
                     : 1.0;
             const bool native_w2_grad = native_trunk && !fp8.block_scaling &&
                                         (encoder.width == 128 || encoder.width == 256) &&
-                                        encoder.obs.slot_count <= 64;
+                                        encoder.obs.slot_count <= 24;
             add_layer(active_slots, encoder.obs.feature_count, encoder.width, true, false);
             add_layer(active_slots, encoder.width, encoder.width, false, native_encoder_forward, native_trunk,
                       native_w2_grad, false, w2_grad_rows);

@@ -225,19 +225,24 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     CHECK_EQ(policy_matmul_flops_per_transition(full).forward_and_backward, 35965440.0);
 
     // The FP8 share that MFU counts against the FP8 peak: native forward = the encoders' second-layer products of the
-    // forward pass (2 S D^2 per encoder); native all = those, the encoders' second-layer 1-winner input and weight
-    // gradients (2 D^2 each for widths 128/256 with slot_count <= 64) and all three products of every trunk layer.
-    // The heads stay bf16; per-block scaling keeps W2 weight gradients non-FP8; emulation alone has no FP8 products.
-    double encoder_second_layers = 0.0, encoder_second_1winner = 0.0, trunk = 0.0;
+    // forward pass (2 S D^2 per encoder); native all = those, the encoders' second-layer 1-winner input gradients
+    // (2 D^2 each), the FP8 tensor-core W2 weight gradients (2 D^2 for widths 128/256 with slot_count <= 24), and all
+    // three products of every trunk layer. The heads stay bf16; per-block scaling keeps W2 weight gradients non-FP8;
+    // emulation alone has no FP8 products.
+    double encoder_second_layers = 0.0, encoder_second_1winner = 0.0, encoder_w2_fp8 = 0.0, trunk = 0.0;
     for (const EncoderShape &encoder : full.encoders) {
         encoder_second_layers += 2.0 * encoder.obs.slot_count * encoder.width * encoder.width;
         encoder_second_1winner += 2.0 * encoder.width * encoder.width;
+        if ((encoder.width == 128 || encoder.width == 256) && encoder.obs.slot_count <= 24) {
+            encoder_w2_fp8 += 2.0 * encoder.width * encoder.width;
+        }
     }
     for (int layer = 0; layer < full.sizes.backbone_layer_count; ++layer) {
         trunk += 2.0 * (layer == 0 ? full.concat_width : full.sizes.hidden_width) * full.sizes.hidden_width;
     }
     CHECK_EQ(encoder_second_layers, 11337728.0);
     CHECK_EQ(encoder_second_1winner, 491520.0);
+    CHECK_EQ(encoder_w2_fp8, 229376.0);
     CHECK_EQ(trunk, 6553600.0);
     const PolicyFlops emulated = policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all});
     CHECK_EQ(emulated.forward_fp8, 0.0);
@@ -249,7 +254,8 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     const PolicyFlops native_all =
         policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all, .native = true});
     CHECK_EQ(native_all.forward_fp8, encoder_second_layers + trunk);
-    CHECK_EQ(native_all.forward_and_backward_fp8, encoder_second_layers + 2.0 * encoder_second_1winner + 3.0 * trunk);
+    CHECK_EQ(native_all.forward_and_backward_fp8,
+             encoder_second_layers + encoder_second_1winner + encoder_w2_fp8 + 3.0 * trunk);
     CHECK_EQ(native_all.forward_and_backward, 35965440.0);  // the total does not change
     CHECK_EQ(native_all.forward_fp4, 0.0);
     CHECK_EQ(native_all.forward_and_backward_fp4, 0.0);
@@ -264,7 +270,7 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     CHECK_EQ(nvfp4.forward_fp4, trunk);
     CHECK_EQ(nvfp4.forward_and_backward_fp4, 2.0 * trunk);
     CHECK_EQ(nvfp4.forward_fp8, encoder_second_layers);
-    CHECK_EQ(nvfp4.forward_and_backward_fp8, encoder_second_layers + 2.0 * encoder_second_1winner + trunk);
+    CHECK_EQ(nvfp4.forward_and_backward_fp8, encoder_second_layers + encoder_second_1winner + encoder_w2_fp8 + trunk);
     CHECK_EQ(nvfp4.forward_and_backward, 35965440.0);
 
     // Observed valid-slot statistics discount padded invalid slots and empty rows.
@@ -305,11 +311,15 @@ TEST_CASE(a_shared_network_has_one_backbone) {
         policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all, .native = true}, &stats_a);
     const double mean_slots[6] = {1.0, 5.0, 15.0, 5.0, 2.0, 1.0};
     const double nonempty[6] = {1.0, 0.5, 1.0, 0.5, 0.5, 1.0};
-    double obs_enc1 = 0.0, obs_enc2_fwd = 0.0, obs_enc2_bwd = 0.0;
+    double obs_enc1 = 0.0, obs_enc2_fwd = 0.0, obs_enc2_bwd = 0.0, obs_enc2_w2_fp8 = 0.0;
     for (size_t e = 0; e < full.encoders.size(); ++e) {
         obs_enc1 += 2.0 * mean_slots[e] * full.encoders[e].obs.feature_count * full.encoders[e].width;
         obs_enc2_fwd += 2.0 * mean_slots[e] * full.encoders[e].width * full.encoders[e].width;
-        obs_enc2_bwd += 2.0 * nonempty[e] * full.encoders[e].width * full.encoders[e].width;
+        const double bwd_1w = 2.0 * nonempty[e] * full.encoders[e].width * full.encoders[e].width;
+        obs_enc2_bwd += bwd_1w;
+        if ((full.encoders[e].width == 128 || full.encoders[e].width == 256) && full.encoders[e].obs.slot_count <= 24) {
+            obs_enc2_w2_fp8 += bwd_1w;
+        }
     }
     const double heads_fwd = 2.0 * (full.sizes.hidden_width * full.sizes.actor_head_width +
                                     full.sizes.actor_head_width * full.sizes.action_count +
@@ -319,7 +329,7 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     CHECK_EQ(observed.forward_fp8, obs_enc2_fwd + trunk);
     CHECK_EQ(observed.forward_and_backward,
              2.0 * obs_enc1 + obs_enc2_fwd + 2.0 * obs_enc2_bwd + 3.0 * trunk + 3.0 * heads_fwd);
-    CHECK_EQ(observed.forward_and_backward_fp8, obs_enc2_fwd + 2.0 * obs_enc2_bwd + 3.0 * trunk);
+    CHECK_EQ(observed.forward_and_backward_fp8, obs_enc2_fwd + obs_enc2_bwd + obs_enc2_w2_fp8 + 3.0 * trunk);
 }
 
 TEST_CASE(flop_count_follows_the_reference_rule) {

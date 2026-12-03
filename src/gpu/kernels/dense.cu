@@ -541,6 +541,106 @@ __global__ void __launch_bounds__(HEAD_OUTPUT_THREADS)
     }
 }
 
+// Vectorized 4-column-per-thread (8-byte coalesced uint2 loads/stores) head output backward kernel for exact compile-
+// time output widths (1 for critic, 12 for actor) when pointers and strides are 8-byte aligned and in_width % 4 == 0:
+// halves global memory instructions and shared-memory gradient reads while preserving exact row-order sums.
+constexpr int HEAD_OUTPUT_VEC4_THREADS = 64;
+
+__device__ __forceinline__ void load_bf16_quad(const uint16_t *in, float dst[4]) {
+    const uint2 raw = *(const uint2 *) in;
+    dst[0] = bf16_bits_to_f32(raw.x & 0xFFFFu);
+    dst[1] = bf16_bits_to_f32(raw.x >> 16);
+    dst[2] = bf16_bits_to_f32(raw.y & 0xFFFFu);
+    dst[3] = bf16_bits_to_f32(raw.y >> 16);
+}
+
+template <int OUT_W, int ROWS_AHEAD>
+__global__ void __launch_bounds__(HEAD_OUTPUT_VEC4_THREADS)
+    head_output_backward_vec4_kernel(const uint16_t *__restrict__ in, int64_t in_row_stride,
+                                     const uint16_t *__restrict__ weight, const float *__restrict__ grad_out,
+                                     int64_t row_count, int32_t in_width, int blocks_per_chunk,
+                                     float *__restrict__ weight_partial, float *__restrict__ bias_partial,
+                                     uint16_t *__restrict__ grad_in, int64_t grad_in_row_stride) {
+    __shared__ float gradient[COLUMN_SUM_ROWS_PER_CHUNK][OUT_W];
+    const int64_t chunk = blockIdx.x / blocks_per_chunk;
+    const int column = ((int) (blockIdx.x % blocks_per_chunk) * (int) blockDim.x + (int) threadIdx.x) * 4;
+    const bool active = column < in_width;
+    const int64_t row_begin = chunk * COLUMN_SUM_ROWS_PER_CHUNK;
+    const int rows = (int) (row_count - row_begin < COLUMN_SUM_ROWS_PER_CHUNK ? row_count - row_begin
+                                                                               : COLUMN_SUM_ROWS_PER_CHUNK);
+    const uint16_t *in_rows = in + row_begin * in_row_stride + column;
+    uint16_t *grad_in_rows = grad_in + row_begin * grad_in_row_stride + column;
+
+    float ahead[ROWS_AHEAD][4];
+    #pragma unroll
+    for (int u = 0; u < ROWS_AHEAD; u++) {
+        #pragma unroll
+        for (int k = 0; k < 4; k++) ahead[u][k] = 0.0f;
+        if (active && u < rows) load_bf16_quad(in_rows + u * in_row_stride, ahead[u]);
+    }
+    for (int i = (int) threadIdx.x; i < rows * OUT_W; i += (int) blockDim.x) {
+        gradient[i / OUT_W][i % OUT_W] = bf16_round(grad_out[row_begin * OUT_W + i]);
+    }
+    float w[OUT_W][4];
+    #pragma unroll
+    for (int o = 0; o < OUT_W; o++) {
+        #pragma unroll
+        for (int k = 0; k < 4; k++) w[o][k] = 0.0f;
+        if (active) load_bf16_quad(weight + (int64_t) o * in_width + column, w[o]);
+    }
+    __syncthreads();
+    if (blockIdx.x % blocks_per_chunk == 0 && (int) threadIdx.x < OUT_W) {
+        float sum = 0.0f;
+        for (int row = 0; row < rows; row++) sum += gradient[row][threadIdx.x];
+        bias_partial[chunk * OUT_W + threadIdx.x] = sum;
+    }
+    if (!active) return;
+
+    float sums[OUT_W][4];
+    #pragma unroll
+    for (int o = 0; o < OUT_W; o++)
+        #pragma unroll
+        for (int k = 0; k < 4; k++) sums[o][k] = 0.0f;
+    for (int first_row = 0; first_row < rows; first_row += ROWS_AHEAD) {
+        float values[ROWS_AHEAD][4];
+        #pragma unroll
+        for (int u = 0; u < ROWS_AHEAD; u++)
+            #pragma unroll
+            for (int k = 0; k < 4; k++) values[u][k] = ahead[u][k];
+        #pragma unroll
+        for (int u = 0; u < ROWS_AHEAD; u++) {
+            const int row = first_row + ROWS_AHEAD + u;
+            if (row < rows) load_bf16_quad(in_rows + row * in_row_stride, ahead[u]);
+        }
+        #pragma unroll
+        for (int u = 0; u < ROWS_AHEAD; u++) {
+            const int row = first_row + u;
+            if (row >= rows) break;
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int o = 0; o < OUT_W; o++) {
+                const float g = gradient[row][o];
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    sums[o][k] = fmaf(g, values[u][k], sums[o][k]);
+                    sum[k] = fmaf(g, w[o][k], sum[k]);
+                }
+            }
+            const uint32_t b0 = values[u][0] <= 0.0f ? 0u : f32_to_bf16_bits(sum[0]);
+            const uint32_t b1 = values[u][1] <= 0.0f ? 0u : f32_to_bf16_bits(sum[1]);
+            const uint32_t b2 = values[u][2] <= 0.0f ? 0u : f32_to_bf16_bits(sum[2]);
+            const uint32_t b3 = values[u][3] <= 0.0f ? 0u : f32_to_bf16_bits(sum[3]);
+            *(uint2 *) (grad_in_rows + row * grad_in_row_stride) = make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));
+        }
+    }
+    float *chunk_partial = weight_partial + chunk * ((int64_t) OUT_W * in_width) + column;
+    #pragma unroll
+    for (int o = 0; o < OUT_W; o++) {
+        *(float4 *) (chunk_partial + (int64_t) o * in_width) =
+            make_float4(sums[o][0], sums[o][1], sums[o][2], sums[o][3]);
+    }
+}
+
 // ---- GELU backward fused with the bias gradient of the layer in front of the GELU
 //
 // grad_in[r][c] = bf16(g * gelu'(pre[r][c])) with g = grad_out[r][c] (bf16) or bf16(grad_out[r][c]) (float32), and
@@ -925,33 +1025,54 @@ int spc_head_output_backward_bf16_strided(spc_stream_t stream, const uint16_t *i
         return (int) cudaErrorInvalidValue;
     }
     const int64_t chunk_count = column_sum_chunk_count(row_count);
-    const int pair_count = (in_width + 1) / 2;
-    const int threads = pair_count >= HEAD_OUTPUT_THREADS ? HEAD_OUTPUT_THREADS : (pair_count + 31) / 32 * 32;
-    const int blocks_per_chunk = (pair_count + threads - 1) / threads;
     const int weight_count = out_width * in_width;
     const auto aligned4 = [](const void *pointer) { return ((uintptr_t) pointer & 3u) == 0; };
-    // one 4-byte load or store per column pair: every row's pairs must then start at a multiple of 4 bytes
-    const bool vector = in_width % 2 == 0 && in_row_stride % 2 == 0 && grad_in_row_stride % 2 == 0 && aligned4(in) &&
-                        aligned4(weight) && aligned4(grad_in);
+    const auto aligned8 = [](const void *pointer) { return ((uintptr_t) pointer & 7u) == 0; };
     float *weight_partial = partial_scratch;
     float *bias_partial = partial_scratch + spc_column_sum_partial_rows(row_count) * weight_count;
-    const unsigned blocks = (unsigned) (chunk_count * blocks_per_chunk);
-    if (out_width == 1) {
-        head_output_backward_kernel<1><<<blocks, threads, 0, stream>>>(
-            in, in_row_stride, weight, grad_out, row_count, in_width, out_width, blocks_per_chunk, vector,
-            weight_partial, bias_partial, grad_in, grad_in_row_stride);
+    const bool vec4_ok = (out_width == 1 || out_width == 12) && in_width % 4 == 0 && in_row_stride % 4 == 0 &&
+                         grad_in_row_stride % 4 == 0 && aligned8(in) && aligned8(weight) && aligned8(grad_in) &&
+                         ((uintptr_t) weight_partial & 15u) == 0;
+    if (vec4_ok) {
+        const int quad_count = in_width / 4;
+        const int threads =
+            quad_count >= HEAD_OUTPUT_VEC4_THREADS ? HEAD_OUTPUT_VEC4_THREADS : (quad_count + 31) / 32 * 32;
+        const int blocks_per_chunk = (quad_count + threads - 1) / threads;
+        const unsigned blocks = (unsigned) (chunk_count * blocks_per_chunk);
+        if (out_width == 1) {
+            head_output_backward_vec4_kernel<1, 8><<<blocks, threads, 0, stream>>>(
+                in, in_row_stride, weight, grad_out, row_count, in_width, blocks_per_chunk, weight_partial,
+                bias_partial, grad_in, grad_in_row_stride);
+        } else {
+            head_output_backward_vec4_kernel<12, 4><<<blocks, threads, 0, stream>>>(
+                in, in_row_stride, weight, grad_out, row_count, in_width, blocks_per_chunk, weight_partial,
+                bias_partial, grad_in, grad_in_row_stride);
+        }
     } else {
-        head_output_backward_kernel<NARROW_OUT_WIDTH_MAX><<<blocks, threads, 0, stream>>>(
-            in, in_row_stride, weight, grad_out, row_count, in_width, out_width, blocks_per_chunk, vector,
-            weight_partial, bias_partial, grad_in, grad_in_row_stride);
+        const int pair_count = (in_width + 1) / 2;
+        const int threads = pair_count >= HEAD_OUTPUT_THREADS ? HEAD_OUTPUT_THREADS : (pair_count + 31) / 32 * 32;
+        const int blocks_per_chunk = (pair_count + threads - 1) / threads;
+        // one 4-byte load or store per column pair: every row's pairs must then start at a multiple of 4 bytes
+        const bool vector = in_width % 2 == 0 && in_row_stride % 2 == 0 && grad_in_row_stride % 2 == 0 &&
+                            aligned4(in) && aligned4(weight) && aligned4(grad_in);
+        const unsigned blocks = (unsigned) (chunk_count * blocks_per_chunk);
+        if (out_width == 1) {
+            head_output_backward_kernel<1><<<blocks, threads, 0, stream>>>(
+                in, in_row_stride, weight, grad_out, row_count, in_width, out_width, blocks_per_chunk, vector,
+                weight_partial, bias_partial, grad_in, grad_in_row_stride);
+        } else {
+            head_output_backward_kernel<NARROW_OUT_WIDTH_MAX><<<blocks, threads, 0, stream>>>(
+                in, in_row_stride, weight, grad_out, row_count, in_width, out_width, blocks_per_chunk, vector,
+                weight_partial, bias_partial, grad_in, grad_in_row_stride);
+        }
     }
     cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return (int) error;
-    error = launch_column_reduce(stream, weight_partial, chunk_count, weight_count, weight_count, weight_count,
-                                 weight_count, grad_weight, true);
-    if (error != cudaSuccess) return (int) error;
-    return (int) launch_column_reduce(stream, bias_partial, chunk_count, out_width, out_width, out_width, out_width,
-                                      grad_bias, true);
+    const ColumnReduceSpec specs[2] = {
+        {weight_partial, chunk_count, weight_count, weight_count, weight_count, weight_count, grad_weight, true},
+        {bias_partial, chunk_count, out_width, out_width, out_width, out_width, grad_bias, true},
+    };
+    return (int) launch_column_reduce_batch(stream, specs, 2);
 }
 
 int spc_column_sum_bf16(spc_stream_t stream, const uint16_t *in, int64_t row_count, int32_t column_count,
