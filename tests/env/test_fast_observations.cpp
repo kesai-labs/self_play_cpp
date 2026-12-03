@@ -518,6 +518,28 @@ TEST_CASE(collisions_and_offroad_that_do_not_stop_the_agents_equal_the_reference
     check_identical(config, 11, 400, "infractions ignored");
 }
 
+TEST_CASE(traffic_lights_and_stop_signs_equal_the_references) {
+    // Short traffic-light phases and dense agents with stop signs enabled, both stopping on infractions and ignoring
+    // them (so latched red lights, stop-sign standstills, target hand-offs and failed-sign latches all fire repeatedly).
+    SimEnvConfig config = base_config();
+    config.num_agents = 150;
+    config.min_agents_per_env = 75;
+    config.max_agents_per_env = 75;
+    config.traffic_lights_enabled = true;
+    config.stop_signs_enabled = true;
+    config.traffic_light_green_min_s = 1.5;
+    config.traffic_light_yellow_min_s = 0.5;
+    config.traffic_light_yellow_max_s = 1.0;
+    check_identical(config, 14, 400, "traffic lights and stop signs (STOP)");
+    config.collision_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.offroad_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.traffic_light_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.stop_sign_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    check_identical(config, 15, 400, "traffic lights and stop signs (IGNORE)");
+    config.disable_stop_sign_infractions = true;
+    check_identical(config, 16, 300, "stop-sign state updates with infractions disabled");
+}
+
 TEST_CASE(long_steps_equal_the_references) {
     // 0.6 s steps: steps long enough to leave the 5 x 5-cell lane query window reach the previous cell's road edges,
     // and the swept collision tests see long sweeps

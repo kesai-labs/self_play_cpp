@@ -170,6 +170,58 @@ SIM_AVX512 static void select_nearest_partners_avx512(float *dist_sq, float *dz,
  * is above 32: the caller then runs select_nearest_partners_avx512, which reproduces the reference's order among
  * equals. Needs what that function needs (no NaN, no -0, 16 spare entries).
  * On a loaded node this pass takes a third of the time of the 20 minimum scans it replaces. */
+/* Sorts one 16-lane vector of keys and origin indices into ascending key order using a 10-stage symmetric bitonic
+ * network; equal keys neither swap nor duplicate origins because _CMP_LT_OQ is false on both lanes of a tied pair. */
+#define SIM_SORT16_STEP(k, o, perm, upper_mask)                                                                       \
+    do {                                                                                                              \
+        __m512 kp_ = _mm512_permutexvar_ps((perm), (k));                                                              \
+        __m512i op_ = _mm512_permutexvar_epi32((perm), (o));                                                          \
+        __mmask16 swap_ = _mm512_cmp_ps_mask(                                                                         \
+            _mm512_mask_mov_ps(kp_, (upper_mask), (k)), _mm512_mask_mov_ps((k), (upper_mask), kp_), _CMP_LT_OQ);      \
+        (k) = _mm512_mask_mov_ps((k), swap_, kp_);                                                                    \
+        (o) = _mm512_mask_mov_epi32((o), swap_, op_);                                                                 \
+    } while (0)
+
+SIM_AVX512 static SIM_FORCE_INLINE void sim_sort16_keys_origins(__m512 *k_io, __m512i *o_io) {
+    const __m512i p_s1 = _mm512_set_epi32(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
+    const __m512i p_m2 = _mm512_set_epi32(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    const __m512i p_m4 = _mm512_set_epi32(8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7);
+    const __m512i p_s2 = _mm512_set_epi32(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    const __m512i p_m8 = _mm512_set_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i p_s4 = _mm512_set_epi32(11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4);
+    __m512 k = *k_io;
+    __m512i o = *o_io;
+    SIM_SORT16_STEP(k, o, p_s1, (__mmask16) 0xAAAA);
+    SIM_SORT16_STEP(k, o, p_m2, (__mmask16) 0xCCCC);
+    SIM_SORT16_STEP(k, o, p_s1, (__mmask16) 0xAAAA);
+    SIM_SORT16_STEP(k, o, p_m4, (__mmask16) 0xF0F0);
+    SIM_SORT16_STEP(k, o, p_s2, (__mmask16) 0xCCCC);
+    SIM_SORT16_STEP(k, o, p_s1, (__mmask16) 0xAAAA);
+    SIM_SORT16_STEP(k, o, p_m8, (__mmask16) 0xFF00);
+    SIM_SORT16_STEP(k, o, p_s4, (__mmask16) 0xF0F0);
+    SIM_SORT16_STEP(k, o, p_s2, (__mmask16) 0xCCCC);
+    SIM_SORT16_STEP(k, o, p_s1, (__mmask16) 0xAAAA);
+    *k_io = k;
+    *o_io = o;
+}
+
+/* Bitonic merge of a 16-lane bitonic sequence into ascending order (the last 4 steps of sim_sort16_keys_origins). */
+SIM_AVX512 static SIM_FORCE_INLINE void sim_bitonic_merge16_asc(__m512 *k_io, __m512i *o_io) {
+    const __m512i p_s8 = _mm512_set_epi32(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+    const __m512i p_s4 = _mm512_set_epi32(11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4);
+    const __m512i p_s2 = _mm512_set_epi32(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    const __m512i p_s1 = _mm512_set_epi32(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
+    __m512 k = *k_io;
+    __m512i o = *o_io;
+    SIM_SORT16_STEP(k, o, p_s8, (__mmask16) 0xFF00);
+    SIM_SORT16_STEP(k, o, p_s4, (__mmask16) 0xF0F0);
+    SIM_SORT16_STEP(k, o, p_s2, (__mmask16) 0xCCCC);
+    SIM_SORT16_STEP(k, o, p_s1, (__mmask16) 0xAAAA);
+    *k_io = k;
+    *o_io = o;
+}
+#undef SIM_SORT16_STEP
+
 SIM_AVX512 static int select_nearest_partners_sorted_avx512(
     float *dist_sq, float *dz, int *index, int count, int to_write) {
     if (to_write > 32) {
@@ -182,12 +234,41 @@ SIM_AVX512 static int select_nearest_partners_sorted_avx512(
     __m512 keys_high = _mm512_set1_ps(INFINITY);
     __m512i origin_low = _mm512_setzero_si512();
     __m512i origin_high = _mm512_setzero_si512();
-    float sorted_keys[32];
-    int sorted_origin[32];
-    /* an upper bound of the to_write-th smallest distance so far; candidates at or above it cannot be among the
-     * to_write smallest (an equal one is a tie, which the check at the end finds) */
-    float threshold = INFINITY;
-    for (int base = 0; base < count; base += 16) {
+    /* When to_write < 32, lane `to_write` holds the (to_write + 1)-th smallest distance seen so far: keeping
+     * candidates strictly below it preserves all `to_write` smallest elements and also admits any second copy of a
+     * boundary tie into lane `to_write`, so a single adjacent-equality check on sorted_keys[0 .. to_write] detects
+     * both internal and boundary ties without rescanning dist_sq[0 .. count). */
+    const int watch_lane = to_write < 32 ? to_write : 31;
+    const __m512i watch_idx = _mm512_set1_epi32(watch_lane & 15);
+    int start_base = 0;
+    if (count >= 32) {
+        keys_low = _mm512_loadu_ps(dist_sq);
+        origin_low = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        __m512 b_k = _mm512_loadu_ps(dist_sq + 16);
+        __m512i b_o = _mm512_set_epi32(31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16);
+        sim_sort16_keys_origins(&keys_low, &origin_low);
+        sim_sort16_keys_origins(&b_k, &b_o);
+        const __m512i rev = _mm512_set_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        __m512 b_rev_k = _mm512_permutexvar_ps(rev, b_k);
+        __m512i b_rev_o = _mm512_permutexvar_epi32(rev, b_o);
+        __mmask16 swap = _mm512_cmp_ps_mask(b_rev_k, keys_low, _CMP_LT_OQ);
+        keys_high = _mm512_mask_mov_ps(b_rev_k, swap, keys_low);
+        origin_high = _mm512_mask_mov_epi32(b_rev_o, swap, origin_low);
+        keys_low = _mm512_mask_mov_ps(keys_low, swap, b_rev_k);
+        origin_low = _mm512_mask_mov_epi32(origin_low, swap, b_rev_o);
+        sim_bitonic_merge16_asc(&keys_low, &origin_low);
+        sim_bitonic_merge16_asc(&keys_high, &origin_high);
+        start_base = 32;
+    } else if (count >= 16) {
+        keys_low = _mm512_loadu_ps(dist_sq);
+        origin_low = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        sim_sort16_keys_origins(&keys_low, &origin_low);
+        start_base = 16;
+    }
+    float threshold = start_base > 0
+                          ? _mm512_cvtss_f32(_mm512_permutexvar_ps(watch_idx, watch_lane < 16 ? keys_low : keys_high))
+                          : INFINITY;
+    for (int base = start_base; base < count; base += 16) {
         int remaining = count - base;
         __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
         unsigned int candidates
@@ -198,7 +279,11 @@ SIM_AVX512 static int select_nearest_partners_sorted_avx512(
         while (candidates != 0) {
             int position = base + __builtin_ctz(candidates);
             candidates &= candidates - 1;
-            const __m512 key = _mm512_set1_ps(dist_sq[position]);
+            const float d = dist_sq[position];
+            if (!(d < threshold)) {
+                continue;
+            }
+            const __m512 key = _mm512_set1_ps(d);
             const __m512i origin = _mm512_set1_epi32(position);
             /* the buffer is ascending, so the lanes that stay in place are its first p lanes */
             __mmask16 stay_low = _mm512_cmp_ps_mask(keys_low, key, _CMP_LE_OQ);
@@ -219,37 +304,41 @@ SIM_AVX512 static int select_nearest_partners_sorted_avx512(
                 _mm512_mask_mov_epi32(moved_origin_high, stay_high, origin_high), insert_high, origin);
             origin_low
                 = _mm512_mask_mov_epi32(_mm512_mask_mov_epi32(moved_origin_low, stay_low, origin_low), insert_low, origin);
+            threshold = _mm512_cvtss_f32(
+                _mm512_permutexvar_ps(watch_idx, watch_lane < 16 ? keys_low : keys_high));
         }
-        _mm512_storeu_ps(sorted_keys, keys_low);
-        _mm512_storeu_ps(sorted_keys + 16, keys_high);
-        threshold = sorted_keys[to_write - 1];
     }
+    float sorted_keys[32];
+    int sorted_origin[32];
     _mm512_storeu_ps(sorted_keys, keys_low);
     _mm512_storeu_ps(sorted_keys + 16, keys_high);
-    _mm512_storeu_si512(sorted_origin, origin_low);
-    _mm512_storeu_si512(sorted_origin + 16, origin_high);
     /* Equal distances among the kept ones, or a candidate outside them that equals the last kept one: the order
      * then depends on the reference's swaps. An infinite last key is a lane no candidate reached (candidates
      * must be below the threshold, which starts at infinity): infinite distances also go the other way. */
     if (!(sorted_keys[to_write - 1] < INFINITY)) {
         return 0;
     }
-    for (int k = 1; k < to_write; k++) {
+    const int tie_limit = to_write < 32 ? to_write + 1 : to_write;
+    for (int k = 1; k < tie_limit; k++) {
         if (sorted_keys[k] == sorted_keys[k - 1]) {
             return 0;
         }
     }
-    const __m512 last_kept = _mm512_set1_ps(sorted_keys[to_write - 1]);
-    int at_most_last = 0;
-    for (int base = 0; base < count; base += 16) {
-        int remaining = count - base;
-        __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
-        at_most_last += __builtin_popcount(
-            in_list & _mm512_cmp_ps_mask(_mm512_loadu_ps(dist_sq + base), last_kept, _CMP_LE_OQ));
+    if (to_write == 32) {
+        const __m512 last_kept = _mm512_set1_ps(sorted_keys[31]);
+        int at_most_last = 0;
+        for (int base = 0; base < count; base += 16) {
+            int remaining = count - base;
+            __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+            at_most_last += __builtin_popcount(
+                in_list & _mm512_cmp_ps_mask(_mm512_loadu_ps(dist_sq + base), last_kept, _CMP_LE_OQ));
+        }
+        if (at_most_last != 32) {
+            return 0;
+        }
     }
-    if (at_most_last != to_write) {
-        return 0;
-    }
+    _mm512_storeu_si512(sorted_origin, origin_low);
+    _mm512_storeu_si512(sorted_origin + 16, origin_high);
     float kept_dz[32];
     int kept_index[32];
     for (int k = 0; k < to_write; k++) {
@@ -722,6 +811,69 @@ static inline void sim_prefetch_road_lists(const Drive *env, const Agent *agent,
     }
 }
 
+/* drive.h write_reward_target_obs with the reward-coefficient bounds precomputed once per compute_observations call and
+ * normalised 16 lanes at a time. Notice _mm512_max_ps(_mm512_min_ps(norm, 1.0f), 0.0f) matches
+ * fmaxf(0.0f, fminf(1.0f, norm)) bit-for-bit across all IEEE-754 floats, including -0.0f (-> +0.0f) and NaN (-> 1.0f). */
+static void sim_reward_coef_bounds_arrays(const Drive *env, float *coef_lo, float *coef_denom, int capacity) {
+    for (int c = 0; c < capacity; c++) {
+        coef_lo[c] = 0.0f;
+        coef_denom[c] = 1.0f;
+    }
+    if (!env->reward_conditioning) {
+        return;
+    }
+    for (int coef_idx = 0; coef_idx < NUM_REWARD_COEFS; coef_idx++) {
+        float lo, hi;
+        reward_coef_bounds(env, coef_idx, &lo, &hi);
+        if (coef_idx == REWARD_COEF_SPEED) {
+            lo = 1.0f / env->conditioning_speed_scale;
+            hi = env->conditioning_speed_scale;
+        }
+        coef_lo[coef_idx] = lo;
+        coef_denom[coef_idx] = (hi - lo) + 1e-8f;
+    }
+}
+
+SIM_AVX512 static SIM_FORCE_INLINE int write_reward_target_obs_avx512(
+    Drive *env,
+    Agent *ego,
+    const float *coef_lo,
+    const float *coef_denom,
+    float *obs,
+    int obs_idx) {
+    if (env->reward_conditioning) {
+        const __m512 zero = _mm512_setzero_ps();
+        const __m512 one = _mm512_set1_ps(1.0f);
+        const __m512 two = _mm512_set1_ps(2.0f);
+        for (int c = 0; c < NUM_REWARD_COEFS; c += 16) {
+            int remaining = NUM_REWARD_COEFS - c;
+            __mmask16 mask = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+            __m512 coef = _mm512_maskz_loadu_ps(mask, ego->reward_coefs + c);
+            __m512 lo = _mm512_loadu_ps(coef_lo + c);
+            __m512 denom = _mm512_loadu_ps(coef_denom + c);
+            __m512 norm = _mm512_div_ps(_mm512_sub_ps(coef, lo), denom);
+            __m512 clamped = _mm512_max_ps(_mm512_min_ps(norm, one), zero);
+            __m512 out = _mm512_sub_ps(_mm512_mul_ps(two, clamped), one);
+            _mm512_mask_storeu_ps(obs + obs_idx + c, mask, out);
+        }
+        obs_idx += NUM_REWARD_COEFS;
+    }
+    for (int goal_idx = 0; goal_idx < env->num_goals; goal_idx++) {
+        if (goal_idx < ego->current_goal_idx || goal_idx >= ego->goal_count) {
+            obs_idx += GOAL_FEATURES;
+            continue;
+        }
+        float rel_goal_x, rel_goal_y;
+        project_point_to_ego_frame(ego, ego->list_goal_x[goal_idx], ego->list_goal_y[goal_idx], &rel_goal_x, &rel_goal_y);
+        float goal_distance_m = sqrtf(rel_goal_x * rel_goal_x + rel_goal_y * rel_goal_y);
+        float goal_normalization_m = fmaxf(env->obs_norm_goal_offset_m, goal_distance_m);
+        obs[obs_idx++] = rel_goal_x / goal_normalization_m;
+        obs[obs_idx++] = rel_goal_y / goal_normalization_m;
+        obs[obs_idx++] = (ego->list_goal_z[goal_idx] - ego->sim_z) / env->obs_norm_z_m;
+    }
+    return obs_idx;
+}
+
 /* half_rows: NULL (the rows go to env->observations as float32, as in the reference), or where they go as IEEE half:
  * each agent's row is then built in t_sim_row_buffer and converted from there, and env->observations is not written.
  * The values are the same: the half rows are the conversion of the float32 rows the other mode writes. */
@@ -762,6 +914,10 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
     float partner_row_divisors[partner_value_capacity];
     uint16_t partner_row_capped[partner_value_capacity / 16];
     sim_partner_row_divisors(env, partner_row_divisors, partner_row_capped, partner_value_capacity);
+    enum { COEF_CAPACITY = (NUM_REWARD_COEFS + 15) / 16 * 16 };
+    float coef_lo[COEF_CAPACITY];
+    float coef_denom[COEF_CAPACITY];
+    sim_reward_coef_bounds_arrays(env, coef_lo, coef_denom, COEF_CAPACITY);
     /* The traffic elements' stop-line midpoints as write_traffic_control_obs computes them, and whether it considers
      * their type at all, padded to whole vectors. */
     int tc_capacity = (env->num_traffic_elements + 15) / 16 * 16 + 16;
@@ -796,12 +952,12 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
     float edge_rel_y[edge_selection_capacity];
     SimRoadSelection road_selection
         = {lane_pool_index, lane_rel_x, lane_rel_y, edge_pool_index, edge_rel_x, edge_rel_y, 0, 0, 0};
-    /* reference, unchanged except for the partner, road and traffic-control calls */
+    const int tc_features = traffic_control_feature_count(env);
+    const int goal_floats = env->num_goals > 0 ? env->num_goals * GOAL_FEATURES : 0;
+    /* reference, unchanged except for the partner, road and traffic-control calls; with half_rows only the unfilled
+     * padding tails of each block are zeroed instead of clearing the whole 3.3 KB row upfront */
     for (int i = 0; i < env->active_agent_count; i++) {
         float *obs = half_rows == NULL ? &env->observations[i * obs_per_agent] : t_sim_row_buffer;
-        if (half_rows != NULL) {
-            memset(obs, 0, (size_t) obs_per_agent * sizeof(float)); /* the reference clears every row first */
-        }
         int agent_idx = env->active_agent_indices[i];
         Agent *ego = &env->agents[agent_idx];
         if (i + 2 < env->active_agent_count) {
@@ -815,18 +971,44 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
         int boundary_count = 0;
         int traffic_control_count = 0;
         int obs_idx = write_ego_obs(env, ego, obs, 0);
-        obs_idx = write_reward_target_obs(env, ego, obs, obs_idx);
+        if (half_rows != NULL && goal_floats > 0) {
+            int goal_start = obs_idx + (env->reward_conditioning ? NUM_REWARD_COEFS : 0);
+            memset(obs + goal_start, 0, (size_t) goal_floats * sizeof(float));
+        }
+        obs_idx = write_reward_target_obs_avx512(env, ego, coef_lo, coef_denom, obs, obs_idx);
+        int partner_obs_idx = obs_idx;
         obs_idx = write_partner_obs_avx512(
             env, ego, agent_idx, scan_x, scan_y, scan_z, scan_index, partner_rows, partner_row_divisors,
             partner_row_capped, obs, obs_idx, &partner_count);
+        if (half_rows != NULL && partner_count < env->obs_slots_partners_n) {
+            int written_end = partner_obs_idx + partner_count * PARTNER_ROW_FEATURES;
+            memset(obs + written_end, 0, (size_t) (obs_idx - written_end) * sizeof(float));
+        }
         /* the road rows in two steps around the traffic-control rows (select_road_obs_avx512) */
         int road_obs_idx = obs_idx;
         select_road_obs_avx512(map, env, ego, obs, road_obs_idx, &road_selection);
         obs_idx = road_obs_idx + env->obs_slots_lane_kept * LANE_ROW_FEATURES
                   + env->obs_slots_boundary_kept * BOUNDARY_FEATURES;
+        int tc_obs_idx = obs_idx;
         obs_idx = write_traffic_control_obs_avx512(
             env, ego, obs, obs_idx, &traffic_control_count, tc_mid_x, tc_mid_y, tc_mid_z, tc_considered);
+        if (half_rows != NULL && traffic_control_count < env->obs_slots_traffic_controls_n) {
+            int written_end = tc_obs_idx + traffic_control_count * tc_features;
+            memset(obs + written_end, 0, (size_t) (obs_idx - written_end) * sizeof(float));
+        }
         write_selected_road_obs_avx512(map, env, ego, obs, road_obs_idx, &road_selection);
+        if (half_rows != NULL && !road_selection.written_by_reference) {
+            if (road_selection.lanes < env->obs_slots_lane_kept) {
+                memset(obs + road_obs_idx + road_selection.lanes * LANE_ROW_FEATURES, 0,
+                       (size_t) ((env->obs_slots_lane_kept - road_selection.lanes) * LANE_ROW_FEATURES) * sizeof(float));
+            }
+            if (road_selection.edges < env->obs_slots_boundary_kept) {
+                int boundary_obs_idx = road_obs_idx + env->obs_slots_lane_kept * LANE_ROW_FEATURES;
+                memset(obs + boundary_obs_idx + road_selection.edges * BOUNDARY_FEATURES, 0,
+                       (size_t) ((env->obs_slots_boundary_kept - road_selection.edges) * BOUNDARY_FEATURES)
+                           * sizeof(float));
+            }
+        }
         lane_count = road_selection.lanes;
         boundary_count = road_selection.edges;
         obs[obs_idx++] = (float) lane_count;
@@ -971,10 +1153,19 @@ SIM_AVX512 static SIM_FORCE_INLINE int collect_road_candidates_avx512(
  * lane) is computed and then not selected. The rows' records are fetched by gathers, 16 loads in flight at a time
  * instead of one row waiting for its record. */
 
-/* Stores count (<= 16) rows of `width` floats (6 or 10) to dest: row r is columns[0][r], columns[1][r], ... The
- * columns are transposed in registers (unpack and shuffle inside the 128-bit lanes: afterwards lane L of quad[j] is
- * columns 0-3 of row 4 L + j, of quad[4 + j] columns 4-7, and pair[h] holds the last two columns of rows 4 L + 2 h
- * and 4 L + 2 h + 1), then each row's pieces are stored; nothing is written outside the count rows. */
+SIM_AVX512 static inline void sim_store_vec16_clamped(float *dest, int offset, int total_floats, __m512 values) {
+    int remaining = total_floats - offset;
+    if (remaining >= 16) {
+        _mm512_storeu_ps(dest + offset, values);
+    } else if (remaining > 0) {
+        _mm512_mask_storeu_ps(dest + offset, (__mmask16) ((1u << remaining) - 1u), values);
+    }
+}
+
+/* Stores count (<= 16) rows of `width` floats (6 or 10) to dest: row r is columns[0][r], columns[1][r], ...
+ * Transposed completely in ZMM registers (8 rows at a time = 48 floats = 3 ZMMs for width 6, or 80 floats = 5 ZMMs
+ * for width 10) and written as full 64-byte vectors (masked on the tail so nothing is written past count * width),
+ * avoiding stack spills and narrow-store-to-wide-load forwarding stalls in sim_stream_row_float16. */
 SIM_AVX512 static inline void sim_store_road_rows(float *dest, int count, int width, const __m512 *columns) {
     __m512 quad[8];
     __m512 pair[2];
@@ -1003,23 +1194,64 @@ SIM_AVX512 static inline void sim_store_road_rows(float *dest, int count, int wi
         pair[0] = _mm512_unpacklo_ps(columns[8], columns[9]);
         pair[1] = _mm512_unpackhi_ps(columns[8], columns[9]);
     }
-    float quads[8][16];
-    float pairs[2][16];
-    for (int j = 0; j < (width == 6 ? 4 : 8); j++) {
-        _mm512_storeu_ps(quads[j], quad[j]);
-    }
-    _mm512_storeu_ps(pairs[0], pair[0]);
-    _mm512_storeu_ps(pairs[1], pair[1]);
-    for (int r = 0; r < count; r++) {
-        int lane = r >> 2;
-        int j = r & 3;
-        float *row = dest + r * width;
-        memcpy(row, &quads[j][4 * lane], 4 * sizeof(float));
-        if (width == 6) {
-            memcpy(row + 4, &pairs[j >> 1][4 * lane + 2 * (j & 1)], 2 * sizeof(float));
-        } else {
-            memcpy(row + 4, &quads[4 + j][4 * lane], 4 * sizeof(float));
-            memcpy(row + 8, &pairs[j >> 1][4 * lane + 2 * (j & 1)], 2 * sizeof(float));
+    const int total_floats = count * width;
+    if (width == 6) {
+        const __m512i idx0 = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 4, 5, 6, 7, 18, 19, 8, 9, 10, 11);
+        const __m512i idx1 = _mm512_setr_epi32(24, 25, 0, 1, 2, 3, 26, 27, 8, 9, 10, 11, 20, 21, 12, 13);
+        const __m512i idx2 = _mm512_setr_epi32(6, 7, 22, 23, 8, 9, 10, 11, 28, 29, 12, 13, 14, 15, 30, 31);
+        for (int half = 0; half < 2 && half * 8 < count; half++) {
+            __m512 t01 = half == 0 ? _mm512_shuffle_f32x4(quad[0], quad[1], _MM_SHUFFLE(1, 0, 1, 0))
+                                   : _mm512_shuffle_f32x4(quad[0], quad[1], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 t23 = half == 0 ? _mm512_shuffle_f32x4(quad[2], quad[3], _MM_SHUFFLE(1, 0, 1, 0))
+                                   : _mm512_shuffle_f32x4(quad[2], quad[3], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 p = half == 0 ? _mm512_shuffle_f32x4(pair[0], pair[1], _MM_SHUFFLE(1, 0, 1, 0))
+                                 : _mm512_shuffle_f32x4(pair[0], pair[1], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 a0 = _mm512_shuffle_f32x4(t01, t23, _MM_SHUFFLE(2, 0, 2, 0));
+            __m512 b0 = _mm512_shuffle_f32x4(t01, t23, _MM_SHUFFLE(3, 1, 3, 1));
+            __m512 ab = _mm512_shuffle_f32x4(a0, b0, _MM_SHUFFLE(1, 0, 3, 3));
+            const int base = half * 48;
+            sim_store_vec16_clamped(dest, base, total_floats, _mm512_permutex2var_ps(a0, idx0, p));
+            sim_store_vec16_clamped(dest, base + 16, total_floats, _mm512_permutex2var_ps(ab, idx1, p));
+            sim_store_vec16_clamped(dest, base + 32, total_floats, _mm512_permutex2var_ps(b0, idx2, p));
+        }
+    } else {
+        const __m512i idx0a = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 0, 0, 4, 5, 6, 7, 20, 21);
+        const __m512i idx0b = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 10, 11, 12, 13, 14, 15);
+        const __m512i idx1a = _mm512_setr_epi32(22, 23, 0, 0, 8, 9, 10, 11, 24, 25, 26, 27, 0, 0, 12, 13);
+        const __m512i idx1b = _mm512_setr_epi32(0, 1, 18, 19, 4, 5, 6, 7, 8, 9, 10, 11, 24, 25, 14, 15);
+        const __m512i idx2 = _mm512_setr_epi32(2, 3, 4, 5, 6, 7, 26, 27, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m512i idx3a = _mm512_setr_epi32(0, 0, 4, 5, 6, 7, 20, 21, 22, 23, 0, 0, 8, 9, 10, 11);
+        const __m512i idx3b = _mm512_setr_epi32(20, 21, 2, 3, 4, 5, 6, 7, 8, 9, 22, 23, 12, 13, 14, 15);
+        const __m512i idx4a = _mm512_setr_epi32(24, 25, 26, 27, 0, 0, 12, 13, 14, 15, 28, 29, 30, 31, 0, 0);
+        const __m512i idx4b = _mm512_setr_epi32(0, 1, 2, 3, 28, 29, 6, 7, 8, 9, 10, 11, 12, 13, 30, 31);
+        for (int half = 0; half < 2 && half * 8 < count; half++) {
+            __m512 t01_0 = half == 0 ? _mm512_shuffle_f32x4(quad[0], quad[1], _MM_SHUFFLE(1, 0, 1, 0))
+                                     : _mm512_shuffle_f32x4(quad[0], quad[1], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 t23_0 = half == 0 ? _mm512_shuffle_f32x4(quad[2], quad[3], _MM_SHUFFLE(1, 0, 1, 0))
+                                     : _mm512_shuffle_f32x4(quad[2], quad[3], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 t01_1 = half == 0 ? _mm512_shuffle_f32x4(quad[4], quad[5], _MM_SHUFFLE(1, 0, 1, 0))
+                                     : _mm512_shuffle_f32x4(quad[4], quad[5], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 t23_1 = half == 0 ? _mm512_shuffle_f32x4(quad[6], quad[7], _MM_SHUFFLE(1, 0, 1, 0))
+                                     : _mm512_shuffle_f32x4(quad[6], quad[7], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 p = half == 0 ? _mm512_shuffle_f32x4(pair[0], pair[1], _MM_SHUFFLE(1, 0, 1, 0))
+                                 : _mm512_shuffle_f32x4(pair[0], pair[1], _MM_SHUFFLE(3, 2, 3, 2));
+            __m512 a0 = _mm512_shuffle_f32x4(t01_0, t23_0, _MM_SHUFFLE(2, 0, 2, 0));
+            __m512 b0 = _mm512_shuffle_f32x4(t01_0, t23_0, _MM_SHUFFLE(3, 1, 3, 1));
+            __m512 a1 = _mm512_shuffle_f32x4(t01_1, t23_1, _MM_SHUFFLE(2, 0, 2, 0));
+            __m512 b1 = _mm512_shuffle_f32x4(t01_1, t23_1, _MM_SHUFFLE(3, 1, 3, 1));
+            __m512 r34 = _mm512_shuffle_f32x4(_mm512_shuffle_f32x4(a0, a1, _MM_SHUFFLE(3, 3, 3, 3)),
+                                              _mm512_shuffle_f32x4(b0, b1, _MM_SHUFFLE(0, 0, 0, 0)),
+                                              _MM_SHUFFLE(2, 0, 2, 0));
+            const int base = half * 80;
+            sim_store_vec16_clamped(
+                dest, base, total_floats, _mm512_permutex2var_ps(_mm512_permutex2var_ps(a0, idx0a, a1), idx0b, p));
+            sim_store_vec16_clamped(
+                dest, base + 16, total_floats, _mm512_permutex2var_ps(_mm512_permutex2var_ps(a0, idx1a, a1), idx1b, p));
+            sim_store_vec16_clamped(dest, base + 32, total_floats, _mm512_permutex2var_ps(r34, idx2, p));
+            sim_store_vec16_clamped(
+                dest, base + 48, total_floats, _mm512_permutex2var_ps(_mm512_permutex2var_ps(b0, idx3a, b1), idx3b, p));
+            sim_store_vec16_clamped(
+                dest, base + 64, total_floats, _mm512_permutex2var_ps(_mm512_permutex2var_ps(b0, idx4a, b1), idx4b, p));
         }
     }
 }
@@ -1362,6 +1594,12 @@ SIM_AVX512 static void select_road_obs_avx512(
     NeighborCursor lane_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_LANE, 0);
     NeighborCursor edge_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_EDGE, 0);
     if (!env->use_neighbor_cache || lane_cursor.pool_indices == NULL || edge_cursor.pool_indices == NULL) {
+        if (obs == t_sim_row_buffer) {
+            memset(obs + obs_idx, 0,
+                   (size_t) (env->obs_slots_lane_kept * LANE_ROW_FEATURES
+                             + env->obs_slots_boundary_kept * BOUNDARY_FEATURES)
+                       * sizeof(float));
+        }
         write_road_obs(env, ego, obs, obs_idx, &selection->lanes, &selection->edges);
         selection->written_by_reference = 1;
         return;

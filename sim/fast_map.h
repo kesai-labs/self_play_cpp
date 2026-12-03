@@ -359,6 +359,26 @@ typedef struct SimCollisionSnapshot {
     int *valid;  /* 1: sim_x != INVALID_POSITION, not removed, sim_valid == 1 */
 } SimCollisionSnapshot;
 
+/* Active red traffic lights (at env->timestep) and valid stop-sign frames of the sub-environment, taken once per
+ * c_step before compute_metrics runs (sim/fast_step.h). Padded to whole vectors of 16. */
+typedef struct SimTrafficSnapshot {
+    int ready;
+    int red_count;
+    int red_capacity;
+    float *red_mid_x;
+    float *red_mid_y;
+    float *red_mid_z;
+    int *red_index;
+    int ss_count;
+    int ss_capacity;
+    float *ss_mid_x;
+    float *ss_mid_y;
+    float *ss_mid_z;
+    float *ss_heading;
+    StopLineFrame *ss_frame;
+    int *ss_index;
+} SimTrafficSnapshot;
+
 /* What the last compute_observations call of a sub-environment left, for float16 transport (sim.c
  * sim_vec_env_publish_float16): sim.c clears it before a step or reset and reads it afterwards. */
 enum {
@@ -371,6 +391,7 @@ typedef struct SimFastEnv {
     const Drive *env;
     const SimFastMap *map; /* NULL: no side table for this map; the functions that need one run the reference's */
     SimCollisionSnapshot collision;
+    SimTrafficSnapshot traffic;
     /* Float16 transport: where this sub-environment's observation rows go as IEEE half, or NULL (sim.c sets it around
      * each step and reset). The fast compute_observations then converts each agent's row while it is in the core's
      * first-level cache and writes no float32 row at all. */
@@ -426,6 +447,58 @@ static int sim_collision_snapshot_reserve(SimCollisionSnapshot *snapshot, int co
     return 1;
 }
 
+static void sim_traffic_snapshot_free(SimTrafficSnapshot *traffic) {
+    free(traffic->red_mid_x);
+    free(traffic->red_mid_y);
+    free(traffic->red_mid_z);
+    free(traffic->red_index);
+    free(traffic->ss_mid_x);
+    free(traffic->ss_mid_y);
+    free(traffic->ss_mid_z);
+    free(traffic->ss_heading);
+    free(traffic->ss_frame);
+    free(traffic->ss_index);
+    memset(traffic, 0, sizeof *traffic);
+}
+
+static int sim_traffic_snapshot_reserve(SimTrafficSnapshot *traffic, int red_needed, int ss_needed) {
+    int red_cap = (red_needed + 15) / 16 * 16;
+    if (red_cap < 16) {
+        red_cap = 16;
+    }
+    int ss_cap = (ss_needed + 15) / 16 * 16;
+    if (ss_cap < 16) {
+        ss_cap = 16;
+    }
+    if (red_cap <= traffic->red_capacity && ss_cap <= traffic->ss_capacity) {
+        return 1;
+    }
+    sim_traffic_snapshot_free(traffic);
+    size_t red_floats = (size_t) red_cap * sizeof(float);
+    size_t ss_floats = (size_t) ss_cap * sizeof(float);
+    traffic->red_mid_x = (float *) sim_alloc_lines(red_floats);
+    traffic->red_mid_y = (float *) sim_alloc_lines(red_floats);
+    traffic->red_mid_z = (float *) sim_alloc_lines(red_floats);
+    traffic->red_index = (int *) sim_alloc_lines((size_t) red_cap * sizeof(int));
+    traffic->ss_mid_x = (float *) sim_alloc_lines(ss_floats);
+    traffic->ss_mid_y = (float *) sim_alloc_lines(ss_floats);
+    traffic->ss_mid_z = (float *) sim_alloc_lines(ss_floats);
+    traffic->ss_heading = (float *) sim_alloc_lines(ss_floats);
+    traffic->ss_frame = (StopLineFrame *) sim_alloc_lines((size_t) ss_cap * sizeof(StopLineFrame));
+    traffic->ss_index = (int *) sim_alloc_lines((size_t) ss_cap * sizeof(int));
+    if (traffic->red_mid_x == NULL || traffic->red_mid_y == NULL || traffic->red_mid_z == NULL
+        || traffic->red_index == NULL || traffic->ss_mid_x == NULL || traffic->ss_mid_y == NULL
+        || traffic->ss_mid_z == NULL || traffic->ss_heading == NULL || traffic->ss_frame == NULL
+        || traffic->ss_index == NULL) {
+        sim_traffic_snapshot_free(traffic);
+        return 0;
+    }
+    traffic->red_capacity = red_cap;
+    traffic->ss_capacity = ss_cap;
+    return 1;
+}
+
 static void sim_fast_env_free_scratch(SimFastEnv *fast) {
     sim_collision_snapshot_free(&fast->collision);
+    sim_traffic_snapshot_free(&fast->traffic);
 }

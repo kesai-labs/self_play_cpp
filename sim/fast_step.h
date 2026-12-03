@@ -1,25 +1,30 @@
-/* Fast versions of four functions of the simulator's step (not in the reference): c_step, collision_check,
- * update_agent_z and find_lane_and_offroad. Each gives the reference's results bit for bit, and each runs the
- * reference's function (<name>_reference, renamed by sim/override_drive_header.cmake) when the calling thread's
- * context is not set up for the sub-environment (sim_fast_env_for, sim/fast_map.h).
+/* Fast versions of six functions of the simulator's step (not in the reference): c_step, collision_check,
+ * check_red_light_violation, update_stop_sign_state, update_agent_z and find_lane_and_offroad. Each gives the
+ * reference's results bit for bit, and each runs the reference's function (<name>_reference, renamed by
+ * sim/override_drive_header.cmake) when the calling thread's context is not set up for the sub-environment
+ * (sim_fast_env_for, sim/fast_map.h).
  *
  * Included by sim.c after sim/fast_observations.h.
  *
- * Why (profile with every core simulating, 2026-11-24, PLAN.md section 10): find_lane_and_offroad was 20.5 % of a
- * step, update_agent_z 8.7 %, collision_check 6.5 %, and all three wait for scattered memory: a lane's points come
- * from four arrays behind a 112-byte element header, a grid point's coordinates through its road element, and
- * collision_check reads the fields of every other agent (118 on average) from 800-byte Agent structs, with a square
- * root of the other agent's step per pair.
+ * Why (profile with every core simulating, 2026-11-24, PLAN.md section 10; 2026-12-03): find_lane_and_offroad was
+ * 20.5 % of a step, update_agent_z 8.7 %, collision_check 6.5 %, and check_red_light_footprint plus update_stop_sign_state
+ * ~4.4 % (with compute_stop_line_frame calling cosf/sinf per stop sign for every active agent). All wait for scattered
+ * memory or repeat per-step work across every active agent.
  *
  * What changes, and why the results stay the same:
- *   - c_step is the reference's, statement by statement, with one addition: after the agents moved and before
- *     compute_metrics runs, it takes collision_check's view of every agent once (position, radius, step length,
- *     whether the check considers it). Nothing between the snapshot and the end of the metrics loop changes those
- *     fields (assumption 2).
+ *   - c_step is the reference's, statement by statement, with two additions before compute_metrics: the seconds_stopped
+ *     update is fused into collision_check's snapshot pass so each 800-byte Agent struct is read once instead of twice,
+ *     and sim_take_traffic_snapshot gathers active red traffic lights (at env->timestep) and precomputes StopLineFrame
+ *     for valid stop signs once per step. Nothing between the snapshots and the end of the metrics loop changes those
+ *     agent poses or env->traffic_elements (assumption 2).
  *   - collision_check: the reference's pair pre-test (radius sum plus margin plus both steps against the distance of
  *     the centres) 16 agents at a time with the same operations in the same order (this unit is compiled with
  *     -ffp-contract=off, so a vector lane gives the bits of the scalar instruction), then the reference's box test
  *     for the agents that pass it, in the reference's order; the first hit is returned, as in the reference.
+ *   - check_red_light_violation and update_stop_sign_state: 16-wide distance and height pre-filters (_CMP_NGT_UQ /
+ *     _CMP_NGE_UQ, matching the reference's NaN-preserving continues) over the step's active red lights and valid
+ *     stop-sign frames, then the reference's scalar heading and stop-line crossing / OBB tests in ascending element
+ *     order.
  *   - update_agent_z: the reference's points (the entities of the same 3 x 3 cells in the same order, capped at the
  *     same count) from the side table's copies of their coordinates. The reference computes a depth point for every
  *     point within Z_BUFFER and then uses only the current lane's if there are any; here only the points it uses get
@@ -32,31 +37,49 @@
  *     results are the reference's.
  *
  * Assumptions about sim/drive's sources (re-check them whenever sim/drive changes):
- *   1. drive.h c_step, collision_check, update_agent_z with get_neighbors_entities, and find_lane_and_offroad with
- *      lane_segment_distance_sq, scan_lane_segment_range, find_closest_lane_segment, road_edge_segment_crosses_agent,
- *      the first test of check_segment_crosses_moving_box (with project_point_to_local) and
- *      crosses_road_edge_in_window are what is transcribed below.
- *   2. Within c_step's metrics loop no agent's sim_x, sim_y, prev_x, prev_y, radius, removed or sim_valid changes:
- *      compute_metrics changes its own agent's metrics, lane, goals, logs and `stopped` (the infraction behaviours
- *      are IGNORE and STOP), compute_rewards rewards and logs; and c_step reaches collision_check only through
- *      compute_metrics.
+ *   1. drive.h c_step, collision_check, check_red_light_violation (with check_red_light_footprint),
+ *      update_stop_sign_state (with find_stop_sign_standstill and find_stop_sign_target), update_agent_z with
+ *      get_neighbors_entities, and find_lane_and_offroad with lane_segment_distance_sq, scan_lane_segment_range,
+ *      find_closest_lane_segment, road_edge_segment_crosses_agent, the first test of check_segment_crosses_moving_box
+ *      (with project_point_to_local) and crosses_road_edge_in_window are what is transcribed below.
+ *   2. Within c_step's metrics loop no agent's sim_x, sim_y, prev_x, prev_y, radius, removed or sim_valid changes,
+ *      nor do env->timestep or env->traffic_elements change: compute_metrics changes its own agent's metrics, lane,
+ *      goals, red-light/stop-sign latches, logs and `stopped` (the infraction behaviours are IGNORE and STOP),
+ *      compute_rewards rewards and logs; and c_step reaches collision_check, check_red_light_violation and
+ *      update_stop_sign_state only through compute_metrics.
  *   3. Road element points and the grid do not change after a map is loaded (the side table is a copy).
  */
 
 /* ---- collision_check -------------------------------------------------------------------------------------------- */
 
-/* collision_check's view of every agent of env, in its loop's order: active agents, then static ones. On a failed
- * allocation the snapshot stays not ready and collision_check runs the reference's. */
-static void sim_take_collision_snapshot(Drive *env, SimCollisionSnapshot *snapshot) {
+/* Updates every agent's seconds_stopped (as c_step does) and takes collision_check's view of every agent in one pass
+ * over env->num_agents: active agents, then static ones. On a failed allocation seconds_stopped is still updated, the
+ * snapshot stays not ready, and collision_check runs the reference's. */
+static void sim_update_stopped_and_collision_snapshot(Drive *env, SimCollisionSnapshot *snapshot) {
     snapshot->ready = 0;
     int count = env->num_agents;
     if (count < 0 || !sim_collision_snapshot_reserve(snapshot, count)) {
+        for (int j = 0; j < count; j++) {
+            int agent_idx = (j < env->active_agent_count) ? env->active_agent_indices[j]
+                                                          : env->static_agent_indices[j - env->active_agent_count];
+            Agent *agent = &env->agents[agent_idx];
+            if (agent->sim_speed < AGENT_STOPPED_SPEED_THRESHOLD) {
+                agent->seconds_stopped += env->dt;
+            } else {
+                agent->seconds_stopped = 0.0f;
+            }
+        }
         return;
     }
     for (int i = 0; i < count; i++) {
         int index = (i < env->active_agent_count) ? env->active_agent_indices[i]
                                                   : env->static_agent_indices[i - env->active_agent_count];
-        const Agent *agent = &env->agents[index];
+        Agent *agent = &env->agents[index];
+        if (agent->sim_speed < AGENT_STOPPED_SPEED_THRESHOLD) {
+            agent->seconds_stopped += env->dt;
+        } else {
+            agent->seconds_stopped = 0.0f;
+        }
         snapshot->x[i] = agent->sim_x;
         snapshot->y[i] = agent->sim_y;
         snapshot->radius[i] = agent->radius;
@@ -125,6 +148,291 @@ static int collision_check(Drive *env, int agent_idx) {
         return collision_check_avx512(env, agent_idx, &fast->collision);
     }
     return collision_check_reference(env, agent_idx);
+}
+
+/* ---- check_red_light_violation & update_stop_sign_state --------------------------------------------------------- */
+
+/* Gathers active red lights (at env->timestep) and precomputes StopLineFrame for valid stop signs once per c_step. */
+static void sim_take_traffic_snapshot(Drive *env, SimTrafficSnapshot *traffic) {
+    traffic->ready = 0;
+    bool want_red = env->traffic_lights_enabled && env->obs_slots_traffic_controls_n && !env->disable_red_light_infractions;
+    bool want_ss = env->stop_signs_enabled && env->obs_slots_traffic_controls_n;
+    if (!want_red && !want_ss) {
+        return;
+    }
+    int n = env->num_traffic_elements;
+    if (n < 0 || !sim_traffic_snapshot_reserve(traffic, want_red ? n : 0, want_ss ? n : 0)) {
+        return;
+    }
+    int red_count = 0;
+    int ss_count = 0;
+    for (int i = 0; i < n; i++) {
+        TrafficControlElement *tc = &env->traffic_elements[i];
+        if (want_red && tc->type == TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT && env->timestep >= 0
+            && env->timestep < tc->state_size && tc->states[env->timestep] == TRAFFIC_CONTROL_STATE_RED) {
+            int k = red_count++;
+            traffic->red_mid_x[k] = (tc->stop_line[0] + tc->stop_line[3]) * 0.5f;
+            traffic->red_mid_y[k] = (tc->stop_line[1] + tc->stop_line[4]) * 0.5f;
+            traffic->red_mid_z[k] = (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
+            traffic->red_index[k] = i;
+        } else if (want_ss && tc->type == TRAFFIC_CONTROL_TYPE_STOP_SIGN) {
+            StopLineFrame frame;
+            if (compute_stop_line_frame(tc, &frame)) {
+                int k = ss_count++;
+                traffic->ss_mid_x[k] = frame.mid_x;
+                traffic->ss_mid_y[k] = frame.mid_y;
+                traffic->ss_mid_z[k] = (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
+                traffic->ss_heading[k] = tc->heading;
+                traffic->ss_frame[k] = frame;
+                traffic->ss_index[k] = i;
+            }
+        }
+    }
+    for (int k = red_count; k < (red_count + 15) / 16 * 16; k++) {
+        traffic->red_mid_x[k] = 0.0f;
+        traffic->red_mid_y[k] = 0.0f;
+        traffic->red_mid_z[k] = 0.0f;
+        traffic->red_index[k] = -1;
+    }
+    for (int k = ss_count; k < (ss_count + 15) / 16 * 16; k++) {
+        traffic->ss_mid_x[k] = 0.0f;
+        traffic->ss_mid_y[k] = 0.0f;
+        traffic->ss_mid_z[k] = 0.0f;
+        traffic->ss_heading[k] = 0.0f;
+        traffic->ss_index[k] = -1;
+    }
+    traffic->red_count = red_count;
+    traffic->ss_count = ss_count;
+    traffic->ready = 1;
+}
+
+/* drive.h check_red_light_footprint(..., include_yellow = false) over traffic->red_* */
+SIM_AVX512 static bool check_red_light_violation_avx512(Drive *env, int agent_idx, const SimTrafficSnapshot *traffic) {
+    Agent *agent = &env->agents[agent_idx];
+    bool was_latched = agent->red_light_latched_idx != -1;
+    if (!was_latched && traffic->red_count == 0) {
+        return false;
+    }
+    bool eval_semantics = (env->eval_mode && !env->eval_training_render) || env->cosim_eval_semantics;
+    float front_offset_m = 0.5f * agent->sim_length + (eval_semantics ? 0.0f : env->red_light_train_front_margin_m);
+    float rear_offset_m = 0.5f * agent->sim_length + RED_LIGHT_TAIL_CLEARANCE_M;
+    float front_x = agent->sim_x + front_offset_m * agent->cos_heading;
+    float front_y = agent->sim_y + front_offset_m * agent->sin_heading;
+    float rear_x = agent->sim_x - rear_offset_m * agent->cos_heading;
+    float rear_y = agent->sim_y - rear_offset_m * agent->sin_heading;
+    if (was_latched) {
+        TrafficControlElement *latched_light = &env->traffic_elements[agent->red_light_latched_idx];
+        if (segment_crosses_stop_line(latched_light, rear_x, rear_y, front_x, front_y)) {
+            return false;
+        }
+        agent->red_light_latched_idx = -1;
+        if (traffic->red_count == 0) {
+            return false;
+        }
+    }
+    const __m512 agent_x = _mm512_set1_ps(agent->sim_x);
+    const __m512 agent_y = _mm512_set1_ps(agent->sim_y);
+    const __m512 agent_z = _mm512_set1_ps(agent->sim_z);
+    const __m512 trigger_dist_sq = _mm512_set1_ps(RED_LIGHT_TRIGGER_DIST_SQ);
+    const __m512 z_buffer = _mm512_set1_ps(Z_BUFFER);
+    for (int j = 0; j < traffic->red_count; j += 16) {
+        int remaining = traffic->red_count - j;
+        __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+        __m512 dx = _mm512_sub_ps(agent_x, _mm512_load_ps(traffic->red_mid_x + j));
+        __m512 dy = _mm512_sub_ps(agent_y, _mm512_load_ps(traffic->red_mid_y + j));
+        __m512 dist_sq = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+        __mmask16 near_xy = _mm512_cmp_ps_mask(dist_sq, trigger_dist_sq, _CMP_NGT_UQ);
+        __mmask16 near_z = _mm512_cmp_ps_mask(
+            _mm512_abs_ps(_mm512_sub_ps(agent_z, _mm512_load_ps(traffic->red_mid_z + j))), z_buffer, _CMP_NGT_UQ);
+        unsigned int candidates = (unsigned int) (in_list & near_xy & near_z);
+        while (candidates != 0) {
+            int lane = __builtin_ctz(candidates);
+            candidates &= candidates - 1;
+            int idx = traffic->red_index[j + lane];
+            TrafficControlElement *tc = &env->traffic_elements[idx];
+            if (fabsf(compute_heading_diff(agent->sim_heading, tc->heading)) >= RED_LIGHT_ENTER_HEADING_THRESHOLD) {
+                continue;
+            }
+            if (!segment_crosses_stop_line(tc, rear_x, rear_y, front_x, front_y)) {
+                continue;
+            }
+            agent->red_light_latched_idx = idx;
+            return !was_latched;
+        }
+    }
+    return false;
+}
+
+static bool check_red_light_violation(Drive *env, int agent_idx) {
+    SimFastEnv *fast = sim_fast_env_for(env);
+    if (fast != NULL && fast->traffic.ready) {
+        return check_red_light_violation_avx512(env, agent_idx, &fast->traffic);
+    }
+    return check_red_light_violation_reference(env, agent_idx);
+}
+
+/* drive.h find_stop_sign_standstill over traffic->ss_* */
+SIM_AVX512 static SIM_FORCE_INLINE int find_stop_sign_standstill_avx512(
+    Agent *agent,
+    const SimTrafficSnapshot *traffic) {
+    if (agent->sim_speed >= STOP_SIGN_STOP_SPEED_MPS || traffic->ss_count == 0) {
+        return -1;
+    }
+    const __m512 agent_x = _mm512_set1_ps(agent->sim_x);
+    const __m512 agent_y = _mm512_set1_ps(agent->sim_y);
+    const __m512 agent_z = _mm512_set1_ps(agent->sim_z);
+    const __m512 prox_dist_sq = _mm512_set1_ps(STOP_SIGN_PROXIMITY_DIST_SQ);
+    const __m512 z_buffer = _mm512_set1_ps(Z_BUFFER);
+    for (int j = 0; j < traffic->ss_count; j += 16) {
+        int remaining = traffic->ss_count - j;
+        __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+        __m512 dx = _mm512_sub_ps(agent_x, _mm512_load_ps(traffic->ss_mid_x + j));
+        __m512 dy = _mm512_sub_ps(agent_y, _mm512_load_ps(traffic->ss_mid_y + j));
+        __m512 dist_sq = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+        __mmask16 near_xy = _mm512_cmp_ps_mask(dist_sq, prox_dist_sq, _CMP_NGT_UQ);
+        __mmask16 near_z = _mm512_cmp_ps_mask(
+            _mm512_abs_ps(_mm512_sub_ps(agent_z, _mm512_load_ps(traffic->ss_mid_z + j))), z_buffer, _CMP_NGT_UQ);
+        unsigned int candidates = (unsigned int) (in_list & near_xy & near_z);
+        while (candidates != 0) {
+            int lane = __builtin_ctz(candidates);
+            candidates &= candidates - 1;
+            StopLineFrame frame = traffic->ss_frame[j + lane];
+            if (check_agent_in_stop_sign_box(agent, &frame)) {
+                return traffic->ss_index[j + lane];
+            }
+        }
+    }
+    return -1;
+}
+
+/* drive.h find_stop_sign_target over traffic->ss_*; *target_slot_out receives the snapshot slot (>= 0) when found. */
+SIM_AVX512 static SIM_FORCE_INLINE int find_stop_sign_target_avx512(
+    Agent *agent,
+    const SimTrafficSnapshot *traffic,
+    int *target_slot_out) {
+    *target_slot_out = -1;
+    if (agent->sim_speed_signed < -STOP_SIGN_REVERSING_SPEED_MPS || traffic->ss_count == 0) {
+        return -1;
+    }
+    int target_idx = -1;
+    float target_dist_sq = STOP_SIGN_PROXIMITY_DIST_SQ;
+    const __m512 agent_x = _mm512_set1_ps(agent->sim_x);
+    const __m512 agent_y = _mm512_set1_ps(agent->sim_y);
+    const __m512 agent_z = _mm512_set1_ps(agent->sim_z);
+    const __m512 z_buffer = _mm512_set1_ps(Z_BUFFER);
+    const __m512i last_failed = _mm512_set1_epi32(agent->stop_sign_last_failed_idx);
+    for (int j = 0; j < traffic->ss_count; j += 16) {
+        int remaining = traffic->ss_count - j;
+        __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+        __mmask16 not_failed = _mm512_cmpneq_epi32_mask(_mm512_load_si512(traffic->ss_index + j), last_failed);
+        __mmask16 near_z = _mm512_cmp_ps_mask(
+            _mm512_abs_ps(_mm512_sub_ps(agent_z, _mm512_load_ps(traffic->ss_mid_z + j))), z_buffer, _CMP_NGT_UQ);
+        __m512 dx_v = _mm512_sub_ps(agent_x, _mm512_load_ps(traffic->ss_mid_x + j));
+        __m512 dy_v = _mm512_sub_ps(agent_y, _mm512_load_ps(traffic->ss_mid_y + j));
+        __m512 dist_sq_v = _mm512_add_ps(_mm512_mul_ps(dx_v, dx_v), _mm512_mul_ps(dy_v, dy_v));
+        __mmask16 closer = _mm512_cmp_ps_mask(dist_sq_v, _mm512_set1_ps(target_dist_sq), _CMP_NGE_UQ);
+        unsigned int candidates = (unsigned int) (in_list & not_failed & near_z & closer);
+        while (candidates != 0) {
+            int lane = __builtin_ctz(candidates);
+            candidates &= candidates - 1;
+            int k = j + lane;
+            const StopLineFrame *frame = &traffic->ss_frame[k];
+            float dx = agent->sim_x - frame->mid_x;
+            float dy = agent->sim_y - frame->mid_y;
+            float dist_sq = dx * dx + dy * dy;
+            if (dist_sq >= target_dist_sq) {
+                continue;
+            }
+            if (fabsf(compute_heading_diff(agent->sim_heading, traffic->ss_heading[k]))
+                > STOP_SIGN_APPROACH_HEADING_THRESHOLD) {
+                continue;
+            }
+            float along = dx * frame->along_x + dy * frame->along_y;
+            float across = dx * frame->along_y - dy * frame->along_x;
+            if (along > STOP_SIGN_AFFECTED_BOX_SCALE * STOP_SIGN_TRIGGER_HALF_DEPTH_M
+                || fabsf(across) > STOP_SIGN_AFFECTED_BOX_SCALE * frame->half_len) {
+                continue;
+            }
+            target_idx = traffic->ss_index[k];
+            target_dist_sq = dist_sq;
+            *target_slot_out = k;
+        }
+    }
+    return target_idx;
+}
+
+SIM_AVX512 static bool update_stop_sign_state_avx512(Drive *env, int agent_idx, const SimTrafficSnapshot *traffic) {
+    Agent *agent = &env->agents[agent_idx];
+    if (traffic->ss_count == 0 && agent->stop_sign_last_failed_idx < 0 && agent->stop_sign_standstill_idx < 0
+        && agent->stop_sign_target_idx < 0) {
+        return false;
+    }
+    StopLineFrame frame = {0};
+    if (agent->stop_sign_last_failed_idx >= 0
+        && stop_sign_beyond_proximity(env, agent, agent->stop_sign_last_failed_idx)) {
+        agent->stop_sign_last_failed_idx = -1;
+    }
+    if (agent->stop_sign_standstill_idx >= 0
+        && stop_sign_beyond_proximity(env, agent, agent->stop_sign_standstill_idx)) {
+        agent->stop_sign_standstill_idx = -1;
+    }
+    if (agent->stop_sign_target_idx >= 0 && stop_sign_beyond_proximity(env, agent, agent->stop_sign_target_idx)) {
+        agent->stop_sign_target_idx = -1;
+        agent->stop_sign_stop_completed = 0;
+    }
+    int target_slot = -1;
+    if (agent->stop_sign_target_idx < 0 || !agent->stop_sign_stop_completed) {
+        int standstill_idx = find_stop_sign_standstill_avx512(agent, traffic);
+        if (standstill_idx >= 0) {
+            agent->stop_sign_standstill_idx = standstill_idx;
+        }
+        int found_slot = -1;
+        int target_idx = find_stop_sign_target_avx512(agent, traffic, &found_slot);
+        if (target_idx >= 0) {
+            target_slot = found_slot;
+            if (target_idx != agent->stop_sign_target_idx) {
+                agent->stop_sign_target_idx = target_idx;
+                agent->stop_sign_stop_completed = target_idx == agent->stop_sign_standstill_idx;
+            }
+        }
+        if (agent->stop_sign_target_idx < 0) {
+            return false;
+        }
+    }
+    if (target_slot >= 0) {
+        frame = traffic->ss_frame[target_slot];
+    } else {
+        compute_stop_line_frame(&env->traffic_elements[agent->stop_sign_target_idx], &frame);
+    }
+    if (!agent->stop_sign_stop_completed && agent->sim_speed < STOP_SIGN_STOP_SPEED_MPS
+        && check_agent_in_stop_sign_box(agent, &frame)) {
+        agent->stop_sign_stop_completed = 1;
+    }
+    if (agent->stop_sign_stop_completed) {
+        return false;
+    }
+    float abs_lateral_m;
+    if (!segment_crosses_stop_line_frame(
+            &frame,
+            agent->prev_x,
+            agent->prev_y,
+            agent->sim_x,
+            agent->sim_y,
+            &abs_lateral_m)
+        || abs_lateral_m > frame.half_len + STOP_SIGN_LATERAL_EXTENSION_M) {
+        return false;
+    }
+    agent->stop_sign_last_failed_idx = agent->stop_sign_target_idx;
+    agent->stop_sign_target_idx = -1;
+    return true;
+}
+
+static bool update_stop_sign_state(Drive *env, int agent_idx) {
+    SimFastEnv *fast = sim_fast_env_for(env);
+    if (fast != NULL && fast->traffic.ready) {
+        return update_stop_sign_state_avx512(env, agent_idx, &fast->traffic);
+    }
+    return update_stop_sign_state_reference(env, agent_idx);
 }
 
 /* ---- update_agent_z --------------------------------------------------------------------------------------------- */
@@ -760,19 +1068,9 @@ void c_step(Drive *env) {
         }
     }
 
-    // every agent, not only policy ones: partners' seconds_stopped is observed
-    for (int j = 0; j < env->num_agents; j++) {
-        int agent_idx = (j < env->active_agent_count) ? env->active_agent_indices[j]
-                                                      : env->static_agent_indices[j - env->active_agent_count];
-        Agent *agent = &env->agents[agent_idx];
-        if (agent->sim_speed < AGENT_STOPPED_SPEED_THRESHOLD) {
-            agent->seconds_stopped += env->dt;
-        } else {
-            agent->seconds_stopped = 0.0f;
-        }
-    }
-
-    sim_take_collision_snapshot(env, &fast->collision); /* not in the reference: see the file comment */
+    // every agent, not only policy ones: partners' seconds_stopped is observed (fused with the collision snapshot)
+    sim_update_stopped_and_collision_snapshot(env, &fast->collision);
+    sim_take_traffic_snapshot(env, &fast->traffic);
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
         if (env->agents[agent_idx].stopped || env->agents[agent_idx].removed) {
@@ -781,7 +1079,8 @@ void c_step(Drive *env) {
         compute_metrics(env, agent_idx, i);
         compute_rewards(env, i);
     }
-    fast->collision.ready = 0; /* not in the reference */
+    fast->collision.ready = 0;
+    fast->traffic.ready = 0;
 
     // Masks describe the next action's eligibility; terminal rewards belong to the previous action.
     update_rollout_masks(env);

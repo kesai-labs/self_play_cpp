@@ -15,8 +15,8 @@ only through `sim_api.h`; it never duplicates a simulator constant.
 | `override_drive_header.cmake` | Build step that writes that copy: `drive/drive.h` with the definitions of the functions the fast paths replace renamed to `<name>_reference`, and a prototype of the name in front (same line, so line numbers stay). Stops the build when a definition is not found exactly once. `drive/` itself is not edited by it. |
 | `inline_math.h` | `fminf` and `fmaxf` as inline functions that give libm's bits, included before `<drive.h>` so that `drive/` stops calling libm for them. See "Fast paths". |
 | `fast_map.h` | The fast paths' shared state: CPU check, switch to the reference, the per-map side table (compact copies of the road data the step reads), the per-sub-environment context `sim.c` sets around each call. See "Fast paths". |
-| `fast_observations.h` | Exact AVX-512 versions of the observation code (`compute_observations`, the road observation with its scan, dropout draw and rows, the partner and traffic-control rows), float16 rows straight from a per-agent row buffer, with the reference's functions as the fallback. |
-| `fast_step.h` | Exact versions of `c_step`, `collision_check`, `update_agent_z` (its points 16 at a time, the nearest ones' order from vector compares) and `find_lane_and_offroad` (road-edge tests and lane segment distances 16 at a time) on compact data, with the reference's functions as the fallback. |
+| `fast_observations.h` | Exact AVX-512 versions of the observation code (`compute_observations`, the road observation with its scan, dropout draw and register-transposed rows, the reward-coefficient normalisation, the partner selection seeded by 16/32-lane bitonic sort and the partner and traffic-control rows), float16 rows straight from a per-agent row buffer with tail-only zeroing, with the reference's functions as the fallback. |
+| `fast_step.h` | Exact versions of `c_step` (fusing `seconds_stopped` into the collision snapshot), `collision_check`, `check_red_light_violation`, `update_stop_sign_state` (on a per-step snapshot of active red lights and precomputed stop-sign frames), `update_agent_z` (its points 16 at a time, the nearest ones' order from vector compares) and `find_lane_and_offroad` (road-edge tests and lane segment distances 16 at a time) on compact data, with the reference's functions as the fallback. |
 | `CMakeLists.txt` | `spc_sim_c` (the archive, gcc 16) and `spc_sim` (what consumers link; see "Linking"). |
 
 ## Mapping to the reference
@@ -223,6 +223,29 @@ comment gives the argument and the assumptions about `drive/` that must be re-ch
     target attribute (`SIM_AVX512`, which now names F16C for the half-float conversion of the second pass, and
     which the callers of the forced inlines need too). Checked by compiling it that way and running the simulator
     tests on that build (2026-11-25); no preset builds it.
+- **The fourth pass of 2026-12-03 (`fast_observations.h`, `fast_step.h`, `fast_map.h`, `override_drive_header.cmake`):**
+  every value still bit-identical (`test_fast_observations` 19/19, trace parity suites, and 4-rank deterministic
+  `final_model.safetensors` SHA-256 on `rtx-01`, job 12741):
+  - **Register-only `sim_store_road_rows` and tail-only row zeroing** (`fast_observations.h`): 8 road rows at a time
+    transposed in ZMM registers (`_mm512_shuffle_f32x4` + `_mm512_permutex2var_ps`, 3 ZMMs for 6-column boundaries, 5
+    ZMMs for 10-column lanes) instead of a 640-byte stack spill + scalar `memcpy` scatter (avoiding narrow-store to
+    64-byte-load forwarding stalls into `sim_stream_row_float16`), and zeroing only unfilled slot tails (~184 B)
+    instead of upfront `memset(obs, 0, 3296)`.
+  - **Bitonic-seeded, single-pass `select_nearest_partners_sorted_avx512`** (`fast_observations.h`): the first 16 or 32
+    candidates are sorted in registers by a symmetric 10-stage bitonic network + 4-stage merge, `watch_lane = to_write`
+    (`< 32`) tracks the `(to_write + 1)`-th smallest key in-register inside the candidate loop (updating `threshold` on
+    each insertion and catching boundary ties without a second pass over `dist_sq`).
+  - **Vectorised `write_reward_target_obs_avx512`** (`fast_observations.h`): `reward_coef_bounds` precomputed once per
+    `compute_observations` call and all 18 reward coefficients normalised 16 lanes at a time.
+  - **Traffic-control step snapshot and fused `seconds_stopped` pass** (`fast_step.h`, `fast_map.h`): `c_step` updates
+    `seconds_stopped` inside the `collision_check` snapshot pass (one read of the 800-byte `Agent` structs instead of
+    two) and builds `SimTrafficSnapshot` once per step (active red lights at `env->timestep` and precomputed
+    `StopLineFrame` for valid stop signs, eliminating per-agent `cosf`/`sinf` calls), with 16-wide AVX-512 distance and
+    height pre-filters in `check_red_light_violation` and `update_stop_sign_state`.
+  - Measured: dev PC (`env_throughput peak 32 8`, pinned, `SPC_DEDICATED_MAPS=0/16`) 13.15 -> 14.32 M agent steps/s
+    (+8.9 %); `rtx-01` (4 ranks x 60 CPUs, 128 workers per rank, job 12741) simulator peak 12.88 -> 13.67 M agent
+    steps/s per rank (+6.1 %), slowest-rank rollout 1.428 -> 1.378 s (-50 ms, -3.5 %), `MFU_rollout` 26.12 -> 27.05 %,
+    half-scale SPS 22.80 -> 23.19 M (+1.71 % at identical 0.277 kept fraction).
 - Measured on the dev PC (`env_throughput peak 32 15`, pinned, `SPC_DEDICATED_MAPS=0/16`: four maps per
   third-level cache as on a training node): 9.61 M agent steps per second before the second pass of 2026-11-24,
   12.8 M after it (+33 %), 13.35 M after the third (+4.7 %, +39 % in all). The first pass of 2026-11-24 had
@@ -272,7 +295,8 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
 - Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`); they
   run the fast paths on every machine of this project.
 - `tests/env/test_fast_observations.cpp`: every fast path against the reference's functions, bit for bit over every
-  buffer and every step in eleven configs (among them collisions and offroad that do not stop the agents, 0.6 s
+  buffer and every step in twelve configs (among them collisions and offroad that do not stop the agents, short
+  traffic-light cycles with stop signs under both `STOP` and `IGNORE` plus disabled stop-sign infractions, 0.6 s
   steps, and maps of the 128-map training set), each first checking that the fast worker runs all fast paths; and,
   through test hooks of `sim_api.h`, the pieces no config reaches from outside against the reference's functions:
   the vector partner selection on tie-heavy lists, the inline `fminf` / `fmaxf`, the height update's order of the

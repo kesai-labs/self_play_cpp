@@ -146,6 +146,7 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | Muon, momentum 0.98: the defaults since 2026-12-01 (`k_0109_3000`) | 0.9174 | 0.8853 | 70.19 +- 3.26 | | 69 (257,296) | 0.8190 | 0.7453 |
 | the same with 500 B samples (`k_0114_3000`) | 0.9171 | 0.8922 | 64.43 +- 3.11 | | 121 (148,706) | 0.8159 | 0.7307 |
 | the 500 B run again with the tuned kernels of commit c8c1548 (`k_0120_3000`) | 0.9123 | 0.8787 | 67.76 +- 0.80 | | 84 (211,538) | 0.8269 | 0.7140 |
+| the tuned kernels with 300 B samples (`k_0117_3000`); longest6, self-play and AlpaSim are queued (section 12) | 0.9066 | 0.8780 | | | | | |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -701,7 +702,10 @@ only optimizer (section 11). Where the runs, trees and scripts are: section 9.4.
     be 10 B here.
   - **300 B give AdamW's 1 T return:** 5.680 is inside the range of AdamW's three 1 T seeds in this design, with
     30 % of their samples and a third of the time (2 h 13 min against job 10770's 6 h 47 min). 200 B (5.421) are
-    0.21 to 0.27 below them, 100 B (4.579) 1.05 to 1.11.
+    0.21 to 0.27 below them, 100 B (4.579) 1.05 to 1.11. In nuPlan the 300 B run is level with them too: 0.9066
+    reactive and 0.8780 non-reactive against job 10770's 0.9063 and 0.8804, both inside the AdamW seeds' ranges
+    (0.9035 to 0.9093 and 0.8739 to 0.8804), and 0.006 and 0.011 below the two 500 B runs in the reactive score.
+    Its longest6, self-play and AlpaSim evaluations are queued (section 12).
   - **A run's return at a mark does not tell what a run ending there reaches.** The shorter schedule is ahead at
     equal samples (100-epoch means before each mark; a row's last number is the run's final return):
 
@@ -1180,6 +1184,7 @@ A rank's ceiling on its 60 CPUs of a loaded node, in M agent steps per second: 5
 | `runtime.dedicated_maps`: fewer maps per L3 cache domain | +24 % for a rank on the cluster, +34 % on the dev PC |
 | Second pass: a per-agent row buffer in L1 with direct float16 output; no division per dropout draw; `fminf` and `fmaxf` inline instead of libm calls; vector pre-tests before the reference's scalar function; both scans before either set of rows | +30 % on a full node |
 | Third pass: selection of both road kinds in one function, forced inlining of three helpers, vector compares instead of `qsort` | +3.2 % on the cluster |
+| Fourth pass (2026-12-03): register-transposed road rows and tail-only row zeroing, bitonic-seeded single-pass partner selection, vectorised reward-coefficient normalisation, fused `seconds_stopped`/collision snapshot, per-step `SimTrafficSnapshot` with 16-wide red-light and stop-sign pre-filters | +6.1 % simulator peak on `rtx-01` (+8.9 % on the dev PC) |
 
 - **A loaded simulator is bound by cold per-agent data, not by arithmetic.** Each agent step brings its neighbourhood
   in from the L3: before the passes, 37 % of the last-level misses were in the road scan and 16 % in the height
@@ -1942,7 +1947,10 @@ approval of exactly this:
   and so its not so interesting. Can you cancel it and run the new code for the 4 runs?") the same four trainings
   with commit c8c1548, the 500 B one under the new name `k_0120_3000` (the wandb run `k_0116_3000` holds the
   cancelled training's lines), with that run's five evaluations in place of `k_0116_3000`'s (the user named the four
-  runs; that the evaluations move with the 500 B run is this file's reading of the plan they replace);
+  runs; that the evaluations move with the 500 B run is this file's reading of the plan they replace); and (user,
+  2026-12-03: "I would like you to run the full eval suite on the 300B on since its similar to the baseline") the
+  five evaluations of the 300 B run `k_0117_3000` (nuPlan reactive and non-reactive, longest6 v2, self-play,
+  AlpaSim: the suite `submit_run_evals.sh` submits; longest6 v1 runs only when it is named);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -2008,6 +2016,14 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 - `#SBATCH --exclusive` in an evaluation script cannot be taken back by any option; for a try-out on part of a node
   use `sbatch <options> --wrap="bash scripts/kesai/<script>"`. The wrapped line runs under dash: no `source`.
 - Two CARLA jobs on one node need different `PORT_BASE` values.
+- **When every 8-GPU node is taken, the nuPlan evaluations run on a 7-GPU node** (2026-12-03, `k_0117_3000`): they
+  are CPU-bound (384 workers, the network on the CPU) and deterministic for a model, and `rtx-01` has the 8-GPU
+  nodes' CPUs and memory. `EVALUATIONS="3_eval_nuplan_reactive.sh 4_eval_nuplan_nonreactive.sh" RUN_DIR=<run> bash
+  eval/scripts/kesai/submit_run_evals.sh -w rtx-01 --gres=gpu:7` (`--gres` replaces the scripts' `gpu:8`, which
+  that node cannot give; the jobs are exclusive, so they run one after the other and each holds the node's 7 GPUs,
+  this project's whole allowance on the two 7-GPU nodes): 13 min 17 s and 11 min 26 s, as on `rtx-03` (13 min 20 s
+  and 11 min 30 s). Not the others as they are: self-play evaluates 8 shards with one GPU each, AlpaSim's topology
+  pins its services to 8 GPUs; longest6 v2 would spread its 16 workers over 7 GPUs (not tried).
 - `submit_eval.sh` (so also `submit_run_evals.sh`) refuses a run directory that does not exist. To queue the
   evaluations of a training that has not started yet, make its run directory first, empty: the trainer starts afresh
   in it (it resumes only from a `trainer_state.safetensors`).
@@ -2184,6 +2200,27 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
+- **Three of the five evaluations of the 300 B run `k_0117_3000` are queued** (user, 2026-12-03: "I would like you to
+  run the full eval suite on the 300B on since its similar to the baseline"; section 9.2). Submitted 2026-12-03
+  10:16 with the evaluation programs of commit c8c1548 (copied from `k_0120_3000/programs/` into
+  `k_0117_3000/programs/`: the same build, job 12539), so the run is evaluated as the 500 B run was:
+  - nuPlan reactive and non-reactive, jobs 12709 and 12710: **done**, 10:16 to 10:41 on the idle 7-GPU node
+    `rtx-01` (section 9.3), both COMPLETED and reported to wandb. 0.9066 and 0.8780, level with job 10770's 0.9063
+    and 0.8804 (sections 1.2 and 1.6).
+  - longest6 v2, self-play and AlpaSim, jobs 12711 to 12713 (`--time=3:00:00`, four times their usual length),
+    each waiting for a whole 8-GPU node of `dev`. All six were held by other users' jobs with time limits up to
+    2026-12-06; Slurm's estimate for the start was 2026-12-05 13:17, computed from those limits, so sooner when
+    one of them ends early. These three cannot use `rtx-01` as they are: self-play evaluates 8 shards with one
+    GPU each, and AlpaSim's topology pins its services to 8 GPUs. longest6 v2 could (16 workers over 7 GPUs), in
+    another layout than every earlier evaluation's; not done.
+  Each reports to wandb at its end; its log is `eval/experiments/logs/<name>_<job>.out`, its result in
+  `experiments/k_0117_3000/eval/`. The numbers: `ssh kesai-00 'python3 -I -B - <project
+  folder>/experiments/k_0117_3000' < experiments/scratch/muon_samples/eval_row.py`. They go into sections 1.2 and
+  1.6 (fill the row of section 1.2 and add the run to section 1.6's table), set against job 10770 (AdamW with 1 T
+  samples, final return 5.686, which this file reads as the user's "baseline": the 300 B run ended at 5.680) and
+  against the Muon runs with 500 B and 1 T. The session that submitted them waits with a background watcher
+  (`POLL_SECONDS=300 bash experiments/scratch/muon_samples/watch_jobs_end.sh 4500 12711 12712 12713`); without
+  it `squeue -u bjaeger` and `sacct -j 12711,12712,12713 -X` tell the same.
 - **The four runs of the tuned kernels are done** (commit c8c1548; user, 2026-12-01: a 500 B run "based on
   k_0114_3000 for fair comparison", and 300, 200 and 100 B runs "to see how many samples we actually need with the
   new muon to reach the old opengigaflow return"; approvals in section 9.2). Build and whole suite: job 12539. The
@@ -2232,7 +2269,24 @@ item here when it is settled.
   CTests, PRO 6000 GPU tests (`test_dense` 26/26 with CUDA 13.0.2 in job 12659; `test_slot_encoder`, `test_fp8`,
   `test_fp8_native`, `test_mx`, `test_nvfp4`, `test_policy_init`, `test_ppo_epoch` all passing in job 12599), and 0 of
   4 trials hung in a 3-GPU contention hang check (job 12661, two concurrent 3-rank trainings beside GPU spinners, 72 to
-  86 s per trial).
+  86 s per trial). Committed as `b5a2a35`.
+  **Fourth bit-exact simulator pass (uncommitted on top of b5a2a35, 2026-12-03).** Zero policy lag and 100 % bit-exact
+  computation (`sim/fast_observations.h`, `sim/fast_step.h`, `sim/fast_map.h`, `sim/override_drive_header.cmake`,
+  `sim/README.md`): register-transposed road rows (`sim_store_road_rows`) + tail-only row zeroing, 16/32-lane
+  bitonic-seeded single-pass `select_nearest_partners_sorted_avx512` with live register threshold, vectorised
+  `write_reward_target_obs_avx512`, `seconds_stopped` fused into `sim_update_stopped_and_collision_snapshot`, and
+  per-step `SimTrafficSnapshot` (active red lights + precomputed stop-sign `StopLineFrame`s) with 16-wide AVX-512
+  `check_red_light_violation` and `update_stop_sign_state`. Measured on `rtx-01` (4-GPU half-scale alternating A/B
+  continuing `k_0114_3000`'s final state, job 12741, two rounds of 8 epochs, epochs 3 to 8): 4-rank deterministic
+  `final_model.safetensors` tensor SHA-256 identical (`38176cf5...`), per-rank simulator peak 13.665 against 12.878 M
+  agent steps/s (+6.11 %; dev PC `peak 32 8` 14.32 against 13.15 M, +8.92 %), rollout 1.359 against 1.408 s (-49 ms,
+  -3.48 %), slowest-rank rollout 1.378 against 1.428 s (-50 ms, -3.50 %), `MFU_rollout` 27.05 against 26.12 % (`MFU`
+  29.50 against 29.01 %, GPU slots busy 1.329 of 1.359 s = 97.8 %), and SPS 23.19 against 22.80 M (+1.71 %, identical
+  0.277 kept fraction and 3.124 return in all runs). Tried and dropped in job 12739 (`rtx-01`): syncing a dedicated
+  per-collector `copy_stream` on the host before `scheduler_acquire` reduced measured GPU-slot hold time (`1.340 ->
+  1.128 s`) because H2D waited outside the slot timer, but each collector's own `device.stream` already overlapped H2D
+  DMA while waiting in `scheduler_acquire` and the extra `cudaDeviceScheduleBlockingSync` host wakeup cost 2 to 6 ms per
+  rollout (`23.06` against `23.10 M` SPS).
   **Before it, two attempts with the first tuning** (commit 249b514, "tune kernels with Gemini 4 Neon", submitted
   2026-12-01 18:08; then commit 235d073, the same with the fix of its hang, submitted 2026-12-02 15:14). The first
   produced nothing: `k_0116_3000` (job 12344) hung in its first update for 17 hours (section 6.12), and

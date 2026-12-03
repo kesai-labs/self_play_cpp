@@ -45,6 +45,14 @@ override_definition(
     "static void find_lane_and_offroad(Drive *env, Agent *agent, int cell_idx, bool *is_offroad_out, int *lane_idx_out, int *lane_seg_idx_out, float *signed_lane_distance_out, float *lane_heading_out);"
     "static void find_lane_and_offroad_reference(\n")
 override_definition(
+    "\nstatic bool check_red_light_violation(Drive *env, int agent_idx) {"
+    "static bool check_red_light_violation(Drive *env, int agent_idx);"
+    "static bool check_red_light_violation_reference(Drive *env, int agent_idx) {")
+override_definition(
+    "\nstatic bool update_stop_sign_state(Drive *env, int agent_idx) {"
+    "static bool update_stop_sign_state(Drive *env, int agent_idx);"
+    "static bool update_stop_sign_state_reference(Drive *env, int agent_idx) {")
+override_definition(
     "\nvoid c_step(Drive *env) {"
     "void c_step(Drive *env);"
     "static void c_step_reference(Drive *env) {")
