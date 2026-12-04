@@ -1,11 +1,12 @@
 // The trainer's configuration: one struct per section of the reference's opengigaflow.yaml, plus `runtime` and
 // `extensions` for settings that exist only in this C++ trainer. Each parameter is declared once, here (the env
 // section in sim/sim_env_config.h, which the simulator shares). Names and order equal the reference YAML
-// (PufferDrive/opengigaflow/config/opengigaflow.yaml), and so do the defaults except the design's: since 2026-12-01
-// (the user: "Make the best config the default") they give this trainer's best configuration, the one of run
-// k_0109_3000 (README.md section 4.3): ReLU trunk, RMSNorm encoders, bf16 heads, one shared network, native FP8 and
-// Muon. config_set_reference_design() gives the reference's model. The golden files of tests/golden/config pin every
-// default.
+// (PufferDrive/opengigaflow/config/opengigaflow.yaml), and so do the defaults except the design's and the sample
+// budget: since 2026-12-01 (the user: "Make the best config the default") they give this trainer's best
+// configuration, the one of run k_0109_3000 (README.md section 4.3): ReLU trunk, RMSNorm encoders, bf16 heads, one
+// shared network, native FP8 and Muon; since 2026-12-04 with 300 B samples instead of 1 T, run k_0117_3000's.
+// config_set_reference_design() gives the reference's model; the reference's recipe also needs
+// train.total_timesteps=1000000000000. The golden files of tests/golden/config pin every default.
 //
 // Parameters the reference has but this trainer cannot honour are still declared, so reference config files load;
 // config_validate() rejects values this trainer does not implement instead of silently ignoring them.
@@ -108,8 +109,10 @@ struct TrainConfig {
     // 2026-12-01; the reference's is false) and false with float32 heads.
     bool tf32 = true;
     RolloutDtype rollout_dtype = RolloutDtype::float16;
-    // Agent steps to train for, summed over all ranks.
-    [[=cfg::positive]] int64_t total_timesteps = 1000000000000;
+    // Agent steps to train for, summed over all ranks. 300 B since 2026-12-04 (the user: "Make the config of this run
+    // the default (using 300 B samples)", run k_0117_3000: the training return of AdamW's 1 T runs in 2 h 13 min on
+    // 8 GPUs; README.md section 1.6); the reference's is 1 T (1000000000000).
+    [[=cfg::positive]] int64_t total_timesteps = 300000000000;
     [[=cfg::nonnegative]] double learning_rate = 0.0005;
     [[=cfg::probability]] double gamma = 0.999;
     [[=cfg::probability]] double gae_lambda = 0.95;

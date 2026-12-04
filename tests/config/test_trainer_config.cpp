@@ -76,14 +76,17 @@ TEST_CASE(default_config_is_valid_and_resolves_the_reference_sizes) {
     CHECK_EQ(sizes.batch_size, (int64_t) 16777216);
     CHECK_EQ(sizes.minibatch_size, (int64_t) 393216);
     CHECK_EQ(sizes.accumulate_minibatches, 1);
-    CHECK_EQ(sizes.schedule_epochs, (int64_t) 1000000000000 / 16777216);
-    // DDP divides total_timesteps by the world size
-    CHECK_EQ(config_resolve_sizes(config, 8).rank_total_timesteps, (int64_t) 125000000000);
+    CHECK_EQ(sizes.schedule_epochs, (int64_t) 300000000000 / 16777216);
+    // DDP divides total_timesteps by the world size: on 8 ranks 2,235 schedule epochs, the run ends after 2,236
+    ResolvedSizes eight_ranks = config_resolve_sizes(config, 8);
+    CHECK_EQ(eight_ranks.rank_total_timesteps, (int64_t) 37500000000);
+    CHECK_EQ(eight_ranks.schedule_epochs, (int64_t) 2235);
 }
 
 // The defaults are this trainer's best configuration since 2026-12-01 (the user: "Make the best config the default"):
-// run k_0109_3000's, the Muon study's best (README.md section 1.3). config_set_reference_design gives the reference's
-// design, which differs in exactly seven keys and is valid too.
+// run k_0109_3000's, the Muon study's best (README.md section 1.3), with run k_0117_3000's 300 B samples since
+// 2026-12-04. config_set_reference_design gives the reference's design, which differs in exactly seven keys and is
+// valid too.
 TEST_CASE(the_defaults_are_the_best_configuration_and_the_reference_design_is_seven_keys_away) {
     TrainerConfig config;
     CHECK(config.policy.backbone_activation == Activation::relu);
@@ -98,6 +101,9 @@ TEST_CASE(the_defaults_are_the_best_configuration_and_the_reference_design_is_se
     CHECK_EQ(config.extensions.muon_momentum, 0.98);
     CHECK_EQ(config.extensions.muon_update_rms, 0.4);
     CHECK(!config.extensions.muon_weight_decay.has_value());
+    // The sample budget is run k_0117_3000's since 2026-12-04 (the user: "Make the config of this run the default
+    // (using 300 B samples)"); the reference's recipe has 1 T, which config_set_reference_design leaves alone.
+    CHECK_EQ(config.train.total_timesteps, (int64_t) 300000000000);
 
     TrainerConfig reference;
     config_set_reference_design(reference);

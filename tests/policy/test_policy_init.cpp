@@ -90,11 +90,6 @@ TEST_CASE(policy_init_follows_the_reference_layer_init) {
     CHECK(policy_init_params(layout, 43) != params);
 }
 
-// The counting rule of the reference's test_policy_flops_count_every_slot_and_skip_observation_gradients
-// (tests/unit_tests/test_model_flop_utilization.py), written out again here: 2 FLOPs per weight and row; an
-// encoder layer runs once per slot; actor and critic each own a backbone; in the backward pass every layer pays
-// for its weight gradient, and every layer behind an encoder's first one also for an input gradient. MFU values
-// are only comparable with the reference's while this rule holds.
 TEST_CASE(a_seed_gives_every_network_design_the_same_matrices) {
     // An RMSNorm has no bias tensor, which shifts the later tensors' positions in the layout. The matrices are drawn
     // from the stream of their position in the reference design's layout, so an ablation of the designs starts from
@@ -226,23 +221,28 @@ TEST_CASE(a_shared_network_has_one_backbone) {
 
     // The FP8 share that MFU counts against the FP8 peak: native forward = the encoders' second-layer products of the
     // forward pass (2 S D^2 per encoder); native all = those, the encoders' second-layer 1-winner input gradients
-    // (2 D^2 each), the FP8 tensor-core W2 weight gradients (2 D^2 for widths 128/256 with slot_count <= 24), and all
-    // three products of every trunk layer. The heads stay bf16; per-block scaling keeps W2 weight gradients non-FP8;
-    // emulation alone has no FP8 products.
+    // (2 D^2 each), the second-layer weight gradients that the FP8 tensor-core kernel computes (2 D^2 each: widths
+    // 128/256 with at most 24 slots and a count column, here partner and traffic control), and all three products of
+    // every trunk layer. The other second-layer weight gradients count against the bf16 peak: ego's and context's are
+    // a bf16 cuBLAS product (one slot that is always valid), lane's and boundary's a sparse sum on the CUDA cores (35
+    // and 30 slots). The heads stay bf16; per-block scaling keeps W2 weight gradients non-FP8; emulation alone has no
+    // FP8 products.
+    auto w2_gradient_on_fp8_tensor_cores = [](const EncoderShape &encoder) {
+        const bool one_slot_always_valid = encoder.obs.slot_count == 1 && encoder.obs.count_column < 0;
+        return (encoder.width == 128 || encoder.width == 256) && encoder.obs.slot_count <= 24 && !one_slot_always_valid;
+    };
     double encoder_second_layers = 0.0, encoder_second_1winner = 0.0, encoder_w2_fp8 = 0.0, trunk = 0.0;
     for (const EncoderShape &encoder : full.encoders) {
         encoder_second_layers += 2.0 * encoder.obs.slot_count * encoder.width * encoder.width;
         encoder_second_1winner += 2.0 * encoder.width * encoder.width;
-        if ((encoder.width == 128 || encoder.width == 256) && encoder.obs.slot_count <= 24) {
-            encoder_w2_fp8 += 2.0 * encoder.width * encoder.width;
-        }
+        if (w2_gradient_on_fp8_tensor_cores(encoder)) encoder_w2_fp8 += 2.0 * encoder.width * encoder.width;
     }
     for (int layer = 0; layer < full.sizes.backbone_layer_count; ++layer) {
         trunk += 2.0 * (layer == 0 ? full.concat_width : full.sizes.hidden_width) * full.sizes.hidden_width;
     }
     CHECK_EQ(encoder_second_layers, 11337728.0);
     CHECK_EQ(encoder_second_1winner, 491520.0);
-    CHECK_EQ(encoder_w2_fp8, 229376.0);
+    CHECK_EQ(encoder_w2_fp8, 163840.0);  // partner 2 * 256^2 and traffic control 2 * 128^2
     CHECK_EQ(trunk, 6553600.0);
     const PolicyFlops emulated = policy_matmul_flops_per_transition(full, Fp8Options{.emulation = Fp8Emulation::all});
     CHECK_EQ(emulated.forward_fp8, 0.0);
@@ -317,10 +317,10 @@ TEST_CASE(a_shared_network_has_one_backbone) {
         obs_enc2_fwd += 2.0 * mean_slots[e] * full.encoders[e].width * full.encoders[e].width;
         const double bwd_1w = 2.0 * nonempty[e] * full.encoders[e].width * full.encoders[e].width;
         obs_enc2_bwd += bwd_1w;
-        if ((full.encoders[e].width == 128 || full.encoders[e].width == 256) && full.encoders[e].obs.slot_count <= 24) {
-            obs_enc2_w2_fp8 += bwd_1w;
-        }
+        if (w2_gradient_on_fp8_tensor_cores(full.encoders[e])) obs_enc2_w2_fp8 += bwd_1w;
     }
+    // partner's and traffic control's rows are half empty here, ego's and context's never: the number tells them apart
+    CHECK_EQ(obs_enc2_w2_fp8, 0.5 * 2.0 * 256 * 256 + 0.5 * 2.0 * 128 * 128);
     const double heads_fwd = 2.0 * (full.sizes.hidden_width * full.sizes.actor_head_width +
                                     full.sizes.actor_head_width * full.sizes.action_count +
                                     full.sizes.hidden_width * full.sizes.critic_head_width +
@@ -332,7 +332,20 @@ TEST_CASE(a_shared_network_has_one_backbone) {
     CHECK_EQ(observed.forward_and_backward_fp8, obs_enc2_fwd + obs_enc2_bwd + obs_enc2_w2_fp8 + 3.0 * trunk);
 }
 
-TEST_CASE(flop_count_follows_the_reference_rule) {
+// The counting rule of PolicyFlops (policy.hpp), written out again here: 2 FLOPs per weight and row; an encoder layer
+// runs once per slot; actor and critic each own a backbone; in the backward pass every layer pays for its weight
+// gradient, and every layer behind an encoder's first one also for an input gradient; an encoder's second layer pays
+// for those two gradients once per row instead of once per slot, since the max over the slots passes each output
+// channel's gradient to one slot.
+// Until commit 249b514 the rule was the reference's (test_policy_flops_count_every_slot_and_skip_observation_gradients
+// in its tests/unit_tests/test_model_flop_utilization.py), which counts those two gradients once per slot as well:
+// an MFU of the reference, or of a run before that commit, compares with this count's after the conversion of
+// README.md, section 1.1.
+TEST_CASE(flop_count_follows_the_rule_of_required_products) {
+    struct ExpectedFlops {
+        double forward, forward_and_backward;
+        double reference_forward_and_backward;  // by the reference's rule
+    };
     auto matmul_flops = [](double in_features, double out_features) { return 2.0 * in_features * out_features; };
     auto expected_flops = [&](const PolicyObservationLayout &observation, const PolicySizes &sizes) {
         const double traffic_control_features = observation.traffic_control_feature_count - 2 +
@@ -368,16 +381,21 @@ TEST_CASE(flop_count_follows_the_reference_rule) {
         const double forward = 2.0 * (first_encoder_layers + second_encoder_layers + backbone_layers) + heads;
         const double backward =
             2.0 * (first_encoder_layers + 2.0 * (second_encoder_1winner + backbone_layers)) + 2.0 * heads;
-        return PolicyFlops{.forward = forward, .forward_and_backward = forward + backward};
+        const double reference_backward =
+            2.0 * (first_encoder_layers + 2.0 * (second_encoder_layers + backbone_layers)) + 2.0 * heads;
+        return ExpectedFlops{.forward = forward,
+                             .forward_and_backward = forward + backward,
+                             .reference_forward_and_backward = forward + reference_backward};
     };
 
     // the production policy
     PolicyFlops production = policy_matmul_flops_per_transition(policy_shape(PolicyObservationLayout{}, PolicySizes{}));
-    PolicyFlops expected = expected_flops(PolicyObservationLayout{}, PolicySizes{});
+    ExpectedFlops expected = expected_flops(PolicyObservationLayout{}, PolicySizes{});
     CHECK_EQ(production.forward, expected.forward);
     CHECK_EQ(production.forward_and_backward, expected.forward_and_backward);
     CHECK_EQ(production.forward, 37656064.0);
     CHECK_EQ(production.forward_and_backward, 68765184.0);
+    CHECK_EQ(expected.reference_forward_and_backward, 112150016.0);  // what the reference's trainer counts
 
     // another shape: fewer slots, mixed widths, one backbone layer
     PolicyObservationLayout observation;
@@ -403,7 +421,7 @@ TEST_CASE(flop_count_follows_the_reference_rule) {
     sizes.actor_head_width = 40;
     sizes.critic_head_width = 24;
     PolicyFlops small = policy_matmul_flops_per_transition(policy_shape(observation, sizes));
-    PolicyFlops small_expected = expected_flops(observation, sizes);
+    ExpectedFlops small_expected = expected_flops(observation, sizes);
     CHECK_EQ(small.forward, small_expected.forward);
     CHECK_EQ(small.forward_and_backward, small_expected.forward_and_backward);
 }

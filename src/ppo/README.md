@@ -43,7 +43,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
 
   One chunk of 1,048,576 or 1,179,648 rows gives the gradient of small chunks (`tests/ppo/test_chunking.cpp`). The
   update is 2 to 3 % faster per row above 393,216 rows in `spc_bench` (52.3 ms for 393,216 rows, 135.7 ms for
-  1,048,576) and equally fast in a training (MFU of the update 54.9 against 54.7 %).
+  1,048,576) and equally fast in a training (MFU of the update 54.9 against 54.7 % in the reference's FLOP count,
+  which the trainer logged until commit 249b514; root `README.md` section 5).
 - Multi-rank: the hooks are the `comm_*` calls in `ppo_update.cpp`, `ppo_epoch.cpp` and `trainer.cpp`; every rank
   runs the same sequence of calls. The all-reduce of the gradients that are final before an optimizer step's last
   backward pass has ended starts there and runs while the rest of the pass computes
@@ -56,7 +57,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   (`extensions.fp8_kernels: native`) live in the policy's passes; the trainer only switches them on (`policy_set_fp8`
   after `policy_create`, `trainer_fp8_options` in `policy_config.cpp`) and says so in its start-up lines. With native
   products it also measures the FP8 tensor-core peak and counts those products against it in MFU
-  (`trainer_flop_window`, `TensorCorePeaks`), and sizes the update chunks with the native trunk's codes
+  (`trainer_flop_window`, `TensorCorePeaks`; the FLOPs are the products the model requires, with the valid slots
+  the rollout counted, `PolicyFlops` in `policy/policy.hpp`), and sizes the update chunks with the native trunk's codes
   (`train_workspace_bytes_per_row(shape, fp8)`).
 - A shared network (`extensions.shared_network`, `src/policy/README.md`) has one forward pass, both losses and one
   backward pass per chunk (`ppo_accumulate_minibatch`). The loss is the reference's single sum

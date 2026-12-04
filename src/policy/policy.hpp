@@ -268,16 +268,25 @@ const char *encoder_norm_name(EncoderNorm norm);
 const char *head_precision_name(bool fp32_heads);
 const char *shared_network_name(bool shared_network);  // "true" / "false"
 
-// Matmul FLOPs of one observation row through actor and critic: forward, and forward + backward.
-// Counts true irreducible model FLOPs:
-//   - An encoder's first layer has no input gradient; its second layer feeds a max-pool over slots, so each output
-//     channel routes gradient to at most one winning slot per non-empty transition — both its input gradient and its
-//     weight gradient have 2 * D * D nonzero FLOPs per non-empty transition (not 2 * slot_count * D * D).
-//   - When slot_stats is supplied, encoder FLOPs use each encoder's observed mean valid-slot count and non-empty
-//     fraction instead of worst-case full slot_count, so MFU reflects true model FLOP utilization rather than dense
-//     padded upper bounds.
-//   - forward_fp8 / forward_and_backward_fp8 (and *_fp4 for NVFP4 trunks) count the products that run natively on
-//     FP8 / FP4 tensor cores (including the FP8 tensor-core encoder W2 weight-gradient kernel for widths 128 and 256).
+// Matmul FLOPs of one observation row through actor and critic: forward, and forward + backward. This is the MFU's
+// numerator (trainer_flop_window, ppo/trainer.hpp): the products the model's architecture requires, 2 FLOPs per
+// multiply-add, which is how MFU is defined (Chowdhery et al. 2022, arXiv 2204.02311, section 4.1: the theoretical
+// maximum "only accounts for the required operations to compute the forward+backward passes"). The user confirmed
+// this count on 2026-12-04 (README.md, section 11). The reference counts every slot, and both gradients behind the
+// max over the slots as dense products (opengigaflow/ocean/torch.py, matmul_flops_per_transition): 57.66 M FLOPs per
+// trained transition of the full runs' network where this count has 35.97 M. The rule:
+//   - A dense layer counts its product forward, and backward a weight gradient and an input gradient of the same
+//     size (the paper's 6N). An encoder's first layer reads the observation: no input gradient.
+//   - An encoder's layers run once per valid slot: with slot_stats each encoder's observed mean number of valid
+//     slots, without it every slot.
+//   - An encoder's second layer feeds the max over the slots, which passes each output channel's gradient to the one
+//     slot that won it: at most D of a row's slot_count * D gradient values are not zero, whatever the data. So its
+//     input gradient and its weight gradient are 2 * D * D FLOPs each per row that has a valid slot (slot_stats:
+//     the observed share of such rows), not 2 * slot_count * D * D. A kernel that multiplies the zeros too (the
+//     input gradient's dense product over every slot) gets no FLOPs for them.
+//   - forward_fp8 / forward_and_backward_fp8 (and *_fp4 for NVFP4 trunks) are the parts that run as FP8 / FP4
+//     tensor-core products and count against that format's peak; everything else counts against the bf16 peak.
+//     policy_matmul_flops_per_transition (policy.cpp) names each product's kernel.
 struct PolicyFlops {
     double forward = 0.0;
     double forward_and_backward = 0.0;

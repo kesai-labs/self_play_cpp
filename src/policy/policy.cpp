@@ -472,7 +472,11 @@ PolicyFlops policy_matmul_flops_per_transition(const PolicyShape &shape, const F
                 use_stats && e < SPC_PREPARE_MAX_ENCODERS
                     ? slot_stats->nonempty_row_sum[e] / (double) slot_stats->row_count
                     : 1.0;
-            const bool native_w2_grad = native_trunk && !fp8.block_scaling &&
+            // The second layer's weight gradient is an FP8 tensor-core product only where that kernel runs (launch_w2 in
+            // gpu/kernels/slot_encoder.cu: stored codes, widths 128 and 256, at most 24 slots). An encoder whose one
+            // slot is always valid takes a bf16 cuBLAS product instead (encoders_backward), and wider slot counts a
+            // sparse sum on the CUDA cores: those count against the bf16 peak.
+            const bool native_w2_grad = native_trunk && !fp8.block_scaling && !dense_second_layer_gradient(encoder) &&
                                         (encoder.width == 128 || encoder.width == 256) &&
                                         encoder.obs.slot_count <= 24;
             add_layer(active_slots, encoder.obs.feature_count, encoder.width, true, false);

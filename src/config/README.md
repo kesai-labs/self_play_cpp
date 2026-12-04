@@ -10,12 +10,13 @@ Adding a parameter = adding one member with its default (and an annotation if it
 reference go into the section they have there, in the YAML's order (`opengigaflow/config/opengigaflow.yaml`), with
 the reference's default, except the design: since 2026-12-01 the defaults are this trainer's best configuration
 (root `README.md` section 4.3), and `config_set_reference_design` sets the seven settings that differ back to the
-reference's values. The golden files of `tests/golden/config/` pin every default. Parameters that exist only here go
-into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
-what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
-`extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
-`extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, and Muon's
-`extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
+reference's values; and the sample budget: `train.total_timesteps` is 300 B since 2026-12-04 (run `k_0117_3000`'s),
+the reference's 1 T, which `config_set_reference_design` leaves alone. The golden files of `tests/golden/config/`
+pin every default. Parameters that exist only here go into one of this trainer's own two sections: `RuntimeConfig`
+(`runtime`) when they change speed or memory and never what is trained, `ExtensionConfig` (`extensions`) when they
+change the model (`extensions.encoder_norm` and `extensions.shared_network`) or what the training computes
+(`extensions.fp8_emulation`, `extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`,
+and Muon's `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
 `train.adam_weight_decay`), valid with every design; root `README.md` section 4.2).
 
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that

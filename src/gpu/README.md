@@ -78,10 +78,20 @@ a full run trains. Stage times in ms; they include about 1 ms of profiling waits
 | **Update (without the profiling waits)** | **85.66** | **51.96** | **51.09** | 21.5 |
 | Inference of 16,384 rows | 1.151 | 0.774 | 0.724 | |
 
-- **"The multiplies alone"** is the time the products of a part would take at the tensor cores' measured peak rate
-  (bf16 466.8, FP8 933.5 TFLOP/s; FLOPs as `policy_matmul_flops_per_transition` counts them). The encoders'
-  second-layer weight gradient is left out: it is a sparse float32 sum on the CUDA cores (one 256-vector of the
-  winning slot per row and feature), and its counted FLOPs are the dense product's.
+- **"The multiplies alone"** is the time the products that a part's kernels execute would take at the tensor
+  cores' measured peak rate (bf16 466.8, FP8 933.5 TFLOP/s), with every slot valid. It is not the MFU's count
+  (`policy_matmul_flops_per_transition`; root `README.md` section 5), which has the products the model requires
+  and no others:
+  - The backward kernels multiply the routed gradient of every slot, although behind the max over the slots only
+    the winning slot's values are not zero (4.7 of the 5.3 ms), and compute the first layer again (0.3 ms). The
+    MFU counts 0.5 ms for that row: the products with the winning slots' values (0.17 ms) and the first layer's
+    weight gradient.
+  - The second-layer weight gradient of these encoders was a sparse float32 sum on the CUDA cores when the table
+    was measured (one 256-vector of the winning slot per row and feature): no tensor-core product, so 0 here.
+    The MFU counts the product the model requires, once per row: 0.3 ms. Since commit 249b514 an FP8 tensor-core
+    kernel computes it for some encoders (`launch_w2`; since commit b5a2a35 those with at most 24 slots, partner
+    and traffic control), and the count weighs theirs against the FP8 peak.
+  - By the MFU's count the update's multiplies are 17.0 ms, not 21.5 ms.
 - **What is not the multiply stays when the format gets narrower.** One forward pass of the trunk (three products)
   takes 7.56 / 4.82 / 3.85 ms in bf16 / FP8 / NVFP4 (bf16 plus a mask pass of 1.83 ms); the multiply at the peak rate
   is 5.52 / 2.76 / 1.38 ms of that and everything else 2.04 / 2.06 / 2.47 ms (reading the operand, bias, ReLU, mask,
@@ -99,8 +109,15 @@ a full run trains. Stage times in ms; they include about 1 ms of profiling waits
 
 ## Measured (2026-11-21)
 `build/<preset>/src/app/spc_bench <minibatch rows> <chunk rows> <inference rows> <repeats>` prints the stage table
-and times inference with both heads. Its synthetic observation rows have half-empty slot blocks; real rows are
-almost full (lanes 34.8 of 35), and a minibatch step of a real run takes about 4 % longer than the benchmark says.
+and times inference with both heads. Its synthetic observation rows had half-empty slot blocks then; real rows are
+almost full (lanes 34.8 of 35), and a minibatch step of a real run took about 4 % longer than the benchmark said.
+Since commit c8c1548 the benchmark's rows have the valid slots of real rows, and its eighth argument `half` gives
+the rows of this section (`src/app/README.md`).
+
+The MFU values of this section are in the reference's FLOP count (every slot, and both gradients of an encoder's
+second layer once per slot; root `README.md` section 5), which the trainer and the benchmark printed until commit
+249b514. On those half-empty rows today's count reads 0.50 times the update's MFU and 0.69 times the inference's.
+The times stand.
 
 | GPU | Update | Inference (rollout head on the tensor cores / float32 head) |
 |---|---|---|

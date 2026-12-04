@@ -2367,6 +2367,9 @@ static cudaError_t launch_w2(cudaStream_t stream, const SpcSlotEncoderWeights &w
     const int stored = weights.normed_codes;
     int grid = row_blocks * (D / w2grad::FEATURES_PER_BLOCK);
     if constexpr (D == 128 || D == 256) {
+        // The MFU's FLOP count weighs this kernel's product against the FP8 peak and the sparse sum's below against
+        // the bf16 peak (native_w2_grad in policy_matmul_flops_per_transition, policy/policy.cpp): a change of the
+        // widths, of TC_MAX_SLOTS or of the stored format here is a change there.
         const bool tc_ok = weights.kernel != SPC_ENCODER_KERNELS_FIRST && stored == 1 &&
                            (format == SPC_FP8_E5M2 || format == SPC_FP8_E4M3) && input.slot_count <= w2grad::TC_MAX_SLOTS &&
                            ((uintptr_t) normed & 15u) == 0 && ((uintptr_t) argmax & 15u) == 0 &&

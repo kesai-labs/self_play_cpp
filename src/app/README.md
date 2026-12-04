@@ -5,8 +5,9 @@
   repository, whose `maps/` holds the default training set, `maps/README.md`), `SPC_NUMA_BIND=0` (no NUMA binding), `SPC_COMM_GPU_REDUCE`, `SPC_MPI_INIT_TIMEOUT_SECONDS` (see
   `src/comm/README.md`). SIGINT or SIGTERM ends the run after the current epoch with a checkpoint.
 - `spc_bench` (`bench_update.cpp`): stage-by-stage GPU timing of the update and of the inference pass on synthetic
-  data. `spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8] [optimizer]`; the
-  defaults of the last three are the trainer's (since 2026-12-01; before they were `reference disabled adamw`).
+  data. `spc_bench [minibatch_rows] [chunk_rows] [inference_rows] [repeats] [design] [fp8] [optimizer] [occupancy]`;
+  the defaults of design, fp8 and optimizer are the trainer's (since 2026-12-01; before they were
+  `reference disabled adamw`).
   design = `reference`, `relu`, `rms`, `second` (the second network design: ReLU trunk and RMSNorm encoders),
   `second_bf16_heads` (the second design with `policy.fp32_heads=false`) or `second_bf16_heads_shared` (that with
   `extensions.shared_network=true`: one backbone for actor and critic; the default). fp8 = `disabled` (the default
@@ -16,8 +17,13 @@
   with `fp8_scaling=tensor` (the emulation's numbers) or the NVFP4 trunk (`fp8_scaling=nvfp4`, shared design
   only); the options come from `trainer_fp8_options`, so the benchmark times what a training with these settings
   runs. optimizer = `muon` (the default: the trainer's Muon and AdamW, the stage "optimizer step: muon") or
-  `adamw` (AdamW for every parameter, the reference's update, which the trainer no longer runs). MFU counts native
-  products against the FP8 peak. The stage
+  `adamw` (AdamW for every parameter, the reference's update, which the trainer no longer runs). occupancy =
+  `real` (the default since commit c8c1548: the synthetic rows have about the valid slots of real rows, lanes
+  34.8 of 35, boundaries 30.0 of 30, partners 17.1 of 20, traffic controls 3.5 of 4) or `half` (every count
+  uniform from none to all, the benchmark's rows before that commit; older numbers in the READMEs are on those).
+  MFU counts as the trainer does: the products the model requires, with the valid slots of the benchmark's own
+  rows (the line "true model FLOPs" prints them; `PolicyFlops` in `policy/policy.hpp`, root `README.md` section
+  5), native products against the FP8 peak. The stage
   table runs the stages one by one; the `inference of ... rows` line below it is the real, overlapped inference
   pass. `spc_bench peak [seconds]` repeats the bf16 and FP8 peak measurements; `spc_bench fp8 [rows] [repeats]`
   (`bench_fp8.cpp`) times the trunk's weight gradients as bf16, native FP8 and cuBLASLt FP8 (the gate of the native

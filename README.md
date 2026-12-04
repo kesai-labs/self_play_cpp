@@ -4,7 +4,8 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer: multi-agent self-play PPO 
 package `opengigaflow/` of PufferDrive (commit `c36636c5`). No Python runs at training time. It trains the reference's
 model with the same hyperparameters and learning behaviour, equal within seed noise (section 4.4). Since 2026-12-01
 its defaults are its best configuration instead (section 4.3): a faster design with FP8 products and the Muon
-optimizer, which ends 10 % higher in return; seven settings give the reference's design back.
+optimizer, which ends 10 % higher in return; seven settings give the reference's design back. Since 2026-12-04 the
+defaults train 300 B samples instead of the reference's 1 T, which reach AdamW's 1 T return in a third of the time.
 
 On 8 RTX PRO 6000 Blackwell GPUs the reference trainer runs at 10.5 M agent steps per second (SPS) over a whole run.
 This trainer runs the same model at 14.4 M SPS and its fastest configuration at 41.3 M SPS (section 1).
@@ -36,38 +37,41 @@ Sections 1 to 5 are the overview. Sections 6 to 10 are reference material: read 
 
 All runs: 8 RTX PRO 6000, one rank (process) per GPU with 60 CPUs, the recipe of the reference's run `k_scaled_0085`,
 whose sizes are this trainer's defaults: 128 workers of 1,024 agents and 128 steps per rank and epoch (16,777,216
-transitions per rank, 134,217,728 per epoch), threshold advantage filter, 1e12 agent steps = 7,451 epochs. On wandb:
+transitions per rank, 134,217,728 per epoch), threshold advantage filter, 1e12 agent steps = 7,451 epochs where the
+row names no other budget (the default is 300 B, 2,236 epochs, since 2026-12-04: section 4.3). On wandb:
 `bern_jaeger-ke-sai/self_play_cpp`, group `k_scaled_0085`. On the cluster only three of these run directories are
 left, with their models and evaluations (section 9.4).
 
 Definitions, which reports keep (user, 2026-11-23): **SPS (whole run)** is the transitions per epoch divided by the
 mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean reads about 0.1 M higher). **MFU
-(whole run)** is weighted by time the same way. **Final return** is the mean `environment/episode_return` of the last
-100 epochs. Each row's configuration contains the rows above it, down to "new defaults"; the rows below that one are
+(whole run)** is weighted by time the same way and counts the FLOPs as section 5 defines them; the brackets hold
+what the run logged, which is what wandb shows (the bullets below the table). **Final return** is the mean
+`environment/episode_return` of the last 100 epochs. Each row's configuration contains the rows above it, down to "new defaults"; the rows below that one are
 variants of it.
 
-| Row | Run directory | Configuration | Seed | Duration | SPS (whole run) | MFU (whole run) | Final return |
+| Row | Run directory | Configuration | Seed | Duration | SPS (whole run) | MFU (whole run); in brackets as logged | Final return |
 |---|---|---|---|---|---|---|---|
-| 0085, Python trainer | `k_scaled_0085_<seed>` (reference checkout) | the reference | 1000 / 2000 / 3000 | about 25.5 h | 10.53 / 10.48 / 10.50 M | 31.7 / 31.6 / 31.7 % | 5.867 / 5.905 / 5.931 |
-| run 1 | `cpp_k_scaled_0085_1000` | reference design, the first binary (2026-11-20) | 1000 | 24 h 17 min | 11.45 M | 34.4 % | 5.885 |
-| C++ (run 3) | `cpp_k_scaled_0085_2000_v2` | reference design, tree of 2026-11-21 | 2000 | 19 h 20 min | 14.40 M | 43.9 % | 5.906 |
-| ReLU + RMS norm | `cpp_design2_0085_1000` | `policy.backbone_activation=relu extensions.encoder_norm=rms_norm` | 1000 | 17 h 30 min | 15.92 M | 48.3 % | 5.643 |
-| + bf16 heads | `cpp_design2_bf16heads_0085_1000` | `policy.fp32_heads=false` | 1000 | 16 h 34 min | 16.84 M | 51.4 % | 5.673 |
-| + shared backbone (run 6) | `cpp_design2_bf16heads_shared_0085_1000` | `extensions.shared_network=true` | 1000 | 12 h 07 min | 23.03 M | 38.6 % | 5.649 |
-| + FP8 emulation | `cpp_design2_bf16heads_shared_fp8all_0085_1000` | `extensions.fp8_emulation=all` | 1000 | 13 h 27 min | 20.72 M | 36.3 % | 5.740 |
-| + native FP8 (job 7498) | `cpp_design2_bf16heads_shared_fp8native_0085_1000` | `extensions.fp8_kernels=native`, tree of 2026-11-24 01:13 | 1000 | 10 h 31 min | 26.51 M | 28.1 % | 5.636 |
-| native FP8, tuned (job 7630) | `cpp_design2_bf16heads_shared_fp8native_0085_2000` | same options; FP8 kernel tuning, first exact simulator fast paths, dedicated maps (commit 5fb450d) | 2000 | 8 h 38 min | 32.32 M | 34.5 % | 5.633 |
-| new defaults (job 10770) | `cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000` | same options; executors, sticky FP8 scales, simulator passes 2 and 3, joint heads (commit 57ec9e7) | 3000 | 6 h 47 min | 41.25 M | 43.6 % | 5.686 |
-| 1,048,576-row minibatches, learning rate 0.001 (job 11043) | `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000` | new defaults with `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001` (commit 277ff0e) | 3000 | 6 h 44 min | 41.49 M | 44.1 % | 5.110 |
-| CaRL hyperparameters (job 11061) | `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000` | new defaults with the eleven settings named in section 1.3 (commit 277ff0e) | 3000 | 6 h 31 min | 42.91 M | 43.4 % | 2.605 |
-| 2 T samples (jobs 11078 and 11320) | `cpp_design2_bf16heads_shared_fp8native_sticky_2t_0085_3000` | new defaults with `train.total_timesteps=2000000000000` (commit 277ff0e) | 3000 | 13 h 18 min (two jobs, resumed at epoch 7,150) | 42.20 M | 42.8 % | 6.012 |
-| Muon, step 0.4 (job 11470, section 1.6) | `k_0094_3000` | new defaults with `extensions.optimizer=muon extensions.muon_update_rms=0.4`, fixed action sampler (the code of commit 2edddd5) | 3000 | 6 h 53 min | 40.60 M | 42.3 % | 6.212 |
-| Muon, step 0.4, seed 1000 | `k_0094_1000` | the same | 1000 | 6 h 50 min | 40.90 M | 42.2 % | 6.212 |
-| Muon, step 0.4, seed 2000 | `k_0094_2000` | the same | 2000 | 6 h 49 min | 41.03 M | 42.5 % | 6.228 |
-| Muon, momentum 0.98 (the defaults since 2026-12-01) | `k_0109_3000` | `k_0094_3000` with `extensions.muon_momentum=0.98` | 3000 | 6 h 45 min | 41.41 M | 42.6 % | 6.267 |
-| Muon, momentum 0.98, seed 1000 | `k_0109_1000` | the same | 1000 | 6 h 48 min | 41.13 M | 42.4 % | 6.259 |
-| Muon, momentum 0.98, 500 B samples | `k_0114_3000` | `k_0109_3000` with `train.total_timesteps=500000000000` (3,726 epochs) | 3000 | 3 h 32 min | 39.90 M | 42.7 % | 6.004 |
-| the same with the tuned kernels (job 12540) | `k_0120_3000` | `k_0114_3000`'s command with the code of commit c8c1548; on `rtx-03`, the rows above from `k_0094_3000` on ran on `rtx-07` (see below) | 3000 | 3 h 33 min | 39.38 M | 27.8 % by the count of valid slots (see below) | 5.990 |
+| 0085, Python trainer | `k_scaled_0085_<seed>` (reference checkout) | the reference | 1000 / 2000 / 3000 | about 25.5 h | 10.53 / 10.48 / 10.50 M | 23.3 / 23.2 / 23.2 % (31.7 / 31.6 / 31.7 %) | 5.867 / 5.905 / 5.931 |
+| run 1 | `cpp_k_scaled_0085_1000` | reference design, the first binary (2026-11-20) | 1000 | 24 h 17 min | 11.45 M | 25.2 % (34.4 %) | 5.885 |
+| C++ (run 3) | `cpp_k_scaled_0085_2000_v2` | reference design, tree of 2026-11-21 | 2000 | 19 h 20 min | 14.40 M | 32.1 % (43.9 %) | 5.906 |
+| ReLU + RMS norm | `cpp_design2_0085_1000` | `policy.backbone_activation=relu extensions.encoder_norm=rms_norm` | 1000 | 17 h 30 min | 15.92 M | 35.3 % (48.3 %) | 5.643 |
+| + bf16 heads | `cpp_design2_bf16heads_0085_1000` | `policy.fp32_heads=false` | 1000 | 16 h 34 min | 16.84 M | 37.6 % (51.4 %) | 5.673 |
+| + shared backbone (run 6) | `cpp_design2_bf16heads_shared_0085_1000` | `extensions.shared_network=true` | 1000 | 12 h 07 min | 23.03 M | 28.2 % (38.6 %) | 5.649 |
+| + FP8 emulation | `cpp_design2_bf16heads_shared_fp8all_0085_1000` | `extensions.fp8_emulation=all` | 1000 | 13 h 27 min | 20.72 M | 26.3 % (36.3 %) | 5.740 |
+| + native FP8 (job 7498) | `cpp_design2_bf16heads_shared_fp8native_0085_1000` | `extensions.fp8_kernels=native`, tree of 2026-11-24 01:13 | 1000 | 10 h 31 min | 26.51 M | 18.6 % (28.1 %) | 5.636 |
+| native FP8, tuned (job 7630) | `cpp_design2_bf16heads_shared_fp8native_0085_2000` | same options; FP8 kernel tuning, first exact simulator fast paths, dedicated maps (commit 5fb450d) | 2000 | 8 h 38 min | 32.32 M | 22.8 % (34.5 %) | 5.633 |
+| new defaults (job 10770) | `cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000` | same options; executors, sticky FP8 scales, simulator passes 2 and 3, joint heads (commit 57ec9e7) | 3000 | 6 h 47 min | 41.25 M | 28.9 % (43.6 %) | 5.686 |
+| 1,048,576-row minibatches, learning rate 0.001 (job 11043) | `cpp_design2_bf16heads_shared_fp8native_sticky_mb1m_lr1em3_0085_3000` | new defaults with `train.minibatch_size=1048576 train.max_minibatch_size=1048576 train.learning_rate=0.001` (commit 277ff0e) | 3000 | 6 h 44 min | 41.49 M | 29.2 % (44.1 %) | 5.110 |
+| CaRL hyperparameters (job 11061) | `cpp_design2_bf16heads_shared_fp8native_sticky_carl_0085_3000` | new defaults with the eleven settings named in section 1.3 (commit 277ff0e) | 3000 | 6 h 31 min | 42.91 M | 29.0 % (43.4 %) | 2.605 |
+| 2 T samples (jobs 11078 and 11320) | `cpp_design2_bf16heads_shared_fp8native_sticky_2t_0085_3000` | new defaults with `train.total_timesteps=2000000000000` (commit 277ff0e) | 3000 | 13 h 18 min (two jobs, resumed at epoch 7,150) | 42.20 M | 28.6 % (42.8 %) | 6.012 |
+| Muon, step 0.4 (job 11470, section 1.6) | `k_0094_3000` | new defaults with `extensions.optimizer=muon extensions.muon_update_rms=0.4`, fixed action sampler (the code of commit 2edddd5) | 3000 | 6 h 53 min | 40.60 M | 28.2 % (42.3 %) | 6.212 |
+| Muon, step 0.4, seed 1000 | `k_0094_1000` | the same | 1000 | 6 h 50 min | 40.90 M | 28.1 % (42.2 %) | 6.212 |
+| Muon, step 0.4, seed 2000 | `k_0094_2000` | the same | 2000 | 6 h 49 min | 41.03 M | 28.3 % (42.5 %) | 6.228 |
+| Muon, momentum 0.98 (the defaults from 2026-12-01, with 1 T samples) | `k_0109_3000` | `k_0094_3000` with `extensions.muon_momentum=0.98` | 3000 | 6 h 45 min | 41.41 M | 28.4 % (42.6 %) | 6.267 |
+| Muon, momentum 0.98, seed 1000 | `k_0109_1000` | the same | 1000 | 6 h 48 min | 41.13 M | 28.2 % (42.4 %) | 6.259 |
+| Muon, momentum 0.98, 500 B samples | `k_0114_3000` | `k_0109_3000` with `train.total_timesteps=500000000000` (3,726 epochs) | 3000 | 3 h 32 min | 39.90 M | 28.3 % (42.7 %) | 6.004 |
+| the same with the tuned kernels (job 12540) | `k_0120_3000` | `k_0114_3000`'s command with the code of commit c8c1548; on `rtx-03`, the rows above from `k_0094_3000` on ran on `rtx-07` (see below) | 3000 | 3 h 33 min | 39.38 M | 27.9 % (27.8 %) | 5.990 |
+| the same with the kernels and the simulator of commit 2de5c1b (job 12745) | `k_0121_1000` | `k_0120_3000`'s command with `train.seed=1000` and the code of commit 2de5c1b; on `rtx-00` | 1000 | 3 h 22 min | 41.56 M | 29.5 % (29.4 %) | 5.999 |
 
 - MFU compares runs only where the counted FLOPs and the number formats are the same. A shared backbone halves the
   FLOPs per transition while the rollout stays bound by the simulator, and FP8 products are counted against the FP8
@@ -76,13 +80,50 @@ variants of it.
   steps per epoch. The like-for-like numbers are the rollout time and the time per optimizer step (section 6.11).
 - The rows of jobs 7630 and 10770 were computed on 2026-11-25 from the runs' `metrics.jsonl` with the definitions
   above; the same computation reproduces the rows of run 6 and job 7498.
-- From commit 249b514 (2026-12-01) on, the trainer and `spc_bench` count the FLOPs of the valid slots only (each
-  encoder's observed mean) and, in the encoders' second-layer backward, of one winning slot per output channel,
-  where the rows above count every slot (the reference's rule): the same work gives a lower MFU, so compare runs of
-  that code with the rows above by SPS.
+- **The MFU column is in one count:** the one the user confirmed on 2026-12-04 (sections 5 and 11), which the
+  trainer and `spc_bench` use since commit 249b514 (2026-12-01). It counts the FLOPs the model requires: each
+  encoder's valid slots only (its mean over the rollout) and, behind the max over the slots, one winning slot per
+  output channel in both gradients of an encoder's second layer. The reference's trainer and every run down to
+  `k_0114_3000` logged the reference's count (every slot, and those two gradients as dense products over every
+  slot): their brackets. The two rows of the tuned kernels logged this count with one product against the wrong peak
+  (ego's and context's second-layer weight gradient, a bf16 product, against the FP8 peak; fixed on 2026-12-04):
+  their brackets are 0.03 points low.
+- **How the older rows were converted** (2026-12-04; `experiments/scratch/mfu_count/mfu_table.py` on the dev PC). A
+  run's MFU is the rollout's part (agent steps times the forward FLOPs) plus the update's part (trained transitions
+  times the forward plus backward FLOPs). Each part is scaled by the ratio of a transition's FLOPs in the two counts,
+  with `k_0120_3000`'s valid slots (lanes 34.8 of 35, partners 17.8 of 20, traffic controls 3.6 of 4, if the missing
+  slots spread as in section 4.1) and an FP8 product at half weight:
+
+  | Design | Forward, FLOPs per transition | Forward plus backward | Rollout's part | Update's part |
+  |---|---|---|---|---|
+  | two backbones, bf16 (down to "+ bf16 heads") | 36.99 against 37.66 M | 68.07 against 112.15 M | x 0.982 | x 0.607 |
+  | one backbone, bf16 ("+ shared backbone", "+ FP8 emulation") | 19.02 against 19.36 M | 35.62 against 57.66 M | x 0.983 | x 0.618 |
+  | one backbone, native FP8 (job 7498 to `k_0114_3000`), at the bf16 peak's weight | 10.24 against 10.41 M | 20.03 against 36.49 M | x 0.983 | x 0.549 |
+
+  So for the same speed `MFU_rollout` reads 1.7 to 1.8 % lower than in the reference's count and `MFU_train` 38 to
+  45 % lower. `k_0114_3000`'s 42.7 % (rollout 28.9, train 51.4) is 28.3 % (28.5 and 28.2); `k_0120_3000`'s 27.9 %
+  (27.5 and 28.2) would be 42.4 % in the reference's count (27.9 and 51.9) and `k_0121_1000`'s 29.5 % (28.3 and
+  30.3) 44.7 % (28.8 and 55.4). The runs whose `metrics.jsonl` is on the dev PC (jobs 7498, 7630 and 10770, the 2 T
+  run and every `k_` run) were converted epoch by epoch from `MFU_rollout` and `MFU_train`, the reference's from its
+  TensorBoard files. The others (run 1 to "+ FP8 emulation", jobs 11043 and 11061) were converted from the table's
+  SPS and MFU: the rollout's part of an MFU is the forward FLOPs times SPS over the 8 GPUs' bf16 peak. Where both
+  ways are possible they agree to 0.01 points; the table's rounding adds 0.03 points either way.
 - SPS between runs on different nodes carries the nodes' difference: `k_0120_3000` on `rtx-03` is 1.3 % behind
   `k_0114_3000` on `rtx-07`, all of it in the rollout, while on one node its code is level to 0.6 % ahead (section
-  6.11, "Full runs on different nodes").
+  6.11, "Full runs on different nodes"). `k_0121_1000` on `rtx-00` (commit 2de5c1b, another seed) is 4.2 % ahead of
+  `k_0114_3000` and 5.5 % ahead of `k_0120_3000`. Its update, which compares between nodes, takes 1.95 s at a kept
+  fraction of 0.35 against 2.10 and 2.08 s (-7.2 and -6.4 %; `like_for_like.py`, section 6.11). Its rollout takes
+  1.30 s, as `k_0114_3000`'s (1.29 s), although its simulator's ceiling is 1.16 s against 1.21 s (`ceiling.py`): it
+  runs at 89 % of the ceiling where that run ran at 94 %, the GPU slots busy for 1.28 of the 1.30 s. The faster
+  simulator shows in the wait and not in the length: a collector waits 0.72 s for its workers against 0.88 s, a
+  GPU slot is taken for 98.8 % of the rollout against 96.9 %, and the fastest rank's rollout takes 1.269 against
+  1.267 s (why the GPU side takes that long is open, section 12). The 4.2 % against `k_0114_3000` are the
+  code's, not the node's: `rtx-00`'s simulator is `rtx-07`'s (its ranks' peaks, 14.24 to 14.68 M agent steps/s
+  with a mean of 14.52 M, are `rtx-07`'s 13.84 M times the code's -0.86 and +6.1 %, 14.56 M; sections 6.11 and
+  6.2), and at an equal kept fraction of 0.345 the two runs make 41.63 and 39.83 M SPS (+4.5 %). Epochs 2,490 to
+  2,945 of `k_0121_1000` had a rollout of 1.33 instead of 1.29 s (the GPU side 1.31 instead of 1.28 s), from one
+  epoch to the next at both ends and with no other job on the node (`sacct -a -N rtx-00`): 24 s of the run's
+  12,032 s, 0.2 %, cause not known.
 
 Per epoch, means over the whole run (`profile/rollout_seconds` is the mean over the ranks; `profile/update_seconds`
 contains each rank's wait for the slowest rank's rollout):
@@ -108,13 +149,15 @@ contains each rank's wait for the slowest rank's rollout):
 | Muon, momentum 0.98, seed 1000 (`k_0109_1000`) | 1.30 s (slowest rank 1.32 s) | 1.96 s | 3.26 s | 0.324 |
 | Muon, momentum 0.98, 500 B samples (`k_0114_3000`) | 1.29 s (slowest rank 1.32 s) | 2.07 s | 3.36 s | 0.343 |
 | the same with the tuned kernels (`k_0120_3000`, on `rtx-03`) | 1.34 s (slowest rank 1.38 s) | 2.06 s | 3.40 s | 0.346 |
+| the same with commit 2de5c1b (`k_0121_1000`, on `rtx-00`) | 1.30 s (slowest rank 1.33 s) | 1.93 s | 3.23 s | 0.345 |
 
-Last 100 epochs, where the filter keeps least and SPS is highest: 0085 11.4 to 11.5 M SPS (MFU 31.0 %, rollout 23 %,
-update 39 %); run 3 16.06 M (43.9 %, 50.2 %, 41.0 %); ReLU + RMS norm 17.10 M (47.9 %); + bf16 heads 18.31 M (51.2 %);
-+ shared 24.73 M (37.0 %); 7498 28.00 M; 7630 34.44 M; 10770 44.67 M (42.7 %); Muon 45.99, 46.11 and 46.00 M (41.3,
-41.4 and 41.3 %; seeds 3000, 1000 and 2000), with momentum 0.98 46.59 and 46.30 M (41.8 and 41.5 %; seeds 3000 and
-1000), with 500 B samples 45.21 M (41.8 %; its filter keeps more, 0.343 of the transitions over the run against
-0.323), the same with the tuned kernels 45.56 M (27.9 % by the count of valid slots).
+Last 100 epochs, where the filter keeps least and SPS is highest (MFU in the column's count, converted the same
+way): 0085 11.4 to 11.5 M SPS (MFU 23.1 to 23.2 %, rollout 22 to 23 %, update 24 %); run 3 16.06 M (32.7 %, 49.3 %,
+24.9 %); ReLU + RMS norm 17.10 M (35.5 %); + bf16 heads 18.31 M (38.0 %); + shared 24.73 M (27.5 %); 7498 28.00 M
+(18.1 %); 7630 34.44 M (22.4 %); 10770 44.67 M (28.8 %); Muon 45.99, 46.11 and 46.00 M (28.2, 28.3 and 28.2 %; seeds
+3000, 1000 and 2000), with momentum 0.98 46.59 and 46.30 M (28.6 and 28.4 %; seeds 3000 and 1000), with 500 B samples
+45.21 M (28.4 %; its filter keeps more, 0.343 of the transitions over the run against 0.323), the same with the tuned
+kernels 45.56 M (28.0 %), with commit 2de5c1b 45.80 M (29.1 %).
 
 ### 1.2 Evaluations
 
@@ -143,10 +186,10 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | CaRL reward with Muon, overspeed and wrong-way strengths 0.9 (`k_0105_3000`) | 0.9049 | 0.8587 | 59.96 +- 2.23 | | 682 (26,072) | 0.9054 | 0.7498 |
 | the same with GigaFlow's infraction penalties (`k_0111_3000`) | 0.8891 | 0.8497 | 63.17 +- 2.34 | | 78 (227,443) | 0.8760 | 0.7218 |
 | the same with wrong way and overspeed priced over a fixed 30 m (`k_0113_3000`, stopped by the study's deadline at 877 B samples) | 0.9021 | 0.8507 | 66.63 +- 1.51 | | 73 (236,763) | 0.9045 | 0.7218 |
-| Muon, momentum 0.98: the defaults since 2026-12-01 (`k_0109_3000`) | 0.9174 | 0.8853 | 70.19 +- 3.26 | | 69 (257,296) | 0.8190 | 0.7453 |
+| Muon, momentum 0.98: the defaults from 2026-12-01, with 1 T samples (`k_0109_3000`) | 0.9174 | 0.8853 | 70.19 +- 3.26 | | 69 (257,296) | 0.8190 | 0.7453 |
 | the same with 500 B samples (`k_0114_3000`) | 0.9171 | 0.8922 | 64.43 +- 3.11 | | 121 (148,706) | 0.8159 | 0.7307 |
 | the 500 B run again with the tuned kernels of commit c8c1548 (`k_0120_3000`) | 0.9123 | 0.8787 | 67.76 +- 0.80 | | 84 (211,538) | 0.8269 | 0.7140 |
-| the tuned kernels with 300 B samples (`k_0117_3000`); longest6, self-play and AlpaSim are queued (section 12) | 0.9066 | 0.8780 | | | | | |
+| the tuned kernels with 300 B samples: the defaults since 2026-12-04 (`k_0117_3000`) | 0.9066 | 0.8780 | 61.57 +- 2.04 | | 96 (182,778) | 0.8237 | 0.7338 |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -162,7 +205,8 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   `k_0114_3000` with 500 B samples 0.7307 (4.59 km, 10.3 %, 0.74; job 12265), and that run again with the tuned
   kernels, `k_0120_3000`, 0.7140 (7.75 km, 15.0 %, 0.72; job 12545, the programs of commit c8c1548). Those two
   trainings of one recipe differ by 0.017, the one measurement of what AlpaSim resolves between runs (section 8.3);
-  a count of N scenes carries an error of about the square root of N.
+  a count of N scenes carries an error of about the square root of N. The tuned kernels with 300 B samples,
+  `k_0117_3000`: 0.7338 (5.36 km, 11.0 %, 0.74; job 12713, the same programs).
 - How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
   the square root of N, three seeds of one recipe gave 57, 120 and 136, and one longest6 evaluation resolves about 5
   DS. The two 500 B rows are one recipe and seed trained twice (kernels that differ in the last bits): they differ
@@ -203,7 +247,7 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 - **Executors, sticky FP8 scales and the simulator passes** (job 10770 against 7630): 41.25 against 32.32 M SPS over
   the whole run (+27.6 %) at a final return of 5.686 against 5.633. Rollouts take 1.29 s against 1.91 s and run at
   95.4 % of the simulator's ceiling against 88.5 %; the slowest rank is 0.03 s behind the mean where it was 0.15 s;
-  `MFU_train` is 53.3 % against 47.2 %.
+  `MFU_train` is 29.3 % against 25.9 % (53.3 against 47.2 % as logged, section 1.1).
 - **Minibatches of 1,048,576 rows per GPU with twice the learning rate** (job 11043 against 10770, same seed): 10 %
   less training return (5.110 against 5.686; score 0.746 against 0.785) at the same speed (41.49 against 41.25 M
   SPS). The run was behind at every stage (return 1.99 against 3.35 over epochs 1,001 to 2,000, 3.24 against 5.10
@@ -272,15 +316,17 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   configuration is the default (section 4.3). **With 500 B samples** (`k_0114_3000`, the cosine schedule over the
   500 B; 3 h 32 min) it ends at **6.004**: 0.35 above AdamW's 1 T seeds, level with AdamW's 2 T run (6.012) and 0.26
   below its own 1 T run; over 100 epochs the 1 T Muon seeds pass 6.004 at 769 and 780 B, the AdamW 1 T seeds never.
-  The evaluations (four Muon runs, all seed 3000; section 1.6) show the higher return beyond their noise at most
-  in nuPlan's reactive score, where the three momentum-0.98 runs are above every AdamW seed (`k_0094_3000`,
-  momentum 0.95, was just below them); in the non-reactive score the 500 B run of the tuned kernels
-  (`k_0120_3000`) is inside the AdamW seeds' range. In longest6 v2 the Muon runs score 64.4 to 70.2 against the
-  AdamW seeds' 65.0 to 76.4 (job 10770 is their high end, 9 and 12 above the two 500 B runs); in self-play 148,706
-  to 564,025 km per infraction against 128,529 to 307,443; in AlpaSim the 1 T run is level with job 10770 (0.7453
-  against 0.7427), the two 500 B runs 0.012 and 0.029 below, 0.017 apart. So 500 B of Muon give about what 1 T of
-  AdamW gives, in half the time; Muon's 1 T run is ahead of both 500 B runs in longest6, self-play and AlpaSim, by
-  about what the two 500 B runs differ by, and level in nuPlan. The AdamW seeds drew their actions with the old
+  The evaluations (five Muon runs, all seed 3000; section 1.6) show the higher return beyond their noise at most
+  in nuPlan's reactive score, where the three momentum-0.98 runs with 500 B and 1 T are above every AdamW seed
+  (`k_0094_3000`, momentum 0.95, was just below them); in the non-reactive score the 500 B run of the tuned
+  kernels (`k_0120_3000`) is inside the AdamW seeds' range. In longest6 v2 these runs score 64.4 to 70.2 against
+  the AdamW seeds' 65.0 to 76.4 (job 10770 is their high end, 9 and 12 above the two 500 B runs); in self-play
+  148,706 to 564,025 km per infraction against 128,529 to 307,443; in AlpaSim the 1 T run is level with job 10770
+  (0.7453 against 0.7427), the two 500 B runs 0.012 and 0.029 below, 0.017 apart. So 500 B of Muon give about
+  what 1 T of AdamW gives, in half the time; Muon's 1 T run is ahead of both 500 B runs in longest6, self-play
+  and AlpaSim, by about what the two 500 B runs differ by, and level in nuPlan. The 300 B run (`k_0117_3000`,
+  AdamW's 1 T return) is level with job 10770 in nuPlan, self-play and AlpaSim and below every AdamW seed in
+  longest6 (61.6, 14.8 below job 10770). The AdamW seeds drew their actions with the old
   sampler, the Muon seeds with the fixed one (section 7): in Muon the fix moved seed 3000's return by +0.025, and in
   the AdamW runs the sampler's draws of 0 caused no KL outliers.
 - **A CaRL-style reward** (`k_0101_3000` against job 10770, same command and seed with `env.reward_mode=carl`,
@@ -607,7 +653,8 @@ on three seeds against AdamW's 5.652, the tuned setting (momentum 0.98) at 6.263
 500 B samples at 6.004, level with AdamW's 2 T run. With 300 B it ends at 5.680, AdamW's 1 T return, with 200 B at
 5.421 and with 100 B at 4.579; the return of the reference's run 0085 (5.87 to 5.93) needs about 410 to 455 B
 ("Fewer than 500 B samples" below). The evaluations show the gain beyond their noise at most in nuPlan's reactive
-score, where the three momentum-0.98 runs are above every AdamW seed.
+score, where the three momentum-0.98 runs with 500 B and 1 T are above every AdamW seed; the 300 B run is level
+with AdamW's 1 T in every evaluation but longest6, where it is below.
 Since 2026-12-01 the tuned setting with the rest of `k_0109_3000`'s configuration is the default, and Muon is the
 only optimizer (section 11). Where the runs, trees and scripts are: section 9.4.
 
@@ -685,7 +732,8 @@ only optimizer (section 11). Where the runs, trees and scripts are: section 9.4.
 - **Fewer than 500 B samples** (user, 2026-12-01: "to see how many samples we actually need with the new muon to
   reach the old opengigaflow return"; the reference's run 0085 ended at 5.867 to 5.931 with 1 T, AdamW in this
   design at 5.633 to 5.686). `k_0120_3000`'s command, code (commit c8c1548), seed and node (`rtx-03`) with
-  `train.total_timesteps` of 300, 200 and 100 B; the cosine schedule runs over each run's own length.
+  `train.total_timesteps` of 300, 200 and 100 B; the cosine schedule runs over each run's own length. The 300 B
+  run's configuration is the default since 2026-12-04 (section 4.3).
 
   | Samples | Run | Duration | SPS (whole run) | Kept fraction | Final return | Against run 0085's seeds |
   |---|---|---|---|---|---|---|
@@ -705,7 +753,9 @@ only optimizer (section 11). Where the runs, trees and scripts are: section 9.4.
     0.21 to 0.27 below them, 100 B (4.579) 1.05 to 1.11. In nuPlan the 300 B run is level with them too: 0.9066
     reactive and 0.8780 non-reactive against job 10770's 0.9063 and 0.8804, both inside the AdamW seeds' ranges
     (0.9035 to 0.9093 and 0.8739 to 0.8804), and 0.006 and 0.011 below the two 500 B runs in the reactive score.
-    Its longest6, self-play and AlpaSim evaluations are queued (section 12).
+    In self-play (96 infractions, 182,778 km per infraction against the AdamW seeds' 128,529 to 307,443) and
+    AlpaSim (0.7338 against job 10770's 0.7427) it is level with them as well, in longest6 v2 it is below all
+    three (61.57 DS against 64.97 to 76.41): the table under "Evaluations" below has the column and the details.
   - **A run's return at a mark does not tell what a run ending there reaches.** The shorter schedule is ahead at
     equal samples (100-epoch means before each mark; a row's last number is the run's final return):
 
@@ -729,25 +779,25 @@ only optimizer (section 11). Where the runs, trees and scripts are: section 9.4.
     `experiments/scratch/muon_samples/` (`<run>_metrics.jsonl`), their run directories in the cluster's project
     folder.
 - **Evaluations** (section 1.2; all seed 3000; `k_0094_3000`'s from the tree `muon_fix`, `k_0109_3000`'s and
-  `k_0114_3000`'s from `carl_gf`, `k_0120_3000`'s with the programs of commit c8c1548, whose evaluation code is
-  `carl_gf`'s: the same network code in the CPU servers of nuPlan, CARLA and AlpaSim, and in `spc_eval` the tuned
-  kernels):
+  `k_0114_3000`'s from `carl_gf`, `k_0120_3000`'s and `k_0117_3000`'s with the programs of commit c8c1548, whose
+  evaluation code is `carl_gf`'s: the same network code in the CPU servers of nuPlan, CARLA and AlpaSim, and in
+  `spc_eval` the tuned kernels):
 
-  | Evaluation | AdamW 1 T: job 10770 (range of the three seeds) | Muon 0.95, 1 T (`k_0094_3000`) | Muon 0.98, 1 T (`k_0109_3000`) | Muon 0.98, 500 B (`k_0114_3000`) | Muon 0.98, 500 B, tuned kernels (`k_0120_3000`) |
-  |---|---|---|---|---|---|
-  | nuPlan reactive | 0.9063 (0.9035 to 0.9093) | 0.9017 | 0.9174 | 0.9171 | 0.9123 |
-  | nuPlan non-reactive | 0.8804 (0.8739 to 0.8804) | 0.8649 | 0.8853 | 0.8922 | 0.8787 |
-  | longest6 v2 DS | 76.41 (64.97 to 76.41) | 68.75 | 70.19 | 64.43 | 67.76 |
-  | Self-play km per infraction | 128,529 (128,529 to 307,443) | 564,025 | 257,296 | 148,706 | 211,538 |
-  | Self-play lane-centre rate | 0.8241 | 0.8150 | 0.8190 | 0.8159 | 0.8269 |
-  | AlpaSim score | 0.7427 | | 0.7453 | 0.7307 | 0.7140 |
+  | Evaluation | AdamW 1 T: job 10770 (range of the three seeds) | Muon 0.95, 1 T (`k_0094_3000`) | Muon 0.98, 1 T (`k_0109_3000`) | Muon 0.98, 500 B (`k_0114_3000`) | Muon 0.98, 500 B, tuned kernels (`k_0120_3000`) | Muon 0.98, 300 B, tuned kernels (`k_0117_3000`) |
+  |---|---|---|---|---|---|---|
+  | nuPlan reactive | 0.9063 (0.9035 to 0.9093) | 0.9017 | 0.9174 | 0.9171 | 0.9123 | 0.9066 |
+  | nuPlan non-reactive | 0.8804 (0.8739 to 0.8804) | 0.8649 | 0.8853 | 0.8922 | 0.8787 | 0.8780 |
+  | longest6 v2 DS | 76.41 (64.97 to 76.41) | 68.75 | 70.19 | 64.43 | 67.76 | 61.57 |
+  | Self-play km per infraction | 128,529 (128,529 to 307,443) | 564,025 | 257,296 | 148,706 | 211,538 | 182,778 |
+  | Self-play lane-centre rate | 0.8241 | 0.8150 | 0.8190 | 0.8159 | 0.8269 | 0.8237 |
+  | AlpaSim score | 0.7427 | | 0.7453 | 0.7307 | 0.7140 | 0.7338 |
 
   **The two 500 B runs are one recipe and seed trained twice:** `k_0120_3000`'s kernels differ from
   `k_0114_3000`'s in the last bits, which acts as another seed. They differ by 0.005 and 0.014 in nuPlan, 3.3 DS
   in longest6, a factor of 1.4 in km per infraction, 0.011 in the lane-centre rate and 0.017 in AlpaSim. Read
   every other difference of this table against that; for AlpaSim it is the first measurement of it.
 
-  nuPlan is deterministic for a model and the reference's ten runs span 0.013 (reactive): the three 0.98 runs are
+  nuPlan is deterministic for a model and the reference's ten runs span 0.013 (reactive): 0.98's 500 B and 1 T runs are
   above every AdamW seed in the reactive score, the lowest by 0.003. In the non-reactive score the first two are
   (`k_0114_3000`'s 0.8922 above the reference's ten runs too, 0.8526 to 0.8864) and `k_0120_3000` is inside the
   AdamW seeds' range; 0.95's seed was just below AdamW's range in both. longest6 resolves about 5.5 DS: job 10770
@@ -769,6 +819,20 @@ only optimizer (section 11). Where the runs, trees and scripts are: section 9.4.
   and 1.2 times the km per infraction) and AlpaSim (+0.015 and +0.031) and level in nuPlan, which is about as
   much as the two 500 B runs differ from each other. As with AdamW's 2 T run (section 1.3), most of the higher
   training return does not show beyond the evaluations' noise.
+
+  **The 300 B run** (`k_0117_3000`, training return 5.680 against job 10770's 5.686) is level with AdamW's 1 T in
+  every evaluation but longest6. nuPlan: 0.9066 and 0.8780 against job 10770's 0.9063 and 0.8804, inside the AdamW
+  seeds' ranges; the reactive score is 0.006 and 0.011 below the two 500 B runs, which differ by 0.005. Self-play:
+  96 infractions (counting error 10 %), 182,778 km per infraction, inside the AdamW seeds' range and between the
+  two 500 B runs; lane-centre rate 0.8237 against 0.8241. AlpaSim: 0.7338, 0.009 below job 10770 and above both
+  500 B runs, with a collision in 44 of the 400 scenes (job 10770 46) and 5.36 km per at-fault incident (5.83).
+  longest6 v2: 61.57 DS (per-seed means 63.69, 58.81 and 62.20), 14.8 below job 10770, 3.4 below the lowest AdamW
+  seed and 2.9 and 6.2 below the 500 B runs, where one evaluation resolves about 5.5 DS and the two 500 B
+  trainings differ by 3.3. It collided with vehicles 60 times in the 108 route runs (job 10770 38, the 500 B runs
+  50 and 24), stood blocked 24 times (the leaderboard's `vehicle_blocked`; job 10770 6, `k_0120_3000` 13),
+  completed 85.3 % of the routes (96.2 %; 87.9 and 90.8 %) and ran one red light. So 300 B of Muon reach AdamW's
+  1 T in training return, nuPlan, self-play and AlpaSim; in longest6 they are below job 10770 by more than the
+  evaluation resolves, and below the lowest of the three AdamW seeds by less than that.
 
 ## 2. Quick start
 
@@ -837,8 +901,8 @@ build/release/tests/env/env_throughput peak 32 15                               
   `extensions` sections), `metrics.jsonl` (one line per epoch, about 60 keys), `trainer_state.safetensors`, the newest
   model in `models/` (every `train.checkpoint_interval` epochs, default 50), the best ones in `best_models/` and, at
   the end, `final_model.safetensors`.
-- The defaults train the best configuration (section 4.3), whose native FP8 products need FP8 tensor cores (sm_120
-  here); `spc_bench`'s design, FP8 mode and optimizer default to the trainer's too (`second_bf16_heads_shared native
+- The defaults train the best configuration with 300 B samples (section 4.3), whose native FP8 products need FP8
+  tensor cores (sm_120 here); `spc_bench`'s design, FP8 mode and optimizer default to the trainer's too (`second_bf16_heads_shared native
   muon`; its measurements from before 2026-12-01 name them or had `reference disabled adamw`).
 - `runtime.profile_interval_epochs=N` prints the GPU stage table of every N-th epoch;
   `runtime.measure_simulator_peak_seconds=10` measures each rank's simulator ceiling at start-up and logs every
@@ -860,7 +924,8 @@ sbatch -w rtx-06 --ntasks=2 --gres=gpu:2 --cpus-per-task=64 --mem=64G --time=60 
        tools/cluster_train.sbatch train.data_dir=experiments/<name> run_name=<name> <settings>
 ```
 
-A full 8-GPU run of the best configuration, the defaults (each one needs the user's word; `dev`, any 8-GPU node):
+A full 8-GPU run of the best configuration, the defaults, with 300 B samples in about 2 h 15 min (each one needs the
+user's word; `dev`, any 8-GPU node):
 
 ```
 sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:00 --requeue --open-mode=append \
@@ -873,10 +938,13 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 - Since 2026-12-01 the defaults are the best configuration (section 4.3), so the command names no design: the runs
   before named `policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false
   train.tf32=true extensions.shared_network=true extensions.fp8_emulation=all extensions.fp8_gradient_format=e5m2
-  extensions.fp8_kernels=native` and, for Muon, `extensions.optimizer=muon`. **A binary built from an older tree
-  trains the reference design with AdamW with this command**: before queueing, check that `spc_train
-  --print-config` prints `shared_network: true` and no `optimizer` key. The seven settings of section 4.3 give the
-  reference design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
+  extensions.fp8_kernels=native` and, for Muon, `extensions.optimizer=muon`. Since 2026-12-04 the command names no
+  sample budget either: the default is 300 B; the runs before trained 1 T unless they named
+  `train.total_timesteps`, and a run to compare with them names `train.total_timesteps=1000000000000`. **A binary
+  built from an older tree trains another configuration with this command** (before 2026-12-01 the reference design
+  with AdamW, before 2026-12-04 1 T samples): before queueing, check that `spc_train --print-config` prints
+  `shared_network: true`, `total_timesteps: 300000000000` and no `optimizer` key. The seven settings of section 4.3
+  with `train.total_timesteps=1000000000000` give the reference design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
   jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
   "invalid tag") and the run would train without its upload, so the trainer refuses such a tag at the start.
 - **Run names** (user, 2026-11-26): new model runs are numbered as the reference's runs were (`k_scaled_0085_1000`):
@@ -966,13 +1034,16 @@ Conventions:
   boundary 256, traffic control 128, context 128), max over the valid slots, a GELU trunk 1152 -> 1024 -> 1024 ->
   1024, heads 1024 -> 256 -> 12 logits or 1 value. Actor and critic each have a backbone. Backbones compute in
   bfloat16, heads in float32, observations travel as float16. 7.6 M parameters; 37.66 M matmul FLOPs per transition
-  forward and 112.15 M forward plus backward.
+  forward and 68.77 M forward plus backward with every slot valid, as section 5 counts them (the reference's own
+  count has 112.15 M).
 - **Policy (the defaults since 2026-12-01, section 4.3):** the reference design with a ReLU trunk, RMSNorm encoders,
-  bf16 heads and one backbone for actor and critic, 4,070,925 parameters and 57.66 M matmul FLOPs per transition
-  forward plus backward; the backbone's products run on FP8 operands (section 4.2).
+  bf16 heads and one backbone for actor and critic, 4,070,925 parameters, 19.36 M matmul FLOPs per transition
+  forward and 35.97 M forward plus backward (57.66 M in the reference's count); the backbone's products run on FP8
+  operands (section 4.2).
 - **PPO:** GAE (gamma 0.999, lambda 0.95), an advantage filter that keeps `|advantage| >= 0.01 x` an EMA of the batch
   maximum, 3 update epochs over the kept transitions in minibatches of 393,216, clipped policy loss, value loss,
-  entropy, gradient norm clipped at 0.5 per group, a cosine schedule from 5e-4 to 0. The reference steps every
+  entropy, gradient norm clipped at 0.5 per group, a cosine schedule from 5e-4 to 0 over the run's samples (300 B by
+  default since 2026-12-04; the reference's 1 T, 7,451 epochs on 8 GPUs). The reference steps every
   parameter with AdamW; this trainer (since 2026-12-01) the hidden weight matrices with Muon and the rest with AdamW.
 - **What the filter does to speed:** it keeps about 0.9 of the transitions in the first epochs and 0.24 to 0.29 at the
   end. Early epochs are therefore mostly update, SPS climbs over the first epochs, and a late epoch of the fastest
@@ -987,7 +1058,7 @@ Conventions:
 | `policy.backbone_activation=relu` | ReLU trunk: activations inside the products, no GELU passes | 202.9 ms | a model the reference can build (its own key) |
 | `extensions.encoder_norm=rms_norm` | RMSNorm in the encoders: two row reductions instead of four | 199.5 ms; with the ReLU trunk 187.9 ms | another model |
 | `policy.fp32_heads=false train.tf32=true` | bf16 heads (ReLU trunk only) | 169.8 ms | the reference's key; `train.tf32` is a label without effect that the validation demands |
-| `extensions.shared_network=true` | one backbone for actor and critic: 4,070,925 parameters, 57.66 M FLOPs forward plus backward | 92.4 ms | another model |
+| `extensions.shared_network=true` | one backbone for actor and critic: 4,070,925 parameters, 35.97 M FLOPs forward plus backward where two backbones have 68.77 M | 92.4 ms | another model |
 | `extensions.fp8_emulation=all` | the backbone's products on values rounded to FP8 (`forward`: weights and activations only) | 104.8 to 107.4 ms: slower, it exists to validate the numerics | another model; the files are the same |
 | `extensions.fp8_kernels=native` | the same numbers from 8-bit operands on the FP8 tensor cores | 52.0 ms, against 85.7 ms for bf16 on the same tree (1.65 x) | the emulation's bits with `extensions.fp8_scaling=tensor` |
 | `extensions.fp8_scaling=tensor_sticky` (default) | the native trunk's gradient scales stay while they are at most two binades too coarse | 3.8 to 4.2 % less per optimizer step in training | not the emulation's bits |
@@ -1052,6 +1123,15 @@ the best config the default", section 11). Its design differs from the reference
   old option"); it remains only as the update's mode for the tests against PyTorch (`PpoSettings::muon`) and in
   `spc_bench ... adamw`. The setting is refused in a config file or override with that note, read past in a run's
   saved settings, and a trainer state of AdamW is refused (`src/ppo/checkpoint.hpp`).
+
+**The sample budget.** Since 2026-12-04 `train.total_timesteps` is 300 B where the reference's is 1 T: the defaults
+are run `k_0117_3000`'s settings (user: "Make the config of this run the default (using 300 B samples)", section
+11), which were the defaults above with that budget. The cosine schedule ends there: 2,236 epochs on 8 GPUs, 2 h 13
+min on one node. That run reached the training return of AdamW's 1 T runs (5.680 against 5.633 to 5.686) and their
+evaluations in nuPlan, self-play and AlpaSim, not in longest6 (section 1.6); Muon's 500 B and 1 T runs end higher
+(5.99 to 6.00 and 6.26 to 6.27). `config_set_reference_design` sets the design back, not the budget: run 0085's
+recipe also needs `train.total_timesteps=1000000000000`, and so does a run to compare with the 1 T rows of section 1.
+A run's saved settings always hold the budget it trained, so evaluations and resumes are unaffected.
 
 **The rest.** Each changes speed, or numbers at seed level, and has a setting that gives the reference's behaviour:
 
@@ -1131,12 +1211,81 @@ sort, three permutations). By part, on one RTX PRO 6000 at 393,216 rows (the tab
 | Optimizer step, loss, rest | 0.6 ms | | |
 | **Update** | **52.0 ms** | **21.5 ms** | **31.5 ms** |
 
+- **The table's second column is what the kernels multiply, not what the MFU counts.** The encoders' backward
+  kernels multiply the routed gradient of every slot, zeros included (4.7 of their 5.3 ms), and compute the first
+  layer again (0.3 ms); of that row the MFU counts 0.5 ms (the products with the winning slots' values, 0.17 ms, and
+  the first layer's weight gradient), and for the second-layer weight gradients 0.3 ms. By the MFU's count the
+  update's multiplies are 17.0 ms of the 52.0 ms, 33 %.
 - **MFU** is the model's matmul FLOPs divided by what the tensor cores could do in the same time, with each number
   format counted against its own measured peak: `(FLOPs_bf16 / peak_bf16 + FLOPs_fp8 / peak_fp8) / time`
   (`trainer_flop_window`). The peaks are measured at start-up: 466.8 (bf16), 933.5 (FP8) and 1,865 (FP4) TFLOP/s on a
   PRO 6000. `MFU_train` and `profile/update_seconds` contain each rank's wait for the slowest rank's rollout.
-- Counted FLOPs of the update: FP8 products 73.4 %, the encoders' second-layer weight gradient 19.7 % (counted as the
-  dense product, computed as a sparse sum), the heads 5.5 %, the encoders' first layers 1.4 %.
+- **Which FLOPs count** (`PolicyFlops` in `src/policy/policy.hpp`; confirmed by the user on 2026-12-04, section 11):
+  the products the model requires, which is how MFU is defined. The PaLM paper (Chowdhery et al. 2022, arXiv
+  2204.02311, section 4.1 and appendix B) sets the observed throughput against the theoretical maximum at peak
+  FLOPs, a maximum that "only accounts for the required operations to compute the forward+backward passes" and,
+  beside the system's peak, depends on the model's architecture alone; what an implementation executes beyond that
+  belongs to its other measure, the hardware FLOPs utilization. Here:
+  - A rollout step counts one forward pass and a trained transition a forward and a backward pass, 2 FLOPs per
+    multiply-add. The optimizer's products (Muon) are not the model's and count nothing.
+  - A dense layer counts its product, its weight gradient and its input gradient (the paper's 6N per parameter); an
+    encoder's first layer reads the observation and has no input gradient.
+  - An encoder's layers count once per valid slot: each encoder's mean over the rollout, counted on the GPU by the
+    kernel that prepares the encoders' inputs. The update uses the rollout's means.
+  - Behind the max over the slots each output channel's gradient goes to the one slot that won it. So the second
+    layer's input gradient and weight gradient count once per row that has a valid slot (2 D^2 FLOPs each for a
+    width of D), not once per slot.
+  - With every slot valid that is 19.36 M FLOPs forward and 35.97 M forward plus backward per transition (the
+    trainer's first lines print both); the full runs' rows have 19.02 and 35.62 M (section 1.1).
+- **The reference's count is not that one.** It counts every slot, and both gradients of an encoder's second layer as
+  dense products over every slot, which is what PyTorch's backward pass executes: 57.66 M forward plus backward per
+  transition, of which 21.69 M are products with a gradient value that the max has set to exactly zero. That count
+  credited the sparse sum of the table above (7.1 ms, no tensor core) with 617 TFLOP/s, more than the bf16 peak of
+  467. The trainer logged the reference's count until commit 249b514 (2026-12-01); section 1.1 has every full run in
+  both counts and how they convert. An MFU in a module's `README.md` that was measured before that commit is in the
+  reference's count and says so.
+- **Hardware counters give the FLOPs the kernels execute, which is another measure than the MFU** (2026-12-04; the
+  user asked whether counters, where a machine has them, could replace the count). The GPU counts the math
+  operations of its tensor path per number format, and Nsight Compute reads that per kernel launch (section 6.11).
+  One update of `spc_bench` with 65,536 rows that have the valid slots of real rows (95.9 %), commit 2de5c1b's
+  kernels, in M FLOPs per transition on a PRO 6000 (job 12965, `rtx-01`; the dev PC's RTX 5090 reads the same but
+  for 0.03 M more in the weight gradients' kernels):
+
+  | Part | The model requires (the MFU's count) | The tensor cores execute | The difference |
+  |---|---|---|---|
+  | Encoders, forward | 11.29 | 12.06 | every slot is multiplied, valid or not, and a first layer's 6 to 27 features as 16 or 32 columns |
+  | Trunk, forward | 6.55 | 6.55 | |
+  | Heads, forward | 1.06 | 1.07 | |
+  | Heads, backward | 2.11 | 2.10 | the output layers' gradients are sums on the CUDA cores |
+  | Trunk, backward | 13.11 | 13.11 | |
+  | Encoders, backward kernels | 0.88 | 12.79 | the second layer's input gradient as a dense product over every slot (11.34), and the first layer again |
+  | Encoders, second-layer weight gradient | 0.49 | 2.57 | partner's and traffic control's tensor-core kernel multiplies the slots (18.1 and 4.0 times the product the model requires); lane's and boundary's sparse sum executes none |
+  | Muon's products | none | 1.59 (0.26 at 393,216 rows) | the optimizer's, not the model's |
+  | **Update** | **35.49** | **51.83** | |
+
+  - The rollout's forward pass executes 19.68 M where the model requires 18.90 M (every slot, the padded columns).
+  - Set against the peaks, the executed FLOPs are the hardware FLOPs utilization of the PaLM paper (its appendix B):
+    46.3 % of the PRO 6000's update of 393,216 rows (51.2 ms; the operations per row as counted at 65,536 rows)
+    where its MFU is 32.7 %, 40.0 against 27.0 % at 65,536 rows, and 74.8 against 50.6 % on the RTX 5090, whose
+    FP8 peak is the half-rate instruction's.
+  - It is not a better estimate of the MFU but another quantity. The MFU's count is exact, from the architecture
+    and the valid slots the rollout counted, and an implementation raises the counters by multiplying more, zeros
+    included: that is why the paper defines the MFU without them, and what was wrong with the reference's count
+    (above). Counters where a machine has them and the count elsewhere would give one update two numbers 14
+    points apart under one name. So the trainer logs the count on every machine.
+  - What the counters are for is checking the kernels. They show the first layers' padded columns, which the table
+    at the top of this section does not have (its forward and backward kernels' rows are 0.3 and 0.6 ms short),
+    and the products that run again after a missed scale prediction, which no count has: 5 in the benchmark's
+    first update (9.7 M FLOPs per transition more), none in the next. What a training executes is not measured
+    yet (section 12).
+  - Reading them costs a replay of every kernel launch per counter, one launch at a time (section 6.11): a profile
+    of the benchmark per code version, not a metric of a run. CUPTI's PM sampling (`cupti_pmsampling.h` in the
+    cluster's CUDA 13.4) samples counters while a program runs and could read them inside a training; not tried.
+- Counted FLOPs of the update, every slot valid: FP8 products 88.0 % (the trunk's three products, the encoders'
+  second-layer products forward, their input gradients, and partner's and traffic control's weight gradients, which
+  an FP8 tensor-core kernel computes), the heads 8.8 %, the encoders' first layers 2.3 %, the other encoders'
+  second-layer weight gradients 0.9 % (lane's and boundary's a sparse sum on the CUDA cores, ego's and context's a
+  bf16 cuBLAS product).
 - With 60 % of an epoch in the update, 1 % of update time is about 0.6 % SPS.
 - The table is from before the kernel tuning of commits 249b514 and c8c1548 (2026-12-01 and 02). With it an update
   of equal length is 1.1 to 1.9 % shorter and a rollout 0.9 % longer on one node, 0.2 to 0.6 % more SPS (job 12663,
@@ -1309,7 +1458,7 @@ For the reference design (bf16, LayerNorm, GELU), which no later work touched: t
 limits (one 512-thread block with 94 kB of shared memory forward, 255 registers per thread backward); the forward
 kernel's tensor pipe is 49 % busy because all warps do LayerNorm and epilogues at the same time; the 16 GELU passes
 cost 25.6 ms of a 222 ms step at the memory bandwidth; the float32 heads take 22 ms for 2.8 % of the FLOPs. About 46 %
-MFU was the ceiling for that design without new encoder kernels.
+MFU in the reference's count (section 5) was the ceiling for that design without new encoder kernels.
 
 ### 6.5 FP8
 
@@ -1419,7 +1568,7 @@ Measured on RTX PRO 6000 nodes on 2026-11-25 with the fastest configuration (16,
   393,216 has more than 2^31 stored lane activations: index arithmetic on such buffers must be 64-bit.
 - **A larger minibatch buys almost no speed.** Per row the update is 2.7 % faster at 1,048,576 rows than at 393,216 in
   `spc_bench` (135.7 against 52.3 ms; 786,432 rows 102.4 ms, 1,310,720 rows 170.0 ms) and equally fast in a 2-rank
-  training (`MFU_train` 54.9 against 54.7 %). An optimizer step of an 8-GPU run takes 0.15 s at 1,048,576 rows.
+  training (`MFU_train` 54.9 against 54.7 % in the reference's count, section 5). An optimizer step of an 8-GPU run takes 0.15 s at 1,048,576 rows.
 - **It is a training hyperparameter:** fewer optimizer steps per epoch (10 to 14 instead of 31 to 40 with run 10770's
   kept counts), and more kept transitions left out. The filter keeps 4.2 to 5.4 M transitions per rank and epoch, all
   ranks trim to the smallest count, and each pass drops the partial minibatch at its end
@@ -1549,6 +1698,23 @@ the update, and the rollout is the simulator-bound half of an epoch.
   Samples pile up on the instruction after a wait. Its "L2 throughput" of 92 % did not mean bound by the L2. It writes
   `.ncu-repz` files. `CUBLASLT_LOG_LEVEL=5` prints cuBLASLt's tile choices, and its `nvjet_sm120_...` kernel names
   encode block, k per stage, stages, warp tile and TMA.
+- **The FLOPs the tensor cores execute, from the GPU's counters** (2026-12-04; what they showed is in section 5).
+  Nsight Compute reads the tensor path's math operations per kernel launch and number format:
+  `sm__ops_path_tensor_src_bf16_dst_fp32.sum`, `sm__ops_path_tensor_src_fp8_dst_fp32.sum` and their like
+  (`ncu --query-metrics` lists them), so no instruction count has to be converted by its shape. The unit is FLOPs,
+  2 per multiply-add: a trunk product reads exactly 2 x rows x inputs x outputs.
+  - `ncu --metrics <list> --launch-count 1000 --kill 1 -o <report> build/release/src/app/spc_bench 65536 65536 8192 1`,
+    then `ncu --import <report>.ncu-rep --csv --page raw`: one line per launch. One update is the 263 launches from
+    `indexed_sum_and_sq_kernel` to `muon_apply_batch_kernel`; the first one is the warm-up.
+  - Every counter is one replay of every launch, launches run one at a time, and `--kill 1` loses the program's own
+    output: 1,000 launches with 11 counters take 3 minutes on the dev PC and 4 on a compute node, whose counters
+    are open to a user's job too (job 12965). It is a profile of a benchmark, not a metric of a run. The report is
+    `<report>.ncu-rep` from the dev PC's ncu and `<report>.ncu-repz` from the cluster's.
+  - The second launch of a product that writes its codes again after a missed scale prediction reads 0 when the
+    prediction held (`gpu/gpu_api.h`), and the whole product when it did not.
+  - Scripts and reports: `experiments/scratch/hfu_counters/` (`run_ncu.sh` for the dev PC, `counters_job.sh` for a
+    compute node through `tools/cluster_run.sbatch`, `tensor_ops.py` for the sums per kernel). The same folder in
+    the cluster's project folder holds job 12965's report; its CSV and log are copied to the dev PC's.
 
 **Whole trainings**
 - **The half-scale copy of a full run** gives end-to-end numbers in minutes: 4 ranks on one socket of an idle node
@@ -1594,14 +1760,16 @@ the update, and the rollout is the simulator-bound half of an epoch.
   - Scripts on the dev PC in `experiments/scratch/muon_samples/`: `compare_runs.py` (runs over the same epochs),
     `like_for_like.py` (the update time at one kept fraction, from a line through each run's epochs: 2.085 against
     2.103 s at 0.35 for the two full runs), `ceiling.py` (the ceiling and the rollout's time above it),
-    `profile_keys.py` (every logged quantity of two runs side by side).
+    `profile_keys.py` (every logged quantity of two runs side by side), `kept_bins.py` (two runs' epochs in bins of
+    the kept fraction).
 - **Compare updates per optimizer step:** (epoch time - slowest rank's rollout) / optimizer steps. SPS,
   `profile/update_seconds` and `MFU_train` are confounded by the kept fraction and by the wait for the slowest rank:
   two runs of different numerics diverge and select different numbers of minibatches. For whole runs, fit the epoch
   time as a fixed part plus a time per optimizer step.
 - **Short 2-rank checks** (100 epochs from scratch): compare three seeds each; one pair differing by 0.015 in
   explained variance was noise. Their update is two thirds of the epoch, and they cannot see late instabilities.
-  `train.total_timesteps=250000000000` makes 2 ranks follow the 8-rank schedule.
+  `train.total_timesteps=75000000000` makes 2 ranks follow the 8-rank schedule of the default 300 B
+  (`250000000000` that of 1 T).
 - **A model-hash check needs equal CPU layouts,** or `runtime.deterministic=true`, or `runtime.pin_workers=false`
   (section 7.1).
 - **Comparing two trainers or binaries statistically** (how the reference's trainer was compared, section 4.4; the
@@ -2080,10 +2248,11 @@ What is left under `experiments/` there:
   replay pages (HTML) of its failed episodes.
 - `reference_runs/k_scaled_0085_1000`: the reference's run 0085, seed 1000 (`final_model.pt`, `config.yaml`).
 - The runs of the tuned kernels (2026-12-02 and 03, sections 1.6 and 12), which came after that clean-up:
-  `k_0120_3000` (500 B; its evaluations in `eval/`), `k_0117_3000`, `k_0118_3000` and `k_0119_3000` (300, 200 and
-  100 B), each with `final_model.safetensors`, `best_models/`, `models/`, `metrics.jsonl`,
+  `k_0120_3000` and `k_0117_3000` (500 and 300 B; their evaluations in `eval/`), `k_0118_3000` and `k_0119_3000`
+  (200 and 100 B), each with `final_model.safetensors`, `best_models/`, `models/`, `metrics.jsonl`,
   `trainer_state.safetensors`, the two configuration files and `programs/` (the programs of commit c8c1548 that
-  trained it); `k_0116_3000`, the run of commit 235d073 that was cancelled after 696 epochs. Their Slurm logs are
+  trained it); `k_0121_1000` (500 B, 2026-12-04, no evaluations) with the same files and the programs of commit
+  2de5c1b; `k_0116_3000`, the run of commit 235d073 that was cancelled after 696 epochs. Their Slurm logs are
   `experiments/logs/train_<job>.log`, the checks' folders `experiments/scratch/half_scale_c8c1548`,
   `hang_check_c8c1548` and `bin_7b76c0b` (the programs of commit 7b76c0b).
 
@@ -2113,9 +2282,10 @@ On the dev PC the studies' records remain:
   `experiments/adamw_smoke`, `muon_smoke` and `muon_smoke_rms02`.
 - The runs of the tuned kernels (sections 1.6, 6.11 and 12): `experiments/scratch/muon_samples/` holds each run's
   `metrics.jsonl` (`<run>_metrics.jsonl`), the analysis scripts (`marks.py` for the returns at sample marks,
-  `ceiling.py` for the simulator ceiling a run measures itself, `like_for_like.py` and `compare_runs.py` for two
-  runs over the same epochs, `profile_keys.py`, `eval_row.py` for a run's evaluation numbers, `l6_infractions.py`
-  for a longest6 evaluation's infraction events by kind and its red lights, `sp_metrics.py` for the self-play
+  `ceiling.py` for the simulator ceiling a run measures itself, `like_for_like.py`, `kept_bins.py` and
+  `compare_runs.py` for two runs over the same epochs or at equal kept fractions, `profile_keys.py`, `eval_row.py`
+  for a run's evaluation numbers, `l6_infractions.py` for a longest6 evaluation's infraction events by kind and
+  its red lights, `sp_metrics.py` for the self-play
   metrics of several runs side by side; the last three read the cluster's run directories over SSH), the watchers
   (`watch_run_end.sh`, `watch_job_end.sh`, `watch_jobs_end.sh`) and the job scripts of the two checks
   (`half_scale_c8c1548.sbatch`, `hang_check.sbatch`).
@@ -2167,6 +2337,11 @@ On the dev PC the studies' records remain:
   be given up "if the speedup is significant ... if the erros are small"; own kernels are preferred when they match
   cuBLAS (2026-11-24).
 - **MFU counts FP8 products against the FP8 peak** (2026-11-23).
+- **MFU counts the FLOPs the model requires** (2026-12-04, when `k_0121_1000` read 30 % where the runs before read
+  43 %: "Clearly MFU has a correct definition"; then, to this file's finding that the count since commit 249b514 is
+  the published definition's and the reference's count is not: "Yes keep the new count"). Valid slots only, and
+  behind the max over the slots one winning slot per output channel in both gradients of an encoder's second layer;
+  section 5 has the rule and its source, section 1.1 every full run in this count.
 - **FP8 criterion:** "if it stays within variance also fine. We just don't want a significant drop like 10% lower
   return" (2026-11-23).
 - **Second design:** worth building only above 1 % SPS, ablated with a full run (2026-11-21).
@@ -2198,6 +2373,10 @@ On the dev PC the studies' records remain:
   can remove the old option (AdamW I guess)." So the defaults are run `k_0109_3000`'s settings (the second design
   with bf16 heads and one shared network, native FP8, Muon at step 0.4, momentum 0.98 and weight decay 0.01), the
   setting `extensions.optimizer` is gone, and the reference's design is the seven settings of section 4.3.
+- **The defaults train 300 B samples** (2026-12-04, after the 300 B run's evaluations, section 1.6): "k_0117_3000
+  Make the config of this run the default (using 300 B samples)". The run's other settings were the defaults
+  already, so the change is `train.total_timesteps` from 1 T to 300 B (section 4.3). The default `train.seed` stays
+  42: a run names its own (section 2.4).
 - **No watchdog for a run that stops logging** (2026-12-02, to the proposal of a watch in
   `tools/cluster_train.sbatch` that ends a job when no epoch arrives, made after job 12344 had hung for 17 hours,
   section 6.12): "no watchdog needed we want code that has no bugs". Nothing of the kind is built or proposed again.
@@ -2209,62 +2388,47 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **A 500 B run of commit 2de5c1b is queued: `k_0121_1000`, job 12745** (user, 2026-12-03: "I updated the cluster
+- **What a training executes on the tensor cores is not measured** (2026-12-04; section 5, the point on hardware
+  counters). The counters were read for `spc_bench` only (the dev PC, and job 12965 on `rtx-01`), where no product
+  runs twice after the first update and the first inference pass. A training misses scale predictions all along
+  (section 6.5; fewer with the default `tensor_sticky`, how many is not counted). Two ways, neither tried:
+  Nsight Compute on a window of a 2-rank training's launches (`--launch-skip`, `--launch-count`), or CUPTI's PM
+  sampling inside the trainer. Nothing waits for it: the MFU is the count.
+- **The 500 B run of commit 2de5c1b is done: `k_0121_1000`, job 12745** (user, 2026-12-03: "I updated the cluster
   repo with a new code that should be a few % faster. Can you requeue a run based on k_0114_3000 maybe with another
-  seed, so I can compare the SPS."; section 9.2). It is `k_0120_3000`'s command, so `k_0114_3000`'s settings, with
-  `train.seed=1000` and the tag `optimized_2de5c1b_500b` (group `muon_samples`); the seed, the new number (the code
-  is another commit's) and the tag are this file's choices. No evaluations: the user asked for the speed.
-  Submitted 2026-12-03 13:32 with `--time=6:00:00`, behind two jobs on `rtx-01` that have both passed:
+  seed, so I can compare the SPS."; section 9.2). It ran on `rtx-00` from 2026-12-04 09:54:46 to 13:16:47, ended as
+  COMPLETED with exit code 0 and is on wandb as finished (group `muon_samples`, tag `optimized_2de5c1b_500b`). It
+  is `k_0120_3000`'s command, so `k_0114_3000`'s settings, with `train.seed=1000`; the seed, the new number (the
+  code is another commit's) and the tag are this file's choices. No evaluations: the user asked for the speed.
+  **Result** (section 1.1, both tables and the bullet on nodes): 41.56 M SPS over the whole run, 4.2 % ahead of
+  `k_0114_3000` (`rtx-07`) and 5.5 % ahead of `k_0120_3000` (`rtx-03`), at a final return of 5.999 against 6.004
+  and 5.990. The update is 7.2 and 6.4 % shorter at an equal kept fraction; the rollout is as long as
+  `k_0114_3000`'s although the simulator's ceiling is 5 % lower. The
+  4.2 % against `k_0114_3000` are the code's: the two nodes' simulators are equal, and at an equal kept fraction
+  the difference is 4.5 %. On one node the half-scale copies had given +3.0 %
+  SPS for b5a2a35 against 7b76c0b and +1.7 % for 2de5c1b against b5a2a35 (the item below).
+  **Open from it:** the full run's gain is all in the update. Its rollout is 1.298 s against `k_0114_3000`'s
+  1.294 s, where the half-scale copy on `rtx-01` had gained 49 ms from the simulator pass (job 12741, below). In
+  both the rollout now stands 0.13 to 0.14 s above the simulator's ceiling (1.16 s on `rtx-00`, 1.23 s in that
+  copy), where it stood 0.08 to 0.10 s above with the simulator before, and a GPU slot is taken for 98 to 99 % of
+  it (`profile/rollout_gpu_seconds` 1.283 against `k_0114_3000`'s 1.254 s) although commit b5a2a35 shortened the
+  rollout's GPU stages and section 5 has the GPU's own floor at 1.11 to 1.18 s. So neither limit explains the
+  1.30 s; what holds the rollout there is not measured (a 2-rank stage profile of the rollout, or the half-scale
+  copy with `runtime.collector_gpu_slots` varied, would tell). Epochs 2,490 to 2,945 ran 3 % slower in the rollout
+  for a cause not known (section 1.1).
+  Its programs are job 12743's build of commit 2de5c1b (`experiments/k_0121_1000/programs/`, `built_from.txt`,
+  section 9.3; the five evaluation programs are there in case the run is evaluated). Before it two jobs passed on
+  `rtx-01`:
   - job 12743, `tools/cluster_build_test.sbatch`: the build and the whole suite of commit 2de5c1b, 95 passed and 1
     skipped (section 9.3). Its update benchmark against job 12539's for commit c8c1548 (another node, the same
     GPU model): a 393,216-row minibatch in 55.12 against 59.24 ms (-7.0 %), a 65,536-row one in 10.00 against
     10.67 ms (-6.3 %); inference of 16,384 rows in 0.734 against 0.750 ms, of 32,768 rows in 1.389 against 1.373 ms.
   - job 12744, section 6.12's hang check with that build's `spc_train`, because commit b5a2a35 rewrote kernels
     whose warps wait for each other: 0 of 6 trials hung, 86 to 88 s each.
-  The run trains commit 2de5c1b whatever the clone holds when it starts: `experiments/k_0121_1000/programs/` holds
-  job 12743's `spc_train` and `spc_wandb` (`built_from.txt`, section 9.3), and its five evaluation programs in
-  case the run is evaluated. To train what the clone holds at the start instead, remove that folder while the job
-  is pending. The commits since c8c1548 change no setting and no default (kernels, the simulator's fast paths, the
-  FLOP count of one kernel in `policy.cpp`, tests), so the configuration is `k_0120_3000`'s: compare the run's
-  `config_full.yaml` with that run's when it has started (seed, names and tag differ).
-  In the queue the job stands behind the three evaluations of the next item and another user's 3-day job. The
-  8-GPU nodes are held by other users' jobs with time limits from 2026-12-05 15:06 (`rtx-02`) and 17:25 (`rtx-04`)
-  to 2026-12-06 13:42, so by those limits it starts in the evening of 2026-12-05, sooner if a job ends early
-  (`rtx-07` came free two days before its job's time limit on 2026-12-03), on whichever node is free then.
-  **Reading its speed, which is what the run is for:** name its node (`sacct -j 12745 -X -o NodeList`).
-  `k_0114_3000` ran on `rtx-07` and `k_0120_3000` on `rtx-03`, and those two differ by 1.3 % in SPS for one code
-  (section 6.11). The update compares between nodes as it is (the GPUs are the same), at an equal kept fraction
-  (`like_for_like.py`); the rollout does not. A run measures its simulator's peak itself (every rank's line at the
-  end of its log), but commit 2de5c1b's simulator is faster, 6.1 % in the peak on one node (job 12741, below), so
-  the node's share is what is left of the difference in the peaks after that factor. On one node the half-scale
-  copies below gave +3.0 % SPS for b5a2a35 against 7b76c0b and +1.7 % for 2de5c1b against b5a2a35. The scripts
-  are on the dev PC in `experiments/scratch/muon_samples/` (`compare_runs.py`, `like_for_like.py`, `ceiling.py`,
-  `marks.py`, each over the runs' `metrics.jsonl`). The run gets a row in both tables of section 1.1.
-  The session that submitted it waits with a background watcher on the dev PC (`POLL_SECONDS=300 bash
-  experiments/scratch/muon_samples/watch_job_start.sh 12745 k_0121_1000 8000`, which reports the node and the first
-  epochs six minutes after the start); `squeue -u bjaeger` and `sacct -j 12745 -X` tell the same. A started run is
-  not a running run (section 9.3): look for the first epochs in `experiments/k_0121_1000/metrics.jsonl`.
-- **Three of the five evaluations of the 300 B run `k_0117_3000` are queued** (user, 2026-12-03: "I would like you to
-  run the full eval suite on the 300B on since its similar to the baseline"; section 9.2). Submitted 2026-12-03
-  10:16 with the evaluation programs of commit c8c1548 (copied from `k_0120_3000/programs/` into
-  `k_0117_3000/programs/`: the same build, job 12539), so the run is evaluated as the 500 B run was:
-  - nuPlan reactive and non-reactive, jobs 12709 and 12710: **done**, 10:16 to 10:41 on the idle 7-GPU node
-    `rtx-01` (section 9.3), both COMPLETED and reported to wandb. 0.9066 and 0.8780, level with job 10770's 0.9063
-    and 0.8804 (sections 1.2 and 1.6).
-  - longest6 v2, self-play and AlpaSim, jobs 12711 to 12713 (`--time=3:00:00`, four times their usual length),
-    each waiting for a whole 8-GPU node of `dev`. All six were held by other users' jobs with time limits up to
-    2026-12-06; Slurm's estimate for the start was 2026-12-05 13:17, computed from those limits, so sooner when
-    one of them ends early. These three cannot use `rtx-01` as they are: self-play evaluates 8 shards with one
-    GPU each, and AlpaSim's topology pins its services to 8 GPUs. longest6 v2 could (16 workers over 7 GPUs), in
-    another layout than every earlier evaluation's; not done.
-  Each reports to wandb at its end; its log is `eval/experiments/logs/<name>_<job>.out`, its result in
-  `experiments/k_0117_3000/eval/`. The numbers: `ssh kesai-00 'python3 -I -B - <project
-  folder>/experiments/k_0117_3000' < experiments/scratch/muon_samples/eval_row.py`. They go into sections 1.2 and
-  1.6 (fill the row of section 1.2 and add the run to section 1.6's table), set against job 10770 (AdamW with 1 T
-  samples, final return 5.686, which this file reads as the user's "baseline": the 300 B run ended at 5.680) and
-  against the Muon runs with 500 B and 1 T. The session that submitted them waits with a background watcher
-  (`POLL_SECONDS=300 bash experiments/scratch/muon_samples/watch_jobs_end.sh 4500 12711 12712 12713`); without
-  it `squeue -u bjaeger` and `sacct -j 12711,12712,12713 -X` tell the same.
+  The commits since c8c1548 change no setting and no default (kernels, the simulator's fast paths, the FLOP count
+  of one kernel in `policy.cpp`, tests). The run's `metrics.jsonl` is on the dev PC in
+  `experiments/scratch/muon_samples/` with the scripts that compare it (`compare_runs.py`, `like_for_like.py`,
+  `ceiling.py`, `marks.py`).
 - **The four runs of the tuned kernels are done** (commit c8c1548; user, 2026-12-01: a 500 B run "based on
   k_0114_3000 for fair comparison", and 300, 200 and 100 B runs "to see how many samples we actually need with the
   new muon to reach the old opengigaflow return"; approvals in section 9.2). Build and whole suite: job 12539. The
@@ -2272,6 +2436,11 @@ item here when it is settled.
   2026-12-03 01:43, the five evaluations of the 500 B run (jobs 12541 to 12545) after them until 03:49. Every job
   ended as COMPLETED with exit code 0, every training is on wandb as finished (group `muon_samples`, tags
   `optimized_500b` to `optimized_100b`), and every evaluation reported its number there (`final_eval/...`).
+  The 300 B run's five evaluations followed (user, 2026-12-03: "I would like you to run the full eval suite on
+  the 300B on since its similar to the baseline"; section 9.2) with the same evaluation programs, copied into
+  `k_0117_3000/programs/`: nuPlan on the 7-GPU node `rtx-01` (jobs 12709 and 12710, 2026-12-03 10:16 to 10:41;
+  section 9.3), longest6 v2, self-play and AlpaSim on `rtx-03` (jobs 12711 to 12713, 2026-12-04 07:17 to 08:59).
+  All five ended as COMPLETED and reported to wandb; the results are in sections 1.2 and 1.6.
   Results: sections 1.1 and 1.6 for the trainings ("Fewer than 500 B samples": the reference's return needs about
   410 to 455 B), sections 1.2, 1.6 and 8.3 for the evaluations; where the runs are: section 9.4. Every run's
   `programs/` holds the programs of job 12539's build (`built_from.txt`), `k_0120_3000/programs/` also the
