@@ -1,6 +1,7 @@
 # The C++ co-simulation (src/cosim). Goldens: tests/golden/cosim/, nuplan/ and alpasim/ (the reference's, from the
-# tools/export_*_goldens.py exporters until 2026-11-25, git history; tests/golden/README.md). Label golden: the test
-# writes its golden files in the golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh).
+# tools/export_*_goldens.py exporters until 2026-11-25, git history; tests/golden/README.md) and alpasim_route/ (the
+# reference's, from tools/make_alpasim_route_goldens.py). Label golden: the test writes its golden files in the golden
+# update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh).
 if(NOT TARGET spc_cosim)
     return()
 endif()
@@ -53,3 +54,6 @@ if(TARGET spc_alpasim_grpc)  # AlpaSim's gRPC side: only with the toolchain's gR
 endif()
 # Development tool: a recorded CARLA route through the C++ shadow ego with the reference server's actions.
 spc_add_executable(cosim_recording_probe SOURCES cosim_recording_probe.cpp LIBS spc_cosim spc_comm_single)
+# Development tool: recorded AlpaSim rollouts through the C++ driver with a run's own network, against the logged
+# driver's commands.
+spc_add_executable(alpasim_trace_probe SOURCES alpasim_trace_probe.cpp LIBS spc_cosim spc_comm_single)

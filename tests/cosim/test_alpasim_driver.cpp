@@ -9,6 +9,15 @@
 // writes into the shadow env, the slots it gives the actors, the observation row the policy is given, the goal
 // window's position; once the time goals; at the end the replay file (header and every chunk, the logged ego as the
 // ghost). One scene gets more actors than the bin has slots (the nearest are kept, departed actors' slots reused).
+//
+// Goal mode alpasim_route (the teacher of alpasim-training 2469b83, tests/golden/alpasim_route/): the reference's
+// TeacherDriver replayed over what AlpaSim's runtime sent the driver in four real rollouts of the evaluation of the
+// released seed 2000 weights (tools/make_alpasim_route_goldens.py), with that evaluation's bins and settings. With
+// the reference's policy outputs in the network's place, per tick the command, the three goals from AlpaSim's route,
+// every state, size and goal write, the slots and the observation row are the reference's bit for bit, and so is the
+// replay file. The one exception is the handover's fit over the ego's poses (<scene>.takeover.txt, which no test
+// writes): numpy's least squares and this code's agree to numpy's rounding (alpasim_bridge.hpp), and every float32
+// the fit leads to is the reference's (the first tick's states).
 #include "cosim/alpasim_driver.hpp"
 #include "tests/cosim/alpasim_golden.hpp"
 #include "tests/env/golden_text.hpp"
@@ -18,6 +27,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -44,10 +54,44 @@ const std::string kOutput = SPC_TEST_OUTPUT_DIR;
 // header's scene bin as ${SCENE_BIN}), the page close() wrote, and two counts the test checks the scenes with.
 struct SceneRun {
     std::vector<std::string> lines;
+    std::string takeover;  // goal mode alpasim_route: the line of <scene>.takeover.txt
     std::string page;
     int ticks_over_capacity = 0;  // ticks with more actors than the bin has partner slots
     int goal_pushes = 0;          // ticks that wrote goals into the shadow env
 };
+
+// The replay file close() wrote, as the goldens list it: its data size, its header (the scene bin's path as
+// ${SCENE_BIN}) and every chunk the header lists.
+std::vector<std::string> replay_file_lines(const std::string &replay_dir, const std::string &scene_id,
+                                           const std::string &bin_path) {
+    std::ifstream file(replay_dir + "/" + scene_id + ".replay.zlib", std::ios::binary);
+    REQUIRE(file.good());
+    const std::string compressed((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    uLongf size = 64u << 20;
+    std::vector<unsigned char> raw(size);
+    REQUIRE(uncompress(raw.data(), &size, reinterpret_cast<const Bytef *>(compressed.data()), compressed.size()) == Z_OK);
+    raw.resize(size);
+    uint32_t header_length = 0;
+    std::memcpy(&header_length, raw.data(), 4);
+    const std::string raw_header(reinterpret_cast<const char *>(raw.data()) + 4, header_length);
+    std::string header = raw_header;
+    for (size_t at; (at = header.find(bin_path)) != std::string::npos;) header.replace(at, bin_path.size(), kSceneBinPlaceholder);
+    const size_t data_start = 4 + header_length + ((4 - (4 + header_length) % 4) % 4);
+    std::vector<std::string> lines;
+    lines.push_back(std::format("replay_data {}", raw.size() - data_start));
+    lines.push_back("replay_header " + header);
+    auto parsed = spc::json_parse(raw_header);
+    REQUIRE(parsed.has_value());
+    const spc::JsonValue *chunks = spc::json_find(*parsed, "chunks");
+    REQUIRE(chunks != nullptr);
+    for (const spc::JsonMember &chunk : chunks->object_members) {
+        const size_t offset = static_cast<size_t>(spc::json_find(chunk.value, "offset")->integer_value);
+        const size_t nbytes = static_cast<size_t>(spc::json_find(chunk.value, "nbytes")->integer_value);
+        REQUIRE(data_start + offset + nbytes <= raw.size());
+        lines.push_back(std::format("replay_chunk {} {} {}", chunk.key, nbytes, crc_hex(raw.data() + data_start + offset, nbytes)));
+    }
+    return lines;
+}
 
 SceneRun run_scene(const spc::TrainerConfig &run, const spc::AlpasimSceneRow &row, const spc::AlpasimGoalMode &mode,
                    const std::string &scene_id, const std::string &bin_name, const std::string &replay_dir) {
@@ -109,33 +153,102 @@ SceneRun run_scene(const spc::TrainerConfig &run, const spc::AlpasimSceneRow &ro
     if (!written) test::note(written.error());
     REQUIRE(written.has_value());
     done.page = *written;
-    // the replay file: its data size, its header and every chunk the header lists
-    std::ifstream file(replay_dir + "/" + scene_id + ".replay.zlib", std::ios::binary);
-    REQUIRE(file.good());
-    const std::string compressed((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    uLongf size = 64u << 20;
-    std::vector<unsigned char> raw(size);
-    REQUIRE(uncompress(raw.data(), &size, reinterpret_cast<const Bytef *>(compressed.data()), compressed.size()) == Z_OK);
-    raw.resize(size);
-    uint32_t header_length = 0;
-    std::memcpy(&header_length, raw.data(), 4);
-    const std::string raw_header(reinterpret_cast<const char *>(raw.data()) + 4, header_length);
-    std::string header = raw_header;
-    for (size_t at; (at = header.find(bin_path)) != std::string::npos;) header.replace(at, bin_path.size(), kSceneBinPlaceholder);
-    const size_t data_start = 4 + header_length + ((4 - (4 + header_length) % 4) % 4);
-    done.lines.push_back(std::format("replay_data {}", raw.size() - data_start));
-    done.lines.push_back("replay_header " + header);
-    auto parsed = spc::json_parse(raw_header);
-    REQUIRE(parsed.has_value());
-    const spc::JsonValue *chunks = spc::json_find(*parsed, "chunks");
-    REQUIRE(chunks != nullptr);
-    for (const spc::JsonMember &chunk : chunks->object_members) {
-        const size_t offset = static_cast<size_t>(spc::json_find(chunk.value, "offset")->integer_value);
-        const size_t nbytes = static_cast<size_t>(spc::json_find(chunk.value, "nbytes")->integer_value);
-        REQUIRE(data_start + offset + nbytes <= raw.size());
-        done.lines.push_back(std::format("replay_chunk {} {} {}", chunk.key, nbytes, crc_hex(raw.data() + data_start + offset, nbytes)));
-    }
+    for (std::string &line : replay_file_lines(replay_dir, scene_id, bin_path)) done.lines.push_back(std::move(line));
     return done;
+}
+
+// A scene of tests/golden/alpasim_route/ through the driver in goal mode alpasim_route, the reference's policy
+// outputs in the network's place: the lines of <scene>.expected.txt in the golden's order (per drive the command,
+// the route's finite waypoints and the three goals in AlpaSim's scene-local frame, the writes, the observation row,
+// the slots, the actor and pose counts; then the replay file) and the line of <scene>.takeover.txt (the handover's
+// fit over the first drive's poses and the integrator state from it).
+SceneRun run_route_scene(const spc::TrainerConfig &run, const spc::AlpasimSceneRow &row, const std::string &scene_id,
+                         const std::string &bin_name, const std::string &replay_dir) {
+    const Expected inputs = load_expected(scene_id, kGoldenRoute);  // the recorded policy outputs
+    fs::remove_all(replay_dir);
+    fs::create_directories(replay_dir);
+    const spc::AlpasimDriverSettings settings = route_driver_settings(replay_dir);
+    auto recorded = std::make_shared<RecordedPolicy>();
+    recorded->expected = &inputs;
+    recorded->obs_token = kRouteObsToken;
+    const std::string bin_path = kGoldenRoute + "/" + bin_name;
+    auto driver = spc::AlpasimDriver::create(
+        run, bin_path, row, settings,
+        [recorded](std::span<const float> policy_row, bool details) { return (*recorded)(policy_row, details); });
+    if (!driver) test::note(driver.error());
+    REQUIRE(driver.has_value());
+    (*driver)->log_writes(true);
+    auto hex = [](double value) { return golden::python_float_hex(value); };
+    auto bits = [](float value) { return std::format("{:08x}", std::bit_cast<uint32_t>(value)); };
+    SceneRun done;
+    done.lines.push_back(std::format("scene {} bin {} slots {} init_step {} num_goals {}", scene_id, bin_name,
+                                     (*driver)->slot_count(), settings.init_step, (*driver)->num_goals()));
+    REQUIRE((*driver)->goal_window() == nullptr);  // no goals of the bin: AlpaSim's route gives them
+    REQUIRE(!(*driver)->takeover().has_value());
+    const std::vector<spc::AlpasimTick> ticks = ticks_of_trace(load_trace(scene_id));
+    const auto actions = tensor<float>(inputs.tensors, "action", "F32");
+    const auto action_index = tensor<int32_t>(inputs.tensors, "action_index", "I32");
+    REQUIRE(ticks.size() == action_index.size());
+    for (size_t k = 0; k < ticks.size(); ++k) {
+        const spc::AlpasimTick &tick = ticks[k];
+        auto command = (*driver)->step(tick);
+        if (!command) test::note(std::format("tick {}: {}", k, command.error()));
+        REQUIRE(command.has_value());
+        REQUIRE(recorded->row_crcs.size() == k + 1);  // one policy row per tick
+        if (k == 0) {
+            REQUIRE((*driver)->takeover().has_value());
+            const spc::AlpasimTakeover &takeover = *(*driver)->takeover();
+            done.takeover = std::format(
+                "takeover poses {} speed {} lateral_speed {} yaw_rate {} accel_long {} state {} {} {}", takeover.poses,
+                hex(takeover.motion.forward_speed), hex(takeover.motion.lateral_speed), hex(takeover.motion.yaw_rate),
+                hex(takeover.motion.accel_long), hex(takeover.state.accel_long), hex(takeover.state.accel_lat),
+                hex(takeover.state.steering));
+        }
+        const spc::AlpasimWriteLog &writes = (*driver)->last_writes();
+        std::vector<int32_t> slot_values;
+        for (const auto &[id, slot] : (*driver)->slots()) slot_values.push_back(slot);
+        std::sort(slot_values.begin(), slot_values.end());
+        const auto finite_waypoints = std::count_if(tick.route_xy.begin(), tick.route_xy.end(), [](const auto &w) {
+            return std::isfinite(w[0]) && std::isfinite(w[1]);
+        });
+        REQUIRE((*driver)->route_goal_points().has_value());
+        const spc::AlpasimGoalPoints &goals = *(*driver)->route_goal_points();
+        done.lines.push_back(std::format(
+            "tick {} time {} steering {} accel {} action {} {} index {} route {} {} {} {} {} {} {} states {} sizes {} "
+            "goals {} obs {} slots {} actors {} poses {}",
+            k, tick.time_now_us, hex(command->steering_rad), hex(command->accel_mps2), bits(actions[2 * k]),
+            bits(actions[2 * k + 1]), action_index[k], finite_waypoints, hex(goals[0][0]), hex(goals[0][1]),
+            hex(goals[1][0]), hex(goals[1][1]), hex(goals[2][0]), hex(goals[2][1]), writes.states, writes.sizes,
+            writes.goals, recorded->row_crcs.back(), crc_hex(slot_values.data(), slot_values.size() * sizeof(int32_t)),
+            tick.actors.size(), tick.poses.size()));
+        done.ticks_over_capacity += static_cast<int>(tick.actors.size()) > (*driver)->slot_count() - 1;
+        done.goal_pushes += writes.goals != "-";
+    }
+    CHECK_EQ(recorded->row_mismatches, 0);
+    auto written = (*driver)->close();
+    if (!written) test::note(written.error());
+    REQUIRE(written.has_value());
+    done.page = *written;
+    for (std::string &line : replay_file_lines(replay_dir, scene_id, bin_path)) done.lines.push_back(std::move(line));
+    return done;
+}
+
+// The takeover line's seven numbers (the fitted motion and the integrator state from it) of two versions of the
+// line: the largest difference, relative to the larger magnitude or to 1 (speeds in m/s, accelerations in m/s^2 and
+// angles in rad of order one).
+double takeover_difference(const std::vector<std::string> &want, const std::vector<std::string> &got) {
+    REQUIRE(want.size() == 15 && got.size() == 15);
+    double worst = 0.0;
+    for (size_t token = 0; token < want.size(); ++token) {
+        const bool number = token == 4 || token == 6 || token == 8 || token == 10 || token >= 12;
+        if (!number) {
+            REQUIRE(want[token] == got[token]);  // the words and the pose count
+            continue;
+        }
+        const double a = hex_double(want[token]), b = hex_double(got[token]);
+        worst = std::max(worst, std::fabs(a - b) / std::max({1.0, std::fabs(a), std::fabs(b)}));
+    }
+    return worst;
 }
 
 std::vector<std::string> file_lines(const std::string &path) {
@@ -186,6 +299,98 @@ TEST_CASE(the_driver_reproduces_the_reference_teacher_on_real_scenes) {
     }
     CHECK(ticks_over_capacity > 0);  // the parked extras: more actors than slots
     CHECK(goal_pushes > 4);          // the windows move along the time goals
+}
+
+// The same for goal mode alpasim_route: every line of <scene>.expected.txt is the reference's text. The handover's
+// seven numbers come from a least-squares fit, which numpy and this code round differently: they are compared as
+// numbers with the reference's (<scene>.takeover.txt; measured on these scenes: at most 1.9e-13 apart), and the
+// first tick's states, the float32 values the fit leads to, are the reference's bits.
+TEST_CASE(the_driver_reproduces_the_route_teacher_on_real_rollouts) {
+    const spc::TrainerConfig run = golden_run();
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
+    REQUIRE(manifest.has_value());
+    const auto scenes = golden_scenes(kGoldenRoute);
+    REQUIRE(scenes.size() == 4);
+    int ticks = 0, goal_writes = 0;
+    double worst_takeover = 0.0;
+    for (const auto &[scene_id, bin_name] : scenes) {
+        test::note(scene_id);
+        const std::string golden_path = kGoldenRoute + "/" + scene_id + ".expected.txt";
+        if (test::updating_goldens()) {
+            std::string text;
+            for (const std::string &line : run_route_scene(run, manifest->at(bin_name), scene_id, bin_name,
+                                                           kOutput + "/route_" + scene_id + "_update").lines) {
+                text += line + "\n";
+            }
+            test::write_golden_file(golden_path, text);
+        }
+        const std::string replay_dir = kOutput + "/route_" + scene_id;
+        const SceneRun done = run_route_scene(run, manifest->at(bin_name), scene_id, bin_name, replay_dir);
+        const std::vector<std::string> wanted = file_lines(golden_path);
+        CHECK_EQ(done.lines.size(), wanted.size());
+        int differing = 0, scene_ticks = 0;
+        for (size_t k = 0; k < std::min(done.lines.size(), wanted.size()); ++k) {
+            scene_ticks += wanted[k].starts_with("tick ");
+            if (done.lines[k] == wanted[k]) continue;
+            if (++differing <= 5) test::note(std::format("line {}\n  want {}\n  got  {}", k + 1, wanted[k], done.lines[k]));
+        }
+        CHECK_EQ(differing, 0);
+        const std::vector<std::string> reference_takeover = file_lines(kGoldenRoute + "/" + scene_id + ".takeover.txt");
+        REQUIRE(reference_takeover.size() == 1);
+        const double difference = takeover_difference(tokens_of(reference_takeover[0]), tokens_of(done.takeover));
+        test::note(std::format("takeover: largest difference from the reference's fit {:.3e}", difference));
+        worst_takeover = std::max(worst_takeover, difference);
+        CHECK_EQ(done.page, replay_dir + "/" + scene_id + ".html");
+        CHECK_EQ(done.goal_pushes, scene_ticks);  // three goals written at every drive
+        ticks += scene_ticks;
+        goal_writes += done.goal_pushes;
+    }
+    CHECK(ticks > 700);  // four whole rollouts (181 or 182 drives each)
+    CHECK_EQ(goal_writes, ticks);
+    CHECK(worst_takeover < 1e-12);
+}
+
+TEST_CASE(the_route_teacher_refuses_what_the_reference_refuses) {
+    const spc::TrainerConfig run = golden_run();
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
+    REQUIRE(manifest.has_value());
+    const auto scenes = golden_scenes(kGoldenRoute);
+    const auto &[scene_id, bin_name] = scenes.front();
+    const std::vector<spc::AlpasimTick> ticks = ticks_of_trace(load_trace(scene_id));
+    auto never = [](std::span<const float>, bool) { return spc::CosimPolicyStep{}; };
+    auto fresh_driver = [&] {
+        auto driver = spc::AlpasimDriver::create(run, kGoldenRoute + "/" + bin_name, manifest->at(bin_name),
+                                                 route_driver_settings(""), never);
+        if (!driver) test::note(driver.error());
+        REQUIRE(driver.has_value());
+        return std::move(*driver);
+    };
+    {  // a first drive with fewer than three poses in the last 0.5 s: no motion to continue
+        spc::AlpasimTick tick = ticks[0];
+        tick.poses.erase(tick.poses.begin(), tick.poses.end() - 2);
+        auto stepped = fresh_driver()->step(tick);
+        REQUIRE(!stepped.has_value());
+        CHECK(stepped.error().find("need at least 3 poses in the last 0.5 s, got 2") != std::string::npos);
+    }
+    {  // a route of another time than the drive
+        spc::AlpasimTick tick = ticks[0];
+        tick.route_timestamp_us -= 100'000;
+        auto stepped = fresh_driver()->step(tick);
+        REQUIRE(!stepped.has_value());
+        CHECK(stepped.error().find(std::format("route timestamp does not match the drive timestep: {} != {}",
+                                               tick.route_timestamp_us, tick.time_now_us)) != std::string::npos);
+    }
+    {  // later drives need no pose history (one pose per drive), and a route without two finite waypoints keeps the
+       // goals of the drive before
+        auto driver = fresh_driver();
+        REQUIRE(driver->step(ticks[0]).has_value());
+        const spc::AlpasimGoalPoints before = *driver->route_goal_points();
+        spc::AlpasimTick tick = ticks[1];
+        REQUIRE(tick.poses.size() == 1);
+        for (size_t k = 1; k < tick.route_xy.size(); ++k) tick.route_xy[k] = {std::nan(""), std::nan("")};
+        REQUIRE(driver->step(tick).has_value());
+        CHECK(*driver->route_goal_points() == before);
+    }
 }
 
 TEST_CASE(the_driver_refuses_what_the_teacher_refuses) {

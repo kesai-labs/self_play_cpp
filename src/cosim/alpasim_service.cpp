@@ -13,11 +13,11 @@ namespace fs = std::filesystem;
 struct AlpasimService::Session {
     std::mutex tick_mutex;
     int64_t step_index = 0;
-    // TickBuffer: the ego motion since the last drive (nullopt: none submitted), the route (kept across steps)
+    // TickBuffer: the ego motion since the last drive (nullopt: none submitted), the latest route (kept across steps)
     std::optional<std::vector<AlpasimPose>> ego_trajectory;
     std::vector<AlpasimDynamicState> dynamic_states;
     int64_t images = 0;
-    bool has_route = false;
+    std::optional<AlpasimRouteMessage> route;
 
     std::mutex driver_mutex;
     std::unique_ptr<AlpasimDriver> driver;
@@ -94,11 +94,12 @@ std::expected<void, std::string> AlpasimService::submit_egomotion(const std::str
     return {};
 }
 
-std::expected<void, std::string> AlpasimService::submit_route(const std::string &session_uuid) {
+std::expected<void, std::string> AlpasimService::submit_route(const std::string &session_uuid,
+                                                              AlpasimRouteMessage route) {
     auto session = find(session_uuid);
     if (!session) return std::unexpected(session.error());
     const std::lock_guard lock((*session)->tick_mutex);
-    (*session)->has_route = true;  // the teacher drives to its own goals: only the route's presence is checked
+    (*session)->route = std::move(route);  // the session's latest route
     return {};
 }
 
@@ -117,7 +118,7 @@ std::expected<AlpasimCommand, std::string> AlpasimService::drive(const std::stri
     int64_t step_index = 0;
     std::optional<std::vector<AlpasimPose>> trajectory;
     std::vector<AlpasimDynamicState> states;
-    bool has_route = false;
+    std::optional<AlpasimRouteMessage> route;
     {
         const std::lock_guard lock(session.tick_mutex);
         step_index = session.step_index++;
@@ -126,14 +127,14 @@ std::expected<AlpasimCommand, std::string> AlpasimService::drive(const std::stri
         states = std::move(session.dynamic_states);
         session.dynamic_states.clear();
         session.images = 0;
-        has_route = session.has_route;
+        route = session.route;
     }
     if (!trajectory) {
         return std::unexpected(std::format("AlpaSim drive tick at step {} (time_now_us={}) has no ego trajectory; "
                                            "submit_egomotion_observation must precede drive().",
                                            step_index, time_now_us));
     }
-    if (!has_route) {
+    if (!route) {
         return std::unexpected(std::format("AlpaSim drive tick at step {} (time_now_us={}) has no route; submit_route "
                                            "must precede drive().",
                                            step_index, time_now_us));
@@ -150,6 +151,9 @@ std::expected<AlpasimCommand, std::string> AlpasimService::drive(const std::stri
     tick.ego.velocity_xy_rig = {states.back().linear_velocity[0], states.back().linear_velocity[1]};
     tick.ego.yaw_rate = states.back().angular_velocity[2];
     tick.actors = std::move(actors);
+    tick.poses = *trajectory;
+    tick.route_timestamp_us = route->timestamp_us;
+    tick.route_xy = std::move(route->waypoints_xy);
     auto command = session.driver->step(tick);
     if (!command) return std::unexpected(command.error());
     // record_step: the output and the poses newer than the last recorded one

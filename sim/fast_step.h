@@ -142,12 +142,55 @@ SIM_AVX512 static int collision_check_avx512(Drive *env, int agent_idx, const Si
     return -1;
 }
 
+/* at_fault_collisions_only (tape environments, sim/replay_tape.h; not in the reference): a collision counts only when
+ * the agent is at fault by the reference's own rule, is_at_fault_collision (nuPlan's: the agent moves, and the other
+ * one stands, or is hit by the agent's front, or the agent is outside its lane; not when the other one comes from
+ * behind). `hit` is the agent collision_check found. Returns the first agent, in collision_check's order, that the
+ * agent overlaps and is at fault for. When it overlaps only agents it is not at fault for, returns -1, so the step
+ * has no collision (no metric, no penalty, no stop), and ends the episode at this step through the reference's time
+ * limit: a truncation, whose last observation the value bootstrap reads like any time limit's.
+ *
+ * The agents that do not count are hidden from the reference's collision_check one by one (it skips an agent whose
+ * sim_valid is not 1) so that it finds the next one; they are valid again when this returns. The agent's own state
+ * is what compute_metrics has set by then (the lane association before the collision check), as for the reference's
+ * at-fault metric. */
+static int sim_at_fault_collision(Drive *env, int agent_idx, int hit, SimFastEnv *context) {
+    enum { SIM_COLLISION_HIDDEN = -2 };
+    int hidden = 0;
+    while (hit != -1 && !is_at_fault_collision(env, agent_idx, hit)) {
+        env->agents[hit].sim_valid = SIM_COLLISION_HIDDEN;
+        hidden++;
+        hit = collision_check_reference(env, agent_idx);
+    }
+    if (hidden == 0) {
+        return hit;
+    }
+    for (int i = 0; i < env->num_agents; i++) {
+        int index = (i < env->active_agent_count) ? env->active_agent_indices[i]
+                                                  : env->static_agent_indices[i - env->active_agent_count];
+        if (env->agents[index].sim_valid == SIM_COLLISION_HIDDEN) {
+            env->agents[index].sim_valid = 1;
+        }
+    }
+    if (hit == -1) {
+        /* c_step compares the time limit after its metrics loop; a reset is at timestep 0, and its episode ends
+         * with the first step */
+        env->episode_end_timestep = env->timestep > 0 ? env->timestep : 1;
+        context->blameless_collision = 1;
+    }
+    return hit;
+}
+
 static int collision_check(Drive *env, int agent_idx) {
     SimFastEnv *fast = sim_fast_env_for(env);
-    if (fast != NULL && fast->collision.ready) {
-        return collision_check_avx512(env, agent_idx, &fast->collision);
+    int hit = (fast != NULL && fast->collision.ready) ? collision_check_avx512(env, agent_idx, &fast->collision)
+                                                      : collision_check_reference(env, agent_idx);
+    /* the flag is the sub-environment's whichever functions run, so it is read from the thread's context itself */
+    SimFastEnv *context = t_sim_fast_env;
+    if (hit != -1 && context != NULL && context->env == env && context->at_fault_collisions_only) {
+        return sim_at_fault_collision(env, agent_idx, hit, context);
     }
-    return collision_check_reference(env, agent_idx);
+    return hit;
 }
 
 /* ---- check_red_light_violation & update_stop_sign_state --------------------------------------------------------- */

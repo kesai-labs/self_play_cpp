@@ -1,0 +1,986 @@
+/* Tape environments of log-replay training (not in the reference; README.md section 12, src/replay/README.md;
+ * sim_api.h sim_tape_maps_* and sim_vec_env_*tape*).
+ *
+ * A tape environment is a sub-environment with one policy-controlled vehicle, the ego, in which every other agent
+ * replays a logged scenario: the reference's replay mode with control_sdc_only, without its loader. The scenario is a
+ * tape of the scenario store (sim/replay_store_format.h), the map one of the store's maps, which stay loaded
+ * (SimTapeMaps), and a reset points the sub-environment at another tape. What an episode shows is, bit for bit, the
+ * first episode of a reference environment created on that scenario with the same seed
+ * (tests/replay/test_replay_tape.cpp compares observations, rewards, terminals, truncations, masks and logs).
+ *
+ * Included by sim.c after what it uses (sim_fill_drive_config, sim_map_cache_config, struct SimVecEnv,
+ * sim_fast_map_acquire) and before the SimVecEnv functions, which hand a tape SimVecEnv's calls to this file
+ * (SimVecEnv.tape). The co-simulation and viewer functions of sim_api.h are not for a tape SimVecEnv.
+ *
+ * How it works:
+ *  - Every sub-environment has its own Drive, filled from the config as sim_init_drive fills one, without init():
+ *    the map's geometry, the traffic controls and the ego's log and route are pointed at the store at every switch
+ *    (sim_tape_switch), which also seeds the sub-environment as a new environment is seeded.
+ *  - The agents of all sub-environments of one SimVecEnv are one array (SimTapeVec.agents): entry i is
+ *    sub-environment i's ego and stays where it is; the entries behind the egos are the partners of the
+ *    sub-environment that is being reset or stepped. Before a step the partners of the next frame are copied from
+ *    the tape's frame block into those entries (sim_tape_place_partners), in the block's order, which is the
+ *    reference's agent order without the agents that are not valid in the frame. The reference's own c_step (or
+ *    its fast version) then runs with no replayed agent left to move (expert_static_agent_count 0).
+ *  - A reset is c_reset's replay path, transcribed (sim_tape_reset): c_reset itself would recompute the map's speed
+ *    limits, which here are one read-only array per map, and re-pose the replayed agents from logs they do not have.
+ *  - A SimVecEnv is stepped by one thread, so its sub-environments share one fast-path context (SimVecEnv.fast[0])
+ *    and with it the step's snapshots, which stay in the core's cache.
+ *
+ * Why the results are the reference's:
+ *  1. An agent that is not valid in a frame is parked at INVALID_POSITION with sim_valid 0 (invalidate_agent). The
+ *     reference's loops over all agents skip it: collision_check and its snapshot by sim_valid and the position, the
+ *     observation's partner scan by its range test (the packer drops a scenario with a valid pose near
+ *     INVALID_POSITION), compute_agent_ttc by the position. Their results depend on the order of the remaining
+ *     agents, which is kept, and on agent indices only through the ego's first_collision_partner_idx (3).
+ *  2. What a valid replayed agent holds at a frame is in the frame's block, computed by the reference's own functions
+ *     when the store was packed (sim_replay_track_state), cosf and sinf included: sim_tape_maps_load refuses a store
+ *     packed where they give other bits. seconds_stopped is c_step's own sum: the partners are placed with the value
+ *     of the step before, and c_step adds dt or clears it as it does for every agent.
+ *  3. first_collision_partner_idx is an index into the agents, and a partner's entry changes from frame to frame.
+ *     The sub-environment keeps the partner's track and points the index at the track's entry of the current frame
+ *     before each step, or at a spare entry with the track's type when the track is not in the frame (the type is
+ *     all the reference reads through the index: the pedestrian-collision log of compute_rewards).
+ *  4. The random streams: a switch seeds as my_reseed and init do, so the first reset draws the second episode seed
+ *     of the stream, as a new environment's does. set_start_position draws reward coefficients for the ego and then
+ *     for every typed replayed agent that is valid at frame 0; the tape's header has their number and the reset
+ *     makes the draws (sim_tape_burn_reward_draws). The stagger of a sub-environment's very first episode is drawn
+ *     from the state init leaves, so the first switch also makes init's draws (sim_tape_init_draws).
+ *  5. A new environment's init leaves nothing else that its first reset does not overwrite: c_reset re-poses the
+ *     ego from its log and resets its metrics, state, coefficients, dynamics and goals.
+ *
+ * Assumptions about sim/drive (re-check them whenever it changes; the tests fail when they break):
+ *   - c_reset's replay path (drive.h, from `env->autoreset_pending = 0` to its end, without the timestep == 0
+ *     shortcut and without sample_zone_speed_limits) is what sim_tape_reset transcribes, and init's draws from
+ *     rng_state are what sim_tape_init_draws makes (begin_episode_rng, remove_bad_trajectories' and init's
+ *     set_start_position, generate_new_goals_from_route).
+ *   - c_step reads replayed agents only through env->agents and the two index lists, and moves them only through
+ *     expert_static_agent_indices.
+ *   - Nothing in a step or reset of replay mode writes the ego's log or route, the traffic controls, the road
+ *     elements or lane_speed_limit_mps (they are the store's read-only mapping and the maps' shared data).
+ *   - sample_zone_speed_limits without randomization depends on the map only.
+ */
+
+/* ---- The store's maps, resident ---------------------------------------------------------------------------- */
+
+typedef struct SimTapeMap {
+    char *path;                   /* <map folder>/<file>: the map cache's key, and Drive.map_name of its tapes */
+    struct SharedMapData *shared; /* the map cache's entry; sim_tape_maps_load holds one reference to it */
+    const SimFastMap *fast;       /* the fast paths' side table (one user held), or NULL when it cannot be built */
+    float *lane_speed_limit_mps;  /* [road elements]: sample_zone_speed_limits without randomization */
+} SimTapeMap;
+
+struct SimTapeMaps {
+    const SimReplayStore *store;
+    Drive cache_config; /* the config keys the cached geometry depends on (sim_map_cache_config) */
+    int count;
+    SimTapeMap *maps;
+    int users; /* tape SimVecEnvs alive (atomic) */
+};
+
+/* The checks of a config for tape environments: the reference's own, the mode this file transcribes, and what the
+ * store was packed for. */
+static int sim_tape_check_config(const SimEnvConfig *c, const SimReplayStoreHeader *header, char *error,
+                                 size_t error_capacity) {
+    if (sim_validate_env_config(c, error, error_capacity) != 0) {
+        return -1;
+    }
+    if (c->simulation_mode != SIM_SIMULATION_MODE_REPLAY || c->control_mode != SIM_CONTROL_MODE_CONTROL_SDC_ONLY
+        || c->sdc_controller != SIM_CONTROLLER_POLICY) {
+        return sim_fail(error, error_capacity, "a tape environment needs simulation_mode replay, control_mode "
+                                               "control_sdc_only and sdc_controller policy");
+    }
+    if (c->goal_source != SIM_GOAL_SOURCE_ROUTE) {
+        return sim_fail(error, error_capacity, "a tape environment needs goal_source route");
+    }
+    if (c->init_step != 0) {
+        return sim_fail(error, error_capacity, "a tape environment starts at frame 0: init_step must be 0, got %d",
+                        c->init_step);
+    }
+    if (!c->use_neighbor_cache) {
+        return sim_fail(error, error_capacity, "a tape environment needs use_neighbor_cache");
+    }
+    if (c->speed_limit_random_prob != 0.0) {
+        return sim_fail(error, error_capacity, "a tape environment shares one map's speed limits among its "
+                                               "sub-environments: speed_limit_random_prob must be 0");
+    }
+    if (c->partner_blindness_prob != 0.0 || c->phantom_braking_prob != 0.0 || c->scripted_pedestrian_ratio != 0.0) {
+        return sim_fail(error, error_capacity, "a tape environment has one policy agent: partner_blindness_prob, "
+                                               "phantom_braking_prob and scripted_pedestrian_ratio must be 0");
+    }
+    if (header->min_frame_count != header->max_frame_count
+        || (int64_t) c->scenario_length + 1 != (int64_t) header->max_frame_count) {
+        return sim_fail(error, error_capacity, "the store's tapes have %u to %u frames and are packed for episodes of "
+                                               "one frame less; scenario_length is %d",
+                        header->min_frame_count, header->max_frame_count, c->scenario_length);
+    }
+    return 0;
+}
+
+/* FNV-1a 64 and the size of a file (SimReplayStoreMap.file_hash, file_bytes). 0, or -1 when it cannot be read. */
+static int sim_tape_file_hash(const char *path, uint64_t *hash_out, uint64_t *bytes_out) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return -1;
+    }
+    uint64_t hash = UINT64_C(14695981039346656037);
+    uint64_t bytes = 0;
+    unsigned char buffer[1 << 16];
+    size_t got;
+    while ((got = fread(buffer, 1, sizeof buffer, file)) > 0) {
+        for (size_t i = 0; i < got; i++) {
+            hash ^= buffer[i];
+            hash *= UINT64_C(1099511628211);
+        }
+        bytes += got;
+    }
+    int failed = ferror(file);
+    fclose(file);
+    if (failed) {
+        return -1;
+    }
+    *hash_out = hash;
+    *bytes_out = bytes;
+    return 0;
+}
+
+/* The fields of a Drive that the map functions read (sim_fast_map_build, sample_zone_speed_limits), from a cache
+ * entry. */
+static void sim_tape_map_view(Drive *view, const struct SharedMapData *shared) {
+    memset(view, 0, sizeof *view);
+    view->road_elements = shared->road_elements;
+    view->num_road_elements = shared->num_road_elements;
+    view->grid_map = shared->grid_map;
+    view->neighbor_offsets = shared->neighbor_offsets;
+    view->lane_graph = shared->lane_graph;
+}
+
+/* Loads map `index` of the store into the map cache and fills maps->maps[index]. The caller holds
+ * g_sim_map_cache_mutex. */
+static int sim_tape_map_load(SimTapeMaps *maps, int index, const char *map_dir, char *error, size_t error_capacity) {
+    const SimReplayStoreMap *entry = sim_replay_store_map(maps->store, index);
+    SimTapeMap *map = &maps->maps[index];
+    size_t path_bytes = strlen(map_dir) + 1 + strlen(entry->file) + 1;
+    map->path = (char *) malloc(path_bytes);
+    if (map->path == NULL) {
+        return sim_fail(error, error_capacity, "out of memory for the path of map %s", entry->file);
+    }
+    snprintf(map->path, path_bytes, "%s/%s", map_dir, entry->file);
+    uint64_t hash = 0;
+    uint64_t bytes = 0;
+    if (sim_tape_file_hash(map->path, &hash, &bytes) != 0) {
+        return sim_fail(error, error_capacity, "the store's map %s cannot be read", map->path);
+    }
+    if (bytes != entry->file_bytes || hash != entry->file_hash) {
+        return sim_fail(error, error_capacity, "%s is not the map file the store was packed with (size or hash "
+                                               "differ)",
+                        map->path);
+    }
+    const char *paths[1] = {map->path};
+    if (preload_map_cache(&maps->cache_config, paths, 1) < 0) {
+        return sim_fail(error, error_capacity, "the store's map %s cannot be loaded (reason on stderr)", map->path);
+    }
+    Drive probe = maps->cache_config;
+    probe.map_name = map->path;
+    map->shared = map_cache_lookup(&probe);
+    if (map->shared == NULL) {
+        release_preloaded_map_cache(&maps->cache_config, paths, 1);
+        return sim_fail(error, error_capacity, "the map cache lost %s", map->path);
+    }
+    if ((uint32_t) map->shared->num_road_elements != entry->road_count) {
+        return sim_fail(error, error_capacity, "%s has %d road elements, the store's table says %u", map->path,
+                        map->shared->num_road_elements, entry->road_count);
+    }
+    Drive view;
+    sim_tape_map_view(&view, map->shared);
+    map->fast = sim_fast_map_acquire(&view);
+    map->lane_speed_limit_mps = (float *) malloc((size_t) map->shared->num_road_elements * sizeof(float));
+    if (map->lane_speed_limit_mps == NULL) {
+        return sim_fail(error, error_capacity, "out of memory for the speed limits of map %s", map->path);
+    }
+    /* init's sample_zone_speed_limits; with speed_limit_random_prob 0 it reads the road elements only */
+    view.lane_speed_limit_mps = map->lane_speed_limit_mps;
+    sample_zone_speed_limits(&view);
+    return 0;
+}
+
+/* Frees what sim_tape_map_load took for one map (also after it failed halfway). The caller holds
+ * g_sim_map_cache_mutex. */
+static void sim_tape_map_unload(SimTapeMaps *maps, SimTapeMap *map) {
+    sim_fast_map_release(map->fast);
+    if (map->shared != NULL) {
+        const char *paths[1] = {map->path};
+        release_preloaded_map_cache(&maps->cache_config, paths, 1);
+    }
+    free(map->lane_speed_limit_mps);
+    free(map->path);
+    memset(map, 0, sizeof *map);
+}
+
+int sim_tape_maps_release(SimTapeMaps *maps, char *error, size_t error_capacity) {
+    if (maps == NULL) {
+        return 0;
+    }
+    int users = __atomic_load_n(&maps->users, __ATOMIC_SEQ_CST);
+    if (users != 0) {
+        return sim_fail(error, error_capacity, "%d tape SimVecEnvs still use the maps", users);
+    }
+    pthread_mutex_lock(&g_sim_map_cache_mutex);
+    for (int i = 0; i < maps->count; i++) {
+        sim_tape_map_unload(maps, &maps->maps[i]);
+    }
+    pthread_mutex_unlock(&g_sim_map_cache_mutex);
+    free(maps->maps);
+    free(maps);
+    return 0;
+}
+
+SimTapeMaps *sim_tape_maps_load(const SimEnvConfig *config, const SimReplayStore *store, const char *map_dir,
+                                char *error, size_t error_capacity) {
+    const SimReplayStoreHeader *header = sim_replay_store_header(store);
+    if (sim_tape_check_config(config, header, error, error_capacity) != 0) {
+        return NULL;
+    }
+    if (header->trig_fingerprint != sim_replay_trig_fingerprint()) {
+        sim_fail(error, error_capacity, "the store was packed where cosf and sinf give other bits than here (pack "
+                                        "where you train)");
+        return NULL;
+    }
+    /* a step of the config must be a frame of every tape: the replayed agents move one frame per step */
+    for (uint32_t i = 0; i < header->scenario_count; i++) {
+        double log_dt = (double) sim_replay_store_tape(store, (int) i)->log_dt;
+        if (!(fabs(log_dt - config->dt) <= 0.01 * config->dt)) {
+            sim_fail(error, error_capacity, "scenario %u (%s) has %g s between two frames, the config steps %g s", i,
+                     sim_replay_store_scenario_id(store, (int) i), log_dt, config->dt);
+            return NULL;
+        }
+    }
+    SimTapeMaps *maps = (SimTapeMaps *) calloc(1, sizeof(SimTapeMaps));
+    SimTapeMap *entries = (SimTapeMap *) calloc(header->map_count, sizeof(SimTapeMap));
+    if (maps == NULL || entries == NULL
+        || sim_map_cache_config(config, 1, maps == NULL ? &(Drive) {0} : &maps->cache_config, error, error_capacity)
+               != 0) {
+        if (maps == NULL || entries == NULL) {
+            sim_fail(error, error_capacity, "out of memory for %u maps", header->map_count);
+        }
+        free(maps);
+        free(entries);
+        return NULL;
+    }
+    maps->store = store;
+    maps->maps = entries;
+    pthread_mutex_lock(&g_sim_map_cache_mutex);
+    int status = 0;
+    for (uint32_t i = 0; i < header->map_count && status == 0; i++) {
+        maps->count = (int) i + 1;
+        status = sim_tape_map_load(maps, (int) i, map_dir, error, error_capacity);
+    }
+    pthread_mutex_unlock(&g_sim_map_cache_mutex);
+    if (status != 0) {
+        sim_tape_maps_release(maps, NULL, 0);
+        return NULL;
+    }
+    return maps;
+}
+
+int sim_tape_maps_count(const SimTapeMaps *maps) {
+    return maps->count;
+}
+
+/* ---- The sub-environments ---------------------------------------------------------------------------------- */
+
+typedef struct SimTapeEnv {
+    const SimReplayTapeHeader *tape;  /* the scenario being played; NULL before the first reset */
+    const SimReplayTapeFrame *frames; /* the tape's frame table */
+    const unsigned char *track_types; /* the tape's agent types by track */
+    const uint16_t *partner_tracks;   /* the tracks of the partners placed last: the current frame's block */
+    uint32_t partner_count;
+    uint32_t scenario;
+    uint64_t seed;                    /* the seed the scenario was switched in with (Drive.init_seed) */
+    uint32_t collision_track;         /* the ego's first collision partner of the episode, or SIM_REPLAY_NO_TRACK */
+    int blameless_collision;          /* at_fault_collisions_only excused a collision in this episode */
+    int has_next;                     /* sim_vec_env_tape_next: the next reset takes next_scenario and next_seed */
+    uint32_t next_scenario;
+    uint64_t next_seed;
+    const SimFastMap *fast_map;       /* the tape's map's side table */
+    Rng scenario_rng;                 /* draws each episode's scenario and seed */
+    TrafficControlElement *traffic;   /* [traffic_capacity]: the scenario's traffic controls, pointing into the tape */
+    uint32_t traffic_capacity;
+    Log log;                          /* Drive.logs: the ego's log of the episode */
+} SimTapeEnv;
+
+struct SimTapeVec {
+    const SimReplayStore *store;
+    SimTapeMaps *maps;
+    int env_count;
+    int partner_capacity;       /* the store's max_partner_count + 1: the partners of one frame and the spare entry */
+    Agent *agents;              /* [env_count + partner_capacity]: the egos, then the partners of the sub-environment
+                                   being reset or stepped */
+    int *indices;               /* [env_count + partner_capacity]: 0, 1, 2, ...; the index lists point into it */
+    float *seconds;             /* [max_frame_count + 1]: seconds_stopped after k stopped steps, dt added k times */
+    Drive *drives;              /* [env_count]: SimVecEnv.envs[i] = &drives[i] */
+    SimTapeEnv *envs;           /* [env_count] */
+    uint32_t dataset_count;
+    double *dataset_cumulative; /* [dataset_count]: the share of the draws up to and including each dataset */
+    SimTapeStats stats;
+};
+
+/* The sub-environment's context for sim_enter: the SimVecEnv's one, pointed at it. */
+static void sim_tape_point_context(const SimVecEnv *vec, int env_idx) {
+    SimFastEnv *fast = &vec->fast[0];
+    fast->env = vec->envs[env_idx];
+    fast->map = vec->tape->envs[env_idx].fast_map;
+}
+
+static int sim_tape_fast_maps_complete(const SimVecEnv *vec) {
+    const SimTapeMaps *maps = vec->tape->maps;
+    for (int i = 0; i < maps->count; i++) {
+        if (maps->maps[i].fast == NULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A broken invariant of this file or a store that did not pass sim_replay_store_check_tape: a step has no way to
+ * report it, and going on would train on garbage. */
+__attribute__((noreturn, format(printf, 1, 2))) static void sim_tape_abort(const char *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    fprintf(stderr, "sim: tape environment: ");
+    vfprintf(stderr, format, arguments);
+    fprintf(stderr, "\n");
+    va_end(arguments);
+    abort();
+}
+
+/* The scenario and the seed of a sub-environment's next episode: a dataset by weight, one of its scenarios, and the
+ * seed a new environment on it is created with. */
+static void sim_tape_draw(const SimTapeVec *tv, SimTapeEnv *te, uint32_t *scenario, uint64_t *seed) {
+    double u = (double) (rng_next(&te->scenario_rng) >> 11) * 0x1.0p-53; /* [0, 1) */
+    uint32_t dataset_idx = 0;
+    while (dataset_idx + 1 < tv->dataset_count && u >= tv->dataset_cumulative[dataset_idx]) {
+        dataset_idx++;
+    }
+    const SimReplayStoreDataset *dataset = sim_replay_store_dataset(tv->store, (int) dataset_idx);
+    *scenario = dataset->first_scenario + (uint32_t) rng_below(&te->scenario_rng, (int) dataset->scenario_count);
+    *seed = rng_next(&te->scenario_rng) >> 1; /* 63 bits, as every seed of the simulator */
+}
+
+/* generate_reward_coefs for `count` agents nobody reads: the draws set_start_position makes for the typed replayed
+ * agents that are valid at frame 0 (it draws only with reward_randomization). */
+static void sim_tape_burn_reward_draws(Drive *env, uint32_t count) {
+    if (!env->reward_randomization) {
+        return;
+    }
+    Agent unused;
+    for (uint32_t i = 0; i < count; i++) {
+        generate_reward_coefs(env, &unused);
+    }
+}
+
+/* The partners of the tape's `frame` into the entries behind the egos, as the reference's replayed agents are at
+ * that frame (sim/replay_store_format.h says what a block holds). before_step: seconds_stopped is the value of the
+ * step before, which c_step's own update turns into the frame's; else the frame's. */
+static void sim_tape_place_partners(const SimTapeVec *tv, Drive *env, SimTapeEnv *te, uint32_t frame,
+                                    int before_step) {
+    const unsigned char *base = (const unsigned char *) te->tape;
+    const uint32_t count = te->frames[frame].count;
+    if (count >= (uint32_t) tv->partner_capacity) {
+        sim_tape_abort("scenario %u frame %u has %u partners, the store's header says at most %d", te->scenario, frame,
+                       count, tv->partner_capacity - 1);
+    }
+    te->partner_count = count;
+    te->partner_tracks = NULL;
+    env->static_agent_count = (int) count;
+    env->num_agents = env->active_agent_count + (int) count;
+    if (count == 0) {
+        return;
+    }
+    const void *block = base + te->frames[frame].block_offset;
+    const float *x = sim_replay_block_floats(block, count, SIM_REPLAY_X);
+    const float *y = sim_replay_block_floats(block, count, SIM_REPLAY_Y);
+    const float *z = sim_replay_block_floats(block, count, SIM_REPLAY_Z);
+    const float *heading = sim_replay_block_floats(block, count, SIM_REPLAY_HEADING);
+    const float *cos_heading = sim_replay_block_floats(block, count, SIM_REPLAY_COS);
+    const float *sin_heading = sim_replay_block_floats(block, count, SIM_REPLAY_SIN);
+    const float *vx = sim_replay_block_floats(block, count, SIM_REPLAY_VX);
+    const float *vy = sim_replay_block_floats(block, count, SIM_REPLAY_VY);
+    const float *speed_signed = sim_replay_block_floats(block, count, SIM_REPLAY_SPEED_SIGNED);
+    const float *length = sim_replay_block_floats(block, count, SIM_REPLAY_LENGTH);
+    const float *width = sim_replay_block_floats(block, count, SIM_REPLAY_WIDTH);
+    const float *height = sim_replay_block_floats(block, count, SIM_REPLAY_HEIGHT);
+    const float *radius = sim_replay_block_floats(block, count, SIM_REPLAY_RADIUS);
+    const uint16_t *track = sim_replay_block_indices(block, count, SIM_REPLAY_TRACK);
+    const uint16_t *previous = sim_replay_block_indices(block, count, SIM_REPLAY_PREVIOUS);
+    const uint16_t *stopped_steps = sim_replay_block_indices(block, count, SIM_REPLAY_STOPPED_STEPS);
+    /* the frame before, where a partner's previous pose is (move_expert takes it from the log's frame before) */
+    const uint32_t before_count = frame > 0 ? te->frames[frame - 1].count : 0;
+    const void *before = before_count > 0 ? base + te->frames[frame - 1].block_offset : block;
+    const float *before_x = sim_replay_block_floats(before, before_count, SIM_REPLAY_X);
+    const float *before_y = sim_replay_block_floats(before, before_count, SIM_REPLAY_Y);
+    const float *before_cos = sim_replay_block_floats(before, before_count, SIM_REPLAY_COS);
+    const float *before_sin = sim_replay_block_floats(before, before_count, SIM_REPLAY_SIN);
+    Agent *partners = tv->agents + tv->env_count;
+    for (uint32_t i = 0; i < count; i++) {
+        Agent *agent = &partners[i];
+        agent->id = track[i];
+        agent->type = te->track_types[track[i]];
+        agent->sim_x = x[i];
+        agent->sim_y = y[i];
+        agent->sim_z = z[i];
+        agent->sim_heading = heading[i];
+        agent->cos_heading = cos_heading[i];
+        agent->sin_heading = sin_heading[i];
+        agent->sim_vx = vx[i];
+        agent->sim_vy = vy[i];
+        agent->sim_speed = fabsf(speed_signed[i]); /* update_agent_speed: the signed speed is copysignf(speed, ..) */
+        agent->sim_speed_signed = speed_signed[i];
+        agent->sim_length = length[i];
+        agent->sim_width = width[i];
+        agent->sim_height = height[i];
+        agent->radius = radius[i];
+        uint32_t from = previous[i];
+        if (from == SIM_REPLAY_NO_SLOT) {
+            /* not valid one frame earlier (or frame 0): copy_pose_to_prev */
+            agent->prev_x = x[i];
+            agent->prev_y = y[i];
+            agent->prev_cos_heading = cos_heading[i];
+            agent->prev_sin_heading = sin_heading[i];
+        } else {
+            if (from >= before_count) {
+                sim_tape_abort("scenario %u frame %u entry %u names entry %u of a frame with %u", te->scenario, frame,
+                               i, from, before_count);
+            }
+            agent->prev_x = before_x[from];
+            agent->prev_y = before_y[from];
+            agent->prev_cos_heading = before_cos[from];
+            agent->prev_sin_heading = before_sin[from];
+        }
+        uint32_t stopped = stopped_steps[i];
+        if (stopped > frame) {
+            sim_tape_abort("scenario %u frame %u entry %u stood for %u steps", te->scenario, frame, i, stopped);
+        }
+        agent->seconds_stopped = tv->seconds[before_step && stopped > 0 ? stopped - 1 : stopped];
+    }
+    te->partner_tracks = track;
+}
+
+/* Before a step: the ego's first_collision_partner_idx at the entry its partner has in the frame just placed. */
+static void sim_tape_link_collision_partner(const SimTapeVec *tv, const SimTapeEnv *te, Agent *ego) {
+    if (te->collision_track == SIM_REPLAY_NO_TRACK) {
+        ego->first_collision_partner_idx = -1;
+        return;
+    }
+    for (uint32_t i = 0; i < te->partner_count; i++) {
+        if (te->partner_tracks[i] == te->collision_track) {
+            ego->first_collision_partner_idx = tv->env_count + (int) i;
+            return;
+        }
+    }
+    /* not in this frame: the spare entry behind the partners stands in with what the reference reads of it */
+    Agent *spare = &tv->agents[tv->env_count + (int) te->partner_count];
+    spare->id = (int) te->collision_track;
+    spare->type = te->track_types[te->collision_track];
+    ego->first_collision_partner_idx = tv->env_count + (int) te->partner_count;
+}
+
+/* After a step or reset: the track behind the ego's first_collision_partner_idx. */
+static void sim_tape_note_collision_partner(const SimTapeVec *tv, SimTapeEnv *te, const Agent *ego) {
+    int entry = ego->first_collision_partner_idx - tv->env_count;
+    if (ego->first_collision_partner_idx < 0) {
+        te->collision_track = SIM_REPLAY_NO_TRACK;
+    } else if (entry >= 0 && (uint32_t) entry < te->partner_count) {
+        te->collision_track = te->partner_tracks[entry];
+    }
+    /* else the spare entry: the track stays */
+}
+
+/* The scenario's traffic controls as load_traffic_record and load_traffic_phase_section leave them, with the states
+ * and the controlled lanes in the tape. */
+static void sim_tape_point_traffic(SimTapeEnv *te, Drive *env) {
+    const SimReplayTapeHeader *tape = te->tape;
+    const unsigned char *base = (const unsigned char *) tape;
+    if (tape->traffic_count > te->traffic_capacity) {
+        uint32_t capacity = (tape->traffic_count + 15u) / 16u * 16u;
+        TrafficControlElement *grown
+            = (TrafficControlElement *) realloc(te->traffic, (size_t) capacity * sizeof(TrafficControlElement));
+        if (grown == NULL) {
+            sim_tape_abort("out of memory for %u traffic controls", tape->traffic_count);
+        }
+        te->traffic = grown;
+        te->traffic_capacity = capacity;
+    }
+    const SimReplayTapeTraffic *table = (const SimReplayTapeTraffic *) (base + tape->traffic_offset);
+    for (uint32_t k = 0; k < tape->traffic_count; k++) {
+        const SimReplayTapeTraffic *from = &table[k];
+        TrafficControlElement *to = &te->traffic[k];
+        to->type = from->type;
+        to->state_size = (int) from->state_count;
+        to->states = from->state_count > 0 ? (int *) (uintptr_t) (base + from->states_offset) : NULL;
+        memcpy(to->stop_line, from->stop_line, sizeof to->stop_line);
+        to->heading = from->heading;
+        to->num_controlled_lanes = (int) from->controlled_count;
+        to->controlled_lanes
+            = from->controlled_count > 0 ? (int *) (uintptr_t) (base + from->controlled_offset) : NULL;
+        to->junction_id = from->junction_id;
+    }
+    env->traffic_elements = te->traffic;
+    env->num_traffic_elements = (int) tape->traffic_count;
+}
+
+/* What init draws from rng_state after its begin_episode_rng, in a replay environment with goals from the route: the
+ * state the stagger of the first episode is drawn from (c_reset). The ego is the only agent in the lists. */
+static void sim_tape_init_draws(Drive *env, const SimTapeEnv *te, Agent *ego) {
+    const SimReplayTapeHeader *tape = te->tape;
+    /* remove_bad_trajectories' set_start_position: the ego, then the typed replayed agents valid at frame 0, among
+     * them the one it is about to take out of frame 0 */
+    uint32_t removed_draws
+        = tape->removed_track != SIM_REPLAY_NO_TRACK && te->track_types[tape->removed_track] != UNKNOWN ? 1u : 0u;
+    set_start_position(env);
+    sim_tape_burn_reward_draws(env, tape->reset_draw_count + removed_draws);
+    /* init's own set_start_position, after the removal */
+    set_start_position(env);
+    sim_tape_burn_reward_draws(env, tape->reset_draw_count);
+    generate_new_goals_from_route(env, ego);
+}
+
+/* Points sub-environment env_idx at its next scenario: the state a new environment on that scenario has when
+ * sim_init_drive returns, as far as its first reset and episode read it. */
+static void sim_tape_switch(SimVecEnv *vec, int env_idx) {
+    SimTapeVec *tv = vec->tape;
+    SimTapeEnv *te = &tv->envs[env_idx];
+    Drive *env = vec->envs[env_idx];
+    uint32_t scenario;
+    uint64_t seed;
+    if (te->has_next) {
+        scenario = te->next_scenario;
+        seed = te->next_seed;
+        te->has_next = 0;
+    } else {
+        sim_tape_draw(tv, te, &scenario, &seed);
+    }
+    const SimReplayTapeHeader *tape = sim_replay_store_tape(tv->store, (int) scenario);
+    const unsigned char *base = (const unsigned char *) tape;
+    if (tape->scenario != scenario || tape->frame_count != (uint32_t) env->scenario_length + 1u
+        || tape->map >= (uint32_t) tv->maps->count || tape->track_count < 1) {
+        sim_tape_abort("scenario %u's tape is not its scenario (run spc_replay_pack check on the store)", scenario);
+    }
+    const SimTapeMap *map = &tv->maps->maps[tape->map];
+    te->tape = tape;
+    te->frames = (const SimReplayTapeFrame *) (base + tape->frames_offset);
+    te->track_types = base + tape->track_types_offset;
+    te->partner_tracks = NULL;
+    te->partner_count = 0;
+    te->scenario = scenario;
+    te->seed = seed;
+    te->collision_track = SIM_REPLAY_NO_TRACK;
+    te->blameless_collision = 0;
+    te->fast_map = map->fast;
+    vec->fast[0].map = map->fast;
+    tv->stats.episodes++;
+
+    /* load_map_binary and init: the map, borrowed like a cache hit, and the scenario's own data */
+    env->map_name = map->path;
+    env->road_elements = map->shared->road_elements;
+    env->num_road_elements = map->shared->num_road_elements;
+    env->grid_map = map->shared->grid_map;
+    env->neighbor_offsets = map->shared->neighbor_offsets;
+    env->lane_graph = map->shared->lane_graph;
+    env->lane_speed_limit_mps = map->lane_speed_limit_mps;
+    sim_tape_point_traffic(te, env);
+    memcpy(env->scenario_id, sim_replay_store_scenario_id(tv->store, (int) scenario), sizeof env->scenario_id);
+    const uint32_t dataset = sim_replay_store_scenario(tv->store, (int) scenario)->dataset;
+    memcpy(env->dataset_name, sim_replay_store_dataset(tv->store, (int) dataset)->name, sizeof env->dataset_name);
+    env->log_length = (int) tape->frame_count;
+    env->log_dt = tape->log_dt;
+
+    /* agent 0 as load_agent_record and set_active_agents leave it: the logs and the route are the tape's */
+    Agent *ego = &tv->agents[env_idx];
+    const size_t frames = tape->frame_count;
+    float *log = (float *) (uintptr_t) (base + tape->ego_log_offset);
+    memset(ego, 0, sizeof *ego);
+    ego->id = 0;
+    ego->type = tape->ego_type;
+    ego->trajectory_size = (int) tape->frame_count;
+    ego->log_trajectory_x = log;
+    ego->log_trajectory_y = log + frames;
+    ego->log_trajectory_z = log + 2 * frames;
+    ego->log_heading = log + 3 * frames;
+    ego->log_velocity_x = log + 4 * frames;
+    ego->log_velocity_y = log + 5 * frames;
+    ego->log_length = log + 6 * frames;
+    ego->log_width = log + 7 * frames;
+    ego->log_height = log + 8 * frames;
+    ego->log_valid = (int *) (log + SIM_REPLAY_EGO_FLOAT_ARRAYS * frames);
+    ego->route_length = (int) tape->route_length;
+    ego->route = (int *) (uintptr_t) (base + tape->route_offset);
+    ego->gt_goal_x = tape->gt_goal[0];
+    ego->gt_goal_y = tape->gt_goal[1];
+    ego->gt_goal_z = tape->gt_goal[2];
+    ego->mark_as_expert = tape->ego_mark_as_expert;
+    ego->active_agent = 1;
+    ego->controller = env->sdc_controller;
+    invalidate_agent(ego);
+    env->static_agent_count = 0;
+    env->num_agents = env->active_agent_count;
+
+    /* my_reseed with the scenario's seed, then init's begin_episode_rng: the reset draws the stream's second seed */
+    env->init_seed = seed;
+    rng_seed(&env->seed_stream_rng, seed);
+    begin_episode_rng(env);
+    if (env->first_reset_pending && env->stagger_first_episode && !env->eval_mode) {
+        sim_tape_init_draws(env, te, ego);
+    }
+}
+
+/* c_reset in replay mode for a sub-environment that was just switched (see the file comment). */
+static void sim_tape_reset(SimVecEnv *vec, int env_idx) {
+    SimTapeVec *tv = vec->tape;
+    SimTapeEnv *te = &tv->envs[env_idx];
+    Drive *env = vec->envs[env_idx];
+    env->autoreset_pending = 0;
+    env->episode_end_timestep = env->scenario_length;
+    if (env->first_reset_pending) {
+        env->first_reset_pending = 0;
+        // first episode after creation ends early so sub-envs do not run their episodes in lockstep
+        if (env->stagger_first_episode && !env->eval_mode) {
+            int offset_range = env->scenario_length - env->init_step - env->init_step_min_horizon;
+            env->episode_end_timestep -= rng_below(&env->rng_state, offset_range + 1);
+        }
+    }
+    env->timestep = env->init_step;
+
+    begin_episode_rng(env);
+    /* sample_zone_speed_limits: the map's limits are in place (sim_tape_map_load) */
+
+    /* set_start_position: the ego, then the reference's draws for the replayed agents, then the agents themselves */
+    env->static_agent_count = 0;
+    env->num_agents = env->active_agent_count;
+    set_start_position(env);
+    sim_tape_burn_reward_draws(env, te->tape->reset_draw_count);
+    sim_tape_place_partners(tv, env, te, 0, 0);
+    for (int x = 0; x < env->active_agent_count; x++) {
+        env->logs[x] = (Log) {0};
+        int agent_idx = env->active_agent_indices[x];
+        Agent *agent = &env->agents[agent_idx];
+
+        reset_agent_metrics(env, agent_idx);
+        reset_agent_state(agent);
+        sample_erratic_flags(env, agent);
+        generate_reward_coefs(env, agent);
+        if (agent->sim_valid == 1) {
+            init_dynamics_state_from_log(env, agent);
+        }
+
+        if (env->goal_source == GOAL_SOURCE_GT || env->goal_source == GOAL_SOURCE_GT_MAP) {
+            generate_new_goals_from_log(env, agent);
+        } else {
+            generate_new_goals_from_route(env, agent);
+        }
+        compute_metrics(env, agent_idx, x);
+        restore_goal_reached_at_reset(agent, &env->logs[x]);
+    }
+    update_rollout_masks(env);
+    compute_observations(env);
+    sim_tape_note_collision_partner(tv, te, &tv->agents[env_idx]);
+}
+
+/* at_fault_collisions_only: collision_check (sim/fast_step.h) says when it excused a collision. */
+static void sim_tape_count_blameless(SimVecEnv *vec, SimTapeEnv *te) {
+    SimFastEnv *context = &vec->fast[0];
+    if (context->blameless_collision) {
+        context->blameless_collision = 0;
+        if (!te->blameless_collision) {
+            te->blameless_collision = 1;
+            vec->tape->stats.blameless_collisions++;
+        }
+    }
+}
+
+/* sim_vec_env_reset_one for a tape sub-environment, between sim_enter and sim_leave: another scenario, then its
+ * reset. */
+static void sim_tape_reset_one(SimVecEnv *vec, int env_idx) {
+    sim_tape_switch(vec, env_idx);
+    sim_tape_reset(vec, env_idx);
+    sim_tape_count_blameless(vec, &vec->tape->envs[env_idx]);
+}
+
+/* sim_vec_env_step_one for a tape sub-environment, between sim_enter and sim_leave. */
+static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
+    SimTapeVec *tv = vec->tape;
+    SimTapeEnv *te = &tv->envs[env_idx];
+    Drive *env = vec->envs[env_idx];
+    if (te->tape == NULL) {
+        sim_tape_abort("sub-environment %d is stepped before its first reset", env_idx);
+    }
+    if (env->autoreset_pending) {
+        /* c_step's first statements, then the reset it would run: here on another scenario */
+        memset(env->rewards, 0, env->active_agent_count * sizeof(float));
+        memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
+        memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));
+        sim_tape_reset_one(vec, env_idx);
+        return;
+    }
+    uint32_t next = (uint32_t) (env->timestep + 1);
+    if (env->timestep < 0 || next >= te->tape->frame_count) {
+        sim_tape_abort("sub-environment %d steps to frame %u of a tape with %u", env_idx, next,
+                       te->tape->frame_count);
+    }
+    Agent *ego = &tv->agents[env_idx];
+    /* the replayed agents' move_expert, then the reference's step for the ego */
+    sim_tape_place_partners(tv, env, te, next, 1);
+    sim_tape_link_collision_partner(tv, te, ego);
+    tv->stats.steps++;
+    tv->stats.partner_steps += te->partner_count;
+    c_step(env);
+    sim_tape_note_collision_partner(tv, te, ego);
+    sim_tape_count_blameless(vec, te);
+}
+
+/* sim_test_agent_state: agent 0 is the sub-environment's ego, agent k >= 1 entry k - 1 of the partners placed last,
+ * which are this sub-environment's only until another one of the SimVecEnv is reset or stepped. */
+static const Agent *sim_tape_test_agent(const SimVecEnv *vec, int env_idx, int agent_idx) {
+    const SimTapeVec *tv = vec->tape;
+    if (agent_idx <= 0) {
+        return &tv->agents[env_idx];
+    }
+    if ((uint32_t) agent_idx > tv->envs[env_idx].partner_count) {
+        sim_tape_abort("sub-environment %d has %u partners in its frame, agent %d was asked for", env_idx,
+                       tv->envs[env_idx].partner_count, agent_idx);
+    }
+    return &tv->agents[tv->env_count + agent_idx - 1];
+}
+
+/* sim_vec_env_reseed: the generators that draw the scenarios; a scenario brings its own seed for the simulator. */
+static void sim_tape_reseed(SimVecEnv *vec, const uint64_t *seeds) {
+    for (int i = 0; i < vec->env_count; i++) {
+        rng_seed(&vec->tape->envs[i].scenario_rng, seeds[i]);
+    }
+}
+
+/* Frees a tape SimVecEnv's own memory (sim_vec_env_destroy; also a half-built one). */
+static void sim_tape_destroy(SimVecEnv *vec) {
+    SimTapeVec *tv = vec->tape;
+    if (tv != NULL) {
+        if (tv->envs != NULL) {
+            for (int i = 0; i < tv->env_count; i++) {
+                free(tv->envs[i].traffic);
+            }
+        }
+        if (tv->maps != NULL) {
+            __atomic_sub_fetch(&tv->maps->users, 1, __ATOMIC_SEQ_CST);
+        }
+        free(tv->agents);
+        free(tv->indices);
+        free(tv->seconds);
+        free(tv->drives);
+        free(tv->envs);
+        free(tv->dataset_cumulative);
+        free(tv);
+    }
+    if (vec->fast != NULL) {
+        sim_fast_env_free_scratch(&vec->fast[0]);
+    }
+    free(vec->envs);
+    free(vec->fast);
+    free(vec->first_rows);
+    free(vec);
+}
+
+/* The draw's shares of the datasets from the caller's weights (NULL: every scenario is as likely as any other). */
+static int sim_tape_dataset_shares(SimTapeVec *tv, const double *weights, char *error, size_t error_capacity) {
+    const SimReplayStoreHeader *header = sim_replay_store_header(tv->store);
+    tv->dataset_count = header->dataset_count;
+    tv->dataset_cumulative = (double *) calloc(header->dataset_count, sizeof(double));
+    if (tv->dataset_cumulative == NULL) {
+        return sim_fail(error, error_capacity, "out of memory for %u datasets", header->dataset_count);
+    }
+    double total = 0.0;
+    for (uint32_t d = 0; d < header->dataset_count; d++) {
+        double weight = weights != NULL ? weights[d]
+                                        : (double) sim_replay_store_dataset(tv->store, (int) d)->scenario_count;
+        if (!isfinite(weight) || weight < 0.0) {
+            return sim_fail(error, error_capacity, "the weight of dataset %u (%s) is %g; it must be finite and >= 0",
+                            d, sim_replay_store_dataset(tv->store, (int) d)->name, weight);
+        }
+        total += weight;
+        tv->dataset_cumulative[d] = total;
+    }
+    if (!(total > 0.0) || !isfinite(total)) {
+        return sim_fail(error, error_capacity, "the datasets' weights sum to %g; one must be above 0", total);
+    }
+    /* shares; from the last dataset with a weight on they are 1, so a draw below 1 never lands behind it */
+    for (uint32_t d = 0; d < header->dataset_count; d++) {
+        tv->dataset_cumulative[d] = tv->dataset_cumulative[d] >= total ? 1.0 : tv->dataset_cumulative[d] / total;
+    }
+    return 0;
+}
+
+SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplayStore *store, SimTapeMaps *maps,
+                                   const SimTapeOptions *options, int env_count, const uint64_t *env_seeds,
+                                   SimAgentBuffers buffers, char *error, size_t error_capacity) {
+    const SimReplayStoreHeader *header = sim_replay_store_header(store);
+    if (maps->store != store) {
+        sim_fail(error, error_capacity, "the maps were loaded for another store");
+        return NULL;
+    }
+    if (sim_tape_check_config(config, header, error, error_capacity) != 0) {
+        return NULL;
+    }
+    Drive cache_config;
+    if (sim_map_cache_config(config, 1, &cache_config, error, error_capacity) != 0) {
+        return NULL;
+    }
+    const Drive *loaded = &maps->cache_config;
+    if (cache_config.use_neighbor_cache != loaded->use_neighbor_cache
+        || cache_config.obs_lane_stride != loaded->obs_lane_stride
+        || cache_config.obs_boundary_stride != loaded->obs_boundary_stride
+        || cache_config.obs_stride_merge_segments != loaded->obs_stride_merge_segments
+        || cache_config.obs_range_road_front_m != loaded->obs_range_road_front_m
+        || cache_config.obs_range_road_behind_m != loaded->obs_range_road_behind_m
+        || cache_config.obs_range_road_side_m != loaded->obs_range_road_side_m) {
+        sim_fail(error, error_capacity, "the maps were loaded with other road observation ranges or strides than "
+                                        "this config has");
+        return NULL;
+    }
+    if (env_count <= 0 || env_count != config->num_agents) {
+        sim_fail(error, error_capacity, "a tape worker has one sub-environment per row: %d sub-environments for "
+                                        "num_agents %d",
+                 env_count, config->num_agents);
+        return NULL;
+    }
+    SimObservationLayout layout;
+    sim_observation_layout(config, &layout);
+    SimVecEnv *vec = (SimVecEnv *) calloc(1, sizeof(SimVecEnv));
+    SimTapeVec *tv = (SimTapeVec *) calloc(1, sizeof(SimTapeVec));
+    if (vec == NULL || tv == NULL) {
+        free(vec);
+        free(tv);
+        sim_fail(error, error_capacity, "out of memory for a tape worker");
+        return NULL;
+    }
+    vec->tape = tv;
+    tv->store = store;
+    tv->env_count = env_count;
+    tv->partner_capacity = (int) header->max_partner_count + 1;
+    const size_t agent_count = (size_t) env_count + (size_t) tv->partner_capacity;
+    vec->envs = (Drive **) calloc((size_t) env_count, sizeof(Drive *));
+    vec->fast = (SimFastEnv *) calloc(1, sizeof(SimFastEnv));
+    vec->first_rows = (int *) calloc((size_t) env_count, sizeof(int));
+    vec->row_floats = layout.row_float_count;
+    tv->agents = (Agent *) calloc(agent_count, sizeof(Agent));
+    tv->indices = (int *) malloc(agent_count * sizeof(int));
+    tv->seconds = (float *) malloc(((size_t) header->max_frame_count + 1) * sizeof(float));
+    tv->drives = (Drive *) calloc((size_t) env_count, sizeof(Drive));
+    tv->envs = (SimTapeEnv *) calloc((size_t) env_count, sizeof(SimTapeEnv));
+    if (vec->envs == NULL || vec->fast == NULL || vec->first_rows == NULL || tv->agents == NULL || tv->indices == NULL
+        || tv->seconds == NULL || tv->drives == NULL || tv->envs == NULL) {
+        sim_tape_destroy(vec);
+        sim_fail(error, error_capacity, "out of memory for %d tape sub-environments", env_count);
+        return NULL;
+    }
+    if (sim_tape_dataset_shares(tv, options != NULL ? options->dataset_weights : NULL, error, error_capacity) != 0) {
+        sim_tape_destroy(vec);
+        return NULL;
+    }
+    vec->fast[0].at_fault_collisions_only = options != NULL && options->at_fault_collisions_only != 0;
+    for (size_t i = 0; i < agent_count; i++) {
+        tv->indices[i] = (int) i;
+    }
+    /* what a replayed agent holds besides its frame's state (set_active_agents, move_expert, reset_agent_state) */
+    for (int i = env_count; i < (int) agent_count; i++) {
+        Agent *partner = &tv->agents[i];
+        partner->sim_valid = 1;
+        partner->mark_as_expert = 1;
+        partner->controller = CONTROLLER_REPLAY;
+        partner->first_collision_partner_idx = -1;
+    }
+    /* c_step's seconds_stopped: dt added once per stopped step */
+    tv->seconds[0] = 0.0f;
+    for (uint32_t k = 1; k <= header->max_frame_count; k++) {
+        tv->seconds[k] = tv->seconds[k - 1] + (float) config->dt;
+    }
+    for (int env_idx = 0; env_idx < env_count; env_idx++) {
+        Drive *env = &tv->drives[env_idx];
+        SimTapeEnv *te = &tv->envs[env_idx];
+        vec->envs[env_idx] = env;
+        vec->first_rows[env_idx] = env_idx;
+        env->observations = buffers.observations == NULL
+                                ? NULL
+                                : buffers.observations + (size_t) env_idx * (size_t) layout.row_float_count;
+        env->actions = buffers.actions + (size_t) env_idx * 2;
+        env->rewards = buffers.rewards + env_idx;
+        env->terminals = buffers.terminals + env_idx;
+        env->truncations = buffers.truncations + env_idx;
+        env->masks = buffers.masks + env_idx;
+        if (sim_fill_drive_config(env, config, &SIM_NO_COSIM, SIM_TRAINING_EVAL_MODE, SIM_USE_EXACT_EPISODE_SEED, 1,
+                                  env_seeds[env_idx], error, error_capacity)
+            != 0) {
+            sim_tape_destroy(vec);
+            return NULL;
+        }
+        /* init and set_active_agents for one policy agent whose partners come and go with the frames */
+        env->first_reset_pending = 1;
+        env->road_dropout_enabled = (env->obs_slots_lane_kept < env->obs_slots_lane_n)
+            || (env->obs_slots_boundary_kept < env->obs_slots_boundary_n);
+        env->agents = tv->agents;
+        env->active_agent_indices = &tv->indices[env_idx];
+        env->active_agent_count = 1;
+        env->static_agent_indices = &tv->indices[env_count];
+        env->static_agent_count = 0;
+        env->expert_static_agent_indices = NULL;
+        env->expert_static_agent_count = 0;
+        env->num_agents = 1;
+        env->num_total_agents = 0; /* nothing may walk the shared agent array as one scenario's agents */
+        env->logs = &te->log;
+        env->logs_capacity = 1;
+        rng_seed(&te->scenario_rng, env_seeds[env_idx]);
+        te->collision_track = SIM_REPLAY_NO_TRACK;
+        vec->env_count = env_idx + 1;
+    }
+    tv->maps = maps;
+    __atomic_add_fetch(&maps->users, 1, __ATOMIC_SEQ_CST);
+    return vec;
+}
+
+int sim_vec_env_tape_next(SimVecEnv *vec, int env_idx, int scenario, uint64_t seed, char *error,
+                          size_t error_capacity) {
+    if (vec->tape == NULL) {
+        return sim_fail(error, error_capacity, "not a tape SimVecEnv");
+    }
+    const SimReplayStoreHeader *header = sim_replay_store_header(vec->tape->store);
+    if (env_idx < 0 || env_idx >= vec->env_count || scenario < 0 || (uint32_t) scenario >= header->scenario_count) {
+        return sim_fail(error, error_capacity, "sub-environment %d of %d, scenario %d of %u", env_idx, vec->env_count,
+                        scenario, header->scenario_count);
+    }
+    if (seed >= SIM_SEED_LIMIT) {
+        return sim_fail(error, error_capacity, "seed must be a non-negative 63-bit integer");
+    }
+    SimTapeEnv *te = &vec->tape->envs[env_idx];
+    te->has_next = 1;
+    te->next_scenario = (uint32_t) scenario;
+    te->next_seed = seed;
+    return 0;
+}
+
+int sim_vec_env_tape_episode(const SimVecEnv *vec, int env_idx, SimTapeEpisode *episode) {
+    if (vec->tape == NULL || env_idx < 0 || env_idx >= vec->env_count || vec->tape->envs[env_idx].tape == NULL) {
+        return -1;
+    }
+    const SimTapeEnv *te = &vec->tape->envs[env_idx];
+    const Drive *env = vec->envs[env_idx];
+    episode->scenario = (int) te->scenario;
+    episode->seed = te->seed;
+    episode->timestep = env->timestep;
+    episode->episode_end_timestep = env->episode_end_timestep;
+    return 0;
+}
+
+void sim_vec_env_tape_stats(const SimVecEnv *vec, SimTapeStats *stats) {
+    if (vec->tape == NULL) {
+        memset(stats, 0, sizeof *stats);
+        return;
+    }
+    *stats = vec->tape->stats;
+}

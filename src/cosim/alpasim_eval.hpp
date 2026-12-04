@@ -56,17 +56,20 @@ std::expected<AlpasimOfficialScore, std::string> alpasim_official_score(const st
 std::expected<std::string, std::string> alpasim_results_text(const AlpasimEvaluation &evaluation,
                                                              const std::string &results_summary_path);
 
-// The reference job's scene selection: the bins' manifest rows that passed the conversion checks (source parity and
-// the GT replay; manifests built before 2026-08-31: source parity and offroad_verdict both_pass), in manifest order;
-// with a scene list (one id per line, "clipgt-" optional, "#" comments) the listed usable ones in list order; the
-// first n_scenes (0: all). notes: the two counts the reference prints.
+// The scene selection. require_checks (the reference job's selection): the bins' manifest rows that passed the
+// conversion checks (source parity and the GT replay; manifests built before 2026-08-31: source parity and
+// offroad_verdict both_pass), in manifest order; with a scene list (one id per line, "clipgt-" optional, "#"
+// comments) the listed usable ones in list order. Without require_checks (alpasim-training's evaluation of an
+// explicit scene list, as the evaluations of the released weights on the 441 scenes): every row of the manifest,
+// with a list every listed scene, and a listed scene without a row is an error. Then the first n_scenes (0: all).
+// notes: the counts (with require_checks the two the reference prints).
 struct AlpasimSceneSelection {
     std::vector<std::string> scene_ids;
     std::vector<std::string> notes;
 };
 std::expected<AlpasimSceneSelection, std::string> alpasim_select_scenes(const std::string &manifest_path,
                                                                         const std::string &scene_list_path,
-                                                                        int n_scenes);
+                                                                        int n_scenes, bool require_checks = true);
 
 // The Wizard config group of the rendered cameras (alpasim-training's GlobalConfig.camera_config_yaml, the file
 // cameras/student.yaml selected with +cameras=student): AlpaSim's three 120 degree cameras at width x height as

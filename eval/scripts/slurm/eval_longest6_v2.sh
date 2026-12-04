@@ -13,9 +13,9 @@
 # CARLA 0.9.15) and cosim/carla_agent.py (COSIM_LEADERBOARD=2), which starts a policy server per route (not in
 # the reference, where the agent ran the policy inside the evaluator): this repository's spc_cosim_server (the
 # reference's ShadowEgo and lb1/policy_server.py were removed here on 2026-11-24).
-# WORKERS workers, one CARLA server + one evaluator per route run (routes x SEEDS, longest first), results.csv from
-# CaRL's tools/result_parser.py, the replay gallery in $OUT/obs_html, then scripts/eval/tidy_carla_run.py flattens $OUT
-# to results.csv, run_info.txt, obs_html/, routes/ and details/.
+# WORKERS workers pull route runs (routes x SEEDS) from one shared queue, longest first, keeping one warm CARLA server
+# per worker across healthy routes; results.csv from CaRL's tools/result_parser.py, the replay gallery in $OUT/obs_html,
+# then scripts/eval/tidy_carla_run.py flattens $OUT to results.csv, run_info.txt, obs_html/, routes/ and details/.
 # Submit from the checkout root, once experiments/logs exists: RUN_DIR=experiments/<run> sbatch scripts/slurm/eval_longest6_v2.sh
 # Settings, from the environment or edited below (default):
 #   RUN_DIR                    the training run of this repository's trainer (final_model.safetensors, config.yaml,
@@ -34,7 +34,9 @@
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; "0" = one pass, the default seed
 #   REPETITIONS (1)            leaderboard repetitions within a pass
 #   ROUTE_SUBSET               "0 5 17": only these route ids
-#   WORKERS (16), NUM_GPUS (the allocation's), STAGGER_S (15 s between worker launches), MAX_ATTEMPTS (3)
+#   WORKERS (32), NUM_GPUS (the allocation's), STAGGER_S (1 s under -nullrhi, 5 s with CARLA_VIEW=1), MAX_ATTEMPTS (3)
+#   STAGE_DIR                  node-local folder (kesai: /dev/shm) for staging spc_cosim_server + its non-system shared
+#                              libraries, the model + configs, and the town map bins; removed on exit
 #   PORT_BASE (12000)          worker w: rpc port PORT_BASE+50w, TM PORT_BASE+6000+50w; run_info.txt: the base used
 #   OMP_NUM_THREADS            threads of the job's Python processes (2 from 16 workers on, else 4; a job chained by a
 #                              training script inherits its 1); spc_cosim_server computes on one thread
@@ -83,10 +85,11 @@ read -r -a SEED_LIST <<< "$SEEDS"
 ROUTE_SUBSET=${ROUTE_SUBSET:-}
 PORT_BASE=${PORT_BASE:-12000}
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
-WORKERS=${WORKERS:-16}
-STAGGER_S=${STAGGER_S:-15}
+WORKERS=${WORKERS:-32}
 LOGGING=${LOGGING:-1}
 CARLA_VIEW=${CARLA_VIEW:-0}
+STAGGER_S=${STAGGER_S:-$([ "$CARLA_VIEW" = "1" ] && echo 5 || echo 1)}
+STAGE_DIR=${STAGE_DIR:-}
 [ "$CARLA_VIEW" = "1" ] && [ "$LOGGING" != "1" ] && { echo "CARLA_VIEW=1 needs LOGGING=1"; exit 1; }
 OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; all: every route run; 0: none
 case "$OBS_HTML" in 1) OBS_HTML=failures ;; 0|failures|all) ;; *) echo "OBS_HTML=\"$OBS_HTML\" must be 0, 1, failures or all"; exit 1 ;; esac
@@ -110,6 +113,7 @@ echo "Evaluating checkpoint: $CKPT"
 NUM_GPUS=${NUM_GPUS:-$(nvidia-smi -L 2>/dev/null | grep -c "^GPU")}
 if [ "$NUM_GPUS" -lt 1 ] || [ "$NUM_GPUS" -gt 8 ]; then echo "NUM_GPUS=$NUM_GPUS must be 1..8"; exit 1; fi
 if [ "$WORKERS" -lt 1 ] || [ "$WORKERS" -gt 64 ]; then echo "WORKERS=$WORKERS must be 1..64"; exit 1; fi
+command -v flock >/dev/null 2>&1 || { echo "flock (util-linux) is needed for the route queue"; exit 1; }
 
 # bases below the ephemeral range (32768+) and clear of node_exporter (9100) and dcgm-exporter (9400)
 PORT_BASE=$(pick_port_base "$WORKERS" "$PORT_BASE" 12000 22000) || { echo "no free port range for $WORKERS workers (ss -ltun)"; exit 1; }
@@ -140,6 +144,7 @@ case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 mkdir -p "$OUT/routes" "$OUT/aggregate"
+: > "$OUT/server_pids"
 {
     echo "checkpoint $CKPT"; echo "routes $ROUTES"; echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
     echo "dynamics_source carla_pedals"
@@ -167,35 +172,73 @@ if [ "$OBS_HTML" != "0" ] && [ "$LOGGING" = "1" ]; then
 fi
 echo "$SHADOW_SETTINGS" >> "$OUT/run_info.txt"
 
+STAGED=
+cleanup_job() {
+    # only the servers this job started (children first: the UE4 binary outlives its wrapper shell otherwise)
+    for p in $(cat "$OUT/server_pids" 2>/dev/null); do
+        pkill -9 -P "$p" 2>/dev/null
+        kill -9 "$p" 2>/dev/null
+    done
+    if [ -n "$STAGED" ]; then
+        rm -rf "$STAGED"
+        STAGED=
+    fi
+}
+trap cleanup_job EXIT
+trap 'exit 143' TERM INT HUP
+
+if [ -n "$STAGE_DIR" ]; then
+    mkdir -p "$STAGE_DIR" && STAGED=$(mktemp -d "$STAGE_DIR/spc_carla_v2.XXXXXX") \
+        || { echo "could not make a folder in STAGE_DIR=$STAGE_DIR"; exit 1; }
+    stage_start=$SECONDS
+    mkdir -p "$STAGED/run" "$STAGED/town_bins" "$STAGED/programs/copy" "$STAGED/programs/lib" || exit 1
+    cp -p "$CKPT" "$STAGED/run/" || exit 1
+    for run_settings in config_full.yaml config.yaml; do
+        [ ! -f "$RUN_DIR/$run_settings" ] || cp -p "$RUN_DIR/$run_settings" "$STAGED/run/" || exit 1
+    done
+    town_src=${COSIM_TOWN_BIN_DIR:-$(dirname "$PD")/maps/carla}
+    if [ -d "$town_src" ] && ls "$town_src"/opendrive__*.bin >/dev/null 2>&1; then
+        cp -p "$town_src"/opendrive__*.bin "$STAGED/town_bins/" || exit 1
+        export COSIM_TOWN_BIN_DIR=$STAGED/town_bins
+    fi
+    cp -p "$SPC_COSIM_SERVER" "$STAGED/programs/copy/" || exit 1
+    ldd "$SPC_COSIM_SERVER" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/(usr\/)?lib(32|64)?\// {print $1, $3}' \
+        | while read -r library_name library_path; do
+            cp -L "$library_path" "$STAGED/programs/lib/$library_name" || exit 1
+        done || { echo "could not copy the libraries of $SPC_COSIM_SERVER"; exit 1; }
+    server_name=$(basename "$SPC_COSIM_SERVER")
+    printf "#!/bin/sh\nLD_LIBRARY_PATH='%s' exec '%s' \"\$@\"\n" "$STAGED/programs/lib" "$STAGED/programs/copy/$server_name" \
+        > "$STAGED/programs/$server_name" && chmod +x "$STAGED/programs/$server_name" || exit 1
+    export COSIM_SERVER_BINARY=$STAGED/programs/$server_name
+    export CKPT=$STAGED/run/$(basename "$CKPT")
+    echo "staged in $STAGED ($(du -sh "$STAGED" | cut -f1)) in $((SECONDS - stage_start)) s"
+fi
+
 mapfile -t ROUTE_IDS < <("$PY" -c "
 import sys, xml.etree.ElementTree as ET
 print('\n'.join(r.attrib['id'] for r in ET.parse(sys.argv[1]).getroot().iter('route')))" "$ROUTES")
 TOTAL_ROUTES=${#ROUTE_IDS[@]}
 [ -n "$ROUTE_SUBSET" ] && read -r -a ROUTE_IDS <<< "$ROUTE_SUBSET"
-# work units = route x seed ("<route id>:<seed>"), each its own server run and result folder
+# work units = route x seed ("<route id>:<seed>"), pulled dynamically from one shared queue, longest route first
 UNITS=()
 for seed in "${SEED_LIST[@]}"; do for route_id in "${ROUTE_IDS[@]}"; do UNITS+=("$route_id:$seed"); done; done
 TOTAL_UNITS=$((TOTAL_ROUTES * ${#SEED_LIST[@]}))
 [ "$WORKERS" -gt "${#UNITS[@]}" ] && WORKERS=${#UNITS[@]}
-# longest route first to the least loaded worker; length = the xml's polyline (a failed run's duration would read short)
-mapfile -t ASSIGNMENT < <("$PY" - "$ROUTES" "$WORKERS" "${UNITS[@]}" <<'EOF'
+QUEUE=$OUT/queue
+"$PY" - "$ROUTES" "${UNITS[@]}" > "$QUEUE" <<'EOF'
 import math, sys, xml.etree.ElementTree as ET
-routes_xml, workers, units = sys.argv[1], int(sys.argv[2]), sys.argv[3:]  # unit = "<route id>:<seed>"
-SETUP_M = 300.0  # server start + world load per route, in route-length-equivalent metres
+routes_xml, units = sys.argv[1], sys.argv[2:]  # unit = "<route id>:<seed>"
 length = {}
 for route in ET.parse(routes_xml).getroot().iter("route"):
     pts = [(float(e.get("x")), float(e.get("y"))) for e in route.iter() if e.tag in ("waypoint", "position")]
     length[route.get("id")] = sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))
-loads = [0.0] * workers; assign = [[] for _ in range(workers)]
 for unit in sorted(units, key=lambda u: -length[u.split(":")[0]]):
-    rid = unit.split(":")[0]
-    w = min(range(workers), key=lambda i: loads[i]); assign[w].append(unit); loads[w] += length[rid] + SETUP_M
-for w in range(workers):
-    print(w, " ".join(assign[w]), f"# {loads[w] / 1000:.1f} km")
+    print(unit)
 EOF
-)
+[ "$(wc -l < "$QUEUE")" -eq "${#UNITS[@]}" ] || { echo "ERROR: route queue $QUEUE holds $(wc -l < "$QUEUE") of ${#UNITS[@]} route runs"; exit 1; }
+: > "$QUEUE.lock"
 echo "${#ROUTE_IDS[@]} routes x ${#SEED_LIST[@]} seeds = ${#UNITS[@]} route runs over $WORKERS workers on $NUM_GPUS GPUs, Python threads $OMP_THREADS"
-printf "  worker %s\n" "${ASSIGNMENT[@]}"
+echo "  queue, longest first: $(tr '\n' ' ' < "$QUEUE")"
 echo "route,worker,gpu,attempt,start,wall_s,game_s,pace,status,driving_score,seed" > "$OUT/timing.csv"
 
 route_done() {  # 0 when the route json holds a record that is not one of the crash states CaRL resubmits
@@ -223,40 +266,75 @@ print(f"[w{w} gpu{gpu} route{route_id}{' s' + seed if seed else ''}] done: {wall
 EOF
 }
 
-run_route() {  # $1 worker, $2 gpu, $3 route id, $4 attempt, $5 seed: one CARLA server + one evaluator run, into $OUT/routes/route_<id>_s<seed>
+WORKER_SERVER_PID=
+WORKER_SERVER_GPU=
+WORKER_SERVER_LOG=
+
+stop_worker_server() {
+    if [ -n "$WORKER_SERVER_PID" ]; then
+        # children first: killing the wrapper shell first reparents the UE4 binary and leaves it running
+        pkill -9 -P "$WORKER_SERVER_PID" 2>/dev/null
+        kill -9 "$WORKER_SERVER_PID" 2>/dev/null
+        wait "$WORKER_SERVER_PID" 2>/dev/null
+        WORKER_SERVER_PID=
+        WORKER_SERVER_GPU=
+        WORKER_SERVER_LOG=
+    fi
+}
+
+carla_ready() {  # $1 rpc port
+    "$PY" -c "
+import carla, sys
+try:
+    c = carla.Client('localhost', $1); c.set_timeout(10.0); c.get_world().get_map()
+except Exception:
+    sys.exit(1)" 2>/dev/null
+}
+
+ensure_worker_server() {  # $1 worker, $2 gpu, $3 port, $4 server_log, $5 label
+    local w=$1 gpu=$2 port=$3 server_log=$4 label=$5
+    if [ -n "$WORKER_SERVER_PID" ] && [ "$WORKER_SERVER_GPU" = "$gpu" ] \
+        && kill -0 "$WORKER_SERVER_PID" 2>/dev/null && carla_ready "$port"; then
+        return 0
+    fi
+    stop_worker_server
+    # only the chase camera needs the renderer; collision sensors and telemetry work under -nullrhi
+    local pin render_args=(-RenderOffScreen -nullrhi)
+    pin=$(numa_pin_for_gpu "$gpu")
+    [ "$CARLA_VIEW" = "1" ] && render_args=(-RenderOffScreen -graphicsadapter="$gpu")
+    $pin "$CARLA_ROOT/CarlaUE4.sh" "${render_args[@]}" -nosound \
+        -carla-rpc-port="$port" -carla-streaming-port=$((port + 1)) > "$server_log" 2>&1 &
+    WORKER_SERVER_PID=$!
+    WORKER_SERVER_GPU=$gpu
+    WORKER_SERVER_LOG=$server_log
+    echo "$WORKER_SERVER_PID" >> "$OUT/server_pids"
+    local up=1
+    for _ in $(seq 1 600); do
+        kill -0 "$WORKER_SERVER_PID" 2>/dev/null || { echo "[$label] CARLA server died"; break; }
+        carla_ready "$port" && up=0 && break
+        sleep 0.5
+    done
+    if [ $up -ne 0 ]; then
+        echo "[$label] last lines of $WORKER_SERVER_LOG:"; tail -n 20 "$WORKER_SERVER_LOG"
+        stop_worker_server
+        return 1
+    fi
+    return 0
+}
+
+run_route() {  # $1 worker, $2 gpu, $3 route id, $4 attempt, $5 seed: warm CARLA server + one evaluator run, into $OUT/routes/route_<id>_s<seed>
     local w=$1 gpu=$2 route_id=$3 attempt=$4 seed=$5
     local route_dir=$OUT/routes/route_$(printf "%02d" "$route_id")_s$seed
     local port=$((PORT_BASE + w * 50)) tm_port=$((PORT_BASE + 6000 + w * 50))
     local server_log=$route_dir/carla_server_attempt$attempt.log evaluator_log=$route_dir/evaluator_attempt$attempt.log
+    local label="w$w gpu$gpu route$route_id s$seed"
     local t_start
     t_start=$(date +%s)
     mkdir -p "$route_dir"
     rm -f "$route_dir/result.json"
-    # only the chase camera needs the renderer; collision sensors and telemetry work under -nullrhi
-    local pin
+    ensure_worker_server "$w" "$gpu" "$port" "$server_log" "$label" || return 1
+    local pin log_env=()
     pin=$(numa_pin_for_gpu "$gpu")
-    local render_args=(-RenderOffScreen -nullrhi)
-    [ "$CARLA_VIEW" = "1" ] && render_args=(-RenderOffScreen -graphicsadapter="$gpu")
-    $pin "$CARLA_ROOT/CarlaUE4.sh" "${render_args[@]}" -nosound \
-        -carla-rpc-port="$port" -carla-streaming-port=$((port + 1)) > "$server_log" 2>&1 &
-    local server_pid=$! up=1
-    echo "$server_pid" >> "$OUT/server_pids"
-    for _ in $(seq 1 60); do
-        kill -0 "$server_pid" 2>/dev/null || { echo "[w$w gpu$gpu route$route_id s$seed] CARLA server died"; break; }
-        "$PY" -c "
-import carla, sys
-try:
-    c = carla.Client('localhost', $port); c.set_timeout(10.0); c.get_world().get_map()
-except Exception:
-    sys.exit(1)" 2>/dev/null && up=0 && break
-        sleep 5
-    done
-    if [ $up -ne 0 ]; then
-        pkill -9 -P "$server_pid" 2>/dev/null; kill -9 "$server_pid" 2>/dev/null
-        echo "[w$w gpu$gpu route$route_id s$seed] last lines of $server_log:"; tail -n 20 "$server_log"
-        return 1
-    fi
-    local log_env=()
     if [ "$LOGGING" = "1" ]; then
         log_env=(COSIM_TELEMETRY="$route_dir/telemetry" COSIM_WORLD_LOG="$route_dir/world_log")
         [ "$CARLA_VIEW" = "1" ] && log_env+=(COSIM_DEBUG_CARLA_VIEW="$route_dir/carla_view")
@@ -267,43 +345,68 @@ except Exception:
         --agent "$PD/cosim/carla_agent.py" --agent-config "$CKPT" \
         --checkpoint "$route_dir/result.json" --track MAP --port "$port" --traffic-manager-port "$tm_port" \
         --traffic-manager-seed "$seed" \
-        > "$evaluator_log" 2>&1
-    # children first: killing the wrapper shell first reparents the UE4 binary and leaves it running
-    pkill -9 -P "$server_pid" 2>/dev/null; kill -9 "$server_pid" 2>/dev/null; wait "$server_pid" 2>/dev/null
+        > "$evaluator_log" 2>&1 &
+    local evaluator_pid=$!
+    wait -n 2>/dev/null  # the evaluator, or the server when it dies mid-route
+    if kill -0 "$evaluator_pid" 2>/dev/null; then
+        echo "[$label] CARLA server died mid-route; stopping the evaluator"
+        pkill -9 -P "$evaluator_pid" 2>/dev/null; kill -9 "$evaluator_pid" 2>/dev/null; wait "$evaluator_pid" 2>/dev/null
+    fi
+    if ! kill -0 "$WORKER_SERVER_PID" 2>/dev/null; then
+        WORKER_SERVER_PID=
+    fi
     if ! route_done "$route_dir/result.json"; then
-        echo "[w$w gpu$gpu route$route_id s$seed] no valid route record; last lines of $evaluator_log:"; tail -n 20 "$evaluator_log"
+        echo "[$label] no valid route record; last lines of $evaluator_log:"; tail -n 20 "$evaluator_log"
+        [ -n "$WORKER_SERVER_LOG" ] && [ -f "$WORKER_SERVER_LOG" ] && { echo "[$label] last lines of $WORKER_SERVER_LOG:"; tail -n 20 "$WORKER_SERVER_LOG"; }
+        stop_worker_server
         return 1
     fi
     log_route_timing "$w" "$gpu" "$route_id" "$attempt" "$t_start" "$route_dir/result.json" "$seed"
     return 0
 }
 
-run_worker() {  # $1 worker: its assigned route runs, sequentially, each retried up to MAX_ATTEMPTS on the next GPU
-    local w=$1 units unit route_id seed attempt gpu
-    units=${ASSIGNMENT[w]#* }
-    units=${units%%#*}
-    for unit in $units; do
+next_unit() {  # pops the longest remaining route run off $QUEUE under its lock; status 1 once the queue is empty
+    (
+        flock 9 || exit 1
+        unit=$(head -n 1 "$QUEUE")
+        [ -n "$unit" ] || exit 1
+        tail -n +2 "$QUEUE" > "$QUEUE.next" && mv "$QUEUE.next" "$QUEUE" || exit 1
+        echo "$unit"
+    ) 9>>"$QUEUE.lock"
+}
+
+run_worker() {  # $1 worker: pulls route runs from the queue until empty, reusing its warm CARLA server across healthy routes
+    local w=$1 unit route_id seed attempt gpu
+    WORKER_SERVER_PID=
+    WORKER_SERVER_GPU=
+    WORKER_SERVER_LOG=
+    while unit=$(next_unit); do
         route_id=${unit%%:*}; seed=${unit##*:}
         for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
-            gpu=$(( (w + attempt - 1) % NUM_GPUS ))
+            if [ "$attempt" -eq 1 ] && [ -n "$WORKER_SERVER_PID" ]; then
+                gpu=$WORKER_SERVER_GPU
+            else
+                gpu=$(( (w + attempt - 1) % NUM_GPUS ))
+            fi
             echo "[w$w] route $route_id${seed:+ seed $seed} attempt $attempt gpu $gpu $(date +%H:%M:%S)"
             run_route "$w" "$gpu" "$route_id" "$attempt" "$seed" && break
             echo "[w$w] route $route_id${seed:+ seed $seed} attempt $attempt failed"
         done
     done
+    stop_worker_server
+    echo "[w$w] queue empty $(date +%H:%M:%S)"
 }
 
-# only the servers this job started (children first: the UE4 binary outlives its wrapper shell otherwise)
-trap 'for p in $(cat "$OUT/server_pids" 2>/dev/null); do pkill -9 -P "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done' EXIT
 WORKER_PIDS=()
 ROUTES_T0=$(date +%s)
 for ((w = 0; w < WORKERS; w++)); do
-    [ "$w" -gt 0 ] && sleep "$STAGGER_S"  # simultaneous engine starts are the one thing the crashed v1 runs shared
+    [ "$w" -gt 0 ] && [ "$STAGGER_S" != "0" ] && sleep "$STAGGER_S"
     run_worker "$w" > "$OUT/worker_w$w.log" 2>&1 &
     WORKER_PIDS+=($!)
 done
-wait "${WORKER_PIDS[@]}"
+wait ${WORKER_PIDS[@]+"${WORKER_PIDS[@]}"}
 ROUTES_WALL_S=$(( $(date +%s) - ROUTES_T0 ))
+rm -f "$QUEUE" "$QUEUE.lock"
 cat "$OUT"/worker_w*.log
 "$PY" - "$OUT/timing.csv" "$ROUTES_WALL_S" "$WORKERS" "$NUM_GPUS" "${#UNITS[@]}" <<'EOF' | tee -a "$OUT/run_info.txt"
 import csv, sys

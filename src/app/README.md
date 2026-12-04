@@ -52,6 +52,11 @@
   run (`spc_cosim_pages <run dir> [--routes <xml>] [--select failures|all] [--workers <n>]`) or a nuPlan run
   (`spc_cosim_pages --nuplan <group dir> [--max-score <x>] [--metric <column>]... [--tokens <token>...] [--prune]
   [--workers <n>]`, after `eval/scripts/eval/nuplan_page_data.py`). `src/cosim/README.md`.
+- `spc_replay_pack` (`replay_pack_main.cpp`): the scenario store of log-replay training. `spc_replay_pack pack
+  --output <store dir> [--nuplan <dir> --nuplan-city <dir> --nuplan-city-source-ids <dir>] [--nurec <dir>]
+  [--stride 3] [--frames 67] [--threads <n>] [--limit <n>]` packs converted scenarios, `spc_replay_pack check
+  <store dir>` checks a store directory completely (run it after copying one), `spc_replay_pack info <store dir>`
+  prints its tables. Host only, no GPU. `src/replay/README.md`.
 
 Cluster (see the headers of the scripts): `tools/cluster_build_test.sbatch` (build, whole suite, benchmark),
 `tools/cluster_bench.sbatch "<spc_bench arguments>"...`, `tools/cluster_train.sbatch <overrides>` (one rank per

@@ -14,6 +14,8 @@ folder holds it and nothing else:
 | `nuplan_config/` | the Hydra configs that plug the planner and the worker pool into nuPlan: `planner/opengigaflow_planner.yaml` (the planner's settings), `worker/forked_pool.yaml` and the challenges `simulation/closed_loop_{nonreactive,reactive}_agents_opengigaflow.yaml`; found through `hydra.searchpath=[file://<eval>/cosim/nuplan_config, ...]` with this folder on `PYTHONPATH` |
 | `nuplan_val14_split_logs.txt` | `scenarios 1118`, then the 328 logs of nuPlan's val split that hold the scenarios of CaRL's `val14_split`: the databases `eval_nuplan.sh` copies to the node (the log names of a Val14 run's `runner_report.parquet`, job 12709); a split's list is `nuplan_<split>_logs.txt` |
 | `longest6_no_scenarios.xml` | CaRL's longest6 routes without scenarios (`eval_longest6_v2.sh` with `SCENARIOS=0`) |
+| `alpasim_eval_405.txt` | the 405 held-out NuRec scenes of AlpaSim's protocol 405 (`eval_alpasim.sh`, the default): alpasim-training's `scene_splits/eval_405.txt` of commit `3b8a0b0`, byte-identical; one `clipgt-<uuid>` per line |
+| `alpasim_eval_441.txt` | the 441 scenes of AlpaSim's protocol 441 (`PROTOCOL=441`, the released weights' evaluation): the suite `nurec_curated_val` of the AlpaSim challenge (`data/scenes/sim_suites_curated.csv`, branch `e2e_challenge` of NVlabs/alpasim), the same lines in the same order as alpasim-training's `eval_441.txt` since `2469b83`; holds the 405 |
 
 Python 3.7 (`carla_agent.py`, `server_link.py`: carla_garage's env), standard library, numpy and each simulator's API
 only; nothing imports `opengigaflow`. Tests: `eval/tests/cosim/` (the agent against a stand-in CARLA world, with the

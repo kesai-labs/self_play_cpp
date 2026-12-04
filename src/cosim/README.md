@@ -184,9 +184,10 @@ starts AlpaSim's own wizard, which starts AlpaSim's services in containers and s
 - `alpasim_driver.hpp`: the teacher (alpasim-training's `TeacherDriver` and `ShadowScene`): per rollout a replay env of
   the scene's bin (`cosim_alpasim_env_setup`), each tick AlpaSim's rig pose and actors into the bin frame
   (`alpasim_bridge.hpp`), every bin agent slot overwritten (slots by actor id, the nearest when too many,
-  pedestrian and two-wheeler boxes padded, seconds at standstill), the time goals along the logged drive
-  (`gt_time:5`), the policy's mean action, one step, steering and acceleration read back from the observation and
-  rescaled to AlpaSim's wheelbase; the observation replay with the logged ego as the ghost.
+  pedestrian and two-wheeler boxes padded, seconds at standstill), the goals (two teachers, below: time goals along
+  the logged drive, `gt_time:5`, or three goals from AlpaSim's route every tick, `alpasim_route`), the policy's mean
+  action, one step, steering and acceleration read back from the observation and rescaled to AlpaSim's wheelbase;
+  the observation replay with the logged ego as the ghost.
 - `alpasim_service.hpp`: the egodriver service without gRPC (alpasim-training's `EgodriverGrpcServicer`): sessions, the
   step buffers, the records the evaluation keeps.
 - `alpasim_grpc.hpp`: the gRPC server and the runtime client (`closed_loop_evaluation.py`): the runtime's scenes in its
@@ -197,18 +198,35 @@ starts AlpaSim's own wizard, which starts AlpaSim's services in containers and s
 - `alpasim_pages.hpp` (`spc_cosim_pages --alpasim`): the replay pages (the reference's `render_alpasim_obs_html.py`),
   after `eval/scripts/eval/alpasim_page_data.py` read AlpaSim's per-step parquet metrics with AlpaSim's own pandas.
 
-**Which teacher.** The port is the teacher of alpasim-training's `main` at commit `3b8a0b0` (2026-11-17), the one the
-reference's AlpaSim evaluation drove with (job 10994 of `spc_alpasim` reproduced job 6823's score and every scene's
-discrete metrics, `eval/README.md`). That `main` has moved on (`2469b83`, merged 2026-11-27; compared on 2026-12-04)
-and nothing here follows it, since no job reads that checkout. Its teacher now takes three goals from AlpaSim's route
-each step (the route's first point 42.1 m ahead, its last 80 m ahead, a third 200 m beyond; its wizard passes
-`runtime.simulation_config.route_start_offset_m=40`), where `gt_time:5` here puts them along the logged drive (that
-option is gone there), and at the handover it continues the ego's acceleration and turn, fitted over its last 0.5 s
-of poses, where this driver starts from zero. The same in effect: its simulator is PufferDrive `cda8d310`, the parent
-of the reference commit `c36636c5` with the same C code; its `use_neighbor_cache=false` gives the same observations
-(`tests/sim/c_tests/test_drive_map_cache.c`); goal radius, VRU pad, partner split, force-GT phase and step are the
-values here. Its held-out split is `eval_441.txt`: the 405 scenes of `eval/cosim/alpasim_eval_405.txt` and 36 more.
-The scores here compare with each other and with job 6823, not with an evaluation by today's alpasim-training.
+**Two teachers** (`--goal-mode`, `alpasim_driver.hpp`). They differ in the goals and in the handover from AlpaSim's
+force-GT phase and in nothing else: the bridge, the slots, the padding, the policy, the step and the command are one
+code path.
+- **`gt_time:<s>`, `gt`, `route`: alpasim-training's `main` at commit `3b8a0b0`** (2026-11-17), the teacher the
+  reference's own AlpaSim evaluation drove with (job 10994 of `spc_alpasim` reproduced job 6823's score and every
+  scene's discrete metrics, `eval/README.md`). The goals come from the scene's bin: `gt_time:5`, the evaluation's,
+  puts one every 5 s of the logged drive. The jerk integrator starts from zero at the handover. This is the evaluation
+  job's protocol 405, whose scores README.md section 1.2 lists.
+- **`alpasim_route`: that `main` at `2469b83`** (merged 2026-11-27), ported on 2026-12-04 because the released
+  opengigaflow v1.0.0 weights were evaluated with it (the job's protocol 441, `eval/README.md`). Every tick the
+  teacher takes three goals from the route AlpaSim sends with the drive request (`AlpasimRouteGoals`, the reference's
+  `RouteGoals`): the route's first finite waypoint, its last, and a third 200 m beyond the last on the line through
+  both. AlpaSim sends 20 waypoints up to 80 m ahead; with `runtime.simulation_config.route_start_offset_m=40`, which
+  the reference's wizard call and the job pass, the first lies 800/19 = 42.1 m ahead, so the goals are about 42, 80
+  and 280 m away and are written into the env at the ego's height (`alpasim_goal_write`). A route with fewer than
+  two finite waypoints keeps the goals of the tick before. At a session's first drive the jerk integrator starts from
+  the ego's own motion, not from zero: its speed, yaw rate and longitudinal acceleration from parabolas fitted to its
+  poses of the last 0.5 s (`alpasim_motion_from_poses`, `alpasim_takeover_state`: the reference's
+  `motion_from_poses` and `takeover_state`), so the acceleration and the steering continue across the handover. The
+  reference's refusals are kept: a route whose timestamp is not the drive's, a first drive with fewer than three
+  poses in those 0.5 s. The goal radius defaults to 2 m here (6 m for the other modes); the evaluation passes 2 for
+  both.
+- **The same in both:** the simulator behind `2469b83` is PufferDrive `cda8d310`, the parent of the reference commit
+  `c36636c5` with the same C code; its `use_neighbor_cache=false` gives the same observations
+  (`tests/sim/c_tests/test_drive_map_cache.c`); VRU pad, partner split, force-GT phase and step are the values here.
+- **Scores of the two do not compare:** other goals, another handover, other scenes (441: the AlpaSim challenge's
+  validation split `nurec_curated_val`, which holds the 405 of `eval/cosim/alpasim_eval_405.txt` and 36 more, every
+  scene whatever its conversion checks) and other bins (the stop-mark build, in which 175 of the 405 scenes' bins
+  differ from protocol 405's).
 
 What holds (`tests/cosim/test_alpasim_*.cpp`; goldens `tests/golden/alpasim/` from `tools/export_alpasim_goldens.py`
 (removed 2026-11-25; git history; `test_alpasim_driver` and `test_alpasim_eval` rewrite the expected outputs in the
@@ -230,8 +248,46 @@ scenes closed loop through a stand-in AlpaSim with the evaluation's settings and
   (`tests/golden/alpasim/pages_input`: scenes passing, colliding at fault, off-road with scoring stopped, failed,
   slow, with steps before the handover, one whose replay is gone, one never scored); every file of `obs_html/` after
   each render, every panel and the printed line are the reference's.
-- The job script itself with stand-ins for AlpaSim's wizard and the programs (`eval/tests/spc/test_alpasim_job.py`).
-- Not yet: a run in AlpaSim itself (the gRPC side needs the toolchain's gRPC; PLAN.md section 10 has the state).
+- The job script itself with stand-ins for AlpaSim's wizard and the programs, both protocols
+  (`eval/tests/spc/test_alpasim_job.py`).
+
+What holds for `alpasim_route` (goldens `tests/golden/alpasim_route/`, `tests/golden/README.md`). The inputs are real:
+what AlpaSim's runtime sent the driver in four rollouts of the released weights' own evaluation (seed 2000, its
+`rollout.asl` logs as traces, `tools/alpasim_asl_trace.py`: every ego pose, route, actor and the commands that driver
+returned), with that evaluation's bins. `tools/make_alpasim_route_goldens.py` replays them through alpasim-training
+`2469b83`'s `TeacherDriver` on the CPU, open loop (the logged poses, the teacher's own integrator state), and records
+what it computed; the C++ tests replay the same traces.
+- **Bit for bit with the teacher:** with the reference's policy outputs in the network's place, on all 727 drives of
+  the four rollouts the steering angle and acceleration, the three goals, every state, size and goal write into the
+  shadow env, the observation rows and the replay files are the reference's (`test_alpasim_driver`, which rewrites
+  `<scene>.expected.txt` in the golden update mode), also through the service's calls (`test_alpasim_service`) and
+  over gRPC with the messages as AlpaSim sends them (`test_alpasim_grpc`). The integrator state enters the env only
+  as float32 at the first tick, and the command is read back from the env's observation, so the fit's last bits
+  (next bullet) reach no later number.
+- **The takeover's fit meets numpy's to its rounding, not bit for bit:** `np.polyfit` is a LAPACK SVD whose last
+  bits depend on the BLAS build; `alpasim_motion_from_poses` solves the same least squares by a QR decomposition in
+  extended precision. On the four rollouts' takeovers the seven numbers (the fitted motion and the integrator state)
+  differ from numpy's by at most 1.9e-13 relative (`<scene>.takeover.txt`, written by the tool only and compared
+  with a 1e-12 bound); on 49 synthetic pose windows by at most 4.0e-12 from numpy and 1.8e-15 from the exact
+  rational solution (`python_numeric.txt`, `test_alpasim_bridge`).
+- **The parts on fixed inputs** (`python_numeric.txt`, 379 cases from the reference's own functions and numpy;
+  `test_alpasim_bridge`): numpy's `unwrap`, the route goals (routes with NaN padding, fewer than two finite
+  waypoints, coincident ends), the goal write's float32 arithmetic and the takeover state within the simulator's
+  limits, all bit for bit.
+- **The reference's refusals:** a stale route and a first drive with too few poses give the reference's messages,
+  from the driver, the service and over gRPC (there as the call's error).
+- **With the run's own network, the commands are the logged run's within float32 rounding**
+  (`tests/cosim/alpasim_trace_probe.cpp`, a development tool: the released seed 2000 weights through the C++ driver
+  over the four traces, against the commands the logged driver sent from a GPU). Three rollouts: steering within
+  2.0e-6 rad and acceleration within 1.5e-3 m/s^2 on every drive. The fourth (32be03e4): 2.9e-4 rad and 0.26 m/s^2,
+  first more than 0.01 m/s^2 apart at drive 138, while the ego brakes to a standstill; the reference's own teacher
+  on the CPU is as far from that log (0.24 m/s^2, from drive 135), so that is PyTorch's GPU against a CPU, not the
+  port. Against the reference's teacher on the CPU the probe's commands are within 1.3e-5 rad and 1.1e-3 m/s^2 on
+  the three and 3.4e-4 rad and 0.27 m/s^2 on the fourth.
+- **In AlpaSim itself** (job 13100, 2026-12-04; `eval/README.md`, "Checked"): ten scenes with the seed 2000
+  weights give that evaluation's infraction flags in every scene and its score (82.21 against 82.22), and the four
+  rollouts above, run again closed loop, stay within 0.05 mm, 0.6 mm, 4.6 cm and 13.8 cm of its egos over their
+  20 s. The 441 scenes of the three released seeds: README.md section 12.
 
 ## Not ported
 

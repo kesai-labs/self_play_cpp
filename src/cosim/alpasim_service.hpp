@@ -10,9 +10,11 @@
 // is dropped without writing its replay, as the reference's overwritten policy is never closed).
 //
 // drive consumes the step's buffer first (a failing drive still uses up its step), needs ego motion and a route since
-// the last drive (the route stays from step to step), and gives the driver the latest pose (by timestamp, stable) and
-// the last dynamic state to arrive. The session's record counts the driver's outputs and the executed poses (those
-// newer than the last recorded one): evaluation.yaml's num_steps and num_executed_poses.
+// the last drive (the route stays from step to step), and gives the driver the latest pose (by timestamp, stable),
+// the last dynamic state to arrive, every pose of the step in time order and the latest route (its timestamp and
+// waypoints: the driver's goal mode alpasim_route drives to them). The session's record counts the driver's outputs
+// and the executed poses (those newer than the last recorded one): evaluation.yaml's num_steps and
+// num_executed_poses.
 #pragma once
 #include "config/trainer_config.hpp"
 #include "cosim/alpasim_driver.hpp"
@@ -33,15 +35,16 @@
 
 namespace spc {
 
-// One ego pose of a RolloutEgoTrajectory (the rig in the scene-local frame) and its dynamic state (rig frame).
-struct AlpasimPose {
-    int64_t timestamp_us = 0;
-    std::array<double, 3> position{};
-    std::array<double, 4> quaternion_wxyz{1.0, 0.0, 0.0, 0.0};
-};
+// The dynamic state that comes with each ego pose of a RolloutEgoTrajectory (AlpasimPose, alpasim_bridge.hpp), in
+// the rig frame.
 struct AlpasimDynamicState {
     std::array<double, 3> linear_velocity{};
     std::array<double, 3> angular_velocity{};
+};
+// A RouteRequest's route: AlpaSim's waypoints ahead of the ego (x, y in the rig frame, NaN padded) and their time.
+struct AlpasimRouteMessage {
+    int64_t timestamp_us = 0;
+    std::vector<std::array<double, 2>> waypoints_xy;
 };
 
 // What the evaluation keeps of a closed session (SessionRecord).
@@ -70,7 +73,7 @@ class AlpasimService {
     std::expected<void, std::string> submit_image(const std::string &session_uuid);
     std::expected<void, std::string> submit_egomotion(const std::string &session_uuid, std::span<const AlpasimPose> poses,
                                                       std::span<const AlpasimDynamicState> states);
-    std::expected<void, std::string> submit_route(const std::string &session_uuid);
+    std::expected<void, std::string> submit_route(const std::string &session_uuid, AlpasimRouteMessage route);
     std::expected<void, std::string> submit_ground_truth(const std::string &session_uuid);
     std::expected<AlpasimCommand, std::string> drive(const std::string &session_uuid, int64_t time_now_us,
                                                      std::vector<AlpasimActorObservation> actors);

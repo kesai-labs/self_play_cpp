@@ -6,6 +6,11 @@
 // for bit (the service itself gives the reference teacher's commands bit for bit: test_alpasim_service.cpp). A
 // service error reaches the caller as UNKNOWN with the service's message.
 //
+// Goal mode alpasim_route (the teacher of alpasim-training 2469b83): a recorded rollout's messages
+// (tests/golden/alpasim_route/<scene>.trace.jsonl.gz), sent as AlpaSim's runtime sent them, give that teacher's
+// commands as float32 and its observation rows: the server hands on every pose and dynamic state of an ego motion
+// message, the route's waypoints with its NaN padding and its time.
+//
 // alpasim_run_evaluation against a stand-in runtime, which drives every rollout through the driver its request names
 // as AlpaSim's runtime does: the scenes in the runtime's order, in batches of `parallel`, one fresh uuid4 session id
 // per rollout; AlpaSim's metrics by name and the driver's counts per scene; a failed rollout recorded and its open
@@ -194,6 +199,78 @@ struct DriverClient {
         request.set_session_uuid(session);
         common::Empty reply;
         return stub->close_session(&context, request, &reply);
+    }
+
+    // One message of a recorded rollout as AlpaSim's runtime sends it (the trace's values are the wire's float32
+    // values); a drive's answer in `response`.
+    grpc::Status send(const std::string &session, const TraceMessage &message, egodriver::DriveResponse *response) {
+        auto f = [](double value) { return static_cast<float>(value); };
+        common::Empty empty;
+        if (message.kind == "image") {
+            for (int64_t k = 0; k < message.images; ++k) {
+                grpc::ClientContext context;
+                egodriver::RolloutCameraImage image;
+                image.set_session_uuid(session);
+                if (grpc::Status status = stub->submit_image_observation(&context, image, &empty); !status.ok()) return status;
+            }
+        } else if (message.kind == "ego") {
+            grpc::ClientContext context;
+            egodriver::RolloutEgoTrajectory egomotion;
+            egomotion.set_session_uuid(session);
+            for (const spc::AlpasimPose &from : message.poses) {
+                common::PoseAtTime *pose = egomotion.mutable_trajectory()->add_poses();
+                pose->set_timestamp_us(static_cast<uint64_t>(from.timestamp_us));
+                set_pose(pose->mutable_pose(), {f(from.position[0]), f(from.position[1]), f(from.position[2])},
+                         {f(from.quaternion_wxyz[0]), f(from.quaternion_wxyz[1]), f(from.quaternion_wxyz[2]),
+                          f(from.quaternion_wxyz[3])});
+            }
+            for (const spc::AlpasimDynamicState &from : message.states) {
+                common::DynamicState *state = egomotion.add_dynamic_states();
+                state->mutable_linear_velocity()->set_x(f(from.linear_velocity[0]));
+                state->mutable_linear_velocity()->set_y(f(from.linear_velocity[1]));
+                state->mutable_linear_velocity()->set_z(f(from.linear_velocity[2]));
+                state->mutable_angular_velocity()->set_x(f(from.angular_velocity[0]));
+                state->mutable_angular_velocity()->set_y(f(from.angular_velocity[1]));
+                state->mutable_angular_velocity()->set_z(f(from.angular_velocity[2]));
+            }
+            return stub->submit_egomotion_observation(&context, egomotion, &empty);
+        } else if (message.kind == "route") {
+            grpc::ClientContext context;
+            egodriver::RouteRequest request;
+            request.set_session_uuid(session);
+            request.mutable_route()->set_timestamp_us(static_cast<uint64_t>(message.route.timestamp_us));
+            for (const std::array<double, 2> &from : message.route.waypoints_xy) {
+                common::Vec3 *waypoint = request.mutable_route()->add_waypoints();
+                waypoint->set_x(f(from[0]));  // NaN where the route is padded
+                waypoint->set_y(f(from[1]));
+            }
+            return stub->submit_route(&context, request, &empty);
+        } else if (message.kind == "gt") {
+            grpc::ClientContext context;
+            egodriver::GroundTruthRequest request;
+            request.set_session_uuid(session);
+            return stub->submit_recording_ground_truth(&context, request, &empty);
+        } else if (message.kind == "drive") {
+            grpc::ClientContext context;
+            egodriver::DriveRequest request;
+            request.set_session_uuid(session);
+            request.set_time_now_us(static_cast<uint64_t>(message.time_now_us));
+            request.set_time_query_us(static_cast<uint64_t>(message.time_now_us + 100'000));
+            for (size_t k = 0; k < message.actors.size(); ++k) {
+                const spc::AlpasimActorObservation &actor = message.actors[k];
+                const std::array<double, 4> &q = message.actor_quaternions_wxyz[k];
+                egodriver::DriveRequest::ActorState *state = request.add_actor_states();
+                state->set_actor_id(actor.actor_id);
+                set_pose(state->mutable_pose_local_to_aabb(), {f(actor.x), f(actor.y), f(actor.z)},
+                         {f(q[0]), f(q[1]), f(q[2]), f(q[3])});
+                state->mutable_aabb()->set_size_x(f(actor.length));
+                state->mutable_aabb()->set_size_y(f(actor.width));
+                state->mutable_aabb()->set_size_z(f(actor.height));
+                state->set_actor_label(actor.label);
+            }
+            return stub->drive(&context, request, response);
+        }
+        return grpc::Status::OK;  // the session line and the logged driver's answer
     }
 
     // One step: three camera images, the ego motion, the route (when `route`), the ground truth, then drive.
@@ -414,7 +491,7 @@ TEST_CASE(the_driver_server_answers_as_the_service_under_it) {
         const bool route = k % 7 == 0;  // the route stays from step to step
         for (int camera = 0; camera < 3; ++camera) REQUIRE(direct.submit_image(session).has_value());
         REQUIRE(direct.submit_egomotion(session, poses_of(wire), states_of(wire)).has_value());
-        if (route) REQUIRE(direct.submit_route(session).has_value());
+        if (route) REQUIRE(direct.submit_route(session, {}).has_value());
         REQUIRE(direct.submit_ground_truth(session).has_value());
         const auto command = direct.drive(session, wire.time_now_us, actors_of(wire));
         if (!command) test::note(std::format("tick {}: {}", k, command.error()));
@@ -573,6 +650,86 @@ TEST_CASE(an_evaluation_refuses_and_stops_where_the_reference_did) {
     CHECK(!spc::alpasim_shut_down_runtime("localhost:1", 0.5).has_value());
 }
 
+TEST_CASE(a_recorded_rollout_over_grpc_gives_the_route_teachers_commands) {
+    const auto scenes = golden_scenes(kGoldenRoute);
+    REQUIRE(scenes.size() >= 2);
+    const std::string &scene_id = scenes.back().first;  // test_alpasim_service.cpp sends the first one
+    const Expected expected = load_expected(scene_id, kGoldenRoute);
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
+    REQUIRE(manifest.has_value());
+    auto recorded = std::make_shared<RecordedPolicy>();
+    recorded->expected = &expected;
+    recorded->obs_token = kRouteObsToken;
+    spc::AlpasimServiceSettings settings;
+    settings.bins_dir = kGoldenRoute;
+    settings.driver = route_driver_settings("");
+    spc::AlpasimService served(golden_run(), *manifest, settings,
+                               [recorded](std::span<const float> row, bool details) { return (*recorded)(row, details); });
+    auto server = spc::AlpasimDriverServer::start(served, 1);
+    if (!server) test::note(server.error());
+    REQUIRE(server.has_value());
+    DriverClient client(std::format("localhost:{}", (*server)->port()));
+    const std::string session = "fedcba9876543210fedcba9876543210";
+    served.assign_scene(session, scene_id);
+    REQUIRE(client.start(session).ok());
+
+    const std::vector<TraceMessage> trace = load_trace(scene_id);
+    size_t drives = 0, padded_routes = 0;
+    int mismatches = 0;
+    for (const TraceMessage &message : trace) {
+        if (message.kind == "route") {
+            padded_routes += std::any_of(message.route.waypoints_xy.begin(), message.route.waypoints_xy.end(),
+                                         [](const std::array<double, 2> &w) { return std::isnan(w[0]); });
+        }
+        egodriver::DriveResponse response;
+        const grpc::Status status = client.send(session, message, &response);
+        if (!status.ok()) {
+            test::note(std::format("{} before drive {}: gRPC {} {}", message.kind, drives, static_cast<int>(status.error_code()),
+                                   status.error_message()));
+        }
+        REQUIRE(status.ok());
+        if (message.kind != "drive") continue;
+        REQUIRE(response.decision_case() == egodriver::DriveResponse::kDirectControl);
+        REQUIRE(drives < expected.ticks.size());
+        const std::vector<std::string> &line = expected.ticks[drives++];
+        const controller::DirectControl &control = response.direct_control();
+        mismatches += std::bit_cast<uint32_t>(control.front_wheel_steering_angle_rad()) !=
+                          std::bit_cast<uint32_t>(static_cast<float>(hex_double(line[kSteeringToken]))) ||
+                      std::bit_cast<uint32_t>(control.longitudinal_acceleration_mps2()) !=
+                          std::bit_cast<uint32_t>(static_cast<float>(hex_double(line[kAccelToken])));
+    }
+    CHECK_EQ(drives, expected.ticks.size());
+    CHECK(drives > 170);         // a whole rollout
+    CHECK(padded_routes > 100);  // the routes carry AlpaSim's NaN padding through the wire
+    CHECK_EQ(mismatches, 0);
+    CHECK_EQ(recorded->row_mismatches, 0);  // every observation row is the one the reference's policy saw
+    REQUIRE(client.close(session).ok());
+    const auto record = served.pop_record(session);
+    REQUIRE(record.has_value());
+    CHECK_EQ(record->num_steps, static_cast<int64_t>(drives));
+
+    // the second step's drive without its route: the teacher's refusal reaches the runtime
+    const std::string stale = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+    served.assign_scene(stale, scene_id);
+    recorded->tick = 0;
+    REQUIRE(client.start(stale).ok());
+    int stale_drives = 0;
+    for (const TraceMessage &message : trace) {
+        if (message.kind == "route" && stale_drives == 1) continue;
+        egodriver::DriveResponse response;
+        const grpc::Status status = client.send(stale, message, &response);
+        if (message.kind != "drive" || ++stale_drives == 1) {
+            REQUIRE(status.ok());
+            continue;
+        }
+        CHECK(status.error_code() == grpc::StatusCode::UNKNOWN);
+        CHECK(status.error_message().starts_with("route timestamp does not match the drive timestep: "));
+        break;
+    }
+    CHECK_EQ(stale_drives, 2);
+    served.discard_session(stale);
+}
+
 #ifdef SPC_ALPASIM_BINARY
 namespace {
 
@@ -599,6 +756,12 @@ TEST_CASE(the_program_selects_scenes_and_writes_the_camera_group) {
     CHECK_EQ(selected.err, std::format("4 of 4 converted scenes passed the conversion checks\n"
                                        "3 of 4 scenes in {}/selection_list.txt usable\n",
                                        kGolden));
+    // without the conversion checks: every scene of the manifest; a listed scene without a row is refused
+    const ProgramRun every = run_program(std::format("select --bins '{}' --checks ignore", kGolden));
+    CHECK_EQ(every.exit_code, 0);
+    CHECK_EQ(every.out, std::string("clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4\nclipgt-7a824ffa-5404-478b-8f20-667d342cbc69\n"
+                                    "clipgt-8a365ac2-e5d5-4fd6-903d-497b2225151c\nclipgt-32be03e4-a072-4da5-b597-114cffa52af8\n"));
+    CHECK_EQ(every.err, std::string("4 of 4 converted scenes passed the conversion checks (not required: every scene is kept)\n"));
     const std::string cameras = kOutput + "/wizard/cameras/eval.yaml";  // the folder is made
     std::filesystem::remove_all(kOutput + "/wizard");
     CHECK_EQ(run_program(std::format("cameras --out '{}' --width 640 --height 360", cameras)).exit_code, 0);
@@ -613,6 +776,9 @@ TEST_CASE(the_program_selects_scenes_and_writes_the_camera_group) {
         {"select --bins", "--bins needs a value"},
         {"select stray", "unexpected argument stray"},
         {std::format("select --bins '{}' --bogus 1", kGolden), "unknown option --bogus"},
+        {std::format("select --bins '{}' --checks maybe", kGolden), "--checks: require or ignore, got 'maybe'"},
+        {std::format("select --bins '{}' --scene-list '{}/selection_list.txt' --checks ignore", kGolden, kGolden),
+         "scene clipgt-not-a-converted-scene has no row in"},
         {std::format("cameras --out '{}' --width 640 --height 400", cameras), "the camera size must be 16:9, got 640x400"},
         {std::format("cameras --out '{}' --width wide --height 360", cameras), "--width: a number, got 'wide'"},
         {"evaluate --checkpoint c --bins b --runtime localhost:1 --run-dir r --wizard-dir w --scene-file s --parallel 0",

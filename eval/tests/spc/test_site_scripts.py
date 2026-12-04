@@ -26,7 +26,7 @@ ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # 
 REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
-    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME"
+    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -245,14 +245,17 @@ def test_nuplan_reads_from_the_jobs_memory_on_the_cluster_unless_told_otherwise(
     """The generic job copies what the simulations read into STAGE_DIR: on kesai the job's memory disk; the node's
     local SSD (the job's /tmp) and no copies at all can be named."""
     settings = {"RUN_DIR": make_run(site["inside"]), **own_city_bins(site)}
-    by_default = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", **settings))
-    assert by_default["STAGE_DIR"] == ("/dev/shm" if ON_KESAI else "")
-    nonreactive = reported(run_site_script(site, "4_eval_nuplan_nonreactive.sh", **settings))
-    assert nonreactive["STAGE_DIR"] == by_default["STAGE_DIR"]
-    switched_off = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", STAGE_DIR="", **settings))
-    assert switched_off["STAGE_DIR"] == ""
-    elsewhere = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", STAGE_DIR="/tmp", **settings))
-    assert elsewhere["STAGE_DIR"] == "/tmp"
+    expected_default = "/dev/shm" if ON_KESAI else ""
+    for script in (
+        "3_eval_nuplan_reactive.sh",
+        "4_eval_nuplan_nonreactive.sh",
+        "5_eval_longest6_v1.sh",
+        "6_eval_longest6_v2.sh",
+        "7_eval_alpasim.sh",
+    ):
+        assert reported(run_site_script(site, script, **settings))["STAGE_DIR"] == expected_default
+        assert reported(run_site_script(site, script, STAGE_DIR="", **settings))["STAGE_DIR"] == ""
+        assert reported(run_site_script(site, script, STAGE_DIR="/tmp", **settings))["STAGE_DIR"] == "/tmp"
 
 
 def test_the_job_home_starts_with_the_carla_map_cache(site):
@@ -297,7 +300,39 @@ def test_alpasim_reads_alpasim_the_scenes_and_the_tools_where_they_are(site):
     assert settings["USDZ_DIR"] == f"{shared}/nurec/usdz"
     assert settings["SQSH_DIR"] == f"{shared}/nurec/sqsh"
     assert settings["CONTAINER_RUNTIME"] == "enroot"
+    # protocol 405: the generic job's default for links stays (the scenes must be real files)
+    assert settings["PROTOCOL"] == "405" and settings["USDZ_LINKS"] == "<unset>"
     assert not any(site["outside"].iterdir())
+
+
+def test_alpasims_protocol_441_reads_its_scenes_from_the_project_folders_copy(site):
+    """The released weights' evaluation: its bins (built with stop marks) and its scenes (links into shared data,
+    which every container on our cluster mounts) lie in the project folder; the images and tools stay where they are.
+    Named places win over the protocol's."""
+    run_dir = make_run(site["inside"])
+    settings = reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441))
+    project = settings["PROJECT_ROOT"]
+    assert settings["PROTOCOL"] == "441" and settings["USDZ_LINKS"] == "mounted"
+    assert settings["BINS"] == f"{project}/experiments/alpasim_eval441/bins"
+    assert settings["USDZ_DIR"] == f"{project}/experiments/alpasim_eval441/usdz"
+    shared = "/cephfs/data" if ON_KESAI else ""
+    assert settings["SQSH_DIR"] == f"{shared}/nurec/sqsh" and settings["ALPASIM_ROOT"] == f"{REAL_HOME}/alpasim"
+    named = reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441, BINS="/some/bins",
+                                     USDZ_DIR="/some/usdz", USDZ_LINKS="refuse"))
+    assert (named["BINS"], named["USDZ_DIR"], named["USDZ_LINKS"]) == ("/some/bins", "/some/usdz", "refuse")
+
+
+def test_alpasim_reports_only_protocol_405_to_wandb(site):
+    """A run's AlpaSim number on wandb is protocol 405's: another protocol's job that would report is refused before
+    it starts; without the report it runs."""
+    run_dir = make_run(site["inside"])
+    record = site["inside"] / "report_record.txt"
+    result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441, REPORT_TO_WANDB=1,
+                             REPORT_RECORD=record)
+    assert_refused(result, "PROTOCOL=441 is not what a run's AlpaSim number on wandb means")
+    assert not record.exists()
+    reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441, REPORT_TO_WANDB=0))
+    reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441))
 
 
 def test_nuplan_reads_the_city_bins_from_a_copy_inside_the_project(site):

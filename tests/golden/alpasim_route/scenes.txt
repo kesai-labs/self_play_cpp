@@ -1,0 +1,5 @@
+goal_mode alpasim_route goal_radius 0x1.0000000000000p+1 vru_size_pad_m 0x1.999999999999ap-1 partner_split_length_m 0x1.c000000000000p+2 init_step 17
+scene clipgt-32be03e4-a072-4da5-b597-114cffa52af8 nurec__32be03e4-a072-4da5-b597-114cffa52af8__53c45325-0f9f-5120-93d1-71b96d11cf5c.bin
+scene clipgt-7a824ffa-5404-478b-8f20-667d342cbc69 nurec__7a824ffa-5404-478b-8f20-667d342cbc69__983d571c-c568-5fa7-98d3-7d8acdc93137.bin
+scene clipgt-8a365ac2-e5d5-4fd6-903d-497b2225151c nurec__8a365ac2-e5d5-4fd6-903d-497b2225151c__35a5ac19-65e1-5af3-9f8d-05d214ae9a1b.bin
+scene clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4 nurec__ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4__5150c33d-fb9c-5e89-b57d-fe7a70dcbdc5.bin

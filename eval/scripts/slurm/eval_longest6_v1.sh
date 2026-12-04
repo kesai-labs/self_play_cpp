@@ -34,7 +34,9 @@
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; empty = seed 100, legacy layout
 #   REPETITIONS (1)            leaderboard repetitions within a pass
 #   ROUTE_SUBSET               "0 5 17": only these route ids
-#   WORKERS (32), NUM_GPUS (the allocation's), STAGGER_S (5 s between worker launches), MAX_ATTEMPTS (3)
+#   WORKERS (48), NUM_GPUS (the allocation's), STAGGER_S (2 s between worker launches), MAX_ATTEMPTS (3)
+#   STAGE_DIR                  node-local folder (kesai: /dev/shm) for staging spc_cosim_server + its non-system shared
+#                              libraries, the model + configs, and the town map bins; removed on exit
 #   PORT_BASE (12000)          worker w: rpc port PORT_BASE+50w, TM PORT_BASE+6000+50w; run_info.txt: the base used
 #   OMP_NUM_THREADS            threads of the job's Python processes (2 from 16 workers on, else 4; a job chained by a
 #                              training script inherits its 1); spc_cosim_server computes on one thread
@@ -124,8 +126,9 @@ unit_record() {  # the route run's record: in its folder while it drives, flat o
 ROUTE_SUBSET=${ROUTE_SUBSET:-}
 PORT_BASE=${PORT_BASE:-12000}
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
-WORKERS=${WORKERS:-32}
-STAGGER_S=${STAGGER_S:-5}
+WORKERS=${WORKERS:-48}
+STAGGER_S=${STAGGER_S:-2}
+STAGE_DIR=${STAGE_DIR:-}
 LOGGING=${LOGGING:-1}
 CARLA_VIEW=${CARLA_VIEW:-0}
 [ "$CARLA_VIEW" = "1" ] && [ "$LOGGING" != "1" ] && { echo "CARLA_VIEW=1 needs LOGGING=1"; exit 1; }
@@ -241,6 +244,54 @@ fi
 [ -z "$COMPLETE_RUN" ] && echo "$SHADOW_SETTINGS" >> "$OUT/run_info.txt"
 "$GARAGE_PY" -c "import carla, leaderboard.leaderboard_evaluator_local" || { echo "ERROR: the garage python cannot import the evaluator (see traceback above)"; exit 1; }
 
+STAGED=
+cleanup_job() {
+    # only the servers this job started (children first: the UE4 binary outlives its wrapper shell otherwise)
+    for p in $(cat "$OUT/server_pids" 2>/dev/null); do
+        pkill -9 -P "$p" 2>/dev/null
+        kill -9 "$p" 2>/dev/null
+    done
+    if [ -n "$STAGED" ]; then
+        rm -rf "$STAGED"
+        STAGED=
+    fi
+}
+trap cleanup_job EXIT
+trap 'exit 143' TERM INT HUP
+
+if [ -n "$STAGE_DIR" ]; then
+    mkdir -p "$STAGE_DIR" && STAGED=$(mktemp -d "$STAGE_DIR/spc_carla_v1.XXXXXX") \
+        || { echo "could not make a folder in STAGE_DIR=$STAGE_DIR"; exit 1; }
+    stage_start=$SECONDS
+    mkdir -p "$STAGED/run" "$STAGED/town_bins" "$STAGED/programs/copy" "$STAGED/programs/lib" || exit 1
+    cp -p "$CKPT" "$STAGED/run/" || exit 1
+    ckpt_dir=$(dirname "$CKPT")
+    for run_settings in config_full.yaml config.yaml; do
+        for candidate_dir in "$ckpt_dir" "$(dirname "$ckpt_dir")"; do
+            if [ -f "$candidate_dir/$run_settings" ]; then
+                cp -p "$candidate_dir/$run_settings" "$STAGED/run/" || exit 1
+                break
+            fi
+        done
+    done
+    town_src=${COSIM_TOWN_BIN_DIR:-$(dirname "$PD")/maps/carla}
+    if [ -d "$town_src" ] && ls "$town_src"/opendrive__*.bin >/dev/null 2>&1; then
+        cp -p "$town_src"/opendrive__*.bin "$STAGED/town_bins/" || exit 1
+        export COSIM_TOWN_BIN_DIR=$STAGED/town_bins
+    fi
+    cp -p "$SPC_COSIM_SERVER" "$STAGED/programs/copy/" || exit 1
+    ldd "$SPC_COSIM_SERVER" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/(usr\/)?lib(32|64)?\// {print $1, $3}' \
+        | while read -r library_name library_path; do
+            cp -L "$library_path" "$STAGED/programs/lib/$library_name" || exit 1
+        done || { echo "could not copy the libraries of $SPC_COSIM_SERVER"; exit 1; }
+    server_name=$(basename "$SPC_COSIM_SERVER")
+    printf "#!/bin/sh\nLD_LIBRARY_PATH='%s' exec '%s' \"\$@\"\n" "$STAGED/programs/lib" "$STAGED/programs/copy/$server_name" \
+        > "$STAGED/programs/$server_name" && chmod +x "$STAGED/programs/$server_name" || exit 1
+    export COSIM_SERVER_BINARY=$STAGED/programs/$server_name
+    export CKPT=$STAGED/run/$(basename "$CKPT")
+    echo "staged in $STAGED ($(du -sh "$STAGED" | cut -f1)) in $((SECONDS - stage_start)) s"
+fi
+
 route_done() {  # 0 when the route json holds a record that is not one of the crash states garage resubmits
     "$SERVER_PY" - "$1" <<'EOF'
 import json, sys
@@ -337,7 +388,7 @@ run_route() {  # $1 worker, $2 gpu, $3 route id, $4 attempt, $5 seed: one CARLA 
         -carla-rpc-port="$port" -carla-streaming-port=$((port + 1)) > "$server_log" 2>&1 &
     local server_pid=$! up=1
     echo "$server_pid" >> "$OUT/server_pids"
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 600); do
         kill -0 "$server_pid" 2>/dev/null || { echo "[w$w gpu$gpu route$route_id${seed:+ s$seed}] CARLA server died"; break; }
         "$GARAGE_PY" -c "
 import carla, sys
@@ -345,7 +396,7 @@ try:
     c = carla.Client('localhost', $port); c.set_timeout(10.0); c.get_world().get_map()
 except Exception:
     sys.exit(1)" 2>/dev/null && up=0 && break
-        sleep 5
+        sleep 0.5
     done
     if [ $up -ne 0 ]; then
         # reaped here: a dead unreaped server makes the next attempt's wait -n return at once and kill its evaluator
@@ -404,12 +455,10 @@ run_worker() {  # $1 worker: pulls route runs from the queue until it is empty, 
     echo "[w$w] queue empty $(date +%H:%M:%S)"
 }
 
-# only the servers this job started (children first: the UE4 binary outlives its wrapper shell otherwise)
-trap 'for p in $(cat "$OUT/server_pids" 2>/dev/null); do pkill -9 -P "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done' EXIT
 WORKER_PIDS=()
 ROUTES_T0=$(date +%s)
 for ((w = 0; w < WORKERS; w++)); do
-    [ "$w" -gt 0 ] && sleep "$STAGGER_S"  # simultaneous engine starts are the one thing the crashed runs shared
+    [ "$w" -gt 0 ] && [ "$STAGGER_S" != "0" ] && sleep "$STAGGER_S"  # simultaneous engine starts are the one thing the crashed runs shared
     run_worker "$w" > "$OUT/worker_w$w.log" 2>&1 &
     WORKER_PIDS+=($!)
 done

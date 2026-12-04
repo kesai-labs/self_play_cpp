@@ -26,11 +26,13 @@ namespace {
 constexpr std::string_view kClipPrefix = "clipgt-";
 constexpr std::string_view kEgoStoppedKey = "EGO";  // ShadowScene._stopped's key of the ego
 
-// The CRC32 chain of arrays' bytes (crc_of in tools/export_alpasim_goldens.py).
+// The CRC32 chain of arrays' bytes (crc_of in the golden exporters).
 template <class T>
-uLong crc_chain(uLong crc, const std::vector<T> &values) {
-    return crc32(crc, reinterpret_cast<const Bytef *>(values.data()), static_cast<uInt>(values.size() * sizeof(T)));
+uLong crc_chain(uLong crc, std::span<const T> values) {
+    return crc32(crc, reinterpret_cast<const Bytef *>(values.data()), static_cast<uInt>(values.size_bytes()));
 }
+template <class T>
+uLong crc_chain(uLong crc, const std::vector<T> &values) { return crc_chain(crc, std::span<const T>(values)); }
 std::string crc_text(uLong crc) { return std::format("{:08x}", crc); }
 
 std::expected<std::array<double, 3>, std::string> three_numbers(const JsonValue &object, std::string_view key,
@@ -138,8 +140,12 @@ std::expected<AlpasimGoalMode, std::string> alpasim_goal_mode_parse(std::string_
     }
     if (name == "route") {
         mode.route = true;
+    } else if (name == "alpasim_route") {
+        mode.alpasim_route = true;
     } else if (name != "gt") {
-        return std::unexpected(std::format("goal_mode must be 'gt' or 'route'. Got: '{}'", name));
+        return std::unexpected(std::format("goal_mode must be 'alpasim_route', 'gt', 'gt_time:<seconds>' or 'route'. "
+                                           "Got: '{}'",
+                                           name));
     }
     return mode;
 }
@@ -170,17 +176,19 @@ std::expected<std::unique_ptr<AlpasimDriver>, std::string> AlpasimDriver::create
     driver->bin_ = std::move(*bin);
     driver->slot_count_ = static_cast<int>(driver->bin_.agents.size());
     if (driver->slot_count_ < 1) return std::unexpected(std::format("{}: the bin has no agents (no ego)", bin_path));
-    driver->gt_goals_ = !settings.goal_mode.route;
+    // alpasim_route reads nothing of the bin's route: its goals come from AlpaSim (ShadowScene at 2469b83 keeps the
+    // gt_map goal source and overwrites the goals every tick)
+    driver->gt_goals_ = !settings.goal_mode.route && !settings.goal_mode.alpasim_route;
     if (driver->gt_goals_) {
         driver->route_ = alpasim_route(driver->bin_);
         if (driver->route_.points.empty()) {
             return std::unexpected(std::format("{}: the ego's route has no lane points", bin_path));
         }
     }
-    driver->goal_radius_ = settings.goal_radius.value_or(6.0);
+    driver->goal_radius_ = settings.goal_radius.value_or(alpasim_default_goal_radius(settings.goal_mode));
     auto setup = cosim_alpasim_env_setup(run, CosimAlpasimSettings{.scene_bin = bin_path,
                                                                    .route_goals = settings.goal_mode.route,
-                                                                   .goal_radius = settings.goal_radius,
+                                                                   .goal_radius = driver->goal_radius_,
                                                                    .init_step = settings.init_step,
                                                                    .scenario_length = kAlpasimScenarioLength,
                                                                    .dt = kAlpasimControlDt,
@@ -251,7 +259,8 @@ std::span<const float> AlpasimDriver::observation_row() const {
     return std::span<const float>(observations_.data(), static_cast<size_t>(row_float_count_));
 }
 
-std::expected<void, std::string> AlpasimDriver::sync(const AlpasimEgoState &ego, std::vector<AlpasimActorState> actors) {
+std::expected<void, std::string> AlpasimDriver::sync(const AlpasimEgoState &ego, std::vector<AlpasimActorState> actors,
+                                                     const AlpasimGoalPoints *goals_bin) {
     last_writes_ = AlpasimWriteLog{};
     const int n = slot_count_;
     const size_t slots = static_cast<size_t>(n);
@@ -378,6 +387,20 @@ std::expected<void, std::string> AlpasimDriver::sync(const AlpasimEgoState &ego,
         last_writes_.states = crc_text(crc);
     }
 
+    if (goals_bin != nullptr) {  // alpasim_route: this tick's three goals, at the ego's height
+        const AlpasimGoalWrite write = alpasim_goal_write(*goals_bin, ego.x, ego.y, ego.z);
+        if (sim_cosim_set_agent_goals(vec, 0, static_cast<int>(write.x.size()), write.x.data(), write.y.data(),
+                                      write.z.data(), write.dir_x.data(), write.dir_y.data(), error, sizeof error) != 0) {
+            return std::unexpected(error);
+        }
+        if (log_writes_) {
+            uLong crc = crc32(0L, Z_NULL, 0);
+            for (const std::array<float, 3> *column : {&write.x, &write.y, &write.z, &write.dir_x, &write.dir_y}) {
+                crc = crc_chain(crc, std::span<const float>(*column));
+            }
+            last_writes_.goals = std::format("0:{}:{}", write.x.size(), crc_text(crc));
+        }
+    }
     if (gt_goals_) {
         if (!goal_window_) {  // gt: once the bin's gt_map goals are consumed, route goals ahead
             int current_goal_idx = 0, goal_count = 0;
@@ -436,6 +459,18 @@ std::expected<void, std::string> AlpasimDriver::advance(const std::array<float, 
 std::expected<AlpasimCommand, std::string> AlpasimDriver::step(const AlpasimTick &tick) {
     if (closed_ || worker_ == nullptr) return std::unexpected("the driver is closed");
     // TeacherDriver.step: sync the world, the policy's action, integrate, DirectControl
+    const bool alpasim_route = settings_.goal_mode.alpasim_route;
+    if (alpasim_route && !previous_time_now_us_) {
+        // The takeover continues the ego's acceleration and turn, read from its past poses.
+        auto motion = alpasim_motion_from_poses(tick.poses);
+        if (!motion) return std::unexpected(motion.error());
+        const AlpasimIntegratorState state =
+            alpasim_takeover_state(motion->forward_speed, motion->yaw_rate, motion->accel_long, ego_wheelbase_);
+        accel_long_state_ = state.accel_long;
+        accel_lat_state_ = state.accel_lat;
+        steering_state_ = state.steering;
+        takeover_ = AlpasimTakeover{.poses = tick.poses.size(), .motion = *motion, .state = state};
+    }
     AlpasimEgoState ego = converter_->ego(tick.ego, accel_long_state_);
     if (tick.ego.velocity_xy_rig[0] <= 0.0) {
         // AlpaSim clamps forward speed at 0: a stopped ego neither brakes nor reverses, and its leftover velocity is
@@ -452,7 +487,24 @@ std::expected<AlpasimCommand, std::string> AlpasimDriver::step(const AlpasimTick
     if (previous_time_now_us_) dt = static_cast<double>(tick.time_now_us - *previous_time_now_us_) / 1e6;
     previous_time_now_us_ = tick.time_now_us;
     std::vector<AlpasimActorState> actors = converter_->actors(tick.actors, dt);
-    if (auto synced = sync(ego, std::move(actors)); !synced) return std::unexpected(synced.error());
+    std::optional<AlpasimGoalPoints> goals_bin;
+    if (alpasim_route) {
+        if (tick.route_timestamp_us != tick.time_now_us) {
+            return std::unexpected(std::format("route timestamp does not match the drive timestep: {} != {}",
+                                               tick.route_timestamp_us, tick.time_now_us));
+        }
+        const auto &q = tick.ego.quaternion_wxyz;
+        route_goal_points_ = route_goals_.update(tick.route_xy, tick.ego.position[0], tick.ego.position[1],
+                                                 alpasim_quaternion_yaw(q[0], q[1], q[2], q[3]));
+        goals_bin = *route_goal_points_;  // goals - centroid[:2]
+        for (std::array<double, 2> &goal : *goals_bin) {
+            goal[0] -= row_.centroid[0];
+            goal[1] -= row_.centroid[1];
+        }
+    }
+    if (auto synced = sync(ego, std::move(actors), goals_bin ? &*goals_bin : nullptr); !synced) {
+        return std::unexpected(synced.error());
+    }
 
     const std::vector<float> observation(observations_.begin(), observations_.begin() + row_float_count_);
     const CosimPolicyStep policy_step = policy_(observation, obs_replay_.has_value());

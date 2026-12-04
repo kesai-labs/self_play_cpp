@@ -131,5 +131,21 @@ inline double mod(double value, double divisor) {
     }
     return result;
 }
+// np.unwrap(p) of float64 angles (period 2 pi, discont pi; numpy 2.2): a jump of pi or more between neighbours is
+// taken out as a multiple of 2 pi, the corrections accumulated in order (np.cumsum). np.mod is Python's float %.
+inline std::vector<double> unwrap(std::span<const double> p) {
+    constexpr double kPi = std::numbers::pi, kPeriod = 2.0 * std::numbers::pi;
+    std::vector<double> up(p.begin(), p.end());
+    double correction = 0.0;
+    for (size_t i = 1; i < p.size(); ++i) {
+        const double dd = p[i] - p[i - 1];
+        double ddmod = mod(dd + kPi, kPeriod) - kPi;
+        if (ddmod == -kPi && dd > 0.0) ddmod = kPi;
+        const double ph_correct = std::fabs(dd) < kPi ? 0.0 : ddmod - dd;
+        correction = i == 1 ? ph_correct : correction + ph_correct;
+        up[i] = p[i] + correction;
+    }
+    return up;
+}
 
 }  // namespace spc::py

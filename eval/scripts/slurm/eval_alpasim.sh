@@ -16,6 +16,8 @@
 # driver on localhost, the run's network on the CPU driving the ego in a shadow env of each scene's bin (the port of
 # alpasim-training's teacher, bit for bit: tests/cosim/test_alpasim_driver), submits the scenes in batches and has
 # AlpaSim's own aggregation score them, as alpasim-training's closed_loop_evaluation.py did.
+# Two protocols (PROTOCOL): 405, this repository's evaluations since 2026-11-24 (the default: section 1.2's numbers),
+# and 441, the one the released opengigaflow v1.0.0 weights were evaluated with (2026-12-04).
 # Results in $RUN_DIR/eval/alpasim<tags>_<date>_<job>: results.txt (the official score, AlpaSim's distance between
 # incidents, every metric's mean), run_info.txt, obs_html/ (replay pages), details/ (logs, per-scene scores and
 # metrics, after scripts/eval/tidy_alpasim_run.py).
@@ -24,19 +26,42 @@
 #   RUN_DIR                the training run (final_model.safetensors, config.yaml, config_full.yaml); required
 #   ALPASIM_ROOT           AlpaSim's checkout (the fork with the actor states and the direct control), its .venv
 #                          synced; only read
+#   PROTOCOL (405)         which evaluation; it sets the defaults of SCENE_LIST, SCENE_CHECKS and GOAL_MODE, and BINS
+#                          and USDZ_DIR must hold its scenes:
+#                          405  the held-out scenes of $PD/cosim/alpasim_eval_405.txt that passed the conversion
+#                               checks (400 with the eval405_130kmh_ndshoulders bins), the teacher of alpasim-training
+#                               3b8a0b0 with goals every 5 s of the logged drive (GOAL_MODE gt_time:5)
+#                          441  every scene of $PD/cosim/alpasim_eval_441.txt (the AlpaSim challenge's validation
+#                               split nurec_curated_val), the teacher of alpasim-training 2469b83, which takes its
+#                               goals from AlpaSim's route (GOAL_MODE alpasim_route), the bins built with stop marks
+#                               (bins_2202_130kmh_ndshoulders_stopmark); results in alpasim_p441_<date>_<job>
 #   BINS                   the scenes' converted bins and scene_manifest.jsonl (alpasim-training's converter); read
-#   USDZ_DIR               the NuRec scenes as real files (symlinks dangle inside the renderer's container); read
+#   USDZ_DIR               the NuRec scenes; read
+#   USDZ_LINKS (refuse)    refuse: the scenes must be real files (a link dangles inside the renderer's container,
+#                          which sees only USDZ_DIR) | mounted: links are fine, their targets lie under the same
+#                          path inside the containers (a site that mounts the scenes' file system into every one)
 #   CONTAINER_RUNTIME      enroot (containers in this job) | pyxis (job steps)
 #   SQSH_DIR, FUSE_DIR     the base and renderer images as .sqsh; the wizard's FUSE tools (enroot), a copy that the
 #                          wizard's own test calls complete (scripts/eval/alpasim_fuse_tools_ready.py); both read
-#   SCENE_LIST             the held-out split ($PD/cosim/alpasim_eval_405.txt; empty: every scene that passed the
-#                          conversion checks)
+#   SCENE_LIST             the scenes to run, one id per line (the protocol's list; empty: the bins' manifest)
+#   SCENE_CHECKS           require: only scenes that passed the conversion checks, a listed scene that did not is
+#                          left out (protocol 405) | ignore: every scene, a listed scene without bin is an error
+#                          (protocol 441: the released weights' evaluation ran all 441, 12 of them fail a check)
 #   N_SCENES (0)           only the first n scenes (0: all)
 #   TOPOLOGY               empty: from the job's GPUs (8 -> 8gpu_64rollouts, 2 -> 2gpu, 1 -> 1gpu)
-#   GOAL_MODE (gt_time:5), GOAL_RADIUS_M (2), VRU_SIZE_PAD_M (0.8), PARTNER_SPLIT_LENGTH_M (7)
-#                          the driver's settings, the reference evaluation's (alpasim-training's teacher options)
+#   GOAL_MODE (the protocol's), GOAL_RADIUS_M (2), VRU_SIZE_PAD_M (0.8), PARTNER_SPLIT_LENGTH_M (7)
+#                          the driver's settings, the reference evaluations' (alpasim-training's teacher options).
+#                          With GOAL_MODE alpasim_route AlpaSim sends its route from 40 m ahead
+#                          (route_start_offset_m, as the reference's wizard call since 2469b83): the route's first
+#                          point is the teacher's first goal
 #   OBS_REPLAY (imperfect) replay pages in $OUT/obs_html: imperfect (score < 1) | failed | all | 0 (none)
-#   CAM_W, CAM_H (640, 360) the cameras AlpaSim renders (16:9; the driver never looks at them)
+#   RENDERER (0)           0: skip AlpaSim's NRE 3DGS camera renderer (the driver discards camera frames and scoring
+#                          never reads img_is_black), freeing the renderer GPUs for physics and trafficsim | 1: run NRE
+#   CAM_W, CAM_H (640, 360) the cameras AlpaSim declares (16:9; rendered only with RENDERER=1)
+#   STAGE_DIR              node-local folder (the kesai script: /dev/shm) for staging container .sqsh image(s),
+#                          AlpaSim's src/ and plugins/, FUSE tools, bins, model, spc_alpasim + its non-system shared
+#                          libraries, and (with RENDERER=0 when space allows) the selected .usdz scenes stripped of
+#                          3DGS renderer blobs; removed on exit. Empty: read everything where it is
 #   SIM_TIMEOUT_S (3600)   per batch of scenes
 #   ALPASIM_LOG_LEVEL (WARNING), PROMETHEUS (0)
 #   KEEP_ROLLOUT_LOGS (none) rollout.asl per scene (~36 MB): all | imperfect | failed | none (never written)
@@ -62,21 +87,33 @@ unset SLURM_ARRAY_TASK_COUNT SLURM_ARRAY_TASK_ID SLURM_ARRAY_TASK_MIN SLURM_ARRA
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
 ALPASIM_ROOT=${ALPASIM_ROOT:-/path/to/alpasim}
-BINS=${BINS:-/path/to/nurec/bins/eval405_130kmh_ndshoulders}
+PROTOCOL=${PROTOCOL:-405}
+case "$PROTOCOL" in
+    405) PROTOCOL_LIST=$PD/cosim/alpasim_eval_405.txt; PROTOCOL_CHECKS=require; PROTOCOL_GOAL_MODE=gt_time:5
+         PROTOCOL_BINS=/path/to/nurec/bins/eval405_130kmh_ndshoulders ;;
+    441) PROTOCOL_LIST=$PD/cosim/alpasim_eval_441.txt; PROTOCOL_CHECKS=ignore; PROTOCOL_GOAL_MODE=alpasim_route
+         PROTOCOL_BINS=/path/to/nurec/bins/bins_2202_130kmh_ndshoulders_stopmark ;;
+    *) echo "PROTOCOL must be 405 or 441, got $PROTOCOL"; exit 1 ;;
+esac
+BINS=${BINS:-$PROTOCOL_BINS}
 USDZ_DIR=${USDZ_DIR:-/path/to/nurec/usdz}
+USDZ_LINKS=${USDZ_LINKS:-refuse}
 SQSH_DIR=${SQSH_DIR:-/path/to/nurec/sqsh}
 FUSE_DIR=${FUSE_DIR:-/path/to/alpasim-fuse-tools}
 CONTAINER_RUNTIME=${CONTAINER_RUNTIME:-enroot}
-SCENE_LIST=${SCENE_LIST-$PD/cosim/alpasim_eval_405.txt}
+SCENE_LIST=${SCENE_LIST-$PROTOCOL_LIST}
+SCENE_CHECKS=${SCENE_CHECKS:-$PROTOCOL_CHECKS}
 N_SCENES=${N_SCENES:-0}
 TOPOLOGY=${TOPOLOGY:-}
-GOAL_MODE=${GOAL_MODE:-gt_time:5}
+GOAL_MODE=${GOAL_MODE:-$PROTOCOL_GOAL_MODE}
 GOAL_RADIUS_M=${GOAL_RADIUS_M:-2}             # the radius Damiano's reference evals use; the teacher's gt_time default is 6
 VRU_SIZE_PAD_M=${VRU_SIZE_PAD_M:-0.8}         # added to the length and width of every pedestrian and two-wheeler box
 PARTNER_SPLIT_LENGTH_M=${PARTNER_SPLIT_LENGTH_M:-7}  # longer actors reach the driver as touching pieces (training max 7 m)
 OBS_REPLAY=${OBS_REPLAY:-imperfect}
+RENDERER=${RENDERER:-0}
 CAM_W=${CAM_W:-640}
 CAM_H=${CAM_H:-360}
+STAGE_DIR=${STAGE_DIR:-}
 SIM_TIMEOUT_S=${SIM_TIMEOUT_S:-3600}
 ALPASIM_LOG_LEVEL=${ALPASIM_LOG_LEVEL:-WARNING}
 PROMETHEUS=${PROMETHEUS:-0}
@@ -87,6 +124,9 @@ STARTUP_TIMEOUT_S=1200         # the wizard until its runtime answers
 
 CKPT=$RUN_DIR/final_model.safetensors
 case "$KEEP_ROLLOUT_LOGS" in all|imperfect|failed|none) ;; *) echo "KEEP_ROLLOUT_LOGS must be all, imperfect, failed or none, got $KEEP_ROLLOUT_LOGS"; exit 1 ;; esac
+case "$SCENE_CHECKS" in require|ignore) ;; *) echo "SCENE_CHECKS must be require or ignore, got $SCENE_CHECKS"; exit 1 ;; esac
+case "$USDZ_LINKS" in refuse|mounted) ;; *) echo "USDZ_LINKS must be refuse or mounted, got $USDZ_LINKS"; exit 1 ;; esac
+case "$RENDERER" in 0|1) ;; *) echo "RENDERER must be 0 or 1, got $RENDERER"; exit 1 ;; esac
 case "$OBS_REPLAY" in 1) OBS_REPLAY=imperfect ;; 0|imperfect|failed|all) ;; *) echo "OBS_REPLAY must be 0, 1, imperfect, failed or all, got $OBS_REPLAY"; exit 1 ;; esac
 case "$CONTAINER_RUNTIME" in
     enroot) RUNTIME_TOOLS="enroot /usr/bin/fusermount"; WIZARD_RUN_METHOD=SLURM_ENROOT ;;  # fusermount: the wizard's fusermount3 points at it
@@ -98,8 +138,14 @@ for path in "$CKPT" "$RUN_DIR/config.yaml" "$AS_PY" "$ALPASIM_ROOT/pyproject.tom
     ${SCENE_LIST:+"$SCENE_LIST"}; do
     [ -r "$path" ] || { echo "missing or not readable: $path"; exit 1; }
 done
-[ -z "$(find "$USDZ_DIR" -type l -print -quit)" ] \
-    || { echo "$USDZ_DIR holds symlinks, which dangle inside the renderer container; point USDZ_DIR at the real files"; exit 1; }
+if [ "$USDZ_LINKS" = refuse ]; then
+    [ -z "$(find "$USDZ_DIR" -type l -print -quit)" ] \
+        || { echo "$USDZ_DIR holds symlinks, which dangle inside the renderer container; point USDZ_DIR at the real" \
+                  "files (or USDZ_LINKS=mounted where the containers see the links' targets)"; exit 1; }
+else  # the links' targets are the site's to mount; here only that none is broken (find -L: a link it cannot follow)
+    BROKEN_LINK=$(find -L "$USDZ_DIR" -type l -print -quit)
+    [ -z "$BROKEN_LINK" ] || { echo "$USDZ_DIR holds a link without target: $BROKEN_LINK"; exit 1; }
+fi
 for tool in $RUNTIME_TOOLS nvidia-smi; do
     command -v "$tool" > /dev/null || { echo "missing tool: $tool"; exit 1; }
 done
@@ -119,20 +165,61 @@ if [ -z "$TOPOLOGY" ]; then
         *) echo "no topology for $NUM_GPUS GPUs: request 8, 2 or 1 (--gres) or set TOPOLOGY"; exit 1 ;;
     esac
 fi
+TOPOLOGY_SKIP_ARGS=()
 case "$TOPOLOGY" in
     8gpu*)
         [ "$NUM_GPUS" -eq 8 ] || { echo "$TOPOLOGY pins its services to GPUs 0-7 and needs all 8, got $NUM_GPUS"; exit 1; }
-        PARALLEL=64 ;;  # scenes in flight = the topology's capacity; the runtime fills renderers in order
-    2gpu) PARALLEL=12 ;;
+        PARALLEL=64
+        if [ "$RENDERER" = 0 ] && [ "$TOPOLOGY" = 8gpu_64rollouts ]; then
+            PARALLEL=128
+            TOPOLOGY_SKIP_ARGS=(
+                "services.physics.gpus=[0,1,2,3,4,5,6,7]"
+                "services.trafficsim.gpus=[0,1,2,3,4,5,6,7]"
+                services.controller.replicas_per_container=32
+                runtime.nr_workers=16
+            )
+        fi ;;
+    2gpu)
+        PARALLEL=12
+        if [ "$RENDERER" = 0 ]; then
+            PARALLEL=32
+            TOPOLOGY_SKIP_ARGS=(
+                services.physics.replicas_per_container=4
+                runtime.endpoints.physics.n_concurrent_rollouts=4
+                trafficsim.server.max_workers=16
+                runtime.endpoints.trafficsim.n_concurrent_rollouts=16
+                services.controller.replicas_per_container=8
+                runtime.endpoints.controller.n_concurrent_rollouts=4
+                runtime.nr_workers=8
+            )
+        fi ;;
+    1gpu)
+        PARALLEL=4
+        if [ "$RENDERER" = 0 ]; then
+            PARALLEL=16
+            TOPOLOGY_SKIP_ARGS=(
+                services.physics.replicas_per_container=4
+                trafficsim.server.max_workers=16
+                runtime.endpoints.trafficsim.n_concurrent_rollouts=16
+                services.controller.replicas_per_container=4
+                runtime.nr_workers=4
+            )
+        fi ;;
     *) PARALLEL=4 ;;
 esac
 ALPASIM_VERSION=$(grep -m1 '^version' "$ALPASIM_ROOT/pyproject.toml" | sed -E 's/.*"(.*)".*/\1/')
 BASE_TAG=alpasim-base:$ALPASIM_VERSION
-NRE_TAG=$(grep -m1 -oE 'nvcr.io/nvidia/nre/[^[:space:]"]+' "$ALPASIM_ROOT/src/wizard/configs/base_config.yaml")
-[ -n "$NRE_TAG" ] || { echo "no NRE renderer image in $ALPASIM_ROOT/src/wizard/configs/base_config.yaml"; exit 1; }
-for image in "$BASE_TAG" "$NRE_TAG"; do  # present images are only read; a missing one the wizard would import
+REQUIRED_IMAGES=("$BASE_TAG")
+if [ "$RENDERER" = 1 ]; then
+    NRE_TAG=$(grep -m1 -oE 'nvcr.io/nvidia/nre/[^[:space:]"]+' "$ALPASIM_ROOT/src/wizard/configs/base_config.yaml")
+    [ -n "$NRE_TAG" ] || { echo "no NRE renderer image in $ALPASIM_ROOT/src/wizard/configs/base_config.yaml"; exit 1; }
+    REQUIRED_IMAGES+=("$NRE_TAG")
+fi
+REQUIRED_SQSH=()
+for image in "${REQUIRED_IMAGES[@]}"; do  # present images are only read; a missing one the wizard would import
     sqsh=$SQSH_DIR/$(basename "$image" | sed 's/[:-]/_/g').sqsh
     [ -r "$sqsh" ] || { echo "missing image $sqsh (enroot import -o $sqsh docker://$image, as the site script describes)"; exit 1; }
+    REQUIRED_SQSH+=("$sqsh")
 done
 if [ -z "${SPC_ALPASIM:-}" ]; then
     SPC_ALPASIM=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_alpasim | tail -n 1) || exit 1
@@ -140,23 +227,29 @@ fi
 [ -x "$SPC_ALPASIM" ] || { echo "no program at SPC_ALPASIM=$SPC_ALPASIM"; exit 1; }
 echo "Evaluating checkpoint: $CKPT"
 
-# results in the model's own eval folder, alpasim_<date>_<job> plus a tag for every setting that differs from the above
-FOLDER_TAG=$([ "$GOAL_MODE" = "gt_time:5" ] || echo "_${GOAL_MODE//:/}")$([ "$GOAL_RADIUS_M" = "2" ] || echo "_r$GOAL_RADIUS_M")
+# results in the model's own eval folder, alpasim_<date>_<job> plus a tag for every setting that differs from the
+# above: the protocol (the default one has none), then what differs from the protocol's
+FOLDER_TAG=$([ "$PROTOCOL" = 405 ] || echo "_p$PROTOCOL")
+FOLDER_TAG=$FOLDER_TAG$([ "$GOAL_MODE" = "$PROTOCOL_GOAL_MODE" ] || echo "_${GOAL_MODE//:/}")$([ "$GOAL_RADIUS_M" = "2" ] || echo "_r$GOAL_RADIUS_M")
 FOLDER_TAG=$FOLDER_TAG$([ "$VRU_SIZE_PAD_M" = "0.8" ] || echo "_vrupad$VRU_SIZE_PAD_M")$([ "$PARTNER_SPLIT_LENGTH_M" = "7" ] || echo "_split$PARTNER_SPLIT_LENGTH_M")
+FOLDER_TAG=$FOLDER_TAG$([ "$RENDERER" = "0" ] || echo "_renderer")
 OUT=$RUN_DIR/eval/alpasim${FOLDER_TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 ALPAGYM=$OUT/alpagym          # the reference's layout (alpasim-training's run dir), which tidy_alpasim_run.py tidies
 WIZ=$ALPAGYM/alpasim/wizard_0
 mkdir -p "$WIZ/configs/cameras" "$ALPAGYM/logs" || exit 1
-# the scenes: the manifest's checked scenes, the list's usable ones, the first N_SCENES
-"$SPC_ALPASIM" select --bins "$BINS" ${SCENE_LIST:+--scene-list "$SCENE_LIST"} --n-scenes "$N_SCENES" > "$OUT/scenes.txt" \
-    || { echo "scene selection failed"; exit 1; }
+# the scenes: the manifest's (those that passed its checks, with SCENE_CHECKS=require), of them the list's, the first
+# N_SCENES
+"$SPC_ALPASIM" select --bins "$BINS" ${SCENE_LIST:+--scene-list "$SCENE_LIST"} --n-scenes "$N_SCENES" \
+    --checks "$SCENE_CHECKS" > "$OUT/scenes.txt" || { echo "scene selection failed"; exit 1; }
 mapfile -t SCENES < "$OUT/scenes.txt"
 [ ${#SCENES[@]} -gt 0 ] || { echo "no scenes to evaluate"; exit 1; }
 "$SPC_ALPASIM" cameras --out "$WIZ/configs/cameras/student.yaml" --width "$CAM_W" --height "$CAM_H" --render-video 0 || exit 1
 {
     echo "checkpoint $CKPT"; echo "scenes ${#SCENES[@]}"; echo "n_scenes $N_SCENES"; echo "topology $TOPOLOGY parallel $PARALLEL goal_mode $GOAL_MODE goal_radius_m $GOAL_RADIUS_M"
+    echo "protocol $PROTOCOL"; echo "bins $BINS"; echo "scene_list ${SCENE_LIST:-none}"; echo "scene_checks $SCENE_CHECKS"
     echo "vru_size_pad_m $VRU_SIZE_PAD_M"
     echo "partner_split_length_m $PARTNER_SPLIT_LENGTH_M"
+    echo "renderer $RENDERER"
     echo "container_runtime $CONTAINER_RUNTIME"
     echo "driver $SPC_ALPASIM"
     for repo in "$PD" "$ALPASIM_ROOT"; do
@@ -170,57 +263,8 @@ echo "Results -> $OUT"
 BASEPORT=$("$AS_PY" -B "$PD/scripts/eval/alpasim_port_window.py" "${SLURM_JOB_ID:-$$}") \
     || { echo "no free AlpaSim port window on $(hostname) (scripts/eval/alpasim_port_window.py)"; exit 1; }
 echo "AlpaSim ports from $BASEPORT"
-USDZ_REAL=$(realpath "$USDZ_DIR")
-SCENE_JSON=$(printf '"%s",' "${SCENES[@]}")
-[ "$PROMETHEUS" = "1" ] && PROMETHEUS_FLAG=true || PROMETHEUS_FLAG=false
-[ "$KEEP_ROLLOUT_LOGS" = "none" ] && SAVE_ROLLOUT_LOG_FLAG=false || SAVE_ROLLOUT_LOG_FLAG=true
-# the reference's wizard command (alpasim-training's alpasim_wizard.py with the evaluation's settings), then 7_eval's
-# overrides, then this repository's: nothing written outside the run (Hydra's output, the scene cache, no file
-# discovery) and AlpaSim's source and the scenes mounted read-only into every container
-WIZARD_ARGS=(
-    "hydra.searchpath=[file://$WIZ/configs]"
-    deploy=local "topology=$TOPOLOGY" driver_source=external_dynamic
-    "wizard.run_method=$WIZARD_RUN_METHOD" wizard.run_mode=SERVER wizard.debug_flags.use_localhost=true
-    runtime.simulation_config.send_recording_ground_truth=true
-    runtime.simulation_config.skip_driver_during_force_gt=true
-    "runtime.simulation_config.force_gt_duration_us=$FORCE_GT_DURATION_US"
-    "runtime.simulation_config.control_timestep_us=$CONTROL_TIMESTEP_US"
-    runtime.simulation_config.n_sim_steps=4294967295   # uint32 max: the scenes' own length
-    +cameras=student
-    "scenes.local_usdz_dir=$USDZ_REAL"
-    # 7_eval_alpasim.sh of the reference: the driver is external; the 8gpu topologies re-assert driver.skip=false
-    "wizard.baseport=$BASEPORT" runtime.endpoints.driver.skip=true "wizard.log_level=$ALPASIM_LOG_LEVEL"
-    "wizard.prometheus.start_prometheus=$PROMETHEUS_FLAG"
-    "runtime.simulation_config.save_rollout_log=$SAVE_ROLLOUT_LOG_FLAG"
-    # root inside the containers (the image's venv and caches are root's), started in the image's /repo
-    "defines.base_image=$BASE_TAG" "wizard.sqshcaches=[$SQSH_DIR]" wizard.slurm_cpu_bind_none=true
-)
-for service in renderer physics controller trafficsim runtime prometheus; do WIZARD_ARGS+=("services.$service.remap_root=true"); done
-for service in physics controller trafficsim runtime prometheus; do WIZARD_ARGS+=("services.$service.workdir=/repo"); done
-# enroot's import leaves the NRE entrypoint's $0.runfiles empty: name the real Bazel runfiles tree
-NRE_RUNFILES=/app/internal/scripts/pycena/runtime/pycena_nrm_full.runfiles
-WIZARD_ARGS+=("services.renderer.environments=[\"HOME=/tmp\",\"XDG_CACHE_HOME=/tmp/.cache\",\"OMP_NUM_THREADS=1\",\"RUNFILES_DIR=$NRE_RUNFILES\"]"
-              "services.renderer.workdir=$NRE_RUNFILES/_main")
-RENDERER_VOLUMES="\"$USDZ_REAL:/mnt/nre-data:ro\",\"$ALPASIM_ROOT/data/nre-artifacts/ego-hoods:/mnt/ego-hoods:ro\""
-if [ "$CONTAINER_RUNTIME" = enroot ]; then
-    # enroot runs the NRE image's entrypoint (the app itself) in front of the command; /etc/rc sources rc.local first
-    printf 'exec "$@"\n' > "$OUT/nre_rc.local"
-    RENDERER_VOLUMES="$RENDERER_VOLUMES,\"$OUT/nre_rc.local:/etc/rc.local:ro\""
-    WIZARD_ARGS+=("wizard.fuse_dir=$FUSE_DIR")
-fi
-SOURCE_RO="\"$ALPASIM_ROOT/src:/repo/src:ro\",\"$ALPASIM_ROOT/plugins:/repo/plugins:ro\""
-WIZARD_ARGS+=(
-    "hydra.run.dir=$WIZ/hydra" "scenes.scene_cache=$USDZ_REAL" wizard.prometheus.file_sd_dir=null
-    "services.renderer.volumes=[$RENDERER_VOLUMES]"
-    "services.physics.volumes=[\"$USDZ_REAL:/mnt/nre-data:ro\",$SOURCE_RO]"
-    "services.controller.volumes=[\"$WIZ/controller:/mnt/output\",\"$WIZ:/mnt/config\",$SOURCE_RO]"
-    "services.runtime.volumes=[\"$USDZ_REAL:/mnt/nre-data:ro\",\"$WIZ:/mnt/log_dir\",\"$WIZ:/mnt/array_job_dir\",$SOURCE_RO]"
-    "services.prometheus.volumes=[\"$WIZ:/mnt/log_dir\",$SOURCE_RO,\"/proc:/host/proc:ro\",\"/sys:/host/sys:ro\"]"
-    "wizard.log_dir=$WIZ"
-    "scenes.scene_ids=[${SCENE_JSON%,}]"
-)
-
 WIZARD_PID=
+STAGED=
 cleanup() {
     # the wizard ends its services when its runtime shuts down; this is for an interrupted job
     if [ -n "$WIZARD_PID" ] && kill -0 "$WIZARD_PID" 2>/dev/null; then
@@ -239,9 +283,136 @@ cleanup() {
             done
             ;;
     esac
+    if [ -n "$STAGED" ]; then
+        rm -rf "$STAGED"
+        STAGED=
+    fi
 }
 trap cleanup EXIT
-echo "${#SCENES[@]} scenes, $TOPOLOGY with $PARALLEL in flight on $CONTAINER_RUNTIME; logs: $OUT/evaluate.log, $OUT/services.log (details/ once tidied)"
+trap 'exit 143' TERM INT HUP
+
+USDZ_REAL=$(realpath "$USDZ_DIR")
+EVAL_SQSH_DIR=$SQSH_DIR
+EVAL_FUSE_DIR=$FUSE_DIR
+EVAL_ALPASIM_SRC=$ALPASIM_ROOT/src
+EVAL_ALPASIM_PLUGINS=$ALPASIM_ROOT/plugins
+EVAL_BINS=$BINS
+EVAL_CKPT=$CKPT
+EVAL_SPC_ALPASIM=$SPC_ALPASIM
+if [ -n "$STAGE_DIR" ]; then
+    mkdir -p "$STAGE_DIR" && STAGED=$(mktemp -d "$STAGE_DIR/spc_alpasim.XXXXXX") \
+        || { echo "could not make a folder in STAGE_DIR=$STAGE_DIR"; exit 1; }
+    stage_start=$SECONDS
+    stage_needed_kb=$(du -skL "${REQUIRED_SQSH[@]}" "$BINS" "$CKPT" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+    stage_headroom_kb=$([ "$stage_needed_kb" -gt 1048576 ] && echo 16777216 || echo 0)
+    stage_free_kb=$(df -Pk "$STAGED" | awk 'NR == 2 {print $4}')
+    if [ "${stage_free_kb:-0}" -ge "$((stage_needed_kb + stage_headroom_kb))" ]; then
+        mkdir -p "$STAGED/sqsh" "$STAGED/alpasim" "$STAGED/bins" "$STAGED/run" "$STAGED/programs/copy" "$STAGED/programs/lib" || exit 1
+        for sqsh in "${REQUIRED_SQSH[@]}"; do cp -L "$sqsh" "$STAGED/sqsh/$(basename "$sqsh")" || exit 1; done
+        cp -r "$ALPASIM_ROOT/src" "$STAGED/alpasim/src" || exit 1
+        cp -r "$ALPASIM_ROOT/plugins" "$STAGED/alpasim/plugins" || exit 1
+        if [ "$CONTAINER_RUNTIME" = enroot ]; then
+            cp -r "$FUSE_DIR" "$STAGED/fuse" || exit 1
+            EVAL_FUSE_DIR=$STAGED/fuse
+        fi
+        cp -rL "$BINS"/. "$STAGED/bins/" || exit 1
+        cp -p "$CKPT" "$STAGED/run/" || exit 1
+        for run_settings in config_full.yaml config.yaml; do
+            [ ! -f "$RUN_DIR/$run_settings" ] || cp -p "$RUN_DIR/$run_settings" "$STAGED/run/" || exit 1
+        done
+        cp -p "$SPC_ALPASIM" "$STAGED/programs/copy/" || exit 1
+        ldd "$SPC_ALPASIM" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/(usr\/)?lib(32|64)?\// {print $1, $3}' \
+            | while read -r library_name library_path; do
+                cp -L "$library_path" "$STAGED/programs/lib/$library_name" || exit 1
+            done || { echo "could not copy the libraries of $SPC_ALPASIM"; exit 1; }
+        alpasim_prog_name=$(basename "$SPC_ALPASIM")
+        printf "#!/bin/sh\nLD_LIBRARY_PATH='%s' exec '%s' \"\$@\"\n" "$STAGED/programs/lib" "$STAGED/programs/copy/$alpasim_prog_name" \
+            > "$STAGED/programs/$alpasim_prog_name" && chmod +x "$STAGED/programs/$alpasim_prog_name" || exit 1
+        EVAL_SQSH_DIR=$STAGED/sqsh
+        EVAL_ALPASIM_SRC=$STAGED/alpasim/src
+        EVAL_ALPASIM_PLUGINS=$STAGED/alpasim/plugins
+        EVAL_BINS=$STAGED/bins
+        EVAL_CKPT=$STAGED/run/$(basename "$CKPT")
+        EVAL_SPC_ALPASIM=$STAGED/programs/$alpasim_prog_name
+        if [ "$RENDERER" = 0 ]; then
+            "$AS_PY" -B "$PD/scripts/eval/stage_alpasim_usdz.py" "$USDZ_DIR" "$OUT/scenes.txt" "$STAGED/usdz" "$USDZ_LINKS"
+            usdz_stage_rc=$?
+            if [ $usdz_stage_rc -eq 0 ]; then
+                USDZ_REAL=$STAGED/usdz
+            elif [ $usdz_stage_rc -ne 2 ]; then
+                echo "staging USDZ scenes failed (exit $usdz_stage_rc)"; exit 1
+            fi
+        fi
+        echo "staged in $STAGED ($(du -sh "$STAGED" | cut -f1)) in $((SECONDS - stage_start)) s"
+    else
+        echo "STAGE_DIR=$STAGE_DIR has $((stage_free_kb / 1048576)) GiB free, need $(((stage_needed_kb + stage_headroom_kb) / 1048576)) GiB: reading files in place"
+    fi
+fi
+
+SCENE_JSON=$(printf '"%s",' "${SCENES[@]}")
+[ "$PROMETHEUS" = "1" ] && PROMETHEUS_FLAG=true || PROMETHEUS_FLAG=false
+[ "$KEEP_ROLLOUT_LOGS" = "none" ] && SAVE_ROLLOUT_LOG_FLAG=false || SAVE_ROLLOUT_LOG_FLAG=true
+# the reference's wizard command (alpasim-training's alpasim_wizard.py with the evaluation's settings), then 7_eval's
+# overrides, then this repository's: nothing written outside the run (Hydra's output, the scene cache, no file
+# discovery) and AlpaSim's source and the scenes mounted read-only into every container
+WIZARD_ARGS=(
+    "hydra.searchpath=[file://$WIZ/configs]"
+    deploy=local "topology=$TOPOLOGY" driver_source=external_dynamic
+    "wizard.run_method=$WIZARD_RUN_METHOD" wizard.run_mode=SERVER wizard.debug_flags.use_localhost=true
+    runtime.simulation_config.send_recording_ground_truth=true
+    runtime.simulation_config.skip_driver_during_force_gt=true
+    "runtime.simulation_config.force_gt_duration_us=$FORCE_GT_DURATION_US"
+    "runtime.simulation_config.control_timestep_us=$CONTROL_TIMESTEP_US"
+    runtime.simulation_config.n_sim_steps=4294967295   # uint32 max: the scenes' own length
+    +cameras=student
+    "scenes.local_usdz_dir=$USDZ_REAL"
+    defines.physics_cache_size=32
+    runtime.scene_provider.usdz.artifact_cache_size=null
+    # 7_eval_alpasim.sh of the reference: the driver is external; the 8gpu topologies re-assert driver.skip=false
+    "wizard.baseport=$BASEPORT" runtime.endpoints.driver.skip=true "wizard.log_level=$ALPASIM_LOG_LEVEL"
+    "wizard.prometheus.start_prometheus=$PROMETHEUS_FLAG"
+    "runtime.simulation_config.save_rollout_log=$SAVE_ROLLOUT_LOG_FLAG"
+    # root inside the containers (the image's venv and caches are root's), started in the image's /repo
+    "defines.base_image=$BASE_TAG" "wizard.sqshcaches=[$EVAL_SQSH_DIR]" wizard.slurm_cpu_bind_none=true
+)
+# the route teacher's first goal is the first point of AlpaSim's route: 40 m ahead and further, as the reference's
+# wizard call asks for since alpasim-training 2469b83 (AlpaSim's default sends the route from the ego on); the other
+# goal modes never read the route
+[ "$GOAL_MODE" = alpasim_route ] && WIZARD_ARGS+=(runtime.simulation_config.route_start_offset_m=40.0)
+if [ "$RENDERER" = 0 ]; then
+    WIZARD_ARGS+=(runtime.endpoints.renderer.skip=true "${TOPOLOGY_SKIP_ARGS[@]}")
+    for service in physics controller trafficsim runtime prometheus; do
+        WIZARD_ARGS+=("services.$service.remap_root=true" "services.$service.workdir=/repo")
+    done
+    [ "$CONTAINER_RUNTIME" = enroot ] && WIZARD_ARGS+=("wizard.fuse_dir=$EVAL_FUSE_DIR")
+else
+    for service in renderer physics controller trafficsim runtime prometheus; do WIZARD_ARGS+=("services.$service.remap_root=true"); done
+    for service in physics controller trafficsim runtime prometheus; do WIZARD_ARGS+=("services.$service.workdir=/repo"); done
+    # enroot's import leaves the NRE entrypoint's $0.runfiles empty: name the real Bazel runfiles tree
+    NRE_RUNFILES=/app/internal/scripts/pycena/runtime/pycena_nrm_full.runfiles
+    WIZARD_ARGS+=("services.renderer.environments=[\"HOME=/tmp\",\"XDG_CACHE_HOME=/tmp/.cache\",\"OMP_NUM_THREADS=1\",\"RUNFILES_DIR=$NRE_RUNFILES\"]"
+                  "services.renderer.workdir=$NRE_RUNFILES/_main")
+    RENDERER_VOLUMES="\"$USDZ_REAL:/mnt/nre-data:ro\",\"$ALPASIM_ROOT/data/nre-artifacts/ego-hoods:/mnt/ego-hoods:ro\""
+    if [ "$CONTAINER_RUNTIME" = enroot ]; then
+        # enroot runs the NRE image's entrypoint (the app itself) in front of the command; /etc/rc sources rc.local first
+        printf 'exec "$@"\n' > "$OUT/nre_rc.local"
+        RENDERER_VOLUMES="$RENDERER_VOLUMES,\"$OUT/nre_rc.local:/etc/rc.local:ro\""
+        WIZARD_ARGS+=("wizard.fuse_dir=$EVAL_FUSE_DIR")
+    fi
+    WIZARD_ARGS+=("services.renderer.volumes=[$RENDERER_VOLUMES]")
+fi
+SOURCE_RO="\"$EVAL_ALPASIM_SRC:/repo/src:ro\",\"$EVAL_ALPASIM_PLUGINS:/repo/plugins:ro\""
+WIZARD_ARGS+=(
+    "hydra.run.dir=$WIZ/hydra" "scenes.scene_cache=$USDZ_REAL" wizard.prometheus.file_sd_dir=null
+    "services.physics.volumes=[\"$USDZ_REAL:/mnt/nre-data:ro\",$SOURCE_RO]"
+    "services.controller.volumes=[\"$WIZ/controller:/mnt/output\",\"$WIZ:/mnt/config\",$SOURCE_RO]"
+    "services.runtime.volumes=[\"$USDZ_REAL:/mnt/nre-data:ro\",\"$WIZ:/mnt/log_dir\",\"$WIZ:/mnt/array_job_dir\",$SOURCE_RO]"
+    "services.prometheus.volumes=[\"$WIZ:/mnt/log_dir\",$SOURCE_RO,\"/proc:/host/proc:ro\",\"/sys:/host/sys:ro\"]"
+    "wizard.log_dir=$WIZ"
+    "scenes.scene_ids=[${SCENE_JSON%,}]"
+)
+
+echo "${#SCENES[@]} scenes, $TOPOLOGY with $PARALLEL in flight (renderer=$RENDERER) on $CONTAINER_RUNTIME; logs: $OUT/evaluate.log, $OUT/services.log (details/ once tidied)"
 # the wizard from AlpaSim's checkout with its own interpreter, no venv variables (its services' srun would copy them),
 # in a session of its own (the clean-up ends the whole group). Its working folder is the run's wizard folder: the
 # wizard finds its own files from its install place, and its config check (alpasim_wizard.utils, a Hydra subprocess
@@ -263,7 +434,7 @@ echo "AlpaSim runtime ready on port $RUNTIME_PORT"
 
 # the driver's network computes on one thread per session
 export OMP_NUM_THREADS=1
-"$SPC_ALPASIM" evaluate --checkpoint "$CKPT" --bins "$BINS" --runtime "127.0.0.1:$RUNTIME_PORT" \
+"$EVAL_SPC_ALPASIM" evaluate --checkpoint "$EVAL_CKPT" --bins "$EVAL_BINS" --runtime "127.0.0.1:$RUNTIME_PORT" \
     --run-dir "$ALPAGYM" --wizard-dir "$WIZ" --scene-file "$OUT/scenes.txt" --parallel "$PARALLEL" \
     --goal-mode "$GOAL_MODE" --goal-radius "$GOAL_RADIUS_M" --vru-size-pad-m "$VRU_SIZE_PAD_M" \
     --partner-split-length-m "$PARTNER_SPLIT_LENGTH_M" --init-step $((FORCE_GT_DURATION_US / CONTROL_TIMESTEP_US)) \

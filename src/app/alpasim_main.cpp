@@ -1,18 +1,24 @@
 // spc_alpasim: the AlpaSim evaluation's driver and client (src/cosim/README.md, "AlpaSim"), in place of
 // alpasim-training's host and teacher (alpagym_host.evaluate --model_kind teacher):
 //
-//   spc_alpasim select --bins <dir> [--scene-list <file>] [--n-scenes <n>]
-//       the scenes to evaluate, one per line (the manifest's checks, the list's usable scenes; the counts on stderr)
+//   spc_alpasim select --bins <dir> [--scene-list <file>] [--n-scenes <n>] [--checks require|ignore]
+//       the scenes to evaluate, one per line (the counts on stderr). --checks require (default): the manifest's scenes
+//       that passed the conversion checks, of a list the usable ones; ignore: every scene of the manifest, of a list
+//       every scene (one without a manifest row is an error)
 //   spc_alpasim cameras --out <file> --width <w> --height <h> [--render-video 0|1]
 //       the Wizard's camera group (+cameras=<name> with <dir>/cameras/<name>.yaml on its search path)
 //   spc_alpasim evaluate --checkpoint <run>/final_model.safetensors --bins <dir> --runtime <host:port>
 //                        --run-dir <dir> --wizard-dir <dir> --scene-file <file> --parallel <n>
-//                        [--goal-mode gt_time:5] [--goal-radius <m>] [--vru-size-pad-m <m>]
+//                        [--goal-mode gt_time:5|gt|route|alpasim_route] [--goal-radius <m>] [--vru-size-pad-m <m>]
 //                        [--partner-split-length-m <m>] [--init-step <k>] [--obs-replay-dir <dir>]
 //                        [--startup-timeout-s 1200] [--simulation-timeout-s 600] [--aggregation-python <python>]
 //                        [--results <file>] [--shut-down-runtime 0|1]
 //       serves the egodriver service on localhost, runs the scenes in the runtime and writes evaluation.yaml,
-//       failed_rollouts.json, AlpaSim's aggregate (with --aggregation-python) and results.txt
+//       failed_rollouts.json, AlpaSim's aggregate (with --aggregation-python) and results.txt. --goal-mode is the
+//       teacher (src/cosim/alpasim_driver.hpp): gt_time:<s>, gt and route are alpasim-training 3b8a0b0's (goals from
+//       the logged drive or the bin's route; --goal-radius defaults to 6), alpasim_route is 2469b83's (three goals
+//       from AlpaSim's route every step, a takeover that continues the ego's motion; --goal-radius defaults to 2;
+//       the runtime must send its route from 40 m ahead: runtime.simulation_config.route_start_offset_m=40.0)
 //   spc_alpasim shut-down --runtime <host:port>
 //
 // Exit code 0 when the evaluation completed, 1 on any error (the message on stderr).
@@ -100,9 +106,11 @@ int run_select(Options options) {
     const std::string scene_list = take(options, "scene-list");
     auto n_scenes = number("n-scenes", take(options, "n-scenes", "0"));
     if (!n_scenes) return fail(n_scenes.error());
+    const std::string checks = take(options, "checks", "require");
+    if (checks != "require" && checks != "ignore") return fail(std::format("--checks: require or ignore, got '{}'", checks));
     if (auto rest = no_leftovers(options); !rest) return fail(rest.error());
     auto selection = spc::alpasim_select_scenes((fs::path(*bins) / "scene_manifest.jsonl").string(), scene_list,
-                                                static_cast<int>(*n_scenes));
+                                                static_cast<int>(*n_scenes), /*require_checks=*/checks == "require");
     if (!selection) return fail(selection.error());
     for (const std::string &note : selection->notes) std::println(stderr, "{}", note);
     for (const std::string &scene : selection->scene_ids) std::println("{}", scene);
@@ -193,6 +201,7 @@ int run_evaluate(Options options) {
     if (!manifest) return fail(manifest.error());
     auto first_bin = spc::alpasim_scene_bin(text["bins"], scene_ids.front());
     if (!first_bin) return fail(first_bin.error());
+    if (!goal_radius) goal_radius = spc::alpasim_default_goal_radius(*goal_mode);
     auto setup = spc::cosim_alpasim_env_setup(run, spc::CosimAlpasimSettings{.scene_bin = *first_bin,
                                                                              .route_goals = goal_mode->route,
                                                                              .goal_radius = goal_radius,

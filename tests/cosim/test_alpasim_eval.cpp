@@ -2,7 +2,8 @@
 // evaluation (tests/golden/alpasim/results_*; the committed ones are the reference's code's, recorded by
 // tools/export_alpasim_goldens.py until 2026-11-25, git history): results.txt byte for byte as the reference job's
 // snippet writes it, the official score as _official_score rounds it, floats spelled as PyYAML spells them;
-// evaluation.yaml's layout and failed_rollouts.json read back; the scene selection of the job.
+// evaluation.yaml's layout and failed_rollouts.json read back; the scene selection of the job, with the conversion
+// checks required (the reference job) and not (every listed scene, as the evaluation of the 441 scenes takes them).
 // Inputs, never written: results_input.json (the records), results_summary.json (AlpaSim's aggregate),
 // scene_manifest.jsonl, selection_list.txt; fixed reference: results_scalars.txt's yaml_float lines (PyYAML).
 // Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): results_scalars.txt's official_score line,
@@ -13,6 +14,7 @@
 #include "tests/env/golden_text.hpp"
 #include "tests/harness/test_harness.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -210,6 +212,79 @@ TEST_CASE(scenes_are_selected_as_the_reference_job_selects_them) {
     }
     auto refused = spc::alpasim_select_scenes(kGolden + "/results_summary.json", "", 0);  // not a manifest
     CHECK(!refused.has_value());
+}
+
+// Without the conversion checks every converted scene is kept, in the manifest's order or the list's, and a listed
+// scene the manifest has no row for is an error (with the checks it is dropped, as the reference job drops it).
+TEST_CASE(a_selection_without_the_conversion_checks_keeps_every_listed_scene) {
+    // the golden manifest with one scene failing its replay check
+    const std::string failing = "clipgt-7a824ffa-5404-478b-8f20-667d342cbc69";
+    std::string manifest_text;
+    int rows_changed = 0;
+    std::stringstream rows(text_of(kGolden + "/scene_manifest.jsonl"));
+    for (std::string line; std::getline(rows, line);) {
+        if (line.find(failing) != std::string::npos) {
+            const std::string passing = "\"gt_replay_pass\": true";
+            const size_t at = line.find(passing);
+            REQUIRE(at != std::string::npos);
+            line.replace(at, passing.size(), "\"gt_replay_pass\": false");
+            ++rows_changed;
+        }
+        manifest_text += line + "\n";
+    }
+    REQUIRE(rows_changed == 1);
+    std::filesystem::create_directories(kOutput);
+    const std::string manifest = kOutput + "/scene_manifest_one_failing.jsonl";
+    std::ofstream(manifest, std::ios::binary) << manifest_text;
+    auto write_list = [](const std::string &path, const std::string &text) {
+        std::ofstream(path, std::ios::binary) << text;
+        return path;
+    };
+
+    auto checked = spc::alpasim_select_scenes(manifest, "", 0);
+    REQUIRE(checked.has_value());
+    CHECK_EQ(checked->scene_ids.size(), size_t{3});
+    CHECK(std::find(checked->scene_ids.begin(), checked->scene_ids.end(), failing) == checked->scene_ids.end());
+    REQUIRE(checked->notes.size() == 1);
+    CHECK_EQ(checked->notes[0], std::string("3 of 4 converted scenes passed the conversion checks"));
+
+    auto every = spc::alpasim_select_scenes(manifest, "", 0, false);
+    REQUIRE(every.has_value());
+    REQUIRE(every->scene_ids.size() == 4);
+    CHECK_EQ(every->scene_ids[1], failing);  // the manifest's order
+    REQUIRE(every->notes.size() == 1);
+    CHECK_EQ(every->notes[0],
+             std::string("3 of 4 converted scenes passed the conversion checks (not required: every scene is kept)"));
+
+    // a list: its order, with or without the clipgt- prefix; the failing scene only without the checks
+    const std::string list = write_list(kOutput + "/selection_list_known.txt",
+                                        "# two scenes\n7a824ffa-5404-478b-8f20-667d342cbc69\n\n"
+                                        "clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4\n");
+    auto listed = spc::alpasim_select_scenes(manifest, list, 0, false);
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->scene_ids.size() == 2);
+    CHECK_EQ(listed->scene_ids[0], failing);
+    CHECK_EQ(listed->scene_ids[1], std::string("clipgt-ca7accbc-3505-4fe3-9ef8-ad1e5a5041e4"));
+    REQUIRE(listed->notes.size() == 2);
+    CHECK_EQ(listed->notes[1], std::format("2 of 2 scenes in {} usable", list));
+    auto listed_checked = spc::alpasim_select_scenes(manifest, list, 0, true);
+    REQUIRE(listed_checked.has_value());
+    REQUIRE(listed_checked->scene_ids.size() == 1);
+    CHECK_EQ(listed_checked->notes[1], std::format("1 of 2 scenes in {} usable", list));
+    auto first = spc::alpasim_select_scenes(manifest, list, 1, false);  // the first n of them
+    REQUIRE(first.has_value());
+    REQUIRE(first->scene_ids.size() == 1);
+    CHECK_EQ(first->scene_ids[0], failing);
+
+    // a listed scene without a row: an error without the checks, dropped with them
+    const std::string unknown_list = kGolden + "/selection_list.txt";
+    auto refused = spc::alpasim_select_scenes(manifest, unknown_list, 0, false);
+    REQUIRE(!refused.has_value());
+    CHECK_EQ(refused.error(),
+             std::format("{}: scene clipgt-not-a-converted-scene has no row in {}", unknown_list, manifest));
+    auto dropped = spc::alpasim_select_scenes(manifest, unknown_list, 0, true);
+    REQUIRE(dropped.has_value());
+    CHECK_EQ(dropped->scene_ids.size(), size_t{3});
 }
 
 TEST_CASE(the_camera_group_is_the_hosts) {

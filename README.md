@@ -207,7 +207,14 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   kernels, `k_0120_3000`, 0.7140 (7.75 km, 15.0 %, 0.72; job 12545, the programs of commit c8c1548). Those two
   trainings of one recipe differ by 0.017, the one measurement of what AlpaSim resolves between runs (section 8.3);
   a count of N scenes carries an error of about the square root of N. The tuned kernels with 300 B samples,
-  `k_0117_3000`: 0.7338 (5.36 km, 11.0 %, 0.74; job 12713, the same programs).
+  `k_0117_3000`: 0.7338 (5.36 km, 11.0 %, 0.74; job 12713, the same programs). Every score of the column is AlpaSim
+  b52dbf2's. Since 2026-12-04 the checkout is b04a6ad (section 11), whose corridor verdict scores the same drives of
+  `k_0117_3000` 0.8138 (job 13030): set a new evaluation against an older run only after evaluating that run again
+  (section 8.3). With b04a6ad the reference's run 0085, seed 1000 (the released opengigaflow v1.0.0 weights,
+  `reference_runs/opengigaflow_v_1_0_0_seed_1000`) scores 0.8898 on the same 400 scenes (job 13072: 8.80 km
+  between at-fault incidents, which 8 of the 400 rollouts had; relative progress 0.876), against that 0.8138
+  (5.36 km, relative progress 0.826). The released weights' own evaluation is another protocol
+  (441 scenes, another teacher; section 8.3), whose numbers do not belong into this column.
 - How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
   the square root of N, three seeds of one recipe gave 57, 120 and 136, and one longest6 evaluation resolves about 5
   DS. The two 500 B rows are one recipe and seed trained twice (kernels that differ in the last bits): they differ
@@ -910,6 +917,12 @@ build/release/tests/env/env_throughput peak 32 15                               
   rollout as a share of it (`profile/rollout_simulator_utilization`).
 - Two ranks on one GPU, to test the multi-rank logic: `SPC_COMM_GPU_REDUCE=host mpirun -n 2 spc_train ...`
   (`src/comm/README.md`).
+- A full-length run on the dev PC (one RTX 5090 of 32 GB): `vec.num_envs=64 train.minibatch_size=196608
+  train.max_minibatch_size=196608 runtime.pin_workers=true`, half of a rank's rollout and minibatch (sections 6.1
+  and 6.8: what fits, 3.55 M SPS, 300 B samples in about 23.5 h). On the dev PC
+  `experiments/scratch/local_5090/start_local_run.sh <run name> <train.total_timesteps>` starts or resumes such a
+  run as a systemd user service with a memory cap and the run's own copy of the programs; `systemctl --user stop`
+  ends it after the current epoch with a checkpoint.
 - All executables and their arguments: `src/app/README.md`. Every option is documented where it is declared:
   `src/config/trainer_config.hpp`, and the env section in `sim/sim_env_config.h`.
 
@@ -989,7 +1002,7 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 | `tests/` | One folder per module, the harness (`tests/harness/`), the golden files (`tests/golden/<module>/`) | `tests/golden/README.md` |
 | `eval/` | The evaluation jobs' scripts, the Python that CARLA and nuPlan load (`eval/cosim/`), result tools | `eval/README.md`, `eval/cosim/README.md` |
 | `maps/` | The 128 training maps and the 8 CARLA towns | `maps/README.md` |
-| `tools/` | Toolchain setup, cluster batch scripts, the build lock, a stack reader for hung runs | the scripts' headers |
+| `tools/` | Toolchain setup, cluster batch scripts, the build lock, a stack reader for hung runs, the makers of the golden files that come from Python (`make_*_golden*.py`; `alpasim_asl_trace.py` turns an AlpaSim rollout log into a driver trace) | the scripts' headers |
 | `third_party/alpasim_grpc/` | AlpaSim's `.proto` files (verbatim, Apache-2.0) | |
 | `experiments/` | Everything a run or a job writes; its contents are gitignored | `CLAUDE.md` |
 
@@ -1351,6 +1364,25 @@ sort, three permutations). By part, on one RTX PRO 6000 at 393,216 rows (the tab
 - **Dev PC:** Ryzen 9 9950X (16 cores, 32 threads, two L3 domains), 59 GB RAM. `runtime.pin_workers=auto` does not pin
   there (its GPU has no NUMA node), so default trainings run without executors; tests that want them set
   `runtime.pin_workers=true`.
+- **A full-size training on the dev PC** (2026-12-04, commit 8376477; `vec.num_envs=64 train.minibatch_size=196608
+  train.max_minibatch_size=196608 runtime.pin_workers=true`: half of a rank's rollout and minibatch, which is what
+  the card holds, section 6.8). Two probes, 12 epochs from scratch and 20 epochs with `k_0117_3000`'s final model
+  at a learning rate of 1e-9 (logs, metrics and `estimate.py` in `experiments/scratch/local_5090/`):
+  - **Rollout:** 1.20 s for 8,388,608 transitions with either policy, 7.0 M agent steps/s against 12.9 to 13.1 M
+    for a rank of `k_0121_1000` (the same kernels and simulator). The simulator is the limit (87 to 93 % of its
+    peak; a GPU slot is taken 75 to 77 % of the time), and its peak is 7.5 to 8.1 M agent steps/s here: the one
+    rank simulates all 128 maps, 64 per L3 cache domain, where `env_throughput peak 32 8` with 4 maps per domain
+    reads 14.32 M (section 12) and a cluster rank has its slice of 16 maps.
+  - **Update:** 31.0 to 31.5 ms per optimizer step of 196,608 rows in two chunks, 6.2 to 6.3 M rows/s against 7.15
+    to 7.3 M for a PRO 6000 of `k_0121_1000` (54 to 55 ms per step of 393,216 rows).
+  - **Epoch:** 3.6 s at the start (the filter keeps 0.9 of the valid transitions: 84 optimizer steps) and 2.2 s
+    with the trained model (0.31: 30 or 33 steps), 2.3 and 3.8 M SPS.
+  - **A whole run:** with `k_0117_3000`'s kept and masked fractions at each share of the run, 300 B samples are
+    35,763 epochs, 1.33 M optimizer steps (16 times that run's 83,100, each on a sixteenth of its 3,145,728 rows)
+    and 23.5 h at 3.55 M SPS, 1.33 times the GPU-hours of `k_0117_3000` (2 h 13 min on 8 GPUs); 150 B 11.7 h,
+    75 B 5.9 h, 37.5 B 2.9 h, 18.75 B (that run's number of epochs and optimizer steps) 1.5 h. Half of the time
+    is rollouts (11.9 h of the 300 B). The other half follows what the filter keeps: 21 h for 300 B at 0.8 times
+    `k_0117_3000`'s kept share, 26.5 h at 1.25 times.
 
 ### 6.2 Simulator
 
@@ -1654,6 +1686,14 @@ Measured on RTX PRO 6000 nodes on 2026-11-25 with the fastest configuration (16,
   rows and learning rate 0.001 (job 11043) ended 10 % below job 10770 in training return at the same SPS (section
   1.3).
 - Host memory: 6.3 GiB per rank with 64 workers; 55 GiB for 8 ranks at run 0085's recipe.
+- **On the dev PC's RTX 5090** (31.36 GiB for CUDA; 2026-12-04, commit 8376477): a rank's rollout does not fit
+  (25.75 GiB of observations before anything else), half of it does. `vec.num_envs=64` (8,388,608 transitions,
+  12.9 GiB of observations) with 196,608-row minibatches, which the sizing splits into two chunks of 98,304 rows:
+  18.4 GiB in the allocation table, 24.6 to 24.8 GiB on the card after start-up with the desktop's 1.4 GiB, 6.6
+  to 6.7 GiB free; the process takes 6.1 GiB of host memory. A minibatch never has to shrink for memory, the
+  chunks do that: `spc_bench` there takes 29.04 ms for 196,608 rows in one chunk, 29.51 ms in two and 30.29 ms in
+  three (6.77, 6.66 and 6.49 M rows/s), 22.10 ms for 147,456 rows in one and 59.49 ms for 393,216 rows in three;
+  inference of 16,384 rows takes 0.83 ms. What the configuration does in a training: section 6.1.
 
 ### 6.9 Tried and rejected
 
@@ -2163,7 +2203,10 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
 - **nuPlan planner:** bit for bit the reference's planner with the reference's policy outputs; Val14 on run 1's model
   gives reactive 0.912185 = 0.912185 and non-reactive 0.866985 against 0.867095 (one scenario's comfort bound).
 - **AlpaSim driver:** bit for bit the reference's teacher on the CPU; the full evaluation of the reference's run 86
-  model gives the same official score (0.7901), the same discrete metrics in every scene.
+  model gives the same official score (0.7901), the same discrete metrics in every scene. The route teacher of
+  protocol 441 (section 8.3) is bit for bit alpasim-training `2469b83`'s on four rollouts recorded in AlpaSim, and
+  with the released seed 2000 weights its commands are within float32 rounding of the ones that evaluation's driver
+  sent from a GPU (`src/cosim/README.md`, "What holds for `alpasim_route`").
 - **Replay pages** (`spc_cosim_pages`, `spc_eval`): byte-identical to the reference's renderers on real runs.
 - The pipeline as a whole reproduced the user's own evaluations of run 0085's checkpoint: nuPlan byte for byte,
   self-play in every column of every row, longest6 within 0.7 and 0.15 DS.
@@ -2203,6 +2246,35 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   in AlpaSim's score (a collision in 41 and 60 of the 400 scenes, 4.59 and 7.75 km per at-fault incident). For
   AlpaSim this pair is the only measurement of the spread between runs; the evaluation itself repeats exactly for
   a model (`eval/README.md`).
+- **AlpaSim's corridor verdict changed on 2026-12-04, with its checkout** (section 11: b04a6ad of the fork's branch
+  `damiano/e2e-corridor-fix` in place of b52dbf2). A scene scores 0 when the ego leaves the corridor sideways
+  (`left_corridor_laterally`, 4 m from the recorded path), and AlpaSim drops every step after the first one 4 m from
+  the path, so that step decides. Its commit d6dfa9f measures the sideways distance of an ego ahead of the path's end
+  from the ray that continues the path's last metre; b52dbf2 measured it from the path itself unless the ego's
+  projection lay exactly at the end, so an ego that drove past the end of the recording while the last recorded points
+  jittered counted as having left sideways. Measured on `k_0117_3000` with job 12713's programs: job 13026 re-ran the
+  144 of its 400 scenes that came 4 m from the path (the only ones either rule can fail: the corridor's distance is
+  never the larger), on the 1-GPU topology. Every per-step value of every other metric is job 12713's bit for bit
+  (491,696 values), 32 of the 59 corridor failures clear and none is added. All 32 first came 4 m from the path at its
+  end (progress 0.9986 to 1.0000) and now pass with a full progress score; the other 27 left mid-route (progress 0.20
+  to 0.98) and fail as before. So the same drives score 0.8138 instead of 0.7338 (+32/400), which job 13030, the
+  whole evaluation on the 8-GPU topology, gave too (its values on those 144 scenes are job 13026's, the corridor's
+  included: the topology changes nothing). Every AlpaSim score of section 1.2 is b52dbf2's: set a new evaluation
+  against an older run only after evaluating that run again. A re-evaluation can re-run only a run's scenes that came
+  4 m from the path (`SCENE_LIST`; 144 scenes on 1 GPU took 44 min) and keep the other scenes' scores.
+- **AlpaSim has two protocols since 2026-12-04, and their numbers do not compare** (`PROTOCOL` of the AlpaSim job;
+  `eval/README.md`, "AlpaSim's two protocols"; the teachers: `src/cosim/README.md`, "Two teachers"). Section 1.2's
+  column, every evaluation suite and wandb are protocol 405: 400 of the 405 held-out scenes, goals every 5 s of the
+  logged drive. Protocol 441 is the evaluation the released opengigaflow v1.0.0 weights were evaluated with by
+  alpasim-training `2469b83` (user, section 11): the 441 scenes of the AlpaSim challenge's validation split (the 405
+  and 36 more, 12 of the 441 fail the conversion's logged-replay check and run all the same), bins built with stop
+  marks (175 of the 405 scenes' bins differ), goals from AlpaSim's route, a handover that continues the ego's motion.
+  That evaluation reports the official score times 100 and "km per infraction", the km of all rollouts over the
+  number of rollouts with an off-road or at-fault collision (AlpaSim's `avg_dist_between_incidents_at_fault`).
+  `spc_alpasim` reproduces it rollout by rollout, not only in the mean: on ten scenes with the seed 2000 weights
+  (job 13100) every scored infraction flag was that evaluation's, the score 82.21 against 82.22, and the egos of four
+  rollouts compared with its logs stayed within 0.05 mm to 13.8 cm of its egos over the 20 s, although its network
+  ran in PyTorch on a GPU and this one runs on the CPU. The 441 scenes of the three released seeds: section 12.
 - **The benchmark is not the training distribution:** time step 0.0667 s (training 0.3 s), the probability-weighted
   mean action, nominal reward coefficients at the upper end of their training range, all 70 lane, 50 boundary and 40
   partner slots filled, 9,000 steps. The comfort score falls from 0.99 at 0.3 s to 0.54 to 0.61 at the benchmark's
@@ -2296,6 +2368,12 @@ approval of exactly this:
   2026-12-03: "I updated the cluster repo with a new code that should be a few % faster. Can you requeue a run
   based on k_0114_3000 maybe with another seed, so I can compare the SPS.") one 8-GPU training of commit 2de5c1b
   with `k_0114_3000`'s settings (500 B samples), `k_0121_1000`; the user named no evaluations for it;
+- the log-replay data (user, 2026-12-04, "ok." to "Cluster jobs. I need your OK for conversion and packing as CPU
+  jobs on low. They would read your 123Drive, py123d and alpasim-training checkouts and write only under
+  experiments/ in the project folder."): CPU-only jobs in `low` that convert and pack the scenarios of section 12's
+  log-replay item. They read the user's checkouts `123Drive`, `py123d` and `alpasim-training` and the data folders
+  `/cephfs/data/nuplan` and `/cephfs/data/nurec`, and write only under `experiments/` in the project folder. The
+  conversions that write into `/cephfs/data/nuplan` are the user's own to run (section 12);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -2435,6 +2513,15 @@ What is left under `experiments/` there:
   model's design from them), `trainer_state.safetensors`, and in `eval/` every evaluation of section 1.2 without the
   replay pages (HTML) of its failed episodes.
 - `reference_runs/k_scaled_0085_1000`: the reference's run 0085, seed 1000 (`final_model.pt`, `config.yaml`).
+- `reference_runs/opengigaflow_v_1_0_0_seed_1000` (2026-12-04): the same model, released as opengigaflow v1.0.0,
+  set up for this repository's evaluations: `final_model.safetensors` converted from that `final_model.pt` (byte for
+  byte the same tensors), the release's `config.yaml` without the two keys this repository's settings refuse
+  (`env.eval_mode`, `env.max_scenarios_per_batch`), `SOURCE.txt` with the hashes and the converter (the removed
+  `tools/convert_checkpoint.py`, git history), and in `eval/` its AlpaSim evaluations (section 12).
+  `reference_runs/opengigaflow_v_1_0_0_seed_2000` and `..._seed_3000` (2026-12-04): the release's other two seeds
+  (the reference's `k_scaled_0085_2000` and `_3000`, the same `final_model.pt` files), set up the same way.
+- `alpasim_eval441/` (2026-12-04): the scenes of AlpaSim's protocol 441, `bins/` (real copies, 644 MB) and `usdz/`
+  (links into `/cephfs/data/nurec/sample_set`), with `SOURCE.txt` (`eval/README.md`, "AlpaSim's two protocols").
 - The runs of the tuned kernels (2026-12-02 and 03, sections 1.6 and 12), which came after that clean-up:
   `k_0120_3000` and `k_0117_3000` (500 and 300 B; their evaluations in `eval/`), `k_0118_3000` and `k_0119_3000`
   (200 and 100 B), each with `final_model.safetensors`, `best_models/`, `models/`, `metrics.jsonl`,
@@ -2554,7 +2641,18 @@ On the dev PC the studies' records remain:
 - **AlpaSim is the fork's branch `damiano/e2e-corridor-fix`** (2026-12-04, commit b04a6ad, in `~/alpasim` here and
   on the cluster): "I switched alpasim folders to damiano/e2e-corridor-fix here and on the cluster". Before it was
   commit b52dbf2 of `damiano/direct-actions`. The branch decides AlpaSim's corridor verdict otherwise (section 8.3)
-  and lacks b52dbf2's port test, which the AlpaSim job does itself since (`eval/README.md`).
+  and lacks b52dbf2's port test, which the AlpaSim job does itself since (`eval/README.md`). The older runs are not
+  evaluated again and wandb keeps their b52dbf2 scores (asked whether to re-score section 1.2's column and move
+  wandb's numbers: "Lets do neither.").
+- **The released weights are evaluated in AlpaSim the way their own evaluation was** (2026-12-04), to compare
+  numbers with it: "It's all the 441 evaluation scenes as defined in:
+  https://github.com/NVlabs/alpasim/tree/e2e_challenge/e2e_challenge/local_evaluation Damiano also changed the eval
+  scenes and I want to match him." and "I want to use the same eval settings as him for now also"; asked whether to
+  port that evaluation's teacher for it: "Yes". That is the AlpaSim job's `PROTOCOL=441` (`eval/README.md`,
+  "AlpaSim's two protocols"; section 8.3). This file's reading of "for now": the evaluation suite's AlpaSim job and
+  the wandb number stay protocol 405 (the default) until the user says otherwise; making 441 the default is one
+  word in `eval/scripts/slurm/eval_alpasim.sh` and `eval/scripts/kesai/7_eval_alpasim.sh` (`PROTOCOL`), and the
+  runs of section 1.2 would then need evaluating again to compare.
 - **CaRL's wrong-way and overspeed shares over a fixed 30 m** (2026-11-30), of two proposals (the other: GigaFlow's
   additive overspeed and lane-alignment terms in their place): "Keep CaRL's multiplicative form but count wrong-way and
   overspeed metres against a fixed 30 m instead of the ride's length ... Implement this." (`env.carl_share_length_m`,
@@ -2576,6 +2674,23 @@ On the dev PC the studies' records remain:
   script's `STAGE_DIR` is `/dev/shm`, and `/tmp` is for a job with less memory.
 - **Self-play evaluates 20,000 scenarios** (2026-12-04): "80,000 scenarios reduce this to 20.000 scenarios. So a 4x
   reduction in eval time." (`src/eval/benchmark.yaml`; what it costs in resolution: section 8.3).
+- **Log-replay training is an option, off by default** (2026-12-04; section 12 has the plan and its state). Asked
+  for: joint training on self-play and on logged scenarios in which only the ego is the policy's and every other
+  agent replays its log (nuPlan's train split, and NuRec's train scenes that the AlpaSim evaluation does not use),
+  "this should be an optional feature that I can turn on with a config flag", without the reference's resampling of
+  whole environments (`resample_frequency`) and with an eye on the caches. Decided on the plan:
+  - 300 B self-play samples as before plus 75 B replay samples (an 80/20 mix): "Sounds good". A full run of 2 h
+    45 min to 3 h 10 min (an estimate) instead of 2 h 13 min "is acceptable".
+  - Maps stay loaded for the whole run ("ok for nuPLan"), and every reset takes a new scenario from the whole set:
+    "I want the maximum possible log replay data diversity."
+  - Inside the replay share 90 % nuPlan and 10 % NuRec; one step is 0.3 s, every third frame of the 10 Hz logs.
+  - A collision the ego did not cause: whether it ends the episode without a penalty is a setting, so both can be
+    trained ("Hm not obvious. We also want the agent to avoid collisions from unreactive agents that i could have
+    avoided. Can you make this a flag to ablate?").
+  - First comparison: one run with seed 3000 against `k_0117_3000`, a second seed only if the gain in nuPlan
+    non-reactive is small.
+  - nuPlan's converted scenarios live under `/cephfs/data/nuplan` ("I would rather have nuPlan logs in the
+    /cephfs/data/nuplan folder somewhere"); what this repository packs from them stays in the project folder.
 - **No watchdog for a run that stops logging** (2026-12-02, to the proposal of a watch in
   `tools/cluster_train.sbatch` that ends a job when no epoch arrives, made after job 12344 had hung for 17 hours,
   section 6.12): "no watchdog needed we want code that has no bugs". Nothing of the kind is built or proposed again.
@@ -2587,6 +2702,154 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
+- **A local training of `k_0117_3000`'s configuration on the dev PC: prepared, not started** (user, 2026-12-04: "I
+  would like to train a model based on k_0117_3000 on this local computer with its 5090 and Ryzen 9 to see how
+  long it takes and whether it will work. This should not start now but in a couple of hours."). Measured
+  (sections 6.1 and 6.8): half of a rank's rollout and minibatch fit the card, and 300 B samples take about
+  23.5 h. Ready: `experiments/scratch/local_5090/start_local_run.sh` (section 2.3; start, stop with a checkpoint
+  and resume were tried with a throwaway run) and, beside it in `programs_8376477/`, the programs of commit
+  8376477, saved before other sessions built uncommitted code in `build/release`. Proposed name: `k_0122_3000`
+  (the number is held for it; the other sessions know).
+  **Waiting for the user:** the sample budget (300 B as `k_0117_3000`, or less: the cosine schedule runs over
+  it); whether the other sessions may build and test on the PC meanwhile (the log-replay and the AlpaSim session
+  asked; the rollouts use all 32 threads, the run 24.8 of the card's 31.4 GiB); who starts it and when; wandb (the
+  dev PC has no key: TensorBoard and `metrics.jsonl`, `spc_wandb upload` later from where the key is).
+  **Not known before the run:** how training goes with a sixteenth of the rows per optimizer step. The full runs
+  of section 1 had 3.1 to 8.4 M rows per step, this one has 196,608, with 16 times the steps for the same
+  samples at the same learning rate. In its first 12 epochs the KL (0.010 to 0.015), the clip fraction (0.19) and
+  the fall of the kept fraction (0.91 to 0.66) were those of `k_0117_3000`'s first 12 epochs (0.009 to 0.017,
+  0.12 to 0.24, 0.92 to 0.58), which had 16 times the samples.
+
+- **AlpaSim of the released weights (opengigaflow v1.0.0: the reference's run 0085, seeds 1000, 2000 and 3000), to
+  compare with the numbers of their own evaluation** (user, 2026-12-04: "Is is possible for you to eval the
+  opengigaflow_v_1_0_0_seed_1000 weights or also called _0085_1000 run. Want to make sure my numbers match his.";
+  "his": the author of the AlpaSim branch and of that evaluation, this file's reading; the scenes and settings to
+  use: section 11). Nothing of it is reported to wandb.
+  *The code is in the working tree and not committed* (2026-12-04 19:45): the route teacher (`src/cosim`,
+  `--goal-mode alpasim_route`), `PROTOCOL=441` in the AlpaSim job, their tests and goldens
+  (`tests/golden/alpasim_route/`), the docs. On the cluster it runs from the scratch tree
+  `experiments/scratch/trees/alpasim_route`: the clone's commit 8376477 plus the 48 changed and new files of
+  `eval/`, `src/app`, `src/cosim`, `tests/cosim` and `tests/golden/alpasim_route`, each sent on its own and compared
+  by hash. Job 13087 built it there (zero warnings) and passed the five AlpaSim tests, the two Python tests of the
+  job scripts and the recorded rollouts with the seed 2000 weights (the dev PC's numbers). **Delete that tree once
+  the code is committed and pulled**; the job logs of the runs below are in its `eval/experiments/logs/`.
+  *The data* (section 9.4): `experiments/alpasim_eval441/` (the 441 scenes' bins and scene links) and
+  `experiments/reference_runs/opengigaflow_v_1_0_0_seed_{1000,2000,3000}/` (the converted weights; a folder each
+  because the release's `final_model.pt` needed converting and its `config.yaml` holds two keys this repository's
+  settings refuse, `SOURCE.txt` there).
+  *Protocol 405, seed 1000* (job 13072, started before the user named the scenes and settings; AlpaSim b04a6ad, the
+  2-GPU topology on `rtx-01`, `k_0117_3000`'s programs, 1 h 53 min): official score 0.8898 on the 400 scenes, 8.80 km
+  per rollout with an off-road or at-fault collision (8 of 400), relative progress 0.876. The one run of ours with
+  this checkout's corridor verdict is `k_0117_3000`, 0.8138 (job 13030; sections 1.2 and 8.3).
+  *Protocol 441, the smoke test* (job 13100, seed 2000, ten scenes on one GPU: the four whose logged rollouts are
+  the route goldens, four of the 36 scenes protocol 405 never ran, two that fail a conversion check): every scored
+  infraction flag is that evaluation's in every scene, the score on the ten is 82.21 against its 82.22; the rollouts
+  themselves, compared drive by drive with its logs, stay within 0.05 mm, 0.6 mm, 4.6 cm and 13.8 cm of its egos
+  over the 20 s (the same routes from AlpaSim, the same drive times).
+  *Protocol 441, all 441 scenes:* jobs 13102 (seed 2000), 13103 (seed 1000) and 13104 (seed 3000), one GPU each on
+  `rtx-01`, started 2026-12-04 19:42, about 2 h 15 min each; results in each run's `eval/alpasim_p441_<date>_<job>/`.
+  To compare with (that evaluation's re-scored runs under `/cephfs/home/ddacol/repro65/rescore_views/`, its
+  `eval_report.py`'s formulas, which `experiments/scratch/alpasim_p441/p441_report.py` in the project folder
+  reproduces to the digit and applies scene by scene): seed 2000 score 84.06, 10.65 km per infraction (7 rollouts);
+  seed 3000 82.32, 6.18 km (12 rollouts). It has no run of seed 1000 there.
+
+- **Log-replay training: in work, nothing of it trains yet** (user, 2026-12-04; the decisions are in section 11,
+  the approval for the data jobs in section 9.2).
+  *State (2026-12-04, 20:00).* Stage 0's code is done: the scenario store, its packer `spc_replay_pack` and
+  their tests (`src/replay/README.md` has the format, the commands and what was measured; `tests/replay`). A tape
+  of the store holds, per frame, the state the reference's replay shows for the replayed agents, and the tests
+  compare it with the reference bit for bit at every frame, on the four NuRec scenes of `tests/golden/alpasim`, on
+  synthetic scenarios and on six real nuPlan scenarios joined to the Pittsburgh city map. Next: the tape
+  environment in `sim/` (stage 1), not started. Data: step 2a is done (200 scenarios, 18:23), step 2b runs as job
+  13080 since 19:10 (about 540 files a minute, so about five hours for 170,000), step 3 (NuRec) is not run.
+  Once 2b and 3 are done: the pack as a CPU job on `low` (`src/replay/README.md` has the command; the output
+  `experiments/log_replay_store`), then `spc_replay_pack check`.
+  *What it is.* Next to the 128 self-play workers of a rank, replay workers whose sub-environments each hold one
+  logged scenario: the ego is the policy's, every other agent replays its log, and the rows train together with the
+  self-play rows. Off by default (`extensions.log_replay`), and off means today's bytes.
+  *Design.* The reference's replay mode (`simulation_mode: replay`, `control_mode: control_sdc_only`) loads one
+  `.bin` per sub-environment and keeps it; a new scenario means a new environment (`resample_frequency`), which
+  reads, allocates and builds a map's grid each time. Here the maps stay loaded (nuPlan's four city maps, one small
+  map per NuRec scene), and a scenario is a tape in one memory-mapped store: per frame the agents' poses,
+  velocities and validity, their sizes and types, the light states, the ego's route. A reset points the
+  sub-environment at another tape, drawn from the whole store. The tapes hold every third 10 Hz frame, so a step is
+  0.3 s as in self-play and a 20 s scenario is 66 steps.
+  *Mix.* 4 replay workers of 1,024 single-ego scenarios beside the 16 self-play workers of every env batch (a
+  rank: 131,072 self-play and 32,768 replay rows). `train.total_timesteps` keeps counting self-play steps; the
+  advantage filter runs over all rows and logs what it kept per source; `environment/*` stays self-play,
+  `log_replay/*` is new.
+  *How it is checked.* (1) The reference's replay mode gets its first tests. (2) A tape environment gives the bits
+  of the reference's loader and step on the same scenario. (3) A reset by switching tapes gives the bits of a
+  fresh environment. (4) The fast replay step, when it comes, gives the bits of (2).
+  *Stages.* 0 data and the packer; 1 simulator (tape environment, reset by switch, tests, the cost of a replay
+  step); 2 trainer (replay workers, the setting, metrics, resume, the off-means-identical test, 2-GPU checks on
+  `rtx-01` or `rtx-06`); 3 speed; 4 the full run, after the list of changes against `k_0117_3000` and the user's
+  go, with the evaluation suite.
+  *Data, which the user runs.* The converter is the user's checkout `/cephfs/home/bjaeger/py123d_flow`
+  (`github.com/OpenGigaflow/py123d_flow`, version 0.3.2, commit aae6d5e; "The converter now is here, it was
+  renamed"). It is the older checkout `123Drive` (commit 74696f2) without the CARLA stop-line option; for nuPlan
+  the code and the options are the same. It has no resume: it rewrites `metadata.jsonl` and every scene at each
+  start, so step 2b must not be preempted.
+  Step 1 is done (2026-12-04 18:07): the four city maps twice, as the simulator loads them
+  (`experiments/log_replay_data/nuplan/city` in the project folder) and with the source lane ids
+  (`.../nuplan/city_source_ids`), each with its `metadata.jsonl` (the city's centre) and no failures:
+  ```bash
+  cd /cephfs/home/bjaeger/py123d_flow && uv sync
+  D=/cephfs/data/nuplan/123D
+  P=/cephfs/home/bjaeger/self_play_cpp/experiments/log_replay_data/nuplan
+  uv run convert --preset nuplan --map_only --emit_metadata --py123d_path $D --output $P/city
+  uv run convert --preset nuplan --map_only --no_reindex --emit_metadata --py123d_path $D --output $P/city_source_ids
+  ```
+  They are not the city maps of 2026-09-02 in `/cephfs/data/nuplan/PufferDrive`, which the nuPlan evaluation
+  keeps reading. Pittsburgh: the new file has the speed-zone section the old one lacks (962 lanes, 81 zones; the
+  simulator refuses `speed_limit_random_prob > 0` on a map without it) and one road point fewer (39,198 against
+  39,199); the numbers of elements per type, of traffic controls and of lanes in the lane graph are equal. The other
+  three cities were not compared beyond `cmp` (all differ).
+  Posted to the user on 2026-12-04 (2a done, 2b running, 3 open; see the state above):
+  ```bash
+  cd /cephfs/home/bjaeger/py123d_flow
+  D=/cephfs/data/nuplan/123D
+  # 2a. 200 scenarios into the project folder: what the packer's join is built and tested against
+  uv run convert --preset nuplan --split_names nuplan_train --no_reindex --emit_metadata --py123d_path $D \
+      --output /cephfs/home/bjaeger/self_play_cpp/experiments/log_replay_data/nuplan/train_sample \
+      --num_scenes 200 --workers 16
+  # 2b. all train scenarios (13,180 logs; about 170k files and 475 GB by the reference's docs)
+  mkdir -p /cephfs/data/nuplan/PufferDrive_log_replay
+  sbatch -p dev -c 64 --mem=256G -t 1-00:00 -J nuplan_train_bins \
+    -o /cephfs/data/nuplan/PufferDrive_log_replay/convert_%j.log --wrap \
+    "cd /cephfs/home/bjaeger/py123d_flow && uv run convert --preset nuplan --split_names nuplan_train \
+     --no_reindex --emit_metadata --py123d_path /cephfs/data/nuplan/123D \
+     --output /cephfs/data/nuplan/PufferDrive_log_replay/train --workers 64"
+  # 3. NuRec's train scenes with the converter of the 405 evaluation scenes
+  AT=/cephfs/home/bjaeger/alpasim-training; NUREC=/cephfs/data/nurec
+  Q=/cephfs/home/bjaeger/self_play_cpp/experiments/log_replay_data/nurec
+  mkdir -p $Q/train_bins $Q/train_arrow
+  comm -12 <(sed 's/^clipgt-//' $AT/scene_splits/train_1744.txt | sort) \
+           <( (ls $NUREC/sample_set/26.01_release; ls $NUREC/sample_set/26.04_release) | sort -u) \
+    | sed 's/^/clipgt-/' > $Q/train_scenes.txt        # 1,201 scenes
+  uv sync --project $AT/tools/converters
+  cd $Q/train_bins && PUFFERDRIVE_ROOT=/cephfs/home/bjaeger/PufferDrive uv run --project $AT --no-sync \
+    python -m alpagym_teacher_maps.convert --root $NUREC --usdz-release-root $NUREC/sample_set \
+    --scene-list $Q/train_scenes.txt --output $Q/train_bins --arrow-dir $Q/train_arrow --workers 16
+  ```
+  Why the scenarios are converted again although the reference published train bins
+  (`s3://pufferdrive-bins/nuplan/0.3.2/train/`): those are crops around the ego's path, recentred on its mean
+  position, with lane ids renumbered per file and no record of the centre, so they cannot be placed on a city map.
+  `--no_reindex --emit_metadata` keeps the source lane ids and writes each scenario's centre; the city maps
+  converted the same way give the element order and the city's centre, and the packer joins them. The CPUs,
+  memory and time of 2b's job are a guess, not measured.
+  *NuRec's split needs no exclusion:* the train scenes (`alpasim-training/scene_splits/train_1744.txt`) share no
+  scene with the 441 held out for AlpaSim (`eval_441.txt`, which contains the 405 evaluated); 1,201 of the 1,744
+  have their files on the cluster, the other 543 would need a download from Hugging Face with the user's token.
+  *Read from the tools, not run:* `--usdz-release-root $NUREC/sample_set` is from the converter's docstring; the
+  evaluation scenes were made with py123d `70a6ff66` and 123Drive `d993101e`, `tools/converters` now pins py123d
+  `f736f22f` and still names the converter as `github.com/vcharraut/123Drive.git` at `d993101e` (whether that
+  address still answers after the rename is not checked); the last stage needs a built PufferDrive checkout, and the
+  scene files and `metadata.jsonl` are written before it.
+  *Not measured yet:* what a replay ego step costs against a self-play agent step (the estimate of the run time
+  hangs on it), the store's size on the full set (an estimate from the 200 scenarios' agent counts: about 330 KB
+  per scenario, 56 GB in all, which a job stages to `/dev/shm`), the memory of the neighbour cache on the scene
+  maps and the city maps.
 - **The nuPlan evaluation is six times faster since commit 449320c, and checked through the site scripts** (user,
   2026-12-04: "Try speeding it up then", and whether more than 384 workers help; section 8.1 has the measurements
   and the answer: no; then "I pulled the changed on the cluster. Run 2 nuPlan evals for both settings to test it").

@@ -251,11 +251,11 @@ std::expected<std::string, std::string> alpasim_results_text(const AlpasimEvalua
 
 std::expected<AlpasimSceneSelection, std::string> alpasim_select_scenes(const std::string &manifest_path,
                                                                         const std::string &scene_list_path,
-                                                                        int n_scenes) {
+                                                                        int n_scenes, bool require_checks) {
     auto text = read_file(manifest_path);
     if (!text) return std::unexpected(text.error());
     AlpasimSceneSelection selection;
-    int rows = 0;
+    int rows = 0, passed_rows = 0;
     size_t start = 0;
     for (int line_number = 1; start < text->size(); ++line_number) {
         size_t end = text->find('\n', start);
@@ -286,15 +286,16 @@ std::expected<AlpasimSceneSelection, std::string> alpasim_select_scenes(const st
             for (const std::string &name : names) keys += (keys.empty() ? "'" : ", '") + name + "'";
             return std::unexpected(std::format("{}: unknown scene row schema, keys: [{}]", manifest_path, keys));
         }
-        if (!passed) continue;
+        passed_rows += passed;
+        if (!passed && require_checks) continue;
         const JsonValue *id = json_find(*row, "alpasim_scene_id");
         if (id == nullptr || id->kind != JsonKind::string) {
             return std::unexpected(std::format("{} line {}: no alpasim_scene_id", manifest_path, line_number));
         }
         selection.scene_ids.push_back(id->string_value);
     }
-    selection.notes.push_back(std::format("{} of {} converted scenes passed the conversion checks",
-                                          selection.scene_ids.size(), rows));
+    selection.notes.push_back(std::format("{} of {} converted scenes passed the conversion checks{}", passed_rows, rows,
+                                          require_checks ? "" : " (not required: every scene is kept)"));
     if (!scene_list_path.empty()) {
         auto list = read_file(scene_list_path);
         if (!list) return std::unexpected(list.error());
@@ -316,7 +317,11 @@ std::expected<AlpasimSceneSelection, std::string> alpasim_select_scenes(const st
         std::vector<std::string> chosen;
         for (const std::string &scene : listed) {
             const std::string id = scene.starts_with("clipgt-") ? scene : "clipgt-" + scene;
-            if (usable.contains(id)) chosen.push_back(id);
+            if (usable.contains(id)) {
+                chosen.push_back(id);
+            } else if (!require_checks) {
+                return std::unexpected(std::format("{}: scene {} has no row in {}", scene_list_path, id, manifest_path));
+            }
         }
         selection.notes.push_back(std::format("{} of {} scenes in {} usable", chosen.size(), listed.size(), scene_list_path));
         selection.scene_ids = std::move(chosen);

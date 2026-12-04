@@ -397,6 +397,11 @@ typedef struct SimFastEnv {
      * first-level cache and writes no float32 row at all. */
     uint16_t *observations_float16;
     int observations_written; /* SIM_OBSERVATIONS_* */
+    /* Tape environments (sim/replay_tape.h; neither is a fast path, both hold without AVX-512): a collision counts
+     * only when the sub-environment's agent is at fault (collision_check in sim/fast_step.h), and whether a step or
+     * reset since the flag was last cleared ended its episode over a collision that did not count. */
+    int at_fault_collisions_only;
+    int blameless_collision;
 } SimFastEnv;
 
 /* The sub-environment the calling thread is in, set by sim.c around each call into the simulator. */

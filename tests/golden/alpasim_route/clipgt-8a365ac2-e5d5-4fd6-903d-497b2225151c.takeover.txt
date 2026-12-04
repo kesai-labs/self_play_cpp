@@ -1,0 +1,1 @@
+takeover poses 20 speed 0x1.a3567ddbba3afp-8 lateral_speed 0x1.3ee9b3c6f939dp-7 yaw_rate 0x1.9b58ebb9fb1b1p-13 accel_long 0x1.f7ce51b13e3f6p-6 state 0x1.f7ce51b13e3f6p-6 0x1.13edc14e583d4p-27 0x1.af073b88c5a18p-26

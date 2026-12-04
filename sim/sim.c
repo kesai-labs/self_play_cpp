@@ -457,12 +457,13 @@ static void sim_reseed(Drive *env, uint64_t seed) {
     env->timestep = -1; /* defeats c_reset's timestep==0 fast path so the new stream regenerates the episode */
 }
 
-/* Fills env from the config like my_init does from drive.py's kwargs, then runs init(). eval_mode: the Drive
- * constructor's eval_mode (0 training, 1 benchmark evaluation). The caller holds g_sim_map_cache_mutex. On failure the
- * env still needs c_close (as env_init does). */
-static int sim_init_drive(Drive *env, const SimEnvConfig *c, const SimCosimSettings *cosim, int eval_mode,
-                          int use_exact_episode_seed, const char *map_file, int max_agents, uint64_t seed, char *error,
-                          size_t error_capacity) {
+/* Fills env from the config like my_init does from drive.py's kwargs: every field of my_init except the map's name,
+ * and nothing that reads a map. eval_mode: the Drive constructor's eval_mode (0 training, 1 benchmark evaluation).
+ * sim_init_drive runs init() on the result; a tape environment (sim/replay_tape.h) takes its maps and scenarios from a
+ * store instead. */
+static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCosimSettings *cosim, int eval_mode,
+                                 int use_exact_episode_seed, int max_agents, uint64_t seed, char *error,
+                                 size_t error_capacity) {
     if (sim_validate_env_config(c, error, error_capacity) != 0) {
         return -1;
     }
@@ -544,10 +545,6 @@ static int sim_init_drive(Drive *env, const SimEnvConfig *c, const SimCosimSetti
     env->scenario_length = c->scenario_length;
     env->termination_mode = (int) c->termination_mode;
     env->inactive_agent_threshold = (float) c->inactive_agent_threshold;
-    env->map_name = strdup(map_file);
-    if (env->map_name == NULL) {
-        return sim_fail(error, error_capacity, "strdup failed for the map path");
-    }
     env->num_controllable_agents = max_agents;
     env->num_max_agents = c->max_agents_per_env;
     env->cosim_partner_slots = cosim->partner_slots;
@@ -597,7 +594,23 @@ static int sim_init_drive(Drive *env, const SimEnvConfig *c, const SimCosimSetti
     env->phantom_braking_prob = (float) c->phantom_braking_prob;
     env->phantom_braking_trigger_prob = (float) c->phantom_braking_trigger_prob;
     env->phantom_braking_duration = (int) ceilf((float) c->phantom_braking_duration_seconds / env->dt);
+    return 0;
+}
 
+/* Fills env from the config and the map's name like my_init, then runs init(). The caller holds
+ * g_sim_map_cache_mutex. On failure the env still needs c_close (as env_init does). */
+static int sim_init_drive(Drive *env, const SimEnvConfig *c, const SimCosimSettings *cosim, int eval_mode,
+                          int use_exact_episode_seed, const char *map_file, int max_agents, uint64_t seed, char *error,
+                          size_t error_capacity) {
+    if (sim_fill_drive_config(env, c, cosim, eval_mode, use_exact_episode_seed, max_agents, seed, error,
+                              error_capacity)
+        != 0) {
+        return -1;
+    }
+    env->map_name = strdup(map_file);
+    if (env->map_name == NULL) {
+        return sim_fail(error, error_capacity, "strdup failed for the map path");
+    }
     if (init(env) != 0) {
         return sim_fail(error, error_capacity, "failed to initialise the env for map %s (reason on stderr)", map_file);
     }
@@ -910,15 +923,19 @@ int sim_partition_plan_eval(const SimEnvConfig *c, int num_maps, uint64_t seed, 
 
 /* ---- Sub-environment vector: env_binding.h env_init, vectorize, vec_* ---- */
 
+typedef struct SimTapeVec SimTapeVec; /* sim/replay_tape.h */
+
 struct SimVecEnv {
     int env_count;
-    Drive **envs;               /* [env_count], each calloc'ed, owned */
-    SimFastEnv *fast;           /* [env_count]: each sub-environment's fast-path context (sim/fast_map.h) */
+    Drive **envs;               /* [env_count], each calloc'ed, owned (tape: entries of SimTapeVec.drives) */
+    SimFastEnv *fast;           /* [env_count]: each sub-environment's fast-path context (sim/fast_map.h); a tape
+                                   SimVecEnv has one, fast[0], for all of them (sim_fast_context) */
     int reference_observations; /* sim_vec_env_use_reference_observations */
     int *first_rows;            /* [env_count]: agent_offsets[i], the sub-environment's first row of the buffers */
     int row_floats;             /* layout.row_float_count */
     int shares_observations;    /* sim_vec_env_share_observations succeeded */
     uint16_t *float16_rows;     /* sim_vec_env_publish_float16: [rows][row_floats] IEEE half, or NULL */
+    SimTapeVec *tape;           /* NULL, or what makes this a SimVecEnv of tape environments (sim/replay_tape.h) */
 };
 
 /* ---- Side tables of the fast paths (sim/fast_map.h): one per map, shared by its sub-environments ---- */
@@ -976,11 +993,22 @@ static void sim_fast_map_release(const SimFastMap *map) {
     }
 }
 
+/* ---- Tape environments: log-replay sub-environments on a scenario store (sim_api.h) ---- */
+#include "sim/replay_tape.h"
+
+/* The fast-path context of sub-environment env_idx. */
+static SimFastEnv *sim_fast_context(const SimVecEnv *vec, int env_idx) {
+    return &vec->fast[vec->tape != NULL ? 0 : env_idx];
+}
+
 /* Every call into the simulator for vec->envs[env_idx] runs between these two: the fast paths run only for the
  * sub-environment of the calling thread's context (sim_fast_env_for). */
 static void sim_enter(const SimVecEnv *vec, int env_idx) {
     t_sim_reference_observations = vec->reference_observations;
-    t_sim_fast_env = &vec->fast[env_idx];
+    if (vec->tape != NULL) {
+        sim_tape_point_context(vec, env_idx);
+    }
+    t_sim_fast_env = sim_fast_context(vec, env_idx);
 }
 
 static void sim_leave(void) {
@@ -1131,6 +1159,10 @@ int sim_vec_env_count(const SimVecEnv *vec) {
 }
 
 void sim_vec_env_reseed(SimVecEnv *vec, const uint64_t *seeds) {
+    if (vec->tape != NULL) {
+        sim_tape_reseed(vec, seeds);
+        return;
+    }
     for (int i = 0; i < vec->env_count; i++) {
         sim_reseed(vec->envs[i], seeds[i]);
     }
@@ -1147,6 +1179,9 @@ void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled) {
 int sim_vec_env_fast_paths_active(const SimVecEnv *vec) {
     if (!g_sim_avx512_available || vec->reference_observations) {
         return 0;
+    }
+    if (vec->tape != NULL) {
+        return sim_tape_fast_maps_complete(vec);
     }
     for (int i = 0; i < vec->env_count; i++) {
         if (vec->fast[i].map == NULL) {
@@ -1207,6 +1242,39 @@ int sim_test_subsample_road_rows(
     }
     memcpy(state_after, rng.s, sizeof rng.s);
     return redraws;
+}
+
+void sim_test_agent_state(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentState *state) {
+    const Agent *agent = &vec->envs[env_idx]->agents[agent_idx];
+    if (vec->tape != NULL) {
+        agent = sim_tape_test_agent(vec, env_idx, agent_idx);
+    }
+    state->x = agent->sim_x;
+    state->y = agent->sim_y;
+    state->z = agent->sim_z;
+    state->heading = agent->sim_heading;
+    state->cos_heading = agent->cos_heading;
+    state->sin_heading = agent->sin_heading;
+    state->vx = agent->sim_vx;
+    state->vy = agent->sim_vy;
+    state->speed = agent->sim_speed;
+    state->speed_signed = agent->sim_speed_signed;
+    state->length = agent->sim_length;
+    state->width = agent->sim_width;
+    state->height = agent->sim_height;
+    state->radius = agent->radius;
+    state->prev_x = agent->prev_x;
+    state->prev_y = agent->prev_y;
+    state->prev_cos_heading = agent->prev_cos_heading;
+    state->prev_sin_heading = agent->prev_sin_heading;
+    state->seconds_stopped = agent->seconds_stopped;
+    state->valid = agent->sim_valid;
+    state->type = agent->type;
+    state->id = agent->id;
+}
+
+int sim_test_tape_partner_count(const SimVecEnv *vec, int env_idx) {
+    return vec->tape != NULL ? (int) vec->tape->envs[env_idx].partner_count : 0;
 }
 
 float sim_test_fmaxf(float x, float y) {
@@ -1275,7 +1343,7 @@ int sim_vec_env_publish_float16(SimVecEnv *vec, uint16_t *rows, char *error, siz
 
 /* Float16 transport, before c_step or c_reset of sub-environment env_idx: where its rows go, and nothing written yet. */
 static void sim_publish_begin(SimVecEnv *vec, int env_idx) {
-    SimFastEnv *fast = &vec->fast[env_idx];
+    SimFastEnv *fast = sim_fast_context(vec, env_idx);
     fast->observations_written = SIM_OBSERVATIONS_NOT_WRITTEN;
     fast->observations_float16 = vec->float16_rows == NULL
                                      ? NULL
@@ -1290,7 +1358,7 @@ SIM_AVX512 static void sim_publish_end(SimVecEnv *vec, int env_idx) {
     if (vec->float16_rows == NULL) {
         return;
     }
-    SimFastEnv *fast = &vec->fast[env_idx];
+    SimFastEnv *fast = sim_fast_context(vec, env_idx);
     const Drive *env = vec->envs[env_idx];
     if (fast->observations_written == SIM_OBSERVATIONS_FLOAT32) {
         for (int row = 0; row < env->active_agent_count; row++) {
@@ -1322,7 +1390,11 @@ int sim_vec_env_agent_count(const SimVecEnv *vec, int env_idx) {
 void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx) {
     sim_publish_begin(vec, env_idx);
     sim_enter(vec, env_idx);
-    c_reset(vec->envs[env_idx]);
+    if (vec->tape != NULL) {
+        sim_tape_reset_one(vec, env_idx);
+    } else {
+        c_reset(vec->envs[env_idx]);
+    }
     sim_leave();
     sim_publish_end(vec, env_idx);
 }
@@ -1330,13 +1402,21 @@ void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx) {
 void sim_vec_env_step_one(SimVecEnv *vec, int env_idx) {
     sim_publish_begin(vec, env_idx);
     sim_enter(vec, env_idx);
-    c_step(vec->envs[env_idx]);
+    if (vec->tape != NULL) {
+        sim_tape_step_one(vec, env_idx);
+    } else {
+        c_step(vec->envs[env_idx]);
+    }
     sim_leave();
     sim_publish_end(vec, env_idx);
 }
 
 void sim_vec_env_destroy(SimVecEnv *vec) {
     if (vec == NULL) {
+        return;
+    }
+    if (vec->tape != NULL) {
+        sim_tape_destroy(vec);
         return;
     }
     for (int i = 0; i < vec->env_count; i++) {
@@ -1692,6 +1772,155 @@ void sim_vec_env_replay_frame(const SimVecEnv *vec, int env_idx, int agent_capac
             row[2] = (int16_t) t->states[drive->timestep];
         }
     }
+}
+
+/* ---- Log-replay store: the file, mapped and checked (sim_api.h sim_replay_store_*) ---- */
+#include "sim/replay_store.h"
+
+/* ---- Log-replay store: the simulator's arithmetic for its packer (sim_api.h) ---- */
+
+_Static_assert(UNKNOWN == 0, "sim/replay_store_format.h documents agent type 0 as unknown");
+
+/* An agent that reads `track`'s arrays as its log. */
+static void sim_replay_agent_from_log(Agent *agent, const SimReplayTrackLog *track, int index, int frame_count) {
+    memset(agent, 0, sizeof *agent);
+    agent->id = index;
+    agent->type = track->type;
+    agent->trajectory_size = frame_count;
+    agent->log_trajectory_x = track->x;
+    agent->log_trajectory_y = track->y;
+    agent->log_trajectory_z = track->z;
+    agent->log_heading = track->heading;
+    agent->log_velocity_x = track->vx;
+    agent->log_velocity_y = track->vy;
+    agent->log_length = track->length;
+    agent->log_width = track->width;
+    agent->log_height = track->height;
+    agent->log_valid = track->valid;
+}
+
+int sim_replay_remove_bad_trajectory(SimReplayTrackLog *tracks, int track_count, int frame_count, int scenario_length,
+                                     int *removed_track, SimReplayStartMotion *start_motion, char *error,
+                                     size_t error_capacity) {
+    *removed_track = -1;
+    if (track_count < 1 || frame_count < 1 || scenario_length < 0) {
+        return sim_fail(error, error_capacity, "a scenario needs an agent, a frame and scenario_length >= 0");
+    }
+    Agent *agents = (Agent *) calloc((size_t) track_count, sizeof(Agent));
+    int *indices = (int *) malloc((size_t) track_count * sizeof(int));
+    unsigned char *valid_before = (unsigned char *) malloc((size_t) track_count);
+    if (agents == NULL || indices == NULL || valid_before == NULL) {
+        free(agents);
+        free(indices);
+        free(valid_before);
+        return sim_fail(error, error_capacity, "out of memory for %d agents", track_count);
+    }
+    for (int i = 0; i < track_count; i++) {
+        sim_replay_agent_from_log(&agents[i], &tracks[i], i, frame_count);
+        agents[i].active_agent = i == 0;
+        agents[i].mark_as_expert = i != 0;
+        agents[i].controller = i == 0 ? CONTROLLER_POLICY : CONTROLLER_REPLAY;
+        indices[i] = i;
+        valid_before[i] = tracks[i].valid[0] == 1;
+    }
+    /* The state set_active_agents leaves in control_sdc_only: agent 0 active, every other one a replayed expert. Only
+     * what remove_bad_trajectories and the functions it calls read is set (set_start_position, move_expert and
+     * collision_check; no map, no random numbers with reward_randomization off). */
+    Drive env;
+    memset(&env, 0, sizeof env);
+    env.simulation_mode = SIMULATION_MODE_REPLAY;
+    env.control_mode = CONTROL_MODE_SDC_ONLY;
+    env.scenario_length = scenario_length;
+    env.log_dt = 1.0f; /* init_dynamics_state_from_log divides by it; what it computes is not read here */
+    env.agents = agents;
+    env.num_total_agents = track_count;
+    env.num_agents = track_count;
+    env.active_agent_count = 1;
+    env.active_agent_indices = indices;
+    env.static_agent_count = track_count - 1;
+    env.static_agent_indices = indices + 1;
+    env.expert_static_agent_count = track_count - 1;
+    env.expert_static_agent_indices = indices + 1;
+    remove_bad_trajectories(&env);
+    for (int i = 0; i < track_count; i++) {
+        if (i > 0 && valid_before[i] && tracks[i].valid[0] != 1) {
+            *removed_track = i;
+        }
+        start_motion[i].vx = agents[i].sim_vx;
+        start_motion[i].vy = agents[i].sim_vy;
+        start_motion[i].speed_signed = agents[i].sim_speed_signed;
+    }
+    free(agents);
+    free(indices);
+    free(valid_before);
+    return 0;
+}
+
+void sim_replay_track_state(const SimReplayTrackLog *track, int frame_count, const SimReplayStartMotion *start_motion,
+                            SimReplayTrackState *state) {
+    Agent agent;
+    sim_replay_agent_from_log(&agent, track, 0, frame_count);
+    Drive env;
+    memset(&env, 0, sizeof env);
+    env.control_mode = CONTROL_MODE_SDC_ONLY; /* move_expert takes the sizes from the log, as log replay does */
+    env.agents = &agent;
+    int stopped_steps = 0;
+    for (int t = 0; t < frame_count; t++) {
+        if (t == 0) {
+            /* set_start_position for a replayed agent */
+            if (track->valid[0] != 1) {
+                invalidate_agent(&agent);
+            } else if (track->type == UNKNOWN) {
+                /* it leaves an agent of type unknown the motion it has: remove_bad_trajectories' in a first episode */
+                load_pose_from_log(&agent, 0);
+                agent.sim_vx = start_motion->vx;
+                agent.sim_vy = start_motion->vy;
+                agent.sim_speed = fabsf(start_motion->speed_signed); /* update_agent_speed: copysignf(speed, ..) */
+                agent.sim_speed_signed = start_motion->speed_signed;
+            } else {
+                load_pose_from_log(&agent, 0);
+                clear_agent_motion(&agent);
+            }
+        } else {
+            env.timestep = t;
+            move_expert(&env, 0);
+            /* c_step's seconds_stopped rule */
+            stopped_steps = agent.sim_speed < AGENT_STOPPED_SPEED_THRESHOLD ? stopped_steps + 1 : 0;
+        }
+        int valid = agent.sim_x != INVALID_POSITION;
+        state->cos_heading[t] = valid ? agent.cos_heading : 0.0f;
+        state->sin_heading[t] = valid ? agent.sin_heading : 0.0f;
+        state->radius[t] = valid ? agent.radius : 0.0f;
+        state->speed_signed[t] = valid ? agent.sim_speed_signed : 0.0f;
+        state->vx[t] = valid ? agent.sim_vx : 0.0f;
+        state->vy[t] = valid ? agent.sim_vy : 0.0f;
+        /* collision_check's other_disp */
+        state->disp[t]
+            = valid ? compute_euclidean_distance(agent.sim_x, agent.sim_y, agent.prev_x, agent.prev_y) : 0.0f;
+        state->stopped_steps[t] = (uint16_t) (stopped_steps > UINT16_MAX ? UINT16_MAX : stopped_steps);
+    }
+}
+
+float sim_replay_invalid_position(void) {
+    return INVALID_POSITION;
+}
+
+uint64_t sim_replay_trig_fingerprint(void) {
+    uint64_t hash = UINT64_C(14695981039346656037); /* FNV-1a 64 */
+    uint32_t state = UINT32_C(0x9E3779B9);
+    for (int i = 0; i < 65536; i++) {
+        state = state * UINT32_C(1664525) + UINT32_C(1013904223);
+        /* headings in [-3.5, 3.5): the logs' are in [-pi, pi] */
+        float heading = ((float) (state >> 8) / 16777216.0f * 2.0f - 1.0f) * 3.5f;
+        float values[2] = {cosf(heading), sinf(heading)};
+        unsigned char bytes[sizeof values];
+        memcpy(bytes, values, sizeof values);
+        for (size_t b = 0; b < sizeof bytes; b++) {
+            hash ^= bytes[b];
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    return hash;
 }
 
 /* ---- Co-simulation (env_binding.h vec_set_agent_states ... vec_get_agent_goal_progress; one sub-environment) ---- */

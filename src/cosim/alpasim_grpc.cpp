@@ -78,7 +78,14 @@ class EgodriverService final : public egodriver::EgodriverService::Service {
         return status_of(service_.submit_egomotion(request->session_uuid(), poses, states));
     }
     grpc::Status submit_route(grpc::ServerContext *, const egodriver::RouteRequest *request, common::Empty *) override {
-        return status_of(service_.submit_route(request->session_uuid()));
+        // _route_waypoints_from_proto, _route_timestamp_us: the float32 fields as doubles (the teacher reads x and y)
+        AlpasimRouteMessage route;
+        route.timestamp_us = static_cast<int64_t>(request->route().timestamp_us());
+        route.waypoints_xy.reserve(static_cast<size_t>(request->route().waypoints_size()));
+        for (const common::Vec3 &waypoint : request->route().waypoints()) {
+            route.waypoints_xy.push_back({waypoint.x(), waypoint.y()});
+        }
+        return status_of(service_.submit_route(request->session_uuid(), std::move(route)));
     }
     grpc::Status submit_recording_ground_truth(grpc::ServerContext *, const egodriver::GroundTruthRequest *request,
                                                common::Empty *) override {

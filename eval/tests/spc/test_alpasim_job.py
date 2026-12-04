@@ -10,9 +10,13 @@ the run's folder as its log folder), runs from AlpaSim's checkout without venv v
 spc_alpasim gets the runtime's port and the evaluation's settings; nothing outside the run changes (AlpaSim's
 checkout, the bins, scenes and images); a missing image, scenes given as links, FUSE tools that the wizard would
 download again, a wizard that dies before its runtime is up and an unknown container runtime stop the job before
-spc_alpasim evaluates. And scripts/eval/alpasim_fuse_tools_ready.py, the job's fuse check, with the wizard's own code
-where an AlpaSim checkout is at hand, and scripts/eval/alpasim_port_window.py, the job's ports, against a port held on
-another address (job 13016).
+spc_alpasim evaluates. The two protocols: 405 (the default: the checked scenes of its list, the teacher with goals
+every 5 s, an untagged result folder, which is the one a run's wandb number is read from) and 441 (every scene of its
+list, the route teacher with AlpaSim's route from 40 m ahead, a folder tagged _p441), the tags of settings that differ
+from the protocol's, and scenes given as links where the site mounts their targets (USDZ_LINKS=mounted). And
+scripts/eval/alpasim_fuse_tools_ready.py, the job's fuse check, with the wizard's own code where an AlpaSim checkout
+is at hand, and scripts/eval/alpasim_port_window.py, the job's ports, against a port held on another address (job
+13016).
 """
 
 import os
@@ -27,10 +31,13 @@ import pytest
 
 EVAL_ROOT = Path(__file__).resolve().parents[2]
 SCENES = ("clipgt-00000000-1111-2222-3333-444444444444", "clipgt-55555555-6666-7777-8888-999999999999")
+PROTOCOL_LISTS = {"405": "alpasim_eval_405.txt", "441": "alpasim_eval_441.txt"}
+ROUTE_OFFSET = "runtime.simulation_config.route_start_offset_m=40.0"  # the route teacher's: AlpaSim's route from 40 m on
 NOT_INHERITED = {"PD", "SLURM_SUBMIT_DIR", "SLURM_CPUS_PER_TASK", "SLURM_JOB_ID", "RUN_DIR", "ALPASIM_ROOT", "BINS",
-                 "USDZ_DIR", "SQSH_DIR", "FUSE_DIR", "CONTAINER_RUNTIME", "SCENE_LIST", "N_SCENES", "TOPOLOGY",
-                 "GOAL_MODE", "GOAL_RADIUS_M", "VRU_SIZE_PAD_M", "PARTNER_SPLIT_LENGTH_M", "OBS_REPLAY", "CAM_W",
-                 "CAM_H", "SIM_TIMEOUT_S", "ALPASIM_LOG_LEVEL", "PROMETHEUS", "KEEP_ROLLOUT_LOGS", "SPC_ALPASIM",
+                 "USDZ_DIR", "USDZ_LINKS", "SQSH_DIR", "FUSE_DIR", "CONTAINER_RUNTIME", "PROTOCOL", "SCENE_LIST",
+                 "SCENE_CHECKS", "N_SCENES", "TOPOLOGY", "GOAL_MODE", "GOAL_RADIUS_M", "VRU_SIZE_PAD_M",
+                 "PARTNER_SPLIT_LENGTH_M", "OBS_REPLAY", "RENDERER", "CAM_W", "CAM_H", "STAGE_DIR", "SIM_TIMEOUT_S",
+                 "ALPASIM_LOG_LEVEL", "PROMETHEUS", "KEEP_ROLLOUT_LOGS", "SPC_ALPASIM", "SPC_COSIM_PAGES",
                  "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "JOB_ENV_PRINTED_FOR"}
 
 # AlpaSim's interpreter: the wizard serves a stand-in runtime; everything else (the tidy) runs in this Python
@@ -96,6 +103,9 @@ def snapshot(folder):
 def job(tmp_path):
     root = tmp_path / "checkout" / "eval"
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
+    (root / "cosim").mkdir()
+    for protocol_list in PROTOCOL_LISTS.values():  # the protocols' own lists, for a job that names no SCENE_LIST
+        shutil.copy(EVAL_ROOT / "cosim" / protocol_list, root / "cosim" / protocol_list)
     bin_dir = tmp_path / "bin"
     make_executable(bin_dir / "nvidia-smi", "#!/bin/bash\necho 'GPU 0: stand-in'\n")
     make_executable(bin_dir / "srun", "#!/bin/bash\necho '  --container-image=NAME'\n")
@@ -214,7 +224,10 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
         "runtime.simulation_config.skip_driver_during_force_gt=true",
         "runtime.simulation_config.force_gt_duration_us=1700000", "runtime.simulation_config.control_timestep_us=100000",
         "runtime.simulation_config.n_sim_steps=4294967295", "+cameras=student", f"scenes.local_usdz_dir={usdz}",
-        "runtime.endpoints.driver.skip=true", "wizard.log_level=WARNING", "wizard.prometheus.start_prometheus=false",
+        "defines.physics_cache_size=32", "runtime.scene_provider.usdz.artifact_cache_size=null",
+        "runtime.endpoints.driver.skip=true", "runtime.endpoints.renderer.skip=true",
+        "services.physics.replicas_per_container=4", "runtime.nr_workers=4",
+        "wizard.log_level=WARNING", "wizard.prometheus.start_prometheus=false",
         "runtime.simulation_config.save_rollout_log=false", "defines.base_image=alpasim-base:0.55.0",
         f"wizard.sqshcaches=[{job['shared'] / 'sqsh'}]", "wizard.slurm_cpu_bind_none=true",
         # this repository's: nothing written outside the run
@@ -224,11 +237,12 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
          f'"{alpasim}/plugins:/repo/plugins:ro"]'),
         (f'services.runtime.volumes=["{usdz}:/mnt/nre-data:ro","{wiz}:/mnt/log_dir","{wiz}:/mnt/array_job_dir",'
          f'"{alpasim}/src:/repo/src:ro","{alpasim}/plugins:/repo/plugins:ro"]'),
-        f'services.renderer.volumes=["{usdz}:/mnt/nre-data:ro","{alpasim}/data/nre-artifacts/ego-hoods:/mnt/ego-hoods:ro"]',
         f"wizard.log_dir={wiz}", f'scenes.scene_ids=["{SCENES[0]}","{SCENES[1]}"]',
     ):
         assert expected in arguments, expected
+    assert not any(argument.startswith("services.renderer.") for argument in arguments)  # RENDERER=0 skips NRE
     assert not any(argument.startswith("wizard.fuse_dir=") for argument in arguments)  # pyxis: no fuse tools
+    assert not any("route_start_offset_m" in argument for argument in arguments)  # AlpaSim's default: from the ego on
     code, base, _ = port_window(7777)  # the job's SLURM_JOB_ID
     assert code == 0 and f"wizard.baseport={base}" in arguments
     environment = job["wizard_record"].with_name("wizard_args.txt.env").read_text().splitlines()
@@ -239,7 +253,7 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     calls = program_calls(job)
     assert [call[0] for call in calls] == ["select", "cameras", "evaluate"]
     assert calls[0] == ["select", "--bins", str(job["shared"] / "bins"), "--scene-list", str(job["scene_list"]),
-                        "--n-scenes", "0"]
+                        "--n-scenes", "0", "--checks", "require"]
     assert calls[1] == ["cameras", "--out", f"{wiz}/configs/cameras/student.yaml", "--width", "640", "--height", "360",
                         "--render-video", "0"]
     evaluate = calls[2]
@@ -249,30 +263,195 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     assert options["--run-dir"] == str(out / "alpagym") and options["--wizard-dir"] == str(wiz)
     assert options["--scene-file"] == str(out / "scenes.txt")
     assert (options["--parallel"], options["--init-step"], options["--goal-mode"], options["--goal-radius"]) == (
-        "4", "17", "gt_time:5", "2")
+        "16", "17", "gt_time:5", "2")
     assert (options["--vru-size-pad-m"], options["--partner-split-length-m"]) == ("0.8", "7")
     assert options["--aggregation-python"] == str(alpasim / ".venv" / "bin" / "python")
     assert options["--results"] == str(out / "results.txt") and options["--shut-down-runtime"] == "1"
     assert "--obs-replay-dir" not in options  # OBS_REPLAY=0
     assert (out / "results.txt").read_text().startswith("official_score 0.5000  scenes 2  failed 0")
     run_info = (out / "run_info.txt").read_text().splitlines()
-    assert "scenes 2" in run_info and "n_scenes 0" in run_info
+    assert "scenes 2" in run_info and "n_scenes 0" in run_info and "renderer 0" in run_info
+    for line in ("protocol 405", f"bins {job['shared'] / 'bins'}", f"scene_list {job['scene_list']}", "scene_checks require"):
+        assert line in run_info, line
     assert (out / "scenes.txt").read_text().split() == list(SCENES)
     for name, before in untouched.items():
         assert snapshot(job[name]) == before, name
 
 
+@pytest.mark.parametrize(
+    ("protocol", "checks", "goal_mode", "folder"),
+    [(None, "require", "gt_time:5", "alpasim_2"), ("405", "require", "gt_time:5", "alpasim_2"),
+     ("441", "ignore", "alpasim_route", "alpasim_p441_2")],
+)
+def test_a_protocol_sets_the_scenes_the_checks_the_teacher_and_the_folder(job, protocol, checks, goal_mode, folder):
+    """Without SCENE_LIST, SCENE_CHECKS and GOAL_MODE the protocol decides: 405 (also without PROTOCOL) is this
+    repository's evaluation, whose folder has no tag (scripts/kesai/report_run_evals.sh reads a run's wandb number
+    from the newest untagged one); 441 is the released weights' evaluation."""
+    result = run_job(job, PROTOCOL=protocol, SCENE_LIST=None)
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = output_folder(job)
+    assert out.name.startswith(folder), out.name
+    scene_list = job["root"] / "cosim" / PROTOCOL_LISTS[protocol or "405"]
+    calls = program_calls(job)
+    assert calls[0] == ["select", "--bins", str(job["shared"] / "bins"), "--scene-list", str(scene_list),
+                        "--n-scenes", "0", "--checks", checks]
+    options = dict(zip(calls[2][1::2], calls[2][2::2]))
+    assert (options["--goal-mode"], options["--goal-radius"], options["--init-step"]) == (goal_mode, "2", "17")
+    arguments = job["wizard_record"].read_text().splitlines()
+    assert (ROUTE_OFFSET in arguments) == (goal_mode == "alpasim_route")
+    assert "runtime.simulation_config.skip_driver_during_force_gt=true" in arguments
+    run_info = (out / "run_info.txt").read_text().splitlines()
+    for line in (f"protocol {protocol or '405'}", f"scene_list {scene_list}", f"scene_checks {checks}"):
+        assert line in run_info, line
+    assert any(line.endswith(f"goal_mode {goal_mode} goal_radius_m 2") for line in run_info)
+
+
+def test_the_protocols_lists_are_the_evaluations_scenes():
+    """405: this repository's held-out scenes; 441: the AlpaSim challenge's validation split, which holds them all."""
+    lists = {}
+    for protocol, name in PROTOCOL_LISTS.items():
+        lines = (EVAL_ROOT / "cosim" / name).read_text().splitlines()
+        scenes = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+        assert len(scenes) == int(protocol) and len(set(scenes)) == len(scenes), name
+        assert all(scene.startswith("clipgt-") and len(scene) == len(SCENES[0]) for scene in scenes), name
+        lists[protocol] = set(scenes)
+    assert lists["405"] < lists["441"]
+
+
+@pytest.mark.parametrize(
+    ("settings", "folder", "route_offset"),
+    [
+        ({"GOAL_MODE": "alpasim_route"}, "alpasim_alpasim_route_2", True),  # the route teacher on protocol 405's scenes
+        ({"PROTOCOL": "441", "GOAL_MODE": "gt_time:5"}, "alpasim_p441_gt_time5_2", False),
+        ({"PROTOCOL": "441", "GOAL_RADIUS_M": "6", "VRU_SIZE_PAD_M": "0"}, "alpasim_p441_r6_vrupad0_2", True),
+        ({"GOAL_MODE": "gt", "PARTNER_SPLIT_LENGTH_M": "0"}, "alpasim_gt_split0_2", False),
+    ],
+)
+def test_a_setting_that_differs_from_the_protocols_tags_the_folder(job, settings, folder, route_offset):
+    """A tagged folder is never the one a run's wandb number is read from; AlpaSim sends its route from 40 m ahead
+    for the route teacher, whatever the protocol."""
+    result = run_job(job, **settings)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output_folder(job).name.startswith(folder), output_folder(job).name
+    assert (ROUTE_OFFSET in job["wizard_record"].read_text().splitlines()) == route_offset
+    evaluate = program_calls(job)[2]
+    options = dict(zip(evaluate[1::2], evaluate[2::2]))
+    assert options["--goal-mode"] == settings.get("GOAL_MODE", "alpasim_route" if settings.get("PROTOCOL") == "441" else "gt_time:5")
+    assert options["--goal-radius"] == settings.get("GOAL_RADIUS_M", "2")
+
+
+def test_scene_checks_and_the_list_can_be_set_apart_from_the_protocol(job):
+    """An empty SCENE_LIST is the bins' whole manifest; SCENE_CHECKS reaches the selection as given."""
+    result = run_job(job, SCENE_LIST="", SCENE_CHECKS="ignore", N_SCENES="1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert program_calls(job)[0] == ["select", "--bins", str(job["shared"] / "bins"), "--n-scenes", "1", "--checks", "ignore"]
+    run_info = (output_folder(job) / "run_info.txt").read_text().splitlines()
+    assert "scene_list none" in run_info and "scene_checks ignore" in run_info and "n_scenes 1" in run_info
+
+
+def test_scenes_given_as_links_run_where_the_site_mounts_their_targets(job):
+    """USDZ_LINKS=mounted (our cluster: every container mounts the scenes' file system): links are scenes like any
+    other, the containers get the folder that holds the links."""
+    stored = job["shared"] / "stored"
+    stored.mkdir()
+    (stored / "other.usdz").write_bytes(b"usdz")
+    (job["shared"] / "usdz" / "linked.usdz").symlink_to(stored / "other.usdz")
+    result = run_job(job, USDZ_LINKS="mounted")
+    assert result.returncode == 0, result.stdout + result.stderr
+    usdz = (job["shared"] / "usdz").resolve()
+    arguments = job["wizard_record"].read_text().splitlines()
+    assert f"scenes.local_usdz_dir={usdz}" in arguments and f"scenes.scene_cache={usdz}" in arguments
+    assert (job["shared"] / "usdz" / "linked.usdz").is_symlink()
+
+
 def test_enroot_mounts_the_renderers_rc_local_read_only_and_names_the_fuse_tools(job):
     if not Path("/usr/bin/fusermount").exists():
         pytest.skip("the job checks for /usr/bin/fusermount, which this machine lacks")
-    result = run_job(job, CONTAINER_RUNTIME="enroot")
+    result_skip = run_job(job, CONTAINER_RUNTIME="enroot")
+    assert result_skip.returncode == 0, result_skip.stdout + result_skip.stderr
+    skip_args = job["wizard_record"].read_text().splitlines()
+    assert "wizard.run_method=SLURM_ENROOT" in skip_args and f"wizard.fuse_dir={job['fuse']}" in skip_args
+    assert not any(argument.startswith("services.renderer.volumes=") for argument in skip_args)
+
+    shutil.rmtree(job["run_dir"] / "eval")
+    job["program_record"].unlink()
+    result = run_job(job, CONTAINER_RUNTIME="enroot", RENDERER="1")
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = job["wizard_record"].read_text().splitlines()
     out = output_folder(job)
+    assert out.name.startswith("alpasim_renderer_2"), out.name
     assert "wizard.run_method=SLURM_ENROOT" in arguments and f"wizard.fuse_dir={job['fuse']}" in arguments
     renderer = next(argument for argument in arguments if argument.startswith("services.renderer.volumes="))
     assert renderer.endswith(f',"{out}/nre_rc.local:/etc/rc.local:ro"]')
     assert f"FUSE_CHECK {job['fuse']}" in job["program_record"].read_text().splitlines()  # the wizard's own test
+
+
+def test_skip_renderer_scales_8gpu_and_2gpu_topologies(job):
+    make_executable(job["bin"] / "nvidia-smi", "#!/bin/bash\nfor i in $(seq 0 7); do echo \"GPU $i: stand-in\"; done\n")
+    result = run_job(job)
+    assert result.returncode == 0, result.stdout + result.stderr
+    arguments = job["wizard_record"].read_text().splitlines()
+    for expected in (
+        "topology=8gpu_64rollouts",
+        "runtime.endpoints.renderer.skip=true",
+        "services.physics.gpus=[0,1,2,3,4,5,6,7]",
+        "services.trafficsim.gpus=[0,1,2,3,4,5,6,7]",
+        "services.controller.replicas_per_container=32",
+        "runtime.nr_workers=16",
+    ):
+        assert expected in arguments, expected
+    options = dict(zip(program_calls(job)[2][1::2], program_calls(job)[2][2::2]))
+    assert options["--parallel"] == "128"
+
+
+def test_stage_dir_stages_sqsh_bins_source_and_stripped_usdz_and_cleans_up(job, tmp_path):
+    import zipfile
+
+    usdz_dir = job["shared"] / "usdz"
+    (usdz_dir / "scene.usdz").unlink()
+    for scene in SCENES:
+        uuid = scene.removeprefix("clipgt-")
+        scene_usdz = usdz_dir / uuid / f"{uuid}.usdz"
+        scene_usdz.parent.mkdir(parents=True)
+        with zipfile.ZipFile(scene_usdz, "w") as archive:
+            archive.writestr("metadata.yaml", f"uuid: {uuid}\nscene_id: {scene}\n")
+            archive.writestr("mesh_ground.ply", b"ply\n")
+            archive.writestr("checkpoint.ckpt", b"X" * 4096)
+            archive.writestr("volume.nurec", b"Y" * 2048)
+            archive.writestr("frames/camera_front_wide_120fov/100.jpeg", b"JPEG")
+
+    # Verify stage_alpasim_usdz.py strips the 3DGS blobs while keeping ground mesh and metadata.
+    stage_probe = tmp_path / "usdz_probe"
+    rc = subprocess.run(
+        [sys.executable, "-B", str(EVAL_ROOT / "scripts" / "eval" / "stage_alpasim_usdz.py"),
+         str(usdz_dir), str(job["scene_list"]), str(stage_probe), "refuse"],
+        capture_output=True, text=True, check=False,
+    )
+    assert rc.returncode == 0, rc.stdout + rc.stderr
+    for scene in SCENES:
+        uuid = scene.removeprefix("clipgt-")
+        with zipfile.ZipFile(stage_probe / f"{uuid}.usdz", "r") as staged_zip:
+            assert sorted(staged_zip.namelist()) == ["mesh_ground.ply", "metadata.yaml"]
+
+    stage_root = tmp_path / "stage_ram"
+    stage_root.mkdir()
+    untouched = {name: snapshot(job[name]) for name in ("alpasim", "shared", "fuse")}
+    (job["shared"] / "sqsh" / "nre_ga_26.04.sqsh").unlink()  # RENDERER=0 does not need the 22 GB NRE image
+    result = run_job(job, STAGE_DIR=stage_root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    arguments = job["wizard_record"].read_text().splitlines()
+    sqsh_arg = next(arg for arg in arguments if arg.startswith("wizard.sqshcaches="))
+    usdz_arg = next(arg for arg in arguments if arg.startswith("scenes.local_usdz_dir="))
+    assert str(stage_root) in sqsh_arg and str(stage_root) in usdz_arg
+    options = dict(zip(program_calls(job)[2][1::2], program_calls(job)[2][2::2]))
+    assert str(stage_root) in options["--bins"] and str(stage_root) in options["--checkpoint"]
+    run_info = (output_folder(job) / "run_info.txt").read_text().splitlines()
+    assert f"checkpoint {job['run_dir'] / 'final_model.safetensors'}" in run_info
+    assert f"bins {job['shared'] / 'bins'}" in run_info
+    assert list(stage_root.iterdir()) == []  # cleaned up on exit
+    for name, before in untouched.items():
+        if name != "shared":
+            assert snapshot(job[name]) == before, name
 
 
 def test_the_pages_are_alpasims_pandas_then_spc_cosim_pages(job):
@@ -294,10 +473,17 @@ def test_the_pages_are_alpasims_pandas_then_spc_cosim_pages(job):
     ("breakage", "message"),
     [
         ("image", "missing image"),
+        ("nre_image", "missing image"),
+        ("renderer", "RENDERER must be 0 or 1, got 2"),
         ("link", "holds symlinks"),
+        ("broken_link", "holds a link without target"),
         ("docker", "CONTAINER_RUNTIME must be enroot or pyxis"),
         ("fuse", "is no complete copy of the FUSE tools"),
         ("ports", "no free AlpaSim port window"),
+        ("protocol", "PROTOCOL must be 405 or 441, got 400"),
+        ("checks", "SCENE_CHECKS must be require or ignore, got maybe"),
+        ("links", "USDZ_LINKS must be refuse or mounted, got follow"),
+        ("list", "missing or not readable"),
     ],
 )
 def test_the_job_stops_before_anything_runs(job, breakage, message):
@@ -305,9 +491,26 @@ def test_the_job_stops_before_anything_runs(job, breakage, message):
     if breakage == "ports":
         settings["NO_FREE_PORTS"] = "1"
     elif breakage == "image":
+        (job["shared"] / "sqsh" / "alpasim_base_0.55.0.sqsh").unlink()
+    elif breakage == "nre_image":
         (job["shared"] / "sqsh" / "nre_ga_26.04.sqsh").unlink()
+        settings["RENDERER"] = "1"
+    elif breakage == "renderer":
+        settings["RENDERER"] = "2"
     elif breakage == "link":
         (job["shared"] / "usdz" / "linked.usdz").symlink_to(job["shared"] / "usdz" / "scene.usdz")
+    elif breakage == "broken_link":  # links allowed, but this one leads nowhere
+        (job["shared"] / "usdz" / "linked.usdz").symlink_to(job["shared"] / "usdz" / "no_such_scene.usdz")
+        settings["USDZ_LINKS"] = "mounted"
+    elif breakage == "protocol":
+        settings["PROTOCOL"] = "400"
+    elif breakage == "checks":
+        settings["SCENE_CHECKS"] = "maybe"
+    elif breakage == "links":
+        settings["USDZ_LINKS"] = "follow"
+    elif breakage == "list":  # a protocol's list that the checkout lacks
+        (job["root"] / "cosim" / PROTOCOL_LISTS["441"]).unlink()
+        settings.update(PROTOCOL="441", SCENE_LIST=None)
     elif breakage == "fuse":  # the wizard would download into FUSE_DIR, outside the project
         if not Path("/usr/bin/fusermount").exists():
             pytest.skip("the job checks for /usr/bin/fusermount, which this machine lacks")

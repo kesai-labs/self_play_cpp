@@ -97,6 +97,7 @@ set(SPC_MODULE_DIRS
     src/comm            # single-rank and MPI + NCCL communication
     src/eval            # the self-play evaluation (spc_eval): benchmark config, eval loop, reports
     src/cosim           # the CARLA co-simulation's policy server (spc_cosim_server)
+    src/replay          # log-replay training's data: scenario files, the scenario store and its packer
     src/app             # the trainer executable
     tests/harness
     tests/base
@@ -112,7 +113,8 @@ set(SPC_MODULE_DIRS
     tests/comm
     tests/app
     tests/eval          # the evaluation copy in eval/: inventory check and its pytest suite
-    tests/cosim)
+    tests/cosim
+    tests/replay)
 # A build tree can leave modules out, for example while another agent's module is mid-change:
 #   cmake --preset release -B build/mine -DSPC_SKIP_MODULES="src/io;tests/io"
 set(SPC_SKIP_MODULES "" CACHE STRING "Module directories to leave out of this build tree")

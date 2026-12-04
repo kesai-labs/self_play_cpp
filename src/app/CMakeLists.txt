@@ -2,6 +2,11 @@
 if(TARGET spc_wandb_client)
     spc_add_executable(spc_wandb SOURCES wandb_main.cpp LIBS spc_wandb_client)
 endif()
+# spc_replay_pack: converted nuPlan and NuRec scenarios into the scenario store of log-replay training, and the
+# check of a store (src/replay/replay_pack.hpp). Host only.
+if(TARGET spc_replay)
+    spc_add_executable(spc_replay_pack SOURCES replay_pack_main.cpp LIBS spc_replay)
+endif()
 if(NOT TARGET spc_ppo)
     return()
 endif()

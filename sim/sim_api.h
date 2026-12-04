@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sim/replay_store_format.h"
 #include "sim/sim_env_config.h"
 
 #ifdef __cplusplus
@@ -218,6 +219,20 @@ float sim_test_average_nearest_z(int reference, const float *dist, const float *
  * both). */
 int sim_test_subsample_road_rows(int reference, uint64_t seed, int *lane_order, int lanes_found, int lanes_kept,
                                  int *edge_order, int edges_found, int edges_kept, uint64_t state_after[4]);
+/* Test hook: what one agent of a sub-environment holds right now (drive.h Agent), for tests that compare the
+ * replayed agents of the reference's replay mode with a tape of the scenario store. agent_idx is below the scenario's
+ * num_total_agents (sim_vec_env_replay_scenario). In a tape SimVecEnv agent 0 is the sub-environment's ego and agent
+ * k in 1 .. sim_test_tape_partner_count the k-th replayed agent of the frame the sub-environment is at, whose id is
+ * its agent index in the scenario; they are the sub-environment's only until another sub-environment of the
+ * SimVecEnv is reset or stepped. */
+typedef struct SimTestAgentState {
+    float x, y, z, heading, cos_heading, sin_heading, vx, vy, speed, speed_signed, length, width, height, radius;
+    float prev_x, prev_y, prev_cos_heading, prev_sin_heading, seconds_stopped;
+    int valid, type, id;
+} SimTestAgentState;
+void sim_test_agent_state(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentState *state);
+/* Test hook: the replayed agents in the frame a tape sub-environment is at (0 for a SimVecEnv without tapes). */
+int sim_test_tape_partner_count(const SimVecEnv *vec, int env_idx);
 
 /* Log keys of my_log, in its insertion order; the eval-only keys come next and are present only when
  * compute_eval_metrics is set. Ours, not the reference's: in reward_mode carl the four keys carl/<penalty>_share
@@ -351,6 +366,148 @@ void sim_vec_env_replay_traffic(const SimVecEnv *vec, int env_idx, int traffic_i
 void sim_vec_env_replay_frame(const SimVecEnv *vec, int env_idx, int agent_capacity, int traffic_capacity,
                               int goal_slots, float *agent_f32, int32_t *agent_i32, float *metrics_f32,
                               int16_t *traffic_i16, float *goals_f32, float *rewards_f32, float *coefs_f32);
+
+/* ---- Log-replay store: the simulator's own arithmetic for its packer (src/replay, sim/replay_store_format.h) ----
+ *
+ * A tape of the store holds, per frame, the state the reference's replay shows for a replayed agent. The packer takes
+ * every such number from here, so it is the reference's functions that compute it, in this translation unit and with
+ * its floating-point flags. None of these touches the map cache or any other shared state. */
+
+/* One agent's log as the scenario file has it: frame_count values per array (the caller's memory). */
+typedef struct SimReplayTrackLog {
+    int type; /* constants.h: 0 unknown, 1 vehicle, 2 pedestrian, 3 cyclist */
+    float *x, *y, *z, *heading, *vx, *vy, *length, *width, *height;
+    int *valid;
+} SimReplayTrackLog;
+
+/* The motion an agent has when remove_bad_trajectories returns: what its last move_expert of that pass over the log
+ * left (the log's velocity at frame scenario_length - 1 for an agent that was valid in every frame before it; no
+ * motion for one the pass found invalid at some frame, which it does not move again). It matters for agents of type
+ * unknown: set_start_position gives them their pose and leaves their motion alone, so in an environment's first
+ * episode such an agent shows this motion at frame 0. */
+typedef struct SimReplayStartMotion {
+    float vx, vy, speed_signed;
+} SimReplayStartMotion;
+
+/* drive.h remove_bad_trajectories on a scenario whose agent 0 is the policy's and every other agent replays its log
+ * (control_sdc_only): the replayed agent that the logged ego first runs into within scenario_length steps, among the
+ * agents that are valid without a gap from frame 0 on, gets its frame 0 made invalid (x and y INVALID_POSITION, valid
+ * 0) in the caller's arrays. *removed_track is that agent's index, or -1 when there is none. start_motion
+ * [track_count] receives every agent's motion after the pass. Returns 0, or -1 with a message (out of memory, counts
+ * below 1). */
+int sim_replay_remove_bad_trajectory(SimReplayTrackLog *tracks, int track_count, int frame_count, int scenario_length,
+                                     int *removed_track, SimReplayStartMotion *start_motion, char *error,
+                                     size_t error_capacity);
+
+/* What a replayed agent shows at every frame of its log, in the first episode of an environment (the arrays hold
+ * frame_count values; an invalid frame gets zeros): frame 0 as set_start_position leaves it at a reset
+ * (load_pose_from_log and displacement 0; no motion, that is vx, vy and speed_signed 0, for a typed agent and
+ * *start_motion, the agent's entry of sim_replay_remove_bad_trajectory, for one of type unknown), a later frame as
+ * move_expert leaves it. `track` is the log after sim_replay_remove_bad_trajectory. cos_heading and sin_heading are
+ * cosf and sinf of the logged heading, radius is update_agent_radius's, speed_signed update_agent_speed's (the speed
+ * is its absolute value), disp collision_check's distance between the pose and the previous one (the pose itself when
+ * the frame before was not valid). stopped_steps is the number of steps in a row, up to and including the frame, at
+ * which c_step counts the agent as stopped (speed < AGENT_STOPPED_SPEED_THRESHOLD; an invalid agent has speed 0);
+ * frame 0 counts none, as no step leads to it. */
+typedef struct SimReplayTrackState {
+    float *cos_heading, *sin_heading, *radius, *speed_signed, *vx, *vy, *disp;
+    uint16_t *stopped_steps;
+} SimReplayTrackState;
+void sim_replay_track_state(const SimReplayTrackLog *track, int frame_count, const SimReplayStartMotion *start_motion,
+                            SimReplayTrackState *state);
+
+/* INVALID_POSITION (constants.h): where the simulator parks an invalid agent. A valid logged pose must not be near
+ * it, or the observation and collision code would see the parked agents. */
+float sim_replay_invalid_position(void);
+
+/* A hash of this machine's cosf and sinf over 65,536 fixed arguments. A store records the packing machine's value:
+ * its tapes hold cosf and sinf of every heading, and they are the simulator's bits only where libm agrees. */
+uint64_t sim_replay_trig_fingerprint(void);
+
+/* ---- Log-replay store: reading it (sim/replay_store.h) ----
+ *
+ * The store stays mapped read-only until it is closed; every pointer below points into the mapping. */
+typedef struct SimReplayStore SimReplayStore;
+
+/* Maps the file and checks its header and tables completely (not the tapes: sim_replay_store_check_tape). NULL with
+ * a message on failure. */
+SimReplayStore *sim_replay_store_open(const char *path, char *error, size_t error_capacity);
+/* NULL is ignored. Nothing may still point into the store. */
+void sim_replay_store_close(SimReplayStore *store);
+const SimReplayStoreHeader *sim_replay_store_header(const SimReplayStore *store);
+/* Indices are below the header's counts; no check. */
+const SimReplayStoreMap *sim_replay_store_map(const SimReplayStore *store, int map);
+const SimReplayStoreDataset *sim_replay_store_dataset(const SimReplayStore *store, int dataset);
+const SimReplayStoreScenario *sim_replay_store_scenario(const SimReplayStore *store, int scenario);
+const char *sim_replay_store_scenario_id(const SimReplayStore *store, int scenario);
+const SimReplayTapeHeader *sim_replay_store_tape(const SimReplayStore *store, int scenario);
+/* Checks one tape completely: every section and frame block inside the tape, route and controlled lanes roads of its
+ * map, the ego valid and finite in every frame, each block's tracks ascending partners, each previous entry the same
+ * track one frame earlier, finite numbers, and the header's count of typed partners in frame 0. Reads the whole
+ * tape. Returns 0, or -1 with a message. */
+int sim_replay_store_check_tape(const SimReplayStore *store, int scenario, char *error, size_t error_capacity);
+
+/* ---- Tape environments: log-replay sub-environments on a scenario store (sim/replay_tape.h) ----
+ *
+ * A tape environment has one policy agent, the ego of a logged scenario, and replays every other agent from the
+ * scenario's tape. Each reset takes another scenario of the store, and the episode is, bit for bit, the first episode
+ * of a sub-environment that sim_vec_env_create makes for that scenario in replay mode with the scenario's seed.
+ * The config: simulation_mode replay, control_mode control_sdc_only, sdc_controller policy, goal_source route,
+ * init_step 0, use_neighbor_cache, scenario_length = the tapes' frames - 1, dt = the tapes' step, and
+ * speed_limit_random_prob, partner_blindness_prob, phantom_braking_prob and scripted_pedestrian_ratio 0. */
+
+/* The store's maps, loaded once per process and shared read-only by its tape SimVecEnvs. */
+typedef struct SimTapeMaps SimTapeMaps;
+/* Checks the config against the store (see above; also that cosf and sinf give the bits the store was packed with),
+ * then loads every map of the store's table from map_dir (the folder "maps" next to the store) into the map cache,
+ * each checked against the table's size, hash and road count. NULL with a message on failure. The store must stay
+ * open until the maps are released. */
+SimTapeMaps *sim_tape_maps_load(const SimEnvConfig *config, const SimReplayStore *store, const char *map_dir,
+                                char *error, size_t error_capacity);
+/* Unloads the maps. NULL is ignored. Returns 0, or -1 with a message while a tape SimVecEnv still uses them. */
+int sim_tape_maps_release(SimTapeMaps *maps, char *error, size_t error_capacity);
+int sim_tape_maps_count(const SimTapeMaps *maps);
+
+typedef struct SimTapeOptions {
+    /* [the store's dataset_count] weights (finite, >= 0, one above 0) of the datasets in the draw of an episode's
+     * scenario: a dataset by weight, then one of its scenarios, each as likely as any other. NULL: the datasets'
+     * scenario counts, that is every scenario of the store as likely as any other. */
+    const double *dataset_weights;
+    /* 0: every collision is the reference's infraction. 1: a collision counts only when the ego is at fault by the
+     * simulator's at-fault rule; a step in which it overlaps only agents it is not at fault for has no collision
+     * and ends the episode as a truncation (sim/fast_step.h sim_at_fault_collision). */
+    int at_fault_collisions_only;
+} SimTapeOptions;
+
+/* A SimVecEnv of env_count tape environments, one row each (config->num_agents == env_count; the buffers as for
+ * sim_vec_env_create). env_seeds [env_count] seed the generators that draw each episode's scenario and its seed.
+ * options may be NULL (zeros). Every function for a SimVecEnv works on it, except the co-simulation and the viewer
+ * functions. One thread at a time may use it, like any SimVecEnv; `maps` must outlive it. NULL with a message on
+ * failure. */
+SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplayStore *store, SimTapeMaps *maps,
+                                   const SimTapeOptions *options, int env_count, const uint64_t *env_seeds,
+                                   SimAgentBuffers buffers, char *error, size_t error_capacity);
+/* The next reset of sub-environment env_idx takes this scenario with this seed (below 2^63) instead of drawing
+ * them: for tests and for checking a store against the reference. Returns 0, or -1 with a message. */
+int sim_vec_env_tape_next(SimVecEnv *vec, int env_idx, int scenario, uint64_t seed, char *error,
+                          size_t error_capacity);
+/* The episode sub-environment env_idx is in. */
+typedef struct SimTapeEpisode {
+    int scenario;             /* its index in the store */
+    uint64_t seed;            /* the seed a sub-environment of sim_vec_env_create gives the same episode with */
+    int timestep;             /* the frame of the tape the sub-environment is at */
+    int episode_end_timestep; /* the step that ends the episode by time */
+} SimTapeEpisode;
+/* Returns 0, or -1 for a SimVecEnv without tapes, an index out of range or a sub-environment before its first reset. */
+int sim_vec_env_tape_episode(const SimVecEnv *vec, int env_idx, SimTapeEpisode *episode);
+/* Counts since the SimVecEnv was created (zeros for one without tapes). */
+typedef struct SimTapeStats {
+    uint64_t episodes;             /* scenarios switched in */
+    uint64_t steps;                /* steps simulated; the resets are not among them */
+    uint64_t partner_steps;        /* replayed agents placed in those steps */
+    uint64_t blameless_collisions; /* episodes that at_fault_collisions_only ended */
+} SimTapeStats;
+void sim_vec_env_tape_stats(const SimVecEnv *vec, SimTapeStats *stats);
 
 /* vec_close: c_close and free every sub-env. NULL is ignored. */
 void sim_vec_env_destroy(SimVecEnv *vec);
