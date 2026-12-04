@@ -165,8 +165,8 @@ mapfile -t SCENES < "$OUT/scenes.txt"
 } > "$OUT/run_info.txt"
 echo "Results -> $OUT"
 
-# own port window per job (the 8-GPU topology takes 49 ports), so evaluations sharing a node never meet, and one whose
-# every port binds: AlpaSim's own port test misses a port held on another address (scripts/eval/alpasim_port_window.py)
+# own port window per job (100 ports; the 8-GPU topology takes 86), so evaluations sharing a node never meet, and one
+# whose every port binds: AlpaSim's own port test misses a port held on another address (scripts/eval/alpasim_port_window.py)
 BASEPORT=$("$AS_PY" -B "$PD/scripts/eval/alpasim_port_window.py" "${SLURM_JOB_ID:-$$}") \
     || { echo "no free AlpaSim port window on $(hostname) (scripts/eval/alpasim_port_window.py)"; exit 1; }
 echo "AlpaSim ports from $BASEPORT"

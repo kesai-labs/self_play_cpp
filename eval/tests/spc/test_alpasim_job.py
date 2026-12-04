@@ -174,7 +174,7 @@ def port_window(job_id):
 
 
 def own_window(job_id):
-    return 6000 + (job_id % 50) * 50
+    return 6000 + (job_id % 40) * 100
 
 
 def bindable(port):
@@ -377,20 +377,22 @@ def test_the_fuse_check_is_the_wizards_own_test(tmp_path):
     assert ready(fuse) == 1
 
 
-def test_the_ports_are_the_jobs_own_window_unless_a_port_there_is_held_on_another_address():
+@pytest.mark.parametrize("offset", [3, 85])  # 85: the 8-GPU topology's last port, the runtime's (jobs 12713, 12545)
+def test_the_ports_are_the_jobs_own_window_unless_a_port_there_is_held_on_another_address(offset):
     """Job 13016: the wizard's own test, a connect to localhost, called a port free that a program held on the node's
-    address, and the wizard's process exporter failed to bind it. The script passes over such a window."""
+    address, and the wizard's process exporter failed to bind it. The script passes over such a window, also for a port
+    near its top: the 8-GPU topology takes 86 from the base, past a window of 50."""
     assert port_window("")[0] == 2 and port_window("x")[0] == 2
     address = non_loopback_address()
     if address is None:
         pytest.skip("no non-loopback address on this machine")
-    # a job whose window and the next are free here (job % 50 below 49: the next window follows without wrapping)
-    job_id = next((job for job in range(7700, 7749) if all(map(bindable, range(own_window(job), own_window(job) + 100)))),
+    # a job whose window and the next are free here (job % 40 below 39: the next window follows without wrapping)
+    job_id = next((job for job in range(7680, 7719) if all(map(bindable, range(own_window(job), own_window(job) + 200)))),
                   None)
     if job_id is None:
         pytest.skip("no two neighbouring port windows are free on this machine")
     assert port_window(job_id)[:2] == (0, str(own_window(job_id)))
-    held = own_window(job_id) + 3
+    held = own_window(job_id) + offset
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((address, held))
@@ -398,5 +400,5 @@ def test_the_ports_are_the_jobs_own_window_unless_a_port_there_is_held_on_anothe
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:  # what the wizard's own test sees: free
             assert client.connect_ex(("127.0.0.1", held)) != 0
         code, base, said = port_window(job_id)
-    assert (code, base) == (0, str(own_window(job_id) + 50))
+    assert (code, base) == (0, str(own_window(job_id) + 100))
     assert said.endswith(f"in use: {held}\n")
