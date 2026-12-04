@@ -11,11 +11,13 @@ spc_alpasim gets the runtime's port and the evaluation's settings; nothing outsi
 checkout, the bins, scenes and images); a missing image, scenes given as links, FUSE tools that the wizard would
 download again, a wizard that dies before its runtime is up and an unknown container runtime stop the job before
 spc_alpasim evaluates. And scripts/eval/alpasim_fuse_tools_ready.py, the job's fuse check, with the wizard's own code
-where an AlpaSim checkout is at hand.
+where an AlpaSim checkout is at hand, and scripts/eval/alpasim_port_window.py, the job's ports, against a port held on
+another address (job 13016).
 """
 
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -55,6 +57,7 @@ fi
 case "${2:-}" in
     *alpasim_page_data.py) echo "PAGE_DATA $3" >> "$PROGRAM_RECORD"; exit 0 ;;
     *alpasim_fuse_tools_ready.py) echo "FUSE_CHECK $3" >> "$PROGRAM_RECORD"; [ -e "$3/.fuse-tools-manifest.json" ]; exit $? ;;
+    *alpasim_port_window.py) [ "${{NO_FREE_PORTS:-0}}" = 1 ] && {{ echo "stand-in: every window has a port in use" >&2; exit 1; }} ;;
 esac
 exec {sys.executable} "$@"
 """
@@ -160,6 +163,41 @@ def output_folder(job):
     return folders[0]
 
 
+PORT_WINDOW = EVAL_ROOT / "scripts" / "eval" / "alpasim_port_window.py"
+
+
+def port_window(job_id):
+    """scripts/eval/alpasim_port_window.py for a job: its exit code, the first port it prints, what it says on stderr."""
+    result = subprocess.run([sys.executable, "-B", str(PORT_WINDOW), str(job_id)], capture_output=True, text=True,
+                            timeout=60, check=False)
+    return result.returncode, result.stdout.strip(), result.stderr
+
+
+def own_window(job_id):
+    return 6000 + (job_id % 50) * 50
+
+
+def bindable(port):
+    """The script's own test (the services' bind), to find ports this machine leaves free."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("0.0.0.0", port))
+        except OSError:
+            return False
+    return True
+
+
+def non_loopback_address():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("10.255.255.255", 1))  # a UDP connect sends nothing, it only picks the route's address
+        except OSError:
+            return None
+        address = probe.getsockname()[0]
+    return None if address.startswith("127.") else address
+
+
 def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     untouched = {name: snapshot(job[name]) for name in ("alpasim", "shared", "fuse")}
     result = run_job(job)
@@ -191,6 +229,8 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     ):
         assert expected in arguments, expected
     assert not any(argument.startswith("wizard.fuse_dir=") for argument in arguments)  # pyxis: no fuse tools
+    code, base, _ = port_window(7777)  # the job's SLURM_JOB_ID
+    assert code == 0 and f"wizard.baseport={base}" in arguments
     environment = job["wizard_record"].with_name("wizard_args.txt.env").read_text().splitlines()
     # in the run, not in AlpaSim's checkout: the wizard's config check writes Hydra's outputs/<date>/<time> into the
     # working folder (job 10787 left one in the checkout)
@@ -257,11 +297,14 @@ def test_the_pages_are_alpasims_pandas_then_spc_cosim_pages(job):
         ("link", "holds symlinks"),
         ("docker", "CONTAINER_RUNTIME must be enroot or pyxis"),
         ("fuse", "is no complete copy of the FUSE tools"),
+        ("ports", "no free AlpaSim port window"),
     ],
 )
 def test_the_job_stops_before_anything_runs(job, breakage, message):
     settings = {}
-    if breakage == "image":
+    if breakage == "ports":
+        settings["NO_FREE_PORTS"] = "1"
+    elif breakage == "image":
         (job["shared"] / "sqsh" / "nre_ga_26.04.sqsh").unlink()
     elif breakage == "link":
         (job["shared"] / "usdz" / "linked.usdz").symlink_to(job["shared"] / "usdz" / "scene.usdz")
@@ -332,3 +375,28 @@ def test_the_fuse_check_is_the_wizards_own_test(tmp_path):
     assert ready(fuse) == 0
     (fuse / "lib" / "libfuseprivate.so.0").write_bytes(b"another build")  # no longer the file the manifest names
     assert ready(fuse) == 1
+
+
+def test_the_ports_are_the_jobs_own_window_unless_a_port_there_is_held_on_another_address():
+    """Job 13016: the wizard's own test, a connect to localhost, called a port free that a program held on the node's
+    address, and the wizard's process exporter failed to bind it. The script passes over such a window."""
+    assert port_window("")[0] == 2 and port_window("x")[0] == 2
+    address = non_loopback_address()
+    if address is None:
+        pytest.skip("no non-loopback address on this machine")
+    # a job whose window and the next are free here (job % 50 below 49: the next window follows without wrapping)
+    job_id = next((job for job in range(7700, 7749) if all(map(bindable, range(own_window(job), own_window(job) + 100)))),
+                  None)
+    if job_id is None:
+        pytest.skip("no two neighbouring port windows are free on this machine")
+    assert port_window(job_id)[:2] == (0, str(own_window(job_id)))
+    held = own_window(job_id) + 3
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((address, held))
+        server.listen(1)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:  # what the wizard's own test sees: free
+            assert client.connect_ex(("127.0.0.1", held)) != 0
+        code, base, said = port_window(job_id)
+    assert (code, base) == (0, str(own_window(job_id) + 50))
+    assert said.endswith(f"in use: {held}\n")

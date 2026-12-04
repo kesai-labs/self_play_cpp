@@ -1,8 +1,9 @@
 # AlpaSim's gRPC protocol (vendored)
 
 `alpasim_grpc/v0/{common,controller,sensorsim,egodriver,runtime}.proto` are byte-identical copies of
-`src/grpc/alpasim_grpc/v0/` in the AlpaSim checkout the reference evaluation uses (the fork in `~/alpasim`, commit
-b52dbf2, the same on the cluster), the closure of `egodriver.proto` and `runtime.proto`. They are NVIDIA's, under the
+`src/grpc/alpasim_grpc/v0/` in the AlpaSim checkout the evaluation uses (the fork in `~/alpasim`, the same on the
+cluster: commit b52dbf2 of its branch `damiano/direct-actions` until 2026-12-04, since then b04a6ad of
+`damiano/e2e-corridor-fix`; the five files are the same in both), the closure of `egodriver.proto` and `runtime.proto`. They are NVIDIA's, under the
 Apache License 2.0 (`LICENSE`, a copy of the checkout's; each file carries its SPDX header). Nothing here is changed.
 
 `spc_alpasim` (src/cosim/alpasim_grpc.hpp) compiles them with the toolchain's gRPC (`tools/setup_toolchain.sh grpc`)

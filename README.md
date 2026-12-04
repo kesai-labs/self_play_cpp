@@ -2317,6 +2317,12 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   else to the job's `/tmp` (the node's 1 TB local SSD, an XFS image that every job sees as its own `/tmp`: 20 s for
   the same 87 GB); fork the workers from one process that has imported everything in place of an interpreter each;
   and read the system share of `/proc/stat`, not only the load.
+- **The nodes' Ceph daemons listen on ports from 6800 on, at the node's storage address only** (`rtx-01`,
+  2026-12-04, job 13025: 6800 to 6831 on `192.168.100.32`, with connections from the other nodes' `192.168.100.x`).
+  A program that calls a port free when a connect to localhost fails hands those out and then cannot bind them on all
+  interfaces: AlpaSim's wizard on the fork's branch `damiano/e2e-corridor-fix` (job 13016, "Address already in use"
+  for its process exporter on 6803). Test a port by binding it (`eval/scripts/eval/alpasim_port_window.py`), or look
+  with `ss -ltn`, which lists them.
 - **CephFS shows a compute node new files late.** A job submitted in the command that created its checkout read an
   empty `CMakePresets.json`. Create the tree in one command and submit in a later one (`test -s CMakePresets.json`).
 - **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
@@ -2545,6 +2551,10 @@ On the dev PC the studies' records remain:
 - **longest6 v1 is not run by default** (2026-11-26): "I want to disable evals for longest6 v1 by default".
 - **AlpaSim belongs to every evaluation suite** (2026-11-29): "when you run eval suites include alpasim it seems to be
   missing in your analysis" (`submit_run_evals.sh` submits it by default since).
+- **AlpaSim is the fork's branch `damiano/e2e-corridor-fix`** (2026-12-04, commit b04a6ad, in `~/alpasim` here and
+  on the cluster): "I switched alpasim folders to damiano/e2e-corridor-fix here and on the cluster". Before it was
+  commit b52dbf2 of `damiano/direct-actions`. The branch decides AlpaSim's corridor verdict otherwise (section 8.3)
+  and lacks b52dbf2's port test, which the AlpaSim job does itself since (`eval/README.md`).
 - **CaRL's wrong-way and overspeed shares over a fixed 30 m** (2026-11-30), of two proposals (the other: GigaFlow's
   additive overspeed and lane-alignment terms in their place): "Keep CaRL's multiplicative form but count wrong-way and
   overspeed metres against a fixed 30 m instead of the ride's length ... Implement this." (`env.carl_share_length_m`,
