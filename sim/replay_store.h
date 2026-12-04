@@ -255,6 +255,10 @@ int sim_replay_store_check_tape(const SimReplayStore *store, int scenario_idx, c
                                     tape_bytes)) {
         return sim_fail(error, error_capacity, "scenario %d (%s): a section lies outside the tape", scenario_idx, id);
     }
+    if (tape->ego_type != VEHICLE) {
+        return sim_fail(error, error_capacity, "scenario %d (%s): the ego has type %d, a tape's ego is a vehicle",
+                        scenario_idx, id, tape->ego_type);
+    }
     const float *ego_log = (const float *) (base + tape->ego_log_offset);
     const int32_t *ego_valid = (const int32_t *) (ego_log + (size_t) frames * SIM_REPLAY_EGO_FLOAT_ARRAYS);
     for (uint32_t t = 0; t < frames; t++) {

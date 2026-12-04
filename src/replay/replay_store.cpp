@@ -60,6 +60,7 @@ const char *replay_drop_name(ReplayDrop reason) {
         case ReplayDrop::frame_count: return "frame_count";
         case ReplayDrop::valid_flag: return "valid_flag";
         case ReplayDrop::ego_invalid: return "ego_invalid";
+        case ReplayDrop::ego_type: return "ego_type";
         case ReplayDrop::not_finite: return "not_finite";
         case ReplayDrop::invalid_position: return "invalid_position";
         case ReplayDrop::traffic_lane: return "traffic_lane";
@@ -361,6 +362,12 @@ std::expected<ReplayTape, ReplayDropped> replay_make_tape(const ScenarioBin &sce
             return dropped(ReplayDrop::ego_invalid, std::format("the ego is not valid in frame {}", frame));
         }
     }
+    // The policy drives a vehicle, and every converted scenario's ego is one. The reference treats other types
+    // differently where a tape environment has no test: an agent of type unknown keeps its motion at a reset.
+    if (ego.type != kAgentTypeVehicle) {
+        return dropped(ReplayDrop::ego_type, std::format("the ego has type {}, not {} (vehicle)", ego.type,
+                                                         kAgentTypeVehicle));
+    }
     if (!all_finite({ego.gt_goal[0], ego.gt_goal[1], ego.gt_goal[2]})) {
         return dropped(ReplayDrop::not_finite, "the ego's goal");
     }
@@ -478,7 +485,7 @@ std::expected<ReplayTape, ReplayDropped> replay_make_tape(const ScenarioBin &sce
     header.ego_type = ego.type;
     header.ego_mark_as_expert = ego.mark_as_expert;
     for (size_t index = 1; index < track_count; ++index) {
-        header.reset_draw_count += agents[index].valid[0] == 1 && agents[index].type != 0;
+        header.reset_draw_count += agents[index].valid[0] == 1 && agents[index].type != kAgentTypeUnknown;
     }
 
     tape.bytes.assign(offset, '\0');

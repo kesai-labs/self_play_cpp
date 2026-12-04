@@ -374,6 +374,11 @@ TEST_CASE(scenarios_that_cannot_become_tapes_are_dropped_with_their_reason) {
     bad = good;
     bad.agents[0].valid[9] = 0;
     CHECK(drop_reason(bad, map) == ReplayDrop::ego_invalid);
+    for (const int type : {0, 2, 3}) {  // unknown, pedestrian, cyclist: the ego is a vehicle
+        bad = good;
+        bad.agents[0].type = type;
+        CHECK(drop_reason(bad, map) == ReplayDrop::ego_type);
+    }
     bad = good;
     bad.agents[1].vy[12] = std::numeric_limits<float>::quiet_NaN();
     CHECK(drop_reason(bad, map) == ReplayDrop::not_finite);
@@ -629,6 +634,7 @@ TEST_CASE(a_damaged_store_is_refused) {
     CHECK(contains(header_error(offsetof(SimReplayTapeHeader, frames_offset), tape.tape_bytes),
                    "a section lies outside the tape"));
     CHECK(contains(header_error(offsetof(SimReplayTapeHeader, route_length), 0), "a route of 0"));
+    CHECK(contains(header_error(offsetof(SimReplayTapeHeader, ego_type), 0), "a tape's ego is a vehicle"));
     const int32_t no_road = static_cast<int32_t>(
         sim_replay_store_map(Store(packed.store_path).handle, static_cast<int>(tape.map))->road_count);
     CHECK(contains(tape_error(scenario.tape_offset + tape.route_offset, &no_road, sizeof no_road),

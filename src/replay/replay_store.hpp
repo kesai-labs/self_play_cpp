@@ -52,6 +52,7 @@ enum class ReplayDrop : int {
     frame_count,       // agents (or a traffic control's states) of different lengths
     valid_flag,        // a valid flag other than 0 and 1
     ego_invalid,       // agent 0 is not valid in every frame of the tape
+    ego_type,          // agent 0 is not a vehicle
     not_finite,        // a number of a valid frame, a stop line or the goal is NaN or infinite
     invalid_position,  // a valid pose near INVALID_POSITION, where the simulator parks invalid agents
     traffic_lane,      // a traffic control's lane is no lane of the map

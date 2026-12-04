@@ -165,11 +165,13 @@ typedef struct SimReplayTapeHeader {
      * generate_reward_coefs once for each, which draws from the episode's random stream. */
     uint32_t reset_draw_count;
     /* The track whose frame 0 the reference's remove_bad_trajectories made invalid (a replayed agent the logged ego
-     * runs into), or SIM_REPLAY_NO_TRACK; the blocks already leave it out of frame 0. Information. */
+     * runs into), or SIM_REPLAY_NO_TRACK; the blocks already leave it out of frame 0. A tape environment needs it
+     * for the random draws of a new environment's init, which sees that agent in frame 0 once (sim/replay_tape.h
+     * sim_tape_init_draws). */
     uint32_t removed_track;
     float log_dt;      /* seconds between two tape frames, as the scenario file's metadata has it after subsampling */
     float gt_goal[3];  /* the ego's Agent.gt_goal_* */
-    int32_t ego_type;
+    int32_t ego_type;           /* VEHICLE: the packer drops a scenario with another ego */
     int32_t ego_mark_as_expert; /* the scenario file's value */
     uint32_t ego_log_offset;
     uint32_t route_offset;

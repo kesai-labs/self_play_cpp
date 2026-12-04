@@ -88,7 +88,9 @@ dataset for a trial.)
 - **NuRec.** Every `.bin` of the folder is a scene with its own map; the map file of the store is the scene
   without agents, traffic controls and objects (`replay_map_only`).
 - **What cannot become a tape is dropped, never repaired**, and counted by its reason (`ReplayDrop`): a file that
-  cannot be read, an ego without a route or not valid in every frame, a log shorter than 199 frames, numbers that
+  cannot be read, an ego without a route, not valid in every frame or not a vehicle (the reference treats an agent
+  of type unknown differently at a reset, and no tape is tested with such an ego; in a sample of 300 of the converted
+  train scenarios every ego is a vehicle with a route), a log shorter than 199 frames, numbers that
   are not finite, a valid pose near `INVALID_POSITION` (where the simulator parks invalid agents), a route or
   controlled lane that is no lane of the map, no city for a nuPlan scenario. `report.json` in the store directory
   has the counts, the first five files of each reason, and the statistics (agents and partners per frame, tape

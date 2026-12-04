@@ -22,6 +22,6 @@ target_compile_definitions(test_replay_pack PRIVATE
                            SPC_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_replay_pack_output")
 # The tape environments (sim/replay_tape.h) against the reference's replay mode, bit for bit: observations, rewards,
 # terminals, truncations, masks, agent states and logs, episode after episode; the at-fault option; scenario draws.
-spc_add_test(test_replay_tape SOURCES test_replay_tape.cpp LIBS spc_replay spc_sim spc_base LABELS cpu)
+spc_add_test(test_replay_tape SOURCES test_replay_tape.cpp LIBS spc_replay spc_sim spc_io spc_base LABELS cpu)
 target_compile_definitions(test_replay_tape PRIVATE
                            SPC_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_replay_tape_output")

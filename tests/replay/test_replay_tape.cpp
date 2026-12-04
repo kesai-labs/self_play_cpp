@@ -51,7 +51,9 @@ struct Mixed {
     int rear_end = 0;             // a vehicle that drives into the ego's rear at kCollisionStep
     int rear_end_pedestrian = 0;  // the same, and a standing pedestrian the ego reaches at that step
     int rear_end_at_reset = 0;    // two followers inside the ego's rear from the start, the second of type unknown
+    int overlap_at_reset_only = 0;  // the same two, inside the ego's rear in the first frame only
     int two_collisions = 0;       // a pedestrian in the ego's way that leaves, then a standing vehicle
+    int two_lights = 0;           // a second traffic light with its own states, red when the ego crosses its line
 };
 
 // The store test's scenario of agents that come and go (tests/replay/test_replay_store.cpp).
@@ -145,6 +147,35 @@ ScenarioBin rear_end_at_reset_scenario() {
     return scenario;
 }
 
+// The small scenario with the same two agents inside the ego's rear in the first frame only; from the second frame
+// on they follow at a distance, so the overlap the ego starts with is all there is.
+ScenarioBin overlap_at_reset_only_scenario() {
+    ScenarioBin scenario = replay_test::small_scenario();
+    const spc::BinAgent ego = scenario.agents[0];
+    scenario.agents.resize(1);
+    scenario.agents.push_back(follower_of(ego, 1, 1, -1.0f, 5.0f, 3));
+    scenario.agents.push_back(follower_of(ego, 2, 0, -0.5f, 15.0f, 3));
+    return scenario;
+}
+
+// The small scenario with a second traffic light across the ego's lane, 20 m ahead of it: red while the ego, keeping
+// its logged speed, crosses the stop line (step 30), when the scenario's first light, far ahead, is green. Every
+// control has its own states.
+ScenarioBin two_lights_scenario() {
+    ScenarioBin scenario = replay_test::small_scenario();
+    spc::BinTraffic &far_light = scenario.traffic[0];
+    for (size_t frame = 0; frame < far_light.states.size(); ++frame) far_light.states[frame] = frame < 50 ? 1 : 3;
+    spc::BinTraffic near_light = far_light;
+    near_light.id = 1;
+    near_light.stop_line = {30.0f, -2.0f, 0.0f, 30.0f, 2.0f, 0.0f};
+    for (size_t frame = 0; frame < near_light.states.size(); ++frame) {
+        near_light.states[frame] = frame >= 60 && frame < 140 ? 1 : 3;
+    }
+    near_light.controlled_lanes = {0};
+    scenario.traffic.push_back(near_light);
+    return scenario;
+}
+
 // The small scenario with a pedestrian standing in the way of the ego, which drives through it in steps 6 to 14,
 // and a standing vehicle it reaches at step 30. The pedestrian leaves the scene after step 19, and a far vehicle with
 // a lower agent index after step 9, while the ego is inside the pedestrian: the entry of the ego's first collision
@@ -223,7 +254,9 @@ Mixed make_mixed() {
     mixed.rear_end = add_synthetic(rear_end_scenario(false), "rear-end");
     mixed.rear_end_pedestrian = add_synthetic(rear_end_scenario(true), "rear-end-pedestrian");
     mixed.rear_end_at_reset = add_synthetic(rear_end_at_reset_scenario(), "rear-end-at-reset");
+    mixed.overlap_at_reset_only = add_synthetic(overlap_at_reset_only_scenario(), "overlap-at-reset-only");
     mixed.two_collisions = add_synthetic(two_collisions_scenario(), "two-collisions");
+    mixed.two_lights = add_synthetic(two_lights_scenario(), "two-lights");
     mixed.scenario_count = static_cast<int>(items.size());
     mixed.packed = replay_test::pack("mixed", maps, map_names, items);
     mixed.map_dir = mixed.packed.directory + "/maps";
@@ -602,6 +635,10 @@ TEST_CASE(a_tape_episode_is_the_first_episode_of_a_reference_environment) {
                 CHECK(rewards[10] < rewards[20] - 0.15f);
                 CHECK(rewards[40] < rewards[20] - 0.15f);
             }
+            if (scenario == mixed.two_lights && actions == Actions::zero) {
+                // the ego runs the second light, which is red while the first is green
+                CHECK_EQ(comparison.log.values.values[log_key("red_light_violation_rate")], 1.0f);
+            }
             // the partners of the frames 1 .. 66
             const SimReplayTapeHeader *header = sim_replay_store_tape(shared().store->handle, scenario);
             for (uint32_t frame = 1; frame < header->frame_count; ++frame) {
@@ -910,6 +947,16 @@ TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_pen
     CHECK_EQ(let_go.terminal, 0);
     CHECK_EQ(let_go.log.values[collision_key], 0.0f);
     CHECK_EQ(let_go.stats.blameless_collisions, 1u);
+    // the same overlap in the first frame only: the episode still ends with its first step, in which nothing touches
+    // the ego (the reset sets the end, not a second collision)
+    const Outcome only_at_reset = run(mixed.overlap_at_reset_only, &only_at_fault);
+    CHECK_EQ(only_at_reset.mask_after_reset, 1);
+    CHECK_EQ(only_at_reset.steps, 1);
+    CHECK_EQ(only_at_reset.terminal, 0);
+    CHECK_EQ(only_at_reset.log.values[collision_key], 0.0f);
+    CHECK_EQ(only_at_reset.log.values[length_key], 1.0f);
+    CHECK_EQ(only_at_reset.stats.blameless_collisions, 1u);
+    CHECK_EQ(run(mixed.overlap_at_reset_only, nullptr).mask_after_reset, 0);
 }
 
 // With the option every episode is the reference's up to a step in which the ego overlaps only agents it is not at
@@ -936,8 +983,8 @@ TEST_CASE(at_fault_collisions_only_changes_nothing_but_the_collisions_it_excuses
             uint64_t blameless = tape.stats().blameless_collisions;
             sim_vec_env_reset_one(tape.vec, 0);
             if (tape.stats().blameless_collisions != blameless) {
-                // excused at the reset, where the reference's ego starts stopped (the rear-end-at-reset scenario)
-                CHECK_EQ(scenario, mixed.rear_end_at_reset);
+                // excused at the reset, where the reference's ego starts stopped (the two scenarios made for it)
+                CHECK(scenario == mixed.rear_end_at_reset || scenario == mixed.overlap_at_reset_only);
                 ++excused_at_reset;
                 continue;
             }
@@ -971,7 +1018,7 @@ TEST_CASE(at_fault_collisions_only_changes_nothing_but_the_collisions_it_excuses
     // (at fault), and the rear-end scenarios' follower drives into the ego
     CHECK(collisions > 0);
     CHECK(excused > 0);
-    CHECK_EQ(excused_at_reset, 4);
+    CHECK_EQ(excused_at_reset, 8);
     CHECK_EQ(tape.stats().blameless_collisions, static_cast<uint64_t>(excused + excused_at_reset));
     test::note(std::format("{} episodes with a collision the ego was at fault for, {} ended by one it was not",
                            collisions, excused + excused_at_reset));
@@ -1018,6 +1065,7 @@ TEST_CASE(scenarios_are_drawn_by_dataset_weight_and_by_the_seed) {
         CHECK(std::fabs(counts[static_cast<size_t>(scenario)] - expected) < 5.0 * std::sqrt(expected));
     }
     CHECK_EQ(seeds.size(), static_cast<size_t>(draws));  // every episode has a seed of its own
+    CHECK(*seeds.rbegin() >= (uint64_t{1} << 62));       // of 63 bits, all of them drawn
     // the seeds decide the sequence, at creation and at a reseed
     CHECK(sequence(nullptr, {41, 42}, false) == uniform);
     CHECK(sequence(nullptr, {41, 42}, true) == uniform);
@@ -1185,4 +1233,115 @@ TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
     CHECK_EQ(stats.steps, 0u);
     CHECK_EQ(sim_test_tape_partner_count(reference, 0), 0);
     sim_vec_env_destroy(reference);
+}
+
+// Real converted nuPlan scenarios, when the machine has them (SPC_REPLAY_NUPLAN_DATA, replay_store_test_util.hpp; the
+// cluster's experiments/log_replay_data/nuplan). They are packed into a store of their own, and tape
+// sub-environments play every one of them next to the reference on the scenario laid over its city: the whole log
+// with the ego driving on whatever it hits, once keeping its course with the reference running the reference's
+// functions and once driving at random with drawn reward coefficients and a noisy pose; then, in a new tape SimVecEnv
+// with the training defaults, its staggered first episode and one more, driving at random until an infraction ends
+// them.
+//
+// The reference builds a city's geometry once: every scenario of a city is written, in turn, to one path that the map
+// cache holds (the cache's key is the path; on a hit init takes the cached roads and grid and the file's own agents
+// and traffic controls, and a city's roads are the same in each of these files).
+TEST_CASE(real_nuplan_scenarios_play_as_the_reference_s_episodes) {
+    const std::string data = replay_test::real_nuplan_data();
+    if (data.empty()) {
+        test::note("SPC_REPLAY_NUPLAN_DATA is not set: no real nuPlan scenarios on this machine, nothing checked");
+        return;
+    }
+    const std::string root = replay_test::fresh_directory("tape_real");
+    const spc::ReplayPackOptions options = replay_test::real_nuplan_options(data, root + "/store");
+    const std::expected<spc::ReplayPackReport, std::string> report = spc::replay_pack(options);
+    if (!report) test::note(report.error());
+    REQUIRE(report.has_value());
+    const Store store(options.output_dir + "/" + spc::kReplayStoreFile);
+    const SimReplayStoreHeader *header = sim_replay_store_header(store.handle);
+
+    const SimEnvConfig plain = replay_test::undisturbed_config(1, kStep, kEpisodeSteps);
+    SimEnvConfig noisy = plain;
+    noisy.reward_randomization = true;
+    noisy.pose_noise_xy_m = 0.025;
+    noisy.pose_noise_yaw_deg = 0.25;
+    const SimEnvConfig training = training_config(1);
+    SimEnvConfig later = training;
+    later.stagger_first_episode = false;
+    char error[SIM_ERROR_CAPACITY] = {};
+    Source source;
+    source.store = store.handle;
+    source.maps = sim_tape_maps_load(&plain, store.handle, (options.output_dir + "/maps").c_str(), error, sizeof error);
+    if (source.maps == nullptr) test::note(error);
+    REQUIRE(source.maps != nullptr);
+    source.oracle_paths.resize(header->scenario_count);
+
+    Mismatches mismatches;
+    std::mt19937 stream(606);
+    std::vector<std::string> city_paths;  // by city: the file of the city's scenario that is being played
+    int staggered = 0, terminals = 0, full_logs = 0;
+    uint64_t partner_steps = 0;
+    int scenarios = 0;
+    {
+        TapeWorker whole_log(plain, {11}, nullptr, &source);
+        TapeWorker noisy_log(noisy, {12}, nullptr, &source);
+        scenarios = replay_test::for_each_real_nuplan_scenario(
+            options, [&](int scenario, int city, const ScenarioBin &city_map, const ScenarioBin &frames) {
+                REQUIRE(static_cast<uint32_t>(scenario) < header->scenario_count);
+                if (static_cast<size_t>(city) >= city_paths.size()) city_paths.resize(static_cast<size_t>(city) + 1);
+                std::string &path = city_paths[static_cast<size_t>(city)];
+                const bool first_of_city = path.empty();
+                if (first_of_city) path = std::format("{}/oracle_city_{}.bin", root, city);
+                replay_test::write_bin(path, spc::replay_compose_oracle(city_map, frames));
+                if (first_of_city) {
+                    const char *paths[1] = {path.c_str()};
+                    const int cached = sim_map_cache_preload(&plain, paths, 1, error, sizeof error);
+                    if (cached < 0) test::note(error);
+                    REQUIRE(cached >= 0);
+                }
+                source.oracle_paths[static_cast<size_t>(scenario)] = path;
+                const uint64_t seed = 7000 + 13 * static_cast<uint64_t>(scenario);
+
+                // the whole log, twice
+                whole_log.force(0, scenario, seed);
+                sim_vec_env_reset_one(whole_log.vec, 0);
+                Comparison comparison;
+                begin_comparison(comparison, whole_log, 0, plain, true, mismatches);
+                while (!comparison.ended) advance(comparison, whole_log, 0.0f, 0.0f, mismatches);
+                full_logs += comparison.steps == kEpisodeSteps;
+                noisy_log.force(0, scenario, seed + 4);
+                sim_vec_env_reset_one(noisy_log.vec, 0);
+                play_episode(comparison, noisy_log, noisy, Actions::random, stream, mismatches);
+                full_logs += comparison.steps == kEpisodeSteps;
+
+                // a new SimVecEnv with the training defaults: its staggered first episode, then one more
+                TapeWorker tape(training, {seed + 1}, nullptr, &source);
+                tape.force(0, scenario, seed + 2);
+                sim_vec_env_reset_one(tape.vec, 0);
+                staggered += tape.episode(0).episode_end_timestep < kEpisodeSteps;
+                play_episode(comparison, tape, training, Actions::random, stream, mismatches);
+                terminals += comparison.terminal;
+                tape.force(0, scenario, seed + 3);
+                tape.buffers.actions[0] = tape.buffers.actions[1] = 0.0f;
+                sim_vec_env_step_one(tape.vec, 0);  // the step after the end: the reset
+                play_episode(comparison, tape, later, Actions::random, stream, mismatches);
+                terminals += comparison.terminal;
+            });
+        partner_steps = whole_log.stats().partner_steps + noisy_log.stats().partner_steps;
+    }
+    CHECK_EQ(mismatches.count, 0);
+    CHECK_EQ(scenarios, static_cast<int>(header->scenario_count));
+    CHECK_EQ(full_logs, 2 * scenarios);
+    for (const std::string &path : city_paths) {
+        if (path.empty()) continue;
+        const char *paths[1] = {path.c_str()};
+        CHECK_EQ(sim_map_cache_release(&plain, paths, 1, error, sizeof error), 0);
+    }
+    CHECK_EQ(sim_tape_maps_release(source.maps, error, sizeof error), 0);
+    test::note(std::format("{} real scenarios on {} maps, at most {} replayed agents in a frame: 4 episodes each "
+                           "against the reference, 2 of them over the whole log ({} replayed agent steps); {} first "
+                           "episodes staggered, {} of the {} episodes with the training defaults ended with a "
+                           "terminal",
+                           scenarios, header->map_count, header->max_partner_count, partner_steps, staggered,
+                           terminals, 2 * scenarios));
 }

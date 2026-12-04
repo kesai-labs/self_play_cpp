@@ -36,12 +36,16 @@ inline constexpr int kScenarioIdBytes = 128;    // Drive.scenario_id
 inline constexpr int kDatasetNameBytes = 32;    // Drive.dataset_name
 inline constexpr int kTrajectoryStepBytes = 40; // map_data.h TRAJECTORY_STEP_BYTES: 9 floats and the valid flag
 
+// BinAgent.type (sim/drive/constants.h UNKNOWN and VEHICLE; 2 is a pedestrian, 3 a cyclist).
+inline constexpr int kAgentTypeUnknown = 0;
+inline constexpr int kAgentTypeVehicle = 1;
+
 // datatypes.h is_road_lane: these road types carry the lane record and the lane tails.
 inline bool scenario_bin_is_lane_type(int type) { return type >= 0 && type <= 9; }
 
 struct BinAgent {
     int id = 0;
-    int type = 0;  // constants.h: 0 unknown, 1 vehicle, 2 pedestrian, 3 cyclist
+    int type = kAgentTypeUnknown;
     // one value per log frame, all of the same length
     std::vector<float> x, y, z, heading, vx, vy, length, width, height;
     std::vector<int> valid;

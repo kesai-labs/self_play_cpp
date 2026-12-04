@@ -18,7 +18,8 @@ only through `sim_api.h`; it never duplicates a simulator constant.
 | `fast_observations.h` | Exact AVX-512 versions of the observation code (`compute_observations`, the road observation with its scan, dropout draw and register-transposed rows, the reward-coefficient normalisation, the partner selection seeded by 16/32-lane bitonic sort and the partner and traffic-control rows), float16 rows straight from a per-agent row buffer with tail-only zeroing, with the reference's functions as the fallback. |
 | `fast_step.h` | Exact versions of `c_step` (fusing `seconds_stopped` into the collision snapshot), `collision_check`, `check_red_light_violation`, `update_stop_sign_state` (on a per-step snapshot of active red lights and precomputed stop-sign frames), `update_agent_z` (its points 16 at a time, the nearest ones' order from vector compares) and `find_lane_and_offroad` (road-edge tests and lane segment distances 16 at a time) on compact data, with the reference's functions as the fallback. |
 | `replay_store_format.h` | The layout of the scenario store of log-replay training (`src/replay/README.md`): one "tape" per logged scenario, with the state of the replayed agents per frame. Shared with the packer in `src/replay`. |
-| `replay_store.h` | The store's reader (`sim_api.h` `sim_replay_store_*`): maps the file, checks header and tables at open and a tape on request. `sim.c` also holds the arithmetic the packer takes from the simulator (`sim_replay_remove_bad_trajectory`, `sim_replay_track_state`, `sim_replay_trig_fingerprint`). The tape environment that reads the store is not written yet. |
+| `replay_store.h` | The store's reader (`sim_api.h` `sim_replay_store_*`): maps the file, checks header and tables at open and a tape on request. `sim.c` also holds the arithmetic the packer takes from the simulator (`sim_replay_remove_bad_trajectory`, `sim_replay_track_state`, `sim_replay_trig_fingerprint`). |
+| `replay_tape.h` | Tape environments (`sim_api.h` `sim_tape_maps_*`, `sim_vec_env_create_tape`, `sim_vec_env_tape_*`): sub-environments with one policy-controlled ego in which every other agent replays a tape of the store. See "Tape environments". |
 | `CMakeLists.txt` | `spc_sim_c` (the archive, gcc 16) and `spc_sim` (what consumers link; see "Linking"). |
 
 ## Mapping to the reference
@@ -280,6 +281,73 @@ comment gives the argument and the assumptions about `drive/` that must be re-ch
   binaries in alternating runs on the quiet dev PC, and on the cluster `tools/cluster_sim_ab.sbatch` (both
   binaries in turns inside one allocation; separate jobs on a shared node differ by more than a few percent).
 
+## Tape environments
+
+Not in the reference (log-replay training, README.md section 12). A tape environment is a sub-environment with one
+policy-controlled vehicle, the ego, in which every other agent replays a logged scenario: the reference's replay mode
+(`simulation_mode: replay`, `control_mode: control_sdc_only`) without its loader. The scenario is a tape of the
+scenario store (`src/replay/README.md`), the store's maps stay loaded for the whole run, and a reset points the
+sub-environment at another tape. **An episode is, bit for bit, the first episode of a reference environment created
+on that scenario with the same seed**: observation rows, rewards, terminals, truncations, masks, the state of the ego
+and of every replayed agent, and the episode's log. The file comment of `replay_tape.h` says how and why, and lists
+what it assumes about `drive/` (re-check it when `drive/` changes; the tests fail when an assumption breaks).
+
+**Use** (`sim_api.h`, section "Tape environments"):
+
+| Call | What it does |
+|---|---|
+| `sim_tape_maps_load(config, store, map_dir)` | Once per process and store. Loads every map of the store's table into the map cache, after comparing the file's size and hash with the table, and makes the fast paths' side table and the speed limits of each map. Refuses a store packed where `cosf` and `sinf` give other bits, and a config whose step is not the tapes' time between two frames (1 %). |
+| `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other) and `at_fault_collisions_only`. |
+| `sim_vec_env_reset`, `_reset_one`, `_step`, `_step_one`, `_log`, `_episode_logs`, `_share_observations`, `_publish_float16`, `_use_reference_observations`, `_destroy` | As for every `SimVecEnv`. `sim_vec_env_reseed` seeds the generators that draw the scenarios. |
+| `sim_vec_env_tape_next(vec, env_idx, scenario, seed)` | The next reset of that sub-environment takes this scenario and seed instead of drawing (tests, checks of a store). |
+| `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, replayed agent steps, episodes that `at_fault_collisions_only` ended). |
+| `sim_tape_maps_release(maps)` | After the last tape `SimVecEnv` of the maps is destroyed; refuses before. |
+
+The co-simulation setters and the viewer's `sim_vec_env_replay_*` are not for a tape `SimVecEnv`.
+
+**The config** must be a single-ego replay config, or creation is refused with the reason: `simulation_mode: replay`,
+`control_mode: control_sdc_only`, `sdc_controller: policy`, `goal_source: route`, `init_step: 0`,
+`use_neighbor_cache: true`, `scenario_length` one less than the tapes' frame count, and 0 for
+`speed_limit_random_prob` (a map's speed limits are one array for all its sub-environments), `partner_blindness_prob`,
+`phantom_braking_prob` and `scripted_pedestrian_ratio` (there is one policy agent). The road observation ranges and
+strides must be the ones the maps were loaded with. Everything else is free: reward mode and randomization, pose
+noise, the behaviours at infractions, `stagger_first_episode`, the observation dropout.
+
+**A reset** takes another scenario: the sub-environment's own generator (seeded with its `env_seeds` entry) draws a
+dataset by weight, one of its scenarios, and a 63-bit seed, and the episode is the one a new environment on that
+scenario with that seed would start with. Only a sub-environment's very first episode is staggered (as a new
+worker's first episodes are in self-play); the draws a new environment's `init` makes before that are reproduced
+(`sim_tape_init_draws`).
+
+**Memory and layout.** One worker holds one `Agent` array: an entry per sub-environment for its ego, then entries for
+the partners of the sub-environment that is being reset or stepped (the store's largest frame, plus one). Before
+each step the next frame's partners are copied from the tape into those entries, so the replayed agents of all the
+worker's sub-environments pass through the same few kilobytes. A worker's sub-environments also share one fast-path
+context (`SimVecEnv.fast[0]`) and its step snapshots. Per sub-environment: a `Drive` (1,256 bytes), an `Agent` (824)
+and 312 bytes of tape state, 2.4 MB for the 1,024 of a worker. What a step reads from the store is the frame's block,
+62 bytes per replayed agent.
+
+**`at_fault_collisions_only`** (`SimTapeOptions`; off by default, and off is the reference). Replayed agents do not
+react, so they drive into an ego that stands where the logged vehicle did not. With the option, `collision_check`
+(`fast_step.h`) judges every agent the ego overlaps with the reference's `is_at_fault_collision`, the function behind
+its at-fault metric:
+
+- An overlap the ego is at fault for is the reference's collision, with that agent as its partner, also when an
+  agent it is not at fault for is hit in the same step and comes first in the agents' order.
+- A step in which the ego overlaps only agents it is not at fault for has no collision: no penalty, no metric, no
+  stop. The episode ends with that step as a truncation (through the episode's time limit, so the value of the last
+  state is bootstrapped), and the worker counts it (`SimTapeStats.blameless_collisions`). An overlap at a reset ends
+  the episode with its first step.
+- At a reset the reference gives every typed replayed agent its logged pose without its motion
+  (`set_start_position`), so an overlap the ego starts with is judged against a standing agent. Agents of type
+  unknown keep their motion.
+
+With random driving both kinds occur in the recorded NuRec scenes of the test fixture (`test_replay_tape`: 11
+episodes with a collision at fault, 13 ended by one that was not), so the option changes what is trained.
+
+**Not done:** the fast paths run as they are; nothing of a step is specialised for one agent among replayed ones
+(stage 3 of the plan: the collision snapshot straight from a block's arrays, traffic-light states by frame).
+
 ## Linking
 
 Consumers link `spc_sim`, an interface target that names the `spc_sim_c` archive by path. Linking the C target
@@ -304,6 +372,11 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
   the vector partner selection on tie-heavy lists, the inline `fminf` / `fmaxf`, the height update's order of the
   nearest points (ties, more than 32 points, NaN) and the road dropout's draws of both kinds (also the rare draw
   that takes a second output of the generator).
+- `tests/replay/` (`src/replay/README.md` has the table): the reference's replay mode with one policy-controlled
+  ego (`test_replay_mode`), the scenario store and its packer, and `test_replay_tape`: tape environments against
+  the reference's replay of the same scenarios, bit for bit and episode after episode, the at-fault option, the draw
+  of scenarios and what is refused. 64 mutations of `replay_tape.h` and of the at-fault code were tried against it
+  (2026-12-04; one line of the code changed, the test must fail): see `src/replay/README.md`.
 - Under the asan preset the reference C tests run with `tests/sim/ubsan_reference_suppressions.txt`: one known
   out-of-bounds read in the reference's `roll_goals` (`list_goal_lane[current_goal_idx - 1]` with index -1, rolling
   goals with route source) is suppressed; every other UBSan finding stays fatal.
@@ -314,7 +387,8 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
   the failure re-runs' `eval_map_indices` / `eval_scenario_seeds` and the replay capture of their pages); the `*_eval`
   functions refuse the rest. Co-simulation setters and the other `vec_get*` functions are not ported. Parity:
   `tests/env/test_eval_trace_parity.cpp` (`src/env/README.md`), the capture: `tests/eval/test_eval_replay.cpp`.
-- Replay simulation mode is ported (partition probing, sub-env creation) but not covered by a parity trace; the
+- Replay simulation mode is ported (partition probing, sub-env creation) but not covered by a parity trace against
+  the Python reference (`tests/replay/test_replay_mode.cpp` tests its behaviour with one policy-controlled ego); the
   reference loops forever when no map has controllable agents, `sim_partition_plan` gives up after 100000 empty
   draws instead; and where the reference lets the last sub-env write past its rows (its row count capped at
   num_agents), `sim_vec_env_create` fails with a message.
