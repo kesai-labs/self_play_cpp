@@ -922,7 +922,10 @@ build/release/tests/env/env_throughput peak 32 15                               
   and 6.8: what fits, 3.55 M SPS, 300 B samples in about 23.5 h). On the dev PC
   `experiments/scratch/local_5090/start_local_run.sh <run name> <train.total_timesteps>` starts or resumes such a
   run as a systemd user service with a memory cap and the run's own copy of the programs; `systemctl --user stop`
-  ends it after the current epoch with a checkpoint.
+  ends it after the current epoch with a checkpoint. `progress.py [run name]` beside it prints where the run
+  stands, two forecasts of its end and its metrics against `k_0117_3000`'s at the same samples. The script passes
+  no wandb settings: `spc_wandb follow <run folder> --project self_play_cpp` beside the running trainer, or
+  `spc_wandb upload` afterwards, sends the run (`src/wandb/README.md`).
 - All executables and their arguments: `src/app/README.md`. Every option is documented where it is declared:
   `src/config/trainer_config.hpp`, and the env section in `sim/sim_env_config.h`.
 
@@ -2702,19 +2705,29 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **A local training of `k_0117_3000`'s configuration on the dev PC: prepared, not started** (user, 2026-12-04: "I
-  would like to train a model based on k_0117_3000 on this local computer with its 5090 and Ryzen 9 to see how
-  long it takes and whether it will work. This should not start now but in a couple of hours."). Measured
-  (sections 6.1 and 6.8): half of a rank's rollout and minibatch fit the card, and 300 B samples take about
-  23.5 h. Ready: `experiments/scratch/local_5090/start_local_run.sh` (section 2.3; start, stop with a checkpoint
-  and resume were tried with a throwaway run) and, beside it in `programs_8376477/`, the programs of commit
-  8376477, saved before other sessions built uncommitted code in `build/release`. Proposed name: `k_0122_3000`
-  (the number is held for it; the other sessions know).
-  **Waiting for the user:** the sample budget (300 B as `k_0117_3000`, or less: the cosine schedule runs over
-  it); whether the other sessions may build and test on the PC meanwhile (the log-replay and the AlpaSim session
-  asked; the rollouts use all 32 threads, the run 24.8 of the card's 31.4 GiB); who starts it and when; wandb (the
-  dev PC has no key: TensorBoard and `metrics.jsonl`, `spc_wandb upload` later from where the key is).
-  **Not known before the run:** how training goes with a sixteenth of the rows per optimizer step. The full runs
+- **A local training of `k_0117_3000`'s configuration on the dev PC: `k_0122_3000`, running since 2026-12-04
+  21:13** (user, 2026-12-04: "I would like to train a model based on k_0117_3000 on this local computer with its
+  5090 and Ryzen 9 to see how long it takes and whether it will work."; "I want the 300B run."; the user started
+  it with `experiments/scratch/local_5090/start_local_run.sh k_0122_3000 300000000000`, section 2.3). 300 B
+  samples with half of a rank's rollout and minibatch (sections 6.1 and 6.8), expected to end on 2026-12-05
+  between 20:30 and 20:45 (23.5 h; 18:15 to 23:45 if the advantage filter keeps 0.8 to 1.25 times
+  `k_0117_3000`'s share). It is the systemd user unit `spc_train_k_0122_3000` and runs the programs of commit
+  8376477 from its run folder (saved before other sessions built uncommitted code in `build/release`). Its log
+  is `experiments/logs/k_0122_3000.log`, and `experiments/scratch/local_5090/progress.py` prints where it
+  stands. A logout or reboot of the PC ends it; the start command resumes it from its last checkpoint. Its first
+  12 epochs are bit for bit those of the probe with this seed (section 6.1).
+  **While it runs** the card has 6.6 GiB free and the rollouts use all 32 threads: no GPU tests and no second
+  `spc_train` or `spc_bench` on the dev PC, builds and CPU tests capped (about `-j 8`). That is this session's
+  request to the other sessions; the user has not ruled on it.
+  **Not on wandb:** it was started without `wandb=true` (the dev PC has no key file, and the start script passes
+  no wandb settings). `spc_wandb follow experiments/k_0122_3000 --project self_play_cpp --group <group> --tag
+  <tag>` beside the running trainer, or `spc_wandb upload` with the same options afterwards, sends every epoch
+  (`src/wandb/README.md`); either needs a key on this PC and the user's word.
+  **When it has ended:** its duration, SPS, kept fraction and final return go into section 1 (`progress.py`
+  prints them; the final return is the mean of its last 1,600 epochs, the samples of `k_0117_3000`'s last 100).
+  Whether and where the model is evaluated is the user's decision (the cluster's suite needs the run folder
+  there).
+  **Not known before its end:** how training goes with a sixteenth of the rows per optimizer step. The full runs
   of section 1 had 3.1 to 8.4 M rows per step, this one has 196,608, with 16 times the steps for the same
   samples at the same learning rate. In its first 12 epochs the KL (0.010 to 0.015), the clip fraction (0.19) and
   the fall of the kept fraction (0.91 to 0.66) were those of `k_0117_3000`'s first 12 epochs (0.009 to 0.017,

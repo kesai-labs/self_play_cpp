@@ -20,6 +20,7 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <memory>
 #include <random>
 #include <set>
@@ -51,7 +52,7 @@ struct Mixed {
     int rear_end = 0;             // a vehicle that drives into the ego's rear at kCollisionStep
     int rear_end_pedestrian = 0;  // the same, and a standing pedestrian the ego reaches at that step
     int rear_end_at_reset = 0;    // two followers inside the ego's rear from the start, the second of type unknown
-    int overlap_at_reset_only = 0;  // the same two, inside the ego's rear in the first frame only
+    int overlap_at_reset_only = 0;  // a standing ego with the same two inside its rear in the first frame only
     int two_collisions = 0;       // a pedestrian in the ego's way that leaves, then a standing vehicle
     int two_lights = 0;           // a second traffic light with its own states, red when the ego crosses its line
 };
@@ -147,14 +148,23 @@ ScenarioBin rear_end_at_reset_scenario() {
     return scenario;
 }
 
-// The small scenario with the same two agents inside the ego's rear in the first frame only; from the second frame
-// on they follow at a distance, so the overlap the ego starts with is all there is.
+// The small scenario with the same two agents inside the ego's rear, in the tape's first frame only, and an ego that
+// stands in that frame. The first agent follows at a distance afterwards, the second is not in the log any more, so
+// the overlap the ego starts with is all there is. What it takes:
+//   - an agent that only moves away still hits in the first step, because the reference's collision test sweeps both
+//     boxes from their previous pose (check_moving_obb_collision);
+//   - an agent that leaves the log stands at the reset (init's replay of the logs invalidated it, which clears its
+//     motion), and a moving ego is at fault for an agent that stands: so the ego stands, which is never at fault.
 ScenarioBin overlap_at_reset_only_scenario() {
     ScenarioBin scenario = replay_test::small_scenario();
-    const spc::BinAgent ego = scenario.agents[0];
+    spc::BinAgent &logged_ego = scenario.agents[0];
+    std::fill(logged_ego.vx.begin(), logged_ego.vx.begin() + 3, 0.0f);
+    const spc::BinAgent ego = logged_ego;
     scenario.agents.resize(1);
     scenario.agents.push_back(follower_of(ego, 1, 1, -1.0f, 5.0f, 3));
-    scenario.agents.push_back(follower_of(ego, 2, 0, -0.5f, 15.0f, 3));
+    spc::BinAgent leaving = follower_of(ego, 2, 0, -0.5f, -0.5f, 0);
+    std::fill(leaving.valid.begin() + 3, leaving.valid.end(), 0);
+    scenario.agents.push_back(leaving);
     return scenario;
 }
 
