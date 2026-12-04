@@ -161,7 +161,8 @@ kernels 45.56 M (28.0 %), with commit 2de5c1b 45.80 M (29.1 %).
 
 ### 1.2 Evaluations
 
-Self-play: 80,000 scenarios of 50 agents on the 8 CARLA towns. nuPlan: Val14, 1,118 scenarios, closed-loop score.
+Self-play: 80,000 scenarios of 50 agents on the 8 CARLA towns in every row below; 20,000 since 2026-12-04 (section
+8.3). nuPlan: Val14, 1,118 scenarios, closed-loop score.
 longest6: 36 routes with 3 traffic seeds, driving score (DS). Reference columns: the user's evaluations of run 0085's
 seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 
@@ -1268,6 +1269,22 @@ sort, three permutations). By part, on one RTX PRO 6000 at 393,216 rows (the tab
     46.3 % of the PRO 6000's update of 393,216 rows (51.2 ms; the operations per row as counted at 65,536 rows)
     where its MFU is 32.7 %, 40.0 against 27.0 % at 65,536 rows, and 74.8 against 50.6 % on the RTX 5090, whose
     FP8 peak is the half-rate instruction's.
+  - The count is lower than the counters because the kernels multiply what the model's result does not need, not
+    because it misses a product: where a kernel does exactly the model's products the two agree, the trunk's (55 % of
+    the count) to the last digit and the heads' to 1 %. Of the 16.3 M between them, 10.8 M are the encoders'
+    second-layer input gradient multiplied for every slot (behind the max only the winning slot's values are not zero:
+    1 of lane's 35), 2.1 M the same in partner's and traffic control's weight gradient, 1.6 M Muon, 1.1 M the first
+    layer again and its padded columns, 0.8 M empty slots and padded columns in the forward pass. That the skipped
+    products are zeros is tested: lane's and boundary's weight gradient come from a kernel that reads the winning
+    slots only (the counters read no tensor operation for it), and `test_policy_parity` holds every gradient against
+    PyTorch's.
+  - The reference's count reads about 60 % for the same update: it is as far above what the tensor cores execute
+    as the count is below, because it credits 8.5 M FLOPs per transition for lane's and boundary's weight
+    gradients, which no tensor core executes. So the three numbers are a count of what is needed (32.7 %), a
+    measurement of what is executed (46.3 %) and a count of what PyTorch would execute (60 %). With today's
+    kernels the MFU cannot pass 71 % (every executed product at the peak rate and nothing else): the products with
+    zeros are how a tensor core gets these gradients, and up to 24 slots the kernel that multiplies them is the
+    faster one (commit b5a2a35, section 12).
   - It is not a better estimate of the MFU but another quantity. The MFU's count is exact, from the architecture
     and the valid slots the rollout counted, and an implementation raises the counters by multiplying more, zeros
     included: that is why the paper defines the MFU without them, and what was wrong with the reference's count
@@ -1981,8 +1998,8 @@ give such an `srun` `< /dev/null`, because it hands the rest of the script to th
 
 | Evaluation | Job (`eval/scripts/kesai/`) | What runs the policy | Duration on an 8-GPU node |
 |---|---|---|---|
-| Self-play | `2_eval_selfplay.sh` | `spc_eval`, one MPI rank per GPU | 40 to 49 min (the reference's Python job: 1 h 40 min to 2 h 13 min) |
-| nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | 16 to 18 min; about 1.1 GB per worker with its server |
+| Self-play | `2_eval_selfplay.sh` | `spc_eval`, one MPI rank per GPU | about 12 min with 20,000 scenarios (estimated from job 12712: its loop took 36 min for 10,000 scenarios per GPU, the start, replay pages and wandb report 3.5 min); 40 to 49 min with the 80,000 before 2026-12-04 (the reference's Python job: 1 h 40 min to 2 h 13 min) |
+| nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | 13 and 11 min (jobs 12709 and 12710, 2026-12-03; 16 to 18 min before); about 1.1 GB per worker with its server |
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 25 min |
 | AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
 
@@ -1991,6 +2008,16 @@ you run eval suites include alpasim"); longest6 v1 only when asked for (since 20
 run's wandb page as `final_eval/...`. `eval/README.md` has the jobs' settings, the environments they use outside the
 project folder (conda environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes
 inside.
+
+**Where nuPlan's time goes** (jobs 12709 and 12710 of `k_0117_3000`, reactive and non-reactive; per scenario from
+nuPlan's `details/runner_report.parquet`): 2.5 min before the simulations (Ray's start 45 s, the scenario filter over
+the val databases 87 s), 9 and 7.5 min of simulations on 384 workers, 1.5 min after (metric files, pages, tidy step,
+wandb report). Of the workers' time the planner calls after a scenario's first take 0.6 % (5 ms per call: the thin
+planner, the socket and `spc_nuplan_server` with the network on the CPU), so running the network on a GPU cannot
+shorten the job. A scenario's first call takes 27 and 44 % (a mean of 39 and 51 s, p90 96 and 113 s): the server's
+start and the map work in Python (CaRL's route correction, the route's lanes and goals, the light connectors, and for
+the replay page the logged ego, read from the scenario's database once per iteration); how these share it is not
+measured. nuPlan's own simulation, metrics and logs take the rest, 73 and 55 %.
 
 ### 8.2 How the ports were validated
 
@@ -2040,7 +2067,13 @@ inside.
   mean action, nominal reward coefficients at the upper end of their training range, all 70 lane, 50 boundary and 40
   partner slots filled, 9,000 steps. The comfort score falls from 0.99 at 0.3 s to 0.54 to 0.61 at the benchmark's
   step.
-- Evaluations compare scenario by scenario only with the same shard layout. This repository runs 8 shards of 10,000.
+- **20,000 self-play scenarios** (since 2026-12-04, section 11; 80,000 before) give a quarter of the infractions, so
+  km per infraction's relative counting error doubles: job 12712's 96 infractions in 80,000 (about +-10 %) would be
+  about 24 (+-20 %). The rates compare with the 80,000-scenario rows of section 1.2; single scenarios do not (next
+  point).
+- Evaluations compare scenario by scenario only with the same shard layout. This repository runs 8 shards of 2,500
+  (10,000 before 2026-12-04; a shard's seeds follow its first scenario, so the two layouts play different
+  scenarios).
 - `eval/` must stay without an `__init__.py`: AlpaSim's aggregation runs as `python -m eval.aggregation.main` with our
   `eval/` first on `sys.path`, and AlpaSim's own `eval` is a regular package.
 - A preempted or requeued training leaves a `final_model.safetensors` of the interrupted epoch: evaluate only after
@@ -2377,6 +2410,8 @@ On the dev PC the studies' records remain:
   Make the config of this run the default (using 300 B samples)". The run's other settings were the defaults
   already, so the change is `train.total_timesteps` from 1 T to 300 B (section 4.3). The default `train.seed` stays
   42: a run names its own (section 2.4).
+- **Self-play evaluates 20,000 scenarios** (2026-12-04): "80,000 scenarios reduce this to 20.000 scenarios. So a 4x
+  reduction in eval time." (`src/eval/benchmark.yaml`; what it costs in resolution: section 8.3).
 - **No watchdog for a run that stops logging** (2026-12-02, to the proposal of a watch in
   `tools/cluster_train.sbatch` that ends a job when no epoch arrives, made after job 12344 had hung for 17 hours,
   section 6.12): "no watchdog needed we want code that has no bugs". Nothing of the kind is built or proposed again.

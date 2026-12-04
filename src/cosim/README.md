@@ -183,6 +183,19 @@ starts AlpaSim's own wizard, which starts AlpaSim's services in containers and s
 - `alpasim_pages.hpp` (`spc_cosim_pages --alpasim`): the replay pages (the reference's `render_alpasim_obs_html.py`),
   after `eval/scripts/eval/alpasim_page_data.py` read AlpaSim's per-step parquet metrics with AlpaSim's own pandas.
 
+**Which teacher.** The port is the teacher of alpasim-training's `main` at commit `3b8a0b0` (2026-11-17), the one the
+reference's AlpaSim evaluation drove with (job 10994 of `spc_alpasim` reproduced job 6823's score and every scene's
+discrete metrics, `eval/README.md`). That `main` has moved on (`2469b83`, merged 2026-11-27; compared on 2026-12-04)
+and nothing here follows it, since no job reads that checkout. Its teacher now takes three goals from AlpaSim's route
+each step (the route's first point 42.1 m ahead, its last 80 m ahead, a third 200 m beyond; its wizard passes
+`runtime.simulation_config.route_start_offset_m=40`), where `gt_time:5` here puts them along the logged drive (that
+option is gone there), and at the handover it continues the ego's acceleration and turn, fitted over its last 0.5 s
+of poses, where this driver starts from zero. The same in effect: its simulator is PufferDrive `cda8d310`, the parent
+of the reference commit `c36636c5` with the same C code; its `use_neighbor_cache=false` gives the same observations
+(`tests/sim/c_tests/test_drive_map_cache.c`); goal radius, VRU pad, partner split, force-GT phase and step are the
+values here. Its held-out split is `eval_441.txt`: the 405 scenes of `eval/cosim/alpasim_eval_405.txt` and 36 more.
+The scores here compare with each other and with job 6823, not with an evaluation by today's alpasim-training.
+
 What holds (`tests/cosim/test_alpasim_*.cpp`; goldens `tests/golden/alpasim/` from `tools/export_alpasim_goldens.py`
 (removed 2026-11-25; git history; `test_alpasim_driver` and `test_alpasim_eval` rewrite the expected outputs in the
 golden update mode, `python_numeric.txt` is CPython's and numpy's and stays),

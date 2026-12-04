@@ -44,7 +44,7 @@ env:
 benchmarks:
   - name: selfplay
     seed: 42
-    num_scenarios: 80000
+    num_scenarios: 20000  # the reference's 80,000 until 2026-12-04 (user: "reduce this to 20.000 scenarios")
     env:
       simulation_mode: gigaflow
       num_maps: 8

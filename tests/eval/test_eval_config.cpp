@@ -67,7 +67,7 @@ TEST_CASE(the_reference_benchmark_file_reads_completely) {
                                              "nuplan_multi", "nuplan_single"}));
     const BenchmarkDefinition &selfplay = file.benchmarks[0];
     CHECK_EQ(selfplay.seed, 42);
-    CHECK_EQ(selfplay.num_scenarios, 80000);
+    CHECK_EQ(selfplay.num_scenarios, 20000);  // the reference's 80,000 until 2026-12-04
     CHECK_EQ(file.benchmarks[1].num_scenarios, 250);
     CHECK(file.env.size() > 30);
     bool found = false;

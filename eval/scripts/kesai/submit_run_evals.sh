@@ -1,10 +1,11 @@
 #!/bin/bash
 # Submits the evaluations of one training run, all at once: they run side by side on as many nodes as are free.
 #   RUN_DIR=<absolute run directory> [AFTER_JOB=<training job id>] bash scripts/kesai/submit_run_evals.sh [sbatch options]
-# nuPlan reactive, nuPlan non-reactive, longest6 v2, self-play and AlpaSim (about 20, 20, 30 to 80, 130 and 35 minutes
-# on a whole 8-GPU node; AlpaSim since 2026-11-29, user: "when you run eval suites include alpasim"). Not by default:
-# longest6 v1 (user, 2026-11-26: "disable evals for longest6 v1 by default"; add 5_eval_longest6_v1.sh to EVALUATIONS
-# for it). EVALUATIONS replaces the list of site scripts.
+# nuPlan reactive, nuPlan non-reactive, longest6 v2, self-play and AlpaSim (about 13, 11, 25, 12 and 38 minutes on a
+# whole 8-GPU node, the evaluations of k_0117_3000; self-play estimated for its 20,000 scenarios since 2026-12-04;
+# AlpaSim since 2026-11-29, user: "when you run eval suites include alpasim"). Not by default: longest6 v1 (user,
+# 2026-11-26: "disable evals for longest6 v1 by default"; add 5_eval_longest6_v1.sh to EVALUATIONS for it).
+# EVALUATIONS replaces the list of site scripts.
 # In parallel (user, 2026-11-23: "You can let them run in parallel on the dev partition"): every job asks for a
 # whole 8-GPU node of the site scripts' partition (dev) and names none, so Slurm takes whichever is free. The
 # partition gives this account 32 GPUs, so four jobs run at once and the fifth starts when one has ended.
