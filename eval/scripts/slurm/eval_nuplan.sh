@@ -32,7 +32,7 @@
 #   WORKER (forked_pool)  nuPlan's worker: forked_pool (this repository's, cosim/nuplan_worker.py: workers forked
 #                       from the simulation's process), ray_distributed (nuPlan's own default; the same scores) or
 #                       sequential (one process; its scores differ slightly from the others', README.md section 8.3)
-#   STAGE_DIR           a folder on storage of this node (the kesai script: the job's memory disk). What the
+#   STAGE_DIR           a folder on storage of this node (the kesai script: /dev/shm, the job's memory). What the
 #                       simulations read is copied into a new folder there and read from it: the split's scenario
 #                       databases (when cosim/nuplan_<SPLIT>_logs.txt names its logs: 87 GB for val14_split), the
 #                       maps, the city bins, the model with its settings, and the planner's server with the libraries

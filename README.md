@@ -2088,7 +2088,7 @@ give such an `srun` `< /dev/null`, because it hands the rest of the script to th
 | Evaluation | Job (`eval/scripts/kesai/`) | What runs the policy | Duration on an 8-GPU node |
 |---|---|---|---|
 | Self-play | `2_eval_selfplay.sh` | `spc_eval`, one MPI rank per GPU | about 12 min with 20,000 scenarios (estimated from job 12712: its loop took 36 min for 10,000 scenarios per GPU, the start, replay pages and wandb report 3.5 min); 40 to 49 min with the 80,000 before 2026-12-04 (the reference's Python job: 1 h 40 min to 2 h 13 min) |
-| nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | reactive 1 min 54 s, non-reactive 1 min 26 s (jobs 12991 and 12993; 13 and 11 min until 2026-12-04, jobs 12709 and 12710); 320 GB of the node's memory at its peak, 89 GB of it the copies on the memory disk |
+| nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | about 2 min each (reactive 2 min 3 s, non-reactive 1 min 31 s through the site scripts beside another user's job, jobs 13007 and 13008; 1 min 54 s and 1 min 26 s on a whole node, jobs 12991 and 12993; 13 and 11 min until 2026-12-04, jobs 12709 and 12710); 320 GB of the node's memory at the peak, 89 GB of it the copies |
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 25 min |
 | AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
 
@@ -2115,10 +2115,13 @@ harmless on one process and a local disk (the dev PC runs a scenario in 9 s):
   CPU for Las Vegas, the whole of the planner's first call.
 
 So the job copies what the simulations read to the node first (`STAGE_DIR`: the split's databases, the maps, the city
-bins, the model, the server and its libraries; 89 GB for Val14, copied at 14 to 18 GB/s from CephFS even when the
-node has not read them, job 12990), simulates in workers forked from one process that has imported everything and
-loaded the maps (`eval/cosim/nuplan_worker.py`), and the shadow env has no neighbour cache. `eval/README.md`,
-"What was changed", has the details.
+bins, the model, the server and its libraries; 89 GB for Val14), simulates in workers forked from one process that
+has imported everything and loaded the maps (`eval/cosim/nuplan_worker.py`), and the shadow env has no neighbour
+cache. `eval/README.md`, "What was changed", has the details. On kesai the copies go into the job's memory
+(`/dev/shm`; user, 2026-12-04, section 11): that takes 3 to 5 s, and the 89 GB beside the 207 GB of 384 workers are
+a third of a node's memory. `STAGE_DIR=/tmp`, the node's 1 TB local SSD, takes 20 s to fill and no memory, and the
+simulations take the same time (jobs 13009 and 13007): for a job with less memory. CephFS itself delivers 14 to
+18 GB/s to a node that has not read the files (job 12990).
 
 | Val14 of `k_0117_3000` on `rtx-01` | Job | Simulations | Whole job | `scenarios.csv` against job 12709 |
 |---|---|---|---|---|
@@ -2128,7 +2131,9 @@ loaded the maps (`eval/cosim/nuplan_worker.py`), and the shadow env has no neigh
 | the same with 480 Ray workers | 12986 | 2 min 24 s | 5 min 7 s | the same rows |
 | forked workers in place of Ray, 384 | 12987 | 1 min 35 s | 2 min 13 s | byte-identical |
 | the same with 480 | 12988 | 1 min 33 s | 2 min 8 s | byte-identical |
-| + the server and its libraries on the memory disk, 384: **what the job scripts do now** | 12991 | 1 min 18 s | 1 min 54 s | byte-identical |
+| + the server and its libraries on the memory disk, 384 | 12991 | 1 min 18 s | 1 min 54 s | byte-identical |
+| the job scripts of commit 449320c through the site script, on 400 CPUs beside another user's job: **what the job scripts do** | 13007 | 1 min 22 s | 2 min 3 s after 61 s of building the programs | byte-identical |
+| the same with the copies on the node's SSD (`STAGE_DIR=/tmp`) | 13009 | 1 min 22 s | 2 min 23 s | byte-identical |
 
 The probe's numbers for the last row, per scenario: 17.5 s of a worker, 84 % of it Python (nuPlan's IDM agents 9.0 s,
 1,526 database queries 5.2 s, nuPlan's metrics 1.1 s and simulation log 0.6 s), the planner 2.6 s (149 calls of 17 ms,
@@ -2138,7 +2143,8 @@ scenario filter, 7 s to build the simulations, 78 s of simulations (51 s if ever
 last scenarios run alone), 11 s for nuPlan to merge its metric files, 4 s for pages and tidying.
 
 The non-reactive evaluation went from 11 min 26 s (job 12710) to 1 min 26 s (job 12993: 51 s of simulations, 10.4 s a
-scenario; `scenarios.csv` and `overview.csv` byte-identical to job 12710's). More workers do not help: the node has
+scenario; `scenarios.csv` and `overview.csv` byte-identical to job 12710's), and to 1 min 31 s through the site script
+of commit 449320c (job 13008, as job 13007 above; byte-identical too). More workers do not help: the node has
 240 cores, and 480 workers simulated Val14 in 79 s against the 78 s of 384 (job 12992), nor had they with Ray (2 min
 24 s against 2 min 7 s).
 
@@ -2307,9 +2313,10 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   SQLite query that opens its database against 1 ms from a local disk, two minutes of Python imports before the
   first task. Reading in bulk is not the problem: 87 GB of databases copy to the job's memory disk at 14 to 18 GB/s
   when the node has not read them (job 12990), in 3 s when it has. For a job with many workers: copy what they read
-  to `/dev/shm` first (private to the job, counted in its memory, removed with it), fork the workers from one
-  process that has imported everything in place of an interpreter each, and read the system share of `/proc/stat`,
-  not only the load.
+  to `/dev/shm` first when the job's memory holds it (private to the job, counted in its memory, removed with it),
+  else to the job's `/tmp` (the node's 1 TB local SSD, an XFS image that every job sees as its own `/tmp`: 20 s for
+  the same 87 GB); fork the workers from one process that has imported everything in place of an interpreter each;
+  and read the system share of `/proc/stat`, not only the load.
 - **CephFS shows a compute node new files late.** A job submitted in the command that created its checkout read an
   empty `CMakePresets.json`. Create the tree in one command and submit in a later one (`test -s CMakePresets.json`).
 - **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
@@ -2552,6 +2559,11 @@ On the dev PC the studies' records remain:
   Make the config of this run the default (using 300 B samples)". The run's other settings were the defaults
   already, so the change is `train.total_timesteps` from 1 T to 300 B (section 4.3). The default `train.seed` stays
   42: a run names its own (section 2.4).
+- **nuPlan's copies go into the job's memory** (2026-12-04). Asked first whether they went to the node's scratch
+  ("for memory disk you are using the 1TB temporary storage in scratch?", "the nodes have: Scratch storage: 1 TB
+  local SSD per node as /tmp"), then, with both measured (section 8.1: 3 to 5 s against 20 s to copy, the same
+  simulation time, 89 GB of memory against none): "if ram is faster and fits use the ram as default". So the kesai
+  script's `STAGE_DIR` is `/dev/shm`, and `/tmp` is for a job with less memory.
 - **Self-play evaluates 20,000 scenarios** (2026-12-04): "80,000 scenarios reduce this to 20.000 scenarios. So a 4x
   reduction in eval time." (`src/eval/benchmark.yaml`; what it costs in resolution: section 8.3).
 - **No watchdog for a run that stops logging** (2026-12-02, to the proposal of a watch in
@@ -2565,26 +2577,23 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **The nuPlan evaluation is seven times faster in the working tree; the job scripts themselves have not run on the
-  cluster yet** (user, 2026-12-04: "Try speeding it up then", and whether more than 384 workers help; section 8.1
-  has the measurements and the answer: no). In the working tree: no neighbour cache in nuPlan's shadow env
-  (`src/cosim/cosim_env.cpp`), the forked worker pool (`eval/cosim/nuplan_worker.py`, `worker=forked_pool`), the
-  copies on the node and the scenario count check (`eval/scripts/slurm/eval_nuplan.sh`, `STAGE_DIR`; the kesai
-  script sets `/dev/shm`), Val14's log list, the tests of all of them. **What ran on the cluster** (jobs 12981 to
-  12993 on `rtx-01`, records in the project folder's `experiments/scratch/nuplan_speed/`, 0.7 GB): the clone's
-  programs and job script of commit 2de5c1b with the cache switched off by a Hydra override, the worker pool as
-  the working tree's file, and the copies made by that folder's `job_staged.sbatch`, which does what
-  `eval_nuplan.sh` now does. A copy of the working tree did not go to the cluster (the permission system refused
-  the upload on 2026-12-04; section 9.1's recipe for trees needs the user's word). **To do once the changes are in
-  the cluster's clone:** one reactive and one non-reactive evaluation through the site scripts on a copy of
-  `k_0117_3000`'s model (`experiments/scratch/nuplan_speed/job.sbatch` there runs `3_eval_nuplan_reactive.sh`
-  with `RUN_DIR` in that folder; the first job builds the programs); both must give `scenarios.csv` and
-  `overview.csv` byte-identical to jobs 12709 and 12710 in about 2 min. **Not done, in the order of what they
-  would bring:** the co-simulation servers still link cuBLAS and cuBLASLt (600 MB, through `src/policy`'s
-  parameter layout), which is why the job copies them; the two nuPlan evaluations still take a whole 8-GPU node
-  each for 2 min without using a GPU (one job for both would leave the suite four jobs, which `dev` runs at once);
-  the last third of the simulations' 78 s is the tail of long scenarios; the CARLA and AlpaSim jobs were not
-  looked at for the same file-system pattern (section 9.3).
+- **The nuPlan evaluation is six times faster since commit 449320c, and checked through the site scripts** (user,
+  2026-12-04: "Try speeding it up then", and whether more than 384 workers help; section 8.1 has the measurements
+  and the answer: no; then "I pulled the changed on the cluster. Run 2 nuPlan evals for both settings to test it").
+  Jobs 13007 (reactive) and 13008 (non-reactive) ran `3_` and `4_eval_nuplan_*.sh` of the clone on a copy of
+  `k_0117_3000`'s model (the project folder's `experiments/scratch/nuplan_speed/run/`), as plain scripts in 400-CPU
+  jobs on `rtx-01` beside another user's job, which held the node until the night: both passed with `scenarios.csv`
+  and `overview.csv` byte-identical to jobs 12709 and 12710, in 2 min 3 s (after 61 s of building the programs) and
+  1 min 31 s. Job 13009 was the reactive one again with `STAGE_DIR=/tmp`, the node's local SSD: byte-identical,
+  2 min 23 s; the default stays the job's memory (section 11). The scripts' own
+  `#SBATCH` header (a whole 8-GPU node in `dev`) is unchanged and was not used. The records of the measurements
+  (jobs 12981 to 12993, the probe, the experiment scripts) are in `experiments/scratch/nuplan_speed/` here and in
+  the project folder (1 GB there). **Not done, in the order of what they would bring:** the co-simulation servers
+  still link cuBLAS and cuBLASLt (600 MB, through `src/policy`'s parameter layout), which is why the job copies
+  them; the two nuPlan evaluations still take a whole 8-GPU node each for 2 min without using a GPU (one job for
+  both would leave the suite four jobs, which `dev` runs at once); the last third of the simulations' 78 s is the
+  tail of long scenarios; the CARLA and AlpaSim jobs were not looked at for the same file-system pattern (section
+  9.3).
 - **What a training executes on the tensor cores is not measured** (2026-12-04; section 5, the point on hardware
   counters). The counters were read for `spc_bench` only (the dev PC, and job 12965 on `rtx-01`), where no product
   runs twice after the first update and the first inference pass. A training misses scale predictions all along

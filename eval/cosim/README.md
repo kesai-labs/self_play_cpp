@@ -133,8 +133,8 @@ Val14 on a node: `scripts/slurm/eval_nuplan.sh` (site scripts `scripts/kesai/3_`
 from, copies what the simulations read to the node (`STAGE_DIR`), runs nuPlan's `run_simulation.py` with this
 folder's configs and worker pool, renders the replay pages and tidies the run; its header lists the settings
 (challenge, split, workers, the eval adjustments below as variables). No simulator binding and no torch in nuPlan's
-processes: 384 workers with their servers take 207 GB (job 12991, beside 89 GB of copies). `NUPLAN_RECORD_DIR=<dir>`
-records every message and reply of a scenario.
+processes: 384 workers with their servers take 207 GB (job 12991, beside 89 GB of copies in the job's memory).
+`NUPLAN_RECORD_DIR=<dir>` records every message and reply of a scenario.
 
 ### The planner (what the C++ server ports)
 

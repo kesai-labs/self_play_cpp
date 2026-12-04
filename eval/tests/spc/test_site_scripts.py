@@ -241,8 +241,9 @@ def test_the_nonreactive_script_is_the_reactive_one_with_the_other_challenge(sit
     assert reactive["NUPLAN_EXP_ROOT"] == str(site["root"] / "experiments" / "nuplan_exp")
 
 
-def test_nuplan_reads_from_the_jobs_memory_disk_on_the_cluster_unless_told_otherwise(site):
-    """The generic job copies what the simulations read into STAGE_DIR: on kesai the job's own memory disk."""
+def test_nuplan_reads_from_the_jobs_memory_on_the_cluster_unless_told_otherwise(site):
+    """The generic job copies what the simulations read into STAGE_DIR: on kesai the job's memory disk; the node's
+    local SSD (the job's /tmp) and no copies at all can be named."""
     settings = {"RUN_DIR": make_run(site["inside"]), **own_city_bins(site)}
     by_default = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", **settings))
     assert by_default["STAGE_DIR"] == ("/dev/shm" if ON_KESAI else "")
@@ -250,8 +251,8 @@ def test_nuplan_reads_from_the_jobs_memory_disk_on_the_cluster_unless_told_other
     assert nonreactive["STAGE_DIR"] == by_default["STAGE_DIR"]
     switched_off = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", STAGE_DIR="", **settings))
     assert switched_off["STAGE_DIR"] == ""
-    elsewhere = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", STAGE_DIR="/tmp/a_disk", **settings))
-    assert elsewhere["STAGE_DIR"] == "/tmp/a_disk"
+    elsewhere = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", STAGE_DIR="/tmp", **settings))
+    assert elsewhere["STAGE_DIR"] == "/tmp"
 
 
 def test_the_job_home_starts_with_the_carla_map_cache(site):
