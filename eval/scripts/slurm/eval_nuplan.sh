@@ -28,8 +28,17 @@
 #   CHALLENGES          closed_loop_reactive_agents_opengigaflow (IDM agents, CLS-R, the default) or
 #                       closed_loop_nonreactive_agents_opengigaflow (log-replay agents, CLS-NR)
 #   SPLIT               carl_nuplan scenario_filter (default val14_split; filter_pgh = a quick Pittsburgh-only check)
-#   THREADS_PER_NODE    simulation workers (default: ray's, one per CPU); each needs about 1.1 GB with its server
-#   WORKER (ray_distributed)  nuPlan's worker config; sequential = one process
+#   THREADS_PER_NODE    simulation workers (default: the worker's, one per CPU); each needs about 1 GB with its server
+#   WORKER (forked_pool)  nuPlan's worker: forked_pool (this repository's, cosim/nuplan_worker.py: workers forked
+#                       from the simulation's process), ray_distributed (nuPlan's own default; the same scores) or
+#                       sequential (one process; its scores differ slightly from the others', README.md section 8.3)
+#   STAGE_DIR           a folder on storage of this node (the kesai script: the job's memory disk). What the
+#                       simulations read is copied into a new folder there and read from it: the split's scenario
+#                       databases (when cosim/nuplan_<SPLIT>_logs.txt names its logs: 87 GB for val14_split), the
+#                       maps, the city bins, the model with its settings, and the planner's server with the libraries
+#                       it loads from outside the system's folders. The folder is removed at the end.
+#                       Empty: everything is read where it is, which on a shared file system and with hundreds of
+#                       workers is several times slower (README.md section 8.1)
 #   LIMIT_TOTAL_SCENARIOS, SCENARIO_TOKENS  scenario_filter.limit_total_scenarios / .scenario_tokens
 #   COSIM_OBS_HTML (infractions)  replay pages of what the policy saw: all | failures | infractions | 0
 #   COSIM_OBS_HTML_MAX_SCORE (0.9)  failures: the scenarios scoring below this
@@ -58,7 +67,9 @@ CHALLENGES=${CHALLENGES:-closed_loop_reactive_agents_opengigaflow}
 THREADS_PER_NODE=${THREADS_PER_NODE:-}
 COSIM_OBS_HTML=${COSIM_OBS_HTML:-infractions}
 CALLBACKS=${CALLBACKS:-"[simulation_log_callback]"}
-WORKER=${WORKER:-ray_distributed}
+WORKER=${WORKER:-forked_pool}
+STAGE_DIR=${STAGE_DIR:-}
+SPLIT=${SPLIT:-val14_split}
 if [ "${WANDB_REPORT:-0}" != 0 ]; then  # the job's own report (the reference's eval_wandb_report.py) went on 2026-11-25
     echo "WANDB_REPORT=$WANDB_REPORT: this job has no wandb report of its own; the kesai scripts report its result at" \
          "the end of the job with REPORT_TO_WANDB=1 (scripts/kesai/eval_then_report.sh)" >&2
@@ -95,6 +106,62 @@ case "$CHALLENGES" in
     closed_loop_nonreactive_agents_opengigaflow) CHALLENGE_TAG="_nonreactive" ;;
     *) echo "CHALLENGES must be closed_loop_reactive_agents_opengigaflow or closed_loop_nonreactive_agents_opengigaflow"; exit 1 ;;
 esac
+case "$WORKER" in
+    forked_pool|ray_distributed|sequential) ;;
+    *) echo "WORKER must be forked_pool, ray_distributed or sequential, got '$WORKER'"; exit 1 ;;
+esac
+
+# Not in the reference: copies on this node of what the simulations read (STAGE_DIR; README.md section 8.1). nuPlan
+# opens the scenario's database anew for every query, about 1,500 times a scenario, and every worker loads maps, a
+# city bin and the model: with hundreds of workers on a shared file system that time goes to the kernel (74 % of a
+# kesai node's CPU time, 81 ms a query against 1 ms from a local disk).
+DB_DIR=${NUPLAN_VAL_DB_DIR:-$NUPLAN_DATA_ROOT/nuplan-v1.1/splits/val}
+EXPECTED_SCENARIOS=""
+if [ -n "$STAGE_DIR" ]; then
+    mkdir -p "$STAGE_DIR" && STAGED=$(mktemp -d "$STAGE_DIR/spc_nuplan.XXXXXX") \
+        || { echo "could not make a folder in STAGE_DIR=$STAGE_DIR"; exit 1; }
+    trap 'rm -rf "$STAGED"' EXIT
+    trap 'exit 143' TERM INT HUP  # the EXIT trap then removes the copies
+    stage_start=$SECONDS
+    mkdir "$STAGED/maps" "$STAGED/city_bins" "$STAGED/run" || exit 1
+    # The scenario databases of a whole split: cosim/nuplan_<split>_logs.txt holds "scenarios <count>" and then the
+    # logs those scenarios come from, one a line (a part of the split reads the databases where they are)
+    SPLIT_LOGS=$PD/cosim/nuplan_${SPLIT}_logs.txt
+    if [ -f "$SPLIT_LOGS" ] && [ -z "${LIMIT_TOTAL_SCENARIOS:-}${SCENARIO_TOKENS:-}" ]; then
+        read -r split_key EXPECTED_SCENARIOS < "$SPLIT_LOGS"
+        [ "$split_key" = scenarios ] && [ "$EXPECTED_SCENARIOS" -gt 0 ] 2>/dev/null \
+            || { echo "$SPLIT_LOGS must begin with the line 'scenarios <count>'"; exit 1; }
+        mkdir "$STAGED/databases" || exit 1
+        tail -n +2 "$SPLIT_LOGS" | sed 's/$/.db/' | (cd "$DB_DIR" && xargs -r -n 4 -P 32 cp -t "$STAGED/databases" --) \
+            || { echo "could not copy the databases that $SPLIT_LOGS names from $DB_DIR to $STAGED/databases"; exit 1; }
+        DB_DIR=$STAGED/databases
+    fi
+    cp -r "$NUPLAN_MAPS_ROOT"/* "$STAGED/maps/" || { echo "could not copy the maps of $NUPLAN_MAPS_ROOT"; exit 1; }
+    cp -p "$CITY_BIN_DIR"/nuplan__* "$STAGED/city_bins/" || { echo "could not copy the city bins of $CITY_BIN_DIR"; exit 1; }
+    cp -p "$CKPT" "$STAGED/run/" || exit 1
+    for run_settings in config_full.yaml config.yaml; do  # the server reads the model's design from them
+        [ ! -f "$RUN_DIR/$run_settings" ] || cp -p "$RUN_DIR/$run_settings" "$STAGED/run/" || exit 1
+    done
+    # The planner's server is started once per scenario and loads its libraries each time (cuBLAS: 600 MB, which
+    # come in with the policy's code and are never called): the program and every library that ldd finds outside
+    # the system's folders are copied, and a launcher of the program's name starts the copy with the copied
+    # libraries first on the loader's path (server_link.py gives the server no LD_LIBRARY_PATH of its own).
+    mkdir "$STAGED/programs" "$STAGED/programs/copy" "$STAGED/programs/lib" || exit 1
+    cp -p "$SPC_NUPLAN_SERVER" "$STAGED/programs/copy/" || exit 1
+    ldd "$SPC_NUPLAN_SERVER" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/(usr\/)?lib(32|64)?\// {print $1, $3}' \
+        | while read -r library_name library_path; do
+            cp -L "$library_path" "$STAGED/programs/lib/$library_name" || exit 1
+        done || { echo "could not copy the libraries of $SPC_NUPLAN_SERVER"; exit 1; }
+    server_name=$(basename "$SPC_NUPLAN_SERVER")
+    printf "#!/bin/sh\nLD_LIBRARY_PATH='%s' exec '%s' \"\$@\"\n" "$STAGED/programs/lib" "$STAGED/programs/copy/$server_name" \
+        > "$STAGED/programs/$server_name" && chmod +x "$STAGED/programs/$server_name" || exit 1
+    export NUPLAN_SERVER_BINARY=$STAGED/programs/$server_name
+    NUPLAN_MAPS_ROOT=$STAGED/maps
+    CITY_BIN_SOURCE_DIR=$CITY_BIN_DIR
+    CITY_BIN_DIR=$STAGED/city_bins
+    CKPT=$STAGED/run/$(basename "$CKPT")
+    echo "staged in $STAGED ($(du -sh "$STAGED" | cut -f1)) in $((SECONDS - stage_start)) s"
+fi
 echo "Evaluating checkpoint: $CKPT"
 export NUPLAN_DATA_ROOT NUPLAN_MAPS_ROOT NUPLAN_EXP_ROOT NUPLAN_DEVKIT_ROOT
 mkdir -p "$NUPLAN_EXP_ROOT"
@@ -102,7 +169,6 @@ mkdir -p "$NUPLAN_EXP_ROOT"
 export PYTHONPATH=$PD/cosim:$CARL_DEVKIT_ROOT:$NUPLAN_DEVKIT_ROOT${PYTHONPATH:+:$PYTHONPATH}
 cd "$PD" || exit 1
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
-SPLIT=${SPLIT:-val14_split}
 OBS_HTML=$COSIM_OBS_HTML
 [ "$OBS_HTML" = "1" ] && OBS_HTML=all
 # the planner's settings and the shadow env's overrides: variable, its tag in the folder's name, its Hydra key
@@ -130,8 +196,13 @@ done
 GROUP=$RUN_DIR/eval/nuplan_val14${CHALLENGE_TAG}${ABLATION_TAG}${EVAL_TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 EXTRA_ARGS+=("$PLANNER_KEY.city_bin_dir=$CITY_BIN_DIR")
 [ "$OBS_HTML" != "0" ] && EXTRA_ARGS+=("$PLANNER_KEY.obs_html_dir=$GROUP/obs_html" "$PLANNER_KEY.obs_html_render=false")
-[ -n "$WORKER" ] && EXTRA_ARGS+=("worker=$WORKER")
-[ -n "$THREADS_PER_NODE" ] && EXTRA_ARGS+=("worker.threads_per_node=$THREADS_PER_NODE")
+# the workers name their worker count differently, and the sequential one has none
+EXTRA_ARGS+=("worker=$WORKER")
+case "$WORKER" in
+    forked_pool) [ -n "$THREADS_PER_NODE" ] && EXTRA_ARGS+=("worker.max_workers=$THREADS_PER_NODE") ;;
+    ray_distributed) [ -n "$THREADS_PER_NODE" ] && EXTRA_ARGS+=("worker.threads_per_node=$THREADS_PER_NODE") ;;
+    sequential) ;;
+esac
 [ -n "${LIMIT_TOTAL_SCENARIOS:-}" ] && EXTRA_ARGS+=("scenario_filter.limit_total_scenarios=$LIMIT_TOTAL_SCENARIOS")
 [ -n "${SCENARIO_TOKENS:-}" ] && EXTRA_ARGS+=("scenario_filter.scenario_tokens=$SCENARIO_TOKENS")
 [ -n "${EXTRA_HYDRA:-}" ] && EXTRA_ARGS+=($EXTRA_HYDRA)
@@ -154,7 +225,7 @@ for CHALLENGE in $CHALLENGES; do
     "$PY" "$NUPLAN_DEVKIT_ROOT/nuplan/planning/script/run_simulation.py" \
         +simulation=$CHALLENGE \
         scenario_builder=nuplan \
-        scenario_builder.data_root="${NUPLAN_VAL_DB_DIR:-$NUPLAN_DATA_ROOT/nuplan-v1.1/splits/val}" \
+        scenario_builder.data_root="$DB_DIR" \
         scenario_filter=$SPLIT \
         planner=opengigaflow_planner \
         $PLANNER_KEY.checkpoint_path="$CKPT" \
@@ -166,6 +237,18 @@ for CHALLENGE in $CHALLENGES; do
     STATUS[$CHALLENGE]=$?
     echo "[eval_nuplan] $CHALLENGE exit ${STATUS[$CHALLENGE]}"
 done
+
+# An origin that a server worked out for a copied city bin (a bin whose origin was not cached: the server writes it
+# next to the bin) goes back next to the bin it was copied from, where the next job finds it.
+if [ -n "$STAGE_DIR" ]; then
+    for staged_origin in "$CITY_BIN_DIR"/nuplan__*.origin.json; do
+        [ -f "$staged_origin" ] || continue
+        kept_origin=$CITY_BIN_SOURCE_DIR/$(basename "$staged_origin")
+        cmp -s "$staged_origin" "$kept_origin" && continue
+        { cp -p "$staged_origin" "$kept_origin.incoming" && mv -f "$kept_origin.incoming" "$kept_origin"; } 2>/dev/null \
+            || echo "the origin $(basename "$staged_origin") is not kept: $CITY_BIN_SOURCE_DIR cannot be written"
+    done
+fi
 
 render_pages() {  # the reference's render_obs_html.py arguments: its parquet reading in Python, the pages in C++
     "$PY" "$PD/scripts/eval/nuplan_page_data.py" "$GROUP" && "$SPC_COSIM_PAGES" --nuplan "$GROUP" "$@"
@@ -188,6 +271,16 @@ if [ "${TIDY:-1}" = "1" ]; then
 fi
 echo "=========== SUMMARY ==========="
 RUNNER_STATUS=0
+# With the databases copied by a list, a log missing from it would show only as fewer scenarios: count them
+if [ -n "$EXPECTED_SCENARIOS" ]; then
+    scenario_table=$(find "$GROUP" -name scenarios.csv 2>/dev/null | head -n 1)
+    scenario_rows=$([ -n "$scenario_table" ] && tail -n +2 "$scenario_table" | wc -l)
+    if [ "${scenario_rows:-0}" != "$EXPECTED_SCENARIOS" ]; then
+        echo "FAIL  ${scenario_rows:-no} scenarios in ${scenario_table:-a scenarios.csv that is missing}, $SPLIT has" \
+             "$EXPECTED_SCENARIOS (cosim/nuplan_${SPLIT}_logs.txt: is a log of the split missing from the list?)"
+        RUNNER_STATUS=1
+    fi
+fi
 for c in "${!STATUS[@]}"; do
     if [ "${STATUS[$c]}" -eq 0 ]; then s=PASS; else s="FAIL(${STATUS[$c]})"; RUNNER_STATUS=1; fi
     echo "$s  $c"

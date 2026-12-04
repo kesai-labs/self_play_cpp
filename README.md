@@ -1298,6 +1298,15 @@ sort, three permutations). By part, on one RTX PRO 6000 at 393,216 rows (the tab
   - Reading them costs a replay of every kernel launch per counter, one launch at a time (section 6.11): a profile
     of the benchmark per code version, not a metric of a run. CUPTI's PM sampling (`cupti_pmsampling.h` in the
     cluster's CUDA 13.4) samples counters while a program runs and could read them inside a training; not tried.
+- **The MFU of about 30 % does not point to a gain from sparsity** (2026-12-04; the user asked). Of the update, a
+  third is the model's products at the peak rate, a seventh products the kernels execute beyond them (5.5 of 51 ms
+  are the zeros behind the max) and more than half is not multiplication at the peak rate at all. The zeros behind
+  the max can only be left out on the CUDA cores, where a multiply-add costs what 30 cost a tensor-core kernel, so
+  that pays from about 30 slots on and is in use where it does (lane's and boundary's weight gradient). Slots that
+  win nothing, which a tensor-core kernel could skip, are 0 to 6 % of the valid slots. The ReLU's zeros, which the
+  MFU counts, are 39 % of the trunk's inputs and 65 to 89 % of its layers' outputs in a trained model, and
+  scattered: no unit is dead, and 0 to 5 % of a minibatch's instruction-sized blocks are zero. Numbers and method:
+  section 6.4, "What the zeros in the products are worth".
 - Counted FLOPs of the update, every slot valid: FP8 products 88.0 % (the trunk's three products, the encoders'
   second-layer products forward, their input gradients, and partner's and traffic control's weight gradients, which
   an FP8 tensor-core kernel computes), the heads 8.8 %, the encoders' first layers 2.3 %, the other encoders'
@@ -1308,6 +1317,12 @@ sort, three permutations). By part, on one RTX PRO 6000 at 393,216 rows (the tab
   of equal length is 1.1 to 1.9 % shorter and a rollout 0.9 % longer on one node, 0.2 to 0.6 % more SPS (job 12663,
   section 6.11). Its full run `k_0120_3000` took 3.40 s per epoch (1.34 s rollout, 2.06 s update) on a node whose
   rollouts are 33 ms longer than those of `k_0114_3000`'s node (3.36 s: 1.29 and 2.07 s).
+- The parts with commit 2de5c1b's kernels (job 12971, 2026-12-04, `rtx-01`: 50.73 ms without the profiling waits; on
+  rows with real rows' valid slots, where the table's rows were half empty, so the encoders' rows do not compare):
+  trunk products 12.7 ms (forward 4.37, input gradients 4.29, weight gradients 3.97); lane, boundary and partner
+  forward 9.7 ms (3.98, 3.42, 2.34), backward 11.6 ms (4.77, 4.10, 2.75) and second-layer weight gradients 7.4 ms
+  (2.93 and 2.75 as sums on the CUDA cores, partner's 1.76 on the tensor cores); the small encoders, input
+  preparation and reductions 4.6 ms; heads 4.8 ms; optimizer step (Muon), loss and rest 1.0 ms.
 
 ## 6. Findings for further tuning
 
@@ -1430,11 +1445,56 @@ What bounds the parts now (Nsight Compute on a PRO 6000):
 - **256-wide encoders:** the forward kernels have the tensor pipe 57 to 60 % active and wait at the barriers of their
   warp groups; the backward kernels 52 %. On the PRO 6000 the forward kernels are not bound by the tensor cores: with
   half the product they gained 4 %, the backward kernels 15 %.
-- **Second-layer weight gradients** (`slot_encoder_w2_kernel`) are FMA gather kernels on the CUDA cores (tensor pipe 0
-  %, issue slots 62 %). No number format helps them. A tensor-core form would be the dense product over all slots, 4
-  to 35 times the work.
+- **Second-layer weight gradients:** lane's and boundary's (`slot_encoder_w2_kernel`) are FMA gather kernels on the
+  CUDA cores (tensor pipe 0 %, issue slots 62 %); no number format helps them. Partner's and traffic control's are a
+  tensor-core product over every slot since commit 249b514 (`slot_encoder_w2_tc_kernel`: 18 and 4 times the
+  multiply-adds, and faster up to 24 slots, commit b5a2a35; the comparison is below).
 - **128-wide encoders** still run the first, generic kernels: 77 instructions per output value against 26 in the
   second kernels.
+
+**What the zeros in the products are worth** (2026-12-04; the user asked whether an MFU of 30 % points to a gain from
+sparsity). It does not: every kind of zero is either used already or cannot be skipped at a profit. Stage times from
+job 12971 (PRO 6000, 393,216 rows with real rows' valid slots, 50.73 ms). The zeros are counted with the final
+models of `k_0120_3000` and `k_0117_3000` on the observations of their self-play evaluations, reduced to the slots a
+training row holds (3.33 and 4.19 M rows; `pool_winners.py`, section 6.11); the two runs agree to a point. Three
+quarters of those rows are Town02's, where most failed episodes are; eight pages from seven towns give the same
+shares to a point as well.
+- **Behind the max over the slots one slot per feature has a gradient:** for lane 34 of 35 values are zero. A tensor
+  instruction cannot skip a scattered zero. The CUDA cores can, and need 2.93 (lane) and 2.75 ms (boundary) for the
+  2 D^2 FLOPs per row of one weight gradient: 18 TFLOP/s. The tensor-core kernel that multiplies every slot takes
+  1.76 ms for partner's 20 slots: 0.088 ms per slot, 528 TFLOP/s executed. So one required multiply-add costs the
+  CUDA cores what about 30 executed ones cost that kernel, and the two forms are level at about 30 slots: at 31 to
+  33 by a straight line through partner's time, and commit b5a2a35 measured the tensor-core kernel slower for
+  boundary's 30 and lane's 35 (it reads the stored activations twice) and set its limit to 24 slots (`launch_w2`).
+  The weight gradients are on the right side of that already.
+- **The same layer's input gradient stays a dense product.** The backward kernels multiply it for every slot: 4.6 ms
+  of zeros at the peak rate, the largest part of what the counters read above the MFU's count (section 5). Halving
+  that product made those kernels 15 % faster (job 10989), so all of it is about 3.5 of their 11.6 ms. As a sum over
+  the winning slots on the CUDA cores it is the weight gradient's number of multiply-adds again: 8.4 ms for the
+  three encoders at that sum's rate. Not built: it would have to be more than twice as fast per multiply-add as the
+  sum that exists to gain anything.
+- **A slot that wins no feature has zeros in its whole backward pass and could be left out on the tensor cores, but
+  hardly any slot wins none.** Of a training row's valid slots 96 to 97 % win at least one feature for lane (33.0 of
+  34.3; 92 to 97 % by town), 94 to 95 % for boundary (28.3 of 30.0; 91 to 96 %), 99.5 % for partner and all for
+  traffic control; with an encoder at its initialization 94 to 95, 90, 99 and 100 %. Leaving the others out would save
+  0.4 ms at most. (An evaluation's rows, with 70 lanes, 50 boundaries and 40 partners, have 87 to 88, 86 to 87 and 94
+  to 95 %.) The winners are spread, too: a row's 16 strongest lane slots hold 78 % of the 256 features.
+- **The ReLU's zeros are many, and scattered.** Above zero are 60 to 61 % of the trunk's inputs, 33 to 35, 14 and 11
+  to 12 % of its three layers' outputs, 6 % of the actor head's hidden layer and 11 to 12 % of the critic head's, and
+  43 to 48 % of the big encoders' hidden layers. So the trunk's last product and the heads multiply six to eight zeros
+  for every value; the MFU counts those products, as every implementation executes them. But no unit is dead (0 to 6
+  of a layer's 1,024 are never above zero in 3.3 and 4.2 M rows; a quarter of the second layer's fire in fewer than 1
+  % of the rows), and a tensor instruction takes 16 x 32 values. With the units sorted by how often they fire, a block
+  of 32 units is zero in 4, 13, 34 and 29 % of the rows (trunk input and the three outputs), so of a minibatch's 16 x
+  32 blocks 0, 1, 5 and 2 % are zero throughout, and 1 % at most of its 128 x 32 blocks (rows taken as independent;
+  among the rows of one episode it is 1 to 11 % of the 128 x 32 blocks). Skipping them would save 0.4 ms of the
+  trunk's 12.7 ms at best, before the cost of testing every block and of keeping the units sorted. For a sum on the
+  CUDA cores fewer than 1 term in 30 may be left (above): the third layer's weight gradient (1 in 60: both factors are
+  sparse) and the heads' first layers' (1 in 80 to 150) are below that, but theirs would be scatters into a sum of 4
+  MB and 1 MB, not sums held in registers; not tried, 1.3 and 1.2 ms are all they take.
+- On an evaluation's rows the 18 reward-coefficient inputs are constants, and a unit that only answers to them looks
+  dead (13 or 14 of the context encoder's 128 hidden units, 3 to 11 per trunk layer). The ReLU numbers above are with
+  those inputs drawn uniformly from their range, as a training draws them.
 
 Lessons that carry over to new kernels:
 - **Passes over activations cost as much as products.** As separate amax and cast passes the conversions cost 2.7 to
@@ -1635,7 +1695,7 @@ Each was measured; the reason is what a retry would have to change.
 | Float32 heads as tensor-core products in the update | no gain | A general split needs 6 to 9 products per layer |
 | 32-row warp tiles; all pool-backward loads at once; LayerNorm with gamma and beta in registers | 1 to 12 % slower | |
 | Touching the next row's activations with discarded loads in the weight-gradient kernel | three times slower | |
-| Skipping (row, slot) pairs that won no column | not built | Nearly every valid slot wins a column |
+| Skipping (row, slot) pairs that won no column | not built | Nearly every valid slot wins a column: 94 to 100 % by encoder on real rows (section 6.4, 2026-12-04) |
 | Prepared input in row order only | half the gain | A slot's tile is then 64 strided pieces |
 
 **Update, FP8 and NVFP4**
@@ -1678,7 +1738,9 @@ the update, and the rollout is the simulator-bound half of an epoch.
   forward kernels are not bound by those stores (10.5 ms without them against 10.8 ms with them).
 - The encoders' backward kernels multiply the pooled gradient densely on the tensor cores although 95 % of its entries
   per (row, slot) pair are zero. A sparse form was never built: it is another kernel with loops of data-dependent
-  length, its sums differ in the last bits, and nothing guarantees that it is faster.
+  length, its sums differ in the last bits, and by the estimate of 2026-12-04 it is slower: 8.4 ms on the CUDA cores
+  at the rate of the weight gradient's sum against the 3.5 ms the dense product takes (section 6.4, "What the zeros
+  in the products are worth", which also has the ReLU's zeros).
 - The remedies for the shared backbone's instability (section 1.3), each needing a full run.
 - A second seed of the bf16-heads recipe would tell whether its Town07 weakness is the recipe or the seed.
 - `vec.batch_size=8` with 4 GPU slots was 2 % shorter in the rollout with worker threads, but it is another model in
@@ -1732,6 +1794,33 @@ the update, and the rollout is the simulator-bound half of an epoch.
   - Scripts and reports: `experiments/scratch/hfu_counters/` (`run_ncu.sh` for the dev PC, `counters_job.sh` for a
     compute node through `tools/cluster_run.sbatch`, `tensor_ops.py` for the sums per kernel). The same folder in
     the cluster's project folder holds job 12965's report; its CSV and log are copied to the dev PC's.
+- **Which slots win the max, and how often a ReLU's units fire, on real rows** (2026-12-04; what it showed is in
+  section 6.4). A self-play evaluation's replay pages hold every agent's observations and the policy's outputs
+  (`eval.capture_observations`, about 600 MB a page), so a finished run needs no GPU for it:
+  `experiments/scratch/pool_winners/pool_winners.py <model> <output.json> <frame step> <workers> <pages>` reads the
+  pages, runs the model's forward pass in float32 NumPy and counts. On the cluster through `tools/cluster_run.sbatch`
+  with `pool_job.sh <run>` of the same folder: CPU only, 64 CPUs, 9 and 10 minutes for 74 and 93 pages with every
+  10th frame (jobs 12974 and 12975), with the `carl_nuplan` environment's Python, which is only read.
+  - An evaluation's row is not a training's. It has every lane and boundary found and 40 partners (70, 50 and 40
+    slots) where a training keeps a random 35 of the lanes and 30 of the boundaries and the 20 nearest partners,
+    and its reward-coefficient inputs are constants where a training draws them. The script makes both as a
+    training has them (a random subset of the valid slots, the first 20 partners, coefficients drawn uniformly
+    over their range) and reports the evaluation's own rows as well.
+  - The pages' own winner counts (`pool_lane` and the others) are taken without the valid-slot mask, as the
+    reference's `pool_slot_counts` takes them: where a row has empty slots they are not the model's max.
+  - Its checks: without the mask the script's winners are the page's for 99.84 % of the features or more (the pages
+    hold the observations as int16 levels, so near ties differ), and its forward pass has the page's most probable
+    action in 98.4 % of the rows and the page's value with a correlation of 0.99995 (the evaluation ran the FP8
+    inference kernels).
+  - `POOL_UNIT_ORDER=<the JSON of an earlier run>` adds, for blocks of 32 units in that run's order of firing, the
+    share of rows in which a block is zero throughout; a minibatch's zero blocks follow from it with the rows taken
+    as independent. A block count over consecutive rows is one episode's and several times too high. Run on the dev
+    PC on eight pages from seven towns (`pages/` of that folder, 4.7 GB, copied from the cluster; 4 workers, 75 s,
+    capped at 20 GB: `run_towns_local.log`).
+  - Three quarters of a run's pages are Town02's (the pages are the failed episodes); the JSON has the winners'
+    share per page.
+  - Results and logs: the JSON files and `run_<job>.log` in that folder, here and in the cluster's project folder;
+    `bench_12971.log` is the stage table the estimates of section 6.4 use.
 
 **Whole trainings**
 - **The half-scale copy of a full run** gives end-to-end numbers in minutes: 4 ranks on one socket of an idle node
@@ -1999,7 +2088,7 @@ give such an `srun` `< /dev/null`, because it hands the rest of the script to th
 | Evaluation | Job (`eval/scripts/kesai/`) | What runs the policy | Duration on an 8-GPU node |
 |---|---|---|---|
 | Self-play | `2_eval_selfplay.sh` | `spc_eval`, one MPI rank per GPU | about 12 min with 20,000 scenarios (estimated from job 12712: its loop took 36 min for 10,000 scenarios per GPU, the start, replay pages and wandb report 3.5 min); 40 to 49 min with the 80,000 before 2026-12-04 (the reference's Python job: 1 h 40 min to 2 h 13 min) |
-| nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | 13 and 11 min (jobs 12709 and 12710, 2026-12-03; 16 to 18 min before); about 1.1 GB per worker with its server |
+| nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | reactive 1 min 54 s, non-reactive 1 min 26 s (jobs 12991 and 12993; 13 and 11 min until 2026-12-04, jobs 12709 and 12710); 320 GB of the node's memory at its peak, 89 GB of it the copies on the memory disk |
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 25 min |
 | AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
 
@@ -2009,15 +2098,49 @@ run's wandb page as `final_eval/...`. `eval/README.md` has the jobs' settings, t
 project folder (conda environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes
 inside.
 
-**Where nuPlan's time goes** (jobs 12709 and 12710 of `k_0117_3000`, reactive and non-reactive; per scenario from
-nuPlan's `details/runner_report.parquet`): 2.5 min before the simulations (Ray's start 45 s, the scenario filter over
-the val databases 87 s), 9 and 7.5 min of simulations on 384 workers, 1.5 min after (metric files, pages, tidy step,
-wandb report). Of the workers' time the planner calls after a scenario's first take 0.6 % (5 ms per call: the thin
-planner, the socket and `spc_nuplan_server` with the network on the CPU), so running the network on a GPU cannot
-shorten the job. A scenario's first call takes 27 and 44 % (a mean of 39 and 51 s, p90 96 and 113 s): the server's
-start and the map work in Python (CaRL's route correction, the route's lanes and goals, the light connectors, and for
-the replay page the logged ego, read from the scenario's database once per iteration); how these share it is not
-measured. nuPlan's own simulation, metrics and logs take the rest, 73 and 55 %.
+**Why the nuPlan jobs read nothing from the shared file system while they simulate** (since 2026-12-04; measured
+with Val14 of `k_0117_3000` on `rtx-01`, a timing probe in every worker; the scripts and records are in
+`experiments/scratch/nuplan_speed/` here and in the project folder). With Ray's 384 workers and everything on CephFS
+the reactive evaluation took 13 min 17 s (job 12709), and the workers spent 74 % of their time in the kernel and 7 %
+in user code (job 12981): a scenario took 159 s of a worker's time for 11 s of Python. Four things did that, each
+harmless on one process and a local disk (the dev PC runs a scenario in 9 s):
+- **nuPlan opens the scenario's database for every query,** 1,526 times a scenario. From CephFS with 384 workers one
+  query took 81 ms (123 s a scenario), from the job's memory disk 3 ms.
+- **Every Ray worker is a new Python process** that imports nuPlan from CephFS and loads each map it meets: 46 s for
+  Ray's start, 71 to 88 s before the scenario filter's tasks ran (the tasks themselves: 3.5 s), a minute more at the
+  first simulations, 8 to 17 s of map layers a scenario.
+- **Every scenario starts a server** that loads cuBLAS and cuBLASLt (600 MB that the CPU policy never calls), the
+  model and a city bin: 6 to 7 s a scenario once the rest was fast, 0.2 s from the memory disk.
+- **The simulator's neighbour cache** was filled for the whole city in every server (`src/cosim/README.md`): 6 s of
+  CPU for Las Vegas, the whole of the planner's first call.
+
+So the job copies what the simulations read to the node first (`STAGE_DIR`: the split's databases, the maps, the city
+bins, the model, the server and its libraries; 89 GB for Val14, copied at 14 to 18 GB/s from CephFS even when the
+node has not read them, job 12990), simulates in workers forked from one process that has imported everything and
+loaded the maps (`eval/cosim/nuplan_worker.py`), and the shadow env has no neighbour cache. `eval/README.md`,
+"What was changed", has the details.
+
+| Val14 of `k_0117_3000` on `rtx-01` | Job | Simulations | Whole job | `scenarios.csv` against job 12709 |
+|---|---|---|---|---|
+| Ray, 384 workers, everything on CephFS (the state before) | 12709 | 9 min 7 s | 13 min 17 s | |
+| the same without the neighbour cache | 12981 | 9 min 11 s | 12 min 11 s | byte-identical |
+| + databases, maps, city bins and model on the memory disk | 12984 | 2 min 7 s | 4 min 42 s | the same rows (results folder on the memory disk too: another order) |
+| the same with 480 Ray workers | 12986 | 2 min 24 s | 5 min 7 s | the same rows |
+| forked workers in place of Ray, 384 | 12987 | 1 min 35 s | 2 min 13 s | byte-identical |
+| the same with 480 | 12988 | 1 min 33 s | 2 min 8 s | byte-identical |
+| + the server and its libraries on the memory disk, 384: **what the job scripts do now** | 12991 | 1 min 18 s | 1 min 54 s | byte-identical |
+
+The probe's numbers for the last row, per scenario: 17.5 s of a worker, 84 % of it Python (nuPlan's IDM agents 9.0 s,
+1,526 database queries 5.2 s, nuPlan's metrics 1.1 s and simulation log 0.6 s), the planner 2.6 s (149 calls of 17 ms,
+4.6 ms of each in the server; the first call 1.1 s). Running the network on a GPU could save part of those 0.7 s of
+server time, so it would not shorten the job. What is left of the 114 s: 11 s until nuPlan has its workers, 4 s
+scenario filter, 7 s to build the simulations, 78 s of simulations (51 s if every worker were busy to the end: the
+last scenarios run alone), 11 s for nuPlan to merge its metric files, 4 s for pages and tidying.
+
+The non-reactive evaluation went from 11 min 26 s (job 12710) to 1 min 26 s (job 12993: 51 s of simulations, 10.4 s a
+scenario; `scenarios.csv` and `overview.csv` byte-identical to job 12710's). More workers do not help: the node has
+240 cores, and 480 workers simulated Val14 in 79 s against the 78 s of 384 (job 12992), nor had they with Ray (2 min
+24 s against 2 min 7 s).
 
 ### 8.2 How the ports were validated
 
@@ -2052,6 +2175,17 @@ measured. nuPlan's own simulation, metrics and logs take the rest, 73 and 55 %.
   (the "+-" of section 1.2: the standard deviation of the three per-seed means) was 0.7 to 3.5, once 5.4. v2 repeats
   exactly for one agent and server, v1 does not.
 - **nuPlan:** deterministic for a model; the reference's ten runs span 0.013 in the reactive score.
+- **nuPlan's sequential worker scores differently from its parallel ones.** `Simulation.__reduce__` of nuplan-devkit
+  hands on a history duration that already holds one step more, so a simulation that was pickled on its way into a
+  worker gives the planner 22 samples of history where the sequential worker's gives 21 (at the 0.1 s interval). On
+  eight Val14 scenarios six changed their continuous metrics in the third or fourth digit (dev PC, 2026-12-04).
+  Every evaluation of section 1.2 ran in workers; `eval/cosim/nuplan_worker.py` pickles each task once for that
+  reason and gives Ray's rows exactly. Set a sequential run (`WORKER=sequential`, for a debugger) only against
+  sequential runs.
+- **Two nuPlan result files compare byte for byte only when their results folders lay on the same file system:**
+  the rows of `scenarios.csv` come in the order in which nuPlan lists its metric files, and the last digit of
+  `overview.csv`'s averages follows that order (a run with its results folder on a memory disk, job 12984: the same
+  1,118 rows in another order, CLS 0.9065511109402586 against 0.9065511109402588). Sort the rows to compare.
 - **Training return:** run 0085's seeds span 5.867 to 5.931. A 1 % criterion equals that spread.
 - **Lane-centre rate in self-play:** seeds of one recipe differ by about 0.010. It rose from 0.809 to 0.830 over a
   run's last quarter and moves by up to 0.05 within 500 epochs of continued training: never set an unfinished
@@ -2168,6 +2302,14 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   time, and the job script retries. If `MPI_Init` ever fails again with the PMIx `gds_shmem2` error or a two-node job
   hangs, these worked around it: `PMIX_MCA_gds=hash`, `OMPI_MCA_pml=ob1`, `OMPI_MCA_btl=self,sm,tcp`,
   `OMPI_MCA_btl_tcp_if_include=192.168.20.0/24`.
+- **Hundreds of processes that open files of CephFS at the same time spend the node's CPU time in the kernel**
+  (2026-12-04, the nuPlan evaluation, section 8.1): 74 % system against 7 % user time with 384 workers, 81 ms for an
+  SQLite query that opens its database against 1 ms from a local disk, two minutes of Python imports before the
+  first task. Reading in bulk is not the problem: 87 GB of databases copy to the job's memory disk at 14 to 18 GB/s
+  when the node has not read them (job 12990), in 3 s when it has. For a job with many workers: copy what they read
+  to `/dev/shm` first (private to the job, counted in its memory, removed with it), fork the workers from one
+  process that has imported everything in place of an interpreter each, and read the system share of `/proc/stat`,
+  not only the load.
 - **CephFS shows a compute node new files late.** A job submitted in the command that created its checkout read an
   empty `CMakePresets.json`. Create the tree in one command and submit in a later one (`test -s CMakePresets.json`).
 - **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
@@ -2423,6 +2565,26 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
+- **The nuPlan evaluation is seven times faster in the working tree; the job scripts themselves have not run on the
+  cluster yet** (user, 2026-12-04: "Try speeding it up then", and whether more than 384 workers help; section 8.1
+  has the measurements and the answer: no). In the working tree: no neighbour cache in nuPlan's shadow env
+  (`src/cosim/cosim_env.cpp`), the forked worker pool (`eval/cosim/nuplan_worker.py`, `worker=forked_pool`), the
+  copies on the node and the scenario count check (`eval/scripts/slurm/eval_nuplan.sh`, `STAGE_DIR`; the kesai
+  script sets `/dev/shm`), Val14's log list, the tests of all of them. **What ran on the cluster** (jobs 12981 to
+  12993 on `rtx-01`, records in the project folder's `experiments/scratch/nuplan_speed/`, 0.7 GB): the clone's
+  programs and job script of commit 2de5c1b with the cache switched off by a Hydra override, the worker pool as
+  the working tree's file, and the copies made by that folder's `job_staged.sbatch`, which does what
+  `eval_nuplan.sh` now does. A copy of the working tree did not go to the cluster (the permission system refused
+  the upload on 2026-12-04; section 9.1's recipe for trees needs the user's word). **To do once the changes are in
+  the cluster's clone:** one reactive and one non-reactive evaluation through the site scripts on a copy of
+  `k_0117_3000`'s model (`experiments/scratch/nuplan_speed/job.sbatch` there runs `3_eval_nuplan_reactive.sh`
+  with `RUN_DIR` in that folder; the first job builds the programs); both must give `scenarios.csv` and
+  `overview.csv` byte-identical to jobs 12709 and 12710 in about 2 min. **Not done, in the order of what they
+  would bring:** the co-simulation servers still link cuBLAS and cuBLASLt (600 MB, through `src/policy`'s
+  parameter layout), which is why the job copies them; the two nuPlan evaluations still take a whole 8-GPU node
+  each for 2 min without using a GPU (one job for both would leave the suite four jobs, which `dev` runs at once);
+  the last third of the simulations' 78 s is the tail of long scenarios; the CARLA and AlpaSim jobs were not
+  looked at for the same file-system pattern (section 9.3).
 - **What a training executes on the tensor cores is not measured** (2026-12-04; section 5, the point on hardware
   counters). The counters were read for `spc_bench` only (the dev PC, and job 12965 on `rtx-01`), where no product
   runs twice after the first update and the first inference pass. A training misses scale predictions all along

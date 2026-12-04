@@ -265,14 +265,18 @@ std::vector<uint8_t> inflate_all(const std::string &compressed) {
 // The lines of <token>.expected.txt that a run of the scenario with the recorded policy outputs makes, in the
 // golden's order; the run's files go to `folder`. Every number is written as Python wrote it (float.hex() for a double,
 // the bits of a float32 as eight hex digits), so equal text is equal bits; the replay header names the city bin as
-// ${CITY_BIN}.
-std::vector<std::string> exact_run_lines(const GoldenIndex &index, const GoldenScenario &scenario, const std::string &folder) {
+// ${CITY_BIN}. more_env_overrides: further env_overrides of the planner's settings, after the recorded ones;
+// neighbor_cache: whether the shadow env was built with the simulator's neighbour cache.
+std::vector<std::string> exact_run_lines(const GoldenIndex &index, const GoldenScenario &scenario, const std::string &folder,
+                                         const std::vector<std::pair<std::string, std::string>> &more_env_overrides = {},
+                                         bool *neighbor_cache = nullptr) {
     fs::remove_all(folder);
     const Expected inputs = load_expected(scenario.token);  // the recorded policy outputs
     const std::vector<spc::JsonValue> messages = scenario_messages(scenario.token, folder, index);
     REQUIRE(spc::json_find(messages[0], "type")->string_value == "setup");
     auto settings = spc::nuplan_settings_from_json(member(messages[0], "settings"));
     REQUIRE(settings.has_value());
+    settings->env_overrides.insert(settings->env_overrides.end(), more_env_overrides.begin(), more_env_overrides.end());
     auto scenario_setup = spc::nuplan_scenario_from_json(member(messages[0], "scenario"));
     REQUIRE(scenario_setup.has_value());
     auto recorded = std::make_shared<RecordedPolicy>();
@@ -283,6 +287,7 @@ std::vector<std::string> exact_run_lines(const GoldenIndex &index, const GoldenS
     REQUIRE(planner.has_value());
     auto setup = (*planner)->setup(*scenario_setup);
     REQUIRE(setup.has_value());
+    if (neighbor_cache != nullptr) *neighbor_cache = (*planner)->env_config().use_neighbor_cache;
     REQUIRE(spc::json_find(messages[1], "type")->string_value == "init");
     auto init = spc::nuplan_init_from_json(messages[1]);
     REQUIRE(init.has_value());
@@ -435,6 +440,26 @@ TEST_CASE(the_planner_reproduces_the_reference_planner_on_real_scenarios) {
         int steps = 0;
         for (const std::string &line : lines) steps += line.starts_with("step ");
         CHECK_EQ(steps, scenario.steps);
+    }
+}
+
+// The shadow env is built without the simulator's neighbour cache (cosim_env.cpp: filling it for every cell of a city
+// map is seconds of start-up per scenario). The goldens were recorded with the cache, so the test above holds the
+// rows written without it against the reference's; here the planner's env_overrides bring the cache back
+// (`use_neighbor_cache: true`, the reference's setting) and every line is the same again.
+TEST_CASE(the_shadow_env_writes_the_same_rows_without_the_neighbour_cache) {
+    const GoldenIndex index = load_index();
+    for (const GoldenScenario &scenario : index.scenarios) {
+        test::note(std::format("{} ({})", scenario.token, scenario.type));
+        bool cache_built = true;
+        const std::vector<std::string> without =
+            exact_run_lines(index, scenario, kOutput + "/" + scenario.token + "_no_cache", {}, &cache_built);
+        CHECK(!cache_built);
+        const std::vector<std::string> with = exact_run_lines(
+            index, scenario, kOutput + "/" + scenario.token + "_cache", {{"use_neighbor_cache", "true"}}, &cache_built);
+        CHECK(cache_built);
+        CHECK_EQ(with.size(), without.size());
+        CHECK(with == without);
     }
 }
 

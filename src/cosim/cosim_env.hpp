@@ -60,7 +60,8 @@ struct CosimNuplanSettings {
     std::vector<std::pair<std::string, std::string>> env_overrides;
 };
 
-// The shadow env of one nuPlan scenario: the run's settings < CLEAN_EVAL_OVERRIDES < COSIM_EVAL_OVERRIDES < the
+// The shadow env of one nuPlan scenario: the run's settings < CLEAN_EVAL_OVERRIDES < COSIM_EVAL_OVERRIDES < no
+// neighbour cache (not in the reference: the same observations without seconds of start-up on a city map) < the
 // planner's env_overrides < its structural keys (one map, one policy agent, num_agents - 1 partner slots, external
 // goals that clear only below goal_speed, the scenario's dt and length, no resampling, no termination, collisions,
 // off-road and red lights ignored), with C_acc = kNuplanEgoAccelCapMps2 / ACCEL_LONG_LIMIT[1].

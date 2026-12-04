@@ -24,7 +24,7 @@ REPO_ROOT = EVAL_ROOT.parent
 REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
 ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # as cluster_env.sh decides it
 REPORTED_SETTINGS = (
-    "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES "
+    "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
     "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME"
 )
@@ -239,6 +239,19 @@ def test_the_nonreactive_script_is_the_reactive_one_with_the_other_challenge(sit
     assert reactive == nonreactive
     assert reactive["CITY_BIN_DIR"] == str(bins["CITY_BIN_DIR"])  # bins of the project folder are used where they are
     assert reactive["NUPLAN_EXP_ROOT"] == str(site["root"] / "experiments" / "nuplan_exp")
+
+
+def test_nuplan_reads_from_the_jobs_memory_disk_on_the_cluster_unless_told_otherwise(site):
+    """The generic job copies what the simulations read into STAGE_DIR: on kesai the job's own memory disk."""
+    settings = {"RUN_DIR": make_run(site["inside"]), **own_city_bins(site)}
+    by_default = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", **settings))
+    assert by_default["STAGE_DIR"] == ("/dev/shm" if ON_KESAI else "")
+    nonreactive = reported(run_site_script(site, "4_eval_nuplan_nonreactive.sh", **settings))
+    assert nonreactive["STAGE_DIR"] == by_default["STAGE_DIR"]
+    switched_off = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", STAGE_DIR="", **settings))
+    assert switched_off["STAGE_DIR"] == ""
+    elsewhere = reported(run_site_script(site, "3_eval_nuplan_reactive.sh", STAGE_DIR="/tmp/a_disk", **settings))
+    assert elsewhere["STAGE_DIR"] == "/tmp/a_disk"
 
 
 def test_the_job_home_starts_with_the_carla_map_cache(site):

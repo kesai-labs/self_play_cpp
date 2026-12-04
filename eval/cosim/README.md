@@ -10,7 +10,9 @@ folder holds it and nothing else:
 | `carla_agent.py` | the agent of both CARLA leaderboards (`--agent eval/cosim/carla_agent.py`; `COSIM_LEADERBOARD=1` for Leaderboard 1.0, `2` for 2.0): reads CARLA, sends the route and every tick's snapshot to `spc_cosim_server`, applies its controls |
 | `nuplan_planner.py` | nuPlan's planner class (Hydra `planner=opengigaflow_planner`, target `nuplan_planner.OpenGigaFlowPlanner`): reads nuPlan's map and objects (CaRL's route correction, the route's lanes, the roadblock goals, the static objects on lanes), sends them to `spc_nuplan_server`, turns its commands into CaRL's `ActionTrajectory`; its docstring holds the protocol |
 | `server_link.py` | starts the C++ server per route or scenario on an inherited socket, and the messages' framing; Python 3.7 |
-| `nuplan_config/` | the Hydra configs that plug the planner into nuPlan: `planner/opengigaflow_planner.yaml` (the planner's settings) and the challenges `simulation/closed_loop_{nonreactive,reactive}_agents_opengigaflow.yaml`; found through `hydra.searchpath=[file://<eval>/cosim/nuplan_config, ...]` with this folder on `PYTHONPATH` |
+| `nuplan_worker.py` | nuPlan's worker pool for the simulations (Hydra `worker=forked_pool`, target `nuplan_worker.ForkedWorkerPool`): workers forked from nuPlan's own process at every `map()`, with the scenarios' maps loaded once before the fork; each task's arguments pickled once, as on the way into a Ray worker (that decides nuPlan's scores, see the module); a task that raises or a worker that dies ends the evaluation with its traceback or its scenario |
+| `nuplan_config/` | the Hydra configs that plug the planner and the worker pool into nuPlan: `planner/opengigaflow_planner.yaml` (the planner's settings), `worker/forked_pool.yaml` and the challenges `simulation/closed_loop_{nonreactive,reactive}_agents_opengigaflow.yaml`; found through `hydra.searchpath=[file://<eval>/cosim/nuplan_config, ...]` with this folder on `PYTHONPATH` |
+| `nuplan_val14_split_logs.txt` | `scenarios 1118`, then the 328 logs of nuPlan's val split that hold the scenarios of CaRL's `val14_split`: the databases `eval_nuplan.sh` copies to the node (the log names of a Val14 run's `runner_report.parquet`, job 12709); a split's list is `nuplan_<split>_logs.txt` |
 | `longest6_no_scenarios.xml` | CaRL's longest6 routes without scenarios (`eval_longest6_v2.sh` with `SCENARIOS=0`) |
 
 Python 3.7 (`carla_agent.py`, `server_link.py`: carla_garage's env), standard library, numpy and each simulator's API
@@ -126,12 +128,13 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
 ### Running
 
 Val14 on a node: `scripts/slurm/eval_nuplan.sh` (site scripts `scripts/kesai/3_` reactive, `4_` non-reactive; all
-1118 scenarios in about 15 minutes per challenge with 36 workers). It builds `spc_nuplan_server` (named by
-`NUPLAN_SERVER_BINARY`) and `spc_cosim_pages`, checks where the planner's modules come from, runs nuPlan's
-`run_simulation.py` with this folder's configs, renders the replay pages and tidies the run; its header lists the
-settings (challenge, split, workers, the eval adjustments below as variables). No simulator binding and no torch in
-nuPlan's processes: a worker with its server needs about 1.1 GB (job 7737). `NUPLAN_RECORD_DIR=<dir>` records every
-message and reply of a scenario.
+1118 scenarios in 2 minutes per challenge with 384 workers on a kesai node, README.md section 8.1). It builds
+`spc_nuplan_server` (named by `NUPLAN_SERVER_BINARY`) and `spc_cosim_pages`, checks where the planner's modules come
+from, copies what the simulations read to the node (`STAGE_DIR`), runs nuPlan's `run_simulation.py` with this
+folder's configs and worker pool, renders the replay pages and tidies the run; its header lists the settings
+(challenge, split, workers, the eval adjustments below as variables). No simulator binding and no torch in nuPlan's
+processes: 384 workers with their servers take 207 GB (job 12991, beside 89 GB of copies). `NUPLAN_RECORD_DIR=<dir>`
+records every message and reply of a scenario.
 
 ### The planner (what the C++ server ports)
 

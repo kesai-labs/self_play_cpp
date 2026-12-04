@@ -144,6 +144,13 @@ std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerCo
     for (const auto &[key, value] : kCosimEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }
+    // Not in the reference: no neighbour cache. The simulator fills it for every grid cell of the map, which on a
+    // whole city takes seconds (6 s for Las Vegas on an idle desktop core: 94 % of the server's time for a scenario,
+    // and the whole of the planner's first call), while one ego reads a few hundred cells in a scenario. Without it
+    // the reference's own function writes the same rows from the same cells in the same order
+    // (tests/sim/c_tests/test_drive_map_cache.c; the goldens of tests/cosim/test_nuplan_planner.cpp were recorded
+    // with the cache). Before env_overrides, so `use_neighbor_cache: true` there brings it back for a comparison.
+    if (auto applied = apply(config, "use_neighbor_cache", "false"); !applied) return std::unexpected(applied.error());
     // _resolve_arch's overrides: env_overrides first, then the structural keys (later keys of one dict win)
     for (const auto &[key, value] : settings.env_overrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());

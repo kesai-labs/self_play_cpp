@@ -29,8 +29,14 @@ CARL_DEVKIT_ROOT=${CARL_DEVKIT_ROOT:-$EXTERNAL_HOME/CaRL/nuPlan}
 NUPLAN_DATA_ROOT=$SHARED_DATA/nuplan
 NUPLAN_MAPS_ROOT=$SHARED_DATA/nuplan/maps
 NUPLAN_EXP_ROOT=$PD/experiments/nuplan_exp  # never the login shell's, which lies outside the project folder
-# CPU-bound; a worker plateaus at ~2 GB with every city map cached: 384 stay under ~770 GB of a kesai node's 1 TB
+# CPU-bound. 384 workers on a kesai node's 240 cores (480 threads for a job): 480 were no faster (Val14's
+# simulations in 79 against 78 s, jobs 12992 and 12991) and take 250 against 207 GB beside the 89 GB of copies.
 THREADS_PER_NODE=${THREADS_PER_NODE:-$([ "$CLUSTER" = kesai ] && echo 384 || echo 128)}
+# What the simulations read is copied to the job's memory disk first and read from there (the generic job's
+# STAGE_DIR: the databases of Val14 are 87 GB of a kesai node's 1 TB, the rest 2 GB): hundreds of workers that open
+# files of the shared file system at once spend their time in the kernel, and the evaluation takes four times as
+# long. STAGE_DIR= (set, empty) reads everything where it is.
+STAGE_DIR=${STAGE_DIR-$([ "$CLUSTER" = kesai ] && echo /dev/shm)}
 WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job refuses a report of its own: REPORT_TO_WANDB=1 reports
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 [ "$CITY_BIN_DIR" != "$SHARED_DATA/nuplan/PufferDrive" ] && EVAL_TAG=_bins$(basename "$CITY_BIN_DIR")

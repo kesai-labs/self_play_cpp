@@ -132,8 +132,21 @@ once (nuPlan keeps failed runners referenced). The job (`eval/scripts/slurm/eval
 `eval/scripts/eval/nuplan_page_data.py` reads what the pages show from nuPlan's parquet metric files (pandas, as the
 reference's `render_obs_html.py` read them) into `obs_html/page_data.json`, then `spc_cosim_pages --nuplan` renders.
 No simulator binding is built for nuPlan any more. `NUPLAN_RECORD_DIR=<dir>` records every message and reply of a
-scenario. A server holds one city bin: Las Vegas (87 MB) peaks at 646 MB per server, 223 MB of which is the program
-and its shared libraries.
+scenario. A server holds one city bin: Las Vegas (87 MB) peaks at 319 MB per server, 223 MB of which is the program
+and its shared libraries (cuBLAS and cuBLASLt, 600 MB on disk, come in through the parameter layout of `src/policy`;
+the server never calls them, and every server start loads them).
+
+**No neighbour cache in nuPlan's shadow env** (`cosim_nuplan_env_setup`, since 2026-12-04; not in the reference). The
+simulator's neighbour cache (`use_neighbor_cache`, the list of road elements around every grid cell of the map) is
+filled for the whole city when the env is made, and one ego reads a few hundred cells in a 15 s scenario. On the
+Las Vegas bin that was 6.2 of the 6.4 s a server ran for a scenario on the dev PC (`cache_neighbor_offsets`, 94 % of
+its samples) and the whole of the planner's first call; without it the setup takes 0.16 s, the 149 steps 0.22
+instead of 0.21 s, and the server peaks at 319 instead of 650 MB. The observations are the same: the reference's own
+function reads the same cells in the same order (`tests/sim/c_tests/test_drive_map_cache.c`), the goldens of
+`test_nuplan_planner` (recorded with the cache) hold bit for bit, a second case of that test runs every golden
+scenario both ways, and Val14 gives byte-identical `scenarios.csv` and `overview.csv` (job 12981 against job 12709).
+`use_neighbor_cache: true` among the planner's `env_overrides` brings the cache back. CARLA's and AlpaSim's shadow
+envs keep it: their maps are a town or a scene, and a server runs for a whole route.
 
 What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `eval/tests/cosim/test_nuplan_planner.py`):
 - **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` (removed 2026-11-25;
