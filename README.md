@@ -3808,7 +3808,8 @@ item here when it is settled.
   in place of 579), `t06_fast` (top speed 40 m/s for all, the map's own limits) and `t06_easy` (all of it, no phantom
   braking or blindness, no lights or signs: can it drive at full speed at all?). Measured by `free_road.py`: today's policy
   there has a mean of 10.1 m/s, and on free road 16.2 m/s of the 30.3 allowed (54 %). Open for round 2: no erratic
-  drivers alone, the reward's and the learning's settings.
+  drivers alone, the reward's and the learning's settings. From round 2 on one job per training (user, 2026-12-07: "In the
+  future submit those as 1 GPU jobs so they get GPUs easier"; `town06_one.sbatch`).
   *AlpaSim's car is not the training's* (2026-12-07; user: "We are evaluating with a different bicycle model than we are
   training with right?"; `experiments/scratch/eval_car/`). AlpaSim moves the ego with a dynamic bicycle model (tyre slip,
   0.1 s lags of steering and acceleration): with the same steering it turns 11 % less at 10 m/s and half as much at 30,
