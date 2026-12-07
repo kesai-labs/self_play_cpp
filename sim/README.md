@@ -403,7 +403,8 @@ back to the reference's for everything else). The first full run with log replay
 12) had it off.
 
 **Red lights by lane** (`sim_vec_env_set_red_light_rule`, `SimFastEnv.red_light_rule`; `SIM_RED_LIGHT_RULE_LINES` by
-default, the reference's; `extensions.red_light_rule` of a training, for self-play and replay alike). The
+default, the reference's; a training sets `extensions.red_light_rule`, lanes by default since 2026-12-07, for self-play
+and replay alike). The
 reference's check (`drive.h` `check_red_light_footprint`) counts every light that is red, within 30 m, with a
 heading within 90 degrees of the agent's, whose stop line the segment from 1 m behind the agent's rear to 0.3 m
 before its front crosses anywhere within the line plus 15 m beyond either end. On CARLA's maps a light stands for a

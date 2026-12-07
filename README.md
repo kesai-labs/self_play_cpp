@@ -191,13 +191,13 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | Muon, momentum 0.98: the defaults from 2026-12-01, with 1 T samples (`k_0109_3000`) | 0.9174 | 0.8853 | 70.19 +- 3.26 | | 69 (257,296) | 0.8190 | 0.7453 |
 | the same with 500 B samples (`k_0114_3000`) | 0.9171 | 0.8922 | 64.43 +- 3.11 | | 121 (148,706) | 0.8159 | 0.7307 |
 | the 500 B run again with the tuned kernels of commit c8c1548 (`k_0120_3000`) | 0.9123 | 0.8787 | 67.76 +- 0.80 | | 84 (211,538) | 0.8269 | 0.7140 |
-| the tuned kernels with 300 B samples: the defaults since 2026-12-04 (`k_0117_3000`) | 0.9066 | 0.8780 | 61.57 +- 2.04 | | 96 (182,778) | 0.8237 | 0.7338 |
+| the tuned kernels with 300 B samples: the defaults of 2026-12-04 to 2026-12-07 (`k_0117_3000`) | 0.9066 | 0.8780 | 61.57 +- 2.04 | | 96 (182,778) | 0.8237 | 0.7338 |
 | the same with log replay on the nuPlan train split, 7 GPUs, seed 1000 (`k_0123_1000`, section 12: self-play score 0.0008 in training) | 0.8580 | 0.8437 | | | | | 0.7905 |
 | the same with the fix of the route's end (`k_0124_1000`, section 12: self-play score 0.63 in training) | 0.9130 | 0.9057 | 64.32 | | 177 (14,162) | 0.8080 | 0.8594 |
 | the same with 8 GPUs and seed 3000 (`k_0124_3000`) | 0.9070 | 0.9111 | 64.37 | | 171 (24,337) | 0.8287 | 0.8818 |
 | `k_0124_1000` with replay goals 35 to 350 m apart (`k_0125_1000`) | 0.9327 | 0.9198 | 70.77 | | 47 (93,514) | 0.8208 | 0.8770 |
 | the same with the red-light rule by lane (its first version), 8 GPUs, seed 3000 (`k_0126_3000`) | 0.9324 | **0.9342** | 63.58 | | 63 (67,687) | 0.8540 | **0.8945** |
-| `k_0125_1000` with the rule by lane's second version (`k_0127_1000`) | **0.9359** | 0.9265 | **72.03** | | 57 (76,243) | 0.8448 | 0.8853 |
+| `k_0125_1000` with the rule by lane's second version: the defaults since 2026-12-07 (`k_0127_1000`) | **0.9359** | 0.9265 | **72.03** | | 57 (76,243) | 0.8448 | 0.8853 |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -890,7 +890,8 @@ one GPU, to `k_0117_3000`'s final return.**
   24,200, collision rate 0.079 against 0.075, offroad rate 0.018 against 0.016, entropy 1.24 against 1.32. The
   final returns differ by 0.034, twice the spread of the three Muon seeds at 1 T (0.016) with one run each: level.
   Against the reference's run 0085 (5.867 to 5.931) it is 0.15 to 0.22 below, as `k_0117_3000` is.
-- Not evaluated and not on wandb (section 12). On the dev PC: the run folder `experiments/k_0122_3000` (final
+- On wandb since 2026-12-07 (`self_play_cpp/k_0122_3000`, group `local_5090`, tag `rtx5090_300b`; a line for each
+  of the 35,763 epochs). Not evaluated (section 12). On the dev PC: the run folder `experiments/k_0122_3000` (final
   model, the best model of epoch 33,650, `metrics.jsonl`, TensorBoard, the programs it ran) and the log
   `experiments/logs/k_0122_3000.log`; `experiments/scratch/local_5090/progress.py` prints these numbers.
 
@@ -947,7 +948,7 @@ ctest --preset release
 ```
 systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 \
 build/release/src/app/spc_train vec.num_envs=16 train.minibatch_size=65536 train.max_minibatch_size=65536 \
-    train.data_dir=experiments/example run_name=example tb=true
+    extensions.log_replay=false train.data_dir=experiments/example run_name=example tb=true
 
 build/release/src/app/spc_bench 393216 393216 16384 3 second_bf16_heads_shared native   # the update, stage by stage
 build/release/src/app/spc_bench peak 30                                               # tensor-core peaks
@@ -963,7 +964,9 @@ build/release/tests/env/env_throughput peak 32 15                               
   and, at the end, `final_model.safetensors`; a run that reached its last step also `training_finished.txt` (one
   line; a run that stopped earlier exits 0 too and has none, and a run that starts in the directory removes it:
   `src/ppo/trainer.hpp`).
-- The defaults train the best configuration with 300 B samples (section 4.3), whose native FP8 products need FP8
+- The defaults train the best configuration with 300 B samples and log replay (section 4.3). Its scenario store,
+  `experiments/log_replay_store_nuplan` (67 GB), is in the cluster's project folder only: on the dev PC a training needs
+  `extensions.log_replay=false`, as above, or another store (`src/replay/README.md`). The native FP8 products need FP8
   tensor cores (sm_120 here); `spc_bench`'s design, FP8 mode and optimizer default to the trainer's too (`second_bf16_heads_shared native
   muon`; its measurements from before 2026-12-01 name them or had `reference disabled adamw`).
 - `runtime.profile_interval_epochs=N` prints the GPU stage table of every N-th epoch;
@@ -976,11 +979,16 @@ build/release/tests/env/env_throughput peak 32 15                               
   and 6.8: what fits; section 1.7: `k_0122_3000` trained 300 B samples in 22 h 34 min at 3.70 M SPS, to
   `k_0117_3000`'s final return). On the dev PC
   `experiments/scratch/local_5090/start_local_run.sh <run name> <train.total_timesteps>` starts or resumes such a
-  run as a systemd user service with a memory cap and the run's own copy of the programs; `systemctl --user stop`
+  run as a systemd user service with a memory cap and the run's own copy of the programs (commit 8376477's unless
+  `PROGRAMS_FROM` names others: from before log replay, so `k_0117_3000`'s settings); `systemctl --user stop`
   ends it after the current epoch with a checkpoint. `progress.py [run name]` beside it prints where the run
   stands, two forecasts of its end and its metrics against `k_0117_3000`'s at the same samples. The script passes
-  no wandb settings: `spc_wandb follow <run folder> --project self_play_cpp` beside the running trainer, or
-  `spc_wandb upload` afterwards, sends the run (`src/wandb/README.md`).
+  no wandb settings: `spc_wandb follow <run folder> --project self_play_cpp --group local_5090` beside the running
+  trainer, or `spc_wandb upload` with the same options afterwards, sends the run (`src/wandb/README.md`), after
+  `export WANDB_API_KEY_FILE=$PWD/.wandb_key; source tools/wandb_env.sh` in the repository's root. The dev PC has
+  its own copy of the key file there since 2026-12-07 (user: "lets download the key drom the cluster to this
+  computer as well"): git ignores it, only the user can read it, and `CLAUDE.md`'s rules for the key hold for it
+  too (never print it, copy it on or put it on a command line; leave it out of copies of the tree).
 - All executables and their arguments: `src/app/README.md`. Every option is documented where it is declared:
   `src/config/trainer_config.hpp`, and the env section in `sim/sim_env_config.h`.
 
@@ -996,8 +1004,9 @@ sbatch -w rtx-06 --ntasks=2 --gres=gpu:2 --cpus-per-task=64 --mem=64G --time=60 
        tools/cluster_train.sbatch train.data_dir=experiments/<name> run_name=<name> <settings>
 ```
 
-A full 8-GPU run of the best configuration, the defaults, with 300 B samples in about 2 h 15 min (each one needs the
-user's word; `dev`, any 8-GPU node):
+A full 8-GPU run of the best configuration, the defaults, with 300 B samples and log replay in about 3 h to 3 h 30 min
+(`k_0124_3000` 2 h 58 min, `k_0126_3000` 3 h 27 min, both with the build; each run needs the user's word; `dev`, any
+8-GPU node; `--mem` holds the store's 67 GB in `/dev/shm` too):
 
 ```
 sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:00 --requeue --open-mode=append \
@@ -1012,11 +1021,14 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   train.tf32=true extensions.shared_network=true extensions.fp8_emulation=all extensions.fp8_gradient_format=e5m2
   extensions.fp8_kernels=native` and, for Muon, `extensions.optimizer=muon`. Since 2026-12-04 the command names no
   sample budget either: the default is 300 B; the runs before trained 1 T unless they named
-  `train.total_timesteps`, and a run to compare with them names `train.total_timesteps=1000000000000`. **A binary
-  built from an older tree trains another configuration with this command** (before 2026-12-01 the reference design
-  with AdamW, before 2026-12-04 1 T samples): before queueing, check that `spc_train --print-config` prints
-  `shared_network: true`, `total_timesteps: 300000000000` and no `optimizer` key. The seven settings of section 4.3
-  with `train.total_timesteps=1000000000000` give the reference design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
+  `train.total_timesteps`, and a run to compare with them names `train.total_timesteps=1000000000000`. Since
+  2026-12-07 it trains log replay beside self-play and counts red lights by lane (section 4.3). **A binary built from
+  an older tree trains another configuration with this command** (before 2026-12-01 the reference design with AdamW,
+  before 2026-12-04 1 T samples, before 2026-12-07 self-play alone): before queueing, check that `spc_train
+  --print-config` prints `shared_network: true`, `total_timesteps: 300000000000`, `log_replay: true` and
+  `red_light_rule: lanes` and no `optimizer` key. The seven settings of section 4.3 with
+  `train.total_timesteps=1000000000000 extensions.log_replay=false extensions.red_light_rule=lines` give the reference
+  design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
   jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
   "invalid tag") and the run would train without its upload, so the trainer refuses such a tag at the start.
 - **Run names** (user, 2026-11-26): new model runs are numbered as the reference's runs were (`k_scaled_0085_1000`):
@@ -1033,8 +1045,8 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 - The script copies `spc_train` and `spc_wandb` into `<run directory>/programs` at the first start and uses those
   copies at every later start, so a requeued run keeps its trainer while the clone changes. Remove the folder to
   restart with the clone's programs.
-- With `extensions.log_replay=true` the script copies the scenario store into the job's `/dev/shm` before the
-  trainer starts (`tools/stage_log_replay_store.sh`; 20 s for the nuPlan split on a node that holds it in its page
+- With log replay (the default since 2026-12-07) the script copies the scenario store into the job's `/dev/shm` before
+  the trainer starts (`tools/stage_log_replay_store.sh`; 20 s for the nuPlan split on a node that holds it in its page
   cache) and hands the trainer the copy, so `--mem` must also hold the store (67 GB): section 12, "Log-replay
   training". `LOG_REPLAY_STAGE=no` reads it from where it is.
 - A full run evaluates itself, one evaluation after the other inside its training job, so they wait for no node of
@@ -1151,11 +1163,11 @@ The defaults (since 2026-12-01) are the rows down to `extensions.fp8_kernels=nat
 Muon. The design table with what each part changes is in `src/policy/README.md`. A model trained with FP8 loads
 without it, and the evaluations run it with bf16 or float32 products.
 
-`extensions.log_replay=true` (off by default) trains the same policy on logged nuPlan and NuRec scenarios beside
-self-play: in a replay worker's sub-environments only the ego is the policy's, every other agent replays its log
-(`src/ppo/README.md`, "Log replay"). It changes the data, not the model. Not trained at full scale yet; on 2 GPUs
-with the store of the whole nuPlan train split and the default ratio of 0.25 self-play's SPS falls by 37 %, the
-rollout being 55 % longer and the update 62 % (section 12 has the numbers and the state).
+`extensions.log_replay=true` (the default since 2026-12-07, section 4.3) trains the same policy on logged scenarios
+beside self-play, by default the nuPlan train split's: in a replay worker's sub-environments only the ego is the
+policy's, every other agent replays its log (`src/ppo/README.md`, "Log replay"). It changes the data, not the model.
+At the default ratio of 0.25 it costs about a third of self-play's SPS (37 % on 2 GPUs, the rollout 55 % longer and the
+update 62 %; section 12).
 
 **Muon** (the user's ablation of 2026-11-26, then the setting `extensions.optimizer=muon`; since 2026-12-01 the
 optimizer of every run, when that setting and AdamW for every parameter went; `src/gpu/muon.hpp`, `src/ppo/README.md`):
@@ -1201,10 +1213,10 @@ the best config the default", section 11). Its design differs from the reference
 | `extensions.shared_network=true` | `false` | one backbone for actor and critic |
 | `extensions.fp8_emulation=all`, `extensions.fp8_kernels=native` | `disabled`, `emulated` | the backbone's products on FP8 operands, on the FP8 tensor cores (sm_120 here); the same model files |
 
-- A run's saved settings that lack one of these keys read as the reference's value (`config_load_run_settings`, which
-  `spc_eval` and the co-simulations' policy servers use): a file lacks the keys that came after it was written (the
-  first runs' `config_full.yaml` has no `extensions` design key, the reference's `config.yaml` no `extensions`
-  section), so every run evaluates as the design it trained.
+- A run's saved settings that lack one of these keys, or one of the training data's below, read as the behaviour before
+  the key existed (`config_load_run_settings`, which `spc_eval` and the co-simulations' policy servers use): a file
+  lacks the keys that came after it was written (the first runs' `config_full.yaml` has no `extensions` design key, the
+  reference's `config.yaml` no `extensions` section), so every run reads as what it trained.
 - **The optimizer has no setting back:** Muon steps the hidden weight matrices and AdamW the rest (section 4.2). AdamW
   for every parameter, the reference's, was `extensions.optimizer=adamw` until 2026-12-01 (user: "you can remove the
   old option"); it remains only as the update's mode for the tests against PyTorch (`PpoSettings::muon`) and in
@@ -1219,6 +1231,27 @@ evaluations in nuPlan, self-play and AlpaSim, not in longest6 (section 1.6); Muo
 (5.99 to 6.00 and 6.26 to 6.27). `config_set_reference_design` sets the design back, not the budget: run 0085's
 recipe also needs `train.total_timesteps=1000000000000`, and so does a run to compare with the 1 T rows of section 1.
 A run's saved settings always hold the budget it trained, so evaluations and resumes are unaffected.
+
+**The training data.** Since 2026-12-07 the defaults train run `k_0127_1000`'s data (user: "ok make k_0127_1000 the new
+default values", section 11): log replay of the nuPlan train split beside self-play (75 B replay steps beside the 300 B
+of self-play), and red lights counted by lane. `config_set_reference_data` sets the first and the last back, which
+makes it self-play as the reference trains it:
+
+| Default here | The reference's value | What differs |
+|---|---|---|
+| `extensions.log_replay=true` | `false` (the reference has no such option) | replay workers beside the self-play workers (section 4.2); about a third of self-play's SPS |
+| `extensions.log_replay_store_dir=experiments/log_replay_store_nuplan`, `extensions.log_replay_dataset_weights=nuplan=1` | none | the nuPlan train split's store in the cluster's project folder (67 GB); until 2026-12-07 `experiments/log_replay_store` with 90 % nuPlan and 10 % NuRec, a store that was never made |
+| `extensions.log_replay_min_goal_spacing=35`, `extensions.log_replay_max_goal_spacing=350` | `null`: env's 20 to 200 m | replay goals as sparse per km as self-play's (section 12, `k_0125_1000`) |
+| `extensions.red_light_rule=lanes` | `lines` | which red lights count, in self-play and replay (`sim/README.md`, "Red lights by lane"); on the CARLA maps as `lines`, in the nuPlan scenes 14 times fewer; the evaluations keep the reference's check |
+
+- On the same seven GPUs, `k_0127_1000` trained in 3 h 44 min with the build (22.5 M self-play and 5.6 M replay SPS, MFU
+  24.7 %) to a final self-play return of 5.445. Against self-play alone (`k_0117_3000`, 8 GPUs, 5.680) it gives up
+  self-play: 76,243 km per infraction against 182,778. It gains on real-world maps and in CARLA's scenarios: nuPlan
+  0.9359 and 0.9265 against 0.9066 and 0.8780, longest6 v2 72.03 against 61.57, AlpaSim 0.8853 against 0.8138
+  (section 1.2; seed and GPU count differ too).
+- The default `train.seed` stays 42, and the GPU count is the job's: `k_0127_1000` ran with seed 1000 on 7 GPUs.
+- Without its store a training with the defaults stops at its start with the store's path (the dev PC has none: section
+  2.3).
 
 **The rest.** Each changes speed, or numbers at seed level, and has a setting that gives the reference's behaviour:
 
@@ -2776,11 +2809,12 @@ On the dev PC the studies' records remain:
   script's `STAGE_DIR` is `/dev/shm`, and `/tmp` is for a job with less memory.
 - **Self-play evaluates 20,000 scenarios** (2026-12-04): "80,000 scenarios reduce this to 20.000 scenarios. So a 4x
   reduction in eval time." (`src/eval/benchmark.yaml`; what it costs in resolution: section 8.3).
-- **Log-replay training is an option, off by default** (2026-12-04; section 12 has the plan and its state). Asked
-  for: joint training on self-play and on logged scenarios in which only the ego is the policy's and every other
-  agent replays its log (nuPlan's train split, and NuRec's train scenes that the AlpaSim evaluation does not use),
-  "this should be an optional feature that I can turn on with a config flag", without the reference's resampling of
-  whole environments (`resample_frequency`) and with an eye on the caches. Decided on the plan:
+- **Log-replay training is an option** (2026-12-04; off by default until 2026-12-07, when run `k_0127_1000`'s settings
+  became the defaults, below; section 12 has the plan and its state). Asked for: joint training on self-play and on
+  logged scenarios in which only the ego is the policy's and every other agent replays its log (nuPlan's train split,
+  and NuRec's train scenes that the AlpaSim evaluation does not use), "this should be an optional feature that I can
+  turn on with a config flag", without the reference's resampling of whole environments (`resample_frequency`) and with
+  an eye on the caches. Decided on the plan:
   - 300 B self-play samples as before plus 75 B replay samples (an 80/20 mix): "Sounds good". A full run of 2 h
     45 min to 3 h 10 min (an estimate) instead of 2 h 13 min "is acceptable".
   - Maps stay loaded for the whole run ("ok for nuPLan"), and every reset takes a new scenario from the whole set:
@@ -2804,17 +2838,21 @@ On the dev PC the studies' records remain:
   `tools/cluster_train.sbatch`, section 2), in place of jobs of their own that wait for 8-GPU nodes after the
   training (those of `k_0124_1000` waited more than a day). The decision of 2026-11-23 (side by side in `dev`) stays
   for a run that has ended without them.
+- **The defaults are run `k_0127_1000`'s settings** (2026-12-07, after that run's evaluations, section 1.2): "ok make
+  k_0127_1000 the new default values." So a training with the defaults runs log replay of the nuPlan train split beside
+  self-play, with replay goals 35 to 350 m apart and red lights counted by lane (section 4.3, "The training data"; its
+  design and budget were the defaults already). The default `train.seed` stays 42, the GPU count is the job's, and the
+  evaluations keep the reference's red-light check.
 
 ## 12. Open at the time of writing (2026-11-25, 19:45)
 
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **`k_0122_3000`, the 300 B run on the dev PC, finished on 2026-12-05 at 19:47 (section 1.7): not evaluated,
-  not on wandb.** Both wait for the user's word. wandb: it trained without `wandb=true`, and the dev PC has no key
-  file; `spc_wandb upload experiments/k_0122_3000 --project self_play_cpp --group <group> --tag <tag>`
-  (`src/wandb/README.md`) sends it from where a key is. Evaluations: the cluster's suite
-  (`eval/scripts/kesai/submit_run_evals.sh`) needs the run folder there (the model is 16 MB).
+- **`k_0122_3000`, the 300 B run on the dev PC (section 1.7), is not evaluated.** That needs the user's word. The
+  cluster's `experiments/k_0122_3000` holds its `config.yaml`, `config_full.yaml` and `metrics.jsonl` (copied on
+  2026-12-07 for a wandb upload from there, which then ran on the dev PC); the suite
+  (`eval/scripts/kesai/submit_run_evals.sh`) needs `final_model.safetensors` (16 MB) there too.
 
 - **AlpaSim of the released weights (opengigaflow v1.0.0: the reference's run 0085, seeds 1000, 2000 and 3000), to
   compare with the numbers of their own evaluation** (user, 2026-12-04: "Is is possible for you to eval the
@@ -3077,8 +3115,8 @@ item here when it is settled.
     changes one place of that code at a time and requires the test to fail (163 mutations: 144 caught, 19
     equivalent, each with its reason).
   - Stage 2, the trainer (`src/ppo/README.md`, "Log replay"; `src/env/README.md`, "Tape workers";
-    `src/config/README.md`): tape workers in the env pool beside the self-play workers, the five settings
-    `extensions.log_replay` (false), `log_replay_store_dir`, `log_replay_ratio` (0.25: 4 replay workers beside the
+    `src/config/README.md`): tape workers in the env pool beside the self-play workers, the five settings (in
+    brackets their defaults then; today's: section 4.3) `extensions.log_replay` (false), `log_replay_store_dir`, `log_replay_ratio` (0.25: 4 replay workers beside the
     16 self-play workers of an env batch), `log_replay_dataset_weights` (`nuplan=0.9,nurec=0.1`) and
     `log_replay_at_fault_collisions_only` (false; the user's ablation), the `log_replay/*` metrics, and the
     advantage filter's counts per source. A line's `step`, `SPS`, the schedules and `environment/*` are self-play's
@@ -3216,12 +3254,12 @@ item here when it is settled.
     the lines are one lane wide (median 4.2 m); the CARLA training maps' lights control 4.94 lanes each, none shares
     a line, and a line spans the approach (median 7.0 m). The 15 m and the missing test of the lane were made for
     CARLA's one light per approach. Every light of both kinds of maps has its controlled lanes
-    (`TrafficControlElement.controlled_lanes`; only the IDM controller reads them). The rule by lane (user,
-    2026-12-06: "yes try your red light idea"): `extensions.red_light_rule=lanes` (`lines`, the reference's, by
-    default), for the self-play and the replay workers; `sim/README.md`, "Red lights by lane". A light counts only
-    for the agent that enters one of its movement lanes, its centre past the line, while the light is red: a
-    controlled lane that reaches more than 3 m past the line is one, the successors of one that ends before are.
-    While the agent fits a movement lane of a light that is not red (within 1.5 m and 20 degrees: the movements
+    (`TrafficControlElement.controlled_lanes`; only the IDM controller reads them). The rule by lane (user, 2026-12-06:
+    "yes try your red light idea"): `extensions.red_light_rule=lanes` (`lines`, the reference's, by default until
+    2026-12-07), for the self-play and the replay workers; `sim/README.md`, "Red lights by lane". A light counts only
+    for the agent that enters one of its movement lanes, its centre past the line, while the light is red: a controlled
+    lane that reaches more than 3 m past the line is one, the successors of one that ends before are. While the agent
+    fits a movement lane of a light that is not red (within 1.5 m and 20 degrees: the movements
     overlap right past a line), that light clears it; an agent on no lane is held to the reference's check; the
     first check after a reset is not judged (the reference ends an episode at its reset when that check finds a
     violation, so an ego that starts in a junction would lose its episode). Measured where the controlled lanes lie:
@@ -3345,7 +3383,7 @@ item here when it is settled.
     was for: on the CARLA maps it counts as the line does and self-play's return and goals are `k_0125_1000`'s
     again; in the logged scenes it counts as rarely as the first version, 14 times less than the line; no evaluation
     differs from `k_0125_1000`'s by more than one evaluation resolves, longest6's red lights within the 1 to 15 of
-    the runs trained by line.
+    the runs trained by line. Its settings are the defaults since 2026-12-07 (section 4.3).
   - **AlpaSim without its renderer** (2026-12-06; `eval/README.md`, "AlpaSim without its renderer"): no AlpaSim
     evaluation since commit 8088a43 ran a scene (jobs 13365, 13465, 13470, 13552 and `k_0126_3000`'s in-job step).
     Without the renderer the job still declared the cameras, which AlpaSim refuses; with no camera (`spc_alpasim
@@ -3388,7 +3426,8 @@ item here when it is settled.
   then `spc_replay_pack check`.
   *What it is.* Next to the 128 self-play workers of a rank, replay workers whose sub-environments each hold one
   logged scenario: the ego is the policy's, every other agent replays its log, and the rows train together with the
-  self-play rows. Off by default (`extensions.log_replay`), and off means today's bytes.
+  self-play rows. Off by default until 2026-12-07 (`extensions.log_replay`), and off means the bytes of a training
+  without it.
   *Design.* The reference's replay mode (`simulation_mode: replay`, `control_mode: control_sdc_only`) loads one
   `.bin` per sub-environment and keeps it; a new scenario means a new environment (`resample_frequency`), which
   reads, allocates and builds a map's grid each time. Here the maps stay loaded (nuPlan's four city maps, one small

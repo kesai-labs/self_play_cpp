@@ -242,14 +242,14 @@ side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/REA
   the ego's episode, where the reference gives that goal again (`sim/README.md`, "`retire_at_route_end`").
   `ReplaySettings::ego_follows_log` (measurements only; no config key sets it) makes the ego replay its own log:
   `tests/env/replay_audit.cpp` measures with it what the logged drivers do in the simulator's terms.
-- **The goals' spacing** (`ReplaySettings::min_goal_spacing`, `max_goal_spacing`; unset in `ReplaySettings` and in a
-  training, `extensions.log_replay_min_goal_spacing` and `log_replay_max_goal_spacing`): `replay_source_open` puts
-  them into the sub-environments' config after `tape_env_config`, so self-play keeps env's (20 to 200 m), and
-  refuses a pair that is no range. The reference's `generate_new_goals_from_route` draws each goal's distance beyond
-  the one before from that range; the observation's scale of the goals' offsets stays self-play's. `replay_audit
-  tape <store> <n> expert retire spacing=<min>,<max>` prints the goals reached per km driven; on the dev PC's
-  200-scenario sample, with the logged ego: 5.63 for 20 to 200 m, 3.25 for 30 to 300, 2.59 for 35 to 350, 2.05 for
-  40 to 400 (README.md section 12).
+- **The goals' spacing** (`ReplaySettings::min_goal_spacing`, `max_goal_spacing`; unset in `ReplaySettings`, and a
+  training sets them from `extensions.log_replay_min_goal_spacing` and `log_replay_max_goal_spacing`, 35 and 350 m by
+  default since 2026-12-07): `replay_source_open` puts them into the sub-environments' config after `tape_env_config`,
+  so self-play keeps env's (20 to 200 m), and refuses a pair that is no range. The reference's
+  `generate_new_goals_from_route` draws each goal's distance beyond the one before from that range; the observation's
+  scale of the goals' offsets stays self-play's. `replay_audit tape <store> <n> expert retire spacing=<min>,<max>`
+  prints the goals reached per km driven; on the dev PC's 200-scenario sample, with the logged ego: 5.63 for 20 to 200
+  m, 3.25 for 30 to 300, 2.59 for 35 to 350, 2.05 for 40 to 400 (README.md section 12).
 - **The red-light rule** (`ReplaySettings::red_light_rule` for the replay workers, `EnvPoolConfig::red_light_rule`
   and `drive_worker_create`'s last argument for the self-play workers; `extensions.red_light_rule` of a training):
   `sim_vec_env_set_red_light_rule` on every `SimVecEnv`, also the new ones a self-play worker's resample creates.

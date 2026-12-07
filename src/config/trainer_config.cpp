@@ -304,6 +304,11 @@ void config_set_reference_design(TrainerConfig &config) {
     config.extensions.fp8_kernels = Fp8KernelsKind::emulated;
 }
 
+void config_set_reference_data(TrainerConfig &config) {
+    config.extensions.log_replay = false;
+    config.extensions.red_light_rule = RedLightRule::lines;
+}
+
 std::expected<RunSettings, std::string> config_load_run_settings(const std::string &run_dir) {
     RunSettings settings;
     settings.path = run_dir + "/config_full.yaml";
@@ -312,7 +317,12 @@ std::expected<RunSettings, std::string> config_load_run_settings(const std::stri
     if (!text) return std::unexpected(text.error());
     auto entries = cfg::parse_yaml_subset(*text, IGNORED_YAML_KEYS);
     if (!entries) return std::unexpected(std::format("{}: {}", settings.path, entries.error()));
+    // a key the file lacks: what the run trained before the key existed (trainer_config.hpp)
     config_set_reference_design(settings.config);
+    config_set_reference_data(settings.config);
+    settings.config.extensions.log_replay_retire_at_route_end = false;
+    settings.config.extensions.log_replay_min_goal_spacing.reset();
+    settings.config.extensions.log_replay_max_goal_spacing.reset();
     if (ConfigResult applied = apply_yaml_entries(settings.config, *entries, settings.path, true); !applied) {
         return std::unexpected(applied.error());
     }

@@ -31,10 +31,14 @@ struct RunResult {
 constexpr const char *REFERENCE_DESIGN =
     "policy.backbone_activation=gelu policy.fp32_heads=true train.tf32=false extensions.encoder_norm=layer_norm "
     "extensions.shared_network=false extensions.fp8_emulation=disabled extensions.fp8_kernels=emulated";
+// The reference's training data (config_set_reference_data's two settings), self-play only: the defaults train with
+// log replay since 2026-12-07, which test_trainer_log_replay.cpp runs on two ranks.
+constexpr const char *REFERENCE_DATA = "extensions.log_replay=false extensions.red_light_rule=lines";
 
 // The tiny configuration of test_trainer.cpp. extra_environment: "NAME=value " pairs in front of the command;
-// extra_overrides: further "section.key=value" arguments, after REFERENCE_DESIGN unless reference_design is false
-// (then the defaults' design). --oversubscribe: inside a one-task Slurm job mpirun sees a single slot.
+// extra_overrides: further "section.key=value" arguments, after REFERENCE_DESIGN and REFERENCE_DATA unless
+// reference_design is false (then the defaults' design and red-light rule, without log replay). --oversubscribe: inside
+// a one-task Slurm job mpirun sees a single slot.
 RunResult run_two_ranks(const std::string &name, const std::string &extra_environment, int epochs,
                         const std::string &extra_overrides = "", bool reference_design = true) {
     fs::path directory = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / name;
@@ -51,7 +55,8 @@ RunResult run_two_ranks(const std::string &name, const std::string &extra_enviro
         "policy.actor_hidden_size=64 policy.critic_hidden_size=64 runtime.measure_tensor_core_peak=false "
         "runtime.pin_workers=false train.stop_after_epochs={} train.data_dir='{}' run_name={} {} {} > '{}' 2>&1",
         extra_environment, SPC_REPO_ROOT, SPC_MPIEXEC, SPC_TRAIN_BINARY, epochs, (directory / "run").string(), name,
-        reference_design ? REFERENCE_DESIGN : "", extra_overrides, log_path.string());
+        reference_design ? std::format("{} {}", REFERENCE_DESIGN, REFERENCE_DATA) : "extensions.log_replay=false",
+        extra_overrides, log_path.string());
     RunResult result{};
     // exit code 75: Open MPI's start-up did not finish in time (src/comm/README.md); it is safe to try again
     for (int attempt = 0; attempt < 3; ++attempt) {

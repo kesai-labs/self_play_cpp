@@ -1,11 +1,13 @@
 // The trainer's configuration: one struct per section of the reference's opengigaflow.yaml, plus `runtime` and
 // `extensions` for settings that exist only in this C++ trainer. Each parameter is declared once, here (the env
 // section in sim/sim_env_config.h, which the simulator shares). Names and order equal the reference YAML
-// (PufferDrive/opengigaflow/config/opengigaflow.yaml), and so do the defaults except the design's and the sample
-// budget: since 2026-12-01 (the user: "Make the best config the default") they give this trainer's best
-// configuration, the one of run k_0109_3000 (README.md section 4.3): ReLU trunk, RMSNorm encoders, bf16 heads, one
-// shared network, native FP8 and Muon; since 2026-12-04 with 300 B samples instead of 1 T, run k_0117_3000's.
-// config_set_reference_design() gives the reference's model; the reference's recipe also needs
+// (PufferDrive/opengigaflow/config/opengigaflow.yaml), and so do the defaults except the design's, the sample
+// budget and the training data: since 2026-12-01 (the user: "Make the best config the default") they give this
+// trainer's best configuration, the one of run k_0109_3000 (README.md section 4.3): ReLU trunk, RMSNorm encoders, bf16
+// heads, one shared network, native FP8 and Muon; since 2026-12-04 with 300 B samples instead of 1 T, run
+// k_0117_3000's; since 2026-12-07 with log replay on the nuPlan train split and red lights counted by lane, run
+// k_0127_1000's (the user: "make k_0127_1000 the new default values"). config_set_reference_design() gives the
+// reference's model and config_set_reference_data() its training data; the reference's recipe also needs
 // train.total_timesteps=1000000000000. The golden files of tests/golden/config pin every default.
 //
 // Parameters the reference has but this trainer cannot honour are still declared, so reference config files load;
@@ -260,9 +262,10 @@ struct ExtensionConfig {
     // null = train.adam_weight_decay. The AdamW parameters keep train.adam_weight_decay either way. The Muon study
     // kept null (0.01): 0 ended at 6.150, 0.1 at 6.205.
     [[=cfg::nonnegative]] std::optional<double> muon_weight_decay;
-    // Log-replay training (user, 2026-12-04; README.md section 12; not in the reference). false, the default: the
-    // self-play training, bit for bit as without the option. true: every env batch gets log-replay workers beside
-    // its self-play workers (env/env_pool.hpp, EnvPoolConfig::replay_workers_per_batch). A replay worker has
+    // Log-replay training (user, 2026-12-04; README.md section 12; not in the reference). false: the self-play
+    // training, bit for bit as without the option. true, the default since 2026-12-07 (run k_0127_1000's settings,
+    // README.md section 4.3): every env batch gets log-replay workers beside its self-play workers
+    // (env/env_pool.hpp, EnvPoolConfig::replay_workers_per_batch). A replay worker has
     // env.num_agents sub-environments of one agent each: the ego of a logged scenario, which the policy drives,
     // among the scenario's other agents, which replay their logs and do not react (sim/replay_tape.h); every
     // episode is another scenario of the scenario store. The replay rows train together with the self-play rows,
@@ -271,22 +274,24 @@ struct ExtensionConfig {
     // self-play's and log_replay/* is the replay workers' (src/ppo/README.md). The replay sub-environments take
     // the env settings that both kinds share (rewards, observations, dt, noise, what an infraction does) and their
     // own for the rest (env/tape_worker.hpp, tape_env_config).
-    bool log_replay = false;
+    bool log_replay = true;
     // The scenario store of log_replay: the directory spc_replay_pack wrote, with store.bin and the folder maps
     // (src/replay/README.md). A relative path is resolved as env.map_dir is (runtime.resource_root, else the
-    // repository's root).
-    [[=cfg::nonempty]] std::string log_replay_store_dir = "experiments/log_replay_store";
+    // repository's root). The default is the nuPlan train split's store in the cluster's project folder (67 GB);
+    // where there is none, as on the dev PC, a training needs extensions.log_replay=false or another store.
+    [[=cfg::nonempty]] std::string log_replay_store_dir = "experiments/log_replay_store_nuplan";
     // Replay agent steps per self-play agent step (user, 2026-12-04: 75 B replay steps beside the 300 B of
     // self-play). An env batch gets round(log_replay_ratio * its self-play workers) replay workers, at least one:
     // 4 beside the 16 of a production batch. The trainer's start-up line has the numbers
     // (trainer_replay_workers_per_batch).
     [[=cfg::positive]] double log_replay_ratio = 0.25;
     // The share of each of the store's datasets among the replay episodes, as name=weight pairs separated by
-    // commas (user, 2026-12-04: 90 % nuPlan, 10 % NuRec). An episode's scenario is drawn from a dataset by weight
-    // and then among the dataset's scenarios, each as likely as any other. Every dataset of the store must be
-    // named, with a finite weight >= 0 and one above 0; a text that does not fit the store ends the start with the
-    // store's dataset names. Empty: every scenario of the store is as likely as any other.
-    std::string log_replay_dataset_weights = "nuplan=0.9,nurec=0.1";
+    // commas. An episode's scenario is drawn from a dataset by weight and then among the dataset's scenarios, each as
+    // likely as any other. Every dataset of the store must be named, with a finite weight >= 0 and one above 0; a text
+    // that does not fit the store ends the start with the store's dataset names. Empty: every scenario of the store
+    // is as likely as any other. The default fits the default store, nuPlan alone (until 2026-12-07
+    // nuplan=0.9,nurec=0.1: user, 2026-12-04, 90 % nuPlan and 10 % NuRec).
+    std::string log_replay_dataset_weights = "nuplan=1";
     // What a collision of the replay ego with an agent that does not react counts as (user, 2026-12-04: "Can you
     // make this a flag to ablate?"). false: every collision is the reference's infraction, also one the ego could
     // not have avoided (a replayed vehicle driving into its rear). true: a collision counts only when the ego is at
@@ -302,13 +307,14 @@ struct ExtensionConfig {
     // The spacing of the replay ego's goals along its route, in m (user, 2026-12-06: "implement the change with the
     // goals"; README.md section 12). Each goal lies a distance drawn uniformly from [min, max] along the route beyond
     // the one before, the first beyond the ego, as env.min_goal_spacing and env.max_goal_spacing space them, which stay
-    // self-play's. null: env's, the reference's replay (20 to 200 m). With the same spacing replay pays more than twice
+    // self-play's. null: env's, the reference's replay (20 to 200 m); 35 to 350 m are the default since 2026-12-07
+    // (run k_0125_1000's, then k_0127_1000's). With the same spacing replay pays more than twice
     // self-play's goals per km driven, because self-play starts every set of goals at a random place on the map
     // (run k_0124_1000: 6.35 against 2.85), and with gamma = 0.999 the replay rows' values follow that rate. The
     // observation scales the goals' offsets as self-play's (env.obs_norm_goal_offset_m). The two must make a range,
     // min <= max, with env's value for one that is null.
-    [[=cfg::nonnegative]] std::optional<double> log_replay_min_goal_spacing;
-    [[=cfg::positive]] std::optional<double> log_replay_max_goal_spacing;
+    [[=cfg::nonnegative]] std::optional<double> log_replay_min_goal_spacing = 35.0;
+    [[=cfg::positive]] std::optional<double> log_replay_max_goal_spacing = 350.0;
     // Which red lights count in training, in self-play and in log replay (user, 2026-12-06: "the challenge is to have
     // a red light infraction test that cant be cheated and has (almost) no false positive"; README.md section 12,
     // "Red lights in the logged scenes"). lines: the reference's, every red light whose stop line, extended by 15 m
@@ -316,10 +322,10 @@ struct ExtensionConfig {
     // counts the lights of the neighbouring lanes and the other movements of the agent's own line. lanes: the same
     // footprint test, a red light counted only for an agent whose movement it governs, on its approach lane at once
     // (CARLA's maps: the reference's verdicts), else by the movement lane the agent takes past the line
-    // (sim/fast_step.h, "Red lights by lane"); an agent on no lane is held to the reference's check. Until 2026-12-07
-    // lanes counted an entry into a red light's movement lane past its line instead (k_0126_3000; README.md section
-    // 12). The evaluations keep the reference's.
-    RedLightRule red_light_rule = RedLightRule::lines;
+    // (sim/fast_step.h, "Red lights by lane"); an agent on no lane is held to the reference's check. lanes is the
+    // default since 2026-12-07 (run k_0127_1000's); until that day lanes counted an entry into a red light's movement
+    // lane past its line instead (k_0126_3000; README.md section 12). The evaluations keep the reference's.
+    RedLightRule red_light_rule = RedLightRule::lanes;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the
@@ -471,13 +477,20 @@ ConfigResult config_apply_override(TrainerConfig &config, std::string_view assig
 // extensions.fp8_kernels=emulated). The optimizer stays Muon: AdamW for every parameter is no longer a setting.
 void config_set_reference_design(TrainerConfig &config);
 
+// Sets the training data to the reference's, which the defaults are not since 2026-12-07: self-play only
+// (extensions.log_replay=false) with the reference's red-light check (extensions.red_light_rule=lines). The other
+// log-replay settings stay as they are; without log replay they are not read.
+void config_set_reference_data(TrainerConfig &config);
+
 // The settings of a finished run, for the programs that evaluate its models (spc_eval, the co-simulations' policy
 // servers): <run_dir>/config_full.yaml, else <run_dir>/config.yaml (the reference's own runs write only that).
-// A key the file does not hold takes the reference's value where config_set_reference_design sets one, so that every
-// file reads as the design its run trained: a file lacks the keys that did not exist when it was written (the
-// reference's config.yaml lacks all of `extensions`; run 1's config_full.yaml has no `extensions` design keys either),
-// and each of these keys had the reference's value as its default until 2026-12-01. Every other missing key takes
-// its default. Removed settings (extensions.optimizer) are read and dropped.
+// A key the file does not hold takes the value of the behaviour before the key existed where that is not the default,
+// so that every file reads as what its run trained: a file lacks the keys that did not exist when it was written (the
+// reference's config.yaml lacks all of `extensions`; run 1's config_full.yaml has no `extensions` design keys either).
+// Those keys are the design's and the training data's (config_set_reference_design, config_set_reference_data),
+// extensions.log_replay_retire_at_route_end (false before 2026-12-05, as k_0123_1000 trained) and
+// extensions.log_replay_min_goal_spacing and _max_goal_spacing (null, env's, before 2026-12-06). Every other missing
+// key takes its default. Removed settings (extensions.optimizer) are read and dropped.
 struct RunSettings {
     TrainerConfig config;
     std::string path;  // the file read

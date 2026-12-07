@@ -67,4 +67,7 @@ Example (dev PC, 32 GB GPU):
 
     systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 \
     build/release/src/app/spc_train vec.num_envs=16 train.minibatch_size=65536 train.max_minibatch_size=65536 \
-        train.data_dir=experiments/example run_name=example tb=true
+        extensions.log_replay=false train.data_dir=experiments/example run_name=example tb=true
+
+(`extensions.log_replay=false`: the defaults train with log replay since 2026-12-07, whose store is on the cluster
+only, README.md section 2.3)

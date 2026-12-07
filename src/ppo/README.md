@@ -149,10 +149,10 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   of its own" instead (`a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_uses`).
 
 ## Log replay
-`extensions.log_replay` (not in the reference; off by default, and off changes nothing: `test_trainer_log_replay`)
-trains the same policy on logged scenarios beside self-play. In a logged scenario only the ego is the policy's;
-every other agent replays its log (`sim/sim_api.h`, "Tape environments"; `src/env/README.md`, "Tape workers"; the
-data and its store: `src/replay/README.md`).
+`extensions.log_replay` (not in the reference; on by default since 2026-12-07, README.md section 4.3; off is the
+self-play training bit for bit: `test_trainer_log_replay`) trains the same policy on logged scenarios beside self-play.
+In a logged scenario only the ego is the policy's; every other agent replays its log (`sim/sim_api.h`, "Tape
+environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src/replay/README.md`).
 
 - **Workers.** Every env batch gets `trainer_replay_workers_per_batch` replay workers beside its self-play workers:
   `extensions.log_replay_ratio` times the batch's self-play workers, rounded, at least one. The default 0.25 gives 4

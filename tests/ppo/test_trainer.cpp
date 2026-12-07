@@ -46,10 +46,16 @@ constexpr const char *REFERENCE_DESIGN_OVERRIDES[] = {
     "extensions.fp8_kernels=emulated",
 };
 
-// The tiny configuration with the reference's design (and Muon, the trainer's only optimizer).
+// The reference's training data as overrides: config_set_reference_data's two keys, self-play only and red lights by
+// the reference's check. The defaults train with log replay since 2026-12-07, which needs a scenario store:
+// test_trainer_log_replay.cpp trains them with one.
+constexpr const char *REFERENCE_DATA_OVERRIDES[] = {"extensions.log_replay=false", "extensions.red_light_rule=lines"};
+
+// The tiny configuration with the reference's design and training data (and Muon, the trainer's only optimizer).
 TrainerConfig tiny_config(const std::string &data_dir) {
     TrainerConfig config;
     config_set_reference_design(config);
+    config_set_reference_data(config);
     for (const char *override_text : TINY_OVERRIDES) {
         ConfigResult result = config_apply_override(config, override_text);
         if (!result) test::note(result.error());
@@ -92,12 +98,15 @@ struct BinaryRun {
 
 // Starts the trainer binary on the tiny configuration for one epoch: for runs that must end with an error, which
 // ends the process. extra_overrides: further "section.key=value" arguments. reference_design: the reference's design
-// first (as tiny_config), else the defaults' (the best configuration).
+// and training data first (as tiny_config), else the defaults' (the best configuration) without log replay.
 BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &extra_overrides,
                              bool reference_design = true) {
     std::string command = std::format("SPC_RESOURCE_ROOT='{}' '{}' train", SPC_REPO_ROOT, SPC_TRAIN_BINARY);
     if (reference_design) {
         for (const char *override_text : REFERENCE_DESIGN_OVERRIDES) command += std::format(" {}", override_text);
+        for (const char *override_text : REFERENCE_DATA_OVERRIDES) command += std::format(" {}", override_text);
+    } else {
+        command += " extensions.log_replay=false";
     }
     for (const char *override_text : TINY_OVERRIDES) command += std::format(" {}", override_text);
     const std::string log_path = data_dir + "_binary.log";
@@ -649,9 +658,17 @@ TEST_CASE(the_defaults_train_the_best_configuration_with_muon_reproducibly) {
         }
         config_set_reference_design(by_call);
         CHECK(config_to_yaml(by_overrides, true) == config_to_yaml(by_call, true));
+        for (const char *override_text : REFERENCE_DATA_OVERRIDES) {
+            REQUIRE(config_apply_override(by_overrides, override_text).has_value());
+        }
+        config_set_reference_data(by_call);
+        CHECK(config_to_yaml(by_overrides, true) == config_to_yaml(by_call, true));
     }
+    // the defaults without log replay, which needs a store (test_trainer_log_replay.cpp trains them with it), so with
+    // red lights by lane
     auto defaults = [](const std::string &dir) {
         TrainerConfig config;
+        config.extensions.log_replay = false;
         for (const char *override_text : TINY_OVERRIDES) {
             REQUIRE(config_apply_override(config, override_text).has_value());
         }

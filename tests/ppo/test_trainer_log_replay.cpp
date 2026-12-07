@@ -43,11 +43,12 @@ constexpr const char *TINY_OVERRIDES[] = {
 };
 constexpr int64_t kSelfPlayRows = 2 * 64 * 16;  // per epoch
 
-// The reference's design as overrides (config_set_reference_design), for the binary's command line.
-constexpr const char *REFERENCE_DESIGN_OVERRIDES[] = {
+// The reference's design and training data as overrides (config_set_reference_design, config_set_reference_data), for
+// the binary's command line.
+constexpr const char *REFERENCE_OVERRIDES[] = {
     "policy.backbone_activation=gelu", "policy.fp32_heads=true",         "train.tf32=false",
     "extensions.encoder_norm=layer_norm", "extensions.shared_network=false", "extensions.fp8_emulation=disabled",
-    "extensions.fp8_kernels=emulated",
+    "extensions.fp8_kernels=emulated", "extensions.log_replay=false", "extensions.red_light_rule=lines",
 };
 
 // The store of the tests above the simulator: four NuRec scenes (dataset nurec) and two synthetic scenarios
@@ -66,10 +67,11 @@ std::string log_replay_overrides(const char *ratio = "1") {
                        training_store().directory, ratio);
 }
 
-// The tiny configuration with the reference's design, without log replay.
+// The tiny configuration with the reference's design and training data: without log replay, red lights by line.
 TrainerConfig tiny_config(const std::string &data_dir) {
     TrainerConfig config;
     config_set_reference_design(config);
+    config_set_reference_data(config);
     for (const char *override_text : TINY_OVERRIDES) {
         ConfigResult result = config_apply_override(config, override_text);
         if (!result) test::note(result.error());
@@ -146,10 +148,11 @@ struct BinaryRun {
     std::string output;
 };
 
-// The trainer binary on the tiny configuration with the reference's design for one epoch, with its output.
+// The trainer binary on the tiny configuration with the reference's design and training data for one epoch, with its
+// output.
 BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &extra_overrides) {
     std::string command = std::format("SPC_RESOURCE_ROOT='{}' '{}' train", SPC_REPO_ROOT, SPC_TRAIN_BINARY);
-    for (const char *override_text : REFERENCE_DESIGN_OVERRIDES) command += std::format(" {}", override_text);
+    for (const char *override_text : REFERENCE_OVERRIDES) command += std::format(" {}", override_text);
     for (const char *override_text : TINY_OVERRIDES) command += std::format(" {}", override_text);
     const std::string log_path = data_dir + "_binary.log";
     command += std::format(" train.data_dir='{}' run_name={} train.stop_after_epochs=1 {} > '{}' 2>&1", data_dir,
@@ -163,6 +166,7 @@ BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &ext
 
 TEST_CASE(replay_workers_per_env_batch_follow_the_ratio_and_are_at_least_one) {
     TrainerConfig config;
+    config.extensions.log_replay = false;
     for (int workers_per_batch : {1, 8, 16, 64}) {
         CHECK_EQ(trainer_replay_workers_per_batch(config, workers_per_batch), 0);
     }
@@ -250,6 +254,46 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_do_not_count_as_steps)
         CHECK_EQ(number_of(self_play_lines[epoch], "step"), number_of(lines[epoch], "step"));
         CHECK_EQ(number_of(self_play_lines[epoch], "learning_rate"), number_of(lines[epoch], "learning_rate"));
     }
+}
+
+// The defaults are run k_0127_1000's settings since 2026-12-07 (README.md section 4.3): the best configuration's design
+// with log replay beside self-play, the replay ego retired at its route's end, its goals 35 to 350 m apart, and red
+// lights counted by lane. They train reproducibly bit for bit; only the store and its datasets' weights are the test's.
+TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly) {
+    auto defaults = [](const std::string &dir) {
+        TrainerConfig config;
+        for (const char *override_text : TINY_OVERRIDES) {
+            REQUIRE(config_apply_override(config, override_text).has_value());
+        }
+        config.extensions.log_replay_store_dir = training_store().directory;
+        config.extensions.log_replay_dataset_weights = "nurec=1,synthetic=1";
+        config.train.data_dir = dir;
+        config.run_name = fs::path(dir).filename().string();
+        ConfigResult valid = config_validate(config);
+        if (!valid) test::note(valid.error());
+        REQUIRE(valid.has_value());
+        return config;
+    };
+    const std::string first_dir = fresh_dir("trainer_replay_defaults_first");
+    const std::string second_dir = fresh_dir("trainer_replay_defaults_second");
+    run(defaults(first_dir), 2);
+    run(defaults(second_dir), 2);
+    const std::string model = file_text(first_dir + "/final_model.safetensors");
+    CHECK(model.size() > 100000);
+    CHECK(model == file_text(second_dir + "/final_model.safetensors"));
+    const std::string full_yaml = file_text(first_dir + "/config_full.yaml");
+    for (const char *line : {"  shared_network: true\n", "  fp8_kernels: native\n", "  log_replay: true\n",
+                             "  log_replay_retire_at_route_end: true\n", "  log_replay_min_goal_spacing: 35.0\n",
+                             "  log_replay_max_goal_spacing: 350.0\n", "  red_light_rule: lanes\n"}) {
+        if (full_yaml.find(line) == std::string::npos) test::note(std::format("config_full.yaml has no \"{}\"", line));
+        CHECK(full_yaml.find(line) != std::string::npos);
+    }
+    // the default ratio of 0.25 gives each env batch of one self-play worker one replay worker: as many replay rows
+    const std::vector<std::string> lines = lines_of(file_text(first_dir + "/metrics.jsonl"));
+    REQUIRE(lines.size() == 2u);
+    CHECK_EQ(number_of(lines[1], "step"), 2.0 * static_cast<double>(kSelfPlayRows));
+    CHECK_EQ(number_of(lines[1], "log_replay/agent_steps"), 2.0 * static_cast<double>(kSelfPlayRows));
+    CHECK(number_of(lines[1], "log_replay/kept_share") > 0.0);
 }
 
 // Off means off: while extensions.log_replay is false its other settings are not read, whatever they say.
@@ -374,12 +418,9 @@ TEST_CASE(the_at_fault_option_logs_the_collisions_it_excused) {
 
 #ifdef SPC_TRAIN_BINARY
 TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_that_do_not_fit) {
-    // with the replay goals' spacing of its own (the default is env's, the line of every other run says 20 to 200) and
-    // the red-light rule by lane (the default is the reference's)
-    const BinaryRun with_replay = run_trainer_binary(
-        fresh_dir("trainer_replay_says"),
-        log_replay_overrides() + " extensions.log_replay_min_goal_spacing=35 extensions.log_replay_max_goal_spacing=350"
-                                 " extensions.red_light_rule=lanes");
+    // with the defaults' goal spacing and, the reference's training data having red lights by line, the defaults' rule
+    const BinaryRun with_replay =
+        run_trainer_binary(fresh_dir("trainer_replay_says"), log_replay_overrides() + " extensions.red_light_rule=lanes");
     if (with_replay.exit_code != 0) test::note(with_replay.output);
     REQUIRE(with_replay.exit_code == 0);
     const auto has = [](const BinaryRun &binary_run, std::string_view text) {
@@ -421,9 +462,8 @@ TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_
         fresh_dir("trainer_replay_default_weights"),
         std::format("extensions.log_replay=true extensions.log_replay_store_dir='{}'", training_store().directory));
     CHECK(default_weights.exit_code != 0);
-    CHECK(has(default_weights, "creating the environments: log-replay dataset weights \"nuplan=0.9,nurec=0.1\": the "
-                               "store has no dataset \"nuplan\"; the store's datasets: nurec (4 scenarios), synthetic "
-                               "(2 scenarios)"));
+    CHECK(has(default_weights, "creating the environments: log-replay dataset weights \"nuplan=1\": the store has no "
+                               "dataset \"nuplan\"; the store's datasets: nurec (4 scenarios), synthetic (2 scenarios)"));
     const BinaryRun no_ratio = run_trainer_binary(fresh_dir("trainer_replay_no_ratio"),
                                                   log_replay_overrides("0"));
     CHECK(no_ratio.exit_code != 0);
