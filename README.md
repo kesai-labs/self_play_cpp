@@ -196,8 +196,9 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | the same with the fix of the route's end (`k_0124_1000`, section 12: self-play score 0.63 in training) | 0.9130 | 0.9057 | 64.32 | | 177 (14,162) | 0.8080 | 0.8594 |
 | the same with 8 GPUs and seed 3000 (`k_0124_3000`) | 0.9070 | 0.9111 | 64.37 | | 171 (24,337) | 0.8287 | 0.8818 |
 | `k_0124_1000` with replay goals 35 to 350 m apart (`k_0125_1000`) | 0.9327 | 0.9198 | 70.77 | | 47 (93,514) | 0.8208 | 0.8770 |
-| the same with the red-light rule by lane (its first version), 8 GPUs, seed 3000 (`k_0126_3000`) | 0.9324 | **0.9342** | 63.58 | | 63 (67,687) | 0.8540 | **0.8945** |
+| the same with the red-light rule by lane (its first version), 8 GPUs, seed 3000 (`k_0126_3000`) | 0.9324 | **0.9342** | 63.58 | | 63 (67,687) | 0.8540 | 0.8945 |
 | `k_0125_1000` with the rule by lane's second version: the defaults since 2026-12-07 (`k_0127_1000`) | **0.9359** | 0.9265 | **72.03** | | 57 (76,243) | 0.8448 | 0.8853 |
+| the same with 10 % of the replay episodes from NuRec (`k_0128_1000`) | 0.9301 | 0.9225 | 63.84 | | 55 (78,867) | 0.8183 | **0.9001** |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -226,7 +227,8 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   without its renderer"): `k_0123_1000` 0.7905 (job 13659: 2.58 km between at-fault incidents, relative progress
   0.73), `k_0124_1000` 0.8594 (job 13658: 8.59 km, 0.77), `k_0124_3000` 0.8818 (job 13657: 8.75 km, 0.79),
   `k_0125_1000` 0.8770 (job 13655: 5.45 km, 0.80), `k_0126_3000` 0.8945 (job 13656: 11.83 km, 0.79), `k_0127_1000`
-  0.8853 (job 13714: 8.72 km, 0.80), against `k_0117_3000`'s 0.8138 (5.36 km, 0.83) and run 0085's 0.8898 (8.80 km,
+  0.8853 (job 13714: 8.72 km, 0.80), `k_0128_1000` with NuRec 0.9001 (job 13840: 6.25 km, 0.85; section 12), against
+  `k_0117_3000`'s 0.8138 (5.36 km, 0.83) and run 0085's 0.8898 (8.80 km,
   0.88): log replay raises AlpaSim's score by having fewer at-fault incidents at a little less progress.
 - How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
   the square root of N, three seeds of one recipe gave 57, 120 and 136, and one longest6 evaluation resolves about 5
@@ -3750,6 +3752,86 @@ item here when it is settled.
   0a2a1de: without the road lists on demand, which change no number, so each start loads the maps for 6.5 minutes and a
   rank holds 35 GiB. nuPlan and self-play in its training job, longest6 v2 and AlpaSim after it. Told to the user before:
   each NuRec scene is replayed about 65,000 times in it, a nuPlan scenario about 6,000 times, and NuRec's 130 km/h limits.
+  *Its training* ended at 18:00 after 3 h 16 min. Median of the last 20 epochs: return 5.22 (`k_0127_1000` 5.46), goals 6.24
+  (6.45). It trained on far fewer transitions: the filter kept 17 % in the second half of the run (32 %), and only 5 to 8 %
+  in the worst twentieth of those epochs. `k_0129_1000` does the same.
+  *AlpaSim, what NuRec is for* (user, 2026-12-07: "the point of neurec data was to improve the alpasim score"): 0.9001, the
+  best so far, 0.015 +- 0.016 above `k_0127_1000` scene by scene. A scene scores 0 after an at-fault collision, leaving the
+  road or leaving the logged corridor sideways, else its progress / 0.8, at most 1. NuRec raised the progress: 0.871 of the
+  human's in the scored parts (0.058 +- 0.007 above `k_0127_1000`; the three runs without NuRec 0.80 to 0.82), and 339 of
+  the 400 scenes have the full score (299 to 307). It did not make the ego fail less: 34 scenes at 0 (34, 21 and 28 in
+  `k_0125_1000`, `k_0126_3000` and `k_0127_1000`), 22 of them out of the corridor, 9 off the road, 3 at-fault collisions. The
+  other 366 average 0.984, so what is left to gain is in the scenes at 0.
+  *longest6 v2* 63.84 (`k_0127_1000` 72.03): 12 red lights (5; `k_0126_3000` 21, `k_0125_1000` 1), 24 vehicle collisions (8;
+  22 and 34), 40 scenario timeouts (24; 39 and 15).
+  *What still fails on AlpaSim and nuPlan* (2026-12-07; user: "Analyze the remaining infractions on alpasim and nuplan and
+  give me a report"; the dev PC's `experiments/k_0128_1000/infraction_report/index.html` with a picture of every case,
+  scripts in `experiments/scratch/k_0128_report/`). *AlpaSim*, 10.0 points lost: 4.2 on highways (14 scenes at 0, 16 with
+  partial scores), 2.5 in turns (10 scenes), 1.5 by the evaluation itself (6: goals that do not follow the human's log, the
+  steering restarted from zero at the handover in a curve), 1.8 elsewhere. *nuPlan*, 7.0 points reactive and 7.7
+  non-reactive: 34 and 38 scenarios at 0 cost 3.0 and 3.4, less progress than the human in ordinary scenarios 2.4 and 1.7.
+  17 of the 34 and 8 of the 38 are also at 0 in at least 7 of 8 other runs (reactive: the car ahead stands still at the
+  first frame in 8 of the 9 crashes within 1.8 s). Ours: in 10 scenarios of each mode the ego stands with nothing within 6
+  m ahead and, but for part of one, no red light; in 11 non-reactive ones it pulls out of a standing queue and touches a car.
+  *Highways:* the ego slows down with a free road ahead, and then leaves its lane for the recorded cars behind it. In this
+  trainer's simulator too: 0.66 times the human's speed in NuRec's highway passes (human 20 m/s and more), and 18 m/s where
+  the drawn top speed (C_vel) allows 37 to 40. Not the main cause: road edges seen only
+  25 to 50 m ahead on wide highways (2 m/s).
+  *Why it does not drive faster* (2026-12-07; user: is the 0.3 s step too long at 130 km/h? and Town06 has fast roads too;
+  `experiments/scratch/highway_speed/`, `k_0128_1000`'s final model). *Not the step:* the best possible controller with our
+  lateral actions and the simulator's pose noise keeps a straight lane within 0.27 m 99 % of the time at 36 m/s and 0.3 s
+  (0.15 m at 10 m/s); AlpaSim asks for an action every 0.1 s. *Not a lack of fast roads* (an earlier guess): 86 % of
+  Town06's lane metres have a 29 m/s limit, and in self-play there, on a straight road free for 150 m with 25 to 37 m/s
+  allowed, the agents drive 12 m/s (15 without a light or sign ahead and with the last goal 300 m away and more); 0.1 % of
+  all steps are at 25 m/s or more. *Little pays for speed:* the velocity term is the same from 2.5 m/s on, so only the discount
+  does. Being a second faster is worth the reward rate, on Town06 0.018 (a goal every 565 m), whatever gamma is; an
+  infraction costs about 7 (1.7 and the value of 5.3). One more push on the gas has no measurable advantage there (below
+  0.02, the filter's threshold is 0.18). *And it cannot drive fast yet:* on NuRec's highways (218 scenes, 1,317 passes whose
+  top speed allows the human's), held at the human's speed while the policy steers, it leaves the road in 7.1 % of the
+  passes (0.1 % at its own speed) and hits the car ahead in 11 % (mostly after a lane change the speed control did not know
+  of). Probabilities tilted towards the gas by e: +1 m/s and +0.04 +- 0.015 a pass on NuRec, no gain on Town06; by e^2 a
+  loss in both. So "faster passes earn more" (1.71 against 1.05), read off the recorded passes, was no effect of the speed.
+  *A candidate: the scripted pedestrians* (30 % as many as cars; `drive.h` `place_scripted_pedestrian`). 40 % of their
+  appearances step out 10 to 14 m ahead of a moving car (1.5 m more per lane), whatever its speed and the road's limit,
+  timed to meet it. In the lane at the kerb even a driver who knows the walk and brakes, holds or accelerates cannot avoid
+  43 % of them at 8 m/s, 85 % at 10, 43 % at 14, 9 % at 20 and none at 30; below 6 m/s all (`town06_test/pop_in_risk.py`;
+  no swerving). So learning to drive faster leads through a dangerous band. Not proven: the trained policy drives no
+  faster where there are none (its habit stays).
+  *More samples are not the answer:* mean speed 5.3 m/s at the end of the 100 B run `k_0119_3000`, 5.8 at 300 B, 6.0 at 500 B.
+  *The Town06 test* (user, 2026-12-07: "setup a simple setting with only training in Town 06 and eval in self-play in town
+  06 ... get the whole thing under 1 hour ... And then we systematically test different hypothesis", with the average speed
+  per agent as a metric; `experiments/scratch/town06_test/` here and on the cluster). Seven one-GPU trainings side by side
+  in one 7-GPU job on `rtx-06` (`town06.sbatch`), 14.3 B samples each on Town06's 16 variants, self-play only, seed 1000, one
+  change each. They have as many updates as a 100 B run on 7 GPUs, and more samples on Town06 than such a run gives it
+  (an eighth). Round 1 (job 13948, queued 20:18): `t06_base`, `t06_noped` (no pedestrians), `t06_nostop` (the last goal
+  counts at any speed), `t06_sparse` (at most 8 cars on the map), `t06_goals` (goals along the own route: one every 114 m
+  in place of 579), `t06_fast` (top speed 40 m/s for all, the map's own limits) and `t06_easy` (all of it, no phantom
+  braking or blindness, no lights or signs: can it drive at full speed at all?). Measured by `free_road.py`: today's policy
+  there has a mean of 10.1 m/s, and on free road 16.2 m/s of the 30.3 allowed (54 %). Open for round 2: no erratic
+  drivers alone, the reward's and the learning's settings.
+  *AlpaSim's car is not the training's* (2026-12-07; user: "We are evaluating with a different bicycle model than we are
+  training with right?"; `experiments/scratch/eval_car/`). AlpaSim moves the ego with a dynamic bicycle model (tyre slip,
+  0.1 s lags of steering and acceleration): with the same steering it turns 11 % less at 10 m/s and half as much at 30,
+  and its rear axle cuts corners, while the trainer's car moves along its heading at its centre. The driver sends the
+  steering of the trainer's model uncorrected; nuPlan's planner inverts its model's lags. `closed_loop.cpp` runs the
+  evaluation's driver and network in its 400 scenes with a car of choice and AlpaSim's scoring rule. With AlpaSim's model
+  it repeats the evaluation (32 of the 34 failed scenes fail again, mostly within 0.3 s of the same moment, and 6 others).
+  Five slightly different starts each: 38.0 failed scenes a run with AlpaSim's car, 24.6 with the trainer's, 25.0 with
+  AlpaSim's and commands that cancel slip and lags (score +0.032 +- 0.008; highways 19.2 to 12.0 of 77 failed), 33.0 with
+  the slip alone cancelled (+0.012 +- 0.007). Of the ten failed turns, four fail with every car (decisions), three right
+  turns that cut the corner pass only with the trainer's car, three borderline ones only with the corrected commands.
+  Nothing is changed: correcting the commands in `alpasim_driver.cpp` is the user's call, to be confirmed by AlpaSim itself.
+  *Why so few transitions: the critic's values in NuRec's scenes* (2026-12-07,
+  `experiments/scratch/nurec_advantages/`: `k_0128_1000`'s final
+  model in 12,000 episodes each on the dev PC's store). The filter's threshold is 1 % of the running largest |advantage|,
+  one transition per rank and epoch, and every rank trims to the rank that keeps least. A crash loses the critic's value,
+  and that is 12.1 on average in NuRec's scenes (nuPlan 3.3), so the largest |advantage| rose from 15 to 20 and more.
+  Two reasons. (1) The log's end pays the critic's own value of the last observation, so a scene that is known is worth
+  its own rewards for ever, 15.6 times those of a pass: 10.5 for NuRec (0.67 a pass, the critic says 12.0) and 4.5 for
+  nuPlan's sample (0.29, 3.2). (2) Nothing holds that value: in six of 1,663 scenes it has run away, to 154 in scene 910,
+  whose passes earn 0.02. There it grows by 7 to 9 % along a pass, as a value does that only feeds on itself (1 / gamma^66
+  is 6.8 %). nuPlan's sample has no such scene. The three runs with NuRec compare with each other; against `k_0127_1000`
+  they differ by the data and by a third fewer transitions trained on. Nothing is changed: the user's call.
   *The run after it* `k_0129_1000` (job 13877, on `rtx-06` since 2026-12-07 16:55, longest6 v2 and AlpaSim jobs 13878 and
   13879 behind it; `experiments/scratch/k_0129/`): `k_0128_1000`'s command from commit 9ee022f (the job had started at 16:51
   with programs built from 58a6d6a and was requeued before it trained, so that it has the red-light fix), tag
