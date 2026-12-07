@@ -318,6 +318,11 @@ struct ExtensionConfig {
     // avoid the goal at its route's end (README.md section 12, "The ego that avoids its last goal"; sim/README.md,
     // "truncate_at_route_end"). Off until a run has shown what it does.
     bool log_replay_truncate_at_route_end = false;
+    // The same question, the other answer (user, 2026-12-07: "I guess fix it then"). true: a replay ego that reaches the
+    // goal at its route's end gets env.reward_goal and goes on in another scenario, and the critic's value of that
+    // scenario's first observation stands for what follows the goal (a truncation); the two settings above are then not
+    // read (sim/README.md, "next_scenario_at_route_end"). Off until a run has shown what it does.
+    bool log_replay_next_scenario_at_route_end = false;
     // The spacing of the replay ego's goals along its route, in m (user, 2026-12-06: "implement the change with the
     // goals"; README.md section 12). Each goal lies a distance drawn uniformly from [min, max] along the route beyond
     // the one before, the first beyond the ego, as env.min_goal_spacing and env.max_goal_spacing space them, which stay

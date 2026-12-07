@@ -1549,7 +1549,7 @@ void sim_vec_env_reset_one(SimVecEnv *vec, int env_idx) {
     sim_publish_begin(vec, env_idx);
     sim_enter(vec, env_idx);
     if (vec->tape != NULL) {
-        sim_tape_reset_one(vec, env_idx);
+        sim_tape_reset_one(vec, env_idx, 0);
     } else {
         c_reset(vec->envs[env_idx]);
     }

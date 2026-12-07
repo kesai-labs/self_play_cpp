@@ -488,15 +488,17 @@ typedef struct SimFastEnv {
      * first-level cache and writes no float32 row at all. */
     uint16_t *observations_float16;
     int observations_written; /* SIM_OBSERVATIONS_* */
-    /* Tape environments (sim/replay_tape.h; none of the five is a fast path, all hold without AVX-512): a collision
+    /* Tape environments (sim/replay_tape.h; none of the six is a fast path, all hold without AVX-512): a collision
      * counts only when the sub-environment's agent is at fault (collision_check in sim/fast_step.h), whether a step or
      * reset since the flag was last cleared ended its episode over a collision that did not count, whether reaching
      * the goal at its route's end removes the ego or ends its episode as the time limit does (sim/fast_step.h, "The
-     * goal at a route's end"), and whether a step since the flag was last cleared ended its episode there. */
+     * goal at a route's end"), whether that end pays the goal and the ego goes on in another scenario (which sets
+     * truncate_at_route_end too), and whether a step since the flag was last cleared ended its episode there. */
     int at_fault_collisions_only;
     int blameless_collision;
     int retire_at_route_end;
     int truncate_at_route_end;
+    int next_scenario_at_route_end;
     int route_end;
     /* Which red-light check counts outside the evaluation's semantics (sim_vec_env_set_red_light_rule; sim/fast_step.h,
      * "Red lights by lane"; not in the reference): SIM_RED_LIGHT_RULE_LINES, the reference's, or

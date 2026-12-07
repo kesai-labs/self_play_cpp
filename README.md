@@ -1172,8 +1172,9 @@ beside self-play, by default the nuPlan train split's: in a replay worker's sub-
 policy's, every other agent replays its log (`src/ppo/README.md`, "Log replay"). It changes the data, not the model.
 At the default ratio of 0.25 it costs about a third of self-play's SPS (37 % on 2 GPUs, the rollout 55 % longer and the
 update 62 %; section 12). `extensions.log_replay_truncate_at_route_end=true` (off by default, 2026-12-07, no run yet) ends
-a replay episode at the ego's route's end as a truncation instead of a terminal, whose policies avoid that goal (section
-12, "The ego that avoids its last goal").
+a replay episode at the ego's route's end as a truncation instead of a terminal, whose policies avoid that goal;
+`extensions.log_replay_next_scenario_at_route_end=true` (off by default, 2026-12-07, no run yet) pays that goal and lets
+the ego go on in another scenario (section 12, "The ego that avoids its last goal").
 
 **Muon** (the user's ablation of 2026-11-26, then the setting `extensions.optimizer=muon`; since 2026-12-01 the
 optimizer of every run, when that setting and AdamW for every parameter went; `src/gpu/muon.hpp`, `src/ppo/README.md`):
@@ -2521,10 +2522,10 @@ approval of exactly this:
   and consequences were shown) `k_0128_1000`: `k_0127_1000`'s command with the store of both datasets, 90 % nuPlan and
   10 % NuRec, 7 ranks on `rtx-01` or `rtx-06` in `dev`, and its five evaluations as `k_0127_1000`'s;
 - (user, 2026-12-07, "In the last commit I introduces a bunch new bugfixes and options which I need to ablate. Can you
-  queue a run with the new options on build on top of 128?") `k_0129_1000`: `k_0128_1000`'s command from commit 58a6d6a
-  with `extensions.log_replay_valid_starts_only` and `extensions.log_replay_truncate_at_route_end` on, 7 ranks on `rtx-01`
-  or `rtx-06` in `dev`, a CPU-only job on `rtx-06` that builds and tests that commit first, and its five evaluations as
-  `k_0127_1000`'s;
+  queue a run with the new options on build on top of 128?"; then "pulled the small red light fix onto the cluster")
+  `k_0129_1000`: `k_0128_1000`'s command from commit 9ee022f with `extensions.log_replay_valid_starts_only` and
+  `extensions.log_replay_truncate_at_route_end` on, 7 ranks on `rtx-01` or `rtx-06` in `dev`, CPU-only test jobs on `rtx-06`
+  before it, and its five evaluations as `k_0127_1000`'s;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -3492,9 +3493,9 @@ item here when it is settled.
     neither rule counts anything there, and an ego learns nothing about lights from them.
     *Cost* (instructions per row and step, by line and by lane): self-play 16,499 and 16,573 (+0.4 %), replay 17,832 and
     18,261 with logged egos (+2.4 %), 20,648 and 20,850 with random actions (+1.0 %).
-    *Trainings:* `k_0127_1000` and `k_0128_1000` have the second version; `k_0129_1000` is the first with the third,
-    without the fix (0.09 % of the nuPlan scenes). Open: whether its policy finds another way around. To see it, play
-    its final model with `experiments/scratch/training_replays/` and compare the uncounted passes with the 23 above.
+    *Trainings:* `k_0127_1000` and `k_0128_1000` have the second version; `k_0129_1000` is the first with the third, the
+    fix included (commit 9ee022f). Open: whether its policy finds another way around. To see it, play its final model
+    with `experiments/scratch/training_replays/` and compare the uncounted passes with the 23 above.
     *The ego that stops behind a bus and never drives on* (`1_random_11_singapore`, scene 20 of the sample; user,
     2026-12-07: is the bus's input or its normalisation broken? then "yes look into it further"). The input is right:
     length / 10 m and width / 5 m without a clip, 16.8 m reads 1.68, the relative pose is the world's. The bus stands in
@@ -3628,8 +3629,7 @@ item here when it is settled.
     reaching the goal and waiting for the log's end both pay the critic's own estimate, and no reward in these scenes tells
     the two apart. A run from scratch, which never learns the avoidance, may do better: not tested. (Red lights: 0.48
     against 0.02 % of the replay episodes, scenario 139 alone, a violation in the first three steps, far from its route's
-    end and the same before the test.) Proposed instead, the user's call: pay the goal and go on in a newly drawn scenario,
-    so that the value of its first observation stands for what follows.
+    end and the same before the test.)
     *Why the short test failed: the critic it started from* (2026-12-07, `experiments/scratch/k_0129_value_check/`,
     `judge.py`). 101 starts in 6 scenes from which the self-play run `k_0122_3000` drives to its only goal and `k_0127_1000`
     does not; every critic judges the same two drives, rewards plus the value of the last observation, as the option pays
@@ -3640,6 +3640,18 @@ item here when it is settled.
     critic, so the short test says nothing against one. Not known: whether the preference holds over 300 B samples.
     `k_0129_1000` trains with the option on (user, 2026-12-07, to the proposal to switch it off after the short test:
     "only change things if we actually understand what is going wrong").
+    *The other answer* (user, 2026-12-07: "I guess fix it then"): `extensions.log_replay_next_scenario_at_route_end`, off by
+    default, no run yet (`sim/README.md`, "`next_scenario_at_route_end`"). The goal is paid and the ego goes on in a newly
+    drawn scenario, whose first observation's value stands for what follows, so a reward corrects a critic that has learned
+    to avoid the goal. The same short test from `k_0127_1000`'s state (`smoke/run_second.sh`; its program had commit
+    58a6d6a's red-light rule, the other two an earlier one), with the numbers of the truncation, of the terminal and from
+    before the test behind it: 93 of the 704 episodes reach the goal (7, 0, 4), 2.4 % end more than 20 m off the route
+    (12.9, 17.6, 16.6), 11.2 % stand on it (33.5, 30.1, 29.4). Scenario 48 reaches it in 8 of 8, scenarios 6 and 95 in 25 of
+    25. `log_replay/route_end_rate` stays at 3.6 to 3.8 % from epoch 100 on. By the red-light rule it trained with it has
+    the fewest infractions of the four models (`newrule/`): 3.7 % of all 5,000 episodes, 1.2 % of those with only that goal.
+    To watch in a run: the critic's value at the log's end rose to 7.1 (5.6, 4.9, 3.9), and replay rows are 21.8 % of what
+    the update trains on (19.3, 18.0). Self-play's score in the last 25 epochs: 0.62 (0.66, 0.62). Not tested: from scratch,
+    and from a critic that never saw the terminal.
     Not done: let the route go on where the map does, as gigaflow mode does
     (`compute_new_route`): the last lane has an exit in 67.5 % of the sample's nuPlan routes and 1.4 % of NuRec's, and in
     23 of 59 and 8 of 329 of the scenes with less than 300 m of route at the start, the ones it is about. Programs:
@@ -3734,18 +3746,19 @@ item here when it is settled.
   0a2a1de: without the road lists on demand, which change no number, so each start loads the maps for 6.5 minutes and a
   rank holds 35 GiB. nuPlan and self-play in its training job, longest6 v2 and AlpaSim after it. Told to the user before:
   each NuRec scene is replayed about 65,000 times in it, a nuPlan scenario about 6,000 times, and NuRec's 130 km/h limits.
-  *The run after it* `k_0129_1000` (job 13877, queued 2026-12-07 16:21 for the first free 7-GPU node, longest6 v2 and
-  AlpaSim jobs 13878 and 13879 behind it; `experiments/scratch/k_0129/`): `k_0128_1000`'s command from commit 58a6d6a
-  (job 13880 built it into the run's `programs/`, so a later pull does not change the run), tag
+  *The run after it* `k_0129_1000` (job 13877, on `rtx-06` since 2026-12-07 16:55, longest6 v2 and AlpaSim jobs 13878 and
+  13879 behind it; `experiments/scratch/k_0129/`): `k_0128_1000`'s command from commit 9ee022f (the job had started at 16:51
+  with programs built from 58a6d6a and was requeued before it trained, so that it has the red-light fix), tag
   `nuplan90_nurec10_valid_starts_truncate_300b_7gpu`. Three things differ from `k_0128_1000` at once: the third version of
   the red-light rule by lane (self-play and replay; it has no setting of its own), no start off the road
   (`extensions.log_replay_valid_starts_only`, the default) and the route's end as a truncation
   (`extensions.log_replay_truncate_at_route_end=true`). Above, "The rule by lane, third version", "Starts off the road" and
   "The ego that avoids its last goal" say what each should do. The replay workers' red-light rate does not compare with
-  `k_0128_1000`'s: the rule counts more. Before it: the whole suite on the dev PC (104 passed, `eval_python_tests` skipped),
-  a local training of 20 epochs with both options, and 21 simulator, replay and config tests on `rtx-06` (job 13880), of
-  which `test_tape_worker` failed: it took the page faults of its own code, whose pages CephFS maps one by one, for the
-  store's. Fixed in `tests/replay/replay_store_test_util.hpp` (uncommitted; 5 of 5 on `rtx-06`).
+  `k_0128_1000`'s: the rule counts more. Before it: the whole suite on the dev PC with 58a6d6a (104 passed,
+  `eval_python_tests` skipped), the 81 CPU tests with 9ee022f, a local training of 20 epochs with both options, and 21
+  simulator, replay and config tests on `rtx-06` (job 13880), of which `test_tape_worker` failed: it took the page faults of
+  its own code, whose pages CephFS maps one by one, for the store's. Fixed in
+  `tests/replay/replay_store_test_util.hpp` (9ee022f; 5 of 5 on `rtx-06`).
   *What it is.* Next to the 128 self-play workers of a rank, replay workers whose sub-environments each hold one
   logged scenario: the ego is the policy's, every other agent replays its log, and the rows train together with the
   self-play rows. Off by default until 2026-12-07 (`extensions.log_replay`), and off means the bytes of a training

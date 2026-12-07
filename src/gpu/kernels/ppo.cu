@@ -95,7 +95,8 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
     bool truncation = step.raw_truncations[row] != 0;
     float reward = step.raw_rewards[row];
     if (step.normalize_rewards) reward = copysignf(log1pf(fabsf(reward)), reward);
-    // a truncated episode exposes its pre-reset state here, so V(observation) is the bootstrap value
+    // a truncated episode exposes its pre-reset state here, so V(observation) is the bootstrap value (a replay ego that was
+    // paid for the goal at its route's end exposes the scenario it goes on in: sim_api.h next_scenario_at_route_end)
     if (step.use_value_bootstrapping && truncation && !terminal) reward += step.gamma * value;
 
     step.actions_out[row] = sampled;

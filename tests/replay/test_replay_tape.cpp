@@ -25,6 +25,8 @@
 //     stays inside its radius, ends the ego's episode, and the option changes nothing else;
 //   - truncate_at_route_end: reaching that goal ends the episode as its time limit does, with the goal still in the
 //     last observation and without its reward, and the option changes nothing else;
+//   - next_scenario_at_route_end: an ego that reaches that goal is paid for it and goes on in another scenario in the same
+//     step, and the option changes nothing else;
 //   - valid_starts_only: a reset draws again while the ego's logged start is off the road, next to a road edge or ends
 //     the episode, and the option changes nothing else;
 //   - ego_follows_log (measurements of a store): the ego replays its log, which is the reference's replay with
@@ -892,8 +894,9 @@ TEST_CASE(sub_environments_stepped_in_turn_stay_the_reference_s) {
     CHECK(scenarios.size() > 6u);
 }
 
-// The same episodes with the reference's functions and with the fast paths, and as float16 rows.
-TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
+// The same episodes with the reference's functions and with the fast paths, and as float16 rows. Without options and with
+// next_scenario_at_route_end, whose step at a route's end writes its row twice: the ended episode's and the next one's.
+void check_fast_paths_and_float16_rows(int next_scenario_at_route_end) {
     if (!sim_fast_observations_available()) {
         test::note("no AVX-512 on this CPU: the fast paths and the float16 rows cannot run here");
         return;
@@ -901,8 +904,10 @@ TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
     const int rows = 4, steps = 400;
     const SimEnvConfig config = lists_on_demand(training_config(rows));
     const std::vector<uint64_t> seeds = {7, 8, 9, 10};
-    TapeWorker fast(config, seeds);
-    TapeWorker reference(config, seeds);
+    SimTapeOptions options{};
+    options.next_scenario_at_route_end = next_scenario_at_route_end;
+    TapeWorker fast(config, seeds, &options);
+    TapeWorker reference(config, seeds, &options);
     sim_vec_env_use_reference_observations(reference.vec, 1);
     CHECK_EQ(sim_vec_env_fast_paths_active(fast.vec), 1);
     CHECK_EQ(sim_vec_env_fast_paths_active(reference.vec), 0);
@@ -911,7 +916,7 @@ TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
     SimAgentBuffers half_view = half_buffers.view;
     half_view.observations = nullptr;
     char error[SIM_ERROR_CAPACITY] = {};
-    SimVecEnv *half = sim_vec_env_create_tape(&config, shared().store->handle, shared().maps, nullptr, rows,
+    SimVecEnv *half = sim_vec_env_create_tape(&config, shared().store->handle, shared().maps, &options, rows,
                                               seeds.data(), half_view, error, sizeof error);
     if (half == nullptr) test::note(error);
     REQUIRE(half != nullptr);
@@ -956,7 +961,13 @@ TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
     CHECK_EQ(different_steps, 0);
     CHECK_EQ(different_halves, 0);
     CHECK(fast.stats().episodes > static_cast<uint64_t>(2 * rows));
+    CHECK(fast.stats().route_ends > 0u);
     sim_vec_env_destroy(half);
+}
+
+TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
+    check_fast_paths_and_float16_rows(0);
+    check_fast_paths_and_float16_rows(1);
 }
 
 // The lean step against the same worker with every replayed agent copied into its Agent struct before each step
@@ -1447,13 +1458,129 @@ TEST_CASE(truncate_at_route_end_ends_the_episode_as_its_time_limit_does_and_chan
     check_truncate_at_route_end_against_the_reference(StepForm::reference_functions);
 }
 
+// next_scenario_at_route_end against the reference, on the same scenarios and drives: every episode is the reference's up
+// to the step in which the ego reaches the goal at its route's end. That step has the reference's reward, the goal's among
+// it, and is a truncation and no terminal. Its row, its mask and its agents are already those of the next scenario's
+// reset, and the steps after it are that episode's: the reference's bits again. The two other options, on beside it, say
+// nothing.
+void check_next_scenario_at_route_end_against_the_reference(StepForm form) {
+    const Mixed &mixed = shared().mixed;
+    SimEnvConfig config = training_config(1);
+    config.stagger_first_episode = false;
+    config.pose_noise_xy_m = 0.0;  // the standing ego stays exactly 5 m from its goal
+    config.pose_noise_yaw_deg = 0.0;
+    SimTapeOptions goes_on{};
+    goes_on.next_scenario_at_route_end = 1;
+    goes_on.truncate_at_route_end = 1;
+    goes_on.retire_at_route_end = 1;
+    goes_on.place_all_partners = form == StepForm::placed;
+    TapeWorker tape(config, {9}, &goes_on);
+    sim_vec_env_use_reference_observations(tape.vec, form == StepForm::reference_functions ? 1 : 0);
+    Mismatches mismatches;
+    std::mt19937 stream(31);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    const float half_goal = 0.5f * static_cast<float>(config.reward_goal);
+    constexpr int kStandingEpisodes = 12;
+    int paid = 0, standing_paid = 0, standing_kept = 0, next_steps = 0;
+    uint64_t standing_seed = 0;
+    for (int scenario = 0; scenario < mixed.scenario_count; ++scenario) {
+        const bool standing = scenario == mixed.stands_before_route_end;
+        for (int repeat = 0; repeat < (standing ? kStandingEpisodes : 4); ++repeat) {
+            const bool random = !standing && repeat > 0;
+            const uint64_t seed = 400 + 13 * static_cast<uint64_t>(scenario) + static_cast<uint64_t>(repeat);
+            tape.force(0, scenario, seed);
+            sim_vec_env_reset_one(tape.vec, 0);
+            Comparison comparison;
+            begin_comparison(comparison, tape, 0, config, false, mismatches);
+            // where the ego goes on: a nuPlan or a NuRec scenario, none of which is at its route's end in the few steps
+            // played there
+            const int next_scenario = repeat % mixed.first_synthetic;
+            tape.force(0, next_scenario, seed + 5000);
+            const SimTapeStats before = tape.stats();
+            while (!comparison.ended) {
+                Mismatches step;
+                step.silent = true;
+                advance(comparison, tape, random ? uniform(stream) : 0.0f, random ? uniform(stream) : 0.0f, step);
+                if (tape.stats().route_ends == before.route_ends) {
+                    for (const std::string &what : step.kept) mismatches.add(what);
+                }
+            }
+            if (tape.stats().route_ends == before.route_ends) {
+                standing_kept += standing;
+                continue;
+            }
+            ++paid;
+            if (standing) {
+                ++standing_paid;
+                standing_seed = seed;
+                CHECK_EQ(comparison.steps, 1);
+            }
+            CHECK(same_bytes(&comparison.buffers->rewards[0], &tape.buffers.rewards[0], sizeof(float)));
+            CHECK(comparison.reward > half_goal);  // no other term of a step's reward comes near the goal's
+            CHECK_EQ(comparison.terminal, 0);
+            CHECK_EQ(comparison.truncation, 1);
+            CHECK_EQ(tape.buffers.masks[0], 1);
+            CHECK_EQ(tape.stats().route_ends, before.route_ends + 1);
+            CHECK_EQ(tape.stats().episodes, before.episodes + 1);
+            CHECK_EQ(tape.episode(0).scenario, next_scenario);
+            CHECK_EQ(tape.episode(0).seed, seed + 5000);
+            CHECK_EQ(tape.episode(0).timestep, 0);
+            Comparison next;
+            begin_comparison(next, tape, 0, config, false, mismatches);
+            for (int step = 0; step < 3 && !next.ended; ++step) {
+                advance(next, tape, 0.0f, 0.0f, mismatches);
+                ++next_steps;
+            }
+            CHECK_EQ(tape.stats().route_ends, before.route_ends + 1);
+        }
+    }
+    CHECK_EQ(mismatches.count, 0);
+    // both came up: radii that reach the standing ego's goal and radii that do not
+    CHECK(standing_paid > 0);
+    CHECK(standing_kept > 0);
+    CHECK_EQ(standing_paid + standing_kept, kStandingEpisodes);
+    CHECK(next_steps >= 2 * paid);
+
+    // the ended episode's log has the goal, and the step after it is the new episode's first
+    SimLogValues cleared;
+    sim_vec_env_log(tape.vec, 0.0f, &cleared);
+    tape.force(0, mixed.stands_before_route_end, standing_seed);
+    sim_vec_env_reset_one(tape.vec, 0);
+    tape.force(0, 0, 1);
+    tape.buffers.actions[0] = tape.buffers.actions[1] = 0.0f;
+    sim_vec_env_step_one(tape.vec, 0);
+    CHECK_EQ(tape.buffers.truncations[0], 1);
+    SimEpisodeLog log{};
+    REQUIRE(sim_vec_env_episode_logs(tape.vec, &log, 1) == 1);
+    CHECK_EQ(log.values.values[log_key("num_goals_reached")], 1.0f);
+    CHECK_EQ(log.values.values[log_key("reward_components/goal")], static_cast<float>(config.reward_goal));
+    CHECK_EQ(log.values.values[log_key("episode_length")], 1.0f);
+    sim_vec_env_step_one(tape.vec, 0);
+    CHECK_EQ(tape.episode(0).scenario, 0);
+    CHECK_EQ(tape.episode(0).timestep, 1);
+    CHECK_EQ(tape.buffers.truncations[0], 0);
+    test::note(std::format("{}: {} egos paid at their route's end went on in another scenario, {} of them the standing one",
+                           form == StepForm::lean     ? "lean"
+                           : form == StepForm::placed ? "replayed agents placed"
+                                                      : "the reference's functions",
+                           paid, standing_paid));
+}
+
+TEST_CASE(next_scenario_at_route_end_pays_the_goal_goes_on_at_once_and_changes_nothing_else) {
+    check_next_scenario_at_route_end_against_the_reference(StepForm::lean);
+    check_next_scenario_at_route_end_against_the_reference(StepForm::placed);
+    check_next_scenario_at_route_end_against_the_reference(StepForm::reference_functions);
+}
+
 // What else removes an ego at its route's end. The logged ego, which the worker's replays, drives at 2.9 m/s to three
 // goals 19 m apart, the third 5 cm before its route's end at x = 195, and reaches it at step 64 with 1.4 m of the route
-// left: less than goal_radius (2 m), where the reference removes it, a terminal. With truncate_at_route_end it is paid
-// like any goal, the route's end is the next one, and step 65 reaches that and ends the episode. Twice in a row: the
-// option leaves the environment as it was. And an ego that has no route left at its reset is removed there with the
-// option too (valid_starts_only draws again for it).
-TEST_CASE(truncate_at_route_end_removes_no_ego_in_a_step_and_leaves_a_reset_alone) {
+// left: less than goal_radius (2 m), where the reference removes it, a terminal. With truncate_at_route_end or
+// next_scenario_at_route_end it is paid like any goal, the route's end is the next one, and step 65 reaches that and ends
+// the episode. Several in a row: the options leave the environment as it was. With next_scenario_at_route_end the ego is
+// paid for that end too and goes on in a drawn scenario: half of the store's starts are dead (no route left), and it goes
+// on in none of them, although valid_starts_only is off. And an ego that has no route left at a reset of its own is
+// removed there with the options too (valid_starts_only draws again for it).
+TEST_CASE(the_route_end_options_remove_no_ego_in_a_step_and_leave_a_reset_alone) {
     ScenarioBin drives = replay_test::stands_before_route_end_scenario(0.0f);  // the light is green
     spc::BinAgent &ego = drives.agents[0];
     for (size_t frame = 0; frame < ego.x.size(); ++frame) {
@@ -1476,40 +1603,47 @@ TEST_CASE(truncate_at_route_end_removes_no_ego_in_a_step_and_leaves_a_reset_alon
     if (source.maps == nullptr) test::note(error);
     REQUIRE(source.maps != nullptr);
     const float half_goal = 0.5f * static_cast<float>(config.reward_goal);
-    for (const int truncate : {0, 1}) {
+    enum class End { removed, truncated, next_scenario };
+    for (const End end : {End::removed, End::truncated, End::next_scenario}) {
+        const bool removed = end == End::removed, goes_on = end == End::next_scenario;
         SimTapeOptions options{};
         options.ego_follows_log = 1;
-        options.truncate_at_route_end = truncate;
+        options.truncate_at_route_end = end == End::truncated;
+        options.next_scenario_at_route_end = goes_on;
         TapeWorker tape(config, {3}, &options, &source);
-        for (uint64_t episode = 1; episode <= 2; ++episode) {
-            tape.force(0, 0, 10 + episode);
-            sim_vec_env_reset_one(tape.vec, 0);
+        const uint64_t episodes = goes_on ? 8 : 2;
+        for (uint64_t episode = 1; episode <= episodes; ++episode) {
+            if (!goes_on || episode == 1) {  // later the paid ego is in its next episode already
+                tape.force(0, 0, 10 + episode);
+                sim_vec_env_reset_one(tape.vec, 0);
+            }
             int steps = 0;
             std::vector<int> goal_steps;
+            SimTestAgentGoals goals{};  // before the last step
             do {
+                sim_test_agent_goals(tape.vec, 0, 0, &goals);
                 sim_vec_env_step_one(tape.vec, 0);
-                ++steps;
+                REQUIRE(++steps <= kEpisodeSteps);
                 if (tape.buffers.rewards[0] > half_goal) goal_steps.push_back(steps);
             } while (tape.buffers.terminals[0] == 0 && tape.buffers.truncations[0] == 0);
-            CHECK(goal_steps == (std::vector<int>{20, 42, 64}));
-            CHECK_EQ(steps, truncate != 0 ? 65 : 64);
-            CHECK_EQ(tape.buffers.terminals[0], truncate != 0 ? 0 : 1);
-            CHECK_EQ(tape.buffers.truncations[0], truncate != 0 ? 1 : 0);
-            CHECK_EQ(tape.buffers.masks[0], 0);
+            CHECK(goal_steps == (goes_on ? std::vector<int>{20, 42, 64, 65} : std::vector<int>{20, 42, 64}));
+            CHECK_EQ(steps, removed ? 64 : 65);
+            CHECK_EQ(tape.buffers.terminals[0], removed ? 1 : 0);
+            CHECK_EQ(tape.buffers.truncations[0], removed ? 0 : 1);
+            CHECK_EQ(tape.buffers.masks[0], goes_on ? 1 : 0);
+            CHECK_EQ(tape.episode(0).scenario, 0);
+            CHECK_EQ(tape.episode(0).timestep, goes_on ? 0 : steps);
             CHECK_EQ(tape.stats().route_ends, episode);
-            if (truncate != 0) {
-                SimTestAgentGoals goals{};
-                sim_test_agent_goals(tape.vec, 0, 0, &goals);
-                CHECK_EQ(goals.goal_count, 3);
-                CHECK_EQ(goals.current_goal_idx, 2);
-                CHECK_EQ(goals.x[2], 195.0f);
-            }
+            CHECK_EQ(goals.goal_count, 3);
+            CHECK_EQ(goals.current_goal_idx, 2);
+            if (!removed) CHECK_EQ(goals.x[2], 195.0f);
         }
+        CHECK_EQ(tape.stats().rejected_starts > 0, goes_on);
         tape.force(0, 1, 21);
         sim_vec_env_reset_one(tape.vec, 0);
         CHECK_EQ(tape.buffers.masks[0], 0);
         CHECK_EQ(state_of(tape.vec, 0, 0).x, replay_test::kInvalidPosition);
-        CHECK_EQ(tape.stats().route_ends, 2u);
+        CHECK_EQ(tape.stats().route_ends, episodes);
     }
     if (sim_tape_maps_release(source.maps, error, sizeof error) != 0) test::note(error);
 }

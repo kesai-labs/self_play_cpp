@@ -296,13 +296,13 @@ TEST_CASE(the_red_light_rule_is_by_lane_by_default) {
     CHECK(!config_apply_override(config, "extensions.red_light_rule=extended").has_value());
 }
 
-// Log-replay training (extensions.log_replay, user 2026-12-04) is on by default since 2026-12-07 and has eight settings
+// Log-replay training (extensions.log_replay, user 2026-12-04) is on by default since 2026-12-07 and has ten settings
 // of its own, with run k_0127_1000's values as defaults: 75 B replay steps beside 300 B self-play steps, the store of
 // the nuPlan train split, every collision counts, the goal at a route's end ends the episode, the goals 35 to 350 m
 // apart; and, newer than that run, only starts on the road. Only config_full.yaml carries them. The sizes
 // config_resolve_sizes gives stay the self-play training's: the trainer adds the replay workers'
 // (tests/ppo/test_trainer.cpp).
-TEST_CASE(log_replay_is_on_by_default_and_has_nine_settings_of_its_own) {
+TEST_CASE(log_replay_is_on_by_default_and_has_ten_settings_of_its_own) {
     TrainerConfig config;
     CHECK(config.extensions.log_replay);
     CHECK_EQ(config.extensions.log_replay_store_dir, "experiments/log_replay_store_nuplan");
@@ -312,6 +312,7 @@ TEST_CASE(log_replay_is_on_by_default_and_has_nine_settings_of_its_own) {
     CHECK(config.extensions.log_replay_retire_at_route_end);
     CHECK(config.extensions.log_replay_valid_starts_only);
     CHECK(!config.extensions.log_replay_truncate_at_route_end);
+    CHECK(!config.extensions.log_replay_next_scenario_at_route_end);
     CHECK_EQ(config.extensions.log_replay_min_goal_spacing, std::optional<double>(35.0));
     CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(350.0));
     const std::string defaults_yaml = config_to_yaml(config, true);
@@ -320,6 +321,7 @@ TEST_CASE(log_replay_is_on_by_default_and_has_nine_settings_of_its_own) {
                              "  log_replay_at_fault_collisions_only: false\n"
                              "  log_replay_retire_at_route_end: true\n  log_replay_valid_starts_only: true\n"
                              "  log_replay_truncate_at_route_end: false\n"
+                             "  log_replay_next_scenario_at_route_end: false\n"
                              "  log_replay_min_goal_spacing: 35.0\n  log_replay_max_goal_spacing: 350.0\n")
           != std::string::npos);
     CHECK(config_to_yaml(config, false).find("log_replay") == std::string::npos);
@@ -343,6 +345,7 @@ TEST_CASE(log_replay_is_on_by_default_and_has_nine_settings_of_its_own) {
           "extensions.log_replay_ratio=0.5", "extensions.log_replay_dataset_weights=nuplan=0.9, nurec=0.1",
           "extensions.log_replay_at_fault_collisions_only=true", "extensions.log_replay_retire_at_route_end=false",
           "extensions.log_replay_valid_starts_only=false", "extensions.log_replay_truncate_at_route_end=true",
+          "extensions.log_replay_next_scenario_at_route_end=true",
           "extensions.log_replay_min_goal_spacing=null", "extensions.log_replay_max_goal_spacing=250"}) {
         ConfigResult applied = config_apply_override(config, assignment);
         if (!applied) test::note(applied.error());
@@ -356,6 +359,7 @@ TEST_CASE(log_replay_is_on_by_default_and_has_nine_settings_of_its_own) {
     CHECK(!config.extensions.log_replay_retire_at_route_end);
     CHECK(!config.extensions.log_replay_valid_starts_only);
     CHECK(config.extensions.log_replay_truncate_at_route_end);
+    CHECK(config.extensions.log_replay_next_scenario_at_route_end);
     CHECK(!config.extensions.log_replay_min_goal_spacing.has_value());
     CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(250.0));
     ConfigResult valid = config_validate(config);
@@ -909,6 +913,7 @@ TEST_CASE(a_runs_settings_read_as_what_it_trained) {
         CHECK_EQ(config.extensions.log_replay_retire_at_route_end, retire);
         CHECK(!config.extensions.log_replay_valid_starts_only);  // newer than every file checked with this
         CHECK(!config.extensions.log_replay_truncate_at_route_end);
+        CHECK(!config.extensions.log_replay_next_scenario_at_route_end);
         CHECK_EQ(config.extensions.log_replay_min_goal_spacing.has_value(), spaced_35_to_350);
         CHECK_EQ(config.extensions.log_replay_max_goal_spacing.has_value(), spaced_35_to_350);
         CHECK(config.extensions.red_light_rule == (lanes ? RedLightRule::lanes : RedLightRule::lines));

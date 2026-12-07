@@ -12,7 +12,8 @@
 #   python3 tests/replay/mutate_replay_tape.py [--jobs N] [--list] [name...]        from the checkout's root
 #
 # The checkout is never mutated. The script copies it to experiments/scratch/replay_mutations/tree (rsync, without
-# build/, toolchain/, experiments/ and .git/; the toolchain is linked), builds there and changes only the copy.
+# build/, toolchain/, experiments/, .git/ and the wandb key, which is never copied; the toolchain is linked), builds there
+# and changes only the copy.
 # The copy does not take the checkout's file times: a file there is as old as its content in the copy, so whatever
 # a run brings or restores is newer than every object built before it (with the checkout's times the file a run
 # restored last would look older than the object of its last mutation, and the next run would test that object).
@@ -275,8 +276,8 @@ MUTATIONS = [
      '        memset(env->terminals', None),
     ('reset_step_keeps_the_old_row', T,
      '        memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));\n'
-     '        sim_tape_reset_one(vec, env_idx);',
-     '        sim_tape_reset_one(vec, env_idx);', None),
+     '        sim_tape_reset_one(vec, env_idx, 0);',
+     '        sim_tape_reset_one(vec, env_idx, 0);', None),
 
     # ---- the replayed agents of a frame: what an entry is as an Agent (sim/tape_frame.h) --------------------------
     ('num_agents_without_partners', T,
@@ -513,24 +514,31 @@ MUTATIONS = [
     ('blameless_not_reported', F, '    context->blameless_collision = 1;\n', '    (void) context;\n', None),
     ('stale_blameless_flag', T, '        context->blameless_collision = 0;\n', '', None),
     ('blameless_counted_per_step', T, '        if (!te->blameless_collision) {\n', '        if (1) {\n', None),
-    # ---- retire_at_route_end and truncate_at_route_end ----------------------------------------------------------------
+    # ---- retire_at_route_end, truncate_at_route_end and next_scenario_at_route_end ------------------------------------
     ('route_end_options_at_a_reset', F,
      'context->env != env || agent->metrics_array[REACHED_GOAL_IDX] == 0.0f) {', 'context->env != env) {', None),
     ('last_goal_before_the_route_end_removes', F, '        env->goal_radius = -1.0f;\n', '', None),
     ('goal_radius_not_restored', F, '        env->goal_radius = goal_radius;\n', '        (void) goal_radius;\n', None),
     ('route_end_removal_not_counted', F, '    if (!placed) {\n        context->route_end = 1;\n    }\n', '', None),
     ('route_end_truncation_pays_the_goal', F,
-     '            restore_goal_reached_at_reset(agent, &env->logs[i]);\n', '', None),
+     '                restore_goal_reached_at_reset(agent, &env->logs[i]);\n', '', None),
+    ('paid_goal_taken_back', F, '            if (!context->next_scenario_at_route_end) {\n', '            if (1) {\n', None),
     ('route_end_does_not_truncate', F, '            env->episode_end_timestep = env->timestep;\n', '', None),
     ('route_end_truncation_not_counted', F, '            context->route_end = 1;\n', '            (void) context;\n', None),
     ('stale_route_end_flag', T, '        vec->fast[0].route_end = 0;\n', '', None),
     ('truncation_option_ignored', T,
      '    vec->fast[0].truncate_at_route_end = options != NULL && options->truncate_at_route_end != 0;\n', '', None),
+    ('next_scenario_option_ignored', T, '        vec->fast[0].next_scenario_at_route_end = 1;\n', '', None),
+    ('next_scenario_option_alone_does_not_truncate', T, '        vec->fast[0].truncate_at_route_end = 1;\n', '', None),
+    ('paid_ego_waits_for_the_next_step', T, '            sim_tape_reset_one(vec, env_idx, 1);\n', '', None),
+    ('paid_ego_goes_on_from_a_dead_start', T, '            sim_tape_reset_one(vec, env_idx, 1);\n',
+     '            sim_tape_reset_one(vec, env_idx, 0);\n', None),
+    ('unpaid_ego_goes_on_too', T, '        if (vec->fast[0].next_scenario_at_route_end) {\n', '        if (1) {\n', None),
     # ---- valid_starts_only -------------------------------------------------------------------------------------------
-    ('valid_starts_never_asked_for', T, 'const int draw_again = tv->valid_starts_only && !tv->envs[env_idx].has_next;',
-     'const int draw_again = 0;', None),
-    ('named_scenario_drawn_again', T, 'const int draw_again = tv->valid_starts_only && !tv->envs[env_idx].has_next;',
-     'const int draw_again = tv->valid_starts_only;', None),
+    ('valid_starts_never_asked_for', T, '(tv->valid_starts_only || valid_start) && !tv->envs[env_idx].has_next;',
+     'valid_start && !tv->envs[env_idx].has_next;', None),
+    ('named_scenario_drawn_again', T, '(tv->valid_starts_only || valid_start) && !tv->envs[env_idx].has_next;',
+     'tv->valid_starts_only || valid_start;', None),
     ('stopped_start_is_valid', T, 'return !ego->stopped && !ego->removed', 'return !ego->removed', None),
     ('removed_start_is_valid', T, 'return !ego->stopped && !ego->removed', 'return !ego->stopped', None),
     ('excused_start_is_valid', T, ' && !vec->fast[0].blameless_collision\n', '\n', None),
@@ -600,6 +608,7 @@ def main():
     # by content and without the checkout's times (the file comment says why)
     copied = subprocess.run(['rsync', '-a', '--no-times', '--checksum', '--delete', '--exclude', '/build',
                              '--exclude', '/toolchain', '--exclude', '/experiments', '--exclude', '/.git',
+                             '--exclude', '/.wandb_key',
                              ROOT + '/', COPY + '/'])
     if copied.returncode != 0:
         print('the copy of the checkout failed', flush=True)

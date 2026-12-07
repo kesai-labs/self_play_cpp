@@ -243,7 +243,9 @@ side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/REA
   the ego's episode, where the reference gives that goal again (`sim/README.md`, "`retire_at_route_end`"). With
   `ReplaySettings::truncate_at_route_end` (false, also in a training: `extensions.log_replay_truncate_at_route_end`) it
   ends the episode as the log's end does instead, a truncation with the goal unpaid and still in the last observation
-  (`sim/README.md`, "`truncate_at_route_end`").
+  (`sim/README.md`, "`truncate_at_route_end`"). With `ReplaySettings::next_scenario_at_route_end` (false, also in a
+  training: `extensions.log_replay_next_scenario_at_route_end`) the ego is paid for it and goes on in another scenario: a
+  truncation whose row is the next episode's first, with that episode's mask.
   `ReplaySettings::ego_follows_log` (measurements only; no config key sets it) makes the ego replay its own log:
   `tests/env/replay_audit.cpp` measures with it what the logged drivers do in the simulator's terms.
 - **The starts** (`ReplaySettings::valid_starts_only`; false in `ReplaySettings`, true in a training through

@@ -46,6 +46,9 @@ struct ReplaySettings {
     // true: reaching that goal ends the episode as its time limit does, a truncation with the goal still in the last
     // observation and without its reward, whatever retire_at_route_end says (SimTapeOptions).
     bool truncate_at_route_end = false;
+    // true: an ego that reaches that goal is paid for it and goes on in another scenario, whatever the two settings above
+    // say: a truncation whose row is the next episode's first, with that episode's mask (SimTapeOptions).
+    bool next_scenario_at_route_end = false;
     // false: an episode starts wherever its scenario's log does, the reference's replay. true: a reset draws another
     // scenario while the ego's logged start fails self-play's road-edge test of a spawn (its box, 10 % larger, crosses
     // a road edge) or the reset itself ends the episode (SimTapeOptions).
@@ -91,6 +94,7 @@ struct ReplaySource {
     bool at_fault_collisions_only = false;
     bool retire_at_route_end = false;
     bool truncate_at_route_end = false;
+    bool next_scenario_at_route_end = false;
     bool valid_starts_only = false;
     bool place_all_partners = false;
     bool ego_follows_log = false;

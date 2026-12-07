@@ -507,7 +507,8 @@ TEST_CASE(at_fault_collisions_only_reaches_the_sub_environments) {
 // default (the reference), and with the option at most once in an episode, which then ends a step later: about three
 // times the episodes in the same steps (an episode whose drawn radius misses the goal still runs its 66 steps).
 // truncate_at_route_end, with the other option on beside it as in a training, ends as many of them, with no goal paid
-// and no terminal. The steps' counts say how many ended so.
+// and no terminal, and next_scenario_at_route_end, with both beside it, each with the goal paid, no terminal and no row
+// with mask 0, whose place the next episode's first row takes. The steps' counts say how many ended so.
 TEST_CASE(the_route_end_options_reach_the_sub_environments) {
     static const replay_test::Packed packed = [] {
         const spc::ScenarioBin scenario = replay_test::stands_before_route_end_scenario(5.0f);
@@ -518,12 +519,13 @@ TEST_CASE(the_route_end_options_reach_the_sub_environments) {
     struct Outcome {
         double goals_per_episode = 0.0;  // the mean of the logs' per-episode means
         uint64_t episodes = 0, route_ends = 0;
-        int terminals = 0;
+        int terminals = 0, ends_with_mask = 0;  // rows with a terminal; rows with a truncation and mask 1
     };
-    const auto run = [&](bool retire, bool truncate) {
+    const auto run = [&](bool retire, bool truncate, bool next_scenario) {
         spc::ReplaySettings route_end{packed.directory, "", false};
         route_end.retire_at_route_end = retire;
         route_end.truncate_at_route_end = truncate;
+        route_end.next_scenario_at_route_end = next_scenario;
         spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), route_end);
         Rows rows(source->env_config);  // actions stay 0: the ego keeps its logged speed, 0
         spc::TapeWorker *worker = spc::tape_worker_create(*source, 17, rows.view());
@@ -540,6 +542,9 @@ TEST_CASE(the_route_end_options_reach_the_sub_environments) {
             outcome.episodes += stats.episodes;
             outcome.route_ends += stats.route_ends;
             for (const unsigned char terminal : rows.terminals) outcome.terminals += terminal != 0;
+            for (size_t row = 0; row < rows.masks.size(); ++row) {
+                outcome.ends_with_mask += rows.truncations[row] != 0 && rows.masks[row] != 0;
+            }
         }
         REQUIRE(logs > 0);
         outcome.goals_per_episode /= logs;
@@ -547,9 +552,10 @@ TEST_CASE(the_route_end_options_reach_the_sub_environments) {
         spc::replay_source_close(source);
         return outcome;
     };
-    const Outcome reference = run(false, false);
-    const Outcome retired = run(true, false);
-    const Outcome truncated = run(true, true);
+    const Outcome reference = run(false, false, false);
+    const Outcome retired = run(true, false, false);
+    const Outcome truncated = run(true, true, false);
+    const Outcome paid = run(true, true, true);
     CHECK(reference.goals_per_episode > 10.0);
     CHECK_EQ(reference.terminals, 0);
     CHECK_EQ(reference.route_ends, 0u);
@@ -561,10 +567,18 @@ TEST_CASE(the_route_end_options_reach_the_sub_environments) {
     CHECK(truncated.episodes > 2 * reference.episodes);
     CHECK_EQ(truncated.terminals, 0);
     CHECK(truncated.route_ends > truncated.episodes / 2);
+    CHECK_EQ(reference.ends_with_mask + retired.ends_with_mask + truncated.ends_with_mask, 0);
+    CHECK(paid.goals_per_episode > 0.0 && paid.goals_per_episode <= 1.0);
+    CHECK(paid.episodes > 2 * reference.episodes);
+    CHECK_EQ(paid.terminals, 0);
+    CHECK(paid.route_ends > paid.episodes / 2);
+    CHECK_EQ(static_cast<uint64_t>(paid.ends_with_mask), paid.route_ends);
     test::note(std::format("an ego standing 5 m before its route's end: {:.1f} goals per episode in {} episodes by "
-                           "default, {:.2f} in {} when the route's end removes it, {:.2f} in {} when it truncates",
+                           "default, {:.2f} in {} when the route's end removes it, {:.2f} in {} when it truncates, "
+                           "{:.2f} in {} when the ego goes on in another scenario",
                            reference.goals_per_episode, reference.episodes, retired.goals_per_episode,
-                           retired.episodes, truncated.goals_per_episode, truncated.episodes));
+                           retired.episodes, truncated.goals_per_episode, truncated.episodes, paid.goals_per_episode,
+                           paid.episodes));
 }
 
 // The option reaches the sub-environments, and what it rejected comes back with the steps' counts: on a store of the
@@ -939,6 +953,11 @@ TEST_CASE(a_source_describes_itself_and_refuses_what_is_not_a_store_for_the_conf
     source = spc::replay_source_open(self_play_config(kRows), both);
     CHECK(contains(spc::describe_replay_source(*source),
                    "; the goal at a route's end: ends the episode as the log's end does, unpaid; starts: "));
+    spc::replay_source_close(source);
+    both.next_scenario_at_route_end = true;
+    source = spc::replay_source_open(self_play_config(kRows), both);
+    CHECK(contains(spc::describe_replay_source(*source),
+                   "; the goal at a route's end: paid, then the ego goes on in another scenario; starts: "));
     spc::replay_source_close(source);
     spc::replay_source_close(nullptr);
 

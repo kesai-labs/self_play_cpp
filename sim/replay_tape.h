@@ -783,11 +783,11 @@ static int sim_tape_start_is_valid(const SimVecEnv *vec, int env_idx) {
 #define SIM_TAPE_MAX_START_DRAWS 1000
 
 /* sim_vec_env_reset_one for a tape sub-environment, between sim_enter and sim_leave: another scenario, then its
- * reset. */
-static void sim_tape_reset_one(SimVecEnv *vec, int env_idx) {
+ * reset. valid_start: a scenario that is drawn has a valid start, also without valid_starts_only. */
+static void sim_tape_reset_one(SimVecEnv *vec, int env_idx, int valid_start) {
     SimTapeVec *tv = vec->tape;
     Drive *env = vec->envs[env_idx];
-    const int draw_again = tv->valid_starts_only && !tv->envs[env_idx].has_next;
+    const int draw_again = (tv->valid_starts_only || valid_start) && !tv->envs[env_idx].has_next;
     const int first_reset_pending = env->first_reset_pending;
     sim_tape_switch(vec, env_idx);
     sim_tape_reset(vec, env_idx);
@@ -879,7 +879,7 @@ static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
         memset(env->rewards, 0, env->active_agent_count * sizeof(float));
         memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
         memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));
-        sim_tape_reset_one(vec, env_idx);
+        sim_tape_reset_one(vec, env_idx, 0);
         return;
     }
     uint32_t next = (uint32_t) (env->timestep + 1);
@@ -901,6 +901,12 @@ static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
     if (vec->fast[0].route_end) {
         vec->fast[0].route_end = 0;
         tv->stats.route_ends++;
+        if (vec->fast[0].next_scenario_at_route_end) {
+            /* The ego goes on in another scenario at once: the reward and the truncation stay the step's, the row and
+             * its mask are the new episode's first. The critic's value of that row is what the trainer adds to the
+             * reward, so the start has to be one the ego can drive from. */
+            sim_tape_reset_one(vec, env_idx, 1);
+        }
     }
 }
 
@@ -1078,6 +1084,10 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
     vec->fast[0].at_fault_collisions_only = options != NULL && options->at_fault_collisions_only != 0;
     vec->fast[0].retire_at_route_end = options != NULL && options->retire_at_route_end != 0;
     vec->fast[0].truncate_at_route_end = options != NULL && options->truncate_at_route_end != 0;
+    if (options != NULL && options->next_scenario_at_route_end != 0) {
+        vec->fast[0].next_scenario_at_route_end = 1;
+        vec->fast[0].truncate_at_route_end = 1;
+    }
     tv->place_all_partners = options != NULL && options->place_all_partners != 0;
     tv->ego_follows_log = options != NULL && options->ego_follows_log != 0;
     tv->valid_starts_only = options != NULL && options->valid_starts_only != 0;

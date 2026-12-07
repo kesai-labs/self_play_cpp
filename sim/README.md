@@ -308,7 +308,7 @@ terminal 1 (`compare_row`; fixture: a scenario whose ego starts at its route's e
 | Call | What it does |
 |---|---|
 | `sim_tape_maps_load(config, store, map_dir)` | Once per process and store. Loads every map of the store's table into the map cache, after comparing the file's size and hash with the table, and makes the fast paths' side table and the speed limits of each map. Refuses a store packed where `cosf` and `sinf` give other bits, and a config whose step is not the tapes' time between two frames (1 %). With `use_neighbor_cache: false` the maps' road lists are built on demand (below). |
-| `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other), `at_fault_collisions_only`, `retire_at_route_end`, `truncate_at_route_end`, and for tests and measurements `place_all_partners` (no lean step) and `ego_follows_log` (the ego replays its log: what the logged drivers do in the simulator's terms, `tests/env/replay_audit.cpp`). `sim_test_agent_goals` reads an agent's goals. |
+| `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other), `at_fault_collisions_only`, `retire_at_route_end`, `truncate_at_route_end`, `next_scenario_at_route_end`, and for tests and measurements `place_all_partners` (no lean step) and `ego_follows_log` (the ego replays its log: what the logged drivers do in the simulator's terms, `tests/env/replay_audit.cpp`). `sim_test_agent_goals` reads an agent's goals. |
 | `sim_vec_env_reset`, `_reset_one`, `_step`, `_step_one`, `_log`, `_episode_logs`, `_share_observations`, `_publish_float16`, `_use_reference_observations`, `_destroy` | As for every `SimVecEnv`. `sim_vec_env_reseed` seeds the generators that draw the scenarios. |
 | `sim_vec_env_tape_next(vec, env_idx, scenario, seed)` | The next reset of that sub-environment takes this scenario and seed instead of drawing (tests, checks of a store). |
 | `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, how many of them were lean, replayed agent steps, episodes that `at_fault_collisions_only` ended). |
@@ -435,8 +435,22 @@ How: c_step calls `compute_rewards` right after the goal check; `fast_step.h` re
 as a reset does, and to make the step the episode's last. An infraction in the same step comes first. No step removes the
 ego with the option: after a last goal within `goal_radius` of the route's end, where the reference removes it, the
 route's end is the next goal. An ego with no route left at its reset is removed there as before (`valid_starts_only`
-draws again for it). `SimTapeStats.route_ends` counts the episodes that a step ended at the route's end, with either
-option or neither.
+draws again for it). `SimTapeStats.route_ends` counts the episodes that a step ended at the route's end, with any of
+these options or none.
+
+**`next_scenario_at_route_end`** (`SimTapeOptions`; off by default, also in a training,
+`extensions.log_replay_next_scenario_at_route_end`). An ego that reaches the goal at its route's end gets the goal's
+reward and goes on in another scenario, whatever the two options above say. The step that reaches it is a truncation and
+no terminal, and its row and mask are already the first of the next episode (no row with mask 0 in between), so what the
+trainer adds to the reward is the critic's value of that scenario's start: it stands for what follows the goal, as new
+goals follow the last one of a set in self-play. With `truncate_at_route_end` the critic alone has to know that the goal
+is worth reaching, and one that has learned otherwise is corrected by no reward; here the reward does it (README.md
+section 12, "The ego that avoids its last goal").
+How: `compute_rewards` ends the episode as for `truncate_at_route_end` but leaves the goal reached, and
+`sim_tape_step_one` resets the sub-environment in the same step. The next scenario is the one `sim_vec_env_tape_next`
+named, or drawn with a valid start, also without `valid_starts_only`: the value of a row whose ego cannot drive would
+stand for nothing. What `truncate_at_route_end` does after a last goal shortly before the route's end and at a reset holds
+here too; the route's end is then paid as well.
 
 **`valid_starts_only`** (`SimTapeOptions`; off by default, and off is the reference; on in a training,
 `extensions.log_replay_valid_starts_only`). An episode starts where the recorded car was, and by the map's road edges

@@ -21,8 +21,8 @@ what is trained, `ExtensionConfig` (`extensions`) when they change the model (`e
 `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
 `train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; and log replay, below).
 
-Log replay is nine keys of `extensions` (`src/ppo/README.md`, "Log replay"). `log_replay` (true since 2026-12-07,
-false before) is the switch: while it is false the other eight are not read, whatever they say (but their constraints are
+Log replay is eleven keys of `extensions` (`src/ppo/README.md`, "Log replay"). `log_replay` (true since 2026-12-07,
+false before) is the switch: while it is false the other ten are not read, whatever they say (but their constraints are
 checked). `log_replay_store_dir` (`experiments/log_replay_store_nuplan`, the nuPlan train split's store in the
 cluster's project folder; a relative path is resolved like `env.map_dir`) is the directory `spc_replay_pack` wrote;
 without a store there a training stops at its start. `log_replay_ratio` (0.25, positive) is replay agent steps per
@@ -40,6 +40,8 @@ episode; false is the reference's replay mode, which plays every start (`sim/REA
 `log_replay_truncate_at_route_end` (false, 2026-12-07) makes reaching the goal at the route's end a truncation with the
 goal unpaid and still in the last observation, in place of `log_replay_retire_at_route_end`'s terminal, whose policies
 avoid that goal; that key is then not read (`sim/README.md`, "`truncate_at_route_end`").
+`log_replay_next_scenario_at_route_end` (false, 2026-12-07) pays the goal and lets the ego go on in another scenario; the
+two other route-end keys are then not read (`sim/README.md`, "`next_scenario_at_route_end`").
 `log_replay_min_goal_spacing` and `log_replay_max_goal_spacing` (35 and 350 since 2026-12-07, null
 before) space the replay ego's goals along its route instead of `env.min_goal_spacing` and `env.max_goal_spacing`,
 which stay self-play's; null is env's value (the reference's replay), and `config_validate` refuses a pair that is no

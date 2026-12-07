@@ -768,6 +768,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         pool_config.replay.at_fault_collisions_only = config.extensions.log_replay_at_fault_collisions_only;
         pool_config.replay.retire_at_route_end = config.extensions.log_replay_retire_at_route_end;
         pool_config.replay.truncate_at_route_end = config.extensions.log_replay_truncate_at_route_end;
+        pool_config.replay.next_scenario_at_route_end = config.extensions.log_replay_next_scenario_at_route_end;
         pool_config.replay.valid_starts_only = config.extensions.log_replay_valid_starts_only;
         pool_config.replay.min_goal_spacing = config.extensions.log_replay_min_goal_spacing;
         pool_config.replay.max_goal_spacing = config.extensions.log_replay_max_goal_spacing;

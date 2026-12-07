@@ -1835,7 +1835,8 @@ static bool sim_reached_route_end_goal(const Drive *env, const Agent *agent) {
  * the route's end again, which a goal radius drawn above goal_radius (reward_randomization: 2 to 12 m) lets it reach
  * again at every step, each time with reward_goal.
  *   retire_at_route_end: reaching the goal at the route's end removes the ego.
- *   truncate_at_route_end: no ego is removed. Reaching that goal has ended the episode already (compute_rewards below).
+ *   truncate_at_route_end, which next_scenario_at_route_end sets too: no ego is removed. Reaching that goal has ended the
+ *     episode already (compute_rewards below).
  *     What is left is the last goal of a full set that lies within goal_radius of the route's end: the ego gets the
  *     route's end as its next goal (no remaining length is below a negative radius), usually to reach it in the next
  *     step.
@@ -1873,13 +1874,19 @@ static bool generate_new_goals_from_route(Drive *env, Agent *agent) {
  * count it twice, and with the observation before it nearly the same, the value would grow by a goal at every update.
  * Without this option the ego's episode ends there with a terminal, reward_goal and nothing after it; policies trained
  * so avoid that goal and wait for the log's end, which pays the critic's value (README.md section 12, "The ego that
- * avoids its last goal"). An infraction in the same step comes first: compute_metrics returns before the goal check. */
+ * avoids its last goal"). An infraction in the same step comes first: compute_metrics returns before the goal check.
+ * With next_scenario_at_route_end the goal is not taken back: the step has its reward, and sim_tape_step_one resets the
+ * sub-environment in the same step, so the last observation is another scenario's first, and its value stands for what
+ * follows the goal. A real reward then says that the goal is worth reaching, where the unpaid one leaves that to what the
+ * critic knows from self-play. */
 static void compute_rewards(Drive *env, int i) {
     SimFastEnv *context = t_sim_fast_env;
     if (context != NULL && context->truncate_at_route_end && context->env == env) {
         Agent *agent = &env->agents[env->active_agent_indices[i]];
         if (sim_reached_route_end_goal(env, agent)) {
-            restore_goal_reached_at_reset(agent, &env->logs[i]);
+            if (!context->next_scenario_at_route_end) {
+                restore_goal_reached_at_reset(agent, &env->logs[i]);
+            }
             env->episode_end_timestep = env->timestep;
             context->route_end = 1;
         }
