@@ -118,16 +118,22 @@ struct Comparison {
     int64_t observation_values = 0;   // observation values compared
     int64_t nonzero_values = 0;       // of them not zero: the comparison is not of empty rows
     int logs = 0;                     // env logs compared
+    int red_light_logs = 0;           // of them with a red-light violation
     std::string first_difference;
 };
 
-// Steps a fast and a reference worker side by side with the same random actions.
-Comparison compare_workers(const SimEnvConfig &config, uint64_t seed, int step_count) {
+// Steps a fast and a reference worker side by side with the same random actions. red_light_rule: both workers'
+// (sim_vec_env_set_red_light_rule).
+Comparison compare_workers(const SimEnvConfig &config, uint64_t seed, int step_count,
+                           int red_light_rule = SIM_RED_LIGHT_RULE_LINES) {
     const std::vector<std::string> maps = spc::list_map_files(config);
     Buffers fast_buffers(config), reference_buffers(config);
-    spc::DriveWorker *fast = spc::drive_worker_create(config, maps, seed, std::nullopt, fast_buffers.view());
-    spc::DriveWorker *reference =
-        spc::drive_worker_create(config, maps, seed, std::nullopt, reference_buffers.view(), nullptr, true);
+    spc::DriveWorker *fast = spc::drive_worker_create(config, maps, seed, std::nullopt, fast_buffers.view(), nullptr,
+                                                      false, std::nullopt, red_light_rule);
+    spc::DriveWorker *reference = spc::drive_worker_create(config, maps, seed, std::nullopt, reference_buffers.view(),
+                                                           nullptr, true, std::nullopt, red_light_rule);
+    int red_light_key = 0;
+    while (std::string_view(sim_log_key_name(red_light_key)) != "red_light_violation_rate") ++red_light_key;
     Comparison comparison;
     int inactive_steps = 0; // steps the fast worker took without every fast path (resampling builds new vec envs)
     auto compare = [&](int step) {
@@ -184,6 +190,7 @@ Comparison compare_workers(const SimEnvConfig &config, uint64_t seed, int step_c
             ++comparison.differing_steps;
         }
         comparison.logs += fast_logged ? 1 : 0;
+        comparison.red_light_logs += fast_logged && fast_log.values[red_light_key] > 0.0f ? 1 : 0;
     }
     comparison.steps = step_count;
     CHECK_EQ(inactive_steps, 0);
@@ -192,8 +199,10 @@ Comparison compare_workers(const SimEnvConfig &config, uint64_t seed, int step_c
     return comparison;
 }
 
-void check_identical(const SimEnvConfig &config, uint64_t seed, int step_count, const char *what) {
-    Comparison comparison = compare_workers(config, seed, step_count);
+void check_identical(const SimEnvConfig &config, uint64_t seed, int step_count, const char *what,
+                     int red_light_rule = SIM_RED_LIGHT_RULE_LINES) {
+    Comparison comparison = compare_workers(config, seed, step_count, red_light_rule);
+    if (red_light_rule == SIM_RED_LIGHT_RULE_LANES) CHECK(comparison.red_light_logs > 0);  // the rule counted
     std::println("{}: {} steps, {} observation values compared ({:.0f} % non-zero), {} env logs{}{}", what,
                  comparison.steps, comparison.observation_values,
                  100.0 * static_cast<double>(comparison.nonzero_values)
@@ -531,11 +540,14 @@ TEST_CASE(traffic_lights_and_stop_signs_equal_the_references) {
     config.traffic_light_yellow_min_s = 0.5;
     config.traffic_light_yellow_max_s = 1.0;
     check_identical(config, 14, 400, "traffic lights and stop signs (STOP)");
+    // the rule by lane (not in the reference) scans the lights with the step's lists or without them
+    check_identical(config, 14, 400, "the same, red lights by lane", SIM_RED_LIGHT_RULE_LANES);
     config.collision_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
     config.offroad_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
     config.traffic_light_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
     config.stop_sign_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
     check_identical(config, 15, 400, "traffic lights and stop signs (IGNORE)");
+    check_identical(config, 15, 400, "the same, red lights by lane", SIM_RED_LIGHT_RULE_LANES);
     config.disable_stop_sign_infractions = true;
     check_identical(config, 16, 300, "stop-sign state updates with infractions disabled");
 }

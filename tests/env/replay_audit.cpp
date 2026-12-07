@@ -40,7 +40,8 @@
 //       a violation (a training's environment/red_light_violation_rate), the violations that one rule counts and
 //       the other does not (same agent and light within 3 s) and, for those, how the agent stood to the light: its
 //       heading against the light's, whether and on which state its centre crossed the light's stop line in the
-//       6.4 s before, which light it had been latched to (by lane), where it stood. Then the first <n> of each.
+//       6.4 s before, whether the line or the movement past it decided (by lane), where it stood. Then the first <n> of
+//       each.
 //
 // The maps of `selfplay` are this repository's maps/ unless SPC_RESOURCE_ROOT names another root. Memory: the store's
 // maps (about 5 GB for the nuPlan cities) or the training maps' cache (about 5 GB).
@@ -738,9 +739,8 @@ struct AuditViolation {
     int64_t step = 0;
     bool first_in_episode = false;      // the agent's first by this rule in its episode (a training stops it there)
     SimTestRedLightRelation at{};       // the agent to the fired light at the step
-    int latch_before = -1;              // by lane: the latch before the step (-1 none, -2 the reset's fresh mark)
-    SimTestRedLightRelation latched{};  // by lane: the agent to that latched light at the step
-    int latched_state = -1;             // its state
+    bool undecided_before = false;      // by lane: the rule held the light undecided: the movement past the line counted
+    int held_before = 0;                // by lane: the lights it held before the step, judged or undecided
     int lane = -1, lane_before = -1;    // by lane: the agent's lane at the step and before it
     double speed = 0.0;
     int crossed_ago = -1;               // steps since the centre crossed the fired light's line (-1: not in the track)
@@ -748,11 +748,12 @@ struct AuditViolation {
     bool matched = false;               // the other rule counted the same agent and light within kMatchSteps
 };
 
-// An agent: its last positions, and by lane its latch and lane after the last step.
+// An agent: its last positions, and by lane the lights the rule held (SimTestAgentLights) and its lane after the last step.
 struct AuditAgent {
     std::array<float, kAuditHistory> x{}, y{};
     int filled = 0;
-    int latch_by_lane = -2, lane_by_lane = -1;
+    std::vector<int> lines_by_lane;
+    int lane_by_lane = -1;
     bool counted_by_line = false, counted_by_lane = false;  // in this episode
 };
 
@@ -864,6 +865,7 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
     std::vector<AuditEnv> envs;
     std::vector<AuditViolation> violations;
     int64_t agent_episodes = 0, with_line = 0, with_lane = 0, divergent = 0;
+    int most_held = 0;  // the most lights the rule by lane held for an agent at once (RED_LIGHT_LINE_CAPACITY 16)
     const auto finish_episodes = [&](std::vector<AuditEnv> &finished) {
         for (const AuditEnv &env : finished) {
             for (const AuditAgent &agent : env.agents) {
@@ -986,17 +988,16 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
                         if (v.crossed_ago >= 0) v.state_at_crossing = state_at(v.light, v.crossed_ago);
                     }
                     if (v.by_lane) {
-                        v.latch_before = agent.latch_by_lane;
+                        v.undecided_before = std::ranges::find(agent.lines_by_lane, -(v.light + 1)) != agent.lines_by_lane.end();
+                        v.held_before = static_cast<int>(agent.lines_by_lane.size());
                         v.lane = lane_lights.current_lane_idx;
                         v.lane_before = agent.lane_by_lane;
-                        if (v.latch_before >= 0) {
-                            sim_test_red_light_relation(by_lane, e, a, v.latch_before, &v.latched);
-                            if (v.latch_before < count) v.latched_state = env.controls[static_cast<size_t>(v.latch_before)].state;
-                        }
                     }
                     violations.push_back(v);
                 }
-                agent.latch_by_lane = lane_lights.red_light_latched_idx;
+                agent.lines_by_lane.assign(lane_lights.red_light_lines,
+                                           lane_lights.red_light_lines + lane_lights.red_light_line_count);
+                most_held = std::max(most_held, lane_lights.red_light_line_count);
                 agent.lane_by_lane = lane_lights.current_lane_idx;
             }
         }
@@ -1023,9 +1024,10 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
     };
     std::println("{} steps, {} agent-episodes (the last ones partly played); drives that differ between the two "
                  "workers: {} agent-steps", steps, agent_episodes, divergent);
-    std::println("agent-episodes with a violation: by line {} ({:.4f}), by lane {} ({:.4f})", with_line,
-                 static_cast<double>(with_line) / std::max<int64_t>(agent_episodes, 1), with_lane,
-                 static_cast<double>(with_lane) / std::max<int64_t>(agent_episodes, 1));
+    std::println("agent-episodes with a violation: by line {} ({:.4f}), by lane {} ({:.4f}); by lane an agent holds up to {} "
+                 "lights at once",
+                 with_line, static_cast<double>(with_line) / std::max<int64_t>(agent_episodes, 1), with_lane,
+                 static_cast<double>(with_lane) / std::max<int64_t>(agent_episodes, 1), most_held);
     for (int rule = 0; rule < 2; ++rule) {
         const bool lane = rule == 1;
         const int64_t all = count_if([&](const AuditViolation &v) { return v.by_lane == lane && v.first_in_episode; });
@@ -1064,36 +1066,24 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
                      share([](const AuditViolation &v) { return v.at.lateral_m > v.at.half_length_m; }),
                      share([](const AuditViolation &v) { return v.speed < 0.5; }));
         if (lane) {
-            std::println("  latched before (by lane): none {}, the reset's fresh mark {}, another light {} (that light "
-                         "near and the agent on or fitting its movement {}, near but neither {}, beyond 30 m {}; it was "
-                         "green or yellow {}, red {}); lane changed in the step {}",
-                         share([](const AuditViolation &v) { return v.latch_before == -1; }),
-                         share([](const AuditViolation &v) { return v.latch_before == -2; }),
-                         share([](const AuditViolation &v) { return v.latch_before >= 0; }),
-                         share([](const AuditViolation &v) {
-                             return v.latch_before >= 0 && v.latched.near && (v.latched.on || v.latched.fits);
-                         }),
-                         share([](const AuditViolation &v) {
-                             return v.latch_before >= 0 && v.latched.near && !v.latched.on && !v.latched.fits;
-                         }),
-                         share([](const AuditViolation &v) { return v.latch_before >= 0 && !v.latched.near; }),
-                         share([](const AuditViolation &v) {
-                             return v.latch_before >= 0 && (v.latched_state == kStateGreen || v.latched_state == kStateYellow);
-                         }),
-                         share([](const AuditViolation &v) { return v.latch_before >= 0 && v.latched_state == kStateRed; }),
+            std::println("  counted at the line {}, by the movement past it {}; other lights held before {}; lane changed "
+                         "in the step {}",
+                         share([](const AuditViolation &v) { return !v.undecided_before; }),
+                         share([](const AuditViolation &v) { return v.undecided_before; }),
+                         share([](const AuditViolation &v) { return v.held_before > (v.undecided_before ? 1 : 0); }),
                          share([](const AuditViolation &v) { return v.lane != v.lane_before; }));
         }
         std::println("  the first {}: env agent step light | heading diff deg, along m, lateral / half m, on fits | "
-                     "crossed ago (state) | speed | latched before (near on fits state) | lane before -> lane",
+                     "crossed ago (state) | speed | lights held before, this one undecided | lane before -> lane",
                      std::min<size_t>(alone.size(), static_cast<size_t>(list_count)));
         for (size_t i = 0; i < alone.size() && i < static_cast<size_t>(list_count); ++i) {
             const AuditViolation &v = *alone[i];
             std::println("    {:3} {:4} {:6} {:4} | {:6.1f} {:6.1f} {:5.1f} / {:4.1f} {} {} | {:3} ({:6}) | {:4.1f} | "
-                         "{:4} ({} {} {} {:6}) | {} -> {}",
+                         "{:2} {} | {} -> {}",
                          v.env_idx, v.agent, v.step, v.light, v.at.heading_diff * 180.0 / M_PI, v.at.along_m,
                          v.at.lateral_m, v.at.half_length_m, v.at.on, v.at.fits, v.crossed_ago,
-                         state_name(v.state_at_crossing), v.speed, v.latch_before, v.latched.near, v.latched.on,
-                         v.latched.fits, state_name(v.latched_state), v.lane_before, v.lane);
+                         state_name(v.state_at_crossing), v.speed, v.held_before, v.undecided_before ? 1 : 0, v.lane_before,
+                         v.lane);
         }
     }
     return 0;

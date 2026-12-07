@@ -1365,6 +1365,8 @@ int sim_test_traffic_controls(const SimVecEnv *vec, int env_idx, SimTestTrafficC
     return env->num_traffic_elements;
 }
 
+_Static_assert(SIM_TEST_RED_LIGHT_LINE_CAPACITY == RED_LIGHT_LINE_CAPACITY, "SimTestAgentLights holds every line");
+
 void sim_test_agent_lights(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentLights *lights) {
     const Agent *agent = &vec->envs[env_idx]->agents[agent_idx];
     if (vec->tape != NULL) {
@@ -1377,6 +1379,13 @@ void sim_test_agent_lights(const SimVecEnv *vec, int env_idx, int agent_idx, Sim
     lights->route_length = agent->route != NULL ? agent->route_length : 0;
     lights->red_light_violation = agent->metrics_array[RED_LIGHT_IDX] > 0.0f;
     lights->stopped = agent->stopped != 0;
+    if (agent->red_light_latched_idx == SIM_RED_LIGHT_LATCH_LINES) {
+        for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+            if (agent->red_light_lines[k] != 0) {
+                lights->red_light_lines[lights->red_light_line_count++] = agent->red_light_lines[k];
+            }
+        }
+    }
     for (int k = 0; k < lights->route_length && k < SIM_TEST_ROUTE_CAPACITY; k++) {
         lights->route[k] = agent->route[k];
     }

@@ -191,16 +191,17 @@ void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled);
 /* The red-light check of the sub-environments outside the evaluation's semantics (not in the reference; sim/fast_step.h,
  * "Red lights by lane"). SIM_RED_LIGHT_RULE_LINES (the default) is the reference's: every light that is red, whose
  * stop line extended by 15 m beyond either end lies within the agent's footprint. SIM_RED_LIGHT_RULE_LANES keeps that
- * footprint test and counts the light it finds only for an agent whose movement the light governs: on the light's
- * approach lane or movement lane, or past the line in one of its movement lanes when the lane at the line led to
- * several movements; an agent on no lane is held to the reference's check. Eval mode and the co-simulation's
- * semantics keep the reference's check whatever is set here. The rule by lane keeps in Agent.red_light_latched_idx,
- * besides a light's index and -1, SIM_RED_LIGHT_LATCH_FRESH (not checked since its reset) and
- * SIM_RED_LIGHT_PENDING_FIRST - i (light i's line crossed on red, the movement not known yet). */
+ * footprint test and judges every light it finds on its own, which counts only for an agent whose movement the light
+ * governs: on the light's approach lane or movement lane, or past the line in one of its movement lanes when the lane at
+ * the line led to several movements; an agent on no lane is held to the reference's check. Eval mode and the
+ * co-simulation's semantics keep the reference's check whatever is set here. The rule by lane keeps in
+ * Agent.red_light_latched_idx, besides -1 and the index of a light that counted, SIM_RED_LIGHT_LATCH_FRESH (not checked
+ * since its reset) and SIM_RED_LIGHT_LATCH_LINES (Agent.red_light_lines holds lights judged not to count whose lines
+ * are under the footprint, or lights whose lines it crossed on red, the movement not known yet). */
 #define SIM_RED_LIGHT_RULE_LINES 0
 #define SIM_RED_LIGHT_RULE_LANES 1
 #define SIM_RED_LIGHT_LATCH_FRESH (-2)
-#define SIM_RED_LIGHT_PENDING_FIRST (-3)
+#define SIM_RED_LIGHT_LATCH_LINES (-3)
 void sim_vec_env_set_red_light_rule(SimVecEnv *vec, int rule);
 int sim_vec_env_red_light_rule(const SimVecEnv *vec);
 /* 1 when every fast path runs for this SimVecEnv: the CPU has AVX-512, it does not use the reference's functions, and
@@ -273,8 +274,9 @@ void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimT
  * agent's footprint lies on (drive.h check_red_light_footprint; -1: none): the step that sets it from -1 is a red-light
  * violation. current_lane_idx is the road element the agent was last matched to and route its route's lanes (the
  * first SIM_TEST_ROUTE_CAPACITY of route_length; a replayed ego's route is its logged path), both in controlled_lanes'
- * numbering. With the rule by lane the latch may also hold SIM_RED_LIGHT_PENDING_FIRST - i (light i's line crossed
- * on red, the agent's movement not known yet; sim/fast_step.h) or -2 (not checked since its reset). red_light_violation:
+ * numbering. With the rule by lane the latch is a light only once that light counted; it may also be
+ * SIM_RED_LIGHT_LATCH_FRESH or SIM_RED_LIGHT_LATCH_LINES, and then red_light_lines lists the agent's red_light_line_count
+ * lights: index + 1 for one judged not to count, -(index + 1) for an undecided one (sim/fast_step.h). red_light_violation:
  * the agent's last step counted a red-light violation, by its SimVecEnv's rule (drive.h metrics_array[RED_LIGHT_IDX];
  * a stopped agent's is from the step that stopped it); stopped: an infraction whose behavior is stop has stopped it
  * (it stands where it was for the rest of the episode). */
@@ -288,8 +290,10 @@ typedef struct SimTestTrafficControl {
 } SimTestTrafficControl;
 int sim_test_traffic_controls(const SimVecEnv *vec, int env_idx, SimTestTrafficControl *controls, int capacity);
 #define SIM_TEST_ROUTE_CAPACITY 64
+#define SIM_TEST_RED_LIGHT_LINE_CAPACITY 16
 typedef struct SimTestAgentLights {
     int red_light_latched_idx, current_lane_idx, timestep, route_length, red_light_violation, stopped;
+    int red_light_line_count, red_light_lines[SIM_TEST_RED_LIGHT_LINE_CAPACITY];
     int route[SIM_TEST_ROUTE_CAPACITY];
 } SimTestAgentLights;
 void sim_test_agent_lights(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentLights *lights);

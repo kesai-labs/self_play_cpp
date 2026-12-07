@@ -314,7 +314,7 @@ terminal 1 (`compare_row`; fixture: a scenario whose ego starts at its route's e
 | `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, how many of them were lean, replayed agent steps, episodes that `at_fault_collisions_only` ended). |
 | `sim_tape_maps_release(maps)` | After the last tape `SimVecEnv` of the maps is destroyed; refuses before. |
 | `sim_test_tape_grid_cells`, `sim_test_tape_road_list` | Test hooks: a map's number of grid cells, and the road list of one as an ego's observation gets it. |
-| `sim_test_agent_state`, `sim_test_agent_goals`, `sim_test_traffic_controls`, `sim_test_agent_lights` | Measurement and test hooks (also for a `SimVecEnv` without tapes): an agent's state and goals; a sub-environment's traffic controls at its step (type, state at the step and the step before, stop line, heading, controlled lanes); an agent's red-light latch (`drive.h` `check_red_light_footprint`: the step that sets it from -1 is a violation), lane, route and the step. `tests/env/replay_audit.cpp` measures stores with them. |
+| `sim_test_agent_state`, `sim_test_agent_goals`, `sim_test_traffic_controls`, `sim_test_agent_lights` | Measurement and test hooks (also for a `SimVecEnv` without tapes): an agent's state and goals; a sub-environment's traffic controls at its step (type, state at the step and the step before, stop line, heading, controlled lanes); an agent's red-light latch (`drive.h` `check_red_light_footprint`: the step that sets it from -1 is a violation; by lane it is a light only once that light counted, and the lights the rule holds are listed), lane, route and the step. `tests/env/replay_audit.cpp` measures stores with them. |
 
 The co-simulation setters and the viewer's `sim_vec_env_replay_*` are not for a tape `SimVecEnv`.
 
@@ -353,15 +353,15 @@ worker's first episodes are in self-play); the draws a new environment's `init` 
 **Memory and layout.** One worker holds one `Agent` array: an entry per sub-environment for its ego, then entries for
 the replayed agents of the sub-environment that is being reset or stepped (the store's largest frame, plus one), which
 all the worker's sub-environments use in turn. They also share one fast-path context (`SimVecEnv.fast[0]`) and one view
-of the frame being stepped (`SimTapeFrame`). Per sub-environment: a `Drive` (1,256 bytes), an `Agent` (824) and 480
-bytes of tape state, 2.6 MB for the 1,024 of a worker; and its scenario's traffic controls in three forms, each
+of the frame being stepped (`SimTapeFrame`). Per sub-environment: a `Drive` (1,256 bytes), an `Agent` (856) and 480
+bytes of tape state, 2.7 MB for the 1,024 of a worker; and its scenario's traffic controls in three forms, each
 grown to the largest scenario it has played: the reference's elements (64 bytes each), the fast step's lists (16
 bytes per traffic light, 40 per stop sign) and the observation's scan arrays (16 bytes each), about 10 KB at the
 nuPlan train split's 94 controls. What a step reads from the store is the frame's block, 62 bytes per replayed agent.
 
 **The lean step.** A replay row has one policy agent among the replayed ones of its frame (84 on average in the nuPlan
 train split, at most 659), and what the reference's step does once per environment, which a self-play row shares with
-the environment's other agents, a replay row pays alone: an `Agent` struct for every agent (824 bytes each), `c_step`'s
+the environment's other agents, a replay row pays alone: an `Agent` struct for every agent (856 bytes each), `c_step`'s
 loop over every agent with the collision snapshot, the traffic snapshot, the observation's scan arrays. A tape
 sub-environment therefore steps lean where it can: the frame's replayed agents stay in the tape's block, and the fast
 paths read them there (`SimFastEnv.tape_frame`).
@@ -431,8 +431,9 @@ whole approach and its line spans it (4.94 controlled lanes a light, no two ligh
 converter makes a light per lane connector with its line at the connector's start (1.96 lanes a light, 23.7 % of the
 lights share their line with another movement's), and there the check counts the neighbouring lanes' lights and the
 other movements of the agent's own line. `SIM_RED_LIGHT_RULE_LANES` (`fast_step.h`, `check_red_light_by_lane`)
-keeps the reference's footprint test, latch included, and counts the red light it finds only for an agent whose
-movement the light governs. A controlled lane that ends at most 3 m past the line (along the light's heading) is the
+keeps the reference's footprint test but takes every red light it finds, not the first in the list, and judges each on
+its own when its line comes under the footprint: it counts only for an agent whose movement the light governs. A
+controlled lane that ends at most 3 m past the line (along the light's heading) is the
 light's approach lane and gives its successors as movement lanes; a controlled lane that reaches further is a
 movement lane itself. The light counts at once for an agent off the lanes (the reference's verdict: no line can be
 driven around) or on one of its approach lanes (CARLA's lights control theirs, so on CARLA's maps the rule is the
@@ -443,8 +444,9 @@ approach lanes, which lead to several connectors with a light each, or none), th
 line decides, by fit (within 1.5 m and 20 degrees of a centreline), not by the lane association: the light counts
 once the agent fits one of its movement lanes and none of a light on that line that is not red (or follows another red
 light's movement lane from the line), and not once it follows a lane that is not the light's and fits none of its, or
-backs off the line; an agent that leaves the light's 30 m undecided is judged by its lane. The latch then holds
-`SIM_RED_LIGHT_PENDING_FIRST - light` (`sim_api.h`). On any other lane (the neighbouring lane's light, the 15 m
+backs off the line; an agent that leaves the light's 30 m undecided is judged by its lane. `Agent.red_light_lines`
+holds the undecided lights, and those judged not to count while their lines are under the footprint (16 entries; a light
+without a free one is judged again at the next step). On any other lane (the neighbouring lane's light, the 15 m
 beyond a line's ends) the light does not count, unless the agent fits one of its movement lanes, and then its
 movement decides. The first check after an agent's reset is not judged (`reset_agent_state` is replaced to mark the
 latch fresh): the reference ends an episode at its reset when its check finds a violation there. Eval mode and the
@@ -452,12 +454,18 @@ co-simulation's semantics keep the reference's check. A light the agent only cro
 the rule's first version (2026-12-06, `k_0126_3000`), which counted an agent's entry into a red light's movement lane
 past its line, counted those, because the lane association names a crossing movement's lane when the agent is more
 than about 1.1 m off its own (`find_lane_and_offroad`), and it counted no front over a line (README.md section 12).
-Tests: `test_tape_worker` (an intersection with both rules, among its cases a light that controls the approach lane
-and a left turn cutting across the neighbouring lane's connector while its light is red), `test_drive_worker`. The
-measurements: `tests/env/replay_audit.cpp` (`redlights` on logged drivers, `selfplay_redlights` with a run's policy).
-A training with it, `k_0127_1000` (README.md section 12), counts on the CARLA maps as the line does (0.0039 red light
-runs per agent and episode at its end, 0.0045 by line) and in the logged scenes 14 times less (0.0019 of the
-episodes, 0.027 by line).
+The second version (2026-12-07, `k_0127_1000` and `k_0128_1000`) judged only the first red light in the list whose line
+came under the footprint and no other until that line was left, so an agent drove over its own red line uncounted
+where the neighbouring lane's light stands earlier in the list. **The rule can still be cheated** (README.md section 12,
+"The rule by lane, third version"): by passing beside the line's end and coming back inside the junction, by driving
+between the connectors past the line so that no movement fits, and from a start with the front already on the line.
+Tests: `test_tape_worker` (an intersection with both rules, among its cases a light that controls the approach lane,
+a left turn cutting across the neighbouring lane's connector while its light is red, and the neighbouring lane's red
+light in front of the ego's own), `test_fast_observations` (the rule with the step's lists and without),
+`test_drive_worker`. The measurements: `tests/env/replay_audit.cpp` (`redlights` on logged drivers, `selfplay_redlights` with a run's policy).
+A training with the second version, `k_0127_1000` (README.md section 12), counted 0.0039 red light runs per agent and
+episode on the CARLA maps at its end (`k_0125_1000`, by line, 0.0045) and 0.0019 of the episodes in the logged scenes
+(0.027); part of that is the policy getting past red lights uncounted.
 
 **The store's pages** (`sim_replay_store_populate`). A tape is read through the store's mapping, the file's pages in
 the page cache, and the first read of a page in a process is a page fault. On CephFS that is a fault per 4 KB page

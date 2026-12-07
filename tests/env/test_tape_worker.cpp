@@ -647,10 +647,14 @@ TEST_CASE(the_red_light_hooks_show_a_scenarios_traffic_controls_and_the_egos_lat
 // connector the ego then follows, so the shared line's other movement and the neighbouring lane's light do not count,
 // nor does a light whose movement the ego only crosses inside the junction (the first version of the rule counted
 // that one: the lane association names the crossed lane), and a front over the line counts only when the ego goes on.
+// Every light under the footprint is judged on its own, wherever it stands in the scenario's list and whichever line
+// comes first: the second version judged the first one only, and the five cases with the neighbouring lane's red light
+// in front of the ego's own, also red, counted nothing (the last of them has more lights on one line than an agent
+// keeps, RED_LIGHT_LINE_CAPACITY).
 // Not at the first check of an episode that starts in the junction. Every episode is a real one: the reference ends
 // one at its reset, uncounted and masked, when the check at the reset finds a violation (the ego starts over a red
 // line), and by lane without the latch's fresh mark (sim/fast_step.h) the episode that starts in the junction would end
-// so.
+// so. By lane once more with the reference's functions, which scan the lights without the step's lists.
 TEST_CASE(the_red_light_rule_by_lane_counts_the_light_of_the_movement_the_ego_takes) {
     using replay_test::IntersectionEgo;
     struct Case {
@@ -658,7 +662,7 @@ TEST_CASE(the_red_light_rule_by_lane_counts_the_light_of_the_movement_the_ego_ta
         IntersectionEgo kind;
         int straight, left, neighbour;
         double by_line, by_lane;
-        bool approach_light = false;
+        replay_test::IntersectionOptions options{};
     };
     constexpr int red = 1, green = 3;
     const Case cases[] = {
@@ -667,32 +671,52 @@ TEST_CASE(the_red_light_rule_by_lane_counts_the_light_of_the_movement_the_ego_ta
         {"straight on green beside the neighbouring lane's red light", IntersectionEgo::straight, green, green, red, 1, 0},
         {"stopping with its front 1 m over the line on red", IntersectionEgo::stops, red, red, red, 1, 0},
         {"stopping with its front 1 m over the line on red, its light controlling the approach lane",
-         IntersectionEgo::stops, red, red, red, 1, 1, true},
+         IntersectionEgo::stops, red, red, red, 1, 1, {.approach_light = true}},
         {"straight on red, its light controlling the approach lane", IntersectionEgo::straight, red, green, green, 1, 1,
-         true},
+         {.approach_light = true}},
         {"left on green, cutting across the neighbouring lane's connector while its light is red",
          IntersectionEgo::cuts_left, green, green, red, 1, 0},
         {"starting 10 m past the line on red", IntersectionEgo::inside, red, red, red, 0, 0},
         {"straight on red", IntersectionEgo::straight, red, red, red, 1, 1},
         {"straight on green", IntersectionEgo::straight, green, green, green, 0, 0},
+        {"straight on red, the neighbouring lane's red light first in the list", IntersectionEgo::straight, red, red, red,
+         1, 1, {.neighbour_lights_first = 1}},
+        {"the same on a lane that leads straight on only", IntersectionEgo::straight, red, red, red, 1, 1,
+         {.only_straight = true, .neighbour_lights_first = 1}},
+        {"straight on red, the neighbouring lane's red line 3 m before its own", IntersectionEgo::straight, red, red, red,
+         1, 1, {.neighbour_line_x = 97.0f}},
+        {"straight on red, at the line so close to the neighbouring lane that its red light, first in the list, is "
+         "undecided too",
+         IntersectionEgo::drifts, red, red, red, 1, 1,
+         {.neighbour_lights_first = 1, .neighbour_split_x = 95.0f, .neighbour_y = 3.0f}},
+        {"straight on red behind 20 red lights of the neighbouring lane", IntersectionEgo::straight, red, red, red, 1, 1,
+         {.neighbour_lights_first = 20}},
+        {"straight on green, the neighbouring lane's red light first in the list", IntersectionEgo::straight, green, green,
+         red, 1, 0, {.neighbour_lights_first = 1}},
+        {"straight on green behind 20 red lights of the neighbouring lane", IntersectionEgo::straight, green, green, red, 1,
+         0, {.neighbour_lights_first = 20}},
     };
     const int rate_key = log_key("red_light_violation_rate");
     const int length_key = log_key("episode_length");
     int index = 0;
     for (const Case &c : cases) {
         const spc::ScenarioBin scenario =
-            replay_test::intersection_scenario(c.kind, c.straight, c.left, c.neighbour, c.approach_light);
+            replay_test::intersection_scenario(c.kind, c.straight, c.left, c.neighbour, c.options);
         const replay_test::Packed packed = replay_test::pack(
             std::format("intersection_{}", index++), {spc::replay_map_only(scenario)}, {"intersection.bin"},
             {replay_test::Item{replay_test::subsampled(scenario), 0, "synthetic"}});
-        for (int rule : {SIM_RED_LIGHT_RULE_LINES, SIM_RED_LIGHT_RULE_LANES}) {
+        constexpr std::array<std::pair<int, bool>, 3> runs = {{{SIM_RED_LIGHT_RULE_LINES, false},
+                                                               {SIM_RED_LIGHT_RULE_LANES, false},
+                                                               {SIM_RED_LIGHT_RULE_LANES, true}}};
+        for (const auto &[rule, reference_functions] : runs) {
             spc::ReplaySettings replay{packed.directory, "", false};
             replay.retire_at_route_end = true;
             replay.ego_follows_log = true;
             replay.red_light_rule = rule;
             spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), replay);
             Rows rows(source->env_config);
-            spc::TapeWorker *worker = spc::tape_worker_create(*source, 37, rows.view());
+            spc::TapeWorker *worker = spc::tape_worker_create(*source, 37, rows.view(), nullptr, reference_functions);
+            CHECK_EQ(sim_vec_env_fast_paths_active(worker->vec_env), reference_functions ? 0 : 1);
             spc::tape_worker_reset(*worker, std::nullopt);
             double sum = 0.0, length_sum = 0.0;
             int logs = 0;
@@ -720,8 +744,9 @@ TEST_CASE(the_red_light_rule_by_lane_counts_the_light_of_the_movement_the_ego_ta
             const double rate = sum / logs;
             const double expected = rule == SIM_RED_LIGHT_RULE_LANES ? c.by_lane : c.by_line;
             if (rate != expected) {
-                test::note(std::format("{}, {}: red-light share {} (expected {})", c.name,
-                                       rule == SIM_RED_LIGHT_RULE_LANES ? "by lane" : "by line", rate, expected));
+                test::note(std::format("{}, {}{}: red-light share {} (expected {})", c.name,
+                                       rule == SIM_RED_LIGHT_RULE_LANES ? "by lane" : "by line",
+                                       reference_functions ? ", the reference's functions" : "", rate, expected));
             }
             CHECK_EQ(rate, expected);
             // the ego reaches the line after about 10 steps; no episode ends at its reset

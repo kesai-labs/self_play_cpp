@@ -355,41 +355,53 @@ static inline const SimTrafficSnapshot *sim_step_traffic_lists(const SimFastEnv 
     return lists != NULL && lists->ready ? lists : NULL;
 }
 
-/* drive.h check_red_light_footprint(..., include_yellow = false) over traffic->red_*. The reference takes the first
- * traffic light, in element order, that is red and passes its distance, height, heading and crossing tests, none of
- * which changes anything; with a list of every light (red_any_state) the state is tested behind the distance and
- * height tests instead of in front of them, which finds the same light. */
-SIM_AVX512 static bool check_red_light_violation_avx512(Drive *env, int agent_idx, const SimTrafficSnapshot *traffic) {
-    Agent *agent = &env->agents[agent_idx];
-    bool was_latched = agent->red_light_latched_idx != -1;
-    if (!was_latched && traffic->red_count == 0) {
-        return false;
-    }
+/* The footprint that drive.h check_red_light_footprint tests against a stop line: the segment from
+ * RED_LIGHT_TAIL_CLEARANCE_M behind the agent's rear to its front, in training a margin further. */
+typedef struct SimRedLightFootprint {
+    float front_x, front_y, rear_x, rear_y;
+} SimRedLightFootprint;
+
+static inline SimRedLightFootprint sim_red_light_footprint(const Drive *env, const Agent *agent) {
     bool eval_semantics = (env->eval_mode && !env->eval_training_render) || env->cosim_eval_semantics;
     float front_offset_m = 0.5f * agent->sim_length + (eval_semantics ? 0.0f : env->red_light_train_front_margin_m);
     float rear_offset_m = 0.5f * agent->sim_length + RED_LIGHT_TAIL_CLEARANCE_M;
-    float front_x = agent->sim_x + front_offset_m * agent->cos_heading;
-    float front_y = agent->sim_y + front_offset_m * agent->sin_heading;
-    float rear_x = agent->sim_x - rear_offset_m * agent->cos_heading;
-    float rear_y = agent->sim_y - rear_offset_m * agent->sin_heading;
-    if (was_latched) {
-        TrafficControlElement *latched_light = &env->traffic_elements[agent->red_light_latched_idx];
-        if (segment_crosses_stop_line(latched_light, rear_x, rear_y, front_x, front_y)) {
-            return false;
-        }
-        agent->red_light_latched_idx = -1;
-        if (traffic->red_count == 0) {
-            return false;
-        }
-    }
+    SimRedLightFootprint footprint;
+    footprint.front_x = agent->sim_x + front_offset_m * agent->cos_heading;
+    footprint.front_y = agent->sim_y + front_offset_m * agent->sin_heading;
+    footprint.rear_x = agent->sim_x - rear_offset_m * agent->cos_heading;
+    footprint.rear_y = agent->sim_y - rear_offset_m * agent->sin_heading;
+    return footprint;
+}
+
+static inline bool sim_footprint_on_line(const SimRedLightFootprint *footprint, TrafficControlElement *tc) {
+    return segment_crosses_stop_line(tc, footprint->rear_x, footprint->rear_y, footprint->front_x, footprint->front_y);
+}
+
+/* The heading and crossing tests of check_red_light_footprint, for a red light within its distance and height. */
+static inline bool sim_red_line_under(const Agent *agent, const SimRedLightFootprint *footprint,
+                                      TrafficControlElement *tc) {
+    return !(fabsf(compute_heading_diff(agent->sim_heading, tc->heading)) >= RED_LIGHT_ENTER_HEADING_THRESHOLD)
+        && sim_footprint_on_line(footprint, tc);
+}
+
+/* The first light of traffic->red_* from entry *position on that is red and passes the distance, height, heading and
+ * crossing tests of drive.h check_red_light_footprint(..., include_yellow = false); *position moves past it. -1: none.
+ * The tests change nothing, and the list is in element order, so from entry 0 it is the light the reference takes.
+ * With a list of every light (red_any_state) the state is tested behind the distance and height tests instead of in
+ * front of them, which finds the same lights. */
+SIM_AVX512 static int sim_next_red_line(const Drive *env, const Agent *agent, const SimRedLightFootprint *footprint,
+                                        const SimTrafficSnapshot *traffic, int *position) {
     const __m512 agent_x = _mm512_set1_ps(agent->sim_x);
     const __m512 agent_y = _mm512_set1_ps(agent->sim_y);
     const __m512 agent_z = _mm512_set1_ps(agent->sim_z);
     const __m512 trigger_dist_sq = _mm512_set1_ps(RED_LIGHT_TRIGGER_DIST_SQ);
     const __m512 z_buffer = _mm512_set1_ps(Z_BUFFER);
-    for (int j = 0; j < traffic->red_count; j += 16) {
+    for (int j = *position / 16 * 16; j < traffic->red_count; j += 16) {
         int remaining = traffic->red_count - j;
         __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
+        if (*position > j) {
+            in_list &= (__mmask16) (0xFFFFu << (*position - j)); /* the entries before it have been given */
+        }
         __m512 dx = _mm512_sub_ps(agent_x, _mm512_load_ps(traffic->red_mid_x + j));
         __m512 dy = _mm512_sub_ps(agent_y, _mm512_load_ps(traffic->red_mid_y + j));
         __m512 dist_sq = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
@@ -405,17 +417,57 @@ SIM_AVX512 static bool check_red_light_violation_avx512(Drive *env, int agent_id
             if (traffic->red_any_state && !sim_traffic_light_is_red(env, tc)) {
                 continue;
             }
-            if (fabsf(compute_heading_diff(agent->sim_heading, tc->heading)) >= RED_LIGHT_ENTER_HEADING_THRESHOLD) {
-                continue;
+            if (sim_red_line_under(agent, footprint, tc)) {
+                *position = j + lane + 1;
+                return idx;
             }
-            if (!segment_crosses_stop_line(tc, rear_x, rear_y, front_x, front_y)) {
-                continue;
-            }
-            agent->red_light_latched_idx = idx;
-            return !was_latched;
         }
     }
-    return false;
+    *position = traffic->red_count;
+    return -1;
+}
+
+/* The same without lists, over the sub-environment's traffic controls: *position counts those. */
+static int sim_next_red_line_unlisted(const Drive *env, const Agent *agent, const SimRedLightFootprint *footprint,
+                                      int *position) {
+    while (*position < env->num_traffic_elements) {
+        int idx = (*position)++;
+        TrafficControlElement *tc = &env->traffic_elements[idx];
+        if (tc->type != TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT || !sim_traffic_light_is_red(env, tc)) {
+            continue;
+        }
+        float dx = agent->sim_x - (tc->stop_line[0] + tc->stop_line[3]) * 0.5f;
+        float dy = agent->sim_y - (tc->stop_line[1] + tc->stop_line[4]) * 0.5f;
+        float dz = agent->sim_z - (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
+        if (!(dx * dx + dy * dy > RED_LIGHT_TRIGGER_DIST_SQ) && !(fabsf(dz) > Z_BUFFER)
+            && sim_red_line_under(agent, footprint, tc)) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+/* drive.h check_red_light_footprint(..., include_yellow = false) over traffic->red_*. */
+static bool check_red_light_violation_avx512(Drive *env, int agent_idx, const SimTrafficSnapshot *traffic) {
+    Agent *agent = &env->agents[agent_idx];
+    bool was_latched = agent->red_light_latched_idx != -1;
+    if (!was_latched && traffic->red_count == 0) {
+        return false;
+    }
+    SimRedLightFootprint footprint = sim_red_light_footprint(env, agent);
+    if (was_latched) {
+        if (sim_footprint_on_line(&footprint, &env->traffic_elements[agent->red_light_latched_idx])) {
+            return false;
+        }
+        agent->red_light_latched_idx = -1;
+    }
+    int position = 0;
+    int light = sim_next_red_line(env, agent, &footprint, traffic, &position);
+    if (light == -1) {
+        return false;
+    }
+    agent->red_light_latched_idx = light;
+    return !was_latched;
 }
 
 /* The reference's check, the fast form where the step has its lists. */
@@ -437,8 +489,10 @@ static bool check_red_light_violation_lines(Drive *env, int agent_idx) {
  * lanes and those of the agent's own lane's other movements: of the logged drivers' 27 violations in 200 scenes of the
  * nuPlan train split, 26 were such or the agent standing at its line (README.md section 12, "Red lights in the logged
  * scenes").
- * By lane, the footprint test is the reference's, latch included (check_red_light_violation_lines), and a red light it
- * finds counts only for an agent whose movement the light governs (sim_red_light_line_verdict):
+ * By lane, the footprint test is the reference's, but it finds every red light whose line is under the footprint, not
+ * the first in the list: the lines of an approach lie in a row, each extended over the others' lanes, so the first one
+ * is as likely the neighbouring lane's. Each light is judged on its own, when its line comes under the footprint, and
+ * counts only for an agent whose movement it governs (sim_red_light_line_verdict):
  *   - off the lanes (current_lane_idx -1), as in the reference: no line can be driven around;
  *   - on one of the light's approach lanes (a controlled lane that ends at most SIM_RED_LIGHT_APPROACH_END_M past the
  *     line, along the light's heading; CARLA's lights control theirs): at once, as in the reference;
@@ -455,14 +509,20 @@ static bool check_red_light_violation_lines(Drive *env, int agent_idx) {
  * association, which in a junction may name a crossing movement's lane: the light counts once the agent fits one of
  * its movement lanes, or a sibling that a red light governs, and no sibling that none does; it does not count once the
  * agent fits only such a sibling, or once it backs off the line; an agent leaving the reference's trigger distance of
- * the line undecided is judged by its lane. Until then the latch holds the light as
- * SIM_RED_LIGHT_PENDING_FIRST - light and no other light is judged; once judged it holds the light, so that the stay
- * on the line counts once (a counted agent stops). SIM_RED_LIGHT_LATCH_FRESH (reset_agent_state below) marks an agent
- * that has not been checked since its reset: its first check judges nothing.
+ * the line undecided is judged by its lane.
+ * What the rule remembers (Agent.red_light_lines, while red_light_latched_idx is SIM_RED_LIGHT_LATCH_LINES): the lights
+ * judged not to count, until the footprint is off their lines, and the undecided ones, until their movement decides.
+ * A light that finds no free entry is judged again at the next step. Once a light counts, red_light_latched_idx holds
+ * it as the reference's latch does: nothing else counts until the footprint has left its line (a counted agent stops).
+ * SIM_RED_LIGHT_LATCH_FRESH (reset_agent_state below) marks an agent that has not been checked since its reset: its
+ * first check judges nothing, the lines under the footprint then are kept as judged.
  * The first version of the rule (k_0126_3000, 2026-12-06) counted an agent's entry into a red light's movement lane
  * past the line instead: in CARLA's junctions the lane association moves agents onto crossing movements' lanes, and it
- * counted those, while an agent's front over the line counted nothing (README.md section 12). */
-/* SIM_RED_LIGHT_LATCH_FRESH and SIM_RED_LIGHT_PENDING_FIRST: sim_api.h */
+ * counted those, while an agent's front over the line counted nothing. The second (k_0127_1000, k_0128_1000,
+ * 2026-12-07) judged only the first light in the list whose line came under the footprint and no other until that line
+ * was left: agents drove over their own red line while the neighbouring lane's light, earlier in the list, was judged
+ * not to be theirs (README.md section 12). */
+/* SIM_RED_LIGHT_LATCH_FRESH and SIM_RED_LIGHT_LATCH_LINES: sim_api.h */
 #define SIM_RED_LIGHT_APPROACH_END_M 3.0f
 #define SIM_RED_LIGHT_LANE_CAPACITY 64
 
@@ -637,18 +697,8 @@ static bool sim_agent_fits_sibling(Drive *env, const Agent *agent, const int *si
     return false;
 }
 
-/* The agent's footprint over tc's stop line, built as the reference's check builds it in training. */
-static bool sim_footprint_on_line(const Drive *env, const Agent *agent, TrafficControlElement *tc) {
-    float front_offset_m = 0.5f * agent->sim_length + env->red_light_train_front_margin_m;
-    float rear_offset_m = 0.5f * agent->sim_length + RED_LIGHT_TAIL_CLEARANCE_M;
-    return segment_crosses_stop_line(tc, agent->sim_x - rear_offset_m * agent->cos_heading,
-                                     agent->sim_y - rear_offset_m * agent->sin_heading,
-                                     agent->sim_x + front_offset_m * agent->cos_heading,
-                                     agent->sim_y + front_offset_m * agent->sin_heading);
-}
-
-/* Red light `light`, whose line the reference's footprint test has just found under the agent, an agent on a lane:
- * 1 it counts, 0 it is not the agent's, -1 the agent's movement decides (the rule's list above). */
+/* Red light `light`, whose line has just come under the footprint of an agent on a lane: 1 it counts, 0 it is not the
+ * agent's, -1 the agent's movement decides (the rule's list above). */
 static int sim_red_light_line_verdict(Drive *env, const Agent *agent, int light) {
     TrafficControlElement *tc = &env->traffic_elements[light];
     StopLineFrame frame;
@@ -689,7 +739,8 @@ static int sim_red_light_line_verdict(Drive *env, const Agent *agent, int light)
 
 /* The movement of an agent that crossed red light `light`'s line on a lane that did not decide: 1 the light counts,
  * 0 it does not, -1 not known yet (the rule's list above). */
-static int sim_red_light_pending_verdict(Drive *env, const Agent *agent, int light) {
+static int sim_red_light_pending_verdict(Drive *env, const Agent *agent, const SimRedLightFootprint *footprint,
+                                         int light) {
     TrafficControlElement *tc = &env->traffic_elements[light];
     StopLineFrame frame;
     if (!compute_stop_line_frame(tc, &frame)) {
@@ -705,7 +756,7 @@ static int sim_red_light_pending_verdict(Drive *env, const Agent *agent, int lig
         return sim_lane_listed(lanes.movement, lanes.movement_count, lane) ? 1 : 0; /* left the light's area undecided */
     }
     if (dx * frame.along_x + dy * frame.along_y <= 0.0f) {
-        return sim_footprint_on_line(env, agent, tc) ? -1 : 0; /* at the line still, or backed off it */
+        return sim_footprint_on_line(footprint, tc) ? -1 : 0; /* at the line still, or backed off it */
     }
     if (lane == -1) {
         return 1; /* past a red line it crossed, off the lanes */
@@ -722,36 +773,92 @@ static int sim_red_light_pending_verdict(Drive *env, const Agent *agent, int lig
     return -1; /* both (the movements overlap right past the line) or neither yet */
 }
 
+/* The entry of Agent.red_light_lines that holds light, judged or undecided; for light -1 a free one. -1: none. */
+static int sim_red_light_entry(const short *lines, int light) {
+    for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+        if (lines[k] == light + 1 || lines[k] == -(light + 1)) {
+            return k;
+        }
+    }
+    return -1;
+}
+
 static bool check_red_light_by_lane(Drive *env, int agent_idx) {
     Agent *agent = &env->agents[agent_idx];
+    const SimTrafficSnapshot *lists = sim_step_traffic_lists(sim_fast_env_for(env));
     int latched = agent->red_light_latched_idx;
-    if (latched <= SIM_RED_LIGHT_PENDING_FIRST) {
-        int light = SIM_RED_LIGHT_PENDING_FIRST - latched;
-        int verdict = sim_red_light_pending_verdict(env, agent, light);
-        if (verdict < 0) {
-            return false;
-        }
-        agent->red_light_latched_idx = light; /* judged: the reference's latch, released once the footprint is off */
-        return verdict > 0;
-    }
-    bool fresh = latched == SIM_RED_LIGHT_LATCH_FRESH;
-    if (fresh) {
-        agent->red_light_latched_idx = -1;
-    }
-    /* a red line newly under the footprint (the latch then holds its light); the first check after a reset judges
-     * nothing */
-    if (!check_red_light_violation_lines(env, agent_idx) || fresh) {
+    if (latched == -1 && lists != NULL && lists->red_count == 0) {
         return false;
     }
-    if (agent->current_lane_idx == -1) {
-        return true; /* off the lanes: the reference's verdict */
+    SimRedLightFootprint footprint = sim_red_light_footprint(env, agent);
+    if (latched >= 0 && sim_footprint_on_line(&footprint, &env->traffic_elements[latched])) {
+        return false; /* the light that counted: one violation per stay on its line, as in the reference */
     }
-    int light = agent->red_light_latched_idx;
-    int verdict = sim_red_light_line_verdict(env, agent, light);
-    if (verdict < 0) {
-        agent->red_light_latched_idx = SIM_RED_LIGHT_PENDING_FIRST - light;
+    bool holds_lines = latched == SIM_RED_LIGHT_LATCH_LINES;
+    /* nothing is judged at the first check after a reset, nor as the footprint leaves the line of a light that counted
+     * (the reference: an overlapping red line takes over the latch without a second violation) */
+    bool judges = latched == -1 || holds_lines;
+    short lines[RED_LIGHT_LINE_CAPACITY] = {0};
+    if (holds_lines) {
+        memcpy(lines, agent->red_light_lines, sizeof lines);
+        for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+            if (lines[k] >= 0) {
+                continue;
+            }
+            int light = -lines[k] - 1;
+            int verdict = sim_red_light_pending_verdict(env, agent, &footprint, light);
+            if (verdict > 0) {
+                agent->red_light_latched_idx = light;
+                return true;
+            }
+            if (verdict == 0) {
+                lines[k] = (short) (light + 1);
+            }
+        }
     }
-    return verdict > 0;
+    /* every red line under the footprint: one the agent does not hold yet has just come under it */
+    unsigned int under = 0; /* bit k: the line of entry k */
+    for (int position = 0;;) {
+        int light = lists != NULL ? sim_next_red_line(env, agent, &footprint, lists, &position)
+                                  : sim_next_red_line_unlisted(env, agent, &footprint, &position);
+        if (light == -1) {
+            break;
+        }
+        int entry = sim_red_light_entry(lines, light);
+        if (entry == -1) {
+            int verdict = 0;
+            if (judges) {
+                /* off the lanes: the reference's verdict */
+                verdict = agent->current_lane_idx == -1 ? 1 : sim_red_light_line_verdict(env, agent, light);
+            }
+            if (verdict > 0) {
+                agent->red_light_latched_idx = light;
+                return true;
+            }
+            entry = light < INT16_MAX ? sim_red_light_entry(lines, -1) : -1;
+            if (entry == -1) {
+                continue; /* no room for it: judged again at the next step */
+            }
+            lines[entry] = (short) (verdict < 0 ? -(light + 1) : light + 1);
+        }
+        under |= 1u << entry;
+    }
+    if (!holds_lines && under == 0) {
+        agent->red_light_latched_idx = -1;
+        return false;
+    }
+    bool holds = false;
+    for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+        if (lines[k] > 0 && (under & (1u << k)) == 0) {
+            lines[k] = 0; /* judged, and the footprint is off its line */
+        }
+        holds |= lines[k] != 0;
+    }
+    if (holds) {
+        memcpy(agent->red_light_lines, lines, sizeof lines);
+    }
+    agent->red_light_latched_idx = holds ? SIM_RED_LIGHT_LATCH_LINES : -1;
+    return false;
 }
 
 static bool check_red_light_violation(Drive *env, int agent_idx) {
