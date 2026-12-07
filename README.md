@@ -2526,6 +2526,10 @@ approval of exactly this:
   `k_0129_1000`: `k_0128_1000`'s command from commit 9ee022f with `extensions.log_replay_valid_starts_only` and
   `extensions.log_replay_truncate_at_route_end` on, 7 ranks on `rtx-01` or `rtx-06` in `dev`, CPU-only test jobs on `rtx-06`
   before it, and its five evaluations as `k_0127_1000`'s;
+- (user, 2026-12-07, "So submit an ablation to the cluster I guess", to the short test of the new setting)
+  `k_0130_1000`: `k_0129_1000`'s command from commit 743b0da with `extensions.log_replay_next_scenario_at_route_end` in
+  place of `extensions.log_replay_truncate_at_route_end`, 7 ranks on `rtx-01` or `rtx-06` in `dev`, and its five evaluations
+  as `k_0127_1000`'s;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -3759,6 +3763,12 @@ item here when it is settled.
   simulator, replay and config tests on `rtx-06` (job 13880), of which `test_tape_worker` failed: it took the page faults of
   its own code, whose pages CephFS maps one by one, for the store's. Fixed in
   `tests/replay/replay_store_test_util.hpp` (9ee022f; 5 of 5 on `rtx-06`).
+  *The other rule at the route's end* `k_0130_1000` (job 13900, queued 2026-12-07 17:21 for the first free 7-GPU node,
+  longest6 v2 and AlpaSim jobs 13901 and 13902 behind it; `experiments/scratch/k_0130/`): `k_0129_1000`'s command from
+  commit 743b0da with `extensions.log_replay_next_scenario_at_route_end=true` and `log_replay_truncate_at_route_end=false`,
+  tag `nuplan90_nurec10_valid_starts_next_scenario_300b_7gpu`. Nothing else differs from `k_0129_1000`, so the pair compares
+  the two rules; above, "The other answer", has what to watch in it. Job 13904 built that commit into the run's `programs/`
+  (a later pull does not change the run) and ran `test_tape_worker`, `test_replay_tape` and `test_trainer_config` there.
   *What it is.* Next to the 128 self-play workers of a rank, replay workers whose sub-environments each hold one
   logged scenario: the ego is the policy's, every other agent replays its log, and the rows train together with the
   self-play rows. Off by default until 2026-12-07 (`extensions.log_replay`), and off means the bytes of a training
