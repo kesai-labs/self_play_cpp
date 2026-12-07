@@ -1249,7 +1249,7 @@ makes it self-play as the reference trains it:
 | `extensions.log_replay_store_dir=experiments/log_replay_store_nuplan`, `extensions.log_replay_dataset_weights=nuplan=1` | none | the nuPlan train split's store in the cluster's project folder (67 GB); until 2026-12-07 `experiments/log_replay_store` with 90 % nuPlan and 10 % NuRec, a store that was never made |
 | `extensions.log_replay_min_goal_spacing=35`, `extensions.log_replay_max_goal_spacing=350` | `null`: env's 20 to 200 m | replay goals as sparse per km as self-play's (section 12, `k_0125_1000`) |
 | `extensions.log_replay_valid_starts_only=true` (newer than `k_0127_1000`, which trained without it) | `false` | no replay episode starts off the road or right at its edge: 1.5 % of the nuPlan scenarios are not played (section 12, "Starts off the road") |
-| `extensions.red_light_rule=lanes` | `lines` | which red lights count, in self-play and replay (`sim/README.md`, "Red lights by lane"); on the CARLA maps as `lines`, in the nuPlan scenes 14 times fewer; the evaluations keep the reference's check |
+| `extensions.red_light_rule=lanes` | `lines` | which red lights count, in self-play and replay (`sim/README.md`, "Red lights by lane"); on the CARLA maps nearly as `lines`, in the nuPlan scenes only the lights of the ego's own way (0.9 % of the logged drivers violate one, by line 17 %); the evaluations keep the reference's check |
 
 - On the same seven GPUs, `k_0127_1000` trained in 3 h 44 min with the build (22.5 M self-play and 5.6 M replay SPS, MFU
   24.7 %) to a final self-play return of 5.445. Against self-play alone (`k_0117_3000`, 8 GPUs, 5.680) it gives up
@@ -2520,6 +2520,11 @@ approval of exactly this:
 - (user, 2026-12-07, "Can we already start the full training run? Do I need to push pull before?", after its settings
   and consequences were shown) `k_0128_1000`: `k_0127_1000`'s command with the store of both datasets, 90 % nuPlan and
   10 % NuRec, 7 ranks on `rtx-01` or `rtx-06` in `dev`, and its five evaluations as `k_0127_1000`'s;
+- (user, 2026-12-07, "In the last commit I introduces a bunch new bugfixes and options which I need to ablate. Can you
+  queue a run with the new options on build on top of 128?") `k_0129_1000`: `k_0128_1000`'s command from commit 58a6d6a
+  with `extensions.log_replay_valid_starts_only` and `extensions.log_replay_truncate_at_route_end` on, 7 ranks on `rtx-01`
+  or `rtx-06` in `dev`, a CPU-only job on `rtx-06` that builds and tests that commit first, and its five evaluations as
+  `k_0127_1000`'s;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -3451,28 +3456,45 @@ item here when it is settled.
     at the start 0.47 % and none, off the road later 0.97 and 0.10 %. Expected of a full run: `log_replay/offroad_rate`
     about halved (0.27 % at `k_0127_1000`'s end), the evaluations as before, so no run of its own was started;
     `k_0128_1000` trains without it. Programs and tables: `experiments/scratch/offroad_starts/`.
-  - **The rule by lane, third version** (2026-12-07; `sim/fast_step.h` and `sim/README.md`, "Red lights by lane"), two
-    bugs of the second version. (1) `1_random_02` (user: "Ok fix the bug"; commit c897591): every red light whose line is
-    under the footprint is judged on its own when its line comes under it, not only the first in the scenario's list.
-    (2) `1_random_24_pittsburgh` (user: "Does your fix also caught this example ... where the car also runs a red light?"):
-    the car crosses its own line, both ways on from its lane are red, and it cuts the corner so that it never fits
-    either; the rule waited for the movement and let it go 30 m later. Now a light counts when the agent's centre passes
-    the line while every way on from its lane is red. Counting as soon as the front is over the line instead would flag
-    three more logged drivers, who only stop there. In no training yet: `k_0128_1000` (queued 2026-12-07 from commit
-    0a2a1de) trains the second version.
-    *Measured* (`experiments/scratch/red_light_lines/`: `measure.sh` with the binaries before, after (1) and after both;
-    the second version in brackets), `k_0127_1000`'s policy in 5,000 replay episodes: 4.6 % end with a red light counted
-    (0.04 %); it still passes a light that holds the human uncounted in 215 of 1,504 episodes (384 of 1,501). The pages'
-    45 recorded drives replayed under the rule (`training_replays ... check=`): six of the ten with a red light passed
-    are counted (two). The logged drivers: violations in 5 of the 200 scenes, 2.3 % of the episodes (2 scenes, 1.1 %); the
-    three new scenes are the recorded lights' timing, which the bug hid: two drivers roll over the line in the
-    last 1.5 s of the recorded red, one passes a light that is red for 0.6 s between two greens.
-    *What still gets past:* 137 of the 215 pass beside their line's end and come back inside the junction
-    (`1_random_01`), 78 start with the front on the line, which the first check after a reset does not judge. The first
-    also happens in self-play: on the CARLA maps (6,144 agent-episodes of `k_0127_1000`'s policy) the line counts 188
-    (3.1 %) and the second version 43; the other 147 all reach a red line beyond its ends, most of them at 3 to 10 m/s.
-    With `k_0125_1000`'s policy, trained by line, the two counted alike (0.63 and 0.57 %), so "on the CARLA maps as the
-    line" holds for a policy that has not learned to drive around the lines.
+  - **The rule by lane, third version** (2026-12-07; `sim/fast_step.h` and `sim/README.md`, "Red lights by lane";
+    commits c897591 and 58a6d6a, and one fix after them, below). The user's goal for it: "the challenge is to have a red
+    light infraction test that cant be cheated and has (almost) no false positive" (2026-12-06). What the second version
+    let through, and what is done about it: (1) `1_random_02`, only the first red light in the scenario's list was
+    judged: now every red light whose line is under the footprint. (2) `1_random_24_pittsburgh`, the car cuts the corner
+    and fits no connector: a light counts when the car's centre passes its line and no way on is open. (3)
+    `1_random_01`, beside the line's end and back inside the junction, in self-play too: 15 m beside the line is passing
+    it as well, and then the way the car takes decides. (4) A start with the front on the line, which was never judged:
+    it is undecided now. (5) Short or fast agents that jump over a line in one step, which the reference misses too: the
+    footprint reaches back to the last one. *Measured* (`experiments/scratch/red_light_lines/`, its `README.md`; the
+    drives are `k_0127_1000`'s policy):
+
+    | | second version | third |
+    |---|---|---|
+    | replay episodes that end with a counted red light (5,000 on the 200-scenario sample) | 0.04 % | 9.6 % |
+    | episodes in which a red light holds the human and the ego passes it uncounted | 384 of 1,501 | 23 of 1,502 |
+    | CARLA maps, 6,144 agent-episodes (by line 188) | 43 | 167 |
+    | logged drivers counted, 200-scenario sample (by line 12 % of the scenes) | 2 scenes | none |
+    | logged drivers counted, the whole nuPlan split (by line 16.9 %) | not measured | 1,548 of 169,726 (0.91 %) |
+
+    The 23 are one scene (52, Boston): the recorded light jumps from green to red as the car arrives, which the 2 s in
+    place of the yellow allow. Of the 21 fewer on the CARLA maps than by line 18 pass after the light has turned green.
+    *The logged drivers it counts* (`human_flags/` there; jobs 13881, 13885, 13893): 954 get less than 3.6 m past the
+    line while it is red and 173 stop further on, because the map's line lies before the painted one. Those are no fault
+    of a policy: it sees the map's line, and 94 % of the 954 can stay behind it with less than 4 m/s2. Counting only
+    once the whole car is past the line would excuse them, and would let the policy wait there; not done. About 420
+    drive through a light that is recorded as red: 128 turn right, others pass in its last seconds. Fewer than 20 look
+    like the rule's mistake.
+    *The fix* (2026-12-07, after commit 58a6d6a): 150 more were counted on green, 140 of them at two places in Las
+    Vegas, where a long way through and a red turn lead into the same lane: at their common end the rule did not look at
+    the lane after the long one (`sim_way_distance_m`). With the fix these 150 are gone and no other verdict on the
+    split changed.
+    *NuRec has no red lights:* the 24,996 traffic lights of its 1,744 train scenes are "unknown" in every frame, so
+    neither rule counts anything there, and an ego learns nothing about lights from them.
+    *Cost* (instructions per row and step, by line and by lane): self-play 16,499 and 16,573 (+0.4 %), replay 17,832 and
+    18,261 with logged egos (+2.4 %), 20,648 and 20,850 with random actions (+1.0 %).
+    *Trainings:* `k_0127_1000` and `k_0128_1000` have the second version; `k_0129_1000` is the first with the third,
+    without the fix (0.09 % of the nuPlan scenes). Open: whether its policy finds another way around. To see it, play
+    its final model with `experiments/scratch/training_replays/` and compare the uncounted passes with the 23 above.
     *The ego that stops behind a bus and never drives on* (`1_random_11_singapore`, scene 20 of the sample; user,
     2026-12-07: is the bus's input or its normalisation broken? then "yes look into it further"). The input is right:
     length / 10 m and width / 5 m without a clip, 16.8 m reads 1.68, the relative pose is the world's. The bus stands in
@@ -3595,8 +3617,30 @@ item here when it is settled.
     route's end, scenarios 6, 48 and 95, with the terminal and with the truncation: `k_0122_3000` -2.89 and -0.01,
     `k_0123_1000` -21.47 and -0.02, `k_0127_1000` (7 and 8 episodes) -1.41 and +0.04. `log_replay/route_end_rate` shows in
     a run how often an episode ends there. What it relies on: the critic carrying over, from self-play and from goals on
-    the way, that more goals follow a last one; nothing in these scenes confirms it. Next: a full run against a baseline
-    without it (the user's go). Not done: let the route go on where the map does, as gigaflow mode does
+    the way, that more goals follow a last one; nothing in these scenes confirms it.
+    *A short test: it takes the penalty away, but the ego still does not drive to that goal* (2026-12-07,
+    `experiments/scratch/route_end/smoke/`: `run.sh`, `trend.py`, `ends.py`). `k_0127_1000`'s final state continued on the dev
+    PC's store for 250 epochs (1.05 B self-play samples, 9 min, learning rate 1e-4, one seed), with the option and without
+    it, then the 200 scenarios, 25 episodes each. Of the 704 that start with only the route's end as goal (scenario 95 left
+    out: 25 of 25 reach it with the option, 0 without) 7 reach it with the option and 0 without (4 before the test), 12.9
+    and 17.6 % end more than 20 m off the route (16.6), 33.5 and 30.1 % stand on it. Scenario 48 stands and waits in 8 of 8.
+    `log_replay/route_end_rate` rose from 0.5 to 1.5 % until epoch 165 and fell to 1.1 % (0.36 % without). Likely why:
+    reaching the goal and waiting for the log's end both pay the critic's own estimate, and no reward in these scenes tells
+    the two apart. A run from scratch, which never learns the avoidance, may do better: not tested. (Red lights: 0.48
+    against 0.02 % of the replay episodes, scenario 139 alone, a violation in the first three steps, far from its route's
+    end and the same before the test.) Proposed instead, the user's call: pay the goal and go on in a newly drawn scenario,
+    so that the value of its first observation stands for what follows.
+    *Why the short test failed: the critic it started from* (2026-12-07, `experiments/scratch/k_0129_value_check/`,
+    `judge.py`). 101 starts in 6 scenes from which the self-play run `k_0122_3000` drives to its only goal and `k_0127_1000`
+    does not; every critic judges the same two drives, rewards plus the value of the last observation, as the option pays
+    them. `k_0127_1000`'s critic, trained with the terminal, says going is worth 0.31 +- 0.09 less than not going (with the
+    terminal 0.92 less); `k_0122_3000`'s, which never saw that terminal, 0.90 +- 0.22 more, in all 6 scenes. After the 250
+    epochs with the option the critic still says 0.24 +- 0.05 less where the ego still does not go (65 starts, 5 scenes),
+    so the ego does what its critic says, and no reward there corrects it. A run from scratch does not start with that
+    critic, so the short test says nothing against one. Not known: whether the preference holds over 300 B samples.
+    `k_0129_1000` trains with the option on (user, 2026-12-07, to the proposal to switch it off after the short test:
+    "only change things if we actually understand what is going wrong").
+    Not done: let the route go on where the map does, as gigaflow mode does
     (`compute_new_route`): the last lane has an exit in 67.5 % of the sample's nuPlan routes and 1.4 % of NuRec's, and in
     23 of 59 and 8 of 329 of the scenes with less than 300 m of route at the start, the ones it is about. Programs:
     `experiments/scratch/route_end/`, `experiments/scratch/wrong_turn_las_vegas_22/`.
@@ -3674,7 +3718,7 @@ item here when it is settled.
   GiB for the two), because each map had the reference's road lists of all its grid cells. SPS 7.95 M against 8.34 M: the
   update takes 6 % longer because more transitions pass the advantage filter (kept fraction 0.374 against 0.351; the model
   has not seen NuRec), the rollout 2.7 %.
-  *Road lists on demand* (2026-12-07, uncommitted; `sim/README.md`, "The maps' road lists"): a tape map's lists are built
+  *Road lists on demand* (2026-12-07, commit 0b8c376; `sim/README.md`, "The maps' road lists"): a tape map's lists are built
   for the cells the egos visit. NuRec's maps then take 5 GB per rank and all maps load in 6.6 s (nuPlan's alone in 0.4
   instead of 18 s; job 13831). The whole suite passes on the dev PC, `test_replay_tape` also on the 200 real scenarios.
   Old (commit 0a2a1de) against new programs in one allocation (job 13832, one rank, 20 epochs): both datasets and nuPlan
@@ -3690,6 +3734,18 @@ item here when it is settled.
   0a2a1de: without the road lists on demand, which change no number, so each start loads the maps for 6.5 minutes and a
   rank holds 35 GiB. nuPlan and self-play in its training job, longest6 v2 and AlpaSim after it. Told to the user before:
   each NuRec scene is replayed about 65,000 times in it, a nuPlan scenario about 6,000 times, and NuRec's 130 km/h limits.
+  *The run after it* `k_0129_1000` (job 13877, queued 2026-12-07 16:21 for the first free 7-GPU node, longest6 v2 and
+  AlpaSim jobs 13878 and 13879 behind it; `experiments/scratch/k_0129/`): `k_0128_1000`'s command from commit 58a6d6a
+  (job 13880 built it into the run's `programs/`, so a later pull does not change the run), tag
+  `nuplan90_nurec10_valid_starts_truncate_300b_7gpu`. Three things differ from `k_0128_1000` at once: the third version of
+  the red-light rule by lane (self-play and replay; it has no setting of its own), no start off the road
+  (`extensions.log_replay_valid_starts_only`, the default) and the route's end as a truncation
+  (`extensions.log_replay_truncate_at_route_end=true`). Above, "The rule by lane, third version", "Starts off the road" and
+  "The ego that avoids its last goal" say what each should do. The replay workers' red-light rate does not compare with
+  `k_0128_1000`'s: the rule counts more. Before it: the whole suite on the dev PC (104 passed, `eval_python_tests` skipped),
+  a local training of 20 epochs with both options, and 21 simulator, replay and config tests on `rtx-06` (job 13880), of
+  which `test_tape_worker` failed: it took the page faults of its own code, whose pages CephFS maps one by one, for the
+  store's. Fixed in `tests/replay/replay_store_test_util.hpp` (uncommitted; 5 of 5 on `rtx-06`).
   *What it is.* Next to the 128 self-play workers of a rank, replay workers whose sub-environments each hold one
   logged scenario: the ego is the policy's, every other agent replays its log, and the rows train together with the
   self-play rows. Off by default until 2026-12-07 (`extensions.log_replay`), and off means the bytes of a training

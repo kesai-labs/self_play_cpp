@@ -488,7 +488,7 @@ its own (`find_lane_and_offroad`), and no front over a line. The second (2026-12
 only the first red light it found, once, at the line, and its policy learned to get past red lights: behind a
 neighbouring lane's light that stands earlier in the list, beside the lines' ends, between the connectors, and from a
 start with the front on the line (README.md section 12, "The rule by lane, third version", has the numbers).
-Tests: `test_tape_worker` (33 drives through an intersection, by line, by lane, and by lane with the reference's
+Tests: `test_tape_worker` (35 drives through an intersection, by line, by lane, and by lane with the reference's
 functions), `test_drive_worker` (CARLA's maps: by lane counts what the line counts), `test_fast_observations` (with the
 step's lists and without). The measurements: `tests/env/replay_audit.cpp` (`redlights` on logged drivers,
 `selfplay_redlights` with a run's policy).

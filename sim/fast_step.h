@@ -838,15 +838,17 @@ static bool sim_no_way_open(Drive *env, const SimRedLightEntries *entries, int k
     return count > 0;
 }
 
-/* The agent's distance from way or the lanes after it up to reach_m further on (at most `depth` in a row: maps split a
- * lane into short pieces), over the segments within 45 degrees of its heading. */
+/* The agent's distance from way or the lanes after it that begin at most reach_m past its end (`depth` in a row: maps
+ * split a lane into short pieces), over the segments within 45 degrees of its heading. Not counted from the way's start:
+ * a connector from another approach can begin 60 m before the line and lead into the same lane as a red one. */
 static float sim_way_distance_m(const Drive *env, const Agent *agent, int way, float reach_m, int depth) {
     float distance_m = sim_lane_distance_m(env, agent, way, 0.25f * (float) M_PI);
     const RoadMapElement *element = &env->road_elements[way];
-    reach_m -= element->length;
-    for (int m = 0; m < element->num_exits && reach_m > 0.0f && depth > 0; m++) {
-        if (sim_lane_exists(env, element->exit_lanes[m], 2)) {
-            distance_m = fminf(distance_m, sim_way_distance_m(env, agent, element->exit_lanes[m], reach_m, depth - 1));
+    for (int m = 0; m < element->num_exits && reach_m >= 0.0f && depth > 0; m++) {
+        int next = element->exit_lanes[m];
+        if (sim_lane_exists(env, next, 2)) {
+            float after_next_m = reach_m - env->road_elements[next].length;
+            distance_m = fminf(distance_m, sim_way_distance_m(env, agent, next, after_next_m, depth - 1));
         }
     }
     return distance_m;
@@ -891,7 +893,7 @@ static int sim_red_way_taken(Drive *env, const Agent *agent, const SimRedLightEn
         } else if (well_past
                    && (agent->current_lane_idx == way
                        || sim_lane_listed(element->exit_lanes, element->num_exits, agent->current_lane_idx))) {
-            red_m = fminf(red_m, sim_way_distance_m(env, agent, way, element->length + 1.0f, 1));
+            red_m = fminf(red_m, sim_way_distance_m(env, agent, way, 0.0f, 1));
         }
     }
     float far_m = longest_m + 30.0f;

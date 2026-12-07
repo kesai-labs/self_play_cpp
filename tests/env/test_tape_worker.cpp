@@ -752,6 +752,9 @@ TEST_CASE(the_red_light_rule_by_lane_counts_driving_on_along_a_red_way) {
         {"left on green, cutting across the neighbouring lane's connector while its light is red",
          IntersectionEgo::cuts_left, green, green, red, 1, 0},
         {"starting 10 m past the line on red", IntersectionEgo::inside, red, red, red, 0, 0},
+        // the ego's first frame past the two connectors' common end is 2.1 m past it
+        {"through on green from another approach, into the lane that a red connector leads to", IntersectionEgo::straight,
+         green, green, red, 1, 0, {.neighbour_merges = true, .speed = 9.0f}},
 
         {"straight on red, the neighbouring lane's red light first in the list", IntersectionEgo::straight, red, red, red,
          1, 1, {.neighbour_lights_first = 1}},

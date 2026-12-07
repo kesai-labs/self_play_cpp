@@ -55,19 +55,28 @@ struct Store {
     ~Store() { sim_replay_store_close(handle); }
 };
 
-// The page faults the calling thread takes while it reads one byte of every page of the store's mapping: none
-// when every page is mapped in this process (sim_replay_store_populate).
-inline uint64_t faults_reading_every_page(const SimReplayStore *store) {
-    const SimReplayStoreHeader *header = sim_replay_store_header(store);
-    const volatile unsigned char *bytes = reinterpret_cast<const volatile unsigned char *>(header);
+// The page faults the calling thread takes while it reads one byte of every page of bytes[0, size). Never inlined, so
+// that every call runs the same code (faults_reading_every_page).
+[[gnu::noinline]] inline uint64_t faults_reading_pages(const volatile unsigned char *bytes, size_t size) {
     const size_t page_bytes = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     rusage before{}, after{};
     REQUIRE(getrusage(RUSAGE_THREAD, &before) == 0);
     unsigned sum = 0;
-    for (size_t offset = 0; offset < header->file_bytes; offset += page_bytes) sum += bytes[offset];
+    for (size_t offset = 0; offset < size; offset += page_bytes) sum += bytes[offset];
     REQUIRE(getrusage(RUSAGE_THREAD, &after) == 0);
     (void) sum;
     return static_cast<uint64_t>((after.ru_minflt - before.ru_minflt) + (after.ru_majflt - before.ru_majflt));
+}
+
+// The page faults the calling thread takes while it reads one byte of every page of the store's mapping: none
+// when every page is mapped in this process (sim_replay_store_populate). The count runs over one byte of the stack first:
+// a program on CephFS has the pages of its code mapped one by one, each at its first use, and those of the count itself
+// would be taken for the store's (2 in every run of test_tape_worker on the cluster, 2026-12-07).
+inline uint64_t faults_reading_every_page(const SimReplayStore *store) {
+    const SimReplayStoreHeader *header = sim_replay_store_header(store);
+    const unsigned char on_the_stack = 0;
+    (void) faults_reading_pages(&on_the_stack, 1);
+    return faults_reading_pages(reinterpret_cast<const volatile unsigned char *>(header), header->file_bytes);
 }
 
 // The message with which a file is refused as a store; empty when it opens.
@@ -499,6 +508,8 @@ struct IntersectionOptions {           // what is otherwise than described above
     int straight_changes_at_frame = 201;  // light 0 shows straight_then from this frame on
     int straight_then = 1;
     bool neighbour_oncoming = false;   // the neighbouring lanes lead the other way (7, 6, 5) and have no light
+    bool neighbour_merges = false;     // connector 1 and light 0's line begin at x = 40 already, as a way through from
+                                       // another approach does, and connector 6 leads to its end, into lane 3
     float speed = 8.0f;                // the ego's, in m/s
 };
 inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight_state, int left_state,
@@ -536,7 +547,7 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
         bin.roads[6] = intersection_lane(6, 130.0f - split_x, 5.0f, against_x(130.0f));
         bin.roads[7] = intersection_lane(7, 100.0f, 5.0f, against_x(230.0f));
     }
-    if (options.only_straight) {
+    if (options.only_straight || options.neighbour_merges) {
         bin.roads[0].exit_lanes = {1};
         bin.roads[2].entry_lanes.clear();
     }
@@ -548,6 +559,21 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
     bin.roads[6].entry_lanes = {static_cast<int>(from)};
     bin.roads[6].exit_lanes = {static_cast<int>(to)};
     bin.roads[to].entry_lanes = {6};
+    if (options.neighbour_merges) {
+        bin.roads[0] = intersection_lane(0, 40.0f, 5.0f, along_x(0.0f, 0.0f));
+        bin.roads[0].exit_lanes = {1};
+        bin.roads[1] = intersection_lane(1, 90.0f, 5.0f, along_x(40.0f, 0.0f));
+        bin.roads[1].entry_lanes = {0};
+        bin.roads[1].exit_lanes = {3};
+        const float length = std::hypot(30.0f, neighbour_y), heading = std::atan2(-neighbour_y, 30.0f);
+        bin.roads[6] = intersection_lane(6, length, 5.0f, [&](float s) {
+            return std::array<float, 3>{100.0f + s * std::cos(heading), neighbour_y + s * std::sin(heading), heading};
+        });
+        bin.roads[6].entry_lanes = {5};
+        bin.roads[6].exit_lanes = {3};
+        bin.roads[3].entry_lanes = {1, 6};
+        bin.roads[7].entry_lanes.clear();
+    }
     const std::array<std::array<float, 4>, 4> edges = {{{-10.0f, -6.0f, 240.0f, -6.0f}, {-10.0f, 130.0f, 240.0f, 130.0f},
                                                         {-10.0f, -6.0f, -10.0f, 130.0f}, {240.0f, -6.0f, 240.0f, 130.0f}}};
     for (size_t index = 0; index < edges.size(); ++index) {
@@ -629,9 +655,9 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
             agent->valid.push_back(1);
         }
     }
-    ego.route = turns_left(kind)                  ? std::vector<int>{0, 2, 4}
-                : kind == IntersectionEgo::inside ? std::vector<int>{1, 3}
-                                                  : std::vector<int>{0, 1, 3};
+    ego.route = turns_left(kind)                                              ? std::vector<int>{0, 2, 4}
+                : kind == IntersectionEgo::inside || options.neighbour_merges ? std::vector<int>{1, 3}
+                                                                              : std::vector<int>{0, 1, 3};
     ego.gt_goal = {230.0f, 0.0f, 0.0f};
     parked.gt_goal = {225.0f, 3.5f, 0.0f};
     bin.agents = {ego, parked};
@@ -645,7 +671,8 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
         traffic.controlled_lanes = {lane};
         return traffic;
     };
-    bin.traffic = {light(0, 100.0f, 0.0f, straight_state, 1), light(1, 100.0f, 0.0f, left_state, 2)};
+    bin.traffic = {light(0, options.neighbour_merges ? 40.0f : 100.0f, 0.0f, straight_state, 1),
+                   light(1, 100.0f, 0.0f, left_state, 2)};
     if (options.approach_light) bin.traffic[0].controlled_lanes = {0, 1, 2};
     std::fill(bin.traffic[1].states.begin() + options.left_red_from_frame, bin.traffic[1].states.end(), 1);
     std::fill(bin.traffic[0].states.begin() + options.straight_changes_at_frame, bin.traffic[0].states.end(),
@@ -658,7 +685,7 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
     // the lane graph: from lane f (row) to goal lane g, the length of the lanes from f up to g, -1 when g is not ahead
     bin.lane_graph_ids = {0, 1, 2, 3, 4, 5, 6, 7};
     std::array<std::vector<int>, 8> ahead = {{{1, 2, 3, 4}, {3}, {4}, {}, {}, {6, 7}, {7}, {}}};
-    if (options.neighbour_oncoming) ahead[5] = ahead[6] = {};  // nobody is routed there
+    if (options.neighbour_oncoming || options.neighbour_merges) ahead[5] = ahead[6] = {};  // nobody is routed there
     bin.lane_graph_distances.assign(64, -1.0f);
     for (int lane = 0; lane < 8; ++lane) {
         bin.lane_graph_distances[static_cast<size_t>(lane * 8 + lane)] = 0.0f;
