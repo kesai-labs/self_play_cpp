@@ -746,6 +746,10 @@ struct AuditViolation {
     int crossed_ago = -1;               // steps since the centre crossed the fired light's line (-1: not in the track)
     int state_at_crossing = -1;         // the fired light's state then
     bool matched = false;               // the other rule counted the same agent and light within kMatchSteps
+    int lane_at = -1;                   // the agent's lane at the step
+    int passed_state = -1;              // the light's state when the agent's centre next passed its line, within 10 s
+    int passed_after = -1;              // and after how many steps (-1: it did not)
+    bool other_way = false;             // by line: the other rule counted the agent in this episode, another light or later
 };
 
 // An agent: its last positions, and by lane the lights the rule held (SimTestAgentLights) and its lane after the last step.
@@ -755,6 +759,7 @@ struct AuditAgent {
     std::vector<int> lines_by_lane;
     int lane_by_lane = -1;
     bool counted_by_line = false, counted_by_lane = false;  // in this episode
+    int watched = -1;  // its first violation by line in this episode (violations[watched]), followed to see what it does next
 };
 
 // A sub-environment: its agents, its traffic controls and their states over the last kAuditHistory steps.
@@ -982,6 +987,8 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
                     v.first_in_episode = !counted;
                     counted = true;
                     v.speed = line_state.speed;
+                    v.lane_at = line_lights.current_lane_idx;
+                    if (!v.by_lane && v.first_in_episode) agent.watched = static_cast<int>(violations.size());
                     sim_test_red_light_relation(rule == 0 ? by_line : by_lane, e, a, v.light, &v.at);
                     if (v.light >= 0 && v.light < count) {
                         v.crossed_ago = crossed_ago(agent, step, env.controls[static_cast<size_t>(v.light)]);
@@ -999,6 +1006,15 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
                                            lane_lights.red_light_lines + lane_lights.red_light_line_count);
                 most_held = std::max(most_held, lane_lights.red_light_line_count);
                 agent.lane_by_lane = lane_lights.current_lane_idx;
+                if (agent.watched >= 0) {
+                    AuditViolation &watched = violations[static_cast<size_t>(agent.watched)];
+                    watched.other_way |= agent.counted_by_lane;
+                    if (watched.passed_after < 0 && step - watched.step <= 100 && watched.light < count
+                        && crossed_ago(agent, step, env.controls[static_cast<size_t>(watched.light)]) == 0) {
+                        watched.passed_state = state_at(watched.light, 0);
+                        watched.passed_after = static_cast<int>(step - watched.step);
+                    }
+                }
             }
         }
     }
@@ -1065,6 +1081,18 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
                      share([](const AuditViolation &v) { return v.at.past != 0; }),
                      share([](const AuditViolation &v) { return v.at.lateral_m > v.at.half_length_m; }),
                      share([](const AuditViolation &v) { return v.speed < 0.5; }));
+        if (!lane) {
+            std::println("  within 10 s its centre passes the line on red {}, on yellow {}, on green {}, not at all {}; by lane the "
+                         "agent counts later in its episode or for another light {}; it passes on red and never counts by lane {}",
+                         share([](const AuditViolation &v) { return v.passed_after >= 0 && v.passed_state == kStateRed; }),
+                         share([](const AuditViolation &v) { return v.passed_after >= 0 && v.passed_state == kStateYellow; }),
+                         share([](const AuditViolation &v) { return v.passed_after >= 0 && v.passed_state == kStateGreen; }),
+                         share([](const AuditViolation &v) { return v.passed_after < 0; }),
+                         share([](const AuditViolation &v) { return v.other_way; }),
+                         share([](const AuditViolation &v) {
+                             return v.passed_after >= 0 && v.passed_state == kStateRed && !v.other_way;
+                         }));
+        }
         if (lane) {
             std::println("  counted at the line {}, by the movement past it {}; other lights held before {}; lane changed "
                          "in the step {}",
@@ -1074,16 +1102,17 @@ int run_self_play_red_lights(int64_t steps, const std::string &run_dir, int list
                          share([](const AuditViolation &v) { return v.lane != v.lane_before; }));
         }
         std::println("  the first {}: env agent step light | heading diff deg, along m, lateral / half m, on fits | "
-                     "crossed ago (state) | speed | lights held before, this one undecided | lane before -> lane",
+                     "crossed ago (state) | speed | lights held before, this one undecided | lane before -> lane | lane, the line "
+                     "passed after (state), counted by lane elsewhere",
                      std::min<size_t>(alone.size(), static_cast<size_t>(list_count)));
         for (size_t i = 0; i < alone.size() && i < static_cast<size_t>(list_count); ++i) {
             const AuditViolation &v = *alone[i];
             std::println("    {:3} {:4} {:6} {:4} | {:6.1f} {:6.1f} {:5.1f} / {:4.1f} {} {} | {:3} ({:6}) | {:4.1f} | "
-                         "{:2} {} | {} -> {}",
+                         "{:2} {} | {} -> {} | {} {:3} ({:6}) {}",
                          v.env_idx, v.agent, v.step, v.light, v.at.heading_diff * 180.0 / M_PI, v.at.along_m,
                          v.at.lateral_m, v.at.half_length_m, v.at.on, v.at.fits, v.crossed_ago,
                          state_name(v.state_at_crossing), v.speed, v.held_before, v.undecided_before ? 1 : 0, v.lane_before,
-                         v.lane);
+                         v.lane, v.lane_at, v.passed_after, state_name(v.passed_state), v.other_way ? 1 : 0);
         }
     }
     return 0;

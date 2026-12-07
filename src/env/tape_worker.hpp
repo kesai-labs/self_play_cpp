@@ -43,6 +43,13 @@ struct ReplaySettings {
     // again until less than goal_radius of the route is left. true: reaching that goal ends the ego's episode
     // (SimTapeOptions).
     bool retire_at_route_end = false;
+    // true: reaching that goal ends the episode as its time limit does, a truncation with the goal still in the last
+    // observation and without its reward, whatever retire_at_route_end says (SimTapeOptions).
+    bool truncate_at_route_end = false;
+    // false: an episode starts wherever its scenario's log does, the reference's replay. true: a reset draws another
+    // scenario while the ego's logged start fails self-play's road-edge test of a spawn (its box, 10 % larger, crosses
+    // a road edge) or the reset itself ends the episode (SimTapeOptions).
+    bool valid_starts_only = false;
     // The spacing of the ego's goals along its route, in m: the sub-environments' min_goal_spacing and
     // max_goal_spacing (the reference's generate_new_goals_from_route draws each goal's distance beyond the one before
     // from [min, max]). Unset: the self-play config's, the reference's replay. Self-play's config keeps its own.
@@ -83,6 +90,8 @@ struct ReplaySource {
     std::vector<double> dataset_weights;  // replay_dataset_weights
     bool at_fault_collisions_only = false;
     bool retire_at_route_end = false;
+    bool truncate_at_route_end = false;
+    bool valid_starts_only = false;
     bool place_all_partners = false;
     bool ego_follows_log = false;
     int red_light_rule = SIM_RED_LIGHT_RULE_LINES;
@@ -101,7 +110,7 @@ ReplaySource *replay_source_open(const SimEnvConfig &env_config, const ReplaySet
 void replay_source_close(ReplaySource *source);
 // For the log: "store <path>: 170,000 scenarios on 1,205 maps; episodes: nuplan 90.0 % (150,000 scenarios), nurec
 // 10.0 % (20,000); 66 steps of 0.3 s; collisions: every one counts; the goal at a route's end: ends the episode;
-// goals 20 to 200 m apart; red lights: by line (the reference)".
+// starts: on the road only; goals 20 to 200 m apart; red lights: by line (the reference)".
 std::string describe_replay_source(const ReplaySource &source);
 // For the log, what replay_source_open took: "the store's 67.50 GB mapped in 1.9 s, its 1743 maps loaded in 4.8 s".
 std::string describe_replay_source_load(const ReplaySource &source);
@@ -133,8 +142,8 @@ void tape_worker_reset(TapeWorker &worker, std::optional<uint64_t> seed);
 // step, as a self-play one resets). Returns true and fills *log when at least one episode ended since the last log
 // (drive_worker_step). *step_stats receives what happened since the last step: the episodes begun (those of a reset
 // are in the step after it), the steps simulated, the replayed agents in their frames, how many of the steps were
-// lean (sim/replay_tape.h: all of them where the fast paths run), and the episodes that at_fault_collisions_only
-// ended.
+// lean (sim/replay_tape.h: all of them where the fast paths run), the episodes that at_fault_collisions_only ended,
+// and the scenarios that valid_starts_only drew and did not play.
 bool tape_worker_step(TapeWorker &worker, SimLogValues *log, SimTapeStats *step_stats);
 
 // Closes the sub-environments and frees the worker. nullptr is ignored.

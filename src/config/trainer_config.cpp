@@ -321,6 +321,7 @@ std::expected<RunSettings, std::string> config_load_run_settings(const std::stri
     config_set_reference_design(settings.config);
     config_set_reference_data(settings.config);
     settings.config.extensions.log_replay_retire_at_route_end = false;
+    settings.config.extensions.log_replay_valid_starts_only = false;
     settings.config.extensions.log_replay_min_goal_spacing.reset();
     settings.config.extensions.log_replay_max_goal_spacing.reset();
     if (ConfigResult applied = apply_yaml_entries(settings.config, *entries, settings.path, true); !applied) {

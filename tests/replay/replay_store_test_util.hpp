@@ -443,10 +443,21 @@ enum class IntersectionEgo {
     cuts_left,  // along the approach lane, then left on an arc of 8 m radius from the line, at 8 m/s: it crosses the
                 // neighbouring lanes' connector 6 at (106.6, 3.5) heading 56 degrees, 1.74 m inside the left
                 // connector, where the lane association names lane 6 (sim/fast_step.h, "Red lights by lane")
+    cuts_early,  // left at 8 m/s on the left connector's arc moved back by 5.9 m, so from before the line: past the line
+                 // it is never within 1.5 m and 20 degrees of a connector and always within 6 m of a lane (beyond that
+                 // an agent is off the lanes)
+    joins_neighbour,   // straight at 8 m/s, and past the line, from x = 101 to 112, over to the neighbouring lanes
+    beyond_neighbour,  // the same 2 m further to the left, so that it is never within half a lane's width of them
+    around,            // straight at 8 m/s, but over to the neighbouring lanes from x = 78 to 90 and back from 104 to 116
+    starts_over,       // stands with its front 1 m past the line (its centre 1.25 m before it) for 3 s, then straight on
     drifts,  // straight at 8 m/s, but 1.6 m to the left from x = 95 to 99.6 and back on the straight connector's
              // centreline from x = 106: at the line it is on lane 0 and, with the neighbouring lanes at y = 3, within
              // 1.5 m of theirs, past it no more
 };
+
+inline bool turns_left(IntersectionEgo kind) {
+    return kind == IntersectionEgo::left || kind == IntersectionEgo::cuts_left || kind == IntersectionEgo::cuts_early;
+}
 
 // A lane of intersection_scenario: points every `step` metres along `point(s)`, s from 0 to `length`.
 template <class Point>
@@ -484,10 +495,16 @@ struct IntersectionOptions {           // what is otherwise than described above
     float neighbour_line_x = 100.0f;   // where that light's line lies
     float neighbour_split_x = 100.0f;  // where lane 5 ends and connector 6 begins
     float neighbour_y = 3.5f;          // the neighbouring lanes' y, and the middle of their light's line
+    int left_red_from_frame = 201;     // light 1 is red from this frame of 0.1 s on
+    int straight_changes_at_frame = 201;  // light 0 shows straight_then from this frame on
+    int straight_then = 1;
+    bool neighbour_oncoming = false;   // the neighbouring lanes lead the other way (7, 6, 5) and have no light
+    float speed = 8.0f;                // the ego's, in m/s
 };
 inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight_state, int left_state,
                                               int neighbour_state, const IntersectionOptions &options = {}) {
-    constexpr float radius = 15.0f, cut_radius = 8.0f, speed = 8.0f, pi = 3.14159265f;
+    constexpr float radius = 15.0f, cut_radius = 8.0f, pi = 3.14159265f;
+    const float speed = options.speed;
     spc::ScenarioBin bin;
     const auto along_x = [](float x0, float y) {
         return [x0, y](float s) { return std::array<float, 3>{x0 + s, y, 0.0f}; };
@@ -511,6 +528,14 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
     bin.roads[1].entry_lanes = {0};
     bin.roads[1].exit_lanes = {3};
     bin.roads[2].entry_lanes = {0};
+    if (options.neighbour_oncoming) {
+        const auto against_x = [&](float x0) {
+            return [x0, neighbour_y](float s) { return std::array<float, 3>{x0 - s, neighbour_y, pi}; };
+        };
+        bin.roads[5] = intersection_lane(5, split_x, 5.0f, against_x(split_x));
+        bin.roads[6] = intersection_lane(6, 130.0f - split_x, 5.0f, against_x(130.0f));
+        bin.roads[7] = intersection_lane(7, 100.0f, 5.0f, against_x(230.0f));
+    }
     if (options.only_straight) {
         bin.roads[0].exit_lanes = {1};
         bin.roads[2].entry_lanes.clear();
@@ -518,10 +543,11 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
     bin.roads[2].exit_lanes = {4};
     bin.roads[3].entry_lanes = {1};
     bin.roads[4].entry_lanes = {2};
-    bin.roads[5].exit_lanes = {6};
-    bin.roads[6].entry_lanes = {5};
-    bin.roads[6].exit_lanes = {7};
-    bin.roads[7].entry_lanes = {6};
+    const size_t from = options.neighbour_oncoming ? 7 : 5, to = options.neighbour_oncoming ? 5 : 7;
+    bin.roads[from].exit_lanes = {6};
+    bin.roads[6].entry_lanes = {static_cast<int>(from)};
+    bin.roads[6].exit_lanes = {static_cast<int>(to)};
+    bin.roads[to].entry_lanes = {6};
     const std::array<std::array<float, 4>, 4> edges = {{{-10.0f, -6.0f, 240.0f, -6.0f}, {-10.0f, 130.0f, 240.0f, 130.0f},
                                                         {-10.0f, -6.0f, -10.0f, 130.0f}, {240.0f, -6.0f, 240.0f, 130.0f}}};
     for (size_t index = 0; index < edges.size(); ++index) {
@@ -541,26 +567,39 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
     }
     const int frames = 201;
     // the ego: where it is at time t
-    constexpr float stop_x = 98.75f, deceleration = speed * speed / (2.0f * (stop_x - 70.0f));
+    constexpr float stop_x = 98.75f;
+    const float deceleration = speed * speed / (2.0f * (stop_x - 70.0f));
     const auto ego_at = [&](float t) {
         if (kind == IntersectionEgo::stops) {
             const float braking = std::min(t, speed / deceleration);
             return std::array<float, 3>{70.0f + speed * braking - 0.5f * deceleration * braking * braking, 0.0f, 0.0f};
         }
         float s = (kind == IntersectionEgo::inside ? 110.0f : 70.0f) + speed * t;  // along its path from x = 0
+        const auto ramp = [&](float from_x, float to_x) { return std::clamp((s - from_x) / (to_x - from_x), 0.0f, 1.0f); };
+        if (kind == IntersectionEgo::joins_neighbour || kind == IntersectionEgo::beyond_neighbour) {
+            const float side = options.neighbour_y + (kind == IntersectionEgo::beyond_neighbour ? 2.0f : 0.0f);
+            return std::array<float, 3>{s, side * ramp(101.0f, 112.0f), 0.0f};
+        }
+        if (kind == IntersectionEgo::around) {
+            return std::array<float, 3>{s, options.neighbour_y * (ramp(78.0f, 90.0f) - ramp(104.0f, 116.0f)), 0.0f};
+        }
+        if (kind == IntersectionEgo::starts_over) {
+            return std::array<float, 3>{stop_x + speed * std::max(t - 3.0f, 0.0f), 0.0f, 0.0f};
+        }
         if (kind == IntersectionEgo::drifts) {
             const float out = std::clamp((s - 85.0f) / 10.0f, 0.0f, 1.0f), back = std::clamp((s - 99.6f) / 6.4f, 0.0f, 1.0f);
             return std::array<float, 3>{s, 1.6f * (out - back), 0.0f};
         }
-        const bool turns = kind == IntersectionEgo::left || kind == IntersectionEgo::cuts_left;
-        if (!turns || s <= 100.0f) return std::array<float, 3>{s, 0.0f, 0.0f};
-        s -= 100.0f;
+        const bool turns = turns_left(kind);
+        const float turn_x = kind == IntersectionEgo::cuts_early ? 94.1f : 100.0f;
+        if (!turns || s <= turn_x) return std::array<float, 3>{s, 0.0f, 0.0f};
+        s -= turn_x;
         const float r = kind == IntersectionEgo::cuts_left ? cut_radius : radius;
         if (s <= 0.5f * pi * r) {
             const float angle = s / r;
-            return std::array<float, 3>{100.0f + r * std::sin(angle), r - r * std::cos(angle), angle};
+            return std::array<float, 3>{turn_x + r * std::sin(angle), r - r * std::cos(angle), angle};
         }
-        return std::array<float, 3>{100.0f + r, r + s - 0.5f * pi * r, 0.5f * pi};
+        return std::array<float, 3>{turn_x + r, r + s - 0.5f * pi * r, 0.5f * pi};
     };
     spc::BinAgent ego, parked;
     ego.id = 0;
@@ -569,7 +608,9 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
     for (int frame = 0; frame < frames; ++frame) {
         const float t = 0.1f * static_cast<float>(frame);
         const std::array<float, 3> p = ego_at(t);
-        const float moving = kind == IntersectionEgo::stops ? std::max(speed - deceleration * t, 0.0f) : speed;
+        const float moving = kind == IntersectionEgo::stops         ? std::max(speed - deceleration * t, 0.0f)
+                             : kind == IntersectionEgo::starts_over && t < 3.0f ? 0.0f
+                                                                                : speed;
         ego.x.push_back(p[0]);
         ego.y.push_back(p[1]);
         ego.heading.push_back(p[2]);
@@ -588,9 +629,9 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
             agent->valid.push_back(1);
         }
     }
-    ego.route = kind == IntersectionEgo::left || kind == IntersectionEgo::cuts_left ? std::vector<int>{0, 2, 4}
-                : kind == IntersectionEgo::inside                                  ? std::vector<int>{1, 3}
-                                                                                   : std::vector<int>{0, 1, 3};
+    ego.route = turns_left(kind)                  ? std::vector<int>{0, 2, 4}
+                : kind == IntersectionEgo::inside ? std::vector<int>{1, 3}
+                                                  : std::vector<int>{0, 1, 3};
     ego.gt_goal = {230.0f, 0.0f, 0.0f};
     parked.gt_goal = {225.0f, 3.5f, 0.0f};
     bin.agents = {ego, parked};
@@ -606,21 +647,26 @@ inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight
     };
     bin.traffic = {light(0, 100.0f, 0.0f, straight_state, 1), light(1, 100.0f, 0.0f, left_state, 2)};
     if (options.approach_light) bin.traffic[0].controlled_lanes = {0, 1, 2};
-    for (int copy = 0; copy < std::max(options.neighbour_lights_first, 1); ++copy) {
+    std::fill(bin.traffic[1].states.begin() + options.left_red_from_frame, bin.traffic[1].states.end(), 1);
+    std::fill(bin.traffic[0].states.begin() + options.straight_changes_at_frame, bin.traffic[0].states.end(),
+              options.straight_then);
+    const int neighbour_lights = options.neighbour_oncoming ? 0 : std::max(options.neighbour_lights_first, 1);
+    for (int copy = 0; copy < neighbour_lights; ++copy) {
         const spc::BinTraffic neighbour = light(2 + copy, options.neighbour_line_x, neighbour_y, neighbour_state, 6);
         bin.traffic.insert(options.neighbour_lights_first > 0 ? bin.traffic.begin() : bin.traffic.end(), neighbour);
     }
     // the lane graph: from lane f (row) to goal lane g, the length of the lanes from f up to g, -1 when g is not ahead
     bin.lane_graph_ids = {0, 1, 2, 3, 4, 5, 6, 7};
-    const std::array<std::vector<int>, 8> ahead = {{{1, 2, 3, 4}, {3}, {4}, {}, {}, {6, 7}, {7}, {}}};
+    std::array<std::vector<int>, 8> ahead = {{{1, 2, 3, 4}, {3}, {4}, {}, {}, {6, 7}, {7}, {}}};
+    if (options.neighbour_oncoming) ahead[5] = ahead[6] = {};  // nobody is routed there
     bin.lane_graph_distances.assign(64, -1.0f);
-    for (int from = 0; from < 8; ++from) {
-        bin.lane_graph_distances[static_cast<size_t>(from * 8 + from)] = 0.0f;
-        for (int goal : ahead[static_cast<size_t>(from)]) {
-            float distance = bin.roads[static_cast<size_t>(from)].length;
-            if (goal == 3 || goal == 4) distance += from == 0 ? bin.roads[goal == 3 ? 1u : 2u].length : 0.0f;
-            if (goal == 7 && from == 5) distance += bin.roads[6].length;
-            bin.lane_graph_distances[static_cast<size_t>(from * 8 + goal)] = distance;
+    for (int lane = 0; lane < 8; ++lane) {
+        bin.lane_graph_distances[static_cast<size_t>(lane * 8 + lane)] = 0.0f;
+        for (int goal : ahead[static_cast<size_t>(lane)]) {
+            float distance = bin.roads[static_cast<size_t>(lane)].length;
+            if (goal == 3 || goal == 4) distance += lane == 0 ? bin.roads[goal == 3 ? 1u : 2u].length : 0.0f;
+            if (goal == 7 && lane == 5) distance += bin.roads[6].length;
+            bin.lane_graph_distances[static_cast<size_t>(lane * 8 + goal)] = distance;
         }
     }
     const std::string id = "intersection", dataset = "synthetic";

@@ -226,6 +226,7 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_do_not_count_as_steps)
         CHECK_EQ(number_of(line, "log_replay/lean_step_fraction"),
                  sim_fast_observations_available() != 0 ? 1.0 : 0.0);
         CHECK(!has_key(line, "log_replay/not_at_fault_collision_rate"));  // only with the at-fault option
+        CHECK(has_key(line, "log_replay/route_end_rate"));
         CHECK(has_key(line, "losses/kept_fraction"));                     // over all rows, as without log replay
     }
     // 128 egos under an untrained policy for 48 steps, first episodes of 20 to 66 steps: episodes ended, which masks
@@ -283,7 +284,8 @@ TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly
     CHECK(model == file_text(second_dir + "/final_model.safetensors"));
     const std::string full_yaml = file_text(first_dir + "/config_full.yaml");
     for (const char *line : {"  shared_network: true\n", "  fp8_kernels: native\n", "  log_replay: true\n",
-                             "  log_replay_retire_at_route_end: true\n", "  log_replay_min_goal_spacing: 35.0\n",
+                             "  log_replay_retire_at_route_end: true\n", "  log_replay_valid_starts_only: true\n",
+                             "  log_replay_min_goal_spacing: 35.0\n",
                              "  log_replay_max_goal_spacing: 350.0\n", "  red_light_rule: lanes\n"}) {
         if (full_yaml.find(line) == std::string::npos) test::note(std::format("config_full.yaml has no \"{}\"", line));
         CHECK(full_yaml.find(line) != std::string::npos);
@@ -433,7 +435,8 @@ TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_
     // the rank's line: the store, the datasets' shares, the episodes, the collisions, the goals, the workers
     CHECK(has(with_replay, std::format("rank 0: log replay: store {}: 6 scenarios on 5 maps; episodes: nurec 50.0 % (4 "
                                        "scenarios), synthetic 50.0 % (2 scenarios); 66 steps of 0.3 s; collisions: "
-                                       "every one counts; the goal at a route's end: ends the episode; goals 35 to "
+                                       "every one counts; the goal at a route's end: ends the episode; starts: on the "
+                                       "road only; goals 35 to "
                                        "350 m apart; red lights: by lane; 2 tape workers, 1 per batch of 1 self-play "
                                        "workers\n",
                                        training_store().store_path)));

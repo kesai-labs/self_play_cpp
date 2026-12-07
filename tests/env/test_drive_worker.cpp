@@ -4,8 +4,10 @@
 #include "env/float16.hpp"
 #include "tests/harness/test_harness.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <set>
 
@@ -200,6 +202,82 @@ TEST_CASE(the_red_light_rule_reaches_the_sub_environments_also_after_a_resample)
     CHECK(worker->vec_env != first);
     CHECK_EQ(sim_vec_env_red_light_rule(worker->vec_env), SIM_RED_LIGHT_RULE_LANES);
     spc::drive_worker_destroy(worker);
+}
+
+// The red-light rule by lane against the reference's on CARLA's maps (sim/fast_step.h, "Red lights by lane"): two workers
+// on the same drives, whose steps check no red light, each asked by its own rule after every step
+// (sim_test_check_red_light). By lane counts most of what the line counts, the agents on their light's lanes at once, in
+// the same step; and nothing in an episode in which the line has not counted, except for agents so short and fast that
+// their footprint jumps over a line in a 0.3 s step: the reference misses those, the rule by lane does not.
+TEST_CASE(in_self_play_the_red_light_rule_by_lane_counts_as_the_line_does) {
+    SimEnvConfig config{};
+    std::snprintf(config.map_dir, sizeof config.map_dir, "%s", carla_dir().c_str());
+    config.num_maps = 8;
+    config.num_agents = 512;
+    config.max_agents_per_env = 64;
+    config.scenario_length = 300;
+    config.resample_frequency = 1000000;
+    config.preload_map_cache = false;
+    config.disable_red_light_infractions = true;
+    config.collision_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.offroad_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    config.stop_sign_behavior = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    Buffers buffers[2] = {Buffers(config), Buffers(config)};
+    spc::DriveWorker *workers[2];
+    for (int rule = 0; rule < 2; ++rule) {
+        workers[rule] = spc::drive_worker_create(config, carla_maps(), 19, std::nullopt, buffers[rule].view(), nullptr, false,
+                                                 std::nullopt, rule == 0 ? SIM_RED_LIGHT_RULE_LINES : SIM_RED_LIGHT_RULE_LANES);
+        spc::drive_worker_reset(*workers[rule], 19);
+    }
+    struct Counted {
+        bool by_line = false, by_lane = false, jumps = false;
+    };
+    std::vector<std::vector<Counted>> counted(static_cast<size_t>(sim_vec_env_count(workers[0]->vec_env)));
+    std::vector<int> last_timestep(counted.size(), -1);
+    int by_line = 0, by_lane = 0, same_step = 0, only_by_lane = 0, jumped = 0;
+    for (int step = 0; step < 900; ++step) {
+        for (size_t row = 0; row < buffers[0].actions.size(); row += 2) {  // full throttle, steering little
+            buffers[0].actions[row] = 1.0f;
+            buffers[0].actions[row + 1] = 0.1f * std::sin(0.05f * static_cast<float>(step) + static_cast<float>(row));
+        }
+        buffers[1].actions = buffers[0].actions;
+        SimLogValues log;
+        for (spc::DriveWorker *worker : workers) spc::drive_worker_step(*worker, &log);
+        for (size_t env = 0; env < counted.size(); ++env) {
+            const int env_idx = static_cast<int>(env);
+            SimTestAgentLights lights;
+            sim_test_agent_lights(workers[0]->vec_env, env_idx, 0, &lights);
+            if (lights.timestep < last_timestep[env] || counted[env].empty()) {  // a new episode
+                counted[env].assign(static_cast<size_t>(sim_vec_env_agent_count(workers[0]->vec_env, env_idx)), Counted{});
+            }
+            last_timestep[env] = lights.timestep;
+            for (size_t agent = 0; agent < counted[env].size(); ++agent) {
+                Counted &episode = counted[env][agent];
+                SimTestAgentState state;
+                sim_test_agent_state(workers[0]->vec_env, env_idx, static_cast<int>(agent), &state);
+                episode.jumps |= std::hypot(state.x - state.prev_x, state.y - state.prev_y)  // the footprint's length
+                                 > state.length + 1.0f + static_cast<float>(config.red_light_train_front_margin_m);
+                const bool line = sim_test_check_red_light(workers[0]->vec_env, env_idx, static_cast<int>(agent)) != 0;
+                const bool lane = sim_test_check_red_light(workers[1]->vec_env, env_idx, static_cast<int>(agent)) != 0;
+                by_line += line && !episode.by_line;
+                by_lane += lane && !episode.by_lane;
+                same_step += line && lane && !episode.by_line && !episode.by_lane;
+                episode.by_line |= line;
+                episode.by_lane |= lane;
+                only_by_lane += lane && !episode.by_line && !episode.jumps;
+                jumped += lane && !episode.by_line && episode.jumps;
+            }
+        }
+    }
+    test::note(std::format("agent-episodes with a red light: {} by line, {} by lane, {} of them in the same step; by lane and not by "
+                           "line {}, and {} of agents that jump over lines", by_line, by_lane, same_step, only_by_lane, jumped));
+    CHECK(buffers[0].observations == buffers[1].observations);  // the same drives
+    CHECK(by_line > 100);
+    CHECK_EQ(only_by_lane, 0);
+    CHECK(jumped > 0);
+    CHECK(by_lane >= 0.7 * by_line);
+    CHECK(same_step >= 0.6 * by_line);
+    for (spc::DriveWorker *worker : workers) spc::drive_worker_destroy(worker);
 }
 
 // drive.py reset: a seed reseeds every sub-env from default_rng(seed); truncations are cleared, rewards and terminals

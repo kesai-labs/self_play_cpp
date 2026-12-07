@@ -132,6 +132,8 @@ ReplaySource *replay_source_open(const SimEnvConfig &env_config, const ReplaySet
     source->store_path = directory + "/store.bin";
     source->at_fault_collisions_only = settings.at_fault_collisions_only;
     source->retire_at_route_end = settings.retire_at_route_end;
+    source->truncate_at_route_end = settings.truncate_at_route_end;
+    source->valid_starts_only = settings.valid_starts_only;
     source->place_all_partners = settings.place_all_partners;
     source->ego_follows_log = settings.ego_follows_log;
     if (settings.red_light_rule != SIM_RED_LIGHT_RULE_LINES && settings.red_light_rule != SIM_RED_LIGHT_RULE_LANES) {
@@ -201,12 +203,15 @@ std::string describe_replay_source(const ReplaySource &source) {
                                 100.0 * dataset_weight(source, dataset_idx) / total, dataset->scenario_count);
     }
     return std::format("store {}: {} scenarios on {} maps; episodes: {}; {} steps of {} s; collisions: {}; the goal "
-                       "at a route's end: {}; goals {} to {} m apart; red lights: {}",
+                       "at a route's end: {}; starts: {}; goals {} to {} m apart; red lights: {}",
                        source.store_path, header->scenario_count, header->map_count, episodes,
                        source.env_config.scenario_length, source.env_config.dt,
                        source.at_fault_collisions_only ? "only those the ego is at fault for count"
                                                        : "every one counts",
-                       source.retire_at_route_end ? "ends the episode" : "given again (the reference)",
+                       source.truncate_at_route_end ? "ends the episode as the log's end does, unpaid"
+                       : source.retire_at_route_end ? "ends the episode"
+                                                    : "given again (the reference)",
+                       source.valid_starts_only ? "on the road only" : "every one (the reference)",
                        source.env_config.min_goal_spacing, source.env_config.max_goal_spacing,
                        source.red_light_rule == SIM_RED_LIGHT_RULE_LANES ? "by lane" : "by line (the reference)");
 }
@@ -238,6 +243,8 @@ TapeWorker *tape_worker_create(const ReplaySource &source, std::optional<uint64_
     options.dataset_weights = source.dataset_weights.empty() ? nullptr : source.dataset_weights.data();
     options.at_fault_collisions_only = source.at_fault_collisions_only ? 1 : 0;
     options.retire_at_route_end = source.retire_at_route_end ? 1 : 0;
+    options.truncate_at_route_end = source.truncate_at_route_end ? 1 : 0;
+    options.valid_starts_only = source.valid_starts_only ? 1 : 0;
     options.place_all_partners = source.place_all_partners ? 1 : 0;
     options.ego_follows_log = source.ego_follows_log ? 1 : 0;
     char error[SIM_ERROR_CAPACITY] = {};
@@ -291,6 +298,8 @@ bool tape_worker_step(TapeWorker &worker, SimLogValues *log, SimTapeStats *step_
     step_stats->partner_steps = now.partner_steps - worker.reported.partner_steps;
     step_stats->lean_steps = now.lean_steps - worker.reported.lean_steps;
     step_stats->blameless_collisions = now.blameless_collisions - worker.reported.blameless_collisions;
+    step_stats->route_ends = now.route_ends - worker.reported.route_ends;
+    step_stats->rejected_starts = now.rejected_starts - worker.reported.rejected_starts;
     worker.reported = now;
     return emitted_log;
 }

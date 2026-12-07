@@ -405,6 +405,7 @@ struct SimTapeVec {
     SimTapeFrame frame;         /* the frame of the sub-environment being reset or stepped (sim_tape_enter_frame) */
     int place_all_partners;     /* SimTapeOptions: no lean step */
     int ego_follows_log;        /* SimTapeOptions: the ego replays its log (measurements) */
+    int valid_starts_only;      /* SimTapeOptions: a reset draws again while the ego's start is no valid one */
     /* The lean step: what the fast observation computes from the config alone (sim/fast_observations.h). */
     float *partner_row_divisors;  /* [sim_partner_value_capacity] */
     uint16_t *partner_row_capped; /* [sim_partner_value_capacity / 16] */
@@ -760,13 +761,51 @@ static void sim_tape_count_blameless(SimVecEnv *vec, SimTapeEnv *te) {
     }
 }
 
+/* valid_starts_only, right after a reset: the ego starts alive and on the road. A log starts where the recorded car
+ * was, by the map's road edges sometimes off the road: a car parked at the kerb whose box reaches a few centimetres
+ * over it. The reference tests the logged vehicles it gives to a policy (replay_spawn_fit_for_control) but not the ego
+ * of control_sdc_only. Not valid is
+ *   - a start that ends the episode: the reset's compute_metrics stopped the ego (off the road, inside another agent;
+ *     its first row has mask 0 and the next step is its last), excused a collision (at_fault_collisions_only, which
+ *     ends the episode with its first step), or generate_new_goals_from_route removed it (its route is used up);
+ *   - a box that crosses a road edge once it is SPAWN_OFFROAD_SCALE_FACTOR larger: spawn_agent's test in a training.
+ *     Nearer to an edge the pose noise (env.pose_noise_xy_m, 2.5 cm a step) puts the ego off the road by itself.
+ * spawn_agent's other tests (1.5 m to every other agent, no red or yellow stop line under the footprint) are not asked
+ * for: logged cars stand closer than that in a queue, and at the line. */
+static int sim_tape_start_is_valid(const SimVecEnv *vec, int env_idx) {
+    Agent *ego = &vec->tape->agents[env_idx];
+    return !ego->stopped && !ego->removed && !vec->fast[0].blameless_collision
+        && !check_spawn_offroad(vec->envs[env_idx], ego, 0.0f);
+}
+
+/* Draws in a row without a valid start after which a reset gives up: in the nuPlan train split and in NuRec's train
+ * scenes it needs a second draw for a few resets in a hundred. */
+#define SIM_TAPE_MAX_START_DRAWS 1000
+
 /* sim_vec_env_reset_one for a tape sub-environment, between sim_enter and sim_leave: another scenario, then its
  * reset. */
 static void sim_tape_reset_one(SimVecEnv *vec, int env_idx) {
+    SimTapeVec *tv = vec->tape;
+    Drive *env = vec->envs[env_idx];
+    const int draw_again = tv->valid_starts_only && !tv->envs[env_idx].has_next;
+    const int first_reset_pending = env->first_reset_pending;
     sim_tape_switch(vec, env_idx);
     sim_tape_reset(vec, env_idx);
+    for (int draws = 1; draw_again && !sim_tape_start_is_valid(vec, env_idx); draws++) {
+        if (draws == SIM_TAPE_MAX_START_DRAWS) {
+            sim_tape_abort("%d scenarios drawn in a row start off the road, in another agent or at their route's end "
+                           "(the last one: scenario %u)",
+                           draws, tv->envs[env_idx].scenario);
+        }
+        tv->stats.episodes--;
+        tv->stats.rejected_starts++;
+        vec->fast[0].blameless_collision = 0;
+        env->first_reset_pending = first_reset_pending; /* the first episode played is the staggered one */
+        sim_tape_switch(vec, env_idx);
+        sim_tape_reset(vec, env_idx);
+    }
     sim_tape_leave_frame(vec);
-    sim_tape_count_blameless(vec, &vec->tape->envs[env_idx]);
+    sim_tape_count_blameless(vec, &tv->envs[env_idx]);
 }
 
 /* Prefetches for the sub-environments that sim_vec_env_step steps after the current one. A sub-environment's step
@@ -859,6 +898,10 @@ static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
     sim_tape_leave_frame(vec);
     sim_tape_note_collision_partner(tv, te, ego);
     sim_tape_count_blameless(vec, te);
+    if (vec->fast[0].route_end) {
+        vec->fast[0].route_end = 0;
+        tv->stats.route_ends++;
+    }
 }
 
 /* sim_test_agent_state: agent 0 is the sub-environment's ego, agent k >= 1 entry k - 1 of the frame it is at. The
@@ -1034,8 +1077,10 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
     }
     vec->fast[0].at_fault_collisions_only = options != NULL && options->at_fault_collisions_only != 0;
     vec->fast[0].retire_at_route_end = options != NULL && options->retire_at_route_end != 0;
+    vec->fast[0].truncate_at_route_end = options != NULL && options->truncate_at_route_end != 0;
     tv->place_all_partners = options != NULL && options->place_all_partners != 0;
     tv->ego_follows_log = options != NULL && options->ego_follows_log != 0;
+    tv->valid_starts_only = options != NULL && options->valid_starts_only != 0;
     for (size_t i = 0; i < agent_count; i++) {
         tv->indices[i] = (int) i;
     }

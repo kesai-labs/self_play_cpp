@@ -18,6 +18,9 @@
 // with the reference's functions instead of sim/fast_observations.h. SPC_DEDICATED_MAPS=r/R makes the workers of
 // `pool` and `peak` run with dedicated maps as rank r of R would (runtime.dedicated_maps). The maps are this
 // repository's maps/ unless SPC_RESOURCE_ROOT names another root (resolve_resource_path).
+// SPC_RED_LIGHT_LANES makes the workers of every mode count red lights by lane, as a training does by default
+// (extensions.red_light_rule), instead of by line; with SPC_EGO_FOLLOWS_LOG the egos of `tape` replay their logs, so that
+// they wait at lights and pass them as the logged drivers do.
 // `tape` compares with `single`: both step one worker's rows on one thread, so the two times per row say what a
 // replay row costs against a self-play row. SPC_REPLAY_WEIGHTS is extensions.log_replay_dataset_weights (unset:
 // every scenario as likely as any other), SPC_AT_FAULT_ONLY sets log_replay_at_fault_collisions_only, and
@@ -68,6 +71,10 @@ bool reference_observations() {
     return std::getenv("SPC_REFERENCE_OBSERVATIONS") != nullptr;
 }
 
+int red_light_rule() {
+    return std::getenv("SPC_RED_LIGHT_LANES") != nullptr ? SIM_RED_LIGHT_RULE_LANES : SIM_RED_LIGHT_RULE_LINES;
+}
+
 // SPC_DEDICATED_MAPS=r/R: dedicated maps as rank r of R (runtime.dedicated_maps)
 void apply_dedicated_maps(spc::EnvPoolConfig &pool_config) {
     const char *text = std::getenv("SPC_DEDICATED_MAPS");
@@ -99,7 +106,7 @@ int run_single(int steps, bool zero_actions) {
         config, map_files, 42, std::nullopt,
         SimAgentBuffers{observations.data(), actions.data(), rewards.data(), terminals.data(), truncations.data(),
                         masks.data()},
-        nullptr, reference_observations());
+        nullptr, reference_observations(), std::nullopt, red_light_rule());
     spc::drive_worker_reset(*worker, 1);
     std::mt19937 generator(7);
     SimLogValues log;
@@ -196,6 +203,8 @@ int run_tape(const char *store_dir, int steps, bool zero_actions) {
     if (const char *weights = std::getenv("SPC_REPLAY_WEIGHTS")) settings.dataset_weights = weights;
     settings.at_fault_collisions_only = std::getenv("SPC_AT_FAULT_ONLY") != nullptr;
     settings.place_all_partners = std::getenv("SPC_REPLAY_PLACE_ALL") != nullptr;
+    settings.ego_follows_log = std::getenv("SPC_EGO_FOLLOWS_LOG") != nullptr;
+    settings.red_light_rule = red_light_rule();
     spc::ReplaySource *source = spc::replay_source_open(config, settings);
     std::println("{}", spc::describe_replay_source(*source));
     std::println("{}", spc::describe_replay_source_load(*source));
@@ -299,6 +308,7 @@ int run_pool(int worker_count, int recv_count, bool zero_actions) {
     pool_config.pin_workers = std::getenv("SPC_PIN_WORKERS") != nullptr;
     pool_config.reserve_driver_core = false;
     pool_config.reference_observations = reference_observations();
+    pool_config.red_light_rule = red_light_rule();
     apply_dedicated_maps(pool_config);
     Clock::time_point create_start = Clock::now();
     spc::EnvPool *pool = spc::env_pool_create(config, pool_config);
@@ -334,6 +344,7 @@ int run_peak(int worker_count, double seconds) {
     pool_config.reserve_driver_core = false;
     pool_config.workers_float_in_cache_domain = std::getenv("SPC_FLOAT_WORKERS") != nullptr;
     pool_config.reference_observations = reference_observations();
+    pool_config.red_light_rule = red_light_rule();
     apply_dedicated_maps(pool_config);
     spc::SimulatorPeak peak = spc::measure_simulator_peak(config, pool_config, 0.2 * seconds, seconds);
     std::println("simulator peak, {} workers x {} agents on {} CPUs (pin_workers {}, float {}, float16 {}): {:.0f} agent "

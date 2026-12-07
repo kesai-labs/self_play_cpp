@@ -758,6 +758,8 @@ void add_tape_stats(SimTapeStats &total, const SimTapeStats &added) {
     total.partner_steps += added.partner_steps;
     total.lean_steps += added.lean_steps;
     total.blameless_collisions += added.blameless_collisions;
+    total.route_ends += added.route_ends;
+    total.rejected_starts += added.rejected_starts;
 }
 
 // Waits for the workers of the batch that starts at worker slot batch_start and takes what their last command left:

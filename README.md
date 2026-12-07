@@ -1171,7 +1171,9 @@ without it, and the evaluations run it with bf16 or float32 products.
 beside self-play, by default the nuPlan train split's: in a replay worker's sub-environments only the ego is the
 policy's, every other agent replays its log (`src/ppo/README.md`, "Log replay"). It changes the data, not the model.
 At the default ratio of 0.25 it costs about a third of self-play's SPS (37 % on 2 GPUs, the rollout 55 % longer and the
-update 62 %; section 12).
+update 62 %; section 12). `extensions.log_replay_truncate_at_route_end=true` (off by default, 2026-12-07, no run yet) ends
+a replay episode at the ego's route's end as a truncation instead of a terminal, whose policies avoid that goal (section
+12, "The ego that avoids its last goal").
 
 **Muon** (the user's ablation of 2026-11-26, then the setting `extensions.optimizer=muon`; since 2026-12-01 the
 optimizer of every run, when that setting and AdamW for every parameter went; `src/gpu/muon.hpp`, `src/ppo/README.md`):
@@ -1246,6 +1248,7 @@ makes it self-play as the reference trains it:
 | `extensions.log_replay=true` | `false` (the reference has no such option) | replay workers beside the self-play workers (section 4.2); about a third of self-play's SPS |
 | `extensions.log_replay_store_dir=experiments/log_replay_store_nuplan`, `extensions.log_replay_dataset_weights=nuplan=1` | none | the nuPlan train split's store in the cluster's project folder (67 GB); until 2026-12-07 `experiments/log_replay_store` with 90 % nuPlan and 10 % NuRec, a store that was never made |
 | `extensions.log_replay_min_goal_spacing=35`, `extensions.log_replay_max_goal_spacing=350` | `null`: env's 20 to 200 m | replay goals as sparse per km as self-play's (section 12, `k_0125_1000`) |
+| `extensions.log_replay_valid_starts_only=true` (newer than `k_0127_1000`, which trained without it) | `false` | no replay episode starts off the road or right at its edge: 1.5 % of the nuPlan scenarios are not played (section 12, "Starts off the road") |
 | `extensions.red_light_rule=lanes` | `lines` | which red lights count, in self-play and replay (`sim/README.md`, "Red lights by lane"); on the CARLA maps as `lines`, in the nuPlan scenes 14 times fewer; the evaluations keep the reference's check |
 
 - On the same seven GPUs, `k_0127_1000` trained in 3 h 44 min with the build (22.5 M self-play and 5.6 M replay SPS, MFU
@@ -3420,27 +3423,183 @@ item here when it is settled.
     latched and judged as not its own, and no other light is judged until the footprint has left the line.
     *`1_random_01`* leaves the through lanes for the left-turn lane beside them, whose light has no recorded state,
     passes the end of the red lines with its centre about 1 m beyond it and returns to the through lanes inside the
-    junction (24 of 31 episodes): the verdict falls at the line and is final. A fix, not started: judge every red line
-    under the footprint, each light on its own; keep a light that the agent passes beside its line, or starts on,
-    undecided until its way through the junction shows its movement. Not measured: the whole split, and the runs
-    trained by line.
+    junction (24 of 31 episodes): the verdict falls at the line and is final. Not measured: the whole split. What is
+    fixed since: the next item.
     *Collisions without contact:* 7 of 44, 6 of them in the step in which the logged heading of the other, standing car
     flips by about 180 degrees: `check_moving_obb_collision` sweeps the corners in that car's frame, where the flip
-    moves the ego through its box. *Off-road:* 65 of 79 within the first 0.9 s, from where the log starts. Nothing of
-    this is fixed: the user's call.
-    *The ego that stops behind a bus and never drives on* (`1_random_11_singapore`; user, 2026-12-07: is the bus's
-    input or its normalisation broken?). It is not: length / 10 m and width / 5 m without a clip, 16.8 m reads 1.68, the
-    relative pose is the world's. The bus stands in the ego's lane and its logged heading is about 180 degrees off the
-    lane's in every frame, so it looks oncoming. The final model on the recorded rows with one input changed (open loop,
-    the first five steps), probability of the +4 jerk: 0.03 as recorded, 0.16 with a 7 m bus, 0.42 with the heading
-    turned, 0.70 with both, 0.72 without the bus. Once it stands, it stays: on the empty road after the bus's track ends
-    0.03, with its own stopped time set to 0 0.93; the self-play run `k_0122_3000` on the same rows 0.74 and 0.78.
-    Likely why (not tested): waiting costs 0.001 x V a step, about 0.17 for the 17 s, the log's end bootstraps the
-    value, a collision costs about 4.9, and the advantage of waiting (at most about 0.06) is below the filter's
-    threshold (0.16). Of the 24 random pages one more ego stands while the human drives (`1_random_21_boston`, 11 s, no
-    bus, cause unknown). Long vehicles: self-play spawns 0.8 to 7 m; in the 200-scenario sample 10 % of the frames have a
-    vehicle longer than 12 m within 50 m of the logged ego. Tracks with a heading jump of about 180 degrees between two
-    steps, among standing vehicles: 9 % of those up to 7 m, 9 of 29 of those above 12 m.
+    moves the ego through its box; not fixed. *Off-road:* 65 of 79 within the first 0.9 s, from where the log starts;
+    fixed ("Starts off the road", below).
+  - **Starts off the road** (2026-12-07; user, about `5_offroad_03_pittsburgh`: "There are a couple of examples where
+    the car spawns offroad. [...] Think this shouldn't happen in training can you look into it?"). That ego is a car
+    parked at the kerb, its box 3.7 cm over the map's road edge. An episode starts where the recorded car stood, and the
+    reference's spawn test for logged vehicles leaves out the ego of log replay. Every scenario's start and two episodes
+    from each with `k_0127_1000`'s policy (job 13850, the whole nuPlan split; the dev PC for NuRec, 8 episodes each):
+
+    | Start | nuPlan (169,726) | off the road later, of its episodes | NuRec (1,739) |
+    |---|---|---|---|
+    | over a road edge (half of nuPlan's by up to 10 cm): dead at the reset, mask 0, nothing trained | 1,185 (0.70 %) | | 7 |
+    | the route used up: dead at the reset too | 35 (0.02 %) | | 2 |
+    | alive, but the box 10 % larger crosses an edge | 1,307 (0.77 %) | 20.7 %, two thirds of them within 0.9 s | 4 |
+    | the others | 167,199 (98.51 %) | 0.13 % | 1,726 |
+
+    By city 4.1 % of Pittsburgh's starts are in the first three rows, 3.1 % of Singapore's, 0.8 % of Las Vegas's and 0.7
+    % of Boston's. No ego starts inside another agent, and none wholly beyond an edge without being flagged. The third
+    row is the one that did harm: the pose noise (2.5 cm a step) puts such an ego over the edge before it can steer, and
+    it is penalised; these 0.8 % of the episodes were 56 % of the off-road ends that a training counts.
+    The fix: `extensions.log_replay_valid_starts_only`, on by default (`sim/README.md`, "`valid_starts_only`"): a reset
+    draws another scenario for the first three rows. 20,000 drawn episodes of the 200-scenario sample, off and on: dead
+    at the start 0.47 % and none, off the road later 0.97 and 0.10 %. Expected of a full run: `log_replay/offroad_rate`
+    about halved (0.27 % at `k_0127_1000`'s end), the evaluations as before, so no run of its own was started;
+    `k_0128_1000` trains without it. Programs and tables: `experiments/scratch/offroad_starts/`.
+  - **The rule by lane, third version** (2026-12-07; `sim/fast_step.h` and `sim/README.md`, "Red lights by lane"), two
+    bugs of the second version. (1) `1_random_02` (user: "Ok fix the bug"; commit c897591): every red light whose line is
+    under the footprint is judged on its own when its line comes under it, not only the first in the scenario's list.
+    (2) `1_random_24_pittsburgh` (user: "Does your fix also caught this example ... where the car also runs a red light?"):
+    the car crosses its own line, both ways on from its lane are red, and it cuts the corner so that it never fits
+    either; the rule waited for the movement and let it go 30 m later. Now a light counts when the agent's centre passes
+    the line while every way on from its lane is red. Counting as soon as the front is over the line instead would flag
+    three more logged drivers, who only stop there. In no training yet: `k_0128_1000` (queued 2026-12-07 from commit
+    0a2a1de) trains the second version.
+    *Measured* (`experiments/scratch/red_light_lines/`: `measure.sh` with the binaries before, after (1) and after both;
+    the second version in brackets), `k_0127_1000`'s policy in 5,000 replay episodes: 4.6 % end with a red light counted
+    (0.04 %); it still passes a light that holds the human uncounted in 215 of 1,504 episodes (384 of 1,501). The pages'
+    45 recorded drives replayed under the rule (`training_replays ... check=`): six of the ten with a red light passed
+    are counted (two). The logged drivers: violations in 5 of the 200 scenes, 2.3 % of the episodes (2 scenes, 1.1 %); the
+    three new scenes are the recorded lights' timing, which the bug hid: two drivers roll over the line in the
+    last 1.5 s of the recorded red, one passes a light that is red for 0.6 s between two greens.
+    *What still gets past:* 137 of the 215 pass beside their line's end and come back inside the junction
+    (`1_random_01`), 78 start with the front on the line, which the first check after a reset does not judge. The first
+    also happens in self-play: on the CARLA maps (6,144 agent-episodes of `k_0127_1000`'s policy) the line counts 188
+    (3.1 %) and the second version 43; the other 147 all reach a red line beyond its ends, most of them at 3 to 10 m/s.
+    With `k_0125_1000`'s policy, trained by line, the two counted alike (0.63 and 0.57 %), so "on the CARLA maps as the
+    line" holds for a policy that has not learned to drive around the lines.
+    *The ego that stops behind a bus and never drives on* (`1_random_11_singapore`, scene 20 of the sample; user,
+    2026-12-07: is the bus's input or its normalisation broken? then "yes look into it further"). The input is right:
+    length / 10 m and width / 5 m without a clip, 16.8 m reads 1.68, the relative pose is the world's. The bus stands in
+    the ego's lane with a logged heading about 180 degrees off; self-play spawns nothing longer than 7 m. Measured with
+    `experiments/scratch/standing_ego/` (its `README.md`: the replay workers' episodes on the CPU, with changes to what
+    the policy sees). The scene 320 times each: passed in 0 % as it is, with the heading turned, with the bus shown 7 or
+    4.5 m long, and by the self-play run `k_0122_3000`; in 38 % with the heading turned and 4.5 m together.
+    *How often an ego is stuck* (within 2 m of one place for 5 s or more while the human gets 15 m or more past it; 5,000
+    episodes on the 200-scenario sample, `k_0127_1000`'s environment): `k_0127_1000` 3.0 % of the episodes (0.4 % at a
+    red light; 5 scenes in at least half of their episodes), `k_0126_3000` 2.2, `k_0125_1000` 5.2, `k_0122_3000` 4.9
+    (30 % of its episodes end with an infraction). Of `k_0127_1000`'s 130 that are not at a red light 62 stand at a stop
+    sign (scenes 6, 114 = `1_random_21_boston`, 158), in 6 and 114 one that is not the ego's: without stop signs in the
+    observation those two are never stuck (100 and 89 % with them). The others stand mostly behind vehicles. The sign
+    rule is not the reason: the logged drivers violate one in 2.0 % of the episodes (4 scenes), each at a sign of their
+    own lane.
+    *Why training does not remove it:* standing costs nothing. The stuck episodes collect 0.01 of reward, and the
+    bootstrap at the log's end pays 2.78, what the critic said at the first step (2.79). Their standing steps have a
+    mean advantage of -0.003 and the filter keeps 10 % of them. Without the bootstrap for an ego that is stuck when the
+    log ends (1.6 % of the episodes, none at a red light) it would be -1.07 and 94 %. Proposed, not built: that rule as
+    an option, then one full run. In nuPlan Val14 `k_0127_1000` scores 0 for too little progress, without an at-fault
+    collision or leaving the road, in 15 (reactive) and 14 (non-reactive) of 1,118 scenarios, 0.013 of the score; those
+    scenarios were not looked at.
+    *Not the reason:* the ego's own stopped time (hidden, the ego creeps on the spot: 2.5 % stuck). What-ifs on recorded
+    rows pointed to it and to the heading alone; only episodes played to their end showed otherwise. *Beside it:*
+    reaching the route's end counts against the policy, because the critic expects more than the 1 it pays (1.83 just
+    before; advantage of the last step -0.83); 0.5 % of the episodes get there.
+    *The ego that stops on an empty road* (`1_random_21_boston`, the sample's scenario 114; user, 2026-12-07: why?). The
+    policy does it, not the simulator: no phantom braking, no agent ahead when it brakes, no light, and the four stop
+    signs it sees are never its own. It is systematic: in this scene `k_0127_1000` stands for 5 s or more in 26 of 30
+    episodes, `k_0126_3000` in 20 of 31, `k_0125_1000` in 12 of 30, the self-play run `k_0122_3000` in 0 of 31.
+    What triggers it is where the last goal lies, in most episodes on the route's end 395 m ahead: on rows driving up to
+    the stop, `k_0127_1000`'s probability to brake is 0.91 with the goal there, 0.33 with it 100 m nearer and 0.42 with
+    it 300 m further; `k_0122_3000`'s is 0.36 to 0.38 throughout. In 144 other scenes the last goal's distance changes
+    nothing (0.27 to 0.30), and in scenario 34, which comes through the same junction, `k_0127_1000` never brakes for it
+    (24 of 24 episodes, 10 m/s and more). So it is a response learned for this training scene (each is replayed about
+    6,800 times).
+    Why training leaves it: standing costs almost nothing. The log's end pays the critic's estimate either way, and the
+    goals up to the route's end are a fixed stock: the critic reads 3.8, 2.8 and 2.0 with three, two and one left, so a
+    collected goal's +1 is nearly cancelled. Driving through (`k_0122_3000`'s drives from the same starts with the same
+    goals) instead of standing is worth +0.12 by `k_0127_1000`'s critic, +0.15 and +0.24 by `k_0125_1000`'s and
+    `k_0126_3000`'s, +1.16 by `k_0122_3000`'s; 98 % of the standing steps are below the filter's threshold (median
+    |advantage| 0.04 against 0.156).
+    Not known: what first made it stop here. A pedestrian walks in the ego's lane 90 m further on (the self-play drives
+    pass it with a median gap of 0.7 m and hit it once in 31), but without it in the rows every model stops all the
+    same. Scripts: `experiments/scratch/boston_stop/`. Nothing is changed: the user's call.
+    *The goal the ego drives through unpaid* (`4_collision_04_singapore`, the sample's scenario 191; user, 2026-12-07:
+    where does this bug come from?). The detection works. The last goal of a set counts only at `env.goal_speed` (3
+    m/s) or less (`env.goal_reach_requires_speed`, `drive.h` `final_goal_too_fast`, GigaFlow's rule), and the ego is
+    inside its 4.2 m radius at steps 27 to 33 at 4.3 to 6.1 m/s. The same drive again (scenario, seed and actions, the
+    recorded poses to the digit) with `goal_speed=100` is paid +1 at step 27.
+    *Why it stays too fast:* the terminal at the route's end again (the next two items): this goal pays +1 and ends the
+    episode, while the critic reads 1.6 for driving on. Scenario 191, 300 episodes per model in `k_0127_1000`'s replay
+    workers, paid of those that came within the radius: the self-play run `k_0122_3000` 161 of 163, `k_0123_1000`
+    (without `extensions.log_replay_retire_at_route_end`) 269 of 269, `k_0124_1000` (the same training with it) 1 of
+    262, `k_0125_1000` 4 of 264, `k_0126_3000` 4 of 272, `k_0127_1000` 79 of 271; its other 192 pass at no less than
+    3.4 to 4.8 m/s (p10 to p90).
+    *The goal's place* is made up: the human's log ends 5 m into the loop's lane 57, and the converter's extension goes
+    on round the loop to lane 1197, which ends where the loop is entered. The check measures only the straight-line
+    distance, so the ego is at the goal one lap early (its lane input reads 64 m to the goal's lane there).
+    *The speed condition in the logged scenes* is self-play's (`tape_env_config` keeps it; the reference's nuPlan
+    replay benchmarks switch `goal_reach_requires_speed` off). Dropping it needs both places: without
+    `goal_reach_requires_speed` alone the goal is used up unpaid, because `compute_rewards_gigaflow` has the same
+    condition. While the terminal is there it would only make the ego avoid the place altogether (not tested). Where
+    the last goal of a full set lies on the open road `k_0127_1000` brakes to 3 m/s for it (paid in 11 of 14 passes in
+    5,000 episodes on the sample); in three of those scenes the logged humans pass it at 12 to 15 m/s. In one of the
+    200 scenes the human drives on past its route's end (scenario 6, 52 m; its last lane has no exit). Scripts:
+    `experiments/scratch/goal_speed/`. Nothing is changed: the user's call.
+    *The ego that drives past its right turn* (`1_random_19_las-vegas`, the sample's scenario 147; user, 2026-12-07:
+    why?). Neither an input error nor chance: the goal, 136 m to the right, and the lanes' distances to it are correct
+    (the turn 137 m, the straight lane unreachable), and `k_0127_1000` drives straight on in 400 of 400 episodes. The
+    cause is the terminal at the route's end (`extensions.log_replay_retire_at_route_end`): `k_0123_1000`, trained
+    without it, turns right in 100 of 100 episodes and reaches the route's end in 87; `k_0124_1000`, the same training
+    with it, drives straight on in 100 of 100. One seed each, and `k_0123_1000` is also drawn to that goal by its pay at
+    every step, so the pair does not show what a neutral rule would give.
+    The side street ends 153 m ahead where the map ends (lane 1993 has no exit), and there the episode ends without a
+    value. Just after the turn `k_0127_1000`'s critic reads 1.1, 2.1 and 3.4 with one, two and three goals left: the
+    goals and nothing after them. Straight on it reads 2.5, 3.2 and 4.3 at the same step and 2.9, 3.7 and 5.1 at the
+    log's end, which pays that estimate, 4.4 km by road from the goal. Nothing in the policy's row changes the choice
+    (100 episodes each, no right turn): goals shown after the last one (they raise the value on both roads alike), no
+    bollards, no pedestrians, no other agents, another ego size, limits of 13.4 m/s. The self-play run `k_0122_3000`
+    turns right in 100 of 100; in 65 the replayed car that follows the human at 6 to 8 m (track 55) hits it from behind.
+    *How often an ego leaves its route* (more than 20 m from the route's lanes; 5,000 episodes per model on the
+    200-scenario sample, recorded in `experiments/scratch/standing_ego/`), with less than 300 m of route at the start
+    and with more: `k_0127_1000` 18.5 and 2.9 % of the episodes (7.4 % of all), `k_0126_3000` 14.0 and 1.5 %,
+    `k_0125_1000` 14.6 and 2.2 %, `k_0122_3000` 1.8 and 0.7 %, the humans never. `k_0127_1000` leaves 15 of the 200
+    scenes in most episodes, `k_0122_3000` none of these; six of the 15 end in this side street (163 of 163 episodes).
+    Not checked: wrong turns in the nuPlan evaluation, where the goals come from outside and nothing ends at the route's
+    end. Programs: `experiments/scratch/wrong_turn/`. Nothing is changed: the user's call.
+    *The ego that avoids its last goal* (`1_random_14_singapore`, the sample's scenario 48; user, 2026-12-07: why the
+    wrong turn although the goal is to the right?). The same cause as `1_random_19` above and `1_random_22_las-vegas`
+    (scenario 127). The goal left after step 32 is the route's end. Reaching it is a terminal, +1 and nothing after it,
+    while the log's end pays the critic's estimate, 1.2 there: the ego leaves the loop by the other exit, stops and waits.
+    The pair `k_0123_1000` (without `extensions.log_replay_retire_at_route_end`) and `k_0124_1000` (with it; the caveat is
+    above): with only that goal left, in scenarios 6, 48 and 95, they reach it in 166 of 168 and 0 of 165 episodes. Over
+    all 200 scenarios, 25 episodes each, of the 729 that start with only the route's end as goal they end 0 and 123 (16.9
+    %) more than 20 m off the route and reach that end in 195 and 0; of the 2,226 that start with three goals 0.4 and 0.5
+    % end off the route. `k_0127_1000`: 146 (20.0 %) off and 5 at the end, 4.0 % with three goals; `k_0122_3000`: 16 (2.2
+    %) and 65, 0.7 %. By the lane graph (every lane around the ego more than 30 m further from the goal than at the
+    start; 5,000 other episodes) 6.6 and 27.7 % of those with only that goal leave the way, `k_0127_1000` 30.3 %.
+    Scenario 48 alone: `k_0125_1000` 0 of 87, `k_0126_3000` 1 of 87, `k_0127_1000` 0 of 87, the self-play run
+    `k_0122_3000` 58 of 86; `k_0127_1000` with goals shown after the last one 35 of 87, so here it reads the goal slots.
+    Scenario 127, straight on past the turn to its end: `k_0122_3000` and `k_0123_1000` 0 of 25, `k_0124_1000`,
+    `k_0125_1000` and `k_0127_1000` 25 of 25, `k_0126_3000` 24 of 24. Its route ends at the map end of `1_random_19`'s
+    side street, as those of scenarios 51, 85, 151 and 189 do, so there it cannot go on.
+    Likely why the critic stays above 1 (not tested): in self-play the last goal of a three-goal set looks the same in the
+    goal slots and one to three new ones follow it, and an ego that never reaches the end never sees the terminal.
+    *The goal can be made up.* The converter continues a route past the log by the straightest exit not visited yet,
+    until there is none (`routes.py`, `_extend_route_to_dead_end`). In scenario 48 the human drove only the loop's lane 57;
+    the extension, lane 1197, leads back to the start. So the route ends 5 m from where the ego starts, and in 168 of 256
+    episodes the drawn goal radius covers it at once, which ends them. Scenario 95's route goes round a block: the ego
+    starts 2 m before its end, and `generate_new_goals_from_route` takes the closest lane of the whole route, so that end
+    is its only goal. Six NuRec scenes look alike (0 to 63 m of route left, the human drives 249 to 337 m; not looked
+    into). Less than 200 m of route at the start: 12 % of the 200 nuPlan scenes, 3.2 % of the 1,739 NuRec scenes.
+    *In `k_0127_1000`'s saved evaluation pages* all 52 longest6 runs that came to their last goal drove up to it. The goal
+    window has a single goal in 1 of 43 (nuPlan reactive), 1 of 48 (non-reactive) and 0 of 101 pages (AlpaSim).
+    *The fix* (user, 2026-12-07: "Ok implement your idea"): `extensions.log_replay_truncate_at_route_end`, off by default
+    until a run has shown what it does (`sim/README.md`, "`truncate_at_route_end`"). Reaching the route's end ends the
+    episode as the log's end does, a truncation: the goal is still in the last observation and its +1 is not paid (the
+    critic's estimate holds it; with both the value would feed on itself). The one-step advantage of driving into the
+    route's end, scenarios 6, 48 and 95, with the terminal and with the truncation: `k_0122_3000` -2.89 and -0.01,
+    `k_0123_1000` -21.47 and -0.02, `k_0127_1000` (7 and 8 episodes) -1.41 and +0.04. `log_replay/route_end_rate` shows in
+    a run how often an episode ends there. What it relies on: the critic carrying over, from self-play and from goals on
+    the way, that more goals follow a last one; nothing in these scenes confirms it. Next: a full run against a baseline
+    without it (the user's go). Not done: let the route go on where the map does, as gigaflow mode does
+    (`compute_new_route`): the last lane has an exit in 67.5 % of the sample's nuPlan routes and 1.4 % of NuRec's, and in
+    23 of 59 and 8 of 329 of the scenes with less than 300 m of route at the start, the ones it is about. Programs:
+    `experiments/scratch/route_end/`, `experiments/scratch/wrong_turn_las_vegas_22/`.
   - **AlpaSim without its renderer** (2026-12-06; `eval/README.md`, "AlpaSim without its renderer"): no AlpaSim
     evaluation since commit 8088a43 ran a scene (jobs 13365, 13465, 13470, 13552 and `k_0126_3000`'s in-job step).
     Without the renderer the job still declared the cameras, which AlpaSim refuses; with no camera (`spc_alpasim
@@ -3465,7 +3624,7 @@ item here when it is settled.
     speeding pays more in replay: the overspeed penalty per step is four times self-play's). Not fixed by it: the
     goal at a route's end ends the episode in a terminal, while the window's end bootstraps the critic's estimate,
     so finishing the route costs the ego that estimate (about 8.6 now, 2.4 with sparser goals); the reference does
-    the same; how often it happens is not measured (`replay_audit` can count it). The other options: a filter
+    the same; what it does: "The ego that avoids its last goal" above. The other options: a filter
     threshold of its own for each kind of row, advantages normalised per kind of row, a lower
     `extensions.log_replay_ratio`. Then `k_0124_3000` and the other three evaluations of both runs; the logged
     drivers' red light runs and off-road episodes in the converted scenes (10.3 % and 3.1 %, the audit above), to

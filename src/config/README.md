@@ -21,8 +21,8 @@ what is trained, `ExtensionConfig` (`extensions`) when they change the model (`e
 `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
 `train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; and log replay, below).
 
-Log replay is seven keys of `extensions` (`src/ppo/README.md`, "Log replay"). `log_replay` (true since 2026-12-07,
-false before) is the switch: while it is false the other six are not read, whatever they say (but their constraints are
+Log replay is nine keys of `extensions` (`src/ppo/README.md`, "Log replay"). `log_replay` (true since 2026-12-07,
+false before) is the switch: while it is false the other eight are not read, whatever they say (but their constraints are
 checked). `log_replay_store_dir` (`experiments/log_replay_store_nuplan`, the nuPlan train split's store in the
 cluster's project folder; a relative path is resolved like `env.map_dir`) is the directory `spc_replay_pack` wrote;
 without a store there a training stops at its start. `log_replay_ratio` (0.25, positive) is replay agent steps per
@@ -34,7 +34,13 @@ a run and not by `config_validate` (an empty text makes every scenario as likely
 (`sim/sim_api.h`, `SimTapeOptions`). `log_replay_retire_at_route_end` (true, 2026-12-05) ends the ego's episode when it
 reaches the goal at its route's end; false is the reference's replay mode, which gives that goal again until less than
 `env.goal_radius` of the route is left (`sim/README.md`, "`retire_at_route_end`"; README.md section 12, run
-`k_0123_1000`). `log_replay_min_goal_spacing` and `log_replay_max_goal_spacing` (35 and 350 since 2026-12-07, null
+`k_0123_1000`). `log_replay_valid_starts_only` (true, 2026-12-07) makes a reset draw another scenario while the ego's
+logged start fails self-play's road-edge test of a spawn (off the road or next to its edge) or the reset itself ends the
+episode; false is the reference's replay mode, which plays every start (`sim/README.md`, "`valid_starts_only`").
+`log_replay_truncate_at_route_end` (false, 2026-12-07) makes reaching the goal at the route's end a truncation with the
+goal unpaid and still in the last observation, in place of `log_replay_retire_at_route_end`'s terminal, whose policies
+avoid that goal; that key is then not read (`sim/README.md`, "`truncate_at_route_end`").
+`log_replay_min_goal_spacing` and `log_replay_max_goal_spacing` (35 and 350 since 2026-12-07, null
 before) space the replay ego's goals along its route instead of `env.min_goal_spacing` and `env.max_goal_spacing`,
 which stay self-play's; null is env's value (the reference's replay), and `config_validate` refuses a pair that is no
 range, a null end counting as env's (`src/env/README.md`, "The goals' spacing"; README.md section 12, run
@@ -42,18 +48,18 @@ range, a null end counting as env's (`src/env/README.md`, "The goals' spacing"; 
 
 `extensions.red_light_rule` (`lanes` since 2026-12-07, `lines` before) is which red lights count in training, in the
 self-play and the replay workers alike: `lines` the reference's (every red light whose line, 15 m longer at either end,
-lies within the agent's footprint), `lanes` the same footprint test with a light counted only for an agent whose
-movement it governs (`sim/README.md`, "Red lights by lane"; README.md section 12, "Red lights in the logged scenes";
-until 2026-12-07 `lanes` counted an entry into a red light's movement lane past its line, the rule `k_0126_3000`
-trained with). The evaluations keep the reference's.
+lies within the agent's footprint), `lanes` the same footprint test with a light counted when the agent drives on along
+a way that was red (`sim/README.md`, "Red lights by lane", also for the two earlier versions that `k_0126_3000`,
+`k_0127_1000` and `k_0128_1000` trained with). The evaluations keep the reference's.
 
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
 name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`
 (`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon). `config_load_run_settings` is how the
 evaluation programs read a finished run's settings (`config_full.yaml`, else `config.yaml`): a key the file lacks
 (written before the key existed, or the reference's own `config.yaml`) reads as the behaviour before it, for the keys
-whose default is another: the seven design keys, `log_replay`, `red_light_rule`, `log_replay_retire_at_route_end` and
-the replay goals' spacing (`trainer_config.hpp`), so a file reads as what its run trained.
+whose default is another: the seven design keys, `log_replay`, `red_light_rule`, `log_replay_retire_at_route_end`,
+`log_replay_valid_starts_only` and the replay goals' spacing (`trainer_config.hpp`), so a file reads as what its run
+trained.
 Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
 `config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
 

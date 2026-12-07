@@ -189,6 +189,7 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
   | `log_replay/kept_share` | Replay rows among all kept rows: the replay data's share of what the update trained on. |
   | `log_replay/replayed_agents` | Replayed agents in the scene per simulated step. |
   | `log_replay/lean_step_fraction` | Share of the simulated replay steps that read their replayed agents from the store instead of copying each into an `Agent` struct (`sim/README.md`, "The lean step"). 1 in a training; below 1 the replay rows cost about twice as much. |
+  | `log_replay/route_end_rate` | Episodes that ended at the ego's route's end (`SimTapeStats.route_ends`: removed there, or truncated with `extensions.log_replay_truncate_at_route_end`), per episode begun in the window. Whether the policy drives to its last goal (README.md section 12, "The ego that avoids its last goal"). |
   | `log_replay/not_at_fault_collision_rate` | Only with `extensions.log_replay_at_fault_collisions_only`: episodes that a collision the ego was not at fault for ended, per episode begun in the window. |
   | `log_replay/<name>` | The replay workers' own `environment/<name>`: `score`, `collision_rate`, `offroad_rate`, `episode_length`, `episode_return`, `num_goals_reached` and the rest. |
 

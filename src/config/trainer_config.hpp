@@ -305,6 +305,19 @@ struct ExtensionConfig {
     // env.reward_randomization the radius that reaches a goal is drawn from 2 to 12 m, so an ego that stays inside
     // it collects env.reward_goal at every step (sim/README.md, "retire_at_route_end"; run k_0123_1000).
     bool log_replay_retire_at_route_end = true;
+    // Which logged starts a replay episode may have (user, 2026-12-07, about an ego that starts off the road: "this
+    // shouldn't happen in training"). true: a reset draws another scenario while the ego's start fails self-play's
+    // road-edge test of a spawn (its box, 10 % larger, crosses a road edge: a car parked at the kerb, centimetres over
+    // or next to it) or the reset itself ends the episode. false: every start, the reference's replay mode
+    // (sim/README.md, "valid_starts_only").
+    bool log_replay_valid_starts_only = true;
+    // What the end of its route is to a replay ego (user, 2026-12-07: "Ok implement your idea"). true: reaching the goal
+    // there ends the episode as the log's end does, a truncation: the goal is still in the last observation, its
+    // env.reward_goal is not paid, and the critic's value of that observation stands for both and what would follow;
+    // log_replay_retire_at_route_end is then not read. false: that setting decides. With its terminal a policy learns to
+    // avoid the goal at its route's end (README.md section 12, "The ego that avoids its last goal"; sim/README.md,
+    // "truncate_at_route_end"). Off until a run has shown what it does.
+    bool log_replay_truncate_at_route_end = false;
     // The spacing of the replay ego's goals along its route, in m (user, 2026-12-06: "implement the change with the
     // goals"; README.md section 12). Each goal lies a distance drawn uniformly from [min, max] along the route beyond
     // the one before, the first beyond the ego, as env.min_goal_spacing and env.max_goal_spacing space them, which stay
@@ -489,8 +502,9 @@ void config_set_reference_data(TrainerConfig &config);
 // so that every file reads as what its run trained: a file lacks the keys that did not exist when it was written (the
 // reference's config.yaml lacks all of `extensions`; run 1's config_full.yaml has no `extensions` design keys either).
 // Those keys are the design's and the training data's (config_set_reference_design, config_set_reference_data),
-// extensions.log_replay_retire_at_route_end (false before 2026-12-05, as k_0123_1000 trained) and
-// extensions.log_replay_min_goal_spacing and _max_goal_spacing (null, env's, before 2026-12-06). Every other missing
+// extensions.log_replay_retire_at_route_end (false before 2026-12-05, as k_0123_1000 trained),
+// extensions.log_replay_min_goal_spacing and _max_goal_spacing (null, env's, before 2026-12-06) and
+// extensions.log_replay_valid_starts_only (false before 2026-12-07). Every other missing
 // key takes its default. Removed settings (extensions.optimizer) are read and dropped.
 struct RunSettings {
     TrainerConfig config;

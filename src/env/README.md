@@ -227,7 +227,8 @@ side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/REA
   `worker_count`; the pinning plan and the map shares are made for the self-play workers; `EnvBatch::logs` and
   `env_pool_drain_metrics` hold the self-play workers' env logs only. The tape workers' logs and what their steps did
   (`SimTapeStats`: episodes begun, steps simulated and how many of them lean, replayed agents in the frames of those
-  steps, episodes ended as not at fault) come from `env_pool_drain_replay`.
+  steps, episodes ended as not at fault, episodes ended at the route's end, scenarios drawn and not played) come from
+  `env_pool_drain_replay`.
 - **CPUs.** With pinned workers each tape worker goes, one after the other, to the cache domain that then has the
   fewest workers per CPU and may run on the CPUs of that domain's planned workers (`plan_extra_workers` in
   `cpu_topology.hpp`): with executors it joins their piece, with one hardware thread per worker it floats over the
@@ -239,9 +240,16 @@ side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/REA
   truncation.
 - **The route's end** (`ReplaySettings::retire_at_route_end`; false in `ReplaySettings`, true in a training through
   `extensions.log_replay_retire_at_route_end`) reaches them the same way: reaching the goal at the route's end ends
-  the ego's episode, where the reference gives that goal again (`sim/README.md`, "`retire_at_route_end`").
+  the ego's episode, where the reference gives that goal again (`sim/README.md`, "`retire_at_route_end`"). With
+  `ReplaySettings::truncate_at_route_end` (false, also in a training: `extensions.log_replay_truncate_at_route_end`) it
+  ends the episode as the log's end does instead, a truncation with the goal unpaid and still in the last observation
+  (`sim/README.md`, "`truncate_at_route_end`").
   `ReplaySettings::ego_follows_log` (measurements only; no config key sets it) makes the ego replay its own log:
   `tests/env/replay_audit.cpp` measures with it what the logged drivers do in the simulator's terms.
+- **The starts** (`ReplaySettings::valid_starts_only`; false in `ReplaySettings`, true in a training through
+  `extensions.log_replay_valid_starts_only`): a reset draws another scenario while the ego's logged start fails
+  self-play's road-edge test of a spawn or ends the episode (`sim/README.md`, "`valid_starts_only`"). The start-up line
+  names it.
 - **The goals' spacing** (`ReplaySettings::min_goal_spacing`, `max_goal_spacing`; unset in `ReplaySettings`, and a
   training sets them from `extensions.log_replay_min_goal_spacing` and `log_replay_max_goal_spacing`, 35 and 350 m by
   default since 2026-12-07): `replay_source_open` puts them into the sub-environments' config after `tape_env_config`,

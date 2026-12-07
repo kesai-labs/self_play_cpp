@@ -191,13 +191,13 @@ void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled);
 /* The red-light check of the sub-environments outside the evaluation's semantics (not in the reference; sim/fast_step.h,
  * "Red lights by lane"). SIM_RED_LIGHT_RULE_LINES (the default) is the reference's: every light that is red, whose
  * stop line extended by 15 m beyond either end lies within the agent's footprint. SIM_RED_LIGHT_RULE_LANES keeps that
- * footprint test and judges every light it finds on its own, which counts only for an agent whose movement the light
- * governs: on the light's approach lane or movement lane, or past the line in one of its movement lanes when the lane at
- * the line led to several movements; an agent on no lane is held to the reference's check. Eval mode and the
+ * footprint test for every light and counts one when the agent drives on past its line, over it or beside it, along a
+ * way that was red: at once when no other way is open to it, else by the way it takes through the junction. In self-play
+ * an agent on a lane that only leads past the light, or on no lane, is held to the reference's check. Eval mode and the
  * co-simulation's semantics keep the reference's check whatever is set here. The rule by lane keeps in
  * Agent.red_light_latched_idx, besides -1 and the index of a light that counted, SIM_RED_LIGHT_LATCH_FRESH (not checked
- * since its reset) and SIM_RED_LIGHT_LATCH_LINES (Agent.red_light_lines holds lights judged not to count whose lines
- * are under the footprint, or lights whose lines it crossed on red, the movement not known yet). */
+ * since its reset) and SIM_RED_LIGHT_LATCH_LINES (Agent.red_light_lines holds the lights that are not decided yet, and
+ * cleared ones whose lines are under the footprint). */
 #define SIM_RED_LIGHT_RULE_LINES 0
 #define SIM_RED_LIGHT_RULE_LANES 1
 #define SIM_RED_LIGHT_LATCH_FRESH (-2)
@@ -276,7 +276,7 @@ void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimT
  * first SIM_TEST_ROUTE_CAPACITY of route_length; a replayed ego's route is its logged path), both in controlled_lanes'
  * numbering. With the rule by lane the latch is a light only once that light counted; it may also be
  * SIM_RED_LIGHT_LATCH_FRESH or SIM_RED_LIGHT_LATCH_LINES, and then red_light_lines lists the agent's red_light_line_count
- * lights: index + 1 for one judged not to count, -(index + 1) for an undecided one (sim/fast_step.h). red_light_violation:
+ * lights: index + 1 for a cleared one, -(index + 1) for an undecided one (sim/fast_step.h). red_light_violation:
  * the agent's last step counted a red-light violation, by its SimVecEnv's rule (drive.h metrics_array[RED_LIGHT_IDX];
  * a stopped agent's is from the step that stopped it); stopped: an infraction whose behavior is stop has stopped it
  * (it stands where it was for the rest of the episode). */
@@ -290,7 +290,7 @@ typedef struct SimTestTrafficControl {
 } SimTestTrafficControl;
 int sim_test_traffic_controls(const SimVecEnv *vec, int env_idx, SimTestTrafficControl *controls, int capacity);
 #define SIM_TEST_ROUTE_CAPACITY 64
-#define SIM_TEST_RED_LIGHT_LINE_CAPACITY 16
+#define SIM_TEST_RED_LIGHT_LINE_CAPACITY 32
 typedef struct SimTestAgentLights {
     int red_light_latched_idx, current_lane_idx, timestep, route_length, red_light_violation, stopped;
     int red_light_line_count, red_light_lines[SIM_TEST_RED_LIGHT_LINE_CAPACITY];
@@ -585,6 +585,16 @@ typedef struct SimTapeOptions {
      * route's end ends the ego's episode, with the goal's reward: the ego is removed, as at the route's end
      * (sim/fast_step.h generate_new_goals_from_route). */
     int retire_at_route_end;
+    /* 1: reaching the goal at the route's end ends the episode as its time limit does, whatever retire_at_route_end
+     * says: a truncation, with the goal still in the last observation and without the goal's reward, so the critic's
+     * value of that observation stands for the goal and what would follow it (sim/fast_step.h compute_rewards). An ego
+     * that has no route left at its reset is removed there, as without the option. */
+    int truncate_at_route_end;
+    /* 0: an episode starts wherever its scenario's log does. 1: a reset that draws its scenario draws again while the
+     * ego's logged start fails self-play's road-edge test of a spawn (its box, 10 % larger, crosses a road edge) or the
+     * reset itself ends the episode (off the road, inside another agent, its route used up): sim/replay_tape.h
+     * sim_tape_start_is_valid. A scenario named by sim_vec_env_tape_next is played as it is. */
+    int valid_starts_only;
     /* For measurements of a store (not a training): 1: the ego replays its own log, as a replayed agent does
      * (move_expert), and is scored as the policy's ego is (metrics, rewards, goals, its episode's log); the actions
      * are not read. What the logged drivers do in the simulator's terms: their infractions, their goals. */
@@ -620,6 +630,9 @@ typedef struct SimTapeStats {
     uint64_t lean_steps;           /* those steps that read the replayed agents from the tape and made no Agent
                                       structs of them (sim/replay_tape.h, "The lean step") */
     uint64_t blameless_collisions; /* episodes that at_fault_collisions_only ended */
+    uint64_t route_ends;           /* episodes a step ended at the route's end: the ego removed there (the reference,
+                                      retire_at_route_end) or the episode truncated (truncate_at_route_end) */
+    uint64_t rejected_starts;      /* scenarios drawn and not played, for valid_starts_only; not among the episodes */
 } SimTapeStats;
 void sim_vec_env_tape_stats(const SimVecEnv *vec, SimTapeStats *stats);
 

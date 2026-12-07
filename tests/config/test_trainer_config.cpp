@@ -144,6 +144,7 @@ TEST_CASE(the_default_training_data_is_k_0127_1000s_and_the_references_is_two_ke
     CHECK_EQ(config.extensions.log_replay_store_dir, "experiments/log_replay_store_nuplan");
     CHECK_EQ(config.extensions.log_replay_dataset_weights, "nuplan=1");
     CHECK(config.extensions.log_replay_retire_at_route_end);
+    CHECK(config.extensions.log_replay_valid_starts_only);  // not k_0127_1000's: newer than that run
     CHECK_EQ(config.extensions.log_replay_min_goal_spacing, std::optional<double>(35.0));
     CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(350.0));
     CHECK(config.extensions.red_light_rule == RedLightRule::lanes);
@@ -295,12 +296,13 @@ TEST_CASE(the_red_light_rule_is_by_lane_by_default) {
     CHECK(!config_apply_override(config, "extensions.red_light_rule=extended").has_value());
 }
 
-// Log-replay training (extensions.log_replay, user 2026-12-04) is on by default since 2026-12-07 and has seven settings
+// Log-replay training (extensions.log_replay, user 2026-12-04) is on by default since 2026-12-07 and has eight settings
 // of its own, with run k_0127_1000's values as defaults: 75 B replay steps beside 300 B self-play steps, the store of
 // the nuPlan train split, every collision counts, the goal at a route's end ends the episode, the goals 35 to 350 m
-// apart. Only config_full.yaml carries them. The sizes config_resolve_sizes gives stay the self-play training's: the
-// trainer adds the replay workers' (tests/ppo/test_trainer.cpp).
-TEST_CASE(log_replay_is_on_by_default_and_has_seven_settings_of_its_own) {
+// apart; and, newer than that run, only starts on the road. Only config_full.yaml carries them. The sizes
+// config_resolve_sizes gives stay the self-play training's: the trainer adds the replay workers'
+// (tests/ppo/test_trainer.cpp).
+TEST_CASE(log_replay_is_on_by_default_and_has_nine_settings_of_its_own) {
     TrainerConfig config;
     CHECK(config.extensions.log_replay);
     CHECK_EQ(config.extensions.log_replay_store_dir, "experiments/log_replay_store_nuplan");
@@ -308,13 +310,16 @@ TEST_CASE(log_replay_is_on_by_default_and_has_seven_settings_of_its_own) {
     CHECK_EQ(config.extensions.log_replay_dataset_weights, "nuplan=1");
     CHECK(!config.extensions.log_replay_at_fault_collisions_only);
     CHECK(config.extensions.log_replay_retire_at_route_end);
+    CHECK(config.extensions.log_replay_valid_starts_only);
+    CHECK(!config.extensions.log_replay_truncate_at_route_end);
     CHECK_EQ(config.extensions.log_replay_min_goal_spacing, std::optional<double>(35.0));
     CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(350.0));
     const std::string defaults_yaml = config_to_yaml(config, true);
     CHECK(defaults_yaml.find("  log_replay: true\n  log_replay_store_dir: experiments/log_replay_store_nuplan\n"
                              "  log_replay_ratio: 0.25\n  log_replay_dataset_weights: nuplan=1\n"
                              "  log_replay_at_fault_collisions_only: false\n"
-                             "  log_replay_retire_at_route_end: true\n"
+                             "  log_replay_retire_at_route_end: true\n  log_replay_valid_starts_only: true\n"
+                             "  log_replay_truncate_at_route_end: false\n"
                              "  log_replay_min_goal_spacing: 35.0\n  log_replay_max_goal_spacing: 350.0\n")
           != std::string::npos);
     CHECK(config_to_yaml(config, false).find("log_replay") == std::string::npos);
@@ -337,6 +342,7 @@ TEST_CASE(log_replay_is_on_by_default_and_has_seven_settings_of_its_own) {
          {"extensions.log_replay=false", "extensions.log_replay_store_dir=/data/a store",
           "extensions.log_replay_ratio=0.5", "extensions.log_replay_dataset_weights=nuplan=0.9, nurec=0.1",
           "extensions.log_replay_at_fault_collisions_only=true", "extensions.log_replay_retire_at_route_end=false",
+          "extensions.log_replay_valid_starts_only=false", "extensions.log_replay_truncate_at_route_end=true",
           "extensions.log_replay_min_goal_spacing=null", "extensions.log_replay_max_goal_spacing=250"}) {
         ConfigResult applied = config_apply_override(config, assignment);
         if (!applied) test::note(applied.error());
@@ -348,6 +354,8 @@ TEST_CASE(log_replay_is_on_by_default_and_has_seven_settings_of_its_own) {
     CHECK_EQ(config.extensions.log_replay_dataset_weights, "nuplan=0.9, nurec=0.1");
     CHECK(config.extensions.log_replay_at_fault_collisions_only);
     CHECK(!config.extensions.log_replay_retire_at_route_end);
+    CHECK(!config.extensions.log_replay_valid_starts_only);
+    CHECK(config.extensions.log_replay_truncate_at_route_end);
     CHECK(!config.extensions.log_replay_min_goal_spacing.has_value());
     CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(250.0));
     ConfigResult valid = config_validate(config);
@@ -899,6 +907,8 @@ TEST_CASE(a_runs_settings_read_as_what_it_trained) {
     auto check_data = [](const TrainerConfig &config, bool log_replay, bool retire, bool spaced_35_to_350, bool lanes) {
         CHECK_EQ(config.extensions.log_replay, log_replay);
         CHECK_EQ(config.extensions.log_replay_retire_at_route_end, retire);
+        CHECK(!config.extensions.log_replay_valid_starts_only);  // newer than every file checked with this
+        CHECK(!config.extensions.log_replay_truncate_at_route_end);
         CHECK_EQ(config.extensions.log_replay_min_goal_spacing.has_value(), spaced_35_to_350);
         CHECK_EQ(config.extensions.log_replay_max_goal_spacing.has_value(), spaced_35_to_350);
         CHECK(config.extensions.red_light_rule == (lanes ? RedLightRule::lanes : RedLightRule::lines));
@@ -950,12 +960,15 @@ TEST_CASE(a_runs_settings_read_as_what_it_trained) {
     log_replay_run += "  red_light_rule: lanes\n";
     write("config_full.yaml", log_replay_run);
     check_data(read("config_full.yaml"), true, true, true, true);
+    write("config_full.yaml", log_replay_run + "  log_replay_valid_starts_only: true\n");  // a run after them
+    CHECK(read("config_full.yaml").extensions.log_replay_valid_starts_only);
 
     // the reference's own run: only config.yaml, with no extensions section at all
     std::filesystem::remove(dir + "/config_full.yaml");
     TrainerConfig reference_run = small_reference_config();
     write("config.yaml", config_to_yaml(reference_run, false));
     reference_run.extensions.log_replay_retire_at_route_end = false;  // of keys the reference never had, as before them
+    reference_run.extensions.log_replay_valid_starts_only = false;
     reference_run.extensions.log_replay_min_goal_spacing.reset();
     reference_run.extensions.log_replay_max_goal_spacing.reset();
     CHECK(key_values_of(read("config.yaml")) == key_values_of(reference_run));

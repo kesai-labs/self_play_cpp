@@ -122,7 +122,8 @@ bool same_sums(const spc::EnvMetricSums &left, const spc::EnvMetricSums &right) 
 
 bool same_stats(const SimTapeStats &left, const SimTapeStats &right) {
     return left.episodes == right.episodes && left.steps == right.steps && left.partner_steps == right.partner_steps
-           && left.lean_steps == right.lean_steps && left.blameless_collisions == right.blameless_collisions;
+           && left.lean_steps == right.lean_steps && left.blameless_collisions == right.blameless_collisions
+           && left.route_ends == right.route_ends;
 }
 
 void add_stats(SimTapeStats &total, const SimTapeStats &added) {
@@ -131,6 +132,7 @@ void add_stats(SimTapeStats &total, const SimTapeStats &added) {
     total.partner_steps += added.partner_steps;
     total.lean_steps += added.lean_steps;
     total.blameless_collisions += added.blameless_collisions;
+    total.route_ends += added.route_ends;
 }
 
 std::string create_error(const SimEnvConfig &env_config, const spc::EnvPoolConfig &config) {
@@ -165,7 +167,8 @@ TEST_CASE(a_batch_is_its_self_play_workers_rows_then_its_tape_workers) {
     CHECK_EQ(spc::env_pool_replay_text(pool),
              std::format("store {}: 6 scenarios on 5 maps; episodes: nurec 66.7 % (4 scenarios), synthetic 33.3 % (2 "
                          "scenarios); 66 steps of 0.3 s; collisions: every one counts; the goal at a route's end: "
-                         "given again (the reference); goals 20 to 200 m apart; red lights: by line (the reference); "
+                         "given again (the reference); starts: every one (the reference); goals 20 to 200 m apart; "
+                         "red lights: by line (the reference); "
                          "2 tape workers, 1 per batch of 2 self-play workers",
                          training_store().store_path));
     // what opening the store took: its size, the two times, its maps

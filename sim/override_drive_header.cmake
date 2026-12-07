@@ -57,11 +57,15 @@ override_definition(
     "\nstatic void reset_agent_state(Agent *agent) {"
     "static void reset_agent_state(Agent *agent);"
     "static void reset_agent_state_reference(Agent *agent) {")
-# sim/fast_step.h: retire_at_route_end of the tape environments
+# sim/fast_step.h: retire_at_route_end and truncate_at_route_end of the tape environments
 override_definition(
     "\nstatic bool generate_new_goals_from_route(Drive *env, Agent *agent) {"
     "static bool generate_new_goals_from_route(Drive *env, Agent *agent);"
     "static bool generate_new_goals_from_route_reference(Drive *env, Agent *agent) {")
+override_definition(
+    "\nstatic void compute_rewards(Drive *env, int i) {"
+    "static void compute_rewards(Drive *env, int i);"
+    "static void compute_rewards_reference(Drive *env, int i) {")
 override_definition(
     "\nvoid c_step(Drive *env) {"
     "void c_step(Drive *env);"

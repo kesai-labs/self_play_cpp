@@ -489,39 +489,46 @@ static bool check_red_light_violation_lines(Drive *env, int agent_idx) {
  * lanes and those of the agent's own lane's other movements: of the logged drivers' 27 violations in 200 scenes of the
  * nuPlan train split, 26 were such or the agent standing at its line (README.md section 12, "Red lights in the logged
  * scenes").
- * By lane, the footprint test is the reference's, but it finds every red light whose line is under the footprint, not
- * the first in the list: the lines of an approach lie in a row, each extended over the others' lanes, so the first one
- * is as likely the neighbouring lane's. Each light is judged on its own, when its line comes under the footprint, and
- * counts only for an agent whose movement it governs (sim_red_light_line_verdict):
- *   - off the lanes (current_lane_idx -1), as in the reference: no line can be driven around;
- *   - on one of the light's approach lanes (a controlled lane that ends at most SIM_RED_LIGHT_APPROACH_END_M past the
- *     line, along the light's heading; CARLA's lights control theirs): at once, as in the reference;
- *   - on one of its movement lanes (a controlled lane that reaches further, or a lane after an approach lane; nuPlan's
- *     connectors start at the line, and lines built from nuPlan's stop polygons lie a few metres before the lanes'
- *     ends), or on a lane all of whose successors are: at once, unless the agent fits a sibling movement that no red
- *     light governs (sim_red_light_siblings: the other lanes after the lanes that lead into the light's movement
- *     lanes, a connector on green or one without a light; right past a line they overlap the light's);
- *   - on a lane of which only some successors are the light's (another light's movement, or one without a light):
- *     the movement the agent takes decides;
- *   - on any other lane (the neighbouring lane's light, the 15 m beyond its line's ends): not at all, unless the agent
- *     fits one of the light's movement lanes, and then its movement decides.
- * The movement decides (sim_red_light_pending_verdict) past the line, by fit (sim_agent_fits_lane), not by the lane
- * association, which in a junction may name a crossing movement's lane: the light counts once the agent fits one of
- * its movement lanes, or a sibling that a red light governs, and no sibling that none does; it does not count once the
- * agent fits only such a sibling, or once it backs off the line; an agent leaving the reference's trigger distance of
- * the line undecided is judged by its lane.
- * What the rule remembers (Agent.red_light_lines, while red_light_latched_idx is SIM_RED_LIGHT_LATCH_LINES): the lights
- * judged not to count, until the footprint is off their lines, and the undecided ones, until their movement decides.
- * A light that finds no free entry is judged again at the next step. Once a light counts, red_light_latched_idx holds
- * it as the reference's latch does: nothing else counts until the footprint has left its line (a counted agent stops).
- * SIM_RED_LIGHT_LATCH_FRESH (reset_agent_state below) marks an agent that has not been checked since its reset: its
- * first check judges nothing, the lines under the footprint then are kept as judged.
- * The first version of the rule (k_0126_3000, 2026-12-06) counted an agent's entry into a red light's movement lane
- * past the line instead: in CARLA's junctions the lane association moves agents onto crossing movements' lanes, and it
- * counted those, while an agent's front over the line counted nothing. The second (k_0127_1000, k_0128_1000,
- * 2026-12-07) judged only the first light in the list whose line came under the footprint and no other until that line
- * was left: agents drove over their own red line while the neighbouring lane's light, earlier in the list, was judged
- * not to be theirs (README.md section 12). */
+ *
+ * By lane, the footprint test is the reference's, but every red light it finds is kept, and what counts is driving on
+ * past the lines along a way that was red. The words:
+ *   - a light's movement lanes: the lanes past its line that it governs (a controlled lane that reaches further than
+ *     SIM_RED_LIGHT_APPROACH_END_M past the line along the light's heading, and the lanes after its approach lanes, the
+ *     controlled ones that end before; CARLA's lights control theirs, nuPlan's only connectors);
+ *   - the ways on from a lane: the lanes past the line that it leads to (sim_ways_past_line), each governed by a light
+ *     or by none;
+ *   - a closed way: a movement lane of a light whose line the agent's centre passed while it was red. Every other way
+ *     is open: on green or yellow, without a known state, or without a light.
+ * 1. A red line comes under the footprint (sim_red_line_met). In self-play, whose lights are programmed, the light counts
+ *    at once, as in the reference, for an agent off the lanes (current_lane_idx -1), on one of the light's approach
+ *    lanes, or on a lane whose ways on are all the light's. Every other light is undecided: the agent's own when its lane
+ *    has other ways on, a neighbouring lane's, one beside whose line the agent drives. In log replay every light is: the
+ *    logged drivers stop with their front on the line and roll over it before the light changes.
+ * 2. The agent's centre passes an undecided light's line, on it or beside it. A light that is not red then
+ *    (sim_red_when_passed) is cleared. The others close their movement lanes, and the light counts at once when no way on
+ *    is left open (sim_no_way_open): from the lane the agent was on at the line, or, if that leads nowhere past it (the
+ *    oncoming lane), from the whole row of lines.
+ * 3. Past the line, with a way open, the way the agent takes decides (sim_red_way_taken): the light counts when the
+ *    agent drives on along one of its movement lanes, farther from every open way: from SIM_RED_LIGHT_TAKEN_M past the
+ *    line on when it clearly does, and at the latest when it passes that lane's end, up to 15 m beside it, where the
+ *    nearer way decides. So nothing is gained by passing beside a line, by changing from an open way to a red one inside
+ *    the junction, or by driving between the lanes. A light whose movement lane's end the agent passes on an open way,
+ *    or which it leaves far behind, is cleared.
+ * A light that is first red under the footprint when the centre is already past the line is cleared, unless step 1
+ * counts it. The first check after a reset (SIM_RED_LIGHT_LATCH_FRESH, reset_agent_state below) counts nothing: a
+ * line under the footprint is then undecided when the centre is before it, so that driving on from there counts in step
+ * 2, and cleared when the agent starts past it.
+ * What the rule remembers, while red_light_latched_idx is SIM_RED_LIGHT_LATCH_LINES: Agent.red_light_lines (the lights,
+ * cleared ones while their lines are under the footprint), red_light_lanes (the lane the agent was on at each line) and
+ * red_light_passed (the lights of step 3). The most seen at once are 6 of RED_LIGHT_LINE_CAPACITY (32); an undecided
+ * light without a free entry would go uncounted. Once a light counts, red_light_latched_idx holds it as the reference's
+ * latch does: nothing else counts until the footprint has left its line (a counted agent stops).
+ *
+ * Earlier versions (README.md section 12). The first (k_0126_3000) counted an agent's entry into a red light's movement
+ * lane by the lane association, which in CARLA's junctions names crossing movements' lanes. The second (k_0127_1000,
+ * k_0128_1000) judged only the first light in the list whose line came under the footprint, once, at the line; its
+ * policy drove over its own red line behind a neighbouring lane's light, around the lines' ends and between the
+ * connectors. */
 /* SIM_RED_LIGHT_LATCH_FRESH and SIM_RED_LIGHT_LATCH_LINES: sim_api.h */
 #define SIM_RED_LIGHT_APPROACH_END_M 3.0f
 #define SIM_RED_LIGHT_LANE_CAPACITY 64
@@ -538,74 +545,8 @@ static float sim_distance_to_stop_line_m(const TrafficControlElement *tc, float 
     return sqrtf(dx * dx + dy * dy);
 }
 
-/* The agent fits a lane: its centre within SIM_RED_LIGHT_FIT_M of the lane's centreline and its heading within
- * SIM_RED_LIGHT_FIT_HEADING_RAD of the nearest segment's. Right past a line a light's movement lanes overlap (they
- * start at one point), and the lane association (find_lane_and_offroad) may name another movement's than the one the
- * agent follows: as long as the agent fits a movement lane of a light that is not red, nothing counts yet. */
-#define SIM_RED_LIGHT_FIT_M 1.5f
-#define SIM_RED_LIGHT_FIT_HEADING_RAD 0.35f /* 20 degrees */
-static bool sim_agent_fits_lane(const Drive *env, const Agent *agent, int lane) {
-    const RoadMapElement *element = &env->road_elements[lane];
-    float best_sq = SIM_RED_LIGHT_FIT_M * SIM_RED_LIGHT_FIT_M;
-    int best_segment = -1;
-    for (int i = 0; i + 1 < element->segment_size; i++) {
-        float ax = element->x[i], ay = element->y[i];
-        float bx = element->x[i + 1] - ax, by = element->y[i + 1] - ay;
-        float length_sq = bx * bx + by * by;
-        float t = length_sq > 0.0f ? ((agent->sim_x - ax) * bx + (agent->sim_y - ay) * by) / length_sq : 0.0f;
-        t = fminf(fmaxf(t, 0.0f), 1.0f);
-        float dx = agent->sim_x - (ax + t * bx), dy = agent->sim_y - (ay + t * by);
-        float distance_sq = dx * dx + dy * dy;
-        if (distance_sq <= best_sq) {
-            best_sq = distance_sq;
-            best_segment = i;
-        }
-    }
-    return best_segment >= 0
-        && fabsf(compute_heading_diff(agent->sim_heading, element->headings[best_segment])) <= SIM_RED_LIGHT_FIT_HEADING_RAD;
-}
-
-/* A light's lanes as the rule reads them (frame: its stop line): approach, its controlled lanes that end at most
- * SIM_RED_LIGHT_APPROACH_END_M past the line along its heading; movement, its controlled lanes that reach further and
- * the lanes after its approach lanes. At most SIM_RED_LIGHT_LANE_CAPACITY of each. */
-typedef struct SimRedLightLanes {
-    int approach[SIM_RED_LIGHT_LANE_CAPACITY], movement[SIM_RED_LIGHT_LANE_CAPACITY];
-    int approach_count, movement_count;
-} SimRedLightLanes;
-
 static bool sim_lane_exists(const Drive *env, int lane, int min_points) {
     return lane >= 0 && lane < env->num_road_elements && env->road_elements[lane].segment_size >= min_points;
-}
-
-static void sim_red_light_lanes(const Drive *env, const TrafficControlElement *tc, const StopLineFrame *frame,
-                                SimRedLightLanes *lanes) {
-    lanes->approach_count = 0;
-    lanes->movement_count = 0;
-    for (int k = 0; k < tc->num_controlled_lanes; k++) {
-        int controlled = tc->controlled_lanes[k];
-        if (!sim_lane_exists(env, controlled, 1)) {
-            continue;
-        }
-        const RoadMapElement *element = &env->road_elements[controlled];
-        int last = element->segment_size - 1;
-        float last_past_line_m = (element->x[last] - frame->mid_x) * frame->along_x
-            + (element->y[last] - frame->mid_y) * frame->along_y;
-        if (last_past_line_m > SIM_RED_LIGHT_APPROACH_END_M) {
-            if (sim_lane_exists(env, controlled, 2) && lanes->movement_count < SIM_RED_LIGHT_LANE_CAPACITY) {
-                lanes->movement[lanes->movement_count++] = controlled;
-            }
-            continue;
-        }
-        if (lanes->approach_count < SIM_RED_LIGHT_LANE_CAPACITY) {
-            lanes->approach[lanes->approach_count++] = controlled;
-        }
-        for (int m = 0; m < element->num_exits; m++) {
-            int exit = element->exit_lanes[m];
-            if (sim_lane_exists(env, exit, 2) && lanes->movement_count < SIM_RED_LIGHT_LANE_CAPACITY) {
-                lanes->movement[lanes->movement_count++] = exit;
-            }
-        }
-    }
 }
 
 static bool sim_lane_listed(const int *lanes, int count, int lane) {
@@ -617,13 +558,83 @@ static bool sim_lane_listed(const int *lanes, int count, int lane) {
     return false;
 }
 
-static bool sim_agent_fits_any(const Drive *env, const Agent *agent, const int *lanes, int count) {
-    for (int k = 0; k < count; k++) {
-        if (sim_agent_fits_lane(env, agent, lanes[k])) {
-            return true;
+/* Appends lane to a list of SIM_RED_LIGHT_LANE_CAPACITY entries unless it is in it; returns the new count. */
+static int sim_lane_add(int *lanes, int count, int lane) {
+    if (count < SIM_RED_LIGHT_LANE_CAPACITY && !sim_lane_listed(lanes, count, lane)) {
+        lanes[count++] = lane;
+    }
+    return count;
+}
+
+/* The agent's distance from a lane's centreline, over the segments whose heading is within max_heading_rad of the
+ * agent's; INFINITY without one. */
+static float sim_lane_distance_m(const Drive *env, const Agent *agent, int lane, float max_heading_rad) {
+    const RoadMapElement *element = &env->road_elements[lane];
+    float best_sq = INFINITY;
+    for (int i = 0; i + 1 < element->segment_size; i++) {
+        float ax = element->x[i], ay = element->y[i];
+        float bx = element->x[i + 1] - ax, by = element->y[i + 1] - ay;
+        float length_sq = bx * bx + by * by;
+        float t = length_sq > 0.0f ? ((agent->sim_x - ax) * bx + (agent->sim_y - ay) * by) / length_sq : 0.0f;
+        t = fminf(fmaxf(t, 0.0f), 1.0f);
+        float dx = agent->sim_x - (ax + t * bx), dy = agent->sim_y - (ay + t * by);
+        float distance_sq = dx * dx + dy * dy;
+        if (distance_sq < best_sq
+            && fabsf(compute_heading_diff(agent->sim_heading, element->headings[i])) <= max_heading_rad) {
+            best_sq = distance_sq;
         }
     }
-    return false;
+    return sqrtf(best_sq);
+}
+
+/* The agent fits a lane: its centre is within SIM_RED_LIGHT_FIT_M of it, heading within SIM_RED_LIGHT_FIT_HEADING_RAD. */
+#define SIM_RED_LIGHT_FIT_M 1.5f
+#define SIM_RED_LIGHT_FIT_HEADING_RAD 0.35f /* 20 degrees */
+static bool sim_agent_fits_lane(const Drive *env, const Agent *agent, int lane) {
+    return sim_lane_distance_m(env, agent, lane, SIM_RED_LIGHT_FIT_HEADING_RAD) <= SIM_RED_LIGHT_FIT_M;
+}
+
+/* How far past a stop line (x, y) lies, along the light's heading, in m; negative before it. */
+static inline float sim_past_line_m(const StopLineFrame *frame, float x, float y) {
+    return (x - frame->mid_x) * frame->along_x + (y - frame->mid_y) * frame->along_y;
+}
+
+static float sim_lane_end_past_line_m(const Drive *env, const StopLineFrame *frame, int lane) {
+    const RoadMapElement *element = &env->road_elements[lane];
+    return sim_past_line_m(frame, element->x[element->segment_size - 1], element->y[element->segment_size - 1]);
+}
+
+/* A light's lanes as the rule reads them (frame: its stop line): approach, its controlled lanes that end at most
+ * SIM_RED_LIGHT_APPROACH_END_M past the line along its heading; movement, its controlled lanes that reach further and
+ * the lanes after its approach lanes. At most SIM_RED_LIGHT_LANE_CAPACITY of each. */
+typedef struct SimRedLightLanes {
+    int approach[SIM_RED_LIGHT_LANE_CAPACITY], movement[SIM_RED_LIGHT_LANE_CAPACITY];
+    int approach_count, movement_count;
+} SimRedLightLanes;
+
+static void sim_red_light_lanes(const Drive *env, const TrafficControlElement *tc, const StopLineFrame *frame,
+                                SimRedLightLanes *lanes) {
+    lanes->approach_count = 0;
+    lanes->movement_count = 0;
+    for (int k = 0; k < tc->num_controlled_lanes; k++) {
+        int controlled = tc->controlled_lanes[k];
+        if (!sim_lane_exists(env, controlled, 1)) {
+            continue;
+        }
+        if (sim_lane_end_past_line_m(env, frame, controlled) > SIM_RED_LIGHT_APPROACH_END_M) {
+            if (sim_lane_exists(env, controlled, 2)) {
+                lanes->movement_count = sim_lane_add(lanes->movement, lanes->movement_count, controlled);
+            }
+            continue;
+        }
+        lanes->approach_count = sim_lane_add(lanes->approach, lanes->approach_count, controlled);
+        const RoadMapElement *element = &env->road_elements[controlled];
+        for (int m = 0; m < element->num_exits; m++) {
+            if (sim_lane_exists(env, element->exit_lanes[m], 2)) {
+                lanes->movement_count = sim_lane_add(lanes->movement, lanes->movement_count, element->exit_lanes[m]);
+            }
+        }
+    }
 }
 
 /* How the agent's lane stands to light tc (the measurement hook sim_test_red_light_relation): one of its movement
@@ -639,148 +650,271 @@ static SimRedLightRelation sim_red_light_relation(const Drive *env, const Agent 
     SimRedLightRelation relation;
     relation.on = sim_lane_listed(lanes.movement, lanes.movement_count, lane);
     relation.approach = sim_lane_listed(lanes.approach, lanes.approach_count, lane);
-    relation.fits = sim_agent_fits_any(env, agent, lanes.movement, lanes.movement_count);
+    relation.fits = false;
+    for (int k = 0; k < lanes.movement_count; k++) {
+        relation.fits |= sim_agent_fits_lane(env, agent, lanes.movement[k]);
+    }
     return relation;
 }
 
-/* The movements an agent at a light's line could take instead of the light's: the other lanes after the lanes that
- * lead into the light's movement lanes (nuPlan's connectors from one approach lane, each with a light of its own or
- * none; on CARLA's maps there are none). At most SIM_RED_LIGHT_LANE_CAPACITY; returns their count. */
-static int sim_red_light_siblings(const Drive *env, const SimRedLightLanes *lanes, int *siblings) {
-    int count = 0;
-    for (int k = 0; k < lanes->movement_count; k++) {
-        const RoadMapElement *movement = &env->road_elements[lanes->movement[k]];
-        for (int e = 0; e < movement->num_entries; e++) {
-            int entry = movement->entry_lanes[e];
-            if (!sim_lane_exists(env, entry, 1)) {
-                continue;
-            }
-            const RoadMapElement *element = &env->road_elements[entry];
-            for (int m = 0; m < element->num_exits; m++) {
-                int exit = element->exit_lanes[m];
-                if (sim_lane_exists(env, exit, 2) && !sim_lane_listed(lanes->movement, lanes->movement_count, exit)
-                    && !sim_lane_listed(siblings, count, exit) && count < SIM_RED_LIGHT_LANE_CAPACITY) {
-                    siblings[count++] = exit;
-                }
+/* Appends to ways the lanes past a light's line that lane leads to, each once, and returns their count: lane itself when
+ * it reaches past the line (as a movement lane does), else the lanes after it, through at most `depth` short lanes in a
+ * row that end around the line (nuPlan's stubs before a junction). A lane that ends farther before the line, along the
+ * light's heading, leads nowhere past it: the oncoming lane, whose end lies behind the agent. */
+#define SIM_RED_LIGHT_STUB_M 10.0f
+static int sim_ways_past_line(const Drive *env, const StopLineFrame *frame, int lane, int depth, int *ways, int count) {
+    if (!sim_lane_exists(env, lane, 1)) {
+        return count;
+    }
+    float end_m = sim_lane_end_past_line_m(env, frame, lane);
+    if (end_m > SIM_RED_LIGHT_APPROACH_END_M) {
+        return sim_lane_exists(env, lane, 2) ? sim_lane_add(ways, count, lane) : count;
+    }
+    if (end_m < -SIM_RED_LIGHT_STUB_M || depth == 0) {
+        return count;
+    }
+    const RoadMapElement *element = &env->road_elements[lane];
+    for (int m = 0; m < element->num_exits; m++) {
+        count = sim_ways_past_line(env, frame, element->exit_lanes[m], depth - 1, ways, count);
+    }
+    return count;
+}
+
+/* The ways on past the line for an agent that was on `lane` there. From a lane that reaches past the line also the other
+ * ways on from the lanes before it: they start together, and the lane association may have named the wrong one. */
+static int sim_ways_on(const Drive *env, const StopLineFrame *frame, int lane, int *ways) {
+    int count = sim_ways_past_line(env, frame, lane, 4, ways, 0);
+    if (count == 1 && ways[0] == lane) {
+        const RoadMapElement *element = &env->road_elements[lane];
+        for (int e = 0; e < element->num_entries; e++) {
+            int entry = element->entry_lanes[e];
+            if (sim_lane_exists(env, entry, 1)
+                && sim_lane_end_past_line_m(env, frame, entry) <= SIM_RED_LIGHT_APPROACH_END_M) {
+                count = sim_ways_past_line(env, frame, entry, 1, ways, count);
             }
         }
     }
     return count;
 }
 
-/* A red traffic light governs lane: lane is one of its movement lanes. */
-static bool sim_lane_has_red_light(Drive *env, int lane) {
+/* The ways on past the row of lines that light tc's belongs to: the movement lanes of every traffic light, whatever it
+ * shows, that heads within 45 degrees of tc and whose line lies within SIM_RED_LIGHT_ROW_M of tc's along that heading
+ * and 30 m beside it. nuPlan's lights without a known state (its stop polygons) control the lanes before the
+ * junction, so they bring in the connectors that have no light of their own. */
+#define SIM_RED_LIGHT_ROW_M 6.0f
+static int sim_row_ways(Drive *env, const TrafficControlElement *tc, const StopLineFrame *frame, int *ways) {
+    int count = 0;
     for (int i = 0; i < env->num_traffic_elements; i++) {
-        TrafficControlElement *tc = &env->traffic_elements[i];
-        StopLineFrame frame;
-        if (tc->type != TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT || !sim_traffic_light_is_red(env, tc)
-            || !compute_stop_line_frame(tc, &frame)) {
+        TrafficControlElement *other = &env->traffic_elements[i];
+        StopLineFrame other_frame;
+        if (other->type != TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT
+            || fabsf(compute_heading_diff(other->heading, tc->heading)) > 0.25f * (float) M_PI
+            || !compute_stop_line_frame(other, &other_frame)
+            || fabsf(sim_past_line_m(frame, other_frame.mid_x, other_frame.mid_y)) > SIM_RED_LIGHT_ROW_M) {
+            continue;
+        }
+        float lateral_m = fabsf((other_frame.mid_x - frame->mid_x) * frame->along_y
+                                - (other_frame.mid_y - frame->mid_y) * frame->along_x);
+        if (lateral_m > frame->half_len + other_frame.half_len + 30.0f) {
             continue;
         }
         SimRedLightLanes lanes;
-        sim_red_light_lanes(env, tc, &frame, &lanes);
-        if (sim_lane_listed(lanes.movement, lanes.movement_count, lane)) {
-            return true;
+        sim_red_light_lanes(env, other, &other_frame, &lanes);
+        for (int k = 0; k < lanes.movement_count; k++) {
+            count = sim_lane_add(ways, count, lanes.movement[k]);
+        }
+    }
+    return count;
+}
+
+/* What the rule holds for an agent during its check: Agent.red_light_lines, red_light_lanes and red_light_passed. */
+typedef struct SimRedLightEntries {
+    short lines[RED_LIGHT_LINE_CAPACITY], lanes[RED_LIGHT_LINE_CAPACITY];
+    unsigned int passed;
+} SimRedLightEntries;
+
+/* The entry that holds light, cleared or not; for light -1 a free one. -1: none. */
+static int sim_red_light_entry(const SimRedLightEntries *entries, int light) {
+    for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+        if (entries->lines[k] == light + 1 || entries->lines[k] == -(light + 1)) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+static inline void sim_clear_red_light(SimRedLightEntries *entries, int k) {
+    entries->lines[k] = (short) abs(entries->lines[k]); /* released once the footprint is off its line */
+    entries->passed &= ~(1u << k);
+}
+
+/* A way is closed: a movement lane of a light whose line the agent passed on red. */
+static bool sim_way_closed(Drive *env, const SimRedLightEntries *entries, int way) {
+    for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+        if ((entries->passed & (1u << k)) == 0) {
+            continue;
+        }
+        TrafficControlElement *tc = &env->traffic_elements[-entries->lines[k] - 1];
+        StopLineFrame frame;
+        SimRedLightLanes lanes;
+        if (compute_stop_line_frame(tc, &frame)) {
+            sim_red_light_lanes(env, tc, &frame, &lanes);
+            if (sim_lane_listed(lanes.movement, lanes.movement_count, way)) {
+                return true;
+            }
         }
     }
     return false;
 }
 
-/* The agent fits a sibling movement (above) that a red light governs (red true) or that none does (red false: a
- * movement on green or yellow, or one without a light). */
-static bool sim_agent_fits_sibling(Drive *env, const Agent *agent, const int *siblings, int count, bool red) {
-    for (int k = 0; k < count; k++) {
-        if (sim_agent_fits_lane(env, agent, siblings[k]) && sim_lane_has_red_light(env, siblings[k]) == red) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Red light `light`, whose line has just come under the footprint of an agent on a lane: 1 it counts, 0 it is not the
- * agent's, -1 the agent's movement decides (the rule's list above). */
-static int sim_red_light_line_verdict(Drive *env, const Agent *agent, int light) {
-    TrafficControlElement *tc = &env->traffic_elements[light];
+/* Step 1: red light tc's line has just come under the agent's footprint. 1 it counts, 0 it is cleared, -1 undecided.
+ * fresh: the first check after a reset. */
+static int sim_red_line_met(Drive *env, const Agent *agent, TrafficControlElement *tc, bool fresh) {
     StopLineFrame frame;
     if (!compute_stop_line_frame(tc, &frame)) {
-        return 1; /* the footprint test needs the frame: not reached */
+        return 0; /* the footprint test needs the frame: not reached */
     }
+    int undecided = sim_past_line_m(&frame, agent->prev_x, agent->prev_y) > 0.0f ? 0 : -1;
+    if (fresh || env->simulation_mode == SIMULATION_MODE_REPLAY) {
+        return undecided;
+    }
+    int lane = agent->current_lane_idx;
     SimRedLightLanes lanes;
     sim_red_light_lanes(env, tc, &frame, &lanes);
-    int lane = agent->current_lane_idx;
-    if (sim_lane_listed(lanes.approach, lanes.approach_count, lane)) {
+    if (lane == -1 || sim_lane_listed(lanes.approach, lanes.approach_count, lane)) {
         return 1;
     }
-    bool into = sim_lane_listed(lanes.movement, lanes.movement_count, lane), elsewhere = false;
-    if (!into && sim_lane_exists(env, lane, 1)) {
-        const RoadMapElement *element = &env->road_elements[lane];
-        for (int m = 0; m < element->num_exits; m++) {
-            int exit = element->exit_lanes[m];
-            if (!sim_lane_exists(env, exit, 2)) {
-                continue;
-            }
-            if (sim_lane_listed(lanes.movement, lanes.movement_count, exit)) {
-                into = true;
-            } else {
-                elsewhere = true;
-            }
+    int ways[SIM_RED_LIGHT_LANE_CAPACITY];
+    int way_count = sim_ways_past_line(env, &frame, lane, 4, ways, 0);
+    for (int k = 0; k < way_count; k++) {
+        if (!sim_lane_listed(lanes.movement, lanes.movement_count, ways[k])) {
+            return undecided;
         }
     }
-    if (!into) {
-        return sim_agent_fits_any(env, agent, lanes.movement, lanes.movement_count) ? -1 : 0;
-    }
-    if (elsewhere) {
-        return -1;
-    }
-    int siblings[SIM_RED_LIGHT_LANE_CAPACITY];
-    int sibling_count = sim_red_light_siblings(env, &lanes, siblings);
-    return sim_agent_fits_sibling(env, agent, siblings, sibling_count, false) ? -1 : 1;
+    return way_count > 0 ? 1 : undecided;
 }
 
-/* The movement of an agent that crossed red light `light`'s line on a lane that did not decide: 1 the light counts,
- * 0 it does not, -1 not known yet (the rule's list above). */
-static int sim_red_light_pending_verdict(Drive *env, const Agent *agent, const SimRedLightFootprint *footprint,
-                                         int light) {
-    TrafficControlElement *tc = &env->traffic_elements[light];
+/* Step 2: traffic light tc is red as the agent's centre passes its line. A recorded light (log replay) goes from green to
+ * red without yellow, shows short reds that are noise, and its times are off by up to a second: the logged drivers pass
+ * the line that long before its red ends. So it has to have been without green for SIM_RED_LIGHT_AFTER_GREEN_S, in place
+ * of the yellow, and to stay red for another SIM_RED_LIGHT_BEFORE_END_S. */
+#define SIM_RED_LIGHT_AFTER_GREEN_S 2.0f
+#define SIM_RED_LIGHT_BEFORE_END_S 1.0f
+static bool sim_red_when_passed(const Drive *env, const TrafficControlElement *tc) {
+    if (!sim_traffic_light_is_red(env, tc)) {
+        return false;
+    }
+    if (env->simulation_mode != SIMULATION_MODE_REPLAY) {
+        return true;
+    }
+    int first = env->timestep - (int) lroundf(SIM_RED_LIGHT_AFTER_GREEN_S / env->dt);
+    int last = env->timestep + (int) lroundf(SIM_RED_LIGHT_BEFORE_END_S / env->dt);
+    for (int t = first > 0 ? first : 0; t <= last && t < tc->state_size; t++) {
+        if (t < env->timestep ? tc->states[t] == TRAFFIC_CONTROL_STATE_GREEN : tc->states[t] != TRAFFIC_CONTROL_STATE_RED) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Step 2, after every undecided light was asked whether the agent's centre passed its line on red: entry k's was passed
+ * in this check. No way on is open any more, so the light counts. */
+static bool sim_no_way_open(Drive *env, const SimRedLightEntries *entries, int k) {
+    TrafficControlElement *tc = &env->traffic_elements[-entries->lines[k] - 1];
+    StopLineFrame frame;
+    if (!compute_stop_line_frame(tc, &frame)) {
+        return false;
+    }
+    int ways[SIM_RED_LIGHT_LANE_CAPACITY];
+    int count = sim_ways_on(env, &frame, entries->lanes[k], ways);
+    if (count == 0) {
+        count = sim_row_ways(env, tc, &frame, ways);
+    }
+    for (int w = 0; w < count; w++) {
+        if (!sim_way_closed(env, entries, ways[w])) {
+            return false;
+        }
+    }
+    return count > 0;
+}
+
+/* The agent's distance from way or the lanes after it up to reach_m further on (at most `depth` in a row: maps split a
+ * lane into short pieces), over the segments within 45 degrees of its heading. */
+static float sim_way_distance_m(const Drive *env, const Agent *agent, int way, float reach_m, int depth) {
+    float distance_m = sim_lane_distance_m(env, agent, way, 0.25f * (float) M_PI);
+    const RoadMapElement *element = &env->road_elements[way];
+    reach_m -= element->length;
+    for (int m = 0; m < element->num_exits && reach_m > 0.0f && depth > 0; m++) {
+        if (sim_lane_exists(env, element->exit_lanes[m], 2)) {
+            distance_m = fminf(distance_m, sim_way_distance_m(env, agent, element->exit_lanes[m], reach_m, depth - 1));
+        }
+    }
+    return distance_m;
+}
+
+/* The agent's centre passes the end of way in this step, along its heading there (the agent's within 60 degrees of it)
+ * and at most RED_LIGHT_LATERAL_EXTENSION_M beside it, as far as a stop line reaches beyond its ends. */
+static bool sim_passes_way_end(const Drive *env, const Agent *agent, int way, float *beside_m) {
+    const RoadMapElement *element = &env->road_elements[way];
+    int last = element->segment_size - 1;
+    float heading = element->headings[last - 1];
+    float along_x = cosf(heading), along_y = sinf(heading);
+    float now_m = (agent->sim_x - element->x[last]) * along_x + (agent->sim_y - element->y[last]) * along_y;
+    float before_m = (agent->prev_x - element->x[last]) * along_x + (agent->prev_y - element->y[last]) * along_y;
+    *beside_m = fabsf((agent->sim_x - element->x[last]) * along_y - (agent->sim_y - element->y[last]) * along_x);
+    return before_m < 0.0f && now_m >= 0.0f && *beside_m <= RED_LIGHT_LATERAL_EXTENSION_M
+        && fabsf(compute_heading_diff(agent->sim_heading, heading)) <= (float) M_PI / 3.0f;
+}
+
+/* Step 3: entry k's line was passed on red while a way on was open. 1 the agent took one of the light's movement lanes,
+ * 0 an open way, or it is far off, -1 not known yet. */
+#define SIM_RED_LIGHT_TAKEN_M 10.0f
+static int sim_red_way_taken(Drive *env, const Agent *agent, const SimRedLightEntries *entries, int k) {
+    TrafficControlElement *tc = &env->traffic_elements[-entries->lines[k] - 1];
     StopLineFrame frame;
     if (!compute_stop_line_frame(tc, &frame)) {
         return 0;
     }
     SimRedLightLanes lanes;
     sim_red_light_lanes(env, tc, &frame, &lanes);
-    int lane = agent->current_lane_idx;
-    float dx = agent->sim_x - frame.mid_x;
-    float dy = agent->sim_y - frame.mid_y;
-    float dz = agent->sim_z - (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
-    if (dx * dx + dy * dy > RED_LIGHT_TRIGGER_DIST_SQ || fabsf(dz) > Z_BUFFER) {
-        return sim_lane_listed(lanes.movement, lanes.movement_count, lane) ? 1 : 0; /* left the light's area undecided */
-    }
-    if (dx * frame.along_x + dy * frame.along_y <= 0.0f) {
-        return sim_footprint_on_line(footprint, tc) ? -1 : 0; /* at the line still, or backed off it */
-    }
-    if (lane == -1) {
-        return 1; /* past a red line it crossed, off the lanes */
-    }
-    /* the light's movement, or another red light's from the same lanes, against one that is not red or has no light */
-    int siblings[SIM_RED_LIGHT_LANE_CAPACITY];
-    int sibling_count = sim_red_light_siblings(env, &lanes, siblings);
-    bool on_red = sim_agent_fits_any(env, agent, lanes.movement, lanes.movement_count)
-        || sim_agent_fits_sibling(env, agent, siblings, sibling_count, true);
-    bool on_other = sim_agent_fits_sibling(env, agent, siblings, sibling_count, false);
-    if (on_red != on_other) {
-        return on_red ? 1 : 0;
-    }
-    return -1; /* both (the movements overlap right past the line) or neither yet */
-}
-
-/* The entry of Agent.red_light_lines that holds light, judged or undecided; for light -1 a free one. -1: none. */
-static int sim_red_light_entry(const short *lines, int light) {
-    for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
-        if (lines[k] == light + 1 || lines[k] == -(light + 1)) {
-            return k;
+    bool well_past = sim_past_line_m(&frame, agent->sim_x, agent->sim_y) >= SIM_RED_LIGHT_TAKEN_M;
+    bool at_end = false;
+    float red_m = INFINITY, longest_m = 0.0f;
+    for (int m = 0; m < lanes.movement_count; m++) {
+        int way = lanes.movement[m];
+        const RoadMapElement *element = &env->road_elements[way];
+        float beside_m;
+        longest_m = fmaxf(longest_m, element->length);
+        if (sim_passes_way_end(env, agent, way, &beside_m)) {
+            at_end = true;
+            red_m = fminf(red_m, beside_m);
+        } else if (well_past
+                   && (agent->current_lane_idx == way
+                       || sim_lane_listed(element->exit_lanes, element->num_exits, agent->current_lane_idx))) {
+            red_m = fminf(red_m, sim_way_distance_m(env, agent, way, element->length + 1.0f, 1));
         }
     }
-    return -1;
+    float far_m = longest_m + 30.0f;
+    if (at_end || red_m <= 1.75f) { /* half a lane's width */
+        int ways[SIM_RED_LIGHT_LANE_CAPACITY];
+        float open_m = INFINITY;
+        for (int from = 0; from < 2; from++) {
+            int count = from == 0 ? sim_ways_on(env, &frame, entries->lanes[k], ways) : sim_row_ways(env, tc, &frame, ways);
+            for (int w = 0; w < count; w++) {
+                if (!sim_way_closed(env, entries, ways[w])) {
+                    open_m = fminf(open_m, sim_way_distance_m(env, agent, ways[w], far_m, 8));
+                }
+            }
+        }
+        if (open_m > red_m + (at_end ? 0.5f : 2.0f)) {
+            return 1;
+        }
+        if (at_end) {
+            return 0;
+        }
+    }
+    float dx = agent->sim_x - frame.mid_x, dy = agent->sim_y - frame.mid_y;
+    return dx * dx + dy * dy > far_m * far_m ? 0 : -1;
 }
 
 static bool check_red_light_by_lane(Drive *env, int agent_idx) {
@@ -791,71 +925,111 @@ static bool check_red_light_by_lane(Drive *env, int agent_idx) {
         return false;
     }
     SimRedLightFootprint footprint = sim_red_light_footprint(env, agent);
+    /* A footprint can jump over a line in a step of 0.3 s, a car's of 5.2 m from 78 km/h on, the shortest agents' from 25;
+     * the reference misses those. So it reaches back to where the last one ended, as far ahead of the agent's centre as
+     * this one does. */
+    float moved_m = compute_euclidean_distance(agent->sim_x, agent->sim_y, agent->prev_x, agent->prev_y);
+    float front_m = compute_euclidean_distance(footprint.front_x, footprint.front_y, agent->sim_x, agent->sim_y);
+    float rear_m = compute_euclidean_distance(footprint.rear_x, footprint.rear_y, agent->sim_x, agent->sim_y);
+    if (moved_m > front_m + rear_m) {
+        footprint.rear_x = agent->sim_x - (moved_m - front_m) * agent->cos_heading;
+        footprint.rear_y = agent->sim_y - (moved_m - front_m) * agent->sin_heading;
+    }
     if (latched >= 0 && sim_footprint_on_line(&footprint, &env->traffic_elements[latched])) {
         return false; /* the light that counted: one violation per stay on its line, as in the reference */
     }
+    int position = 0;
+    int light = lists != NULL ? sim_next_red_line(env, agent, &footprint, lists, &position)
+                              : sim_next_red_line_unlisted(env, agent, &footprint, &position);
     bool holds_lines = latched == SIM_RED_LIGHT_LATCH_LINES;
-    /* nothing is judged at the first check after a reset, nor as the footprint leaves the line of a light that counted
-     * (the reference: an overlapping red line takes over the latch without a second violation) */
-    bool judges = latched == -1 || holds_lines;
-    short lines[RED_LIGHT_LINE_CAPACITY] = {0};
-    if (holds_lines) {
-        memcpy(lines, agent->red_light_lines, sizeof lines);
-        for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
-            if (lines[k] >= 0) {
-                continue;
-            }
-            int light = -lines[k] - 1;
-            int verdict = sim_red_light_pending_verdict(env, agent, &footprint, light);
-            if (verdict > 0) {
-                agent->red_light_latched_idx = light;
-                return true;
-            }
-            if (verdict == 0) {
-                lines[k] = (short) (light + 1);
-            }
-        }
-    }
-    /* every red line under the footprint: one the agent does not hold yet has just come under it */
-    unsigned int under = 0; /* bit k: the line of entry k */
-    for (int position = 0;;) {
-        int light = lists != NULL ? sim_next_red_line(env, agent, &footprint, lists, &position)
-                                  : sim_next_red_line_unlisted(env, agent, &footprint, &position);
-        if (light == -1) {
-            break;
-        }
-        int entry = sim_red_light_entry(lines, light);
-        if (entry == -1) {
-            int verdict = 0;
-            if (judges) {
-                /* off the lanes: the reference's verdict */
-                verdict = agent->current_lane_idx == -1 ? 1 : sim_red_light_line_verdict(env, agent, light);
-            }
-            if (verdict > 0) {
-                agent->red_light_latched_idx = light;
-                return true;
-            }
-            entry = light < INT16_MAX ? sim_red_light_entry(lines, -1) : -1;
-            if (entry == -1) {
-                continue; /* no room for it: judged again at the next step */
-            }
-            lines[entry] = (short) (verdict < 0 ? -(light + 1) : light + 1);
-        }
-        under |= 1u << entry;
-    }
-    if (!holds_lines && under == 0) {
+    if (light == -1 && !holds_lines) {
         agent->red_light_latched_idx = -1;
         return false;
     }
+    SimRedLightEntries entries;
+    memset(&entries, 0, sizeof entries);
+    if (holds_lines) {
+        memcpy(entries.lines, agent->red_light_lines, sizeof entries.lines);
+        memcpy(entries.lanes, agent->red_light_lanes, sizeof entries.lanes);
+        entries.passed = agent->red_light_passed;
+    }
+    /* 1. every red line under the footprint: one without an entry has just come under it. As the footprint leaves the
+     * line of a light that counted, the others are cleared (the reference: an overlapping red line takes over the latch
+     * without a second violation). */
+    unsigned int under = 0; /* bit k: the line of entry k */
+    while (light != -1) {
+        int k = sim_red_light_entry(&entries, light);
+        if (k == -1) {
+            int verdict = latched >= 0 ? 0
+                                       : sim_red_line_met(env, agent, &env->traffic_elements[light],
+                                                          latched == SIM_RED_LIGHT_LATCH_FRESH);
+            if (verdict > 0) {
+                agent->red_light_latched_idx = light;
+                return true;
+            }
+            k = light < INT16_MAX ? sim_red_light_entry(&entries, -1) : -1;
+            if (k != -1) { /* else no room for it: asked again at the next step */
+                entries.lines[k] = (short) (verdict < 0 ? -(light + 1) : light + 1);
+                entries.lanes[k] = (short) (agent->current_lane_idx <= INT16_MAX ? agent->current_lane_idx : -1);
+                entries.passed &= ~(1u << k);
+            }
+        }
+        if (k != -1) {
+            under |= 1u << k;
+        }
+        light = lists != NULL ? sim_next_red_line(env, agent, &footprint, lists, &position)
+                              : sim_next_red_line_unlisted(env, agent, &footprint, &position);
+    }
+    /* 2. the undecided lights whose lines the agent's centre passes, or backs away from */
+    unsigned int just_passed = 0;
+    for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+        if (entries.lines[k] >= 0) {
+            continue;
+        }
+        TrafficControlElement *tc = &env->traffic_elements[-entries.lines[k] - 1];
+        StopLineFrame frame;
+        bool past = compute_stop_line_frame(tc, &frame) && sim_past_line_m(&frame, agent->sim_x, agent->sim_y) > 0.0f;
+        if (!past) {
+            entries.passed &= ~(1u << k);
+            if (!sim_footprint_on_line(&footprint, tc)) {
+                sim_clear_red_light(&entries, k);
+            }
+        } else if ((entries.passed & (1u << k)) == 0) {
+            if (sim_red_when_passed(env, tc)) {
+                entries.passed |= 1u << k;
+                just_passed |= 1u << k;
+            } else {
+                sim_clear_red_light(&entries, k);
+            }
+        }
+    }
+    /* 3. where the agent drives on */
+    for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
+        if ((entries.passed & (1u << k)) == 0) {
+            continue;
+        }
+        int verdict = (just_passed & (1u << k)) != 0 && sim_no_way_open(env, &entries, k)
+                          ? 1
+                          : sim_red_way_taken(env, agent, &entries, k);
+        if (verdict > 0) {
+            agent->red_light_latched_idx = -entries.lines[k] - 1;
+            return true;
+        }
+        if (verdict == 0) {
+            sim_clear_red_light(&entries, k);
+        }
+    }
     bool holds = false;
     for (int k = 0; k < RED_LIGHT_LINE_CAPACITY; k++) {
-        if (lines[k] > 0 && (under & (1u << k)) == 0) {
-            lines[k] = 0; /* judged, and the footprint is off its line */
+        if (entries.lines[k] > 0 && (under & (1u << k)) == 0) {
+            entries.lines[k] = 0; /* cleared, and the footprint is off its line */
         }
-        holds |= lines[k] != 0;
+        holds |= entries.lines[k] != 0;
     }
     if (holds) {
-        memcpy(agent->red_light_lines, lines, sizeof lines);
+        memcpy(agent->red_light_lines, entries.lines, sizeof entries.lines);
+        memcpy(agent->red_light_lanes, entries.lanes, sizeof entries.lanes);
+        agent->red_light_passed = entries.passed;
     }
     agent->red_light_latched_idx = holds ? SIM_RED_LIGHT_LATCH_LINES : -1;
     return false;
@@ -1632,13 +1806,13 @@ static void find_lane_and_offroad(
         lane_heading_out);
 }
 
-/* ---- generate_new_goals_from_route ------------------------------------------------------------------------------ */
+/* ---- The goal at a route's end: generate_new_goals_from_route and compute_rewards -------------------------------- */
 
-/* The agent has just reached the goal at its route's end. c_step regenerates an agent's goals only after it has reached
- * the last one, with that step's REACHED_GOAL_IDX set; a reset clears the agent's metrics before it makes the first
- * goals. In replay mode the goals of a route that has no room for all of them end with the route's end itself, the
- * last vertex of its last lane (the reference's generate_new_goals_from_route); a goal that the walk along the route
- * placed there is the same point. */
+/* The agent has just reached the goal at its route's end: asked between a step's compute_metrics, which sets
+ * REACHED_GOAL_IDX, and the regeneration of the goals, which c_step makes only after the last one; a reset clears the
+ * agent's metrics before it makes the first goals. In replay mode the goals of a route that has no room for all of them
+ * end with the route's end itself, the last vertex of its last lane (the reference's generate_new_goals_from_route); a
+ * goal that the walk along the route placed there is the same point. */
 static bool sim_reached_route_end_goal(const Drive *env, const Agent *agent) {
     if (agent->metrics_array[REACHED_GOAL_IDX] == 0.0f || agent->goal_count < 1
         || agent->current_goal_idx != agent->goal_count || agent->route == NULL || agent->route_length < 1) {
@@ -1653,21 +1827,62 @@ static bool sim_reached_route_end_goal(const Drive *env, const Agent *agent) {
         && agent->list_goal_y[goal_idx] == last_lane->y[last_vertex_idx];
 }
 
-/* The reference's, and with retire_at_route_end (tape environments, sim/replay_tape.h; not in the reference) the end
- * of the ego's episode once it has reached the goal at its route's end: false makes c_step remove it with mask 0 and
- * a terminal, as the reference removes an ego at the route's end. The reference removes it only once less than
- * goal_radius of the route is left and else gives it the same goal again, which a goal radius drawn above goal_radius
- * (reward_randomization: 2 to 12 m) lets it reach again at every step, each time with reward_goal. The flag is the
- * sub-environment's whichever functions run, so it is read from the thread's context itself. */
+/* The reference's at a reset, and in a step the reference's with two options of the tape environments
+ * (sim/replay_tape.h; not in the reference). The reference removes an ego that has reached its last goal (false: c_step
+ * gives it mask 0 and a terminal) only once less than goal_radius of its route is left, and else gives it the goal at
+ * the route's end again, which a goal radius drawn above goal_radius (reward_randomization: 2 to 12 m) lets it reach
+ * again at every step, each time with reward_goal.
+ *   retire_at_route_end: reaching the goal at the route's end removes the ego.
+ *   truncate_at_route_end: no ego is removed. Reaching that goal has ended the episode already (compute_rewards below).
+ *     What is left is the last goal of a full set that lies within goal_radius of the route's end: the ego gets the
+ *     route's end as its next goal (no remaining length is below a negative radius), usually to reach it in the next
+ *     step.
+ * The options are the sub-environment's whichever functions run, so they are read from the thread's context itself. */
 static bool generate_new_goals_from_route(Drive *env, Agent *agent) {
-    const SimFastEnv *context = t_sim_fast_env;
-    if (context != NULL && context->env == env && context->retire_at_route_end
-        && sim_reached_route_end_goal(env, agent)) {
+    SimFastEnv *context = t_sim_fast_env;
+    if (context == NULL || context->env != env || agent->metrics_array[REACHED_GOAL_IDX] == 0.0f) {
+        return generate_new_goals_from_route_reference(env, agent);
+    }
+    bool placed;
+    if (context->truncate_at_route_end) {
+        const float goal_radius = env->goal_radius;
+        env->goal_radius = -1.0f;
+        placed = generate_new_goals_from_route_reference(env, agent);
+        env->goal_radius = goal_radius;
+    } else if (context->retire_at_route_end && sim_reached_route_end_goal(env, agent)) {
         invalidate_agent(agent);
         agent->removed = 1;
-        return false;
+        placed = false;
+    } else {
+        placed = generate_new_goals_from_route_reference(env, agent);
     }
-    return generate_new_goals_from_route_reference(env, agent);
+    if (!placed) {
+        context->route_end = 1;
+    }
+    return placed;
+}
+
+/* The reference's, and with truncate_at_route_end (tape environments; not in the reference) the end of the episode at
+ * the step in which the ego reaches the goal at its route's end, through the time limit, which c_step compares after its
+ * metrics loop: a truncation, so the critic's value of the last observation stands for what would follow. c_step calls
+ * this right after compute_metrics, whose last statement is the goal check. The goal is taken back first: the last
+ * observation still shows it, and the step has no reward_goal for it. The value of that observation holds the goal's
+ * reward and the goals after it, as the critic knows them from every other last goal. Paying the goal as well would
+ * count it twice, and with the observation before it nearly the same, the value would grow by a goal at every update.
+ * Without this option the ego's episode ends there with a terminal, reward_goal and nothing after it; policies trained
+ * so avoid that goal and wait for the log's end, which pays the critic's value (README.md section 12, "The ego that
+ * avoids its last goal"). An infraction in the same step comes first: compute_metrics returns before the goal check. */
+static void compute_rewards(Drive *env, int i) {
+    SimFastEnv *context = t_sim_fast_env;
+    if (context != NULL && context->truncate_at_route_end && context->env == env) {
+        Agent *agent = &env->agents[env->active_agent_indices[i]];
+        if (sim_reached_route_end_goal(env, agent)) {
+            restore_goal_reached_at_reset(agent, &env->logs[i]);
+            env->episode_end_timestep = env->timestep;
+            context->route_end = 1;
+        }
+    }
+    compute_rewards_reference(env, i);
 }
 
 /* ---- c_step ----------------------------------------------------------------------------------------------------- */

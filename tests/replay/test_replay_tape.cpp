@@ -23,6 +23,10 @@
 //     at fault for counts, and the option changes nothing else;
 //   - retire_at_route_end: the goal at the route's end, which the reference gives again at every step to an ego that
 //     stays inside its radius, ends the ego's episode, and the option changes nothing else;
+//   - truncate_at_route_end: reaching that goal ends the episode as its time limit does, with the goal still in the
+//     last observation and without its reward, and the option changes nothing else;
+//   - valid_starts_only: a reset draws again while the ego's logged start is off the road, next to a road edge or ends
+//     the episode, and the option changes nothing else;
 //   - ego_follows_log (measurements of a store): the ego replays its log, which is the reference's replay with
 //     sdc_controller replay;
 //   - the draw of scenarios (dataset weights, the seed decides everything) and what is refused;
@@ -1331,6 +1335,185 @@ TEST_CASE(retire_at_route_end_ends_the_episode_at_the_route_s_end_and_changes_no
     check_retire_at_route_end_against_the_reference(1);
 }
 
+// truncate_at_route_end against the reference, on the scenarios and drives of the test above: every episode is the
+// reference's up to the step in which the ego reaches the goal at its route's end. That step is the episode's last: a
+// truncation and no terminal, the reference's reward without the goal's, and the row the reference shows after it has
+// given its ego the same goal again. retire_at_route_end, on as in a training, says nothing beside it. In the three
+// forms of the step: lean, the replayed agents copied, the reference's functions.
+enum class StepForm { lean, placed, reference_functions };
+
+void check_truncate_at_route_end_against_the_reference(StepForm form) {
+    const Mixed &mixed = shared().mixed;
+    SimEnvConfig config = training_config(1);
+    config.stagger_first_episode = false;
+    config.pose_noise_xy_m = 0.0;  // the standing ego stays exactly 5 m from its goal
+    config.pose_noise_yaw_deg = 0.0;
+    // the reference's new goals cost draws before its row is written: without them the road rows are the tape's
+    config.obs_dropout_lane = config.obs_dropout_boundary = 0.0;
+    SimTapeOptions truncate{};
+    truncate.truncate_at_route_end = 1;
+    truncate.retire_at_route_end = 1;
+    truncate.place_all_partners = form == StepForm::placed;
+    TapeWorker tape(config, {9}, &truncate);
+    sim_vec_env_use_reference_observations(tape.vec, form == StepForm::reference_functions ? 1 : 0);
+    Mismatches mismatches;
+    std::mt19937 stream(31);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    constexpr int kStandingEpisodes = 12;
+    int truncated = 0, same_goal_again = 0, standing_truncated = 0, standing_kept = 0;
+    uint64_t standing_seed = 0;
+    for (int scenario = 0; scenario < mixed.scenario_count; ++scenario) {
+        const bool standing = scenario == mixed.stands_before_route_end;
+        for (int repeat = 0; repeat < (standing ? kStandingEpisodes : 4); ++repeat) {
+            const bool random = !standing && repeat > 0;
+            const uint64_t seed = 400 + 13 * static_cast<uint64_t>(scenario) + static_cast<uint64_t>(repeat);
+            tape.force(0, scenario, seed);
+            sim_vec_env_reset_one(tape.vec, 0);
+            Comparison comparison;
+            begin_comparison(comparison, tape, 0, config, false, mismatches);
+            const uint64_t ends_before = tape.stats().route_ends;
+            while (!comparison.ended) {
+                Mismatches step;
+                step.silent = true;
+                advance(comparison, tape, random ? uniform(stream) : 0.0f, random ? uniform(stream) : 0.0f, step);
+                if (tape.stats().route_ends == ends_before) {
+                    for (const std::string &what : step.kept) mismatches.add(what);
+                    continue;
+                }
+                ++truncated;
+                CHECK_EQ(tape.stats().route_ends, ends_before + 1);
+                CHECK(comparison.ended);
+                CHECK_EQ(comparison.terminal, 0);
+                CHECK_EQ(comparison.truncation, 1);
+                CHECK_EQ(tape.buffers.masks[0], 0);
+                CHECK_NEAR(static_cast<double>(comparison.buffers->rewards[0] - comparison.reward), config.reward_goal,
+                           1e-5);
+                SimTestAgentGoals goals{}, reference_goals{};
+                sim_test_agent_goals(tape.vec, 0, 0, &goals);
+                CHECK_EQ(goals.current_goal_idx, goals.goal_count - 1);
+                if (standing) {
+                    ++standing_truncated;
+                    standing_seed = seed;
+                    CHECK_EQ(comparison.steps, 1);
+                }
+                // the reference removes its ego with less than goal_radius of the route left, and makes no new goals at
+                // the time limit
+                if (comparison.parked() || comparison.buffers->truncations[0] != 0) continue;
+                ++same_goal_again;
+                sim_test_agent_goals(comparison.reference, 0, 0, &reference_goals);
+                const int slot = goals.current_goal_idx, reference_slot = reference_goals.current_goal_idx;
+                CHECK_EQ(goals.x[slot], reference_goals.x[reference_slot]);
+                CHECK_EQ(goals.y[slot], reference_goals.y[reference_slot]);
+                CHECK(same_bytes(comparison.buffers->observations.data(), tape.buffers.observations.data(),
+                                 static_cast<size_t>(tape.buffers.row_floats) * sizeof(float)));
+                CHECK_EQ(comparison.buffers->terminals[0], 0);
+                CHECK_EQ(comparison.buffers->masks[0], 1);
+            }
+            standing_kept += standing && tape.stats().route_ends == ends_before;
+        }
+    }
+    CHECK_EQ(mismatches.count, 0);
+    // both came up: radii that reach the standing ego's goal and radii that do not
+    CHECK(standing_truncated > 0);
+    CHECK(standing_kept > 0);
+    CHECK_EQ(standing_truncated + standing_kept, kStandingEpisodes);
+    CHECK(same_goal_again >= standing_truncated);
+
+    // the episode's log has no goal, and the step after it begins another episode
+    tape.force(0, mixed.stands_before_route_end, standing_seed);
+    sim_vec_env_reset_one(tape.vec, 0);
+    tape.buffers.actions[0] = tape.buffers.actions[1] = 0.0f;
+    sim_vec_env_step_one(tape.vec, 0);
+    CHECK_EQ(tape.buffers.truncations[0], 1);
+    SimEpisodeLog log{};
+    REQUIRE(sim_vec_env_episode_logs(tape.vec, &log, 1) == 1);
+    CHECK_EQ(log.values.values[log_key("num_goals_reached")], 0.0f);
+    CHECK_EQ(log.values.values[log_key("reward_components/goal")], 0.0f);
+    CHECK_EQ(log.values.values[log_key("episode_length")], 1.0f);
+    const uint64_t episodes = tape.stats().episodes;
+    sim_vec_env_step_one(tape.vec, 0);
+    CHECK_EQ(tape.stats().episodes, episodes + 1);
+    CHECK_EQ(tape.episode(0).timestep, 0);
+    test::note(std::format("{}: {} episodes ended by the option at the route's end, {} of them the standing ego's",
+                           form == StepForm::lean     ? "lean"
+                           : form == StepForm::placed ? "replayed agents placed"
+                                                      : "the reference's functions",
+                           truncated, standing_truncated));
+}
+
+TEST_CASE(truncate_at_route_end_ends_the_episode_as_its_time_limit_does_and_changes_nothing_else) {
+    check_truncate_at_route_end_against_the_reference(StepForm::lean);
+    check_truncate_at_route_end_against_the_reference(StepForm::placed);
+    check_truncate_at_route_end_against_the_reference(StepForm::reference_functions);
+}
+
+// What else removes an ego at its route's end. The logged ego, which the worker's replays, drives at 2.9 m/s to three
+// goals 19 m apart, the third 5 cm before its route's end at x = 195, and reaches it at step 64 with 1.4 m of the route
+// left: less than goal_radius (2 m), where the reference removes it, a terminal. With truncate_at_route_end it is paid
+// like any goal, the route's end is the next one, and step 65 reaches that and ends the episode. Twice in a row: the
+// option leaves the environment as it was. And an ego that has no route left at its reset is removed there with the
+// option too (valid_starts_only draws again for it).
+TEST_CASE(truncate_at_route_end_removes_no_ego_in_a_step_and_leaves_a_reset_alone) {
+    ScenarioBin drives = replay_test::stands_before_route_end_scenario(0.0f);  // the light is green
+    spc::BinAgent &ego = drives.agents[0];
+    for (size_t frame = 0; frame < ego.x.size(); ++frame) {
+        ego.x[frame] = 137.95f + 0.29f * static_cast<float>(frame);
+        ego.vx[frame] = 2.9f;
+    }
+    const std::vector<Item> items = {
+        Item{subsampled(drives), 0, "ends"},
+        Item{subsampled(replay_test::stands_before_route_end_scenario(1.0f)), 0, "ends"}};
+    const Packed packed
+        = replay_test::pack("route_ends", {spc::replay_map_only(replay_test::small_scenario())}, {"small_ends.bin"}, items);
+    const Store store(packed.store_path);
+    SimEnvConfig config = tape_config(1);
+    config.min_goal_spacing = config.max_goal_spacing = 19.0;
+    const SimEnvConfig on_demand = lists_on_demand(config);
+    char error[SIM_ERROR_CAPACITY] = {};
+    Source source;
+    source.store = store.handle;
+    source.maps = sim_tape_maps_load(&on_demand, store.handle, (packed.directory + "/maps").c_str(), error, sizeof error);
+    if (source.maps == nullptr) test::note(error);
+    REQUIRE(source.maps != nullptr);
+    const float half_goal = 0.5f * static_cast<float>(config.reward_goal);
+    for (const int truncate : {0, 1}) {
+        SimTapeOptions options{};
+        options.ego_follows_log = 1;
+        options.truncate_at_route_end = truncate;
+        TapeWorker tape(config, {3}, &options, &source);
+        for (uint64_t episode = 1; episode <= 2; ++episode) {
+            tape.force(0, 0, 10 + episode);
+            sim_vec_env_reset_one(tape.vec, 0);
+            int steps = 0;
+            std::vector<int> goal_steps;
+            do {
+                sim_vec_env_step_one(tape.vec, 0);
+                ++steps;
+                if (tape.buffers.rewards[0] > half_goal) goal_steps.push_back(steps);
+            } while (tape.buffers.terminals[0] == 0 && tape.buffers.truncations[0] == 0);
+            CHECK(goal_steps == (std::vector<int>{20, 42, 64}));
+            CHECK_EQ(steps, truncate != 0 ? 65 : 64);
+            CHECK_EQ(tape.buffers.terminals[0], truncate != 0 ? 0 : 1);
+            CHECK_EQ(tape.buffers.truncations[0], truncate != 0 ? 1 : 0);
+            CHECK_EQ(tape.buffers.masks[0], 0);
+            CHECK_EQ(tape.stats().route_ends, episode);
+            if (truncate != 0) {
+                SimTestAgentGoals goals{};
+                sim_test_agent_goals(tape.vec, 0, 0, &goals);
+                CHECK_EQ(goals.goal_count, 3);
+                CHECK_EQ(goals.current_goal_idx, 2);
+                CHECK_EQ(goals.x[2], 195.0f);
+            }
+        }
+        tape.force(0, 1, 21);
+        sim_vec_env_reset_one(tape.vec, 0);
+        CHECK_EQ(tape.buffers.masks[0], 0);
+        CHECK_EQ(state_of(tape.vec, 0, 0).x, replay_test::kInvalidPosition);
+        CHECK_EQ(tape.stats().route_ends, 2u);
+    }
+    if (sim_tape_maps_release(source.maps, error, sizeof error) != 0) test::note(error);
+}
+
 // ego_follows_log (measurements of a store): the ego replays its log and is scored as the policy's ego is, which is
 // the reference's replay with sdc_controller replay, bit for bit; the actions are not read (random ones are given).
 // Every scenario, with the training defaults: after every step the ego is where its log has it. The logged ego of the
@@ -1453,6 +1636,126 @@ TEST_CASE(scenarios_are_drawn_by_dataset_weight_and_by_the_seed) {
     const double first_only[3] = {1.0, 0.0, 0.0};
     weighted.dataset_weights = first_only;
     CHECK_EQ(shares(sequence(&weighted, {41, 42}, false))[0], 1.0);
+}
+
+// valid_starts_only on a store of starts on one map, whose road edges lie at y = -4 and y = 4 (the ego is 2 m wide, and
+// spawn_agent's test makes its box 10 % larger: 10 cm on either side). Without the option every start is played, and
+// three of them are dead: their first row has mask 0 and their first step is their last. With it a reset draws until
+// the start is valid: the episodes are those without the option, in their order, less the ones that start badly. A
+// scenario that is named is played as it is, with the option too.
+TEST_CASE(valid_starts_only_draws_again_until_the_ego_starts_on_the_road_and_alive) {
+    const auto off_the_lane = [](float clearance_m) {
+        ScenarioBin scenario = replay_test::small_scenario();
+        spc::BinAgent &ego = scenario.agents[0];
+        std::fill(ego.y.begin(), ego.y.end(), 4.0f - 0.5f * ego.width[0] - clearance_m);
+        return scenario;
+    };
+    struct Start {
+        const char *what;
+        ScenarioBin scenario;
+        bool alive, valid;
+    };
+    const std::vector<Start> starts = {
+        {"on its lane", replay_test::small_scenario(), true, true},
+        {"15 cm from the road's edge", off_the_lane(0.15f), true, true},
+        {"5 cm from the road's edge", off_the_lane(0.05f), true, false},
+        {"5 cm over the road's edge", off_the_lane(-0.05f), false, false},
+        {"1 m before its route's end", replay_test::stands_before_route_end_scenario(1.0f), false, false},
+        {"inside another agent", rear_end_at_reset_scenario(), false, false},
+    };
+    std::vector<Item> items;
+    for (const Start &start : starts) items.push_back(Item{subsampled(start.scenario), 0, "starts"});
+    const Packed packed
+        = replay_test::pack("starts", {spc::replay_map_only(replay_test::small_scenario())}, {"small_starts.bin"}, items);
+    const Store store(packed.store_path);
+    SimEnvConfig config = training_config(1);
+    const SimEnvConfig on_demand = lists_on_demand(config);
+    char error[SIM_ERROR_CAPACITY] = {};
+    Source source;
+    source.store = store.handle;
+    source.maps = sim_tape_maps_load(&on_demand, store.handle, (packed.directory + "/maps").c_str(), error, sizeof error);
+    if (source.maps == nullptr) test::note(error);
+    REQUIRE(source.maps != nullptr);
+    SimTapeOptions valid_only{};
+    valid_only.valid_starts_only = 1;
+    using Draw = std::pair<int, uint64_t>;
+    const auto draws_of = [&](TapeWorker &tape, int count) {
+        std::vector<Draw> draws;
+        for (int draw = 0; draw < count; ++draw) {
+            sim_vec_env_reset_one(tape.vec, 0);
+            const SimTapeEpisode episode = tape.episode(0);
+            draws.emplace_back(episode.scenario, episode.seed);
+            CHECK_EQ(tape.buffers.masks[0] != 0, starts[static_cast<size_t>(episode.scenario)].alive);
+        }
+        return draws;
+    };
+    {
+        // a named scenario: played as it is
+        TapeWorker plain(config, {1}, nullptr, &source), option(config, {1}, &valid_only, &source);
+        for (size_t start = 0; start < starts.size(); ++start) {
+            for (TapeWorker *tape : {&plain, &option}) {
+                tape->force(0, static_cast<int>(start), 900 + start);
+                sim_vec_env_reset_one(tape->vec, 0);
+                CHECK_EQ(tape->episode(0).scenario, static_cast<int>(start));
+                if ((tape->buffers.masks[0] != 0) != starts[start].alive) test::note(starts[start].what);
+                CHECK_EQ(tape->buffers.masks[0] != 0, starts[start].alive);
+                sim_vec_env_step_one(tape->vec, 0);
+                if (!starts[start].alive) CHECK_EQ(tape->buffers.truncations[0], 1);
+            }
+        }
+        CHECK_EQ(option.stats().rejected_starts, 0u);
+        CHECK_EQ(option.stats().episodes, starts.size());
+    }
+    for (const int at_fault_only : {0, 1}) {
+        // drawn ones: the plain worker's, less those that start badly. With at_fault_collisions_only the overlap at the
+        // reset is excused, so that start has mask 1; its episode still ends with its first step.
+        SimTapeOptions plain_options{}, options = valid_only;
+        plain_options.at_fault_collisions_only = options.at_fault_collisions_only = at_fault_only;
+        TapeWorker plain(config, {77}, &plain_options, &source), option(config, {77}, &options, &source);
+        std::vector<Draw> every, expected, drawn;
+        for (int draw = 0; draw < 900; ++draw) {
+            sim_vec_env_reset_one(plain.vec, 0);
+            every.emplace_back(plain.episode(0).scenario, plain.episode(0).seed);
+        }
+        std::set<int> scenarios;
+        size_t rejected = 0;
+        for (const Draw &draw : every) {
+            scenarios.insert(draw.first);
+            if (starts[static_cast<size_t>(draw.first)].valid && expected.size() < 200u) expected.push_back(draw);
+            if (!starts[static_cast<size_t>(draw.first)].valid && expected.size() < 200u) ++rejected;
+        }
+        CHECK_EQ(scenarios.size(), starts.size());
+        REQUIRE(expected.size() == 200u);
+        drawn = draws_of(option, 200);
+        CHECK(drawn == expected);
+        CHECK_EQ(option.stats().episodes, 200u);
+        CHECK_EQ(option.stats().rejected_starts, rejected);
+        CHECK_EQ(option.stats().blameless_collisions, 0u);
+        CHECK_EQ(plain.stats().episodes, every.size());
+        CHECK_EQ(plain.stats().rejected_starts, 0u);
+        CHECK_EQ(plain.stats().blameless_collisions > 0u, at_fault_only != 0);
+    }
+    {
+        // the first episode of a sub-environment is the staggered one whatever was drawn before it: a new worker whose
+        // first scenario is the named one gives the same row and the same end
+        config = training_config(1);
+        int after_a_rejection = 0, ends_early = 0;
+        for (uint64_t seed = 1; seed <= 24; ++seed) {
+            TapeWorker option(config, {seed}, &valid_only, &source), named(config, {seed}, nullptr, &source);
+            sim_vec_env_reset_one(option.vec, 0);
+            const SimTapeEpisode episode = option.episode(0);
+            named.force(0, episode.scenario, episode.seed);
+            sim_vec_env_reset_one(named.vec, 0);
+            CHECK_EQ(named.episode(0).episode_end_timestep, episode.episode_end_timestep);
+            CHECK(same_bytes(named.buffers.observations.data(), option.buffers.observations.data(),
+                             named.buffers.observations.size() * sizeof(float)));
+            after_a_rejection += option.stats().rejected_starts > 0u;
+            ends_early += option.stats().rejected_starts > 0u && episode.episode_end_timestep < kEpisodeSteps;
+        }
+        CHECK(after_a_rejection > 8);
+        CHECK(ends_early > 8);
+    }
+    CHECK_EQ(sim_tape_maps_release(source.maps, error, sizeof error), 0);
 }
 
 // What a tape SimVecEnv is not made for is refused with a message that says why.

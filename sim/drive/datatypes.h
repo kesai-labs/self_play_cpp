@@ -114,10 +114,11 @@ struct Agent {
     float ride_violation_m[CARL_STATE_PENALTIES];   // distance driven in each state penalty, weighted by severity
     int ride_comfort_parts;                         // bit k: comfort part k (CARL_COMFORT_PARTS) violated
 
-    // The red-light rule by lane (sim/fast_step.h; not in the reference): the red lights it keeps for the agent, each
-    // as its index + 1 once it is judged not to count, as -(index + 1) while the agent's movement has to decide, 0 for
-    // a free entry. Only valid while red_light_latched_idx is SIM_RED_LIGHT_LATCH_LINES (sim/sim_api.h).
-    short red_light_lines[RED_LIGHT_LINE_CAPACITY];
+    // The red-light rule by lane (sim/fast_step.h; not in the reference): the red lights it keeps for the agent. Only
+    // valid while red_light_latched_idx is SIM_RED_LIGHT_LATCH_LINES (sim/sim_api.h).
+    short red_light_lines[RED_LIGHT_LINE_CAPACITY]; // -(index + 1) undecided, index + 1 cleared, 0 a free entry
+    short red_light_lanes[RED_LIGHT_LINE_CAPACITY]; // the lane the agent was on when that light's line came under it, or -1
+    unsigned int red_light_passed;                  // bit k: the agent's centre passed entry k's line on red
 };
 
 struct ScriptedPedestrian {
