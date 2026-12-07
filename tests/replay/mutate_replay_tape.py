@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Mutation checks of the tape environment: sim/replay_tape.h, the frame view of sim/tape_frame.h, and what the fast
 # paths do for a tape sub-environment (sim/fast_step.h: the at-fault code, the lean collision check, the scenario's
-# traffic lists; sim/fast_observations.h: the partner scan and rows from a frame).
+# traffic lists; sim/fast_observations.h: the partner scan and rows from a frame, the road lists on demand, which
+# sim/fast_map.h builds).
 #
 # Every entry of MUTATIONS changes one place of that code. tests/replay/test_replay_tape must then fail, crash or
 # not end: a mutation the test survives is a gap of the test, unless the entry says why nothing can see the change
@@ -37,12 +38,13 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 COPY = os.path.join(ROOT, 'experiments', 'scratch', 'replay_mutations', 'tree')
 TEST = 'build/release/tests/replay/test_replay_tape'
-TIME_LIMIT_S = 90  # the unmutated test takes about 5 s
+TIME_LIMIT_S = 90  # the unmutated test takes about 10 s
 
 T = 'sim/replay_tape.h'
 V = 'sim/tape_frame.h'
 F = 'sim/fast_step.h'
 O = 'sim/fast_observations.h'
+M = 'sim/fast_map.h'
 LINK = '    sim_tape_link_collision_partner(tv, te, ego);\n'
 
 # (name, file, the text that occurs exactly once, its replacement, None or why nothing can see the change)
@@ -59,7 +61,10 @@ MUTATIONS = [
     ('goal_source_not_checked', T,
      'if (c->goal_source != SIM_GOAL_SOURCE_ROUTE) {', 'if (0 && c->goal_source != SIM_GOAL_SOURCE_ROUTE) {', None),
     ('init_step_not_checked', T, 'if (c->init_step != 0) {', 'if (0 && c->init_step != 0) {', None),
-    ('neighbor_cache_not_checked', T, 'if (!c->use_neighbor_cache) {', 'if (0 && !c->use_neighbor_cache) {', None),
+    ('neighbor_cache_not_compared', T, 'cache_config.use_neighbor_cache != loaded->use_neighbor_cache', '0', None),
+    ('large_grid_accepted', T, 'if (grid->total_entities > UINT16_MAX) {',
+     'if (0 && grid->total_entities > UINT16_MAX) {', None),
+    ('no_neighbor_scratch', T, '        env->obs_neighbor_scratch = tv->neighbor_scratch;\n', '', None),
     ('speed_limit_random_not_checked', T,
      'if (c->speed_limit_random_prob != 0.0) {', 'if (0 && c->speed_limit_random_prob != 0.0) {', None),
     ('partner_blindness_not_checked', T,
@@ -152,6 +157,21 @@ MUTATIONS = [
      'env->road_elements = tv->maps->maps[0].shared->road_elements;', None),
     ('grid_map_of_first_map', T,
      'env->grid_map = map->shared->grid_map;', 'env->grid_map = tv->maps->maps[0].shared->grid_map;', None),
+    # ---- the road lists on demand (sim/fast_map.h SimNeighborCell) ------------------------------------------------
+    ('road_lists_of_first_map', T, 'te->neighbor_cells = map->neighbor_cells;',
+     'te->neighbor_cells = tv->maps->maps[0].neighbor_cells;', None),
+    ('switch_keeps_road_lists', T, '    vec->fast[0].neighbor_cells = map->neighbor_cells;\n', '', None),
+    ('context_keeps_road_lists', T,
+     '    fast->neighbor_cells = vec->tape->envs[env_idx].neighbor_cells;\n', '', None),
+    ('road_list_without_lane_count', M,
+     '    __atomic_store_n(&cell->lane_count, lane_count, __ATOMIC_RELAXED);\n', '', None),
+    ('road_list_filled_before_counted', M, 'collect_neighbor_pool_indices(env, grid_idx, list, &lane_count);',
+     'lane_count = 0, collect_neighbor_pool_indices(env, grid_idx, list, &lane_count);', None),
+    ('road_list_replaced_by_second_thread', M, '    uint16_t *published = NULL;\n',
+     '    uint16_t *published = __atomic_load_n(&cell->pool_indices, __ATOMIC_ACQUIRE);\n', None),
+    ('edge_list_with_lane_length', O, 'edge_cursor.count = count - lane_count;', 'edge_cursor.count = count;', None),
+    ('edge_list_from_the_start', O, 'edge_cursor.pool_indices = list + lane_count;', 'edge_cursor.pool_indices = list;',
+     None),
     ('neighbor_offsets_of_first_map', T,
      'env->neighbor_offsets = map->shared->neighbor_offsets;',
      'env->neighbor_offsets = tv->maps->maps[0].shared->neighbor_offsets;',
@@ -420,8 +440,8 @@ MUTATIONS = [
      'if (traffic->red_any_state && !sim_traffic_light_is_red(env, tc)) {',
      'if (0 && traffic->red_any_state && !sim_traffic_light_is_red(env, tc)) {', None),
     ('lean_observation_without_the_frame', O,
-     'compute_observations_avx512(env, fast->map, half_rows, fast->tape_frame);',
-     'compute_observations_avx512(env, fast->map, half_rows, NULL);', None),
+     'compute_observations_avx512(env, fast->map, fast->neighbor_cells, half_rows, fast->tape_frame);',
+     'compute_observations_avx512(env, fast->map, fast->neighbor_cells, half_rows, NULL);', None),
     ('lean_scan_one_agent_short', O,
      'partner_scan = (SimPartnerScan) {(int) tape->count, tape->x, tape->y, tape->z, NULL, NULL, tape};',
      'partner_scan = (SimPartnerScan) {(int) tape->count - (tape->count > 0 ? 1 : 0), tape->x, tape->y, tape->z,\n'

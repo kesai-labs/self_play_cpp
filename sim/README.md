@@ -307,23 +307,42 @@ terminal 1 (`compare_row`; fixture: a scenario whose ego starts at its route's e
 
 | Call | What it does |
 |---|---|
-| `sim_tape_maps_load(config, store, map_dir)` | Once per process and store. Loads every map of the store's table into the map cache, after comparing the file's size and hash with the table, and makes the fast paths' side table and the speed limits of each map. Refuses a store packed where `cosf` and `sinf` give other bits, and a config whose step is not the tapes' time between two frames (1 %). |
+| `sim_tape_maps_load(config, store, map_dir)` | Once per process and store. Loads every map of the store's table into the map cache, after comparing the file's size and hash with the table, and makes the fast paths' side table and the speed limits of each map. Refuses a store packed where `cosf` and `sinf` give other bits, and a config whose step is not the tapes' time between two frames (1 %). With `use_neighbor_cache: false` the maps' road lists are built on demand (below). |
 | `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other), `at_fault_collisions_only`, `retire_at_route_end`, and for tests and measurements `place_all_partners` (no lean step) and `ego_follows_log` (the ego replays its log: what the logged drivers do in the simulator's terms, `tests/env/replay_audit.cpp`). `sim_test_agent_goals` reads an agent's goals. |
 | `sim_vec_env_reset`, `_reset_one`, `_step`, `_step_one`, `_log`, `_episode_logs`, `_share_observations`, `_publish_float16`, `_use_reference_observations`, `_destroy` | As for every `SimVecEnv`. `sim_vec_env_reseed` seeds the generators that draw the scenarios. |
 | `sim_vec_env_tape_next(vec, env_idx, scenario, seed)` | The next reset of that sub-environment takes this scenario and seed instead of drawing (tests, checks of a store). |
 | `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, how many of them were lean, replayed agent steps, episodes that `at_fault_collisions_only` ended). |
 | `sim_tape_maps_release(maps)` | After the last tape `SimVecEnv` of the maps is destroyed; refuses before. |
+| `sim_test_tape_grid_cells`, `sim_test_tape_road_list` | Test hooks: a map's number of grid cells, and the road list of one as an ego's observation gets it. |
 | `sim_test_agent_state`, `sim_test_agent_goals`, `sim_test_traffic_controls`, `sim_test_agent_lights` | Measurement and test hooks (also for a `SimVecEnv` without tapes): an agent's state and goals; a sub-environment's traffic controls at its step (type, state at the step and the step before, stop line, heading, controlled lanes); an agent's red-light latch (`drive.h` `check_red_light_footprint`: the step that sets it from -1 is a violation), lane, route and the step. `tests/env/replay_audit.cpp` measures stores with them. |
 
 The co-simulation setters and the viewer's `sim_vec_env_replay_*` are not for a tape `SimVecEnv`.
 
 **The config** must be a single-ego replay config, or creation is refused with the reason: `simulation_mode: replay`,
-`control_mode: control_sdc_only`, `sdc_controller: policy`, `goal_source: route`, `init_step: 0`,
-`use_neighbor_cache: true`, `scenario_length` one less than the tapes' frame count, and 0 for
-`speed_limit_random_prob` (a map's speed limits are one array for all its sub-environments), `partner_blindness_prob`,
-`phantom_braking_prob` and `scripted_pedestrian_ratio` (there is one policy agent). The road observation ranges and
-strides must be the ones the maps were loaded with. Everything else is free: reward mode and randomization, pose
-noise, the behaviours at infractions, `stagger_first_episode`, the observation dropout.
+`control_mode: control_sdc_only`, `sdc_controller: policy`, `goal_source: route`, `init_step: 0`, `scenario_length` one
+less than the tapes' frame count, and 0 for `speed_limit_random_prob` (a map's speed limits are one array for all its
+sub-environments), `partner_blindness_prob`, `phantom_braking_prob` and `scripted_pedestrian_ratio` (there is one policy
+agent). The road observation ranges and strides and `use_neighbor_cache` must be the ones the maps were loaded with.
+Everything else is free: reward mode and randomization, pose noise, the behaviours at infractions,
+`stagger_first_episode`, the observation dropout.
+
+**The maps' road lists** (2026-12-07). The reference's neighbour cache (`use_neighbor_cache`, `drive/map_data.h`) lists
+for every 5 m grid cell the road segments around it. Over a whole map that is most of the map's memory and 97 % of the
+time it takes to load, and NuRec has a map per scene. A tape environment's ego sees a small part of its map, so a
+training loads its tape maps with `use_neighbor_cache: false` (`src/env/tape_worker.cpp` `tape_env_config`), and the
+fast observation builds a cell's list when an ego is first in that cell (`fast_map.h` `SimNeighborCell`): the
+reference's own function, so the same list and the same observation. The workers of a process share the lists, without
+a lock: a finished list is published with a compare-and-swap. Self-play's maps keep the reference's cache (its agents
+are everywhere on its 128 maps). Where the reference's functions run, they take their own way without the cache,
+through a scratch list that a worker's sub-environments share. `test_replay_tape` runs its tape workers this way next
+to reference environments with the cache, compares the list of every grid cell with the cache's while eight threads
+build them, and steps a worker on maps with the cache beside one without.
+
+| Per rank, cluster (jobs 13830 and 13831) | With the cache | Lists on demand |
+|---|---|---|
+| NuRec's 1,739 maps (after 20 epochs) | 32 GB | 5.0 GB, growing by 0.3 GB over the 20 epochs, ever slower |
+| The four nuPlan cities (dev PC) | 1.2 GB | 0.3 GB |
+| Loading both / the cities alone | 387 s / 18 s | 6.6 s / 0.4 s |
 
 **A reset** takes another scenario: the sub-environment's own generator (seeded with its `env_seeds` entry) draws a
 dataset by weight, one of its scenarios, and a 63-bit seed, and the episode is the one a new environment on that
@@ -334,7 +353,7 @@ worker's first episodes are in self-play); the draws a new environment's `init` 
 **Memory and layout.** One worker holds one `Agent` array: an entry per sub-environment for its ego, then entries for
 the replayed agents of the sub-environment that is being reset or stepped (the store's largest frame, plus one), which
 all the worker's sub-environments use in turn. They also share one fast-path context (`SimVecEnv.fast[0]`) and one view
-of the frame being stepped (`SimTapeFrame`). Per sub-environment: a `Drive` (1,256 bytes), an `Agent` (824) and 472
+of the frame being stepped (`SimTapeFrame`). Per sub-environment: a `Drive` (1,256 bytes), an `Agent` (824) and 480
 bytes of tape state, 2.6 MB for the 1,024 of a worker; and its scenario's traffic controls in three forms, each
 grown to the largest scenario it has played: the reference's elements (64 bytes each), the fast step's lists (16
 bytes per traffic light, 40 per stop sign) and the observation's scan arrays (16 bytes each), about 10 KB at the

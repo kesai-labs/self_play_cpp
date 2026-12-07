@@ -5,14 +5,13 @@
 // sim/replay_tape.h). The store and the packer that writes it are src/replay.
 //
 //   tape_env_config       the sub-environments' config, derived from the self-play env config
-//   replay_source_open    the store (every page mapped) and its maps, once per pool, shared read-only by the pool's
-//                         tape workers
+//   replay_source_open    the store (every page mapped) and its maps, once per pool, shared by the pool's tape workers
 //   tape_worker_create    one worker: env_config.num_agents sub-environments, one row each
 //   tape_worker_reset     as drive_worker_reset
 //   tape_worker_step      as drive_worker_step, plus what the step did (SimTapeStats)
 //
 // Not thread-safe: one thread at a time per worker (different workers may run concurrently, also on one
-// ReplaySource, which nothing writes after replay_source_open).
+// ReplaySource: after replay_source_open they only add road lists to its maps, which the simulator makes safe).
 #pragma once
 
 #include "env/env_config.hpp"
@@ -66,15 +65,16 @@ struct ReplaySettings {
 // environment needs replaces the self-play values: replay mode with only the ego under the policy, goals along the
 // ego's route, episodes of the tapes' length from frame 0, no resampling, and none of the randomizations that need
 // self-play's maps or agents (speed-limit shifts, blind and phantom-braking partners, scripted pedestrians). The
-// replay-mode settings that self-play never reads take the values the tapes were packed and tested with. The tapes'
-// step must be env_config.dt: sim_tape_maps_load refuses a store of another one.
+// replay-mode settings that self-play never reads take the values the tapes were packed and tested with, and
+// use_neighbor_cache, which changes no result, is off (sim/README.md, "The maps' road lists"). The tapes' step must be
+// env_config.dt: sim_tape_maps_load refuses a store of another one.
 SimEnvConfig tape_env_config(const SimEnvConfig &env_config, const SimReplayStoreHeader &header);
 
 // The weights of the store's datasets from ReplaySettings::dataset_weights, in the store's dataset order; empty for
 // an empty text. Throws EnvError with the store's dataset names when the text does not fit them.
 std::vector<double> replay_dataset_weights(const SimReplayStore *store, std::string_view text);
 
-// What the tape workers of one pool share. Nothing writes it after replay_source_open.
+// What the tape workers of one pool share. After replay_source_open only the maps' road lists grow.
 struct ReplaySource {
     std::string store_path;               // <store_dir>/store.bin, resolved
     SimReplayStore *store = nullptr;      // owned; mapped read-only
@@ -93,8 +93,8 @@ struct ReplaySource {
 // Opens the store, maps every page of it in this process (sim_replay_store_populate: no step of a tape worker then
 // takes a page fault; the pages are the file's page cache, which a machine must have the memory for), derives the
 // tape config from env_config (the pool's self-play config) with the settings' goal spacing and loads the store's
-// maps into the map cache (about 5 GB for the 1,201 NuRec scenes and the four nuPlan cities). Throws EnvError, also
-// for a goal spacing that is no range.
+// maps into the map cache (5 GB and 7 s for 1,739 NuRec scenes and the four nuPlan cities, whose road lists the workers
+// add as they drive: sim/README.md, "The maps' road lists"). Throws EnvError, also for a goal spacing that is no range.
 ReplaySource *replay_source_open(const SimEnvConfig &env_config, const ReplaySettings &settings);
 // Releases the maps and closes the store; every tape worker of the source must be destroyed before. nullptr is
 // ignored.
@@ -103,7 +103,7 @@ void replay_source_close(ReplaySource *source);
 // 10.0 % (20,000); 66 steps of 0.3 s; collisions: every one counts; the goal at a route's end: ends the episode;
 // goals 20 to 200 m apart; red lights: by line (the reference)".
 std::string describe_replay_source(const ReplaySource &source);
-// For the log, what replay_source_open took: "the store's 67.17 GB mapped in 11.5 s, its 4 maps loaded in 18.3 s".
+// For the log, what replay_source_open took: "the store's 67.50 GB mapped in 1.9 s, its 1743 maps loaded in 4.8 s".
 std::string describe_replay_source_load(const ReplaySource &source);
 
 struct TapeWorker {

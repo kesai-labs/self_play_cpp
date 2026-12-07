@@ -51,7 +51,7 @@
  *     the simulator's state evolves identically.
  * tests/env/test_fast_observations.cpp steps two workers with the same seeds, one with the fast paths and one with
  * the reference's functions, and compares every observation, reward and flag bit for bit; the trace tests against
- * the Python reference run with the fast paths. An ego without a cached neighbour list gets the reference's
+ * the Python reference run with the fast paths. An ego without a neighbour list gets the reference's
  * write_road_obs, which reaches the reference's write_road_obs_kind (until 2026-11-25 that name was overridden here
  * too, for a per-kind fast path that the two-step road observation left without a caller).
  *
@@ -81,7 +81,8 @@
  * The versions below run when the CPU has AVX-512 F, BW, DQ, VL and BMI1/2 (every machine of this project), the
  * calling SimVecEnv did not ask for the reference (sim_vec_env_use_reference_observations), sim.c set up the calling
  * thread's context for the sub-environment and its map has a side table (sim_fast_env_for); the road rows also need
- * the neighbour cache (use_neighbor_cache, the YAML default). Otherwise the reference's functions run.
+ * neighbour lists: the reference's cache (use_neighbor_cache, the YAML default), or those a tape map gets on demand
+ * (sim/fast_map.h SimNeighborCell). Otherwise the reference's functions run.
  */
 /* SIM_AVX512, the CPU check, the switch to the reference, the side table and the context (sim_fast_env_for) come
  * from sim/fast_map.h, which sim.c includes first. */
@@ -822,6 +823,7 @@ typedef struct SimRoadSelection {
 
 SIM_AVX512 static void select_road_obs_avx512(
     const SimFastMap *map,
+    SimNeighborCell *neighbor_cells,
     Drive *env,
     Agent *ego,
     float *obs,
@@ -839,29 +841,43 @@ SIM_AVX512 static void write_selected_road_obs_avx512(
  * entries in the neighbour cache's three per-cell arrays, then, once those have arrived, the head of its two lists
  * (the scan reads about 140 lane and 60 boundary entries from their starts). The lists are 35 MB per map and the
  * agents' cells are spread over it, so an agent's lists come from the third-level cache or from memory, and the scan
- * stood still for them. A prefetch changes no value. */
-static inline void sim_prefetch_road_lists(const Drive *env, const Agent *agent, int stage) {
-    if (!env->use_neighbor_cache) {
+ * stood still for them. A prefetch changes no value. cells: the lists on demand of a tape map (SimFastEnv), or NULL;
+ * a list that is not built yet gets no prefetch. */
+static inline void sim_prefetch_road_lists(const Drive *env, const SimNeighborCell *cells, const Agent *agent,
+                                           int stage) {
+    if (cells == NULL && !env->use_neighbor_cache) {
         return;
     }
     int grid_idx = get_grid_index((Drive *) env, agent->sim_x, agent->sim_y);
     if (grid_idx < 0) {
         return;
     }
-    const GridMap *grid = env->grid_map;
-    if (grid->neighbor_cache_pool_idx == NULL || grid->neighbor_cache_lane_count == NULL) {
-        return;
+    const uint16_t *list;
+    int lane_count;
+    if (cells != NULL) {
+        if (stage == 0) {
+            __builtin_prefetch(&cells[grid_idx]);
+            return;
+        }
+        list = __atomic_load_n(&cells[grid_idx].pool_indices, __ATOMIC_ACQUIRE);
+        lane_count = __atomic_load_n(&cells[grid_idx].lane_count, __ATOMIC_RELAXED);
+    } else {
+        const GridMap *grid = env->grid_map;
+        if (grid->neighbor_cache_pool_idx == NULL || grid->neighbor_cache_lane_count == NULL) {
+            return;
+        }
+        if (stage == 0) {
+            __builtin_prefetch(&grid->neighbor_cache_pool_idx[grid_idx]);
+            __builtin_prefetch(&grid->neighbor_cache_lane_count[grid_idx]);
+            return;
+        }
+        list = grid->neighbor_cache_pool_idx[grid_idx];
+        lane_count = grid->neighbor_cache_lane_count[grid_idx];
     }
-    if (stage == 0) {
-        __builtin_prefetch(&grid->neighbor_cache_pool_idx[grid_idx]);
-        __builtin_prefetch(&grid->neighbor_cache_lane_count[grid_idx]);
-        return;
-    }
-    const uint16_t *list = grid->neighbor_cache_pool_idx[grid_idx];
     if (list == NULL) {
         return;
     }
-    const uint16_t *boundaries = list + grid->neighbor_cache_lane_count[grid_idx];
+    const uint16_t *boundaries = list + lane_count;
     for (int line = 0; line < 5; line++) {
         __builtin_prefetch((const char *) list + 64 * line);
     }
@@ -945,9 +961,10 @@ static inline int sim_partner_value_capacity(const Drive *env) {
  * The values are the same: the half rows are the conversion of the float32 rows the other mode writes.
  * tape: NULL, or the frame of a tape sub-environment whose replayed agents are no Agent structs (sim/tape_frame.h):
  * the partner scan then reads the frame, and the arrays this function otherwise fills from the Drive at every call
- * come with it, filled by the same functions (sim/replay_tape.h says when). */
-SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap *map, uint16_t *half_rows,
-                                                   const SimTapeFrame *tape) {
+ * come with it, filled by the same functions (sim/replay_tape.h says when).
+ * neighbor_cells: SimFastEnv.neighbor_cells. */
+SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap *map, SimNeighborCell *neighbor_cells,
+                                                   uint16_t *half_rows, const SimTapeFrame *tape) {
     int obs_per_agent = compute_observation_size(env);
     if (half_rows == NULL) {
         memset(env->observations, 0, obs_per_agent * env->active_agent_count * sizeof(float));
@@ -1029,11 +1046,12 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
         float *obs = half_rows == NULL ? &env->observations[i * obs_per_agent] : t_sim_row_buffer;
         int agent_idx = env->active_agent_indices[i];
         Agent *ego = &env->agents[agent_idx];
+        /* (a tape sub-environment has one agent: sim_tape_prefetch_ahead does this between sub-environments) */
         if (i + 2 < env->active_agent_count) {
-            sim_prefetch_road_lists(env, &env->agents[env->active_agent_indices[i + 2]], 0);
+            sim_prefetch_road_lists(env, NULL, &env->agents[env->active_agent_indices[i + 2]], 0);
         }
         if (i + 1 < env->active_agent_count) {
-            sim_prefetch_road_lists(env, &env->agents[env->active_agent_indices[i + 1]], 1);
+            sim_prefetch_road_lists(env, NULL, &env->agents[env->active_agent_indices[i + 1]], 1);
         }
         int partner_count = 0;
         int lane_count = 0;
@@ -1055,7 +1073,7 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
         }
         /* the road rows in two steps around the traffic-control rows (select_road_obs_avx512) */
         int road_obs_idx = obs_idx;
-        select_road_obs_avx512(map, env, ego, obs, road_obs_idx, &road_selection);
+        select_road_obs_avx512(map, neighbor_cells, env, ego, obs, road_obs_idx, &road_selection);
         obs_idx = road_obs_idx + env->obs_slots_lane_kept * LANE_ROW_FEATURES
                   + env->obs_slots_boundary_kept * BOUNDARY_FEATURES;
         int tc_obs_idx = obs_idx;
@@ -1102,7 +1120,7 @@ static void compute_observations(Drive *env) {
     if (fast != NULL && fast->map != NULL) {
         uint16_t *half_rows
             = compute_observation_size(env) <= SIM_ROW_BUFFER_FLOATS ? fast->observations_float16 : NULL;
-        compute_observations_avx512(env, fast->map, half_rows, fast->tape_frame);
+        compute_observations_avx512(env, fast->map, fast->neighbor_cells, half_rows, fast->tape_frame);
         fast->observations_written = half_rows != NULL ? SIM_OBSERVATIONS_FLOAT16 : SIM_OBSERVATIONS_FLOAT32;
     } else {
         compute_observations_reference(env);
@@ -1651,18 +1669,37 @@ SIM_AVX512 static void select_two_road_kinds_avx512(
  * reference's draws (select_two_road_kinds_avx512) and prefetches their records; the second writes the rows. The
  * rows draw nothing and change nothing that another part of the observation reads, so the caller may write the
  * traffic-control rows (which draw nothing either) between the two: the records arrive in that time instead of the
- * row functions waiting for the data the selection just named. An ego whose cell has no cached neighbour list (the
- * cache is off, or the ego is outside the grid) gets the reference's function in the first step, rows and all. */
+ * row functions waiting for the data the selection just named. An ego whose cell has no neighbour list (neither the
+ * cache nor lists on demand, the ego is outside the grid, or nothing is in the cell's window) gets the reference's
+ * function in the first step, rows and all. */
 SIM_AVX512 static void select_road_obs_avx512(
     const SimFastMap *map,
+    SimNeighborCell *neighbor_cells,
     Drive *env,
     Agent *ego,
     float *obs,
     int obs_idx,
     SimRoadSelection *selection) {
-    NeighborCursor lane_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_LANE, 0);
-    NeighborCursor edge_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_EDGE, 0);
-    if (!env->use_neighbor_cache || lane_cursor.pool_indices == NULL || edge_cursor.pool_indices == NULL) {
+    NeighborCursor lane_cursor = {.obs_kind = OBS_ENTITY_LANE};
+    NeighborCursor edge_cursor = {.obs_kind = OBS_ENTITY_EDGE};
+    if (neighbor_cells != NULL) {
+        /* neighbor_cursor_begin on the list built on demand, which is the one the cache would hold */
+        int grid_idx = get_grid_index(env, ego->sim_x, ego->sim_y);
+        int lane_count = 0;
+        int count = 0;
+        const uint16_t *list
+            = grid_idx < 0 ? NULL : sim_neighbor_cell_list(neighbor_cells, env, grid_idx, &lane_count, &count);
+        if (list != NULL && count > 0) {
+            lane_cursor.pool_indices = list;
+            lane_cursor.count = lane_count;
+            edge_cursor.pool_indices = list + lane_count;
+            edge_cursor.count = count - lane_count;
+        }
+    } else if (env->use_neighbor_cache) {
+        lane_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_LANE, 0);
+        edge_cursor = neighbor_cursor_begin(env, ego->sim_x, ego->sim_y, OBS_ENTITY_EDGE, 0);
+    }
+    if (lane_cursor.pool_indices == NULL || edge_cursor.pool_indices == NULL) {
         if (obs == t_sim_row_buffer) {
             memset(obs + obs_idx, 0,
                    (size_t) (env->obs_slots_lane_kept * LANE_ROW_FEATURES

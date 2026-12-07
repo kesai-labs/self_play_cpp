@@ -13,6 +13,9 @@
 //   - episode after episode: a reset takes another scenario and gives the first episode of a new environment on it,
 //     also with several sub-environments stepped in turn, which share the entries of the replayed agents;
 //   - with the fast paths and with the reference's functions, and as float16 rows;
+//   - the maps' road lists: every tape worker here runs as in a training, without the reference's neighbour cache, next
+//     to reference environments that have it; the list of every grid cell, built on demand by several threads at once,
+//     is the cache's, and a worker on maps with the cache gives the same episodes;
 //   - the lean step (the replayed agents read from the tape, no Agent structs: what every case above runs wherever
 //     the fast paths run without the evaluation metrics) against the same worker with every replayed agent copied
 //     into its Agent struct;
@@ -34,6 +37,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <thread>
 
 namespace {
 
@@ -289,16 +293,25 @@ SimEnvConfig training_config(int rows) {
     return config;
 }
 
+// The config as a training gives it to its tape workers (src/env/tape_worker.cpp tape_env_config): the maps are loaded
+// without the reference's neighbour cache, and an ego's road list is built on demand. The configs of the reference's
+// environments keep the cache.
+SimEnvConfig lists_on_demand(SimEnvConfig config) {
+    config.use_neighbor_cache = false;
+    return config;
+}
+
 // Where a tape worker's scenarios come from: a store, its resident maps, and for each scenario the file the reference
 // loads for it.
 struct Source {
     const SimReplayStore *store = nullptr;
     SimTapeMaps *maps = nullptr;
     std::vector<std::string> oracle_paths;
+    bool neighbor_cache = false;  // what the maps were loaded with
 };
 
-// The fixture store, its maps (loaded once for the process: the city's neighbour cache takes seconds to build) and
-// the reference's geometry of the scenario files, held in the map cache for the same reason.
+// The fixture store, its maps and the reference's geometry of the scenario files, held in the map cache for the
+// process: a city's neighbour cache takes seconds to build.
 struct Shared {
     Mixed mixed;
     std::unique_ptr<Store> store;
@@ -311,9 +324,9 @@ Shared &shared() {
         Shared built;
         built.mixed = make_mixed();
         built.store = std::make_unique<Store>(built.mixed.packed.store_path);
-        const SimEnvConfig config = tape_config(1);
+        const SimEnvConfig config = tape_config(1), tape = lists_on_demand(config);
         char error[SIM_ERROR_CAPACITY] = {};
-        built.maps = sim_tape_maps_load(&config, built.store->handle, built.mixed.map_dir.c_str(), error, sizeof error);
+        built.maps = sim_tape_maps_load(&tape, built.store->handle, built.mixed.map_dir.c_str(), error, sizeof error);
         if (built.maps == nullptr) test::note(error);
         REQUIRE(built.maps != nullptr);
         std::vector<const char *> oracles;
@@ -339,6 +352,7 @@ struct TapeWorker {
                const SimTapeOptions *options = nullptr, const Source *worker_source = nullptr)
         : config(worker_config), buffers(worker_config),
           source(worker_source != nullptr ? worker_source : &shared().source) {
+        config.use_neighbor_cache = source->neighbor_cache;
         REQUIRE(static_cast<int>(seeds.size()) == config.num_agents);
         char error[SIM_ERROR_CAPACITY] = {};
         vec = sim_vec_env_create_tape(&config, source->store, source->maps, options, config.num_agents, seeds.data(),
@@ -881,7 +895,7 @@ TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
         return;
     }
     const int rows = 4, steps = 400;
-    const SimEnvConfig config = training_config(rows);
+    const SimEnvConfig config = lists_on_demand(training_config(rows));
     const std::vector<uint64_t> seeds = {7, 8, 9, 10};
     TapeWorker fast(config, seeds);
     TapeWorker reference(config, seeds);
@@ -1442,10 +1456,110 @@ TEST_CASE(scenarios_are_drawn_by_dataset_weight_and_by_the_seed) {
 }
 
 // What a tape SimVecEnv is not made for is refused with a message that says why.
+// The road lists on demand (sim/fast_map.h SimNeighborCell) against the reference's neighbour cache: the list of every
+// grid cell of every map, asked for by several threads at once, and the episodes of a worker on maps with the cache.
+TEST_CASE(road_lists_on_demand_are_the_reference_s_neighbor_cache) {
+    // the maps once more, with the cache, from copies: the map cache's key is the path, and a map it holds already
+    // would be shared with the fixture's maps
+    const std::string copied = replay_test::fresh_directory("maps_with_neighbor_cache");
+    std::filesystem::copy(shared().mixed.map_dir, copied + "/maps");
+    const int rows = 4, steps = 500;
+    const SimEnvConfig config = training_config(rows), on_demand = lists_on_demand(config);
+    char error[SIM_ERROR_CAPACITY] = {};
+    const auto load = [&](const SimEnvConfig &with) {
+        SimTapeMaps *maps
+            = sim_tape_maps_load(&with, shared().store->handle, (copied + "/maps").c_str(), error, sizeof error);
+        if (maps == nullptr) test::note(error);
+        REQUIRE(maps != nullptr);
+        return maps;
+    };
+
+    // maps of which no list is built yet: the threads start at the same cells at the same time
+    SimTapeMaps *fresh = load(on_demand);
+    const int thread_count = 8, map_count = sim_tape_maps_count(fresh);
+    REQUIRE(map_count > 2);
+    std::vector<std::vector<const uint16_t *>> seen(static_cast<size_t>(thread_count));
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < thread_count; ++thread) {
+        threads.emplace_back([&, thread] {
+            for (int map = 0; map < map_count; ++map) {
+                const int cells = std::min(sim_test_tape_grid_cells(fresh, map), 20000);
+                for (int cell = 0; cell < cells; ++cell) {
+                    const uint16_t *list = nullptr;
+                    int lane_count = 0;
+                    sim_test_tape_road_list(fresh, map, cell, &list, &lane_count);
+                    seen[static_cast<size_t>(thread)].push_back(list);
+                }
+            }
+        });
+    }
+    for (std::thread &thread : threads) thread.join();
+    for (const std::vector<const uint16_t *> &lists : seen) CHECK(lists == seen[0]);  // one list per cell, kept
+    CHECK(std::ranges::find(seen[0], nullptr) == seen[0].end());
+
+    // the cells' lists against the cache's, which the same maps get when a config with the cache loads them too
+    SimTapeMaps *cached = load(config);
+    int64_t cells = 0, empty_cells = 0, entries = 0, different_cells = 0;
+    for (int map = 0; map < map_count; ++map) {
+        const int map_cells = sim_test_tape_grid_cells(cached, map);
+        CHECK_EQ(map_cells, sim_test_tape_grid_cells(fresh, map));
+        for (int cell = 0; cell < map_cells; ++cell) {
+            const uint16_t *expected = nullptr, *list = nullptr;
+            int expected_lanes = 0, lanes = 0;
+            const int expected_count = sim_test_tape_road_list(cached, map, cell, &expected, &expected_lanes);
+            const int count = sim_test_tape_road_list(fresh, map, cell, &list, &lanes);
+            different_cells += count != expected_count || lanes != expected_lanes
+                               || (count > 0 && (list == expected || !std::equal(list, list + count, expected)));
+            ++cells;
+            empty_cells += count == 0;
+            entries += count;
+        }
+    }
+    CHECK_EQ(different_cells, 0);
+    CHECK(empty_cells > 0);
+    CHECK(entries > cells);
+    test::note(std::format("{} cells of {} maps, {} of them without a road in their window, {:.1f} road segments per "
+                           "list",
+                           cells, map_count, empty_cells, static_cast<double>(entries) / static_cast<double>(cells)));
+
+    // a worker on the maps with the cache gives the episodes of one on the fixture's maps
+    const std::vector<uint64_t> seeds = {51, 52, 53, 54};
+    Source with_cache = shared().source;
+    with_cache.maps = cached;
+    with_cache.neighbor_cache = true;
+    {
+        TapeWorker demand(config, seeds), cache(config, seeds, nullptr, &with_cache);
+        CHECK_EQ(demand.config.use_neighbor_cache, false);
+        CHECK_EQ(cache.config.use_neighbor_cache, true);
+        std::mt19937 stream(91);
+        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+        int different_steps = 0;
+        sim_vec_env_reset(demand.vec, nullptr);
+        sim_vec_env_reset(cache.vec, nullptr);
+        for (int step = 0; step <= steps; ++step) {
+            different_steps += !same_bytes(demand.buffers.observations.data(), cache.buffers.observations.data(),
+                                           demand.buffers.observations.size() * sizeof(float))
+                               || demand.buffers.rewards != cache.buffers.rewards
+                               || demand.buffers.terminals != cache.buffers.terminals
+                               || demand.buffers.truncations != cache.buffers.truncations
+                               || demand.buffers.masks != cache.buffers.masks;
+            for (size_t index = 0; index < demand.buffers.actions.size(); ++index) {
+                demand.buffers.actions[index] = cache.buffers.actions[index] = uniform(stream);
+            }
+            sim_vec_env_step(demand.vec);
+            sim_vec_env_step(cache.vec);
+        }
+        CHECK_EQ(different_steps, 0);
+        CHECK(demand.stats().episodes > static_cast<uint64_t>(2 * rows));
+    }
+    CHECK_EQ(sim_tape_maps_release(cached, error, sizeof error), 0);
+    CHECK_EQ(sim_tape_maps_release(fresh, error, sizeof error), 0);
+}
+
 TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
     const Mixed &mixed = shared().mixed;
     const SimReplayStore *store = shared().store->handle;
-    const SimEnvConfig good = tape_config(1);
+    const SimEnvConfig good = lists_on_demand(tape_config(1));
     Buffers buffers(good);
     const uint64_t seed = 1;
     const auto create_error = [&](const SimEnvConfig &config, const SimTapeOptions *options, int env_count) {
@@ -1482,8 +1596,8 @@ TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
     bad.init_step = 3;
     CHECK(contains(create_error(bad, nullptr, 1), "init_step"));
     bad = good;
-    bad.use_neighbor_cache = false;
-    CHECK(contains(create_error(bad, nullptr, 1), "use_neighbor_cache"));
+    bad.use_neighbor_cache = true;
+    CHECK(contains(create_error(bad, nullptr, 1), "the maps were loaded with use_neighbor_cache 0, this config has 1"));
     bad = good;
     bad.speed_limit_random_prob = 0.5;
     CHECK(contains(create_error(bad, nullptr, 1), "speed_limit_random_prob"));
@@ -1518,7 +1632,7 @@ TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
         CHECK(contains(create_error(bad, nullptr, 1), "observation ranges or strides"));
     }
     // one row per sub-environment
-    CHECK(contains(create_error(tape_config(2), nullptr, 1), "one sub-environment per row"));
+    CHECK(contains(create_error(lists_on_demand(tape_config(2)), nullptr, 1), "one sub-environment per row"));
     CHECK(contains(create_error(good, nullptr, 0), "one sub-environment per row"));
     // weights
     SimTapeOptions options{};
@@ -1541,6 +1655,26 @@ TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
     replay_test::write_bytes(copied + "/maps/small.bin", bytes);
     CHECK(contains(load_error(good, store, copied + "/maps"), "is not the map file the store was packed with"));
     CHECK_EQ(sim_map_cache_live_count(), live_maps);  // what was loaded before the refusal is unloaded again
+
+    // a map with more road segments than a road list's 16-bit indices can name
+    ScenarioBin long_roads = replay_test::small_scenario();
+    for (int road = 0; road < 7; ++road) {
+        spc::BinRoad edge = long_roads.roads.back();
+        edge.id = static_cast<int>(long_roads.roads.size());
+        edge.x.clear();
+        for (int point = 0; point < 10000; ++point) edge.x.push_back(static_cast<float>(point));
+        edge.y.assign(edge.x.size(), 8.0f + static_cast<float>(road));
+        edge.z.assign(edge.x.size(), 0.0f);
+        edge.heading.assign(edge.x.size(), 0.0f);
+        long_roads.roads.push_back(edge);
+    }
+    const Packed large = replay_test::pack("large_map", {spc::replay_map_only(long_roads)}, {"large.bin"},
+                                           {Item{subsampled(obstacle_scenario()), 0, "synthetic"}});
+    {
+        const Store large_store(large.store_path);
+        CHECK(contains(load_error(good, large_store.handle, large.directory + "/maps"), "16-bit"));
+    }
+    CHECK_EQ(sim_map_cache_live_count(), live_maps);
 
     // a store packed where cosf and sinf give other bits: the header's fingerprint, changed in a copy
     std::string store_bytes = replay_test::file_bytes(mixed.packed.store_path);
@@ -1587,7 +1721,7 @@ TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
         CHECK_EQ(sim_map_cache_live_count(), live_maps);
     }
     // an ordinary SimVecEnv has no tapes
-    SimEnvConfig reference_config = good;
+    SimEnvConfig reference_config = tape_config(1);
     Buffers reference_buffers(reference_config);
     SimVecEnv *reference = replay_test::create_reference_replay(reference_config, {mixed.packed.oracle_paths[0]},
                                                                 {seed}, reference_buffers);
@@ -1636,10 +1770,11 @@ TEST_CASE(real_nuplan_scenarios_play_as_the_reference_s_episodes) {
     const SimEnvConfig training = training_config(1);
     SimEnvConfig later = training;
     later.stagger_first_episode = false;
+    const SimEnvConfig tape = lists_on_demand(plain);
     char error[SIM_ERROR_CAPACITY] = {};
     Source source;
     source.store = store.handle;
-    source.maps = sim_tape_maps_load(&plain, store.handle, (options.output_dir + "/maps").c_str(), error, sizeof error);
+    source.maps = sim_tape_maps_load(&tape, store.handle, (options.output_dir + "/maps").c_str(), error, sizeof error);
     if (source.maps == nullptr) test::note(error);
     REQUIRE(source.maps != nullptr);
     source.oracle_paths.resize(header->scenario_count);

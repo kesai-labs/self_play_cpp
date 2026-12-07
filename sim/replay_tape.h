@@ -41,6 +41,12 @@
  *    limits, which here are one read-only array per map, and re-pose the replayed agents from logs they do not have.
  *  - A SimVecEnv is stepped by one thread, so its sub-environments share one fast-path context (SimVecEnv.fast[0])
  *    and with it the step's snapshots, which stay in the core's cache.
+ *  - The road lists. With use_neighbor_cache 0, which is how a training runs (src/env/tape_worker.cpp
+ *    tape_env_config), the maps are loaded without the reference's neighbour cache, and the fast observation takes an
+ *    ego's list from its map's cells, where it is built at the first visit (sim/fast_map.h SimNeighborCell says why).
+ *    Where the reference's functions run instead, they take their way without the cache, through a scratch list that
+ *    the SimVecEnv's sub-environments share. With use_neighbor_cache 1 the maps are loaded with the cache. The
+ *    observations are the same in all of these.
  *
  * Why the results are the reference's:
  *  1. An agent that is not valid in a frame is parked at INVALID_POSITION with sim_valid 0 (invalidate_agent). The
@@ -109,6 +115,10 @@ typedef struct SimTapeMap {
     struct SharedMapData *shared; /* the map cache's entry; sim_tape_maps_load holds one reference to it */
     const SimFastMap *fast;       /* the fast paths' side table (one user held), or NULL when it cannot be built */
     float *lane_speed_limit_mps;  /* [road elements]: sample_zone_speed_limits without randomization */
+    /* [neighbor_cell_count], one per grid cell: the road lists on demand (sim/fast_map.h), the one part of a map that
+     * the tape SimVecEnvs write. NULL with use_neighbor_cache. */
+    SimNeighborCell *neighbor_cells;
+    int neighbor_cell_count;
 } SimTapeMap;
 
 struct SimTapeMaps {
@@ -116,7 +126,8 @@ struct SimTapeMaps {
     Drive cache_config; /* the config keys the cached geometry depends on (sim_map_cache_config) */
     int count;
     SimTapeMap *maps;
-    int users; /* tape SimVecEnvs alive (atomic) */
+    int max_grid_entities; /* the largest GridMap.total_entities of the maps */
+    int users;             /* tape SimVecEnvs alive (atomic) */
 };
 
 /* The checks of a config for tape environments: the reference's own, the mode this file transcribes, and what the
@@ -137,9 +148,6 @@ static int sim_tape_check_config(const SimEnvConfig *c, const SimReplayStoreHead
     if (c->init_step != 0) {
         return sim_fail(error, error_capacity, "a tape environment starts at frame 0: init_step must be 0, got %d",
                         c->init_step);
-    }
-    if (!c->use_neighbor_cache) {
-        return sim_fail(error, error_capacity, "a tape environment needs use_neighbor_cache");
     }
     if (c->speed_limit_random_prob != 0.0) {
         return sim_fail(error, error_capacity, "a tape environment shares one map's speed limits among its "
@@ -232,6 +240,24 @@ static int sim_tape_map_load(SimTapeMaps *maps, int index, const char *map_dir, 
         return sim_fail(error, error_capacity, "%s has %d road elements, the store's table says %u", map->path,
                         map->shared->num_road_elements, entry->road_count);
     }
+    const GridMap *grid = map->shared->grid_map;
+    if (grid->total_entities > maps->max_grid_entities) {
+        maps->max_grid_entities = grid->total_entities;
+    }
+    if (!maps->cache_config.use_neighbor_cache) {
+        /* cache_neighbor_offsets' own limit */
+        if (grid->total_entities > UINT16_MAX) {
+            return sim_fail(error, error_capacity, "%s has %d road segments in its grid; the road lists hold 16-bit "
+                                                   "indices",
+                            map->path, grid->total_entities);
+        }
+        map->neighbor_cell_count = grid->grid_cols * grid->grid_rows;
+        map->neighbor_cells = (SimNeighborCell *) calloc((size_t) map->neighbor_cell_count, sizeof(SimNeighborCell));
+        if (map->neighbor_cells == NULL) {
+            return sim_fail(error, error_capacity, "out of memory for the %d grid cells of map %s",
+                            map->neighbor_cell_count, map->path);
+        }
+    }
     Drive view;
     sim_tape_map_view(&view, map->shared);
     map->fast = sim_fast_map_acquire(&view);
@@ -253,6 +279,7 @@ static void sim_tape_map_unload(SimTapeMaps *maps, SimTapeMap *map) {
         const char *paths[1] = {map->path};
         release_preloaded_map_cache(&maps->cache_config, paths, 1);
     }
+    sim_neighbor_cells_free(map->neighbor_cells, map->neighbor_cell_count);
     free(map->lane_speed_limit_mps);
     free(map->path);
     memset(map, 0, sizeof *map);
@@ -347,6 +374,7 @@ typedef struct SimTapeEnv {
     uint32_t next_scenario;
     uint64_t next_seed;
     const SimFastMap *fast_map;       /* the tape's map's side table */
+    SimNeighborCell *neighbor_cells;  /* the tape's map's road lists on demand, or NULL (SimTapeMap) */
     Rng scenario_rng;                 /* draws each episode's scenario and seed */
     TrafficControlElement *traffic;   /* [traffic_capacity]: the scenario's traffic controls, pointing into the tape */
     uint32_t traffic_capacity;
@@ -371,6 +399,9 @@ struct SimTapeVec {
                                    being reset or stepped */
     int *indices;               /* [env_count + partner_capacity]: 0, 1, 2, ...; the index lists point into it */
     float *seconds;             /* [max_frame_count + 1]: seconds_stopped after k stopped steps, dt added k times */
+    /* Drive.obs_neighbor_scratch of every sub-environment without use_neighbor_cache, [the maps' max_grid_entities]:
+     * what the reference's road observation fills and reads in one call. Else NULL. */
+    GridMapEntity *neighbor_scratch;
     SimTapeFrame frame;         /* the frame of the sub-environment being reset or stepped (sim_tape_enter_frame) */
     int place_all_partners;     /* SimTapeOptions: no lean step */
     int ego_follows_log;        /* SimTapeOptions: the ego replays its log (measurements) */
@@ -391,6 +422,7 @@ static void sim_tape_point_context(const SimVecEnv *vec, int env_idx) {
     SimFastEnv *fast = &vec->fast[0];
     fast->env = vec->envs[env_idx];
     fast->map = vec->tape->envs[env_idx].fast_map;
+    fast->neighbor_cells = vec->tape->envs[env_idx].neighbor_cells;
 }
 
 static int sim_tape_fast_maps_complete(const SimVecEnv *vec) {
@@ -602,7 +634,9 @@ static void sim_tape_switch(SimVecEnv *vec, int env_idx) {
     te->collision_track = SIM_REPLAY_NO_TRACK;
     te->blameless_collision = 0;
     te->fast_map = map->fast;
+    te->neighbor_cells = map->neighbor_cells;
     vec->fast[0].map = map->fast;
+    vec->fast[0].neighbor_cells = map->neighbor_cells;
     tv->stats.episodes++;
 
     /* load_map_binary and init: the map, borrowed like a cache hit, and the scenario's own data */
@@ -743,7 +777,7 @@ static void sim_tape_reset_one(SimVecEnv *vec, int env_idx) {
  * agent, so the same is done here from one sub-environment to the next, in three stages, each of which reads only
  * what the stage before fetched:
  *   3 ahead: the sub-environment's own structs;
- *   2 ahead: its next frame's entry of the tape's frame table, and its cell's entries of the neighbour cache;
+ *   2 ahead: its next frame's entry of the tape's frame table, and the entry of its grid cell's road lists;
  *   1 ahead: the block's arrays that the collision pre-test, the partner scan and the partner rows read (the first
  *            twelve float arrays and stopped_steps, sim/replay_store_format.h), the scenario's traffic arrays, and
  *            the heads of the cell's road lists.
@@ -768,7 +802,7 @@ static void sim_tape_prefetch_ahead(const SimVecEnv *vec, int env_idx) {
         if (te->tape != NULL && !env->autoreset_pending && env->timestep >= 0
             && (uint32_t) env->timestep + 1u < te->tape->frame_count) {
             __builtin_prefetch(&te->frames[env->timestep + 1]);
-            sim_prefetch_road_lists(env, &tv->agents[env_idx + 2], 0);
+            sim_prefetch_road_lists(env, te->neighbor_cells, &tv->agents[env_idx + 2], 0);
         }
     }
     if (env_idx + 1 < vec->env_count) {
@@ -787,7 +821,7 @@ static void sim_tape_prefetch_ahead(const SimVecEnv *vec, int env_idx) {
                                         array_bytes / 2);
             }
             sim_tape_prefetch_lines(te->scan_mid_x, (size_t) te->scan_capacity * (3 * sizeof(float) + sizeof(int)));
-            sim_prefetch_road_lists(env, &tv->agents[env_idx + 1], 1);
+            sim_prefetch_road_lists(env, te->neighbor_cells, &tv->agents[env_idx + 1], 1);
         }
     }
 }
@@ -874,6 +908,7 @@ static void sim_tape_destroy(SimVecEnv *vec) {
         free(tv->agents);
         free(tv->indices);
         free(tv->seconds);
+        free(tv->neighbor_scratch);
         free(tv->partner_row_divisors);
         free(tv->partner_row_capped);
         free(tv->coef_lo);
@@ -936,8 +971,13 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
     if (sim_map_cache_config(config, 1, &cache_config, error, error_capacity) != 0) {
         return NULL;
     }
-    /* the keys of the cached geometry; use_neighbor_cache is set in both configs (sim_tape_check_config) */
     const Drive *loaded = &maps->cache_config;
+    if (cache_config.use_neighbor_cache != loaded->use_neighbor_cache) {
+        sim_fail(error, error_capacity, "the maps were loaded with use_neighbor_cache %d, this config has %d",
+                 loaded->use_neighbor_cache, cache_config.use_neighbor_cache);
+        return NULL;
+    }
+    /* the keys of the cached geometry */
     if (cache_config.obs_lane_stride != loaded->obs_lane_stride
         || cache_config.obs_boundary_stride != loaded->obs_boundary_stride
         || cache_config.obs_stride_merge_segments != loaded->obs_stride_merge_segments
@@ -978,8 +1018,12 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
     tv->seconds = (float *) malloc(((size_t) header->max_frame_count + 1) * sizeof(float));
     tv->drives = (Drive *) calloc((size_t) env_count, sizeof(Drive));
     tv->envs = (SimTapeEnv *) calloc((size_t) env_count, sizeof(SimTapeEnv));
+    if (!config->use_neighbor_cache) {
+        tv->neighbor_scratch = (GridMapEntity *) malloc(((size_t) maps->max_grid_entities + 1) * sizeof(GridMapEntity));
+    }
     if (vec->envs == NULL || vec->fast == NULL || vec->first_rows == NULL || tv->agents == NULL || tv->indices == NULL
-        || tv->seconds == NULL || tv->drives == NULL || tv->envs == NULL) {
+        || tv->seconds == NULL || tv->drives == NULL || tv->envs == NULL
+        || (!config->use_neighbor_cache && tv->neighbor_scratch == NULL)) {
         sim_tape_destroy(vec);
         sim_fail(error, error_capacity, "out of memory for %d tape sub-environments", env_count);
         return NULL;
@@ -1042,6 +1086,7 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
         env->num_total_agents = 0; /* nothing may walk the shared agent array as one scenario's agents */
         env->logs = &te->log;
         env->logs_capacity = 1;
+        env->obs_neighbor_scratch = tv->neighbor_scratch;
         rng_seed(&te->scenario_rng, env_seeds[env_idx]);
         te->collision_track = SIM_REPLAY_NO_TRACK;
         vec->env_count = env_idx + 1;

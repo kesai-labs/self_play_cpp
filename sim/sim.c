@@ -1293,6 +1293,27 @@ int sim_test_tape_partner_count(const SimVecEnv *vec, int env_idx) {
     return vec->tape != NULL ? (int) vec->tape->envs[env_idx].partner_count : 0;
 }
 
+int sim_test_tape_grid_cells(const struct SimTapeMaps *maps, int map) {
+    const GridMap *grid = maps->maps[map].shared->grid_map;
+    return grid->grid_cols * grid->grid_rows;
+}
+
+int sim_test_tape_road_list(const struct SimTapeMaps *maps, int map, int cell, const uint16_t **list, int *lane_count) {
+    const SimTapeMap *entry = &maps->maps[map];
+    int count = 0;
+    *lane_count = 0;
+    if (entry->neighbor_cells == NULL) {
+        const GridMap *grid = entry->shared->grid_map;
+        *list = grid->neighbor_cache_pool_idx[cell];
+        *lane_count = grid->neighbor_cache_lane_count[cell];
+        return grid->neighbor_cache_count[cell];
+    }
+    Drive view;
+    sim_tape_map_view(&view, entry->shared);
+    *list = sim_neighbor_cell_list(entry->neighbor_cells, &view, cell, lane_count, &count);
+    return count;
+}
+
 _Static_assert(SIM_TEST_GOAL_CAPACITY == MAX_GOALS, "SimTestAgentGoals holds every goal slot");
 
 void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentGoals *goals) {

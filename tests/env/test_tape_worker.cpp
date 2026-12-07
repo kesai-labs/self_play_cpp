@@ -136,6 +136,8 @@ TEST_CASE(the_tape_config_keeps_what_self_play_shares_and_sets_what_a_tape_needs
     CHECK_EQ(tape.scenario_length, 66);  // the tapes' 67 frames
     CHECK_EQ(tape.resample_frequency, 0);
     CHECK_EQ(tape.preload_map_cache, false);
+    CHECK_EQ(self_play.use_neighbor_cache, true);
+    CHECK_EQ(tape.use_neighbor_cache, false);  // the maps' road lists are built on demand
     CHECK_EQ(tape.speed_limit_random_prob, 0.0);
     CHECK_EQ(tape.partner_blindness_prob, 0.0);
     CHECK_EQ(tape.partner_blindness_prob_min, 0.0);
@@ -819,11 +821,8 @@ TEST_CASE(a_source_describes_itself_and_refuses_what_is_not_a_store_for_the_conf
     std::filesystem::copy_file(path, store_only + "/store.bin");
     CHECK(contains(open_refusal(self_play_config(kRows), spc::ReplaySettings{store_only, "", false}),
                    "cannot be read"));
-    // a self-play config the tapes do not fit: another step, no neighbour cache
+    // a self-play config the tapes do not fit: another step
     SimEnvConfig other_step = self_play_config(kRows);
     other_step.dt = 0.1;
     CHECK(contains(open_refusal(other_step, settings()), "between two frames"));
-    SimEnvConfig no_cache = self_play_config(kRows);
-    no_cache.use_neighbor_cache = false;
-    CHECK(contains(open_refusal(no_cache, settings()), "use_neighbor_cache"));
 }

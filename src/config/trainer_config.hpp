@@ -278,7 +278,8 @@ struct ExtensionConfig {
     // The scenario store of log_replay: the directory spc_replay_pack wrote, with store.bin and the folder maps
     // (src/replay/README.md). A relative path is resolved as env.map_dir is (runtime.resource_root, else the
     // repository's root). The default is the nuPlan train split's store in the cluster's project folder (67 GB);
-    // where there is none, as on the dev PC, a training needs extensions.log_replay=false or another store.
+    // where there is none, as on the dev PC, a training needs extensions.log_replay=false or another store (the dev
+    // PC's: README.md section 2.3).
     [[=cfg::nonempty]] std::string log_replay_store_dir = "experiments/log_replay_store_nuplan";
     // Replay agent steps per self-play agent step (user, 2026-12-04: 75 B replay steps beside the 300 B of
     // self-play). An env batch gets round(log_replay_ratio * its self-play workers) replay workers, at least one:

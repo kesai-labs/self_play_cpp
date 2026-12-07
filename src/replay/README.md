@@ -7,9 +7,10 @@ scenario. This module turns converted nuPlan and NuRec scenarios into the one fi
 
 State (2026-12-05): the store, its packer, the tape environment that plays the store's tapes (`sim/replay_tape.h`;
 `sim/README.md`, "Tape environments"), the trainer's option that trains on them (`extensions.log_replay`,
-`src/ppo/README.md`, "Log replay") and their tests are done. The nuPlan train split is packed
-(`experiments/log_replay_store_nuplan` in the cluster project folder); NuRec is not converted yet, so the store of a
-full run (both datasets) does not exist. README.md section 12 has the plan's state.
+`src/ppo/README.md`, "Log replay") and their tests are done. In the cluster project folder are the store of the nuPlan
+train split (`experiments/log_replay_store_nuplan`, the default) and since 2026-12-07 one of both datasets
+(`experiments/log_replay_store_nuplan_nurec`); the dev PC has a small one of both (`experiments/log_replay_store_local`,
+README.md section 2.3). README.md section 12 has the plan's state.
 
 ## Files
 
@@ -132,10 +133,34 @@ dataset for a trial.)
   cost of a replay step depend on.
 - Tape environments on the same six scenarios and on the fixtures: every episode is the reference's (see Tests).
   With the training defaults and random driving all 12 episodes on the real scenarios end with a terminal.
-- Memory of the maps a tape worker's process keeps loaded, with the neighbour cache: the Pittsburgh city map
-  121 MB, a NuRec scene 2 to 7 MB, so about 5 GB for the 1,201 train scenes, per process (a rank). The four city
-  maps together: 2.9 GiB in a training rank and 18 s to load (job 13144). Per sub-environment a worker holds 2.4 KB
-  of its own (`sim/README.md`).
+- Both datasets (job 13829 on `rtx-01`, 2026-12-07; `experiments/log_replay_store_nuplan_nurec`): the nuPlan train split
+  as above and 1,739 of the 1,744 NuRec train scenes (5 dropped: 192 log frames, a tape needs 199), each on its own map:
+  171,465 scenarios on 1,743 maps, 67.50 GB, packed in 103 s on 64 threads and checked in 35 s. A NuRec tape has 189 KB
+  on average, 35.5 partners per frame, at most 220; the NuRec map files are 1.57 GB. The dev PC's store (NuRec's 1,739
+  and 200 nuPlan scenarios) has 2.0 GB.
+- **No nuPlan scenario of the stores is from nuPlan's val or test split, so none is a Val14 scenario** (asked by the
+  user, 2026-12-07; job 13833; scripts in `experiments/scratch/nuplan_split_check/` here and in the cluster project
+  folder). A scenario's id is the hash of "split:log:timestamp". Each of the 169,726 ids (the same in both stores) is
+  the hash of a frame of one of the 13,180 `nuplan_train` logs, none that of a val or test frame; 100 val ids planted
+  as a control were all found. Those logs are nuplan-devkit's official train list, which shares no log and no drive
+  with val and test; the 1,118 scenarios the evaluations score lie in 328 logs of the official val list. The same car
+  never recorded a training scenario within 1.2 h of a val log.
+  What the official split does not separate: nuPlan splits by day and city (arXiv 2403.04133; no such pair is shared),
+  but one training drive, `2021.07.23.23.47.09_veh-35` in Las Vegas (269 scenarios), ran past midnight into a val day,
+  while three val cars drove nearby (within 100 m in 23 of its scenarios, within 300 m in 60), so its tapes replay some
+  of the same traffic and the val cars themselves. One Val14 scenario is seen that way,
+  `b1034855ca2b526f`, from a car 70 m away (174 of the 451 road users within 50 m of its ego are in the tape); two
+  more share 1 to 4 passing cars. One scenario is at most 0.0009 of the score. The drive is still in the stores.
+- **The store is the whole nuPlan train split** (asked by the user, 2026-12-07; `hours.py` in the same folder): all
+  13,180 logs, 981 h. The 20 s scenarios follow each other from a log's first frame and cover 943 h (96.2 %: Las Vegas
+  625 h, Singapore 140, Pittsburgh 103, Boston 75); the other 38 h are the logs' ends, shorter than a scenario. The
+  conversion lost nothing: the 5,603 raw train databases on the dev PC (all cities but Las Vegas) hold the same 334 h.
+  Val has 94 h and test 100 h, so the public files hold 1,174 h; the paper's 1,282 h are not broken down there.
+- Memory and loading time of the maps a rank keeps loaded: `sim/README.md`, "The maps' road lists". Per
+  sub-environment a worker holds 2.4 KB of its own.
+- A row on the dev PC, one worker with the lists of the visited cells built (`env_throughput tape`, ms per 1,024 rows,
+  2026-12-07): 2.36 for the 200 nuPlan scenarios, 3.36 for NuRec's 1,739 (their 1,739 maps do not stay in the CPU's
+  caches; 78 of them: 1.80), 2.53 for nine parts nuPlan and one NuRec; a self-play worker 1.51.
 - Tape environments on the cluster's 200 real scenarios: every episode is the reference's (`test_replay_tape`,
   job 13144: 4 episodes per scenario, 1,883,672 replayed agent steps; with the lean step again in jobs 13166 and
   13172, 131,727 checks), and every tape of the 200 is the reference's replay at every frame (`test_replay_pack`,

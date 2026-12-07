@@ -13,8 +13,8 @@
 # splits a job's CPUs over the two sockets as it likes, and each rank uses the CPUs of its GPU's socket (4 of the
 # 7 GPUs sit on socket 0), so with 7 ranks ask for 68 CPUs per rank to give the ranks on socket 0 about 60.
 # With log replay (extensions.log_replay, the default since 2026-12-07) the job copies the scenario store into its
-# /dev/shm (below), so --mem must also hold the store (the nuPlan train split: 67 GB), and a rank holds 3 GiB more for
-# the store's maps.
+# /dev/shm (below), so --mem must also hold the store (the nuPlan train split: 67 GB), and a rank holds the store's maps
+# (0.3 GB, with NuRec's 1,739 scenes 5 GB; sim/README.md, "The maps' road lists").
 #
 # Rules of this project on the cluster (CLAUDE.md): nodes rtx-01 and rtx-06 only, at most 7 GPUs in total.
 # Exception approved by the user on 2026-11-20 (PLAN.md section 11): one full 8-GPU training run with the config of

@@ -199,11 +199,11 @@ side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/REA
   reset takes another scenario of the store, drawn by the sub-environment's own generator: a dataset by
   `ReplaySettings::dataset_weights`, then one of its scenarios, each as likely as any other. One numpy
   `random_seed` draw per sub-environment seeds that generator, as a `DriveWorker` seeds its sub-environments.
-- **The source** (`ReplaySource`, `replay_source_open`) is what a pool's tape workers share and nothing writes
-  afterwards: the store (`store.bin`, mapped read-only) and its maps, loaded once into the map cache (the four
-  nuPlan cities: 2.9 GiB and 18 s in a training rank, job 13144; about 5 GB more for the 1,201 NuRec scenes, an
-  estimate from the files' sizes). The weights must name exactly the store's datasets (`replay_dataset_weights` says
-  which they are when they do not).
+- **The source** (`ReplaySource`, `replay_source_open`) is what a pool's tape workers share: the store (`store.bin`,
+  mapped read-only) and its maps, loaded once into the map cache (the four nuPlan cities: 0.3 GB and 0.4 s in a
+  training rank; with NuRec's 1,739 scenes 5 GB and 7 s, job 13831). Afterwards the workers only add the road lists of
+  the grid cells their egos visit (`sim/README.md`, "The maps' road lists"). The weights must name exactly the store's
+  datasets (`replay_dataset_weights` says which they are when they do not).
   The open maps every page of the store in the process (`sim_replay_store_populate`), so no step of a tape worker
   takes a page fault for a tape. Left to the steps, the first touch of the tapes stalled a training's first epochs
   (`sim/README.md`, "The store's pages"). The pages are the file's page cache, which the processes that map the

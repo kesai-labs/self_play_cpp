@@ -248,6 +248,12 @@ typedef struct SimTestAgentState {
 void sim_test_agent_state(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentState *state);
 /* Test hook: the replayed agents in the frame a tape sub-environment is at (0 for a SimVecEnv without tapes). */
 int sim_test_tape_partner_count(const SimVecEnv *vec, int env_idx);
+/* Test hooks: the grid cells of a tape map, and the road list of one of them as an ego's observation gets it: the list
+ * built on demand, or with use_neighbor_cache the reference's cache entry. Returns the list's length and points *list
+ * at it (NULL or unspecified when the length is 0); the first *lane_count entries are lanes. Any number of threads. */
+struct SimTapeMaps;
+int sim_test_tape_grid_cells(const struct SimTapeMaps *maps, int map);
+int sim_test_tape_road_list(const struct SimTapeMaps *maps, int map, int cell, const uint16_t **list, int *lane_count);
 /* Test and measurement hook: an agent's goals (agent_idx as for sim_test_agent_state). Slots current_goal_idx ..
  * goal_count - 1 hold the goals still ahead of it, in the order it is to reach them (a slot below current_goal_idx
  * may hold a reached goal, or nothing when the goals did not fill the window: zeros and lane -1); current_goal_idx ==
@@ -536,10 +542,14 @@ int sim_replay_store_check_tape(const SimReplayStore *store, int scenario, char 
  * (except that the row of an ego that was removed at the end of its route, which has mask 0, lists no partner where
  * the reference lists the agents parked with it: sim/replay_tape.h, "The one difference").
  * The config: simulation_mode replay, control_mode control_sdc_only, sdc_controller policy, goal_source route,
- * init_step 0, use_neighbor_cache, scenario_length = the tapes' frames - 1, dt = the tapes' step, and
- * speed_limit_random_prob, partner_blindness_prob, phantom_braking_prob and scripted_pedestrian_ratio 0. */
+ * init_step 0, scenario_length = the tapes' frames - 1, dt = the tapes' step, and speed_limit_random_prob,
+ * partner_blindness_prob, phantom_braking_prob and scripted_pedestrian_ratio 0.
+ * use_neighbor_cache changes no result. 1: every map is loaded with the reference's road lists of all its grid cells
+ * (2026-12-07: 32 GB and over 6 minutes for NuRec's 1,739 scenes, against 5 GB and 7 s). 0, for a training: a cell's
+ * list is built when an ego's observation first asks for it (sim/fast_map.h SimNeighborCell). */
 
-/* The store's maps, loaded once per process and shared read-only by its tape SimVecEnvs. */
+/* The store's maps, loaded once per process and shared by its tape SimVecEnvs, which add road lists to them
+ * (use_neighbor_cache 0; safe from any number of threads) and write nothing else. */
 typedef struct SimTapeMaps SimTapeMaps;
 /* Checks the config against the store (see above; also that cosf and sinf give the bits the store was packed with),
  * then loads every map of the store's table from map_dir (the folder "maps" next to the store) into the map cache,

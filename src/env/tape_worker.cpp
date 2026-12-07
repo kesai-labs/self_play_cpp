@@ -69,6 +69,8 @@ SimEnvConfig tape_env_config(const SimEnvConfig &env_config, const SimReplayStor
     // a tape worker's scenarios change at every reset and its maps are the source's
     config.resample_frequency = 0;
     config.preload_map_cache = false;
+    // the maps' road lists on demand: an ego sees a small part of its map, and NuRec has a map per scene (sim_api.h)
+    config.use_neighbor_cache = false;
     return config;
 }
 

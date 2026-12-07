@@ -345,6 +345,81 @@ static SimFastMap *sim_fast_map_build(const Drive *env) {
     return map;
 }
 
+/* ---- Road lists on demand: a map without the neighbour cache ------------------------------------------------- */
+
+/* The reference's neighbour cache (use_neighbor_cache, map_data.h cache_neighbor_offsets) holds a list for every grid
+ * cell: the pool indices of the observed road entities in the cell's window, nearest cells first, lanes before road
+ * edges. Over all cells of a map that is tens of megabytes and nearly all of the time the map takes to load. Self-play
+ * spreads its agents over its few maps and needs most of it. A tape environment's ego drives along its scenario's
+ * route, and a scenario store has a map per NuRec scene: the maps of 1,739 scenes took 32 GB per rank and over 6
+ * minutes to load, without the lists 5 GB and 7 s (2026-12-07). So a tape map is loaded without the cache
+ * (sim/replay_tape.h), and a cell's list is built when an observation first asks for it, by the reference's own
+ * function: the same list, and with it the same observation. It stays until the map is unloaded.
+ *
+ * The threads of all tape workers share a map's cells. A list is complete before its pointer is published (release)
+ * and is read after the pointer was seen (acquire); when two threads build the same cell's list at once, the second
+ * drops its copy. The counts depend on the map alone, so both threads store the same values. */
+typedef struct SimNeighborCell {
+    uint16_t *pool_indices; /* owned: lane_count lanes, then the road edges; NULL until the list is built */
+    int lane_count;
+    int count;
+} SimNeighborCell;
+_Static_assert(sizeof(SimNeighborCell) == 16, "calloc's alignment keeps an entry in one cache line");
+
+/* Frees a map's cells (calloc'ed, one per grid cell) and their lists. No thread may use them any more. */
+static void sim_neighbor_cells_free(SimNeighborCell *cells, int cell_count) {
+    if (cells == NULL) {
+        return;
+    }
+    for (int i = 0; i < cell_count; i++) {
+        free(cells[i].pool_indices);
+    }
+    free(cells);
+}
+
+/* Builds and publishes a cell's list. NULL when memory runs out. */
+__attribute__((noinline, cold)) static const uint16_t *sim_neighbor_cell_build(
+    SimNeighborCell *cell,
+    Drive *env,
+    int grid_idx) {
+    /* cache_neighbor_offsets' two calls for one cell: count, then fill */
+    int lane_count = 0;
+    int count = collect_neighbor_pool_indices(env, grid_idx, NULL, &lane_count);
+    uint16_t *list = (uint16_t *) malloc((size_t) (count > 0 ? count : 1) * sizeof(uint16_t));
+    if (list == NULL) {
+        return NULL;
+    }
+    collect_neighbor_pool_indices(env, grid_idx, list, &lane_count);
+    __atomic_store_n(&cell->lane_count, lane_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&cell->count, count, __ATOMIC_RELAXED);
+    uint16_t *published = NULL;
+    if (!__atomic_compare_exchange_n(&cell->pool_indices, &published, list, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        free(list);
+        return published;
+    }
+    return list;
+}
+
+/* The list of grid cell grid_idx of env's map, built by the first call. NULL when memory runs out. */
+static inline const uint16_t *sim_neighbor_cell_list(
+    SimNeighborCell *cells,
+    Drive *env,
+    int grid_idx,
+    int *lane_count,
+    int *count) {
+    SimNeighborCell *cell = &cells[grid_idx];
+    const uint16_t *list = __atomic_load_n(&cell->pool_indices, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(list == NULL, 0)) {
+        list = sim_neighbor_cell_build(cell, env, grid_idx);
+        if (list == NULL) {
+            return NULL;
+        }
+    }
+    *lane_count = __atomic_load_n(&cell->lane_count, __ATOMIC_RELAXED);
+    *count = __atomic_load_n(&cell->count, __ATOMIC_RELAXED);
+    return list;
+}
+
 /* ---- Per-sub-environment context and scratch ----------------------------------------------------------------- */
 
 /* collision_check's view of every agent of the sub-environment, in its loop's order, taken by the fast c_step after
@@ -398,6 +473,10 @@ typedef struct SimTapeFrame SimTapeFrame; /* sim/tape_frame.h */
 typedef struct SimFastEnv {
     const Drive *env;
     const SimFastMap *map; /* NULL: no side table for this map; the functions that need one run the reference's */
+    /* The road lists of a tape map that was loaded without the neighbour cache, built on demand (SimNeighborCell; one
+     * per grid cell of env's map). NULL: the road observation reads the reference's cache (use_neighbor_cache) or runs
+     * the reference's function. */
+    SimNeighborCell *neighbor_cells;
     SimCollisionSnapshot collision;
     SimTrafficSnapshot traffic;
     /* A tape sub-environment that is reset or stepped without Agent structs for its replayed agents

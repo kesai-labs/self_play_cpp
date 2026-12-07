@@ -966,7 +966,11 @@ build/release/tests/env/env_throughput peak 32 15                               
   `src/ppo/trainer.hpp`).
 - The defaults train the best configuration with 300 B samples and log replay (section 4.3). Its scenario store,
   `experiments/log_replay_store_nuplan` (67 GB), is in the cluster's project folder only: on the dev PC a training needs
-  `extensions.log_replay=false`, as above, or another store (`src/replay/README.md`). The native FP8 products need FP8
+  `extensions.log_replay=false`, as above, or the dev PC's own store of 200 nuPlan scenarios and NuRec's 1,739 train
+  scenes (2026-12-07, 2 GB; 10 GB of host memory with 16 workers): `extensions.log_replay_store_dir=experiments/log_replay_store_local
+  extensions.log_replay_dataset_weights=nuplan=0.9,nurec=0.1`. What it was packed from is in `experiments/log_replay_data/`
+  (3.2 GB, the cluster's files by checksum): `nurec/train_bins` (all 1,744 train scenes) and `nuplan/` with the city maps
+  and the 200 scenarios, which is also the folder for the tests' `SPC_REPLAY_NUPLAN_DATA`. The native FP8 products need FP8
   tensor cores (sm_120 here); `spc_bench`'s design, FP8 mode and optimizer default to the trainer's too (`second_bf16_heads_shared native
   muon`; its measurements from before 2026-12-01 name them or had `reference disabled adamw`).
 - `runtime.profile_interval_epochs=N` prints the GPU stage table of every N-th epoch;
@@ -2426,7 +2430,8 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
 `CLAUDE.md` has the rules. A hook blocks every command that writes to a remote machine unless it begins with
 `APPROVED_NETWORK_WRITE=1`, and the prefix must be the very first thing in the command. It stands for the user's
 approval of exactly this:
-- writing inside the project folder, submitting Slurm jobs on `rtx-01` and `rtx-06` (at most 7 GPUs in total), and
+- writing inside the project folder, submitting Slurm jobs on `rtx-01` and `rtx-06` (debugging jobs: at most 7 GPUs in
+  total; an approved full run does not count towards them, user, 2026-12-07), and
   cancelling jobs this project submitted (2026-11-20);
 - a full 8-GPU training in `dev` once the user has approved that run, and the evaluations of a finished one. Every
   approval so far named one run and is used up; a full run to confirm an optimization needs the user's word again;
@@ -2509,6 +2514,9 @@ approval of exactly this:
   with the fixed `extensions.red_light_rule=lanes`, 7 ranks on `rtx-06` or `rtx-01` (a 7-GPU node was free; the
   rule of 2026-12-06: "if there is a free node use 7 gpu, else 8"), its CPU tests on `rtx-06` first, and its five
   evaluations (nuPlan and self-play in its training job, longest6 v2 and AlpaSim in `dev` after it);
+- (user, 2026-12-07, "Can we already start the full training run? Do I need to push pull before?", after its settings
+  and consequences were shown) `k_0128_1000`: `k_0127_1000`'s command with the store of both datasets, 90 % nuPlan and
+  10 % NuRec, 7 ranks on `rtx-01` or `rtx-06` in `dev`, and its five evaluations as `k_0127_1000`'s;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -2665,6 +2673,13 @@ What is left under `experiments/` there:
   2de5c1b; `k_0116_3000`, the run of commit 235d073 that was cancelled after 696 epochs. Their Slurm logs are
   `experiments/logs/train_<job>.log`, the checks' folders `experiments/scratch/half_scale_c8c1548`,
   `hang_check_c8c1548` and `bin_7b76c0b` (the programs of commit 7b76c0b).
+- The log-replay runs (2026-12-05 to 07, section 12): `k_0123_1000`, `k_0124_1000`, `k_0124_3000`, `k_0125_1000`,
+  `k_0126_3000` and `k_0127_1000` (the defaults), each with its models, `metrics.jsonl`, `programs/` and evaluations
+  (`k_0123_3000` was cancelled before it started). `scratch/log_replay_trees_records/` (6 MB, 2026-12-07) has an archive
+  for each of their six scratch trees: the source files that differ from commit 0a2a1de (the red-light rule
+  `k_0126_3000` trained with is in no commit) and the trees' logs, metrics and job scripts. The clone has the code since
+  that day; the user deleted the seven trees (48 GB, `alpasim_route` included) and the replay pages of those runs'
+  self-play evaluations (`eval/selfplay_*/*/obs_html`; `k_0127_1000` keeps its own).
 
 Every other run directory of sections 1.1, 1.5 and 1.6, the studies' trees and job scripts in `scratch/`, the Slurm
 logs, `wandb_ref/`, `port_validation_run1/`, `exp_misc/` and `tests/golden_large/` are gone, so a path into the
@@ -2859,14 +2874,14 @@ item here when it is settled.
   opengigaflow_v_1_0_0_seed_1000 weights or also called _0085_1000 run. Want to make sure my numbers match his.";
   "his": the author of the AlpaSim branch and of that evaluation, this file's reading; the scenes and settings to
   use: section 11). Nothing of it is reported to wandb.
-  *The code is in the working tree and not committed* (2026-12-04 19:45): the route teacher (`src/cosim`,
+  *The code is committed, and in the cluster's clone since 2026-12-07*: the route teacher (`src/cosim`,
   `--goal-mode alpasim_route`), `PROTOCOL=441` in the AlpaSim job, their tests and goldens
-  (`tests/golden/alpasim_route/`), the docs. On the cluster it runs from the scratch tree
+  (`tests/golden/alpasim_route/`), the docs. On the cluster it ran from the scratch tree
   `experiments/scratch/trees/alpasim_route`: the clone's commit 8376477 plus the 48 changed and new files of
   `eval/`, `src/app`, `src/cosim`, `tests/cosim` and `tests/golden/alpasim_route`, each sent on its own and compared
   by hash. Job 13087 built it there (zero warnings) and passed the five AlpaSim tests, the two Python tests of the
-  job scripts and the recorded rollouts with the seed 2000 weights (the dev PC's numbers). **Delete that tree once
-  the code is committed and pulled**; the job logs of the runs below are in its `eval/experiments/logs/`.
+  job scripts and the recorded rollouts with the seed 2000 weights (the dev PC's numbers). That tree can go
+  with the others (section 9.4); the job logs of the runs below are in its `eval/experiments/logs/`.
   *The data* (section 9.4): `experiments/alpasim_eval441/` (the 441 scenes' bins and scene links) and
   `experiments/reference_runs/opengigaflow_v_1_0_0_seed_{1000,2000,3000}/` (the converted weights; a folder each
   because the release's `final_model.pt` needed converting and its `config.yaml` holds two keys this repository's
@@ -3384,6 +3399,48 @@ item here when it is settled.
     again; in the logged scenes it counts as rarely as the first version, 14 times less than the line; no evaluation
     differs from `k_0125_1000`'s by more than one evaluation resolves, longest6's red lights within the 1 to 15 of
     the runs trained by line. Its settings are the defaults since 2026-12-07 (section 4.3).
+  - **Replay pages of `k_0127_1000`'s training scenes** (2026-12-07; user: "I want to visually see what is happening
+    during trianing"): the dev PC's `experiments/k_0127_1000/training_replays/index.html`, made by the program in
+    `experiments/scratch/training_replays/` (its `README.md`; outside the repository, on commit 0a2a1de), which plays the
+    training's workers with the final model on the CPU. What they show, measured over 5,000 replay episodes on the
+    200-scenario sample (episodes of 64.5 steps and 129 m, collisions 0.88 %, off-road 1.6 %; the training's end 65.0,
+    139, 0.91 and 0.27 %):
+    *The policy drives past red lights uncounted.* In 764 episodes (31 scenes) the logged human stands for 2 s or more
+    within 15 m of a red light that controls a lane of its route. In 319 of them (42 %, 15 scenes, in most of these
+    nearly every episode) the ego passes that light while it is red and drives on along the human's route: through a
+    turn lane, the oncoming lane or over the line itself. The latch when its centre crosses the line: 77 started with
+    the footprint on a red line (the first check judges nothing and latches it); in 67 another lane's red light holds
+    the latch, so the ego's own is never judged (the lines of an approach are collinear, the first in the list is
+    latched); in 83 its own light was judged not to be its movement (beside the line's end); 92 were undecided there and
+    not counted later. With the humans further back in the queue (up to 60 m before the line): 384 of 1,501 episodes
+    (26 %, 18 of 60 scenes), 7.7 % of all 5,000, of which the rule counted 2. Two of them step by step (`trace=2`; the
+    user's questions of 2026-12-07): *`1_random_02`* drives straight over its own red line from a standstill, in all 36
+    episodes of the scene. Its lane leads only to that light's connector, which would count at once, but the approach's
+    five lines are collinear and 15 m longer at each end, so the neighbouring lane's light, earlier in the list, is
+    latched and judged as not its own, and no other light is judged until the footprint has left the line.
+    *`1_random_01`* leaves the through lanes for the left-turn lane beside them, whose light has no recorded state,
+    passes the end of the red lines with its centre about 1 m beyond it and returns to the through lanes inside the
+    junction (24 of 31 episodes): the verdict falls at the line and is final. A fix, not started: judge every red line
+    under the footprint, each light on its own; keep a light that the agent passes beside its line, or starts on,
+    undecided until its way through the junction shows its movement. Not measured: the whole split, and the runs
+    trained by line.
+    *Collisions without contact:* 7 of 44, 6 of them in the step in which the logged heading of the other, standing car
+    flips by about 180 degrees: `check_moving_obb_collision` sweeps the corners in that car's frame, where the flip
+    moves the ego through its box. *Off-road:* 65 of 79 within the first 0.9 s, from where the log starts. Nothing of
+    this is fixed: the user's call.
+    *The ego that stops behind a bus and never drives on* (`1_random_11_singapore`; user, 2026-12-07: is the bus's
+    input or its normalisation broken?). It is not: length / 10 m and width / 5 m without a clip, 16.8 m reads 1.68, the
+    relative pose is the world's. The bus stands in the ego's lane and its logged heading is about 180 degrees off the
+    lane's in every frame, so it looks oncoming. The final model on the recorded rows with one input changed (open loop,
+    the first five steps), probability of the +4 jerk: 0.03 as recorded, 0.16 with a 7 m bus, 0.42 with the heading
+    turned, 0.70 with both, 0.72 without the bus. Once it stands, it stays: on the empty road after the bus's track ends
+    0.03, with its own stopped time set to 0 0.93; the self-play run `k_0122_3000` on the same rows 0.74 and 0.78.
+    Likely why (not tested): waiting costs 0.001 x V a step, about 0.17 for the 17 s, the log's end bootstraps the
+    value, a collision costs about 4.9, and the advantage of waiting (at most about 0.06) is below the filter's
+    threshold (0.16). Of the 24 random pages one more ego stands while the human drives (`1_random_21_boston`, 11 s, no
+    bus, cause unknown). Long vehicles: self-play spawns 0.8 to 7 m; in the 200-scenario sample 10 % of the frames have a
+    vehicle longer than 12 m within 50 m of the logged ego. Tracks with a heading jump of about 180 degrees between two
+    steps, among standing vehicles: 9 % of those up to 7 m, 9 of 29 of those above 12 m.
   - **AlpaSim without its renderer** (2026-12-06; `eval/README.md`, "AlpaSim without its renderer"): no AlpaSim
     evaluation since commit 8088a43 ran a scene (jobs 13365, 13465, 13470, 13552 and `k_0126_3000`'s in-job step).
     Without the renderer the job still declared the cameras, which AlpaSim refuses; with no camera (`spc_alpasim
@@ -3421,9 +3478,59 @@ item here when it is settled.
   Data: step 2 is done: job 13080 converted the nuPlan train split into
   `/cephfs/data/nuplan/PufferDrive_log_replay/train` (169,726 scenarios; 4 failed, "Route computation failed for
   ego vehicle"), and job 13157 packed it into the project folder's `experiments/log_replay_store_nuplan` (67.17 GB,
-  no drop; `src/replay/README.md`, "Measured"). Step 3 (NuRec) is not run. The store of a full run is packed from
-  both datasets once it is done (`src/replay/README.md` has the command; the output `experiments/log_replay_store`),
-  then `spc_replay_pack check`.
+  no drop; `src/replay/README.md`, "Measured"). Step 3 (NuRec's conversion) is not needed: a colleague's folder has the
+  bins of all 1,744 train scenes (user, 2026-12-07, with its path and scene lists from that colleague, asking for the
+  commands to bring them into our format), made on 2026-11-05 with the converter versions step 3 pins. It holds 2,202
+  scenes, AlpaSim's 441 evaluation scenes among them, so the packer gets links to the train scenes alone. Every lane's
+  speed limit is 130 km/h, as in the evaluation's bins: overspeed costs nothing below that. 37 of the 1,744 fail the
+  converter's replay check and 8 its source check; they stay in. The user linked the scenes and submitted the packing on
+  2026-12-07 (job 13829: 1,739 of the 1,744 packed, 5 too short, `src/replay/README.md`, "Measured"), with:
+  ```bash
+  cd /cephfs/home/bjaeger/self_play_cpp
+  D=/cephfs/home/ddacol/repro65/alpasim-training
+  B=$D/data/challenge/bins_2202_130kmh_ndshoulders_stopmark
+  N=experiments/log_replay_data/nurec/train_links
+  mkdir -p $N
+  ls $B | grep '\.bin$' | grep -F -f <(sed 's/^clipgt-//' $D/scene_splits/train_1744.txt) | sed "s|^|$B/|" | xargs ln -s -t $N
+  ls $N | wc -l    # must print 1744
+  sbatch -p low -w rtx-01 -c 64 --mem=64G -t 60 -J pack_nuplan_nurec -o experiments/logs/pack_nuplan_nurec_%j.log --wrap '
+  set -e
+  pack=$(bash eval/scripts/slurm/build_spc_program.sh spc_replay_pack | tail -n 1)
+  data=experiments/log_replay_data
+  store=experiments/log_replay_store_nuplan_nurec
+  rm -rf $store.part
+  $pack pack --output $store.part --threads 64 \
+      --nuplan /cephfs/data/nuplan/PufferDrive_log_replay/train \
+      --nuplan-city $data/nuplan/city --nuplan-city-source-ids $data/nuplan/city_source_ids \
+      --nurec $data/nurec/train_links
+  $pack check $store.part
+  mv $store.part $store'
+  ```
+  A trial with 80 random train scenes on the dev PC. The logged drivers in them (`replay_audit tape ... expert retire
+  spacing=35,350 rule=lanes`, 3,000 episodes): no red light and no collision, off-road 1.2 %, stop signs 2.9 %, 3.00
+  goals per km.
+  *What NuRec costs a training* (2026-12-07; 2 ranks with 68 CPUs each on `rtx-06`, 20 epochs from `k_0127_1000`'s final
+  model, nuPlan alone against 90 % nuPlan and 10 % NuRec; job 13830, commit 0a2a1de): the 1,743 maps took 387 s to load
+  in every rank and 32 GB of host memory per rank (`profile/host_memory_gib`, which adds up the ranks: 133.6 against 73.9
+  GiB for the two), because each map had the reference's road lists of all its grid cells. SPS 7.95 M against 8.34 M: the
+  update takes 6 % longer because more transitions pass the advantage filter (kept fraction 0.374 against 0.351; the model
+  has not seen NuRec), the rollout 2.7 %.
+  *Road lists on demand* (2026-12-07, uncommitted; `sim/README.md`, "The maps' road lists"): a tape map's lists are built
+  for the cells the egos visit. NuRec's maps then take 5 GB per rank and all maps load in 6.6 s (nuPlan's alone in 0.4
+  instead of 18 s; job 13831). The whole suite passes on the dev PC, `test_replay_tape` also on the 200 real scenarios.
+  Old (commit 0a2a1de) against new programs in one allocation (job 13832, one rank, 20 epochs): both datasets and nuPlan
+  alone give the same 83 logged values in every epoch, bit for bit; nuPlan's rollout 1.566 against 1.609 s. The pair with
+  NuRec has no clean speed (the new program ran while job 13831 used the node). Two allocations do not compare: what a
+  training computes depends on the CPUs a rank gets (the maps are dealt out by cache domain, section 6.3), and the speed
+  on whether two ranks share a socket. Also clean: TSan on `test_replay_tape` and `test_env_pool_replay`, the 11 new
+  mutations of `tests/replay/mutate_replay_tape.py`.
+  *The full run* `k_0128_1000` (job 13838, on `rtx-01` since 2026-12-07 14:44, longest6 v2 and AlpaSim jobs 13839 and 13840
+  behind it; submitted with `experiments/scratch/nurec_check/submit_k_0128_1000.sh`): `k_0127_1000`'s command (7 ranks, seed 1000, 300 B samples) with
+  `extensions.log_replay_store_dir=experiments/log_replay_store_nuplan_nurec` and
+  `extensions.log_replay_dataset_weights=nuplan=0.9,nurec=0.1`, tag `nuplan90_nurec10_300b_7gpu`, from the clone at commit
+  0a2a1de: without the road lists on demand, which change no number, so each start loads the maps for 6.5 minutes and a
+  rank holds 35 GiB. nuPlan and self-play in its training job, longest6 v2 and AlpaSim after it. Told to the user before:
+  each NuRec scene is replayed about 65,000 times in it, a nuPlan scenario about 6,000 times, and NuRec's 130 km/h limits.
   *What it is.* Next to the 128 self-play workers of a rank, replay workers whose sub-environments each hold one
   logged scenario: the ego is the policy's, every other agent replays its log, and the rows train together with the
   self-play rows. Off by default until 2026-12-07 (`extensions.log_replay`), and off means the bytes of a training
@@ -3449,8 +3556,8 @@ item here when it is settled.
   *Memory a run with the option needs more:* the rollout holds a quarter more rows, on a rank of the production
   shape 20,971,520 instead of 16,777,216, so its observations take about 32.2 GiB of device memory instead of
   25.75 (section 6.8; measured in job 13144: 52.2 GiB allocated on a rank's GPU against 45.5). Each rank loads the
-  store's maps: 2.9 GiB of host memory for the four city maps (measured), about 5 GB more for the 1,201 NuRec
-  scenes (an estimate). The store is mapped by every rank and held once per node: in the job's `/dev/shm`, whose
+  store's maps: 0.3 GB of host memory for the four city maps, 5 GB more for NuRec's 1,739 scenes (2026-12-07,
+  `sim/README.md`, "The maps' road lists"). The store is mapped by every rank and held once per node: in the job's `/dev/shm`, whose
   pages count against the job's `--mem` (the nuPlan split: 67 GB, with NuRec somewhat more), or in the page cache
   when the ranks read it from CephFS. `profile/host_memory_gib` counts it once.
   *Data, which the user runs.* The converter is the user's checkout `/cephfs/home/bjaeger/py123d_flow`
@@ -3515,8 +3622,7 @@ item here when it is settled.
   address still answers after the rename is not checked); the last stage needs a built PufferDrive checkout, and the
   scene files and `metadata.jsonl` are written before it.
   *Not measured yet:* self-play's SPS with the option off after the changes to the simulator's collision check
-  (one branch more per check; needs an idle machine), the memory and the loading time of the NuRec scenes' maps
-  per rank (the four city maps: 2.9 GiB and 18 s), the staging on a node without the store in its page cache, how
+  (one branch more per check; needs an idle machine), the staging on a node without the store in its page cache, how
   the kept share of the replay rows moves over a training.
 - **The nuPlan evaluation is six times faster since commit 449320c, and checked through the site scripts** (user,
   2026-12-04: "Try speeding it up then", and whether more than 384 workers help; section 8.1 has the measurements
