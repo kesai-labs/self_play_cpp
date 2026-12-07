@@ -363,4 +363,10 @@ std::string alpasim_camera_config_yaml(int width, int height, bool render_video)
     return out;
 }
 
+std::string alpasim_headless_camera_config_yaml() {
+    // the keys of alpasim_camera_config_yaml with empty camera lists: lists replace the defaults' in Hydra's merge
+    return "# @package _global_\n\nruntime:\n  simulation_config:\n    cameras: []\n  extra_cameras: []\n"
+           "eval:\n  video:\n    render_video: false\n    camera_ids_to_render: []\n    render_driver_bev: true\n";
+}
+
 }  // namespace spc

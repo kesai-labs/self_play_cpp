@@ -296,3 +296,19 @@ TEST_CASE(the_camera_group_is_the_hosts) {
     with_video.replace(at, std::string("render_video: false").size(), "render_video: true");
     CHECK_EQ(spc::alpasim_camera_config_yaml(640, 360, true), with_video);
 }
+
+TEST_CASE(the_headless_group_sets_the_camera_groups_keys_to_no_camera) {
+    const std::string headless = spc::alpasim_headless_camera_config_yaml();
+    CHECK_EQ(headless, std::string("# @package _global_\n\nruntime:\n  simulation_config:\n    cameras: []\n"
+                                   "  extra_cameras: []\neval:\n  video:\n    render_video: false\n"
+                                   "    camera_ids_to_render: []\n    render_driver_bev: true\n"));
+    // the camera group's keys, each list empty: the defaults' cameras cannot survive Hydra's merge
+    const std::string cameras = spc::alpasim_camera_config_yaml(640, 360, false);
+    for (const char *key : {"# @package _global_\n", "\nruntime:\n  simulation_config:\n    cameras:", "\n  extra_cameras:",
+                            "\neval:\n  video:\n    render_video: false\n    camera_ids_to_render:",
+                            "    render_driver_bev: true\n"}) {
+        CHECK(cameras.find(key) != std::string::npos);
+        CHECK(headless.find(key) != std::string::npos);
+    }
+    CHECK(headless.find("logical_id") == std::string::npos);
+}

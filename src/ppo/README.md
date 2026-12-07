@@ -8,7 +8,7 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
 | `ppo_update.{hpp,cpp}` | Gradient of one minibatch in chunks (`ppo_accumulate_minibatch`), clipped AdamW step, or Muon on the hidden matrices with AdamW on the rest (`ppo_optimizer_step`), cosine schedule. | 485-549, 241-282 |
 | `ppo_epoch.{hpp,cpp}` | One update over a rollout: GAE, advantage filter, permutations, minibatch loop, loss statistics. | 551-693 |
 | `checkpoint.{hpp,cpp}` | Model files, trainer state, final model. | 310-324, 750-811 |
-| `trainer.{hpp,cpp}` | Set-up, the epoch loop, metrics, logging, resume. | 144-308, 695-748, 1300-1445 |
+| `trainer.{hpp,cpp}` | Set-up, the epoch loop, metrics, logging, resume; log-replay workers beside self-play ("Log replay"). | 144-308, 695-748, 1300-1445 |
 | `policy_config.{hpp,cpp}` | `trainer_policy_shape`: the policy a configuration describes, for an observation layout (the trainer's, and the evaluation's with more slots per row). | `load_policy` |
 | `numa_binding.{hpp,cpp}` | A rank's process bound to its GPU's socket (the trainer and `spc_eval`). | 1244-1290 |
 
@@ -110,11 +110,12 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   waits for the GPU (`runtime.reserve_driver_core`). `vec.batch_size: auto` is a quarter of the workers when such
   a batch has at least 16,384 agents or the rank has fewer cores than half of the workers, else half as in the
   reference (`choose_workers_per_batch`).
-- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*` are
-  ours: seconds per log window and rank for the rollout (mean over the ranks, the slowest and the fastest rank's,
-  and the slowest rank's index, `profile/rollout_slowest_rank`: every rank waits for the slowest), the update,
-  the wait for the simulator and the GPU part of the rollout; `profile/rollout_received_ahead_fraction`; the
-  utilisation metrics of the point above; and `profile/host_memory_gib` (resident memory of all ranks together).
+- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*` and
+  `log_replay/*` ("Log replay" below) are ours. `profile/*`: seconds per log window and rank for the rollout (mean
+  over the ranks, the slowest and the fastest rank's, and the slowest rank's index, `profile/rollout_slowest_rank`:
+  every rank waits for the slowest), the update, the wait for the simulator and the GPU part of the rollout;
+  `profile/rollout_received_ahead_fraction`; the utilisation metrics of the point above; and
+  `profile/host_memory_gib` (resident memory of all ranks together, the log-replay store counted once).
 - `losses/discounted_returns` is CaRL's, not the reference's (the user's request, 2026-11-26). CaRL logs it as
   `charts/discounted_returns` in `carla_closed_loop/team_code_roach/dd_ppo.py` and as `losses/discounted_returns`
   in ppo.cpp's `src/carla/ac_ppo_carla.cpp`. Here it is the mean, over the rollout's valid transitions, of the
@@ -147,6 +148,66 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   whatever the setting says, and prints "rank r: the env workers are not pinned, so each of the N runs on a thread
   of its own" instead (`a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_uses`).
 
+## Log replay
+`extensions.log_replay` (not in the reference; off by default, and off changes nothing: `test_trainer_log_replay`)
+trains the same policy on logged scenarios beside self-play. In a logged scenario only the ego is the policy's;
+every other agent replays its log (`sim/sim_api.h`, "Tape environments"; `src/env/README.md`, "Tape workers"; the
+data and its store: `src/replay/README.md`).
+
+- **Workers.** Every env batch gets `trainer_replay_workers_per_batch` replay workers beside its self-play workers:
+  `extensions.log_replay_ratio` times the batch's self-play workers, rounded, at least one. The default 0.25 gives 4
+  beside the 16 of a production batch, per rank 32 replay workers of 1,024 single-ego scenarios beside 128 self-play
+  workers of 1,024 agents: 75 B replay steps beside 300 B self-play steps. A replay worker has `env.num_agents` rows,
+  one sub-environment each. The start-up line "log replay: N replay workers x ..." says what the rounding gave.
+- **Rows.** An env batch's rows are its self-play workers' rows, then its replay workers' rows
+  (`RolloutBuffer::replay_batch_agent_count` of `batch_agent_count`), so transition `t` is a replay row when
+  `t % batch_agent_count >= batch_agent_count - replay_batch_agent_count`. The self-play workers keep the seeds they
+  have without the option (the pool spawns theirs first). Their sampled actions differ all the same: sampling is
+  keyed by the agent row, and the rows of every batch but the first move back by the replay rows before them.
+- **What counts as a step.** Self-play's rows alone: `train.total_timesteps`, the step counter and the `step` of a
+  log line, `SPS`, the schedules (`ResolvedSizes::schedule_epochs`) and `environment/*`. A run with log replay has
+  the epochs, the learning rates, the checkpoints and the x axis of the same run without it.
+  `ResolvedSizes::batch_size` stays the self-play transitions of an epoch; `rollout_transitions` (`batch_size` plus
+  `replay_agents * horizon`) sizes the rollout, the selection and the update's buffers.
+- **The update** treats a replay row as any other: advantages per row, mask 0 out, one advantage filter over all
+  rows with mask 1, minibatches drawn from everything it kept. `losses/*` are over all rows. An epoch therefore has
+  more minibatches and optimizer steps than without the option, by the replay rows' share of the kept rows.
+- **MFU** counts every row's forward pass in the rollout and every trained transition, the replay rows included.
+  `profile/rollout_simulator_utilization` does not: the simulator peak is measured with the self-play workers alone,
+  before the replay settings reach the pool, and the metric divides the self-play steps by it, so it falls by the
+  replay workers' share of the CPUs.
+- **The collectors' GPU slots** (`runtime.collector_gpu_slots: auto`) follow a batch's self-play rows, so a
+  production batch with its 4,096 replay rows still shares the GPU with one other batch.
+- **Metrics** (`log_replay/*`, only with the option, pooled over the ranks):
+
+  | Metric | What it is |
+  |---|---|
+  | `log_replay/agent_steps` | Replay rows collected so far, all ranks: the line's `step` times replay agents per self-play agent. |
+  | `log_replay/SPS` | Replay rows per second of the window (`SPS` is self-play's; their sum is what the machine collects). |
+  | `log_replay/masked_fraction` | Share of the replay rows with mask 0 (an ego between its episode's end and the next episode's first step). |
+  | `log_replay/kept_fraction` | Share of the replay rows with mask 1 that the advantage filter kept (`losses/kept_fraction` is the same over all rows). |
+  | `log_replay/kept_share` | Replay rows among all kept rows: the replay data's share of what the update trained on. |
+  | `log_replay/replayed_agents` | Replayed agents in the scene per simulated step. |
+  | `log_replay/lean_step_fraction` | Share of the simulated replay steps that read their replayed agents from the store instead of copying each into an `Agent` struct (`sim/README.md`, "The lean step"). 1 in a training; below 1 the replay rows cost about twice as much. |
+  | `log_replay/not_at_fault_collision_rate` | Only with `extensions.log_replay_at_fault_collisions_only`: episodes that a collision the ego was not at fault for ended, per episode begun in the window. |
+  | `log_replay/<name>` | The replay workers' own `environment/<name>`: `score`, `collision_rate`, `offroad_rate`, `episode_length`, `episode_return`, `num_goals_reached` and the rest. |
+
+  The counts behind the three filter metrics come from `spc_count_batch_tail_rows` over the valid and the kept
+  transitions (`EpochResult::replay_valid_count`, `replay_kept_count`); the two after them from the tape workers'
+  `SimTapeStats` (`env_pool_drain_replay`).
+- **Start-up.** When the pool is made, each rank opens the store, maps every page of it (so that no step of the
+  rollout takes a page fault for a tape: `src/env/README.md`, "The source") and loads its maps; a store directory
+  without a store, a store whose file cannot be read to its end, or `extensions.log_replay_dataset_weights` that do
+  not name exactly the store's datasets, ends the start with the reason in the message ("creating the environments:
+  ..."). Each rank then prints "rank r: log replay: store ...: N scenarios on M maps; episodes: ...; 66 steps of
+  0.3 s; collisions: ...; N tape workers, ..." and "rank r: log replay: the store's 67.17 GB mapped in N s, its 4
+  maps loaded in M s".
+- **Memory.** The store's pages are the file's page cache: every rank maps all of them and the ranks share them,
+  so the machine holds the store once, and a job needs that much memory on top (the whole nuPlan train split:
+  67 GB). Each rank's resident size includes the store; `profile/host_memory_gib` counts it once.
+- **Files.** Nothing new: the trainer state does not record the option, and a run continues with or without it
+  (`a_relaunched_run_with_log_replay_resumes`), for example a self-play model with log replay added.
+
 ## Tests
 `tests/ppo/`: `test_ppo_kernels` (GAE against the reference op, sampling, selection), `test_ppo_update` (loss
 gradients, minibatch gradient, AdamW steps against PyTorch; for a shared network the minibatch gradient and the
@@ -161,5 +222,8 @@ its advantages, `tests/golden/README.md`),
 2^31 stored activations), `test_checkpoint` (also: a trainer state records its optimizer and is refused for the
 other one), `test_trainer` (also a run with Muon: reproducible, recorded, continued, refused by AdamW; end to end with
 the real simulator on the eight
-evaluation maps), `test_multi_rank` (two ranks under `mpirun` on one GPU: they train in sync, and a run whose
-ranks differ is ended).
+evaluation maps), `test_trainer_log_replay` (the trainer with `extensions.log_replay` on a store packed from the
+fixtures of `tests/replay`: replay rows are trained on and are not steps, the `log_replay/*` metrics, the same model
+in every collection mode, resuming with and without the option, the at-fault option's metric, the start-up lines
+and refusals, and that the option's other settings change nothing while it is off), `test_multi_rank` (two ranks
+under `mpirun` on one GPU: they train in sync, and a run whose ranks differ is ended).

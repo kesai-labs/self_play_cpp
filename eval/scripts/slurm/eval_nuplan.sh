@@ -136,7 +136,10 @@ if [ -n "$STAGE_DIR" ]; then
             || { echo "could not copy the databases that $SPLIT_LOGS names from $DB_DIR to $STAGED/databases"; exit 1; }
         DB_DIR=$STAGED/databases
     fi
-    cp -r "$NUPLAN_MAPS_ROOT"/* "$STAGED/maps/" || { echo "could not copy the maps of $NUPLAN_MAPS_ROOT"; exit 1; }
+    # --no-preserve=mode: the maps' folders may be read-only (kesai's are), and copies with their modes cannot be
+    # emptied by the rm of the EXIT trap ("Permission denied" for every file, job 13361)
+    cp -r --no-preserve=mode "$NUPLAN_MAPS_ROOT"/* "$STAGED/maps/" \
+        || { echo "could not copy the maps of $NUPLAN_MAPS_ROOT"; exit 1; }
     cp -p "$CITY_BIN_DIR"/nuplan__* "$STAGED/city_bins/" || { echo "could not copy the city bins of $CITY_BIN_DIR"; exit 1; }
     cp -p "$CKPT" "$STAGED/run/" || exit 1
     for run_settings in config_full.yaml config.yaml; do  # the server reads the model's design from them

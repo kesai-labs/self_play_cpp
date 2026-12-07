@@ -6,11 +6,12 @@
  * tape of the scenario store (sim/replay_store_format.h), the map one of the store's maps, which stay loaded
  * (SimTapeMaps), and a reset points the sub-environment at another tape. What an episode shows is, bit for bit, the
  * first episode of a reference environment created on that scenario with the same seed
- * (tests/replay/test_replay_tape.cpp compares observations, rewards, terminals, truncations, masks and logs).
+ * (tests/replay/test_replay_tape.cpp compares observations, rewards, terminals, truncations, masks and logs), with
+ * one exception in rows that nothing trains on: the partner slots of a removed ego (below, "The one difference").
  *
  * Included by sim.c after what it uses (sim_fill_drive_config, sim_map_cache_config, struct SimVecEnv,
- * sim_fast_map_acquire) and before the SimVecEnv functions, which hand a tape SimVecEnv's calls to this file
- * (SimVecEnv.tape). The co-simulation and viewer functions of sim_api.h are not for a tape SimVecEnv.
+ * sim_fast_map_acquire, sim/tape_frame.h) and before the SimVecEnv functions, which hand a tape SimVecEnv's calls to
+ * this file (SimVecEnv.tape). The co-simulation and viewer functions of sim_api.h are not for a tape SimVecEnv.
  *
  * How it works:
  *  - Every sub-environment has its own Drive, filled from the config as sim_init_drive fills one, without init():
@@ -18,10 +19,24 @@
  *    (sim_tape_switch), which also seeds the sub-environment as a new environment is seeded.
  *  - The agents of all sub-environments of one SimVecEnv are one array (SimTapeVec.agents): entry i is
  *    sub-environment i's ego and stays where it is; the entries behind the egos are the partners of the
- *    sub-environment that is being reset or stepped. Before a step the partners of the next frame are copied from
- *    the tape's frame block into those entries (sim_tape_place_partners), in the block's order, which is the
- *    reference's agent order without the agents that are not valid in the frame. The reference's own c_step (or
- *    its fast version) then runs with no replayed agent left to move (expert_static_agent_count 0).
+ *    sub-environment that is being reset or stepped, entry j the j-th replayed agent of its frame's block, whose
+ *    order is the reference's agent order without the agents that are not valid in the frame. Before a step the
+ *    frame view is pointed at the next frame (sim_tape_enter_frame, sim/tape_frame.h), and the reference's own
+ *    c_step (or its fast version) runs with no replayed agent left to move (expert_static_agent_count 0).
+ *  - The lean step, which is how a training steps: the replayed agents are not copied into their entries at all.
+ *    The fast paths read them from the frame's arrays through the thread's context (SimFastEnv.tape_frame): the
+ *    pre-test of collision_check, the partner scan of the observation and the rows of the partners it keeps. An
+ *    entry is filled (sim_tape_frame_agent) only for a replayed agent that passes the collision pre-test, for the
+ *    reference's box test and what follows a hit. With 70 replayed agents in a frame that is 4 KB of the tape read
+ *    per step in place of 57 KB of Agent structs written and read again, which did not fit the first-level cache
+ *    (2026-12-04: a replay row cost 2.3 to 2.7 self-play rows, src/replay/README.md). The traffic controls are the
+ *    same for a whole scenario, so what the fast step and the fast observation gather from them at every step is
+ *    gathered at the switch (sim_tape_point_traffic), and what they compute from the config alone when the worker
+ *    is created.
+ *    A step is lean when the fast paths run for the sub-environment (sim_fast_env_for) with a side table of its
+ *    map and the config does not ask for the evaluation metrics, whose compute_agent_ttc reads every agent. Else,
+ *    and with SimTapeOptions.place_all_partners, every replayed agent of the frame is copied into its entry before
+ *    the step, and the simulator's functions read them there.
  *  - A reset is c_reset's replay path, transcribed (sim_tape_reset): c_reset itself would recompute the map's speed
  *    limits, which here are one read-only array per map, and re-pose the replayed agents from logs they do not have.
  *  - A SimVecEnv is stepped by one thread, so its sub-environments share one fast-path context (SimVecEnv.fast[0])
@@ -31,16 +46,29 @@
  *  1. An agent that is not valid in a frame is parked at INVALID_POSITION with sim_valid 0 (invalidate_agent). The
  *     reference's loops over all agents skip it: collision_check and its snapshot by sim_valid and the position, the
  *     observation's partner scan by its range test (the packer drops a scenario with a valid pose near
- *     INVALID_POSITION), compute_agent_ttc by the position. Their results depend on the order of the remaining
- *     agents, which is kept, and on agent indices only through the ego's first_collision_partner_idx (3).
+ *     INVALID_POSITION; the ego must be in the scene for this, see "The one difference"), compute_agent_ttc by the
+ *     position. Their results depend on the order of the remaining agents, which is kept, and on agent indices only
+ *     through the ego's first_collision_partner_idx (3).
  *  2. What a valid replayed agent holds at a frame is in the frame's block, computed by the reference's own functions
  *     when the store was packed (sim_replay_track_state), cosf and sinf included: sim_tape_maps_load refuses a store
  *     packed where they give other bits. seconds_stopped is c_step's own sum: the partners are placed with the value
  *     of the step before, and c_step adds dt or clears it as it does for every agent.
  *  3. first_collision_partner_idx is an index into the agents, and a partner's entry changes from frame to frame.
  *     The sub-environment keeps the partner's track and points the index at the track's entry of the current frame
- *     before each step, or at a spare entry with the track's type when the track is not in the frame (the type is
- *     all the reference reads through the index: the pedestrian-collision log of compute_rewards).
+ *     before each step, or at a spare entry when the track is not in the frame, and gives that entry the track's
+ *     type (the type is all the reference reads through the index: the pedestrian-collision log of
+ *     compute_rewards).
+ *  6. The lean step. What reads a replayed agent in a step or reset with the fast paths and without the evaluation
+ *     metrics: the collision snapshot and collision_check with its box test, is_at_fault_collision for the agent
+ *     collision_check returned, compute_rewards (the type behind first_collision_partner_idx), the observation's
+ *     partner scan and rows, and c_step's update of every agent's seconds_stopped, which only the rows read. Each
+ *     has its lean form: collision_check_tape_avx512 (sim/fast_step.h) runs the pre-test on the frame's arrays and
+ *     fills the entry of an agent that passes it, so the box test, the at-fault rule and the index it returns see
+ *     the Agent the copy would have made; the type is set as (3) says; the scan reads the frame's positions and the
+ *     rows take their fields from the frame, seconds_stopped as c_step's update leaves it
+ *     (sim_tape_frame_seconds_stopped). The ego is the only policy agent, so leaving it out of both scans is the
+ *     reference's skipping of the agent itself. The traffic lists and the observation's arrays hold what the
+ *     per-step versions compute, by the same functions.
  *  4. The random streams: a switch seeds as my_reseed and init do, so the first reset draws the second episode seed
  *     of the stream, as a new environment's does. set_start_position draws reward coefficients for the ego and then
  *     for every typed replayed agent that is valid at frame 0; the tape's header has their number and the reset
@@ -49,13 +77,26 @@
  *  5. A new environment's init leaves nothing else that its first reset does not overwrite: c_reset re-poses the
  *     ego from its log and resets its metrics, state, coefficients, dynamics and goals.
  *
+ * The one difference: an ego that comes to the end of its route is removed (generate_new_goals_from_route retires it
+ * once less than goal_radius of the route is left) and is parked at INVALID_POSITION itself. There the reference's
+ * partner scan finds the replayed agents that are not in the frame, parked at the same position, and its
+ * observation lists up to obs_slots_partners_n of them as partners at distance zero. A tape environment has only the
+ * agents of the frame: the row of a removed ego lists no partner (zeros in the partner slots and in their count).
+ * Nothing trains on such a row: it has mask 0, which keeps it out of the loss and makes the transition into it a
+ * terminal one for the advantages (src/gpu/kernels/ppo.cu advantages_kernel), and every step of a removed ego has a
+ * terminal, so the row is never a truncation's bootstrap either (rollout step: truncation && !terminal). The test
+ * holds both to it (compare_row) and compares everything else in those rows.
+ *
  * Assumptions about sim/drive (re-check them whenever it changes; the tests fail when they break):
  *   - c_reset's replay path (drive.h, from `env->autoreset_pending = 0` to its end, without the timestep == 0
  *     shortcut and without sample_zone_speed_limits) is what sim_tape_reset transcribes, and init's draws from
  *     rng_state are what sim_tape_init_draws makes (begin_episode_rng, remove_bad_trajectories' and init's
  *     set_start_position, generate_new_goals_from_route).
  *   - c_step reads replayed agents only through env->agents and the two index lists, and moves them only through
- *     expert_static_agent_indices.
+ *     expert_static_agent_indices; with the fast paths and without the evaluation metrics it reads them only where
+ *     "Why the results are the reference's" (6) lists (drive.h: collision_check, is_at_fault_collision,
+ *     compute_rewards_gigaflow and compute_rewards_carl, write_partner_obs, c_step; is_shared_policy_collision
+ *     reads a replayed agent's first_collision_partner_idx, which is the entry's own -1).
  *   - Nothing in a step or reset of replay mode writes the ego's log or route, the traffic controls, the road
  *     elements or lane_speed_limit_mps (they are the store's read-only mapping and the maps' shared data).
  *   - sample_zone_speed_limits without randomization depends on the map only.
@@ -293,8 +334,11 @@ typedef struct SimTapeEnv {
     const SimReplayTapeHeader *tape;  /* the scenario being played; NULL before the first reset */
     const SimReplayTapeFrame *frames; /* the tape's frame table */
     const unsigned char *track_types; /* the tape's agent types by track */
-    const uint16_t *partner_tracks;   /* the tracks of the partners placed last: the current frame's block */
+    const uint16_t *partner_tracks;   /* the tracks of the frame the sub-environment is at: its block's */
     uint32_t partner_count;
+    uint32_t frame;                   /* the frame the sub-environment is at */
+    SimTapePhase phase;               /* of the replayed agents' seconds_stopped (sim/tape_frame.h) */
+    int lean;                         /* the frame's replayed agents were not copied into their entries */
     uint32_t scenario;
     uint64_t seed;                    /* the seed the scenario was switched in with (Drive.init_seed) */
     uint32_t collision_track;         /* the ego's first collision partner of the episode, or SIM_REPLAY_NO_TRACK */
@@ -306,6 +350,15 @@ typedef struct SimTapeEnv {
     Rng scenario_rng;                 /* draws each episode's scenario and seed */
     TrafficControlElement *traffic;   /* [traffic_capacity]: the scenario's traffic controls, pointing into the tape */
     uint32_t traffic_capacity;
+    /* The lean step: the scenario's traffic lights and stop signs as the fast step reads them
+     * (sim_take_traffic_snapshot with red_any_state), and its traffic controls as the observation's scan does
+     * (sim_traffic_control_scan_arrays; scan_capacity entries each, in one allocation). */
+    SimTrafficSnapshot traffic_lists;
+    float *scan_mid_x;
+    float *scan_mid_y;
+    float *scan_mid_z;
+    int *scan_considered;
+    uint32_t scan_capacity;
     Log log;                          /* Drive.logs: the ego's log of the episode */
 } SimTapeEnv;
 
@@ -318,6 +371,14 @@ struct SimTapeVec {
                                    being reset or stepped */
     int *indices;               /* [env_count + partner_capacity]: 0, 1, 2, ...; the index lists point into it */
     float *seconds;             /* [max_frame_count + 1]: seconds_stopped after k stopped steps, dt added k times */
+    SimTapeFrame frame;         /* the frame of the sub-environment being reset or stepped (sim_tape_enter_frame) */
+    int place_all_partners;     /* SimTapeOptions: no lean step */
+    int ego_follows_log;        /* SimTapeOptions: the ego replays its log (measurements) */
+    /* The lean step: what the fast observation computes from the config alone (sim/fast_observations.h). */
+    float *partner_row_divisors;  /* [sim_partner_value_capacity] */
+    uint16_t *partner_row_capped; /* [sim_partner_value_capacity / 16] */
+    float *coef_lo;               /* [SIM_COEF_CAPACITY] */
+    float *coef_denom;            /* [SIM_COEF_CAPACITY] */
     Drive *drives;              /* [env_count]: SimVecEnv.envs[i] = &drives[i] */
     SimTapeEnv *envs;           /* [env_count] */
     uint32_t dataset_count;
@@ -340,18 +401,6 @@ static int sim_tape_fast_maps_complete(const SimVecEnv *vec) {
         }
     }
     return 1;
-}
-
-/* A broken invariant of this file or a store that did not pass sim_replay_store_check_tape: a step has no way to
- * report it, and going on would train on garbage. */
-__attribute__((noreturn, format(printf, 1, 2))) static void sim_tape_abort(const char *format, ...) {
-    va_list arguments;
-    va_start(arguments, format);
-    fprintf(stderr, "sim: tape environment: ");
-    vfprintf(stderr, format, arguments);
-    fprintf(stderr, "\n");
-    va_end(arguments);
-    abort();
 }
 
 /* The scenario and the seed of a sub-environment's next episode: a dataset by weight, one of its scenarios, and the
@@ -379,110 +428,66 @@ static void sim_tape_burn_reward_draws(Drive *env, uint32_t count) {
     }
 }
 
-/* The partners of the tape's `frame` into the entries behind the egos, as the reference's replayed agents are at
- * that frame (sim/replay_store_format.h says what a block holds). before_step: seconds_stopped is the value of the
- * step before, which c_step's own update turns into the frame's; else the frame's. */
-static void sim_tape_place_partners(const SimTapeVec *tv, Drive *env, SimTapeEnv *te, uint32_t frame,
-                                    int before_step) {
-    const unsigned char *base = (const unsigned char *) te->tape;
-    const uint32_t count = te->frames[frame].count;
-    if (count >= (uint32_t) tv->partner_capacity) {
+/* Sub-environment env_idx is at the tape's `frame` from here on: by a reset (stepping 0, frame 0) or by the step
+ * that is about to run. Points the SimVecEnv's frame view at it and gives the simulator the frame's replayed agents:
+ * lean, through the thread's context (the fast paths read the view), or as Agent structs in the entries behind the
+ * egos, which every function can read. The file comment says when a step is lean. */
+static void sim_tape_enter_frame(SimVecEnv *vec, int env_idx, uint32_t frame, int stepping) {
+    SimTapeVec *tv = vec->tape;
+    SimTapeEnv *te = &tv->envs[env_idx];
+    Drive *env = vec->envs[env_idx];
+    SimFastEnv *fast = &vec->fast[0];
+    SimTapeFrame *view = &tv->frame;
+    const int lean = !tv->place_all_partners && sim_fast_env_for(env) == fast && fast->map != NULL
+        && !env->compute_eval_metrics;
+    /* a copy made before a step still gets c_step's update of seconds_stopped; the lean step has no copy to update */
+    const SimTapePhase phase = !stepping ? SIM_TAPE_AT_RESET : lean ? SIM_TAPE_STEPPED : SIM_TAPE_BEFORE_STEP;
+    sim_tape_frame_point(view, te->tape, te->frames, te->track_types, frame, phase);
+    if (view->count >= (uint32_t) tv->partner_capacity) {
         sim_tape_abort("scenario %u frame %u has %u partners, the store's header says at most %d", te->scenario, frame,
-                       count, tv->partner_capacity - 1);
+                       view->count, tv->partner_capacity - 1);
     }
-    te->partner_count = count;
-    te->partner_tracks = NULL;
-    env->static_agent_count = (int) count;
-    env->num_agents = env->active_agent_count + (int) count;
-    if (count == 0) {
+    te->partner_count = view->count;
+    te->partner_tracks = view->track;
+    te->frame = frame;
+    te->phase = phase;
+    te->lean = lean;
+    env->static_agent_count = (int) view->count;
+    env->num_agents = env->active_agent_count + (int) view->count;
+    if (lean) {
+        view->traffic = &te->traffic_lists;
+        view->tc_mid_x = te->scan_mid_x;
+        view->tc_mid_y = te->scan_mid_y;
+        view->tc_mid_z = te->scan_mid_z;
+        view->tc_considered = te->scan_considered;
+        fast->tape_frame = view;
         return;
     }
-    const void *block = base + te->frames[frame].block_offset;
-    const float *x = sim_replay_block_floats(block, count, SIM_REPLAY_X);
-    const float *y = sim_replay_block_floats(block, count, SIM_REPLAY_Y);
-    const float *z = sim_replay_block_floats(block, count, SIM_REPLAY_Z);
-    const float *heading = sim_replay_block_floats(block, count, SIM_REPLAY_HEADING);
-    const float *cos_heading = sim_replay_block_floats(block, count, SIM_REPLAY_COS);
-    const float *sin_heading = sim_replay_block_floats(block, count, SIM_REPLAY_SIN);
-    const float *vx = sim_replay_block_floats(block, count, SIM_REPLAY_VX);
-    const float *vy = sim_replay_block_floats(block, count, SIM_REPLAY_VY);
-    const float *speed_signed = sim_replay_block_floats(block, count, SIM_REPLAY_SPEED_SIGNED);
-    const float *length = sim_replay_block_floats(block, count, SIM_REPLAY_LENGTH);
-    const float *width = sim_replay_block_floats(block, count, SIM_REPLAY_WIDTH);
-    const float *height = sim_replay_block_floats(block, count, SIM_REPLAY_HEIGHT);
-    const float *radius = sim_replay_block_floats(block, count, SIM_REPLAY_RADIUS);
-    const uint16_t *track = sim_replay_block_indices(block, count, SIM_REPLAY_TRACK);
-    const uint16_t *previous = sim_replay_block_indices(block, count, SIM_REPLAY_PREVIOUS);
-    const uint16_t *stopped_steps = sim_replay_block_indices(block, count, SIM_REPLAY_STOPPED_STEPS);
-    /* the frame before, where a partner's previous pose is (move_expert takes it from the log's frame before) */
-    const uint32_t before_count = frame > 0 ? te->frames[frame - 1].count : 0;
-    const void *before = before_count > 0 ? base + te->frames[frame - 1].block_offset : block;
-    const float *before_x = sim_replay_block_floats(before, before_count, SIM_REPLAY_X);
-    const float *before_y = sim_replay_block_floats(before, before_count, SIM_REPLAY_Y);
-    const float *before_cos = sim_replay_block_floats(before, before_count, SIM_REPLAY_COS);
-    const float *before_sin = sim_replay_block_floats(before, before_count, SIM_REPLAY_SIN);
-    Agent *partners = tv->agents + tv->env_count;
-    for (uint32_t i = 0; i < count; i++) {
-        Agent *agent = &partners[i];
-        agent->id = track[i];
-        agent->type = te->track_types[track[i]];
-        agent->sim_x = x[i];
-        agent->sim_y = y[i];
-        agent->sim_z = z[i];
-        agent->sim_heading = heading[i];
-        agent->cos_heading = cos_heading[i];
-        agent->sin_heading = sin_heading[i];
-        agent->sim_vx = vx[i];
-        agent->sim_vy = vy[i];
-        agent->sim_speed = fabsf(speed_signed[i]); /* update_agent_speed: the signed speed is copysignf(speed, ..) */
-        agent->sim_speed_signed = speed_signed[i];
-        agent->sim_length = length[i];
-        agent->sim_width = width[i];
-        agent->sim_height = height[i];
-        agent->radius = radius[i];
-        uint32_t from = previous[i];
-        if (from == SIM_REPLAY_NO_SLOT) {
-            /* not valid one frame earlier (or frame 0): copy_pose_to_prev */
-            agent->prev_x = x[i];
-            agent->prev_y = y[i];
-            agent->prev_cos_heading = cos_heading[i];
-            agent->prev_sin_heading = sin_heading[i];
-        } else {
-            if (from >= before_count) {
-                sim_tape_abort("scenario %u frame %u entry %u names entry %u of a frame with %u", te->scenario, frame,
-                               i, from, before_count);
-            }
-            agent->prev_x = before_x[from];
-            agent->prev_y = before_y[from];
-            agent->prev_cos_heading = before_cos[from];
-            agent->prev_sin_heading = before_sin[from];
-        }
-        uint32_t stopped = stopped_steps[i];
-        if (stopped > frame) {
-            sim_tape_abort("scenario %u frame %u entry %u stood for %u steps", te->scenario, frame, i, stopped);
-        }
-        agent->seconds_stopped = tv->seconds[before_step && stopped > 0 ? stopped - 1 : stopped];
+    fast->tape_frame = NULL;
+    for (uint32_t j = 0; j < view->count; j++) {
+        sim_tape_frame_agent(view, j, &view->entries[j]);
     }
-    te->partner_tracks = track;
 }
 
-/* Before a step: the ego's first_collision_partner_idx at the entry its partner has in the frame just placed. */
+/* The reset or step of a sub-environment is over: no later call into the simulator reads its frame. */
+static void sim_tape_leave_frame(SimVecEnv *vec) {
+    vec->fast[0].tape_frame = NULL;
+}
+
+/* Before a step: the ego's first_collision_partner_idx at the entry its partner has in the frame just entered, or at
+ * the spare entry behind the frame's when the partner is not in it. The entry gets what the reference reads of that
+ * agent through the index, its type: in a lean step nothing else has filled it. */
 static void sim_tape_link_collision_partner(const SimTapeVec *tv, const SimTapeEnv *te, Agent *ego) {
     if (te->collision_track == SIM_REPLAY_NO_TRACK) {
         ego->first_collision_partner_idx = -1;
         return;
     }
-    for (uint32_t i = 0; i < te->partner_count; i++) {
-        if (te->partner_tracks[i] == te->collision_track) {
-            ego->first_collision_partner_idx = tv->env_count + (int) i;
-            return;
-        }
+    uint32_t entry = 0;
+    while (entry < te->partner_count && te->partner_tracks[entry] != te->collision_track) {
+        entry++;
     }
-    /* not in this frame: the spare entry behind the partners stands in with what the reference reads of it */
-    Agent *spare = &tv->agents[tv->env_count + (int) te->partner_count];
-    spare->id = (int) te->collision_track;
-    spare->type = te->track_types[te->collision_track];
-    ego->first_collision_partner_idx = tv->env_count + (int) te->partner_count;
+    tv->agents[tv->env_count + (int) entry].type = te->track_types[te->collision_track];
+    ego->first_collision_partner_idx = tv->env_count + (int) entry;
 }
 
 /* After a step or reset: the track behind the ego's first_collision_partner_idx. */
@@ -497,7 +502,8 @@ static void sim_tape_note_collision_partner(const SimTapeVec *tv, SimTapeEnv *te
 }
 
 /* The scenario's traffic controls as load_traffic_record and load_traffic_phase_section leave them, with the states
- * and the controlled lanes in the tape. */
+ * and the controlled lanes in the tape. (Only the IDM controller reads a control's lanes, sim/drive/idm.h, and no
+ * agent of a tape environment has it: they are pointed at because the reference's controls have them.) */
 static void sim_tape_point_traffic(SimTapeEnv *te, Drive *env) {
     const SimReplayTapeHeader *tape = te->tape;
     const unsigned char *base = (const unsigned char *) tape;
@@ -527,6 +533,25 @@ static void sim_tape_point_traffic(SimTapeEnv *te, Drive *env) {
     }
     env->traffic_elements = te->traffic;
     env->num_traffic_elements = (int) tape->traffic_count;
+
+    /* The lean step: what the fast step and the fast observation gather from the traffic controls at every step, here
+     * once for the scenario, by their own functions. (Without room for the lists they stay not ready, and the
+     * reference's functions run.) */
+    sim_take_traffic_snapshot(env, &te->traffic_lists, 1);
+    const uint32_t scan_capacity = sim_replay_padded(tape->traffic_count) + 16u;
+    if (scan_capacity > te->scan_capacity) {
+        free(te->scan_mid_x);
+        te->scan_mid_x = (float *) sim_alloc_lines((size_t) scan_capacity * (3 * sizeof(float) + sizeof(int)));
+        if (te->scan_mid_x == NULL) {
+            sim_tape_abort("out of memory for %u traffic controls", tape->traffic_count);
+        }
+        te->scan_mid_y = te->scan_mid_x + scan_capacity;
+        te->scan_mid_z = te->scan_mid_y + scan_capacity;
+        te->scan_considered = (int *) (te->scan_mid_z + scan_capacity);
+        te->scan_capacity = scan_capacity;
+    }
+    sim_traffic_control_scan_arrays(env, te->scan_mid_x, te->scan_mid_y, te->scan_mid_z, te->scan_considered,
+                                    (int) te->scan_capacity);
 }
 
 /* What init draws from rng_state after its begin_episode_rng, in a replay environment with goals from the route: the
@@ -595,7 +620,8 @@ static void sim_tape_switch(SimVecEnv *vec, int env_idx) {
     env->log_length = (int) tape->frame_count;
     env->log_dt = tape->log_dt;
 
-    /* agent 0 as load_agent_record and set_active_agents leave it: the logs and the route are the tape's */
+    /* agent 0 as load_agent_record and set_active_agents leave it: the logs and the route are the tape's. It is a
+     * vehicle, valid in every frame (sim_replay_store_check_tape refuses a tape with another ego). */
     Agent *ego = &tv->agents[env_idx];
     const size_t frames = tape->frame_count;
     float *log = (float *) (uintptr_t) (base + tape->ego_log_offset);
@@ -620,7 +646,9 @@ static void sim_tape_switch(SimVecEnv *vec, int env_idx) {
     ego->gt_goal_z = tape->gt_goal[2];
     ego->mark_as_expert = tape->ego_mark_as_expert;
     ego->active_agent = 1;
-    ego->controller = env->sdc_controller;
+    /* ego_follows_log: c_step moves an active agent with the replay controller by its log (move_expert) and scores it
+     * as any active agent, as the reference does for an ego with sdc_controller replay */
+    ego->controller = tv->ego_follows_log ? CONTROLLER_REPLAY : env->sdc_controller;
     invalidate_agent(ego);
     env->static_agent_count = 0;
     env->num_agents = env->active_agent_count;
@@ -659,7 +687,7 @@ static void sim_tape_reset(SimVecEnv *vec, int env_idx) {
     env->num_agents = env->active_agent_count;
     set_start_position(env);
     sim_tape_burn_reward_draws(env, te->tape->reset_draw_count);
-    sim_tape_place_partners(tv, env, te, 0, 0);
+    sim_tape_enter_frame(vec, env_idx, 0, 0);
     for (int x = 0; x < env->active_agent_count; x++) {
         env->logs[x] = (Log) {0};
         int agent_idx = env->active_agent_indices[x];
@@ -703,7 +731,65 @@ static void sim_tape_count_blameless(SimVecEnv *vec, SimTapeEnv *te) {
 static void sim_tape_reset_one(SimVecEnv *vec, int env_idx) {
     sim_tape_switch(vec, env_idx);
     sim_tape_reset(vec, env_idx);
+    sim_tape_leave_frame(vec);
     sim_tape_count_blameless(vec, &vec->tape->envs[env_idx]);
+}
+
+/* Prefetches for the sub-environments that sim_vec_env_step steps after the current one. A sub-environment's step
+ * reads what no other sub-environment of the worker reads: its Drive, its ego, the block of its next frame (new
+ * memory at every step: a worker's sub-environments walk through 5 MB of tape per pass) and the road lists of its
+ * ego's grid cell. A self-play sub-environment spreads those over its many agents, and the fast observation
+ * prefetches the road lists from one agent to the next (sim_prefetch_road_lists); a tape sub-environment has one
+ * agent, so the same is done here from one sub-environment to the next, in three stages, each of which reads only
+ * what the stage before fetched:
+ *   3 ahead: the sub-environment's own structs;
+ *   2 ahead: its next frame's entry of the tape's frame table, and its cell's entries of the neighbour cache;
+ *   1 ahead: the block's arrays that the collision pre-test, the partner scan and the partner rows read (the first
+ *            twelve float arrays and stopped_steps, sim/replay_store_format.h), the scenario's traffic arrays, and
+ *            the heads of the cell's road lists.
+ * The cell is the one the ego is in before its move, which is the cell of its next observation unless it crosses
+ * into another. A prefetch changes no value; a sub-environment that is about to be reset gets none. */
+static inline void sim_tape_prefetch_lines(const void *start, size_t bytes) {
+    for (size_t offset = 0; offset < bytes; offset += 64) {
+        __builtin_prefetch((const char *) start + offset);
+    }
+}
+
+static void sim_tape_prefetch_ahead(const SimVecEnv *vec, int env_idx) {
+    const SimTapeVec *tv = vec->tape;
+    if (env_idx + 3 < vec->env_count) {
+        sim_tape_prefetch_lines(&tv->drives[env_idx + 3], sizeof(Drive));
+        sim_tape_prefetch_lines(&tv->agents[env_idx + 3], sizeof(Agent));
+        sim_tape_prefetch_lines(&tv->envs[env_idx + 3], sizeof(SimTapeEnv));
+    }
+    if (env_idx + 2 < vec->env_count) {
+        const Drive *env = &tv->drives[env_idx + 2];
+        const SimTapeEnv *te = &tv->envs[env_idx + 2];
+        if (te->tape != NULL && !env->autoreset_pending && env->timestep >= 0
+            && (uint32_t) env->timestep + 1u < te->tape->frame_count) {
+            __builtin_prefetch(&te->frames[env->timestep + 1]);
+            sim_prefetch_road_lists(env, &tv->agents[env_idx + 2], 0);
+        }
+    }
+    if (env_idx + 1 < vec->env_count) {
+        const Drive *env = &tv->drives[env_idx + 1];
+        const SimTapeEnv *te = &tv->envs[env_idx + 1];
+        if (te->tape != NULL && !env->autoreset_pending && env->timestep >= 0
+            && (uint32_t) env->timestep + 1u < te->tape->frame_count) {
+            const SimReplayTapeFrame *frame = &te->frames[env->timestep + 1];
+            if (frame->count > 0) {
+                const void *block = (const unsigned char *) te->tape + frame->block_offset;
+                const size_t array_bytes = (size_t) sim_replay_padded(frame->count) * sizeof(float);
+                _Static_assert(SIM_REPLAY_WIDTH == 11 && SIM_REPLAY_HEIGHT == 12 && SIM_REPLAY_HEADING == 13,
+                               "the arrays a lean step reads of every frame are the block's first twelve");
+                sim_tape_prefetch_lines(block, 12 * array_bytes);
+                sim_tape_prefetch_lines(sim_replay_block_indices(block, frame->count, SIM_REPLAY_STOPPED_STEPS),
+                                        array_bytes / 2);
+            }
+            sim_tape_prefetch_lines(te->scan_mid_x, (size_t) te->scan_capacity * (3 * sizeof(float) + sizeof(int)));
+            sim_prefetch_road_lists(env, &tv->agents[env_idx + 1], 1);
+        }
+    }
 }
 
 /* sim_vec_env_step_one for a tape sub-environment, between sim_enter and sim_leave. */
@@ -714,6 +800,7 @@ static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
     if (te->tape == NULL) {
         sim_tape_abort("sub-environment %d is stepped before its first reset", env_idx);
     }
+    sim_tape_prefetch_ahead(vec, env_idx);
     if (env->autoreset_pending) {
         /* c_step's first statements, then the reset it would run: here on another scenario */
         memset(env->rewards, 0, env->active_agent_count * sizeof(float));
@@ -729,27 +816,38 @@ static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
     }
     Agent *ego = &tv->agents[env_idx];
     /* the replayed agents' move_expert, then the reference's step for the ego */
-    sim_tape_place_partners(tv, env, te, next, 1);
+    sim_tape_enter_frame(vec, env_idx, next, 1);
     sim_tape_link_collision_partner(tv, te, ego);
     tv->stats.steps++;
     tv->stats.partner_steps += te->partner_count;
+    tv->stats.lean_steps += (uint64_t) te->lean;
     c_step(env);
+    sim_tape_leave_frame(vec);
     sim_tape_note_collision_partner(tv, te, ego);
     sim_tape_count_blameless(vec, te);
 }
 
-/* sim_test_agent_state: agent 0 is the sub-environment's ego, agent k >= 1 entry k - 1 of the partners placed last,
- * which are this sub-environment's only until another one of the SimVecEnv is reset or stepped. */
+/* sim_test_agent_state: agent 0 is the sub-environment's ego, agent k >= 1 entry k - 1 of the frame it is at. The
+ * entries are this sub-environment's only until another one of the SimVecEnv is reset or stepped; after a lean step
+ * or reset the entry is filled here, from the sub-environment's own frame, as a step fills the entry of an agent it
+ * reads as one. */
 static const Agent *sim_tape_test_agent(const SimVecEnv *vec, int env_idx, int agent_idx) {
     const SimTapeVec *tv = vec->tape;
+    const SimTapeEnv *te = &tv->envs[env_idx];
     if (agent_idx <= 0) {
         return &tv->agents[env_idx];
     }
-    if ((uint32_t) agent_idx > tv->envs[env_idx].partner_count) {
+    if ((uint32_t) agent_idx > te->partner_count) {
         sim_tape_abort("sub-environment %d has %u partners in its frame, agent %d was asked for", env_idx,
-                       tv->envs[env_idx].partner_count, agent_idx);
+                       te->partner_count, agent_idx);
     }
-    return &tv->agents[tv->env_count + agent_idx - 1];
+    Agent *entry = &tv->agents[tv->env_count + agent_idx - 1];
+    if (te->lean) {
+        SimTapeFrame view = tv->frame; /* the worker's part of the view; the frame's part is pointed next */
+        sim_tape_frame_point(&view, te->tape, te->frames, te->track_types, te->frame, te->phase);
+        sim_tape_frame_agent(&view, (uint32_t) agent_idx - 1, entry);
+    }
+    return entry;
 }
 
 /* sim_vec_env_reseed: the generators that draw the scenarios; a scenario brings its own seed for the simulator. */
@@ -766,6 +864,8 @@ static void sim_tape_destroy(SimVecEnv *vec) {
         if (tv->envs != NULL) {
             for (int i = 0; i < tv->env_count; i++) {
                 free(tv->envs[i].traffic);
+                sim_traffic_snapshot_free(&tv->envs[i].traffic_lists);
+                free(tv->envs[i].scan_mid_x);
             }
         }
         if (tv->maps != NULL) {
@@ -774,6 +874,10 @@ static void sim_tape_destroy(SimVecEnv *vec) {
         free(tv->agents);
         free(tv->indices);
         free(tv->seconds);
+        free(tv->partner_row_divisors);
+        free(tv->partner_row_capped);
+        free(tv->coef_lo);
+        free(tv->coef_denom);
         free(tv->drives);
         free(tv->envs);
         free(tv->dataset_cumulative);
@@ -832,9 +936,9 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
     if (sim_map_cache_config(config, 1, &cache_config, error, error_capacity) != 0) {
         return NULL;
     }
+    /* the keys of the cached geometry; use_neighbor_cache is set in both configs (sim_tape_check_config) */
     const Drive *loaded = &maps->cache_config;
-    if (cache_config.use_neighbor_cache != loaded->use_neighbor_cache
-        || cache_config.obs_lane_stride != loaded->obs_lane_stride
+    if (cache_config.obs_lane_stride != loaded->obs_lane_stride
         || cache_config.obs_boundary_stride != loaded->obs_boundary_stride
         || cache_config.obs_stride_merge_segments != loaded->obs_stride_merge_segments
         || cache_config.obs_range_road_front_m != loaded->obs_range_road_front_m
@@ -885,6 +989,9 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
         return NULL;
     }
     vec->fast[0].at_fault_collisions_only = options != NULL && options->at_fault_collisions_only != 0;
+    vec->fast[0].retire_at_route_end = options != NULL && options->retire_at_route_end != 0;
+    tv->place_all_partners = options != NULL && options->place_all_partners != 0;
+    tv->ego_follows_log = options != NULL && options->ego_follows_log != 0;
     for (size_t i = 0; i < agent_count; i++) {
         tv->indices[i] = (int) i;
     }
@@ -939,6 +1046,30 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
         te->collision_track = SIM_REPLAY_NO_TRACK;
         vec->env_count = env_idx + 1;
     }
+    /* The frame view's part that is the worker's, and for the lean step what the fast observation computes from the
+     * config alone, which every sub-environment was filled with. */
+    const Drive *any = &tv->drives[0];
+    const int value_capacity = sim_partner_value_capacity(any);
+    tv->partner_row_divisors = (float *) sim_alloc_lines((size_t) value_capacity * sizeof(float));
+    tv->partner_row_capped = (uint16_t *) sim_alloc_lines((size_t) (value_capacity / 16) * sizeof(uint16_t));
+    tv->coef_lo = (float *) sim_alloc_lines(SIM_COEF_CAPACITY * sizeof(float));
+    tv->coef_denom = (float *) sim_alloc_lines(SIM_COEF_CAPACITY * sizeof(float));
+    if (tv->partner_row_divisors == NULL || tv->partner_row_capped == NULL || tv->coef_lo == NULL
+        || tv->coef_denom == NULL) {
+        sim_tape_destroy(vec);
+        sim_fail(error, error_capacity, "out of memory for a tape worker's observation constants");
+        return NULL;
+    }
+    sim_partner_row_divisors(any, tv->partner_row_divisors, tv->partner_row_capped, value_capacity);
+    sim_reward_coef_bounds_arrays(any, tv->coef_lo, tv->coef_denom, SIM_COEF_CAPACITY);
+    tv->frame.entries = tv->agents + env_count;
+    tv->frame.first_entry = env_count;
+    tv->frame.seconds = tv->seconds;
+    tv->frame.dt = any->dt;
+    tv->frame.partner_row_divisors = tv->partner_row_divisors;
+    tv->frame.partner_row_capped = tv->partner_row_capped;
+    tv->frame.coef_lo = tv->coef_lo;
+    tv->frame.coef_denom = tv->coef_denom;
     tv->maps = maps;
     __atomic_add_fetch(&maps->users, 1, __ATOMIC_SEQ_CST);
     return vec;

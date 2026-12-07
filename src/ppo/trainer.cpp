@@ -101,6 +101,13 @@ struct RankLogPayload {
     // ahead, env batch steps that could be; CPU seconds used during rollouts, CPU seconds available during them;
     // the rollouts' agent steps per second as a share of the rank's simulator peak, 1 when that peak was measured
     double profile[11] = {};
+    // extensions.log_replay (zeros without it): replay rows per second; replay rows collected, with mask 1, kept by
+    // the filter; all rows with mask 1, kept by the filter; the replay workers' episodes begun, steps simulated,
+    // replayed agents in those steps' frames, episodes ended as not at fault, lean steps among the simulated ones
+    double replay[11] = {};
+    double replay_env_value_sum[SIM_LOG_KEY_CAPACITY] = {};
+    double replay_env_weight_sum[SIM_LOG_KEY_CAPACITY] = {};
+    double replay_env_present[SIM_LOG_KEY_CAPACITY] = {};
 };
 
 // Resident set size of this process in bytes (0 when /proc is not readable).
@@ -155,6 +162,14 @@ struct Trainer {
     RolloutTimings window_rollout_timings;
     EnvMetricSums window_env_sums;
     double last_score = -std::numeric_limits<double>::infinity();
+    // extensions.log_replay, in the same window (zeros without it): the replay workers' rows that were collected,
+    // the rows with mask 1 and those the filter kept, over all rows and over the replay workers' alone, and the
+    // replay workers' env logs and counts
+    int64_t window_replay_rows = 0;
+    int64_t window_valid_rows = 0, window_kept_rows = 0;
+    int64_t window_replay_valid_rows = 0, window_replay_kept_rows = 0;
+    EnvMetricSums window_replay_env_sums;
+    SimTapeStats window_replay_stats{};
 
     // rank 0 only
     std::optional<JsonlWriter> jsonl;
@@ -223,7 +238,7 @@ int choose_chunk_rows(const Trainer &trainer) {
     if (!runtime.update_chunk_rows.is_auto) return (int) std::min<int64_t>(runtime.update_chunk_rows.value, minibatch);
     size_t free_bytes = 0, total_bytes = 0;
     SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const int64_t transitions = trainer.sizes.batch_size;
+    const int64_t transitions = trainer.sizes.rollout_transitions;
     // kept free: cuBLAS workspaces, Thrust's sort buffers (about 24 bytes per transition), the fixed-size parts of
     // the update workspace (weight gradient scratch, encoder partial sums), the selection buffers, and what the
     // first rollout and the first update still make CUDA take (kernel code, the collectors' plans: 0.4 GiB measured)
@@ -388,8 +403,9 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
             ? policy_matmul_flops_per_transition(trainer.policy.shape, trainer.policy.fp8,
                                                  &trainer.window_rollout_timings.slot_stats)
             : trainer.flops;
+    // the rollouts' forward passes ran on every row, the replay workers' included (0 without log replay)
     const FlopWindow flop_window =
-        trainer_flop_window(window_steps, trainer.window_trained_transitions, window_flops,
+        trainer_flop_window(window_steps + trainer.window_replay_rows, trainer.window_trained_transitions, window_flops,
                             trainer.peaks, window_seconds, trainer.window_rollout_seconds,
                             trainer.window_update_seconds);
     payload.flops[0] = flop_window.model;
@@ -416,15 +432,40 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     payload.profile[1] = trainer.window_update_seconds;
     payload.profile[2] = trainer.window_rollout_timings.env_wait;
     payload.profile[3] = trainer.window_rollout_timings.gpu;
-    payload.profile[4] = resident_host_bytes();
+    // Every rank maps all of the log-replay store, whose pages are the file's page cache that the ranks share, so
+    // each rank's resident size holds it: counted once, by the root.
+    const double store_bytes = (double) env_pool_replay_store_bytes(trainer.pool);
+    payload.profile[4] = resident_host_bytes() - store_bytes + (comm_is_root(*trainer.comm) ? store_bytes : 0.0);
     payload.profile[5] = (double) trainer.window_rollout_timings.batch_steps_received_ahead;
     payload.profile[6] = (double) trainer.window_rollout_timings.batch_steps_after_the_first;
     payload.profile[7] = trainer.window_rollout_timings.cpu;
     payload.profile[8] = trainer.window_rollout_seconds * (double) trainer.usable_cpu_count;
     if (trainer.simulator_peak_agent_steps_per_second > 0.0 && trainer.window_rollout_seconds > 0.0) {
+        // self-play steps against the self-play simulator's peak: with log replay the CPUs also step the replay
+        // workers, which this share does not count
         payload.profile[9] = (double) window_steps / trainer.window_rollout_seconds /
                              trainer.simulator_peak_agent_steps_per_second;
         payload.profile[10] = 1.0;
+    }
+    const bool log_replay = trainer.sizes.replay_agents > 0;
+    if (log_replay) {
+        env_pool_drain_replay(trainer.pool, &trainer.window_replay_env_sums, &trainer.window_replay_stats);
+        payload.replay[0] = window_seconds > 0.0 ? (double) trainer.window_replay_rows / window_seconds : 0.0;
+        payload.replay[1] = (double) trainer.window_replay_rows;
+        payload.replay[2] = (double) trainer.window_replay_valid_rows;
+        payload.replay[3] = (double) trainer.window_replay_kept_rows;
+        payload.replay[4] = (double) trainer.window_valid_rows;
+        payload.replay[5] = (double) trainer.window_kept_rows;
+        payload.replay[6] = (double) trainer.window_replay_stats.episodes;
+        payload.replay[7] = (double) trainer.window_replay_stats.steps;
+        payload.replay[8] = (double) trainer.window_replay_stats.partner_steps;
+        payload.replay[9] = (double) trainer.window_replay_stats.blameless_collisions;
+        payload.replay[10] = (double) trainer.window_replay_stats.lean_steps;
+        for (int key = 0; key < SIM_LOG_KEY_CAPACITY; ++key) {
+            payload.replay_env_value_sum[key] = trainer.window_replay_env_sums.value_sum[key];
+            payload.replay_env_weight_sum[key] = trainer.window_replay_env_sums.weight_sum[key];
+            payload.replay_env_present[key] = trainer.window_replay_env_sums.present[key] ? 1.0 : 0.0;
+        }
     }
     static_assert(sizeof(RankLogPayload) % sizeof(double) == 0);
     comm_allreduce_sum_f64(comm, reinterpret_cast<double *>(&payload), (int) (sizeof(RankLogPayload) / sizeof(double)));
@@ -446,6 +487,11 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     trainer.window_trained_transitions = 0;
     trainer.window_rollout_timings = RolloutTimings{};
     env_metric_sums_clear(trainer.window_env_sums);
+    trainer.window_replay_rows = 0;
+    trainer.window_valid_rows = trainer.window_kept_rows = 0;
+    trainer.window_replay_valid_rows = trainer.window_replay_kept_rows = 0;
+    env_metric_sums_clear(trainer.window_replay_env_sums);
+    trainer.window_replay_stats = SimTapeStats{};
 
     EnvMetricSums merged;
     for (int key = 0; key < SIM_LOG_KEY_CAPACITY; ++key) {
@@ -505,6 +551,37 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     metrics.push_back({"profile/host_memory_gib", payload.profile[4] / (double) (int64_t{1} << 30)});
 
     const int64_t agent_steps = (int64_t) payload.agent_steps;
+    if (log_replay) {
+        // The replay workers, pooled over the ranks (src/ppo/README.md, "Log replay"). The step of a line, SPS and
+        // environment/* above are self-play's; the losses are over all rows.
+        auto ratio = [](double part, double whole) { return whole > 0.0 ? part / whole : 0.0; };
+        metrics.push_back({"log_replay/agent_steps", (double) agent_steps * (double) trainer.sizes.replay_agents /
+                                                         (double) trainer.sizes.total_agents});
+        metrics.push_back({"log_replay/SPS", payload.replay[0]});
+        // what the update saw of them: rows with mask 0, the share of the others that the advantage filter kept
+        // (losses/kept_fraction is the same over all rows), and their share of all kept rows
+        metrics.push_back({"log_replay/masked_fraction", 1.0 - ratio(payload.replay[2], payload.replay[1])});
+        metrics.push_back({"log_replay/kept_fraction", ratio(payload.replay[3], payload.replay[2])});
+        metrics.push_back({"log_replay/kept_share", ratio(payload.replay[3], payload.replay[5])});
+        // replayed agents per simulated step (a row that resets its sub-environment is not a step)
+        metrics.push_back({"log_replay/replayed_agents", ratio(payload.replay[8], payload.replay[7])});
+        // the share of the simulated steps that read the replayed agents from the tape (sim/replay_tape.h, "The lean
+        // step"): 1 in a training; below it the replay rows cost about twice the simulator time
+        metrics.push_back({"log_replay/lean_step_fraction", ratio(payload.replay[10], payload.replay[7])});
+        if (config.extensions.log_replay_at_fault_collisions_only) {
+            // episodes that a collision the ego was not at fault for ended, per episode begun in the window
+            metrics.push_back({"log_replay/not_at_fault_collision_rate", ratio(payload.replay[9], payload.replay[6])});
+        }
+        EnvMetricSums replay_merged;
+        for (int key = 0; key < SIM_LOG_KEY_CAPACITY; ++key) {
+            replay_merged.value_sum[key] = payload.replay_env_value_sum[key];
+            replay_merged.weight_sum[key] = payload.replay_env_weight_sum[key];
+            replay_merged.present[key] = payload.replay_env_present[key] > 0.0;
+        }
+        for (const EnvMetric &metric : finalize_env_metrics(replay_merged)) {
+            if (!is_uncharted_env_metric(metric.name)) metrics.push_back({"log_replay/" + metric.name, metric.value});
+        }
+    }
     const double wall_time = unix_wall_time_seconds();
     if (trainer.jsonl) {
         std::vector<JsonlMetric> jsonl_metrics;
@@ -587,6 +664,12 @@ int trainer_workers_per_batch(const TrainerConfig &config, bool pin_workers, int
     return worker_core_count >= half ? half : quarter;
 }
 
+int trainer_replay_workers_per_batch(const TrainerConfig &config, int workers_per_batch) {
+    if (!config.extensions.log_replay) return 0;
+    const double wanted = config.extensions.log_replay_ratio * (double) workers_per_batch;
+    return (int) std::clamp<double>(std::round(wanted), 1.0, (double) std::numeric_limits<int>::max());
+}
+
 int trainer_run(const TrainerConfig &config, Comm &comm) {
     Trainer trainer;
     trainer.config = &config;
@@ -619,6 +702,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     // whatever runtime.worker_executors says (its line below says so).
     const bool worker_executors = config.runtime.worker_executors && pin_workers;
     trainer.sizes.workers_per_batch = choose_workers_per_batch(config, pin_workers);
+    // log replay: the replay workers of every env batch; the other sizes stay the self-play training's
+    trainer.sizes.replay_workers_per_batch = trainer_replay_workers_per_batch(config, trainer.sizes.workers_per_batch);
+    trainer.sizes.replay_worker_count =
+        trainer.sizes.replay_workers_per_batch * (trainer.sizes.worker_count / trainer.sizes.workers_per_batch);
+    trainer.sizes.replay_agents = (int64_t) trainer.sizes.replay_worker_count * trainer.sizes.agents_per_worker;
+    trainer.sizes.rollout_transitions = trainer.sizes.batch_size + trainer.sizes.replay_agents * trainer.sizes.horizon;
 
     int64_t train_seed = train.seed ? *train.seed
                                     : (int64_t) (std::chrono::system_clock::now().time_since_epoch().count() & 0xFFFFFFFF);
@@ -639,6 +728,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     pool_config.even_worker_spread = config.runtime.even_worker_spread;
     pool_config.worker_executors = worker_executors;
     pool_config.reference_observations = config.runtime.reference_observations;
+    const int red_light_rule = config.extensions.red_light_rule == RedLightRule::lanes ? SIM_RED_LIGHT_RULE_LANES
+                                                                                       : SIM_RED_LIGHT_RULE_LINES;
+    pool_config.red_light_rule = red_light_rule;
     pool_config.dedicated_maps = config.runtime.dedicated_maps;
     pool_config.worker_order_by_cache_domain = config.runtime.deterministic;
     pool_config.map_shard_index = comm.rank;
@@ -663,11 +755,24 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             fail(trainer, std::format("measuring the simulator peak: {}", error.what()));
         }
     }
+    // log replay, set after the peak's measurement, which is the self-play simulator's
+    pool_config.replay_workers_per_batch = trainer.sizes.replay_workers_per_batch;
+    if (config.extensions.log_replay) {
+        pool_config.replay.store_dir = config.extensions.log_replay_store_dir;
+        pool_config.replay.dataset_weights = config.extensions.log_replay_dataset_weights;
+        pool_config.replay.at_fault_collisions_only = config.extensions.log_replay_at_fault_collisions_only;
+        pool_config.replay.retire_at_route_end = config.extensions.log_replay_retire_at_route_end;
+        pool_config.replay.min_goal_spacing = config.extensions.log_replay_min_goal_spacing;
+        pool_config.replay.max_goal_spacing = config.extensions.log_replay_max_goal_spacing;
+        pool_config.replay.red_light_rule = red_light_rule;
+    }
     try {
         trainer.pool = env_pool_create(config.env, pool_config);
     } catch (const EnvError &error) {
         fail(trainer, std::format("creating the environments: {}", error.what()));
     }
+    SPC_CHECK(env_pool_replay_agent_count(trainer.pool) == trainer.sizes.replay_agents);
+    SPC_CHECK(env_pool_agent_count(trainer.pool) == trainer.sizes.total_agents + trainer.sizes.replay_agents);
     // Every rank's own line: the ranks' CPU slices differ in shape, and the plan follows the shape.
     if (const std::string plan_text = env_pool_worker_plan_text(trainer.pool); !plan_text.empty()) {
         std::println("rank {}: {}{}{}", comm.rank, plan_text,
@@ -678,7 +783,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     } else if (config.runtime.worker_executors) {
         std::println("rank {}: the env workers are not pinned, so each of the {} runs on a thread of its own "
                      "(runtime.worker_executors needs pinned workers, runtime.pin_workers)",
-                     comm.rank, trainer.sizes.worker_count);
+                     comm.rank, trainer.sizes.worker_count + trainer.sizes.replay_worker_count);
+    }
+    // Every rank's own line again: the store is the same, the replay workers' places follow the rank's CPUs.
+    if (const std::string replay_text = env_pool_replay_text(trainer.pool); !replay_text.empty()) {
+        std::println("rank {}: log replay: {}", comm.rank, replay_text);
+        std::println("rank {}: log replay: {}", comm.rank, env_pool_replay_load_text(trainer.pool));
     }
 
     // ---- policy and buffers
@@ -692,9 +802,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     rollout_buffer_create(trainer.device, trainer.rollout, trainer.pool, trainer.sizes.horizon, shape.sizes.action_count);
     if (config.runtime.collection == Collection::collectors) {
         // auto: together the batches in GPU service are about as large as the batch the forward kernels run best at
+        // (log replay: the rule stays that of the batch's self-play rows, so a production batch, 16,384 self-play and
+        // 4,096 replay rows, keeps two batches on the GPU)
         const int batch_agents = trainer.rollout.batch_agent_count;
+        const int self_play_batch_agents = batch_agents - trainer.rollout.replay_batch_agent_count;
         const int gpu_slot_count = config.runtime.collector_gpu_slots.is_auto
-                                       ? std::max(1, 32768 / std::max(batch_agents, 1))
+                                       ? std::max(1, 32768 / std::max(self_play_batch_agents, 1))
                                        : config.runtime.collector_gpu_slots.value;
         rollout_collectors_create(trainer.collectors, trainer.device, shape, trainer.rollout, trainer.pool,
                                   !config.runtime.reserve_driver_core, gpu_slot_count,
@@ -707,12 +820,13 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         }
     }
     trainer.usable_cpu_count = (int) current_thread_affinity().size();
-    epoch_selection_create(trainer.device, trainer.selection, trainer.sizes.batch_size);
+    epoch_selection_create(trainer.device, trainer.selection, trainer.sizes.rollout_transitions);
     // the driver's own memory for training's kernels is taken here, before the chunks are sized from what is free
     policy_prime_training(trainer.device, trainer.policy);
     int chunk_rows = choose_chunk_rows(trainer);
     // Muon's buffers (a byte per parameter and a few MB of scratch) fit into the reserve choose_chunk_rows keeps
-    update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows, trainer.sizes.batch_size, true);
+    update_workspace_create(trainer.device, trainer.update, trainer.policy, chunk_rows,
+                            trainer.sizes.rollout_transitions, true);
     // NVFP4 trunk: every rank rounds its gradients with offsets of its own (TrainWorkspace::nvfp4_stream)
     trainer.update.train.nvfp4_stream = (uint32_t) (trainer.sampling_seed ^ (trainer.sampling_seed >> 32));
     trainer.param_checksum = gpu::device_alloc<double>(trainer.device, 1, "trainer.param_checksum");
@@ -770,6 +884,17 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                      trainer.sizes.worker_count, trainer.sizes.agents_per_worker, trainer.sizes.horizon,
                      trainer.sizes.batch_size, trainer.sizes.workers_per_batch, trainer.sizes.minibatch_size,
                      trainer.sizes.accumulate_minibatches, chunk_rows);
+        if (trainer.sizes.replay_agents > 0) {
+            std::println("log replay: {} replay workers x {} single-ego scenarios x {} steps = {} more transitions per "
+                         "epoch and rank, {} replay workers beside the {} self-play workers of an env batch ({:.3f} "
+                         "replay steps per self-play step; extensions.log_replay_ratio {}). Steps, SPS and the "
+                         "schedules count the self-play transitions only",
+                         trainer.sizes.replay_worker_count, trainer.sizes.agents_per_worker, trainer.sizes.horizon,
+                         trainer.sizes.replay_agents * trainer.sizes.horizon, trainer.sizes.replay_workers_per_batch,
+                         trainer.sizes.workers_per_batch,
+                         (double) trainer.sizes.replay_agents / (double) trainer.sizes.total_agents,
+                         config.extensions.log_replay_ratio);
+        }
         gpu::device_print_allocations(trainer.device);
         size_t free_bytes = 0, total_bytes = 0;
         SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -805,6 +930,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     // ---- run directory and loggers (rank 0)
     if (is_root) {
         expect(trainer, create_directories(train.data_dir), "creating train.data_dir");
+        // a mark of an earlier end (a run continued with a larger total_timesteps): this run writes its own at its end
+        {
+            std::error_code error;
+            std::filesystem::remove(train.data_dir + "/" + TRAINING_FINISHED_FILE_NAME, error);
+            if (error) fail(trainer, std::format("removing {}/{}: {}", train.data_dir, TRAINING_FINISHED_FILE_NAME, error.message()));
+        }
         for (auto [file_name, include_own_sections] : {std::pair{"config.yaml", false}, std::pair{"config_full.yaml", true}}) {
             std::string yaml = config_to_yaml(config, include_own_sections);
             auto writer = expect(trainer, atomic_file_begin(train.data_dir + "/" + file_name), "writing the config");
@@ -915,19 +1046,23 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             .first_rollout_step = (uint64_t) trainer.counters.epoch * (uint64_t) trainer.sizes.horizon,
         };
         RolloutTimings timings;
+        int64_t collected_rows = 0;
         try {
             // A profiled epoch serves the batches one after the other, so that its stage times add up.
             if (config.runtime.collection == Collection::collectors && !profile_this_epoch) {
-                trainer.counters.global_step += rollout_collect_concurrent(trainer.device, trainer.policy,
-                                                                           trainer.collectors, trainer.pool,
-                                                                           trainer.rollout, rollout_settings, timings);
+                collected_rows = rollout_collect_concurrent(trainer.device, trainer.policy, trainer.collectors,
+                                                            trainer.pool, trainer.rollout, rollout_settings, timings);
             } else {
-                trainer.counters.global_step += rollout_collect(trainer.device, trainer.policy, trainer.inference,
-                                                                trainer.pool, trainer.rollout, rollout_settings, timings);
+                collected_rows = rollout_collect(trainer.device, trainer.policy, trainer.inference, trainer.pool,
+                                                 trainer.rollout, rollout_settings, timings);
             }
         } catch (const EnvError &error) {
             fail(trainer, std::format("stepping the environments: {}", error.what()));
         }
+        // log replay: the replay workers' rows are collected and trained on, and the step counter stays self-play's
+        const int64_t replay_rows = trainer.sizes.replay_agents * trainer.sizes.horizon;
+        trainer.counters.global_step += collected_rows - replay_rows;
+        trainer.window_replay_rows += replay_rows;
         trainer.window_rollout_seconds += timings.total;
         if (trainer.first_rollout_done) {
             trainer.later_rollout_seconds += timings.total;
@@ -981,6 +1116,10 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         }
         trainer.window_update_seconds += seconds_between(update_start, Clock::now());
         trainer.window_trained_transitions += result.trained_transition_count;
+        trainer.window_valid_rows += result.valid_count;
+        trainer.window_kept_rows += result.kept_count;
+        trainer.window_replay_valid_rows += result.replay_valid_count;
+        trainer.window_replay_kept_rows += result.replay_kept_count;
         trainer.counters.epoch += 1;
         check_ranks_in_sync(trainer);
 
@@ -1001,7 +1140,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     if (worker_executors && trainer.first_rollout_done) {
         // how often an executor without work of its own cache domain ran another domain's step (env_pool.hpp)
         const double worker_steps = (double) (trainer.later_rollout_count + 1) * (double) trainer.sizes.horizon *
-                                    (double) trainer.sizes.worker_count;
+                                    (double) (trainer.sizes.worker_count + trainer.sizes.replay_worker_count);
         std::println("rank {}: {:.1f} % of the worker steps ran on an executor of another cache domain", comm.rank,
                      100.0 * (double) env_pool_helped_command_count(trainer.pool) / worker_steps);
     }
@@ -1019,10 +1158,22 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         std::println("final model: {}/{}", train.data_dir, final_name);
         if (trainer.jsonl) expect(trainer, jsonl_close(*trainer.jsonl), "closing metrics.jsonl");
         if (trainer.tensorboard) expect(trainer, tensorboard_close(*trainer.tensorboard), "closing TensorBoard");
+        // A run that stopped before its last step (a stop request, train.stop_after_epochs) can go on later.
+        const bool reached_the_end = trainer.counters.global_step >= trainer.sizes.rank_total_timesteps;
+        if (reached_the_end) {
+            // the mark of a finished run (trainer.hpp), after every file it vouches for
+            const std::string mark = std::format("epoch {}, global step {} of {} (rank 0), final model {}\n",
+                                                 trainer.counters.epoch, trainer.counters.global_step,
+                                                 trainer.sizes.rank_total_timesteps, final_name);
+            const std::string mark_path = train.data_dir + "/" + TRAINING_FINISHED_FILE_NAME;
+            auto writer = expect(trainer, atomic_file_begin(mark_path), "writing the mark of the finished run");
+            expect(trainer, write_all(writer.file_descriptor, mark.data(), mark.size(), TRAINING_FINISHED_FILE_NAME),
+                   "writing the mark of the finished run");
+            expect(trainer, atomic_file_commit(writer), "writing the mark of the finished run");
+            std::println("the run reached its last step: {}", mark_path);
+        }
         if (trainer.wandb_follower) {
             // metrics.jsonl is closed: the follower reads its last line, sends it and reports how the run ended.
-            // A run that stopped before its last step (a stop request, train.stop_after_epochs) can go on later.
-            bool reached_the_end = trainer.counters.global_step >= trainer.sizes.rank_total_timesteps;
             std::fflush(stdout);
             std::println("{}", wandb_follower_finish(*trainer.wandb_follower,
                                                      reached_the_end ? WandbRunEnd::finished : WandbRunEnd::stopped, 0,

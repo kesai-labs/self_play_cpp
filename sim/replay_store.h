@@ -1,12 +1,15 @@
 /* The scenario store of log-replay training, read side: the file mapped read-only and checked (sim_api.h
  * sim_replay_store_*; sim/replay_store_format.h has the layout).
  *
- * Included by sim.c. Two levels of checking:
+ * Included by sim.c. The mapping is the file's pages in the page cache, shared by every process that maps the store;
+ * sim_replay_store_populate maps all of them in the calling process at once, which a trainer does before its first
+ * step. Two levels of checking:
  *   - sim_replay_store_open checks the header and the four tables completely (every offset, count and name), so the
  *     accessors below are safe on any file that opens;
  *   - sim_replay_store_check_tape checks one tape completely (every offset, count and index inside it, and the
- *     invariants a tape environment relies on). It reads the whole tape, so nothing runs it per episode: the packer
- *     runs it over every tape (spc_replay_pack check), and so does whoever copies a store.
+ *     invariants a tape environment relies on, among them that a block's displacements are the distances between its
+ *     poses and the previous ones). It reads the whole tape, so nothing runs it per episode: the packer runs it over
+ *     every tape (spc_replay_pack check), and so does whoever copies a store.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -185,6 +188,40 @@ SimReplayStore *sim_replay_store_open(const char *path, char *error, size_t erro
     return store;
 }
 
+/* Linux 5.14 and glibc 2.34; the number is the kernel's on every architecture. */
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+
+/* Why at once and not as the steps read the tapes: a page of a file mapping is mapped by the first read that finds
+ * it missing, in a page fault. Most file systems map the 16 pages around it in the same fault; CephFS maps one, and
+ * the faults of all processes on the file wait for each other. On the store of the nuPlan train split (67 GB, 16.4
+ * million pages; README.md section 12, jobs 13166 and 13169) one thread took 3.2 million faults in its first 3,000
+ * steps of 1,024 rows and a step 5.3 ms instead of 4.3, and with the 120 simulator threads of two ranks faulting
+ * the first epoch took five times as long as the seventh. Here one thread per process maps them before any step:
+ * 7 s for that store from CephFS, 190 s each for eight processes at once (job 13172; sim/README.md). */
+int sim_replay_store_populate(const SimReplayStore *store, char *error, size_t error_capacity) {
+    /* A call holds the address space's lock, which a thread that maps or unmaps memory waits for: a GiB per call. */
+    const size_t call_bytes = (size_t) 1 << 30;
+    for (size_t offset = 0; offset < store->size; offset += call_bytes) {
+        const size_t rest = store->size - offset;
+        int status;
+        do {
+            status = madvise((void *) (store->bytes + offset), rest < call_bytes ? rest : call_bytes,
+                             MADV_POPULATE_READ);
+        } while (status != 0 && errno == EINTR);
+        if (status != 0) {
+            const char *reason = errno == EFAULT ? "the file cannot be read there (it ends earlier than when it "
+                                                   "was opened, or the read failed)"
+                : errno == EINVAL ? "the kernel does not know MADV_POPULATE_READ (Linux 5.14)"
+                : strerror(errno);
+            return sim_fail(error, error_capacity, "mapping the pages of the scenario store failed in the bytes from "
+                            "%zu of %zu: %s", offset, store->size, reason);
+        }
+    }
+    return 0;
+}
+
 void sim_replay_store_close(SimReplayStore *store) {
     if (store == NULL) {
         return;
@@ -322,10 +359,13 @@ int sim_replay_store_check_tape(const SimReplayStore *store, int scenario_idx, c
         const uint16_t *previous = sim_replay_block_indices(block, count, SIM_REPLAY_PREVIOUS);
         const uint16_t *stopped = sim_replay_block_indices(block, count, SIM_REPLAY_STOPPED_STEPS);
         const uint32_t previous_count = t == 0 ? 0 : frame_table[t - 1].count;
+        const void *previous_block = previous_count == 0 ? NULL : base + frame_table[t - 1].block_offset;
         const uint16_t *previous_track
-            = previous_count == 0
-                  ? NULL
-                  : sim_replay_block_indices(base + frame_table[t - 1].block_offset, previous_count, SIM_REPLAY_TRACK);
+            = previous_count == 0 ? NULL
+                                  : sim_replay_block_indices(previous_block, previous_count, SIM_REPLAY_TRACK);
+        const float *x = sim_replay_block_floats(block, count, SIM_REPLAY_X);
+        const float *y = sim_replay_block_floats(block, count, SIM_REPLAY_Y);
+        const float *disp = sim_replay_block_floats(block, count, SIM_REPLAY_DISP);
         for (uint32_t i = 0; i < count; i++) {
             if (track[i] < 1 || track[i] >= tracks || (i > 0 && track[i] <= track[i - 1])) {
                 return sim_fail(error, error_capacity, "scenario %d (%s): frame %u's tracks are not ascending "
@@ -348,6 +388,20 @@ int sim_replay_store_check_tape(const SimReplayStore *store, int scenario_idx, c
                                                            "is not finite",
                                     scenario_idx, id, t, i);
                 }
+            }
+            /* disp is collision_check's distance between the entry's pose and its previous one, the poses a tape
+             * environment makes the entry an Agent with: a lean step tests collisions with the array itself
+             * (sim/fast_step.h collision_check_tape_avx512) */
+            float previous_x = x[i];
+            float previous_y = y[i];
+            if (previous[i] != SIM_REPLAY_NO_SLOT) {
+                previous_x = sim_replay_block_floats(previous_block, previous_count, SIM_REPLAY_X)[previous[i]];
+                previous_y = sim_replay_block_floats(previous_block, previous_count, SIM_REPLAY_Y)[previous[i]];
+            }
+            if (disp[i] != compute_euclidean_distance(x[i], y[i], previous_x, previous_y)) {
+                return sim_fail(error, error_capacity, "scenario %d (%s): frame %u entry %u's displacement is not the "
+                                                       "distance to its previous pose",
+                                scenario_idx, id, t, i);
             }
             if (t == 0 && types[track[i]] != UNKNOWN) {
                 reset_draws++;

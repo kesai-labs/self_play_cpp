@@ -13,4 +13,5 @@ spc_add_library(spc_env
         numpy_rng.cpp
         seed_chain.cpp
         simulator_peak.cpp
+        tape_worker.cpp
     LIBS spc_base spc_sim)

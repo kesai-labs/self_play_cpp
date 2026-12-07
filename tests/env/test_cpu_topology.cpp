@@ -442,6 +442,71 @@ TEST_CASE(the_even_spread_leaves_no_cache_domain_with_a_worker_another_domain_co
     }
 }
 
+// Not in the reference (the tape workers of a pool, which its plan was not made for): each goes to the cache domain
+// with the fewest workers per CPU and may run where that domain's planned workers may.
+TEST_CASE(extra_workers_go_to_the_cache_domains_with_the_fewest_workers_per_cpu) {
+    // the cluster's second rank (cores 2 + 8 + 8 + 8 + 4) with the executors' plan: every worker may use its domain
+    const std::vector<spc::CpuCore> second = spc::rank_core_share(synthetic_cores(120), 4, 1);
+    const spc::WorkerPinningPlan plan =
+        spc::plan_worker_pinning(second, 128, spc::DriverCore::shared, spc::WorkerAffinity::cache_domain);
+    // a domain's CPUs and workers, the domains in first-seen order (their shares' starts ascend in it)
+    std::vector<std::vector<int>> domain_cpus;
+    std::vector<int> planned;
+    for (size_t worker = 0; worker < 128; ++worker) {
+        const std::vector<int> &affinity = plan.worker_affinities[worker];
+        const size_t domain =
+            static_cast<size_t>(std::find(domain_cpus.begin(), domain_cpus.end(), affinity) - domain_cpus.begin());
+        if (domain == domain_cpus.size()) {
+            domain_cpus.push_back(affinity);
+            planned.push_back(0);
+        }
+        planned[domain] += 1;
+    }
+    CHECK_EQ(planned, (std::vector<int>{10, 34, 34, 33, 17}));
+    const spc::ExtraWorkerPlan extra_plan = spc::plan_extra_workers(plan, 32);
+    const std::vector<std::vector<int>> &extra = extra_plan.worker_affinities;
+    REQUIRE(extra.size() == size_t{32});
+    std::vector<int> added(domain_cpus.size(), 0);
+    for (const std::vector<int> &affinity : extra) {
+        const auto domain = std::find(domain_cpus.begin(), domain_cpus.end(), affinity);
+        REQUIRE(domain != domain_cpus.end());  // a piece of the plan: executors need no further group
+        added[static_cast<size_t>(domain - domain_cpus.begin())] += 1;
+    }
+    // 22 of them bring every other domain to the crowded piece's 2.5 workers per thread, the rest go round
+    CHECK_EQ(added, (std::vector<int>{1, 9, 9, 9, 4}));
+    CHECK_EQ(extra_plan.domain_worker_counts, added);  // in the order of the plan's text
+    // no domain got a worker that another domain could have carried better at that moment: what a domain had per CPU
+    // before its last extra worker is at most what any other domain ends with
+    for (size_t from = 0; from < domain_cpus.size(); ++from) {
+        if (added[from] == 0) continue;
+        for (size_t to = 0; to < domain_cpus.size(); ++to) {
+            CHECK((planned[from] + added[from] - 1) * static_cast<int>(domain_cpus[to].size())
+                  <= (planned[to] + added[to]) * static_cast<int>(domain_cpus[from].size()));
+        }
+    }
+    // a shorter list is the start of a longer one: the extra workers are placed one after the other
+    const std::vector<std::vector<int>> fewer = spc::plan_extra_workers(plan, 5).worker_affinities;
+    REQUIRE(fewer.size() == size_t{5});
+    CHECK(std::equal(fewer.begin(), fewer.end(), extra.begin()));
+    CHECK(spc::plan_extra_workers(plan, 0).worker_affinities.empty());
+    CHECK_EQ(spc::plan_extra_workers(plan, 0).domain_worker_counts, (std::vector<int>{0, 0, 0, 0, 0}));
+
+    // one hardware thread per worker: 3 workers on two domains of 2 cores, the last core kept for the driver. The
+    // extra workers float over the threads their domain's workers were planned onto.
+    const std::vector<spc::CpuCore> cores = {{"L3a", {0, 4}}, {"L3a", {1, 5}}, {"L3b", {2, 6}}, {"L3b", {3, 7}}};
+    const spc::WorkerPinningPlan pinned = spc::plan_worker_pinning(cores, 3);
+    CHECK_EQ(pinned.worker_cpus, (std::vector<int>{0, 2, 1}));
+    const spc::ExtraWorkerPlan floating = spc::plan_extra_workers(pinned, 4);
+    // loads: L3a 2 workers on {0, 1}, L3b 1 on {2}: equal, so the first domain takes the first extra worker
+    CHECK_EQ(floating.worker_affinities, (std::vector<std::vector<int>>{{0, 1}, {2}, {0, 1}, {0, 1}}));
+    CHECK_EQ(floating.domain_worker_counts, (std::vector<int>{3, 1}));
+
+    // a pool that does not pin has no plan, and its extra workers no CPUs
+    const spc::ExtraWorkerPlan unpinned = spc::plan_extra_workers(spc::WorkerPinningPlan{}, 3);
+    CHECK_EQ(unpinned.worker_affinities, (std::vector<std::vector<int>>{{}, {}, {}}));
+    CHECK(unpinned.domain_worker_counts.empty());
+}
+
 // Not in the reference (WorkerOrder::by_cache_domain, the order of a pool with dedicated maps): the reference's places,
 // dealt out domain after domain, so that a worker's index decides its map on any CPUs.
 TEST_CASE(the_order_by_cache_domain_deals_the_references_places_domain_after_domain) {

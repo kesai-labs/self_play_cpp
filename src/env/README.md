@@ -15,6 +15,7 @@ and the final `environment/*` metrics are bit-identical to the reference (tests/
 | `drive_worker.{hpp,cpp}` | `drive.py` class `Drive` (training mode): `__init__`/`_create_env_batch` (drive.py:28-504), `reset` (657-668), `step` (670-719), `close`, `preload_shared_resources` | One worker = one Python Drive object. |
 | `env_pool.{hpp,cpp}` | `vector.py` `Multiprocessing` (vector.py:264-512) and `_worker_process` (207-261) | The threaded pool the trainer uses. |
 | `cpu_topology.{hpp,cpp}` | `vector.py:163-204` `read_cpu_cores`, `plan_worker_cpus`, `cache_domain_shares`; `vector.py:355-363`; `rl.py` `parse_cpulist`, `rank_core_share` | Pinning plan, driver core, cache-domain shares, affinity syscalls. |
+| `tape_worker.{hpp,cpp}` | (none: log-replay training, `extensions.log_replay`) | The tape workers a pool runs beside its self-play workers, their shared scenario store and maps (`ReplaySource`), the config they derive from the self-play one. "Tape workers" below. |
 | `env_metrics.{hpp,cpp}` | `utils.py` `accumulate_environment_metric` / `finalize_environment_metrics`, `rl.py:404-409` (weights) and `mean_and_log:715-731` (rank merge) | `EnvMetricSums`. |
 | `futex_sequence.{hpp,cpp}` | (none) | The pool's wake/sleep: release store + `FUTEX_WAKE`, acquire load + `FUTEX_WAIT`. |
 | `float16.{hpp,cpp}` | `vector.py:259-260` torch `copy_` float32 -> float16 | AVX-512 `VCVTPS2PH`, round to nearest even; a variant with non-temporal stores for the transport buffer. |
@@ -187,9 +188,80 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
   reference values bit for bit. Logs of commands that `async_reset` drains are dropped, as in the reference.
   `is_uncharted_env_metric` names the keys the reference trainer does not chart.
 
+## Tape workers (log replay)
+
+Not in the reference: `extensions.log_replay` trains the policy on logged scenarios beside self-play (the trainer's
+side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/README.md`).
+
+- **A tape worker** (`tape_worker.{hpp,cpp}`) stands where a `DriveWorker` stands: `env.num_agents` rows and the
+  same three calls. Each of its rows is a sub-environment of its own that holds one logged scenario
+  (`sim/sim_api.h`, "Tape environments"): the ego is the policy's, every other agent replays its log, and each
+  reset takes another scenario of the store, drawn by the sub-environment's own generator: a dataset by
+  `ReplaySettings::dataset_weights`, then one of its scenarios, each as likely as any other. One numpy
+  `random_seed` draw per sub-environment seeds that generator, as a `DriveWorker` seeds its sub-environments.
+- **The source** (`ReplaySource`, `replay_source_open`) is what a pool's tape workers share and nothing writes
+  afterwards: the store (`store.bin`, mapped read-only) and its maps, loaded once into the map cache (the four
+  nuPlan cities: 2.9 GiB and 18 s in a training rank, job 13144; about 5 GB more for the 1,201 NuRec scenes, an
+  estimate from the files' sizes). The weights must name exactly the store's datasets (`replay_dataset_weights` says
+  which they are when they do not).
+  The open maps every page of the store in the process (`sim_replay_store_populate`), so no step of a tape worker
+  takes a page fault for a tape. Left to the steps, the first touch of the tapes stalled a training's first epochs
+  (`sim/README.md`, "The store's pages"). The pages are the file's page cache, which the processes that map the
+  store share: the machine must have the memory for the whole store, once. For the whole nuPlan train split (67
+  GB) it takes 7 s from CephFS for one process, but 190 s each for eight at once, and 2 s each for eight from a copy
+  in tmpfs, which `tools/cluster_train.sbatch` therefore makes in the job's `/dev/shm`
+  (`tools/stage_log_replay_store.sh`). A store whose file cannot be read to its end is refused there, with the
+  reason, instead of ending a rollout with a SIGBUS. `describe_replay_source_load` (`env_pool_replay_load_text`)
+  says what the mapping and the maps took.
+- **The sub-environments' config** (`tape_env_config`) is the pool's self-play config with what a tape needs in
+  place: replay mode with only the ego under the policy, goals along the ego's route, episodes of the tapes' length
+  from frame 0, no resampling, and none of the randomizations that need self-play's maps or agents (speed-limit
+  shifts, blind and phantom-braking partners, scripted pedestrians). Everything the two share stays: rewards,
+  observations, noise, what an infraction does, the goals' radius and spacing, the staggered first episodes, `dt`.
+  The tapes' step must be `env.dt`; a store of another one is refused.
+- **In the pool** (`EnvPoolConfig::replay_workers_per_batch`, `replay`) every env batch ends with that many tape
+  workers. They are workers like the others for the protocol and the buffers: a batch's rows are its self-play
+  workers' rows, then its tape workers' (`env_pool_replay_batch_agent_count` of `env_pool_batch_agent_count`). In
+  everything that is the self-play workers' own they stand apart, so the self-play workers are the same with any
+  number of them: the child seeds are spawned for all workers and the self-play workers take the first
+  `worker_count`; the pinning plan and the map shares are made for the self-play workers; `EnvBatch::logs` and
+  `env_pool_drain_metrics` hold the self-play workers' env logs only. The tape workers' logs and what their steps did
+  (`SimTapeStats`: episodes begun, steps simulated and how many of them lean, replayed agents in the frames of those
+  steps, episodes ended as not at fault) come from `env_pool_drain_replay`.
+- **CPUs.** With pinned workers each tape worker goes, one after the other, to the cache domain that then has the
+  fewest workers per CPU and may run on the CPUs of that domain's planned workers (`plan_extra_workers` in
+  `cpu_topology.hpp`): with executors it joins their piece, with one hardware thread per worker it floats over the
+  domain's planned threads. The planned workers keep their places. `env_pool_replay_text` ends with the tape
+  workers each domain took.
+- **The at-fault option** (`ReplaySettings::at_fault_collisions_only`, the user's ablation of 2026-12-04) reaches
+  the sub-environments as `SimTapeOptions`: a collision counts only when the ego is at fault by the simulator's rule;
+  a step in which it overlaps only agents it is not at fault for has no collision and ends the episode as a
+  truncation.
+- **The route's end** (`ReplaySettings::retire_at_route_end`; false in `ReplaySettings`, true in a training through
+  `extensions.log_replay_retire_at_route_end`) reaches them the same way: reaching the goal at the route's end ends
+  the ego's episode, where the reference gives that goal again (`sim/README.md`, "`retire_at_route_end`").
+  `ReplaySettings::ego_follows_log` (measurements only; no config key sets it) makes the ego replay its own log:
+  `tests/env/replay_audit.cpp` measures with it what the logged drivers do in the simulator's terms.
+- **The goals' spacing** (`ReplaySettings::min_goal_spacing`, `max_goal_spacing`; unset in `ReplaySettings` and in a
+  training, `extensions.log_replay_min_goal_spacing` and `log_replay_max_goal_spacing`): `replay_source_open` puts
+  them into the sub-environments' config after `tape_env_config`, so self-play keeps env's (20 to 200 m), and
+  refuses a pair that is no range. The reference's `generate_new_goals_from_route` draws each goal's distance beyond
+  the one before from that range; the observation's scale of the goals' offsets stays self-play's. `replay_audit
+  tape <store> <n> expert retire spacing=<min>,<max>` prints the goals reached per km driven; on the dev PC's
+  200-scenario sample, with the logged ego: 5.63 for 20 to 200 m, 3.25 for 30 to 300, 2.59 for 35 to 350, 2.05 for
+  40 to 400 (README.md section 12).
+- **The red-light rule** (`ReplaySettings::red_light_rule` for the replay workers, `EnvPoolConfig::red_light_rule`
+  and `drive_worker_create`'s last argument for the self-play workers; `extensions.red_light_rule` of a training):
+  `sim_vec_env_set_red_light_rule` on every `SimVecEnv`, also the new ones a self-play worker's resample creates.
+  The replay workers' start-up line names it.
+- **The lean step** is the simulator's (`sim/README.md`, "The lean step": a replay step reads its replayed agents
+  from the store instead of copying each into an `Agent` struct) and runs wherever it can, which in a training is
+  every step. `ReplaySettings::place_all_partners` turns it off for tests and measurements; no config key sets it.
+
 ## Invariants worth knowing
 
-- `DriveWorker` is the only place that draws from numpy streams: one `random_seed` for the partition, then one per
+- `DriveWorker` is the only place that draws from numpy streams (a `TapeWorker` makes the same kind of draws for
+  its sub-environments): one `random_seed` for the partition, then one per
   sub-env at creation and at every resample; one per sub-env on `reset(seed)`.
 - On `reset`, only truncations are cleared; rewards and terminals keep their last values (reference behaviour).
 - Every `resample_frequency` ticks a step marks all rows truncated and masked without other changes; the next step
@@ -201,7 +273,13 @@ spc::env_pool_destroy(pool);                           // waits for in-flight co
 ## Tests and goldens
 
 `tests/env/`: `test_numpy_rng` (numpy vectors), `test_float16` (torch vectors), `test_env_metrics`,
-`test_cpu_topology`, `test_env_config`, `test_drive_worker`, `test_env_pool`, `test_env_trace_parity` (8-map cases,
+`test_cpu_topology`, `test_env_config`, `test_drive_worker`, `test_env_pool`, `test_tape_worker` (the tape config, a
+worker against tape environments driven by hand, reseeding, float16 rows, the lean step's count and its switch, the
+dataset weights, the at-fault option, what a source refuses, every page of an open source's store mapped),
+`test_env_pool_replay` (a pool with tape workers: the rows and batches, the self-play workers against the pool
+without tape workers, the tape workers against workers driven by hand with the pool's seeds, the two kinds'
+separate logs, float16, independent batches, pinning with and without executors, refusals; both on a store packed
+from the fixtures of `tests/replay`), `test_env_trace_parity` (8-map cases,
 labels cpu/parity) and `test_env_trace_parity_maps128` (YAML default config, labels parity/slow, about 45 s and 5 GB,
 release only). Each trace case runs twice: through `DriveWorker` + `sim_api.h` on one thread (emulating vector.py's
 protocol) and through the threaded `EnvPool`, and compares every recv's CRC32 of every stream plus the final metrics
@@ -227,7 +305,11 @@ Regenerating them from this repository's code: `tools/regenerate_goldens.sh test
 the inputs; the `EnvPool` run then compares with them. Regenerated traces pin this code's earlier results, no longer
 the reference's: a change of what the simulator computes is a departure from the reference (README.md section 3,
 the simulator's rule). `tests/env/env_throughput.cpp` measures agent steps per second of this pool (its counterpart
-for the reference, `tools/measure_reference_env_throughput.py`, went on 2026-11-25; git history).
+for the reference, `tools/measure_reference_env_throughput.py`, went on 2026-11-25; git history). Its `tape` mode
+steps one tape worker on a packed store on one thread, as `single` steps one `DriveWorker`: the two times per row
+say what a replay row costs against a self-play row, and `SPC_REPLAY_PLACE_ALL` steps it without the lean step. It
+also prints the time per step of each quarter of the run, the page faults and the system time of the steps, and how
+much of the process is in transparent huge pages.
 
 ## Known limitations
 

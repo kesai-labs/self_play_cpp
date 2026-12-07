@@ -474,6 +474,34 @@ TEST_CASE(a_relaunched_run_resumes_from_its_trainer_state) {
     CHECK(read_file(dir + "/final_model.safetensors") != model_before);
 }
 
+// The mark of a finished run (TRAINING_FINISHED_FILE_NAME, trainer.hpp), by which tools/cluster_train.sbatch decides
+// to evaluate: a run stopped before its last step exits 0 too and has none; one that reached it has it; a run that
+// starts in the directory again, here with a larger total, removes it until it reaches its own last step.
+TEST_CASE(only_a_run_that_reached_its_last_step_leaves_the_mark_of_a_finished_run) {
+    const std::string dir = fresh_dir("trainer_finished_mark");
+    const std::string mark = dir + "/" + TRAINING_FINISHED_FILE_NAME;
+    constexpr int64_t epoch_steps = 2 * 64 * 16;  // 2 workers x 64 agents x 16 steps
+    TrainerConfig config = tiny_config(dir);
+    config.train.total_timesteps = 3 * epoch_steps;
+    run(config, 2);  // stop_after_epochs ends it at epoch 2 of 3
+    CHECK(fs::exists(dir + "/final_model.safetensors"));
+    CHECK(!fs::exists(mark));
+    run(config, 5);  // resumes at epoch 2 and reaches the last step at epoch 3, before stop_after_epochs
+    REQUIRE(fs::exists(mark));
+    const std::string mark_text = read_file(mark);
+    CHECK_EQ(mark_text, std::format("epoch 3, global step {} of {} (rank 0), final model final_model.safetensors\n",
+                                    3 * epoch_steps, 3 * epoch_steps));
+    // started again when finished (a job requeued while it evaluates): no epoch, the same model, the mark again
+    const std::string final_model = read_file(dir + "/final_model.safetensors");
+    run(config, 5);
+    CHECK_EQ(read_file(mark), mark_text);
+    CHECK(read_file(dir + "/final_model.safetensors") == final_model);
+    CHECK_EQ(line_count(read_file(dir + "/metrics.jsonl")), 3);
+    config.train.total_timesteps = 5 * epoch_steps;
+    run(config, 1);  // epoch 4 of 5
+    CHECK(!fs::exists(mark));
+}
+
 // The second network design (ReLU trunk, RMSNorm encoders) through the whole trainer: it trains, is reproducible
 // bit for bit, resumes, and its files cannot be continued with another design.
 TEST_CASE(the_second_network_design_trains_reproducibly_and_keeps_its_design) {

@@ -87,6 +87,7 @@ void rollout_buffer_create(gpu::Device &device, RolloutBuffer &rollout, EnvPool 
     rollout.horizon = horizon;
     rollout.agent_count = env_pool_agent_count(pool);
     rollout.batch_agent_count = env_pool_batch_agent_count(pool);
+    rollout.replay_batch_agent_count = env_pool_replay_batch_agent_count(pool);
     rollout.row_float_count = layout.row_float_count;
     rollout.action_count = action_count;
     SPC_CHECK(action_count == sim_discrete_action_count(), "the policy has {} action classes, the simulator {}",

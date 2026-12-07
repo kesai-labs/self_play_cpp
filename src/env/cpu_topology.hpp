@@ -130,6 +130,20 @@ WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_cou
 // whose CPUs are busy.
 std::string describe_worker_plan(const WorkerPinningPlan &plan);
 
+// Not in the reference (EnvPoolConfig::replay_workers_per_batch: the tape workers, which a pool has beside the workers
+// its plan was made for). One after the other, each of extra_count further workers goes to the cache domain that then
+// has the fewest workers per CPU, the first domain among equals, and may run on every CPU that the plan's workers of
+// that domain may run on. A domain's workers are the plan's plus the extra ones it has so far; its CPUs are the union
+// of its planned workers' affinities. With WorkerAffinity::cache_domain that union is the affinity of each of them,
+// so with executors an extra worker joins their piece and no piece is added; with one hardware thread per worker it
+// floats over the domain's planned threads. The plan's workers keep their places, whatever extra_count is. The
+// domains are in the order of describe_worker_plan (their shares' starts ascend).
+struct ExtraWorkerPlan {
+    std::vector<std::vector<int>> worker_affinities;  // [extra_count] sorted CPU lists; empty lists without a plan
+    std::vector<int> domain_worker_counts;            // per cache domain of the plan: the extra workers it took
+};
+ExtraWorkerPlan plan_extra_workers(const WorkerPinningPlan &plan, int extra_count);
+
 // sysfs cpulist ("0-119,256-375") to sorted, distinct CPU ids. Malformed text fails a check.
 std::vector<int> parse_cpulist(std::string_view cpulist);
 // Contiguous slice of a NUMA node's cores for one of share_count ranks on that node.

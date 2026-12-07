@@ -12,6 +12,8 @@
 # 16 GB per rank are plenty. A node offers 480 CPUs to jobs; 64 workers want at least 60 CPUs per rank. Slurm
 # splits a job's CPUs over the two sockets as it likes, and each rank uses the CPUs of its GPU's socket (4 of the
 # 7 GPUs sit on socket 0), so with 7 ranks ask for 68 CPUs per rank to give the ranks on socket 0 about 60.
+# With extensions.log_replay=true the job copies the scenario store into its /dev/shm (below), so --mem must also
+# hold the store (the nuPlan train split: 67 GB), and a rank holds 3 GiB more for the store's maps.
 #
 # Rules of this project on the cluster (CLAUDE.md): nodes rtx-01 and rtx-06 only, at most 7 GPUs in total.
 # Exception approved by the user on 2026-11-20 (PLAN.md section 11): one full 8-GPU training run with the config of
@@ -21,6 +23,19 @@
 #          train.seed=1000 train.data_dir=experiments/<name> run_name=<name> tb=true
 # (the maps: the default env.map_dir, maps/carla_128_affine_aug of this checkout, maps/README.md)
 # A requeued or restarted job resumes from experiments/<name>/trainer_state.safetensors.
+# A full run evaluates itself (user, 2026-12-06: "in the future can you start evals alls on the same job as the train
+# sequentially then they dont need to requeue"): with EVALUATE=1 in the submitting shell (sbatch hands its environment
+# to the job) the job runs the run's evaluations one after the other once the training has finished
+# (eval/scripts/kesai/run_evals_in_job.sh: nuPlan reactive and non-reactive, self-play, longest6 v2 and AlpaSim, about
+# 80 minutes on an 8-GPU node, each reporting to wandb at its end), so they need no node of their own:
+#   EVALUATE=1 sbatch --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=0 --time=<the training's + 3 h> --requeue \
+#          --open-mode=append tools/cluster_train.sbatch train.data_dir=experiments/<name> run_name=<name> ...
+# --mem=0: the evaluations ask for all of a node's memory (AlpaSim alone for 400 GB). One node, and the run directory
+# must be named. "Finished" is the trainer's mark training_finished.txt in the run directory (TRAINING_FINISHED_FILE_NAME,
+# src/ppo/trainer.hpp), not the exit code: a run stopped early (preemption, train.stop_after_epochs) exits 0 as well,
+# has no mark and is not evaluated. A job requeued while it evaluates starts the finished run again (the trainer ends
+# at once and writes the mark again) and then every evaluation again. Exit code: the training's when it failed, else
+# 0 when every evaluation succeeded and 1 when one failed (their results are in <run>/eval all the same).
 # With `wandb=true wandb_project=self_play_cpp wandb_group=<group> tag=<tag>` among the settings the run is uploaded
 # to wandb while it trains (src/wandb/README.md); a requeued job continues the same wandb run. Give every full run
 # these settings: wandb work is never a Slurm job of its own (user, 2026-11-23), so there is no uploader job for a
@@ -70,6 +85,13 @@ run_dir=""
 for word in "$@"; do
     case "$word" in train.data_dir=*) run_dir="${word#train.data_dir=}" ;; esac
 done
+# the evaluations' conditions, before anything is built or trained
+evaluate="${EVALUATE:-0}"
+case "$evaluate" in 0|1) ;; *) echo "== EVALUATE=$evaluate: 1 evaluates the finished run in this job, 0 does not"; exit 1 ;; esac
+if [ "$evaluate" = 1 ]; then
+    [ -n "$run_dir" ] || { echo "== EVALUATE=1 needs the run directory as train.data_dir=<directory>"; exit 1; }
+    [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || { echo "== EVALUATE=1: the evaluations run on one node; this job has ${SLURM_JOB_NUM_NODES}"; exit 1; }
+fi
 programs=build/release/src/app
 if [ -n "$run_dir" ] && [ -x "$run_dir/programs/spc_train" ] && [ -x "$run_dir/programs/spc_wandb" ]; then
     programs="$run_dir/programs"
@@ -97,15 +119,58 @@ else
         echo "== the run's own programs: $programs ($(head -n 1 "$programs/built_from.txt"))"
     fi
 fi
+# Log replay (extensions.log_replay) maps its scenario store into every rank, which fills the mapping when it
+# starts. From CephFS that is a page fault per 4 KB page and the ranks' faults wait for each other: eight ranks took
+# 190 s each for the 67 GB store of the nuPlan train split, from a copy in /dev/shm 2 s (jobs 13172 and 13174). So
+# the job copies the store into its /dev/shm (Slurm gives every job a private one on each of its nodes and removes it
+# with the job; tools/stage_log_replay_store.sh) and hands the trainer the copy in a last setting, which wins. The
+# copy's pages count against the job's memory: --mem must hold the store on top of the ranks (README.md section 12).
+# LOG_REPLAY_STAGE=no reads the store where it is. Tried on one node (job 13176); the copy on each of two nodes is not.
+stage_settings=()
+staged=""
+if [ "${LOG_REPLAY_STAGE:-yes}" != no ]; then
+    printed=$("$programs/spc_train" "$@" --print-config 2> /dev/null)  # after "$@": a leading word "train" stays first
+    extension() {  # the value of extensions.<key> in the printed config, without quotes
+        printf '%s\n' "$printed" | awk -v key="$1:" '/^extensions:/ {inside = 1; next} /^[^ ]/ {inside = 0}
+            inside && $1 == key {sub(/^ *[a-z_]*: */, ""); gsub(/^"|"$/, ""); print}'
+    }
+    if [ "$(extension log_replay)" = true ]; then
+        store_dir=$(extension log_replay_store_dir)
+        case "$store_dir" in /*) ;; *) store_dir="$SPC_RESOURCE_ROOT/$store_dir" ;; esac
+        staged=/dev/shm/spcpp_log_replay_store
+        echo "== log replay: copying the store $store_dir into $staged on every node of the job"
+        stage_start=$SECONDS
+        if [ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ]; then
+            srun --overlap --ntasks-per-node=1 -N "$SLURM_JOB_NUM_NODES" -n "$SLURM_JOB_NUM_NODES" \
+                tools/stage_log_replay_store.sh "$store_dir" "$staged" || exit 1
+        else
+            tools/stage_log_replay_store.sh "$store_dir" "$staged" || exit 1
+        fi
+        echo "== log replay: copied in $((SECONDS - stage_start)) s; /dev/shm: $(df -h /dev/shm | tail -n 1)"
+        stage_settings=("extensions.log_replay_store_dir=$staged")
+    fi
+fi
 for attempt in 1 2 3; do
     if [ "${SLURM_NTASKS}" -gt 1 ]; then
-        srun --mpi=pmix --cpu-bind=none -n "${SLURM_NTASKS}" "$programs/spc_train" "$@"
+        srun --mpi=pmix --cpu-bind=none -n "${SLURM_NTASKS}" "$programs/spc_train" "$@" "${stage_settings[@]}"
     else
-        "$programs/spc_train" "$@"
+        "$programs/spc_train" "$@" "${stage_settings[@]}"
     fi
     exit_code=$?
     [ "${exit_code}" -eq 75 ] || break
     echo "== attempt ${attempt}: MPI start-up timed out (exit code 75), retrying"
 done
 echo "== exit code ${exit_code}"
+if [ "$evaluate" = 1 ] && [ "${exit_code}" -eq 0 ]; then
+    if [ -f "$run_dir/training_finished.txt" ]; then
+        echo "== $(date '+%F %T') the run has finished ($(head -n 1 "$run_dir/training_finished.txt")); its evaluations, one after the other"
+        # the store's copy is the training's alone, and the evaluations want the memory
+        [ -z "$staged" ] || rm -rf "$staged"
+        RUN_DIR="$(cd "$run_dir" && pwd -P)" bash eval/scripts/kesai/run_evals_in_job.sh
+        exit_code=$?
+        echo "== $(date '+%F %T') evaluations: exit code ${exit_code}"
+    else
+        echo "== the run stopped before its last step (no $run_dir/training_finished.txt): no evaluations"
+    fi
+fi
 exit "${exit_code}"

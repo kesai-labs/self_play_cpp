@@ -252,6 +252,51 @@ WorkerPinningPlan plan_worker_pinning(std::vector<CpuCore> cores, int worker_cou
     return plan;
 }
 
+ExtraWorkerPlan plan_extra_workers(const WorkerPinningPlan &plan, int extra_count) {
+    SPC_CHECK(extra_count >= 0, "extra_count {}", extra_count);
+    SPC_CHECK(plan.worker_shares.size() == plan.worker_affinities.size(), "a plan with {} shares for {} workers",
+              plan.worker_shares.size(), plan.worker_affinities.size());
+    // the workers of a cache domain have the same share, and no other domain has it (cache_domain_shares)
+    struct Domain {
+        double share_start;
+        std::vector<int> cpus;  // sorted, distinct
+        int64_t worker_count;
+    };
+    std::vector<Domain> domains;  // ascending share_start
+    for (size_t worker_idx = 0; worker_idx < plan.worker_affinities.size(); ++worker_idx) {
+        const double share_start = plan.worker_shares[worker_idx].start;
+        auto domain = std::find_if(domains.begin(), domains.end(),
+                                   [&](const Domain &seen) { return seen.share_start >= share_start; });
+        if (domain == domains.end() || domain->share_start != share_start) {
+            domain = domains.insert(domain, Domain{share_start, {}, 0});
+        }
+        domain->worker_count += 1;
+        for (int cpu : plan.worker_affinities[worker_idx]) {
+            const auto place = std::lower_bound(domain->cpus.begin(), domain->cpus.end(), cpu);
+            if (place == domain->cpus.end() || *place != cpu) domain->cpus.insert(place, cpu);
+        }
+    }
+    ExtraWorkerPlan extra;
+    extra.worker_affinities.resize(static_cast<size_t>(extra_count));
+    extra.domain_worker_counts.assign(domains.size(), 0);
+    if (domains.empty()) return extra;
+    for (std::vector<int> &affinity : extra.worker_affinities) {
+        size_t emptiest = 0;
+        for (size_t domain_idx = 1; domain_idx < domains.size(); ++domain_idx) {
+            // workers per CPU of this domain below those of `emptiest`, without the divisions
+            const int64_t domain_load =
+                domains[domain_idx].worker_count * static_cast<int64_t>(domains[emptiest].cpus.size());
+            const int64_t emptiest_load =
+                domains[emptiest].worker_count * static_cast<int64_t>(domains[domain_idx].cpus.size());
+            if (domain_load < emptiest_load) emptiest = domain_idx;
+        }
+        domains[emptiest].worker_count += 1;
+        extra.domain_worker_counts[emptiest] += 1;
+        affinity = domains[emptiest].cpus;
+    }
+    return extra;
+}
+
 std::string describe_worker_plan(const WorkerPinningPlan &plan) {
     // the workers of a cache domain have the same share, and the shares' starts ascend in the domains' first-seen order
     std::vector<double> domain_starts;

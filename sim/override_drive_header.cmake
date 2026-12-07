@@ -52,6 +52,16 @@ override_definition(
     "\nstatic bool update_stop_sign_state(Drive *env, int agent_idx) {"
     "static bool update_stop_sign_state(Drive *env, int agent_idx);"
     "static bool update_stop_sign_state_reference(Drive *env, int agent_idx) {")
+# sim/fast_step.h: the latch's fresh mark of the red-light rule by lane (SimFastEnv.red_light_rule)
+override_definition(
+    "\nstatic void reset_agent_state(Agent *agent) {"
+    "static void reset_agent_state(Agent *agent);"
+    "static void reset_agent_state_reference(Agent *agent) {")
+# sim/fast_step.h: retire_at_route_end of the tape environments
+override_definition(
+    "\nstatic bool generate_new_goals_from_route(Drive *env, Agent *agent) {"
+    "static bool generate_new_goals_from_route(Drive *env, Agent *agent);"
+    "static bool generate_new_goals_from_route_reference(Drive *env, Agent *agent) {")
 override_definition(
     "\nvoid c_step(Drive *env) {"
     "void c_step(Drive *env);"

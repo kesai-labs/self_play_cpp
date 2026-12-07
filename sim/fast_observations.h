@@ -1,6 +1,6 @@
 /* Exact AVX-512 versions of the simulator's observation code (not in the reference).
  *
- * Included by sim.c after <drive.h> and sim/fast_map.h. <drive.h> is the build tree's copy of
+ * Included by sim.c after <drive.h>, sim/fast_map.h and sim/tape_frame.h. <drive.h> is the build tree's copy of
  * sim/drive/drive.h with the definition of compute_observations renamed to compute_observations_reference
  * (sim/CMakeLists.txt, sim/override_drive_header.cmake). This file defines the name again: it runs the version
  * below or the reference's function. Every caller inside drive.h (c_step, c_reset) reaches it.
@@ -67,6 +67,11 @@
  *   3. neighbor_cursor_next with pool_indices != NULL returns the candidates in list order without filtering.
  *   4. compute_observations changes no agent's partner-row fields and no traffic element (it changes the ego's
  *      partner_blindness_counter and the random state only).
+ *
+ * Tape sub-environments (sim/replay_tape.h, "The lean step"): when the thread's context has a tape frame, the other
+ * agents of the partner scan are the frame's arrays in place of Agent structs (SimPartnerScan), and what the lists
+ * above are filled with once per compute_observations call comes filled, because it stays the same for the scenario
+ * (the traffic controls' midpoints) or for the worker (the rows' divisors, the reward coefficients' bounds).
  *
  * Not finite values: a NaN or infinite position keeps both versions equal except possibly for the sign bit of a
  * NaN in the result (the compiler may arrange a negation differently in the two copies of an expression); the
@@ -431,18 +436,36 @@ static void sim_partner_row_divisors(const Drive *env, float *divisors, uint16_t
     }
 }
 
-/* scan_x/y/z/index: position and agent index of every agent of the sub-environment in the reference's scan order
- * (compute_observations: active agents, then static ones), readable up to the next multiple of 16 entries;
- * partner_rows: their row fields in the same order. */
+/* The other agents of write_partner_obs_avx512's scan.
+ * From Agent structs: x/y/z/index are position and agent index of every agent of the sub-environment in the
+ * reference's scan order (compute_observations: active agents, then static ones), rows their row fields in the same
+ * order; the scan skips the ego's own entry.
+ * From a tape frame (sim/tape_frame.h): x/y/z are the frame's arrays, so the entries are the replayed agents alone,
+ * in the reference's order without the sub-environment's one policy agent, which is the ego the scan would skip;
+ * index and rows are NULL, and the entries that get a row take their fields from the frame.
+ * x, y and z are readable up to the next multiple of 16 entries. */
+typedef struct SimPartnerScan {
+    int count;
+    const float *x;
+    const float *y;
+    const float *z;
+    const int *index;
+    const SimPartnerRow *rows;
+    const SimTapeFrame *tape;
+} SimPartnerScan;
+
+/* Replayed agent j of a tape frame as a partner row reads it: the fields sim_tape_frame_agent gives its Agent. */
+static inline SimPartnerRow sim_tape_frame_partner_row(const SimTapeFrame *frame, uint32_t j) {
+    return (SimPartnerRow) {frame->x[j], frame->y[j], frame->vx[j], frame->vy[j], frame->cos_heading[j],
+                            frame->sin_heading[j], frame->length[j], frame->width[j], frame->speed_signed[j],
+                            sim_tape_frame_seconds_stopped(frame, j)};
+}
+
 SIM_AVX512 static int write_partner_obs_avx512(
     Drive *env,
     Agent *ego,
     int ego_agent_idx,
-    const float *scan_x,
-    const float *scan_y,
-    const float *scan_z,
-    const int *scan_index,
-    const SimPartnerRow *partner_rows,
+    const SimPartnerScan *scan,
     const float *row_divisors,
     const uint16_t *row_capped,
     float *obs,
@@ -464,7 +487,7 @@ SIM_AVX512 static int write_partner_obs_avx512(
     /* The reference's nearby_agents array as three arrays; the third holds scan positions where the reference keeps
      * agent indices (the selection only moves it along, and partner_rows is in scan order). 16 spare entries: the
      * scan stores whole vectors. */
-    int nearby_capacity = env->num_agents + 16;
+    int nearby_capacity = scan->count + 16;
     float nearby_dist_sq[nearby_capacity];
     float nearby_dz[nearby_capacity];
     int nearby_position[nearby_capacity];
@@ -480,17 +503,18 @@ SIM_AVX512 static int write_partner_obs_avx512(
     const __m512i ego_index_v = _mm512_set1_epi32(ego_agent_idx);
     const __m512i lane_ids = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
     __mmask16 kept_nan = 0; /* a kept candidate with a NaN distance: the selection below then runs in scalar */
-    for (int j = 0; j < env->num_agents; j += 16) {
-        int remaining = env->num_agents - j;
+    for (int j = 0; j < scan->count; j += 16) {
+        int remaining = scan->count - j;
         __mmask16 in_list = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
-        __m512i index = _mm512_loadu_si512(scan_index + j);
-        __m512 dx = _mm512_sub_ps(_mm512_loadu_ps(scan_x + j), ego_x);
-        __m512 dy = _mm512_sub_ps(_mm512_loadu_ps(scan_y + j), ego_y);
-        __m512 dz = _mm512_sub_ps(_mm512_loadu_ps(scan_z + j), ego_z);
+        __m512 dx = _mm512_sub_ps(_mm512_loadu_ps(scan->x + j), ego_x);
+        __m512 dy = _mm512_sub_ps(_mm512_loadu_ps(scan->y + j), ego_y);
+        __m512 dz = _mm512_sub_ps(_mm512_loadu_ps(scan->z + j), ego_z);
         __m512 dist_sq
             = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy)), _mm512_mul_ps(dz, dz));
-        __mmask16 keep = in_list & _mm512_cmpneq_epi32_mask(index, ego_index_v)
-                         & _mm512_cmp_ps_mask(dist_sq, range_sq_v, _CMP_NGT_UQ);
+        __mmask16 keep = in_list & _mm512_cmp_ps_mask(dist_sq, range_sq_v, _CMP_NGT_UQ);
+        if (scan->index != NULL) {
+            keep &= _mm512_cmpneq_epi32_mask(_mm512_loadu_si512(scan->index + j), ego_index_v);
+        }
         _mm512_storeu_ps(nearby_dist_sq + nearby_count, _mm512_maskz_compress_ps(keep, dist_sq));
         _mm512_storeu_ps(nearby_dz + nearby_count, _mm512_maskz_compress_ps(keep, dz));
         __m512i position = _mm512_add_epi32(_mm512_set1_epi32(j), lane_ids);
@@ -506,6 +530,17 @@ SIM_AVX512 static int write_partner_obs_avx512(
     } else if (!select_nearest_partners_sorted_avx512(
                    nearby_dist_sq, nearby_dz, nearby_position, nearby_count, partners_to_write)) {
         select_nearest_partners_avx512(nearby_dist_sq, nearby_dz, nearby_position, nearby_count, partners_to_write);
+    }
+
+    /* the row fields of the partners that get a row: from the scan's own rows, or from the tape's frame */
+    const SimPartnerRow *partner_rows = scan->rows;
+    SimPartnerRow frame_rows[partner_rows == NULL && partners_to_write > 0 ? partners_to_write : 1];
+    if (partner_rows == NULL) {
+        for (int j = 0; j < partners_to_write; j++) {
+            frame_rows[j] = sim_tape_frame_partner_row(scan->tape, (uint32_t) nearby_position[j]);
+            nearby_position[j] = j;
+        }
+        partner_rows = frame_rows;
     }
 
     if (!(env->obs_partner_split_length_m > 0.0f)) {
@@ -601,10 +636,34 @@ SIM_AVX512 static int write_partner_obs_avx512(
 
 /* ---- Traffic-control rows: drive.h write_traffic_control_obs with a vector scan -------------------------------- */
 
+/* The traffic elements' stop-line midpoints as write_traffic_control_obs computes them, and whether it considers
+ * their type at all: `capacity` entries each, at least env->num_traffic_elements rounded up to whole vectors, the
+ * entries behind the elements zero. */
+static void sim_traffic_control_scan_arrays(const Drive *env, float *mid_x, float *mid_y, float *mid_z,
+                                            int *considered, int capacity) {
+    for (int j = 0; j < capacity; j++) {
+        mid_x[j] = 0.0f;
+        mid_y[j] = 0.0f;
+        mid_z[j] = 0.0f;
+        considered[j] = 0;
+    }
+    for (int j = 0; j < env->num_traffic_elements; j++) {
+        const TrafficControlElement *tc = &env->traffic_elements[j];
+        considered[j] = !(tc->type == TRAFFIC_CONTROL_TYPE_NONE
+                          || (tc->type == TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT && !env->traffic_lights_enabled)
+                          || (tc->type == TRAFFIC_CONTROL_TYPE_STOP_SIGN && !env->stop_signs_enabled)
+                          || tc->type == TRAFFIC_CONTROL_TYPE_YIELD_SIGN);
+        mid_x[j] = (tc->stop_line[0] + tc->stop_line[3]) * 0.5f;
+        mid_y[j] = (tc->stop_line[1] + tc->stop_line[4]) * 0.5f;
+        mid_z[j] = (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
+    }
+}
+
 /* mid_x/y/z: the stop line's midpoint of every traffic element, computed as the reference computes it;
- * considered: 1 for the types the reference does not skip. Both readable up to the next multiple of 16 entries.
- * Built from env->traffic_elements at the start of each compute_observations call, because co-simulation changes the
- * traffic elements of a running sub-environment. */
+ * considered: 1 for the types the reference does not skip. Both readable up to the next multiple of 16 entries
+ * (sim_traffic_control_scan_arrays). Built from env->traffic_elements at the start of each compute_observations
+ * call, because co-simulation changes the traffic elements of a running sub-environment; a tape sub-environment's
+ * are built once per scenario (sim/replay_tape.h). */
 SIM_AVX512 static int write_traffic_control_obs_avx512(
     Drive *env,
     Agent *ego,
@@ -874,73 +933,83 @@ SIM_AVX512 static SIM_FORCE_INLINE int write_reward_target_obs_avx512(
     return obs_idx;
 }
 
+/* The entries of the partner rows' divisors (sim_partner_row_divisors) and of the reward coefficients' bounds
+ * (sim_reward_coef_bounds_arrays) that compute_observations_avx512 reads. */
+enum { SIM_COEF_CAPACITY = (NUM_REWARD_COEFS + 15) / 16 * 16 };
+static inline int sim_partner_value_capacity(const Drive *env) {
+    return ((env->obs_slots_partners_n > 0 ? env->obs_slots_partners_n : 0) * PARTNER_ROW_FEATURES + 15) / 16 * 16 + 16;
+}
+
 /* half_rows: NULL (the rows go to env->observations as float32, as in the reference), or where they go as IEEE half:
  * each agent's row is then built in t_sim_row_buffer and converted from there, and env->observations is not written.
- * The values are the same: the half rows are the conversion of the float32 rows the other mode writes. */
-SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap *map, uint16_t *half_rows) {
+ * The values are the same: the half rows are the conversion of the float32 rows the other mode writes.
+ * tape: NULL, or the frame of a tape sub-environment whose replayed agents are no Agent structs (sim/tape_frame.h):
+ * the partner scan then reads the frame, and the arrays this function otherwise fills from the Drive at every call
+ * come with it, filled by the same functions (sim/replay_tape.h says when). */
+SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap *map, uint16_t *half_rows,
+                                                   const SimTapeFrame *tape) {
     int obs_per_agent = compute_observation_size(env);
     if (half_rows == NULL) {
         memset(env->observations, 0, obs_per_agent * env->active_agent_count * sizeof(float));
     }
     /* The reference's partner_scan (x, y, z, agent index per agent) as four arrays, padded to whole vectors; the
      * scan masks the padding by position, its values only have to be readable. */
-    int scan_capacity = (env->num_agents + 15) / 16 * 16 + 16;
+    int scan_capacity = tape != NULL ? 1 : (env->num_agents + 15) / 16 * 16 + 16;
     float scan_x[scan_capacity];
     float scan_y[scan_capacity];
     float scan_z[scan_capacity];
     int scan_index[scan_capacity];
     SimPartnerRow partner_rows[scan_capacity];
-    for (int j = 0; j < env->num_agents; j++) {
-        int index = (j < env->active_agent_count) ? env->active_agent_indices[j]
-                                                  : env->static_agent_indices[j - env->active_agent_count];
-        Agent *agent = &env->agents[index];
-        scan_x[j] = agent->sim_x;
-        scan_y[j] = agent->sim_y;
-        scan_z[j] = agent->sim_z;
-        scan_index[j] = index;
-        partner_rows[j] = (SimPartnerRow) {agent->sim_x, agent->sim_y, agent->sim_vx, agent->sim_vy,
-                                           agent->cos_heading, agent->sin_heading, agent->sim_length, agent->sim_width,
-                                           agent->sim_speed_signed, agent->seconds_stopped};
+    SimPartnerScan partner_scan;
+    if (tape != NULL) {
+        partner_scan = (SimPartnerScan) {(int) tape->count, tape->x, tape->y, tape->z, NULL, NULL, tape};
+    } else {
+        for (int j = 0; j < env->num_agents; j++) {
+            int index = (j < env->active_agent_count) ? env->active_agent_indices[j]
+                                                      : env->static_agent_indices[j - env->active_agent_count];
+            Agent *agent = &env->agents[index];
+            scan_x[j] = agent->sim_x;
+            scan_y[j] = agent->sim_y;
+            scan_z[j] = agent->sim_z;
+            scan_index[j] = index;
+            partner_rows[j] = (SimPartnerRow) {agent->sim_x, agent->sim_y, agent->sim_vx, agent->sim_vy,
+                                               agent->cos_heading, agent->sin_heading, agent->sim_length,
+                                               agent->sim_width, agent->sim_speed_signed, agent->seconds_stopped};
+        }
+        for (int j = env->num_agents; j < scan_capacity; j++) {
+            scan_x[j] = 0.0f;
+            scan_y[j] = 0.0f;
+            scan_z[j] = 0.0f;
+            scan_index[j] = -1;
+        }
+        partner_scan = (SimPartnerScan) {env->num_agents, scan_x, scan_y, scan_z, scan_index, partner_rows, NULL};
     }
-    for (int j = env->num_agents; j < scan_capacity; j++) {
-        scan_x[j] = 0.0f;
-        scan_y[j] = 0.0f;
-        scan_z[j] = 0.0f;
-        scan_index[j] = -1;
-    }
-    /* the divisors of the partner rows' values (write_partner_obs_avx512) */
-    int partner_value_capacity = ((env->obs_slots_partners_n > 0 ? env->obs_slots_partners_n : 0) * PARTNER_ROW_FEATURES
-                                  + 15) / 16 * 16 + 16;
-    float partner_row_divisors[partner_value_capacity];
-    uint16_t partner_row_capped[partner_value_capacity / 16];
-    sim_partner_row_divisors(env, partner_row_divisors, partner_row_capped, partner_value_capacity);
-    enum { COEF_CAPACITY = (NUM_REWARD_COEFS + 15) / 16 * 16 };
-    float coef_lo[COEF_CAPACITY];
-    float coef_denom[COEF_CAPACITY];
-    sim_reward_coef_bounds_arrays(env, coef_lo, coef_denom, COEF_CAPACITY);
+    /* the divisors of the partner rows' values (write_partner_obs_avx512) and the reward coefficients' bounds */
+    int partner_value_capacity = tape != NULL ? 16 : sim_partner_value_capacity(env);
+    float own_row_divisors[partner_value_capacity];
+    uint16_t own_row_capped[partner_value_capacity / 16];
+    float own_coef_lo[SIM_COEF_CAPACITY];
+    float own_coef_denom[SIM_COEF_CAPACITY];
     /* The traffic elements' stop-line midpoints as write_traffic_control_obs computes them, and whether it considers
      * their type at all, padded to whole vectors. */
-    int tc_capacity = (env->num_traffic_elements + 15) / 16 * 16 + 16;
-    float tc_mid_x[tc_capacity];
-    float tc_mid_y[tc_capacity];
-    float tc_mid_z[tc_capacity];
-    int tc_considered[tc_capacity];
-    for (int j = 0; j < tc_capacity; j++) {
-        tc_mid_x[j] = 0.0f;
-        tc_mid_y[j] = 0.0f;
-        tc_mid_z[j] = 0.0f;
-        tc_considered[j] = 0;
+    int tc_capacity = tape != NULL ? 1 : (env->num_traffic_elements + 15) / 16 * 16 + 16;
+    float own_tc_mid_x[tc_capacity];
+    float own_tc_mid_y[tc_capacity];
+    float own_tc_mid_z[tc_capacity];
+    int own_tc_considered[tc_capacity];
+    if (tape == NULL) {
+        sim_partner_row_divisors(env, own_row_divisors, own_row_capped, partner_value_capacity);
+        sim_reward_coef_bounds_arrays(env, own_coef_lo, own_coef_denom, SIM_COEF_CAPACITY);
+        sim_traffic_control_scan_arrays(env, own_tc_mid_x, own_tc_mid_y, own_tc_mid_z, own_tc_considered, tc_capacity);
     }
-    for (int j = 0; j < env->num_traffic_elements; j++) {
-        TrafficControlElement *tc = &env->traffic_elements[j];
-        tc_considered[j] = !(tc->type == TRAFFIC_CONTROL_TYPE_NONE
-                             || (tc->type == TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT && !env->traffic_lights_enabled)
-                             || (tc->type == TRAFFIC_CONTROL_TYPE_STOP_SIGN && !env->stop_signs_enabled)
-                             || tc->type == TRAFFIC_CONTROL_TYPE_YIELD_SIGN);
-        tc_mid_x[j] = (tc->stop_line[0] + tc->stop_line[3]) * 0.5f;
-        tc_mid_y[j] = (tc->stop_line[1] + tc->stop_line[4]) * 0.5f;
-        tc_mid_z[j] = (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
-    }
+    const float *partner_row_divisors = tape != NULL ? tape->partner_row_divisors : own_row_divisors;
+    const uint16_t *partner_row_capped = tape != NULL ? tape->partner_row_capped : own_row_capped;
+    const float *coef_lo = tape != NULL ? tape->coef_lo : own_coef_lo;
+    const float *coef_denom = tape != NULL ? tape->coef_denom : own_coef_denom;
+    const float *tc_mid_x = tape != NULL ? tape->tc_mid_x : own_tc_mid_x;
+    const float *tc_mid_y = tape != NULL ? tape->tc_mid_y : own_tc_mid_y;
+    const float *tc_mid_z = tape != NULL ? tape->tc_mid_z : own_tc_mid_z;
+    const int *tc_considered = tape != NULL ? tape->tc_considered : own_tc_considered;
     /* where an ego's chosen road candidates wait between their selection and their rows */
     int lane_selection_capacity = (env->obs_slots_lane_n > 0 ? env->obs_slots_lane_n : 0) + 16;
     int edge_selection_capacity = (env->obs_slots_boundary_n > 0 ? env->obs_slots_boundary_n : 0) + 16;
@@ -978,8 +1047,8 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
         obs_idx = write_reward_target_obs_avx512(env, ego, coef_lo, coef_denom, obs, obs_idx);
         int partner_obs_idx = obs_idx;
         obs_idx = write_partner_obs_avx512(
-            env, ego, agent_idx, scan_x, scan_y, scan_z, scan_index, partner_rows, partner_row_divisors,
-            partner_row_capped, obs, obs_idx, &partner_count);
+            env, ego, agent_idx, &partner_scan, partner_row_divisors, partner_row_capped, obs, obs_idx,
+            &partner_count);
         if (half_rows != NULL && partner_count < env->obs_slots_partners_n) {
             int written_end = partner_obs_idx + partner_count * PARTNER_ROW_FEATURES;
             memset(obs + written_end, 0, (size_t) (obs_idx - written_end) * sizeof(float));
@@ -1033,7 +1102,7 @@ static void compute_observations(Drive *env) {
     if (fast != NULL && fast->map != NULL) {
         uint16_t *half_rows
             = compute_observation_size(env) <= SIM_ROW_BUFFER_FLOATS ? fast->observations_float16 : NULL;
-        compute_observations_avx512(env, fast->map, half_rows);
+        compute_observations_avx512(env, fast->map, half_rows, fast->tape_frame);
         fast->observations_written = half_rows != NULL ? SIM_OBSERVATIONS_FLOAT16 : SIM_OBSERVATIONS_FLOAT32;
     } else {
         compute_observations_reference(env);

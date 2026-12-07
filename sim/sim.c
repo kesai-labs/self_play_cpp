@@ -24,6 +24,7 @@
  * tree's copy of sim/drive/drive.h (<drive.h>) renames to <name>_reference (sim/CMakeLists.txt,
  * sim/override_drive_header.cmake) and runs that one whenever its context is not set up (sim_enter below). */
 #include "sim/fast_map.h"
+#include "sim/tape_frame.h" /* a tape sub-environment's replayed agents as the two below read them */
 #include "sim/fast_observations.h"
 #include "sim/fast_step.h"
 
@@ -1176,6 +1177,21 @@ void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled) {
     vec->reference_observations = enabled != 0;
 }
 
+void sim_vec_env_set_red_light_rule(SimVecEnv *vec, int rule) {
+    if (rule != SIM_RED_LIGHT_RULE_LINES && rule != SIM_RED_LIGHT_RULE_LANES) {
+        fprintf(stderr, "sim_vec_env_set_red_light_rule: unknown rule %d\n", rule);
+        abort();
+    }
+    int contexts = vec->tape != NULL ? 1 : vec->env_count; /* a tape SimVecEnv has one context (sim_fast_context) */
+    for (int i = 0; i < contexts; i++) {
+        vec->fast[i].red_light_rule = rule;
+    }
+}
+
+int sim_vec_env_red_light_rule(const SimVecEnv *vec) {
+    return vec->fast[0].red_light_rule;
+}
+
 int sim_vec_env_fast_paths_active(const SimVecEnv *vec) {
     if (!g_sim_avx512_available || vec->reference_observations) {
         return 0;
@@ -1275,6 +1291,118 @@ void sim_test_agent_state(const SimVecEnv *vec, int env_idx, int agent_idx, SimT
 
 int sim_test_tape_partner_count(const SimVecEnv *vec, int env_idx) {
     return vec->tape != NULL ? (int) vec->tape->envs[env_idx].partner_count : 0;
+}
+
+_Static_assert(SIM_TEST_GOAL_CAPACITY == MAX_GOALS, "SimTestAgentGoals holds every goal slot");
+
+void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentGoals *goals) {
+    const Agent *agent = &vec->envs[env_idx]->agents[agent_idx];
+    if (vec->tape != NULL) {
+        agent = sim_tape_test_agent(vec, env_idx, agent_idx);
+    }
+    memset(goals, 0, sizeof *goals);
+    goals->goal_count = agent->goal_count;
+    goals->current_goal_idx = agent->current_goal_idx;
+    for (int slot = 0; slot < MAX_GOALS; slot++) {
+        goals->x[slot] = agent->list_goal_x[slot];
+        goals->y[slot] = agent->list_goal_y[slot];
+        goals->z[slot] = agent->list_goal_z[slot];
+        goals->lane[slot] = agent->list_goal_lane[slot];
+    }
+}
+
+static int sim_test_control_state(const TrafficControlElement *tc, int timestep) {
+    return (timestep >= 0 && timestep < tc->state_size && tc->states != NULL) ? tc->states[timestep] : -1;
+}
+
+int sim_test_traffic_controls(const SimVecEnv *vec, int env_idx, SimTestTrafficControl *controls, int capacity) {
+    const Drive *env = vec->envs[env_idx];
+    for (int i = 0; i < env->num_traffic_elements && i < capacity; i++) {
+        const TrafficControlElement *tc = &env->traffic_elements[i];
+        SimTestTrafficControl *out = &controls[i];
+        memset(out, 0, sizeof *out);
+        out->type = tc->type;
+        out->state = sim_test_control_state(tc, env->timestep);
+        out->previous_state = sim_test_control_state(tc, env->timestep - 1);
+        out->junction_id = tc->junction_id;
+        out->controlled_lane_count = tc->num_controlled_lanes;
+        for (int k = 0; k < tc->num_controlled_lanes && k < SIM_TEST_CONTROLLED_LANE_CAPACITY; k++) {
+            int lane = tc->controlled_lanes[k];
+            out->controlled_lanes[k] = lane;
+            out->controlled_lane_start_m[k] = -1.0f;
+            out->controlled_lane_end_m[k] = -1.0f;
+            if (lane >= 0 && lane < env->num_road_elements && env->road_elements[lane].segment_size > 0) {
+                const RoadMapElement *element = &env->road_elements[lane];
+                out->controlled_lane_start_m[k] = sim_distance_to_stop_line_m(tc, element->x[0], element->y[0]);
+                out->controlled_lane_end_m[k] = sim_distance_to_stop_line_m(tc, element->x[element->segment_size - 1],
+                                                                            element->y[element->segment_size - 1]);
+            }
+        }
+        memcpy(out->stop_line, tc->stop_line, sizeof out->stop_line);
+        out->heading = tc->heading;
+    }
+    return env->num_traffic_elements;
+}
+
+void sim_test_agent_lights(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentLights *lights) {
+    const Agent *agent = &vec->envs[env_idx]->agents[agent_idx];
+    if (vec->tape != NULL) {
+        agent = sim_tape_test_agent(vec, env_idx, agent_idx);
+    }
+    memset(lights, 0, sizeof *lights);
+    lights->red_light_latched_idx = agent->red_light_latched_idx;
+    lights->current_lane_idx = agent->current_lane_idx;
+    lights->timestep = vec->envs[env_idx]->timestep;
+    lights->route_length = agent->route != NULL ? agent->route_length : 0;
+    lights->red_light_violation = agent->metrics_array[RED_LIGHT_IDX] > 0.0f;
+    lights->stopped = agent->stopped != 0;
+    for (int k = 0; k < lights->route_length && k < SIM_TEST_ROUTE_CAPACITY; k++) {
+        lights->route[k] = agent->route[k];
+    }
+}
+
+int sim_test_check_red_light(SimVecEnv *vec, int env_idx, int agent_idx) {
+    Drive *env = vec->envs[env_idx];
+    const Agent *agent = &env->agents[agent_idx];
+    if (vec->tape != NULL || agent->stopped || agent->removed || agent->sim_x == INVALID_POSITION
+        || !env->traffic_lights_enabled || !env->obs_slots_traffic_controls_n) {
+        return 0;
+    }
+    sim_enter(vec, env_idx);
+    int violation = check_red_light_violation(env, agent_idx) ? 1 : 0;
+    sim_leave();
+    return violation;
+}
+
+void sim_test_red_light_relation(const SimVecEnv *vec, int env_idx, int agent_idx, int light_idx,
+                                 SimTestRedLightRelation *relation) {
+    const Drive *env = vec->envs[env_idx];
+    const Agent *agent = &env->agents[agent_idx];
+    if (vec->tape != NULL) {
+        agent = sim_tape_test_agent(vec, env_idx, agent_idx);
+    }
+    memset(relation, 0, sizeof *relation);
+    if (light_idx < 0 || light_idx >= env->num_traffic_elements) {
+        return;
+    }
+    TrafficControlElement *tc = &env->traffic_elements[light_idx];
+    StopLineFrame frame;
+    if (!compute_stop_line_frame(tc, &frame)) {
+        return;
+    }
+    float dx = agent->sim_x - frame.mid_x;
+    float dy = agent->sim_y - frame.mid_y;
+    float dz = agent->sim_z - (tc->stop_line[2] + tc->stop_line[5]) * 0.5f;
+    relation->near = dx * dx + dy * dy <= RED_LIGHT_TRIGGER_DIST_SQ && fabsf(dz) <= Z_BUFFER;
+    relation->along_m = dx * frame.along_x + dy * frame.along_y;
+    relation->past = relation->along_m > 0.0f;
+    relation->lateral_m = fabsf(dx * frame.along_y - dy * frame.along_x);
+    relation->half_length_m = frame.half_len;
+    relation->heading_diff = compute_heading_diff(agent->sim_heading, tc->heading);
+    SimRedLightRelation lanes = sim_red_light_relation(env, agent, tc, &frame, agent->current_lane_idx);
+    relation->on = lanes.on;
+    relation->fits = lanes.fits;
+    relation->approach = lanes.approach;
 }
 
 float sim_test_fmaxf(float x, float y) {

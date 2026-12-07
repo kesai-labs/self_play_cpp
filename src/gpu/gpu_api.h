@@ -655,7 +655,7 @@ int spc_zero_f64(spc_stream_t stream, double *values, int64_t n);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Transition selection for the PPO update (the advantage filter and the per-epoch permutation). These functions
-// use Thrust; the two that return a count wait for the stream.
+// use Thrust; the three that return a count wait for the stream.
 
 // Collects the indices of the valid transitions (mask != 0) into index_out and |advantage| of each into
 // abs_advantage_out; with sort_descending the pairs are sorted by |advantage|, largest first (stable).
@@ -666,6 +666,12 @@ int spc_select_valid(spc_stream_t stream, const float *advantages, const uint8_t
 // *count_out (host) = number of leading elements of sorted_descending[0..n) that are >= threshold.
 int spc_count_at_least(spc_stream_t stream, const float *sorted_descending, int64_t n, float threshold,
                        int64_t *count_out);
+// *count_out (host) = how many of the transitions index[0..n) are a row of their env batch's tail: transition %
+// batch_rows >= tail_first, with 0 <= tail_first <= batch_rows. Transitions are numbered step * agents + agent and
+// the agents are whole env batches of batch_rows rows, so that is the transition's row within its batch; the tail
+// of a batch holds the rows of its log-replay workers (env/env_pool.hpp, EnvBatch). Waits for the stream.
+int spc_count_batch_tail_rows(spc_stream_t stream, const int32_t *index, int64_t n, int32_t batch_rows,
+                              int32_t tail_first, int64_t *count_out);
 // permutation_out[0..n) = index[0..n) in a random order drawn from Philox(seed; element, permutation_number).
 // key_scratch: u64 [n]. permutation_out must not alias index.
 int spc_random_permutation(spc_stream_t stream, const int32_t *index, int64_t n, uint64_t seed,

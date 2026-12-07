@@ -8,9 +8,9 @@ model, the city bins, the challenge and the planner's server (NUPLAN_SERVER_BINA
 worker count under the name each of them has (max_workers of this repository's forked pool, Ray's
 threads_per_node, none for the sequential worker), and any other worker is refused before the simulation starts;
 with STAGE_DIR the simulation reads copies of the split's listed databases, the maps, the city bins and the model
-from a new folder there, which is gone at the end, a part of a split and a split without a list read their databases
-where they are, a listed database that is missing stops the job, and a whole split that comes out with another
-number of scenarios than its list says fails it.
+from a new folder there, which is gone at the end (read-only maps too), a part of a split and a split without a list
+read their databases where they are, a listed database that is missing stops the job, and a whole split that comes
+out with another number of scenarios than its list says fails it.
 """
 
 import os
@@ -254,6 +254,25 @@ def test_the_simulation_reads_copies_in_a_new_folder_of_the_stage_dir_that_is_go
     )
     assert list(stage.iterdir()) == []
     assert "PASS  closed_loop_reactive_agents_opengigaflow" in result.stdout and "FAIL" not in result.stdout
+
+
+def test_copies_of_read_only_maps_are_gone_at_the_end_too(job):
+    """kesai's maps are read-only, folders and files: copies that kept those modes could not be emptied at the end
+    (job 13361, "Permission denied" for every file)."""
+    write_split_list(job)
+    maps = job["tmp"] / "data" / "maps"
+    read_only = [maps, *maps.rglob("*")]
+    for path in read_only:
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    try:
+        stage = job["tmp"] / "node_memory"
+        result = run_job(job, STAGE_DIR=stage, SIMULATED_SCENARIOS=3)
+    finally:
+        for path in read_only:  # so that pytest can remove its folder
+            path.chmod(0o755 if path.is_dir() else 0o644)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(stage.iterdir()) == []
+    assert "cannot remove" not in result.stderr, result.stderr
 
 
 def test_the_servers_libraries_outside_the_systems_folders_are_copied_under_their_names(job):

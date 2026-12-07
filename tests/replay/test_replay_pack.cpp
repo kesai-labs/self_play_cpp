@@ -502,6 +502,11 @@ TEST_CASE(a_check_finds_what_changed_in_a_store_directory) {
 // Real converted nuPlan scenarios, when the machine has them (SPC_REPLAY_NUPLAN_DATA, replay_store_test_util.hpp;
 // the cluster's experiments/log_replay_data/nuplan). Every scenario is packed, and every tape compared with the
 // reference's replay of the scenario on its city map.
+//
+// The reference builds a city's geometry once: every scenario of a city is written, in turn, to one path that the map
+// cache holds (the cache's key is the path; on a hit init takes the cached roads and grid and the file's own agents
+// and traffic controls, and a city's roads are the same in each of these files). Without that a big city costs
+// seconds per scenario: the cluster's 200 scenarios did not end in ten minutes (job 13144).
 TEST_CASE(real_nuplan_scenarios_pack_and_match_the_reference) {
     const std::string data = replay_test::real_nuplan_data();
     if (data.empty()) {
@@ -517,14 +522,31 @@ TEST_CASE(real_nuplan_scenarios_pack_and_match_the_reference) {
     const Store store(options.output_dir + "/" + spc::kReplayStoreFile);
     const int stored = static_cast<int>(sim_replay_store_header(store.handle)->scenario_count);
     int unknown_with_motion = 0, removed = 0;
+    const SimEnvConfig cache_config = replay_test::undisturbed_config(1, 0.3, 66);
+    std::vector<std::string> city_paths;  // by city: the file of the city's scenario that is being compared
+    char error[SIM_ERROR_CAPACITY] = {};
     const int scenarios = replay_test::for_each_real_nuplan_scenario(
-        options, [&](int scenario, int, const ScenarioBin &city_map, const ScenarioBin &frames) {
+        options, [&](int scenario, int city, const ScenarioBin &city_map, const ScenarioBin &frames) {
             REQUIRE(scenario < stored);
-            const std::string path = root + "/oracle.bin";
+            if (static_cast<size_t>(city) >= city_paths.size()) city_paths.resize(static_cast<size_t>(city) + 1);
+            std::string &path = city_paths[static_cast<size_t>(city)];
+            const bool first_of_city = path.empty();
+            if (first_of_city) path = std::format("{}/oracle_city_{}.bin", root, city);
             replay_test::write_bin(path, spc::replay_compose_oracle(city_map, frames));
+            if (first_of_city) {
+                const char *paths[1] = {path.c_str()};
+                const int cached = sim_map_cache_preload(&cache_config, paths, 1, error, sizeof error);
+                if (cached < 0) test::note(error);
+                REQUIRE(cached >= 0);
+            }
             unknown_with_motion += replay_test::check_tape_against_reference(store.handle, scenario, path);
             removed += sim_replay_store_tape(store.handle, scenario)->removed_track != SIM_REPLAY_NO_TRACK;
         });
+    for (const std::string &path : city_paths) {
+        if (path.empty()) continue;
+        const char *paths[1] = {path.c_str()};
+        CHECK_EQ(sim_map_cache_release(&cache_config, paths, 1, error, sizeof error), 0);
+    }
     CHECK_EQ(scenarios, static_cast<int>(report.datasets[0].packed));
     CHECK_EQ(scenarios, stored);
     test::note(std::format("{} scenarios compared with the reference; {} agents of type unknown with motion at frame "

@@ -20,6 +20,7 @@ only through `sim_api.h`; it never duplicates a simulator constant.
 | `replay_store_format.h` | The layout of the scenario store of log-replay training (`src/replay/README.md`): one "tape" per logged scenario, with the state of the replayed agents per frame. Shared with the packer in `src/replay`. |
 | `replay_store.h` | The store's reader (`sim_api.h` `sim_replay_store_*`): maps the file, checks header and tables at open and a tape on request. `sim.c` also holds the arithmetic the packer takes from the simulator (`sim_replay_remove_bad_trajectory`, `sim_replay_track_state`, `sim_replay_trig_fingerprint`). |
 | `replay_tape.h` | Tape environments (`sim_api.h` `sim_tape_maps_*`, `sim_vec_env_create_tape`, `sim_vec_env_tape_*`): sub-environments with one policy-controlled ego in which every other agent replays a tape of the store. See "Tape environments". |
+| `tape_frame.h` | A tape environment's replayed agents at one frame, as a view of the frame's block in the store (`SimTapeFrame`): what makes one of them an `Agent` (`sim_tape_frame_agent`), and what the fast paths read in place of `Agent` structs in a lean step. See "Tape environments". |
 | `CMakeLists.txt` | `spc_sim_c` (the archive, gcc 16) and `spc_sim` (what consumers link; see "Linking"). |
 
 ## Mapping to the reference
@@ -292,16 +293,27 @@ on that scenario with the same seed**: observation rows, rewards, terminals, tru
 and of every replayed agent, and the episode's log. The file comment of `replay_tape.h` says how and why, and lists
 what it assumes about `drive/` (re-check it when `drive/` changes; the tests fail when an assumption breaks).
 
+**The one difference** is in rows that nothing trains on. An ego that comes to the end of its route is removed
+(`generate_new_goals_from_route` retires it once less than `goal_radius` of the route is left) and parked at the
+invalid position. The reference's partner scan then finds the replayed agents that are not in the frame, which are
+parked at the same position, and its observation lists up to `obs_slots_partners_n` of them as partners at distance
+zero. A tape environment has only the agents of the frame, so the row of a removed ego lists no partner: zeros in the
+partner slots and in their count. Such a row has mask 0 and every step of a removed ego has a terminal, so the row
+is neither in the loss nor a truncation's bootstrap, and the transition into it is a terminal one for the advantages
+(`src/gpu/kernels/ppo.cu`). `test_replay_tape` compares everything else in those rows and holds them to mask 0 and
+terminal 1 (`compare_row`; fixture: a scenario whose ego starts at its route's end).
+
 **Use** (`sim_api.h`, section "Tape environments"):
 
 | Call | What it does |
 |---|---|
 | `sim_tape_maps_load(config, store, map_dir)` | Once per process and store. Loads every map of the store's table into the map cache, after comparing the file's size and hash with the table, and makes the fast paths' side table and the speed limits of each map. Refuses a store packed where `cosf` and `sinf` give other bits, and a config whose step is not the tapes' time between two frames (1 %). |
-| `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other) and `at_fault_collisions_only`. |
+| `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other), `at_fault_collisions_only`, `retire_at_route_end`, and for tests and measurements `place_all_partners` (no lean step) and `ego_follows_log` (the ego replays its log: what the logged drivers do in the simulator's terms, `tests/env/replay_audit.cpp`). `sim_test_agent_goals` reads an agent's goals. |
 | `sim_vec_env_reset`, `_reset_one`, `_step`, `_step_one`, `_log`, `_episode_logs`, `_share_observations`, `_publish_float16`, `_use_reference_observations`, `_destroy` | As for every `SimVecEnv`. `sim_vec_env_reseed` seeds the generators that draw the scenarios. |
 | `sim_vec_env_tape_next(vec, env_idx, scenario, seed)` | The next reset of that sub-environment takes this scenario and seed instead of drawing (tests, checks of a store). |
-| `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, replayed agent steps, episodes that `at_fault_collisions_only` ended). |
+| `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, how many of them were lean, replayed agent steps, episodes that `at_fault_collisions_only` ended). |
 | `sim_tape_maps_release(maps)` | After the last tape `SimVecEnv` of the maps is destroyed; refuses before. |
+| `sim_test_agent_state`, `sim_test_agent_goals`, `sim_test_traffic_controls`, `sim_test_agent_lights` | Measurement and test hooks (also for a `SimVecEnv` without tapes): an agent's state and goals; a sub-environment's traffic controls at its step (type, state at the step and the step before, stop line, heading, controlled lanes); an agent's red-light latch (`drive.h` `check_red_light_footprint`: the step that sets it from -1 is a violation), lane, route and the step. `tests/env/replay_audit.cpp` measures stores with them. |
 
 The co-simulation setters and the viewer's `sim_vec_env_replay_*` are not for a tape `SimVecEnv`.
 
@@ -320,33 +332,150 @@ worker's first episodes are in self-play); the draws a new environment's `init` 
 (`sim_tape_init_draws`).
 
 **Memory and layout.** One worker holds one `Agent` array: an entry per sub-environment for its ego, then entries for
-the partners of the sub-environment that is being reset or stepped (the store's largest frame, plus one). Before
-each step the next frame's partners are copied from the tape into those entries, so the replayed agents of all the
-worker's sub-environments pass through the same few kilobytes. A worker's sub-environments also share one fast-path
-context (`SimVecEnv.fast[0]`) and its step snapshots. Per sub-environment: a `Drive` (1,256 bytes), an `Agent` (824)
-and 312 bytes of tape state, 2.4 MB for the 1,024 of a worker. What a step reads from the store is the frame's block,
-62 bytes per replayed agent.
+the replayed agents of the sub-environment that is being reset or stepped (the store's largest frame, plus one), which
+all the worker's sub-environments use in turn. They also share one fast-path context (`SimVecEnv.fast[0]`) and one view
+of the frame being stepped (`SimTapeFrame`). Per sub-environment: a `Drive` (1,256 bytes), an `Agent` (824) and 472
+bytes of tape state, 2.6 MB for the 1,024 of a worker; and its scenario's traffic controls in three forms, each
+grown to the largest scenario it has played: the reference's elements (64 bytes each), the fast step's lists (16
+bytes per traffic light, 40 per stop sign) and the observation's scan arrays (16 bytes each), about 10 KB at the
+nuPlan train split's 94 controls. What a step reads from the store is the frame's block, 62 bytes per replayed agent.
+
+**The lean step.** A replay row has one policy agent among the replayed ones of its frame (84 on average in the nuPlan
+train split, at most 659), and what the reference's step does once per environment, which a self-play row shares with
+the environment's other agents, a replay row pays alone: an `Agent` struct for every agent (824 bytes each), `c_step`'s
+loop over every agent with the collision snapshot, the traffic snapshot, the observation's scan arrays. A tape
+sub-environment therefore steps lean where it can: the frame's replayed agents stay in the tape's block, and the fast
+paths read them there (`SimFastEnv.tape_frame`).
+
+| What the reference does | In a lean step |
+|---|---|
+| `collision_check` over every agent | The reference's pre-test on the block's `x`, `y`, `radius` and displacement arrays, 16 entries at a time (`fast_step.h` `collision_check_tape_avx512`). An entry that passes is made an `Agent` (`sim_tape_frame_agent`) for the reference's own box test. `at_fault_collisions_only` is judged there, entry by entry. |
+| `c_step`'s update of every agent's `seconds_stopped` | The ego's alone. A replayed agent's is computed where it is read, from the block's `stopped_steps` (`sim_tape_frame_seconds_stopped`). No collision snapshot is taken. |
+| `check_red_light_violation`, `update_stop_sign_state` | The fast step's lists, made once per scenario at the switch instead of at every step: every traffic light is in them, and the state is tested for the lights that pass the distance test (`sim_take_traffic_snapshot` with `red_any_state`). |
+| the partner observation | The scan reads the block's `x`, `y` and `z`; the rows of the partners it keeps are gathered from the block (`fast_observations.h` `SimPartnerScan`). |
+| the traffic-control observation's scan arrays, the partner rows' divisors, the reward coefficients' bounds | Filled once per scenario or once per worker, by the functions that otherwise fill them at every call. |
+| (nothing) | Prefetches for the sub-environments that are stepped next: their structs, their next frame's block, their scenario's traffic arrays, the road lists of their ego's grid cell (`sim_tape_prefetch_ahead`). |
+
+A step is lean when the fast paths run for the sub-environment, its map has the side table, and the evaluation metrics
+are off (their time-to-collision reads every agent as an `Agent`). Otherwise, and always with
+`SimTapeOptions.place_all_partners`, every replayed agent of the frame is copied into its entry before the step and
+the simulator's functions run as for any environment. Both give the same bits: every case of `test_replay_tape` runs
+lean where it can and is compared with the reference, and one case steps a lean worker and a copying one side by side.
+`SimTapeStats.lean_steps` counts the lean steps, and a training reports their share (`log_replay/lean_step_fraction`).
+Which functions read a replayed agent as an `Agent` during a step, and so what a lean step has to provide, is listed
+in the file comment of `replay_tape.h`: re-check it when `drive/` changes.
 
 **`at_fault_collisions_only`** (`SimTapeOptions`; off by default, and off is the reference). Replayed agents do not
 react, so they drive into an ego that stands where the logged vehicle did not. With the option, `collision_check`
 (`fast_step.h`) judges every agent the ego overlaps with the reference's `is_at_fault_collision`, the function behind
-its at-fault metric:
+its at-fault metric. That rule: an ego slower than 0.2 m/s is never at fault; a moving ego is at fault for an agent
+slower than 0.2 m/s; it is not at fault for an agent behind its rear (within 30 degrees of straight behind);
+otherwise it is at fault when its front bumper is in the agent's box, when it is on no lane, or when its outer
+edge is more than 2.05 m from its lane's centre (a sideswipe while it keeps its lane is not its fault).
 
 - An overlap the ego is at fault for is the reference's collision, with that agent as its partner, also when an
   agent it is not at fault for is hit in the same step and comes first in the agents' order.
 - A step in which the ego overlaps only agents it is not at fault for has no collision: no penalty, no metric, no
   stop. The episode ends with that step as a truncation (through the episode's time limit, so the value of the last
-  state is bootstrapped), and the worker counts it (`SimTapeStats.blameless_collisions`). An overlap at a reset ends
-  the episode with its first step.
-- At a reset the reference gives every typed replayed agent its logged pose without its motion
-  (`set_start_position`), so an overlap the ego starts with is judged against a standing agent. Agents of type
-  unknown keep their motion.
+  state is bootstrapped), and the worker counts it (`SimTapeStats.blameless_collisions`).
+- An overlap the ego starts with ends the episode with its first step, in which the same agent need not hit again
+  (it may have left the log; while it is in the scene it does hit, because the collision test sweeps both boxes
+  from their previous pose, `check_moving_obb_collision`). At a reset the reference gives every typed replayed
+  agent its logged pose without its motion (`set_start_position`): a moving ego is at fault for a typed agent it
+  starts inside, an ego that stands in frame 0 for none. Agents of type unknown keep the motion that init's pass
+  over the log left them, which is none if they leave the log.
 
 With random driving both kinds occur in the recorded NuRec scenes of the test fixture (`test_replay_tape`: 11
 episodes with a collision at fault, 13 ended by one that was not), so the option changes what is trained.
 
-**Not done:** the fast paths run as they are; nothing of a step is specialised for one agent among replayed ones
-(stage 3 of the plan: the collision snapshot straight from a block's arrays, traffic-light states by frame).
+**`retire_at_route_end`** (`SimTapeOptions`; off by default, and off is the reference; on in a training,
+`extensions.log_replay_retire_at_route_end`). In replay mode the goals lie along the ego's logged route, and when
+the route has no room for all of them, the last is the route's end itself (the last vertex of its last lane). The
+reference retires the ego only once less than `goal_radius` (2 m) of its route is left; after it has reached the
+goal at the route's end anywhere else, the regeneration finds no room for another goal and gives it the same one
+again. A goal counts as reached within the agent's own radius, which `reward_randomization` draws from 2 to 12 m:
+an ego that stays between the two radii, standing or creeping at no more than `goal_speed`, reaches that goal again
+at every step, each time with `reward_goal`, until the episode ends (up to 66 steps of 0.3 s: a return of tens
+where a goal is worth 1). With the option, reaching that goal ends the ego's episode: the step has the goal's
+reward, and the ego is removed as at the route's end (mask 0 and a terminal; the reference's
+`generate_new_goals_from_route`, which c_step calls to regenerate the goals, is replaced in `fast_step.h` and falls
+back to the reference's for everything else). The first full run with log replay (`k_0123_1000`, README.md section
+12) had it off.
+
+**Red lights by lane** (`sim_vec_env_set_red_light_rule`, `SimFastEnv.red_light_rule`; `SIM_RED_LIGHT_RULE_LINES` by
+default, the reference's; `extensions.red_light_rule` of a training, for self-play and replay alike). The
+reference's check (`drive.h` `check_red_light_footprint`) counts every light that is red, within 30 m, with a
+heading within 90 degrees of the agent's, whose stop line the segment from 1 m behind the agent's rear to 0.3 m
+before its front crosses anywhere within the line plus 15 m beyond either end. On CARLA's maps a light stands for a
+whole approach and its line spans it (4.94 controlled lanes a light, no two lights on one line); the nuPlan
+converter makes a light per lane connector with its line at the connector's start (1.96 lanes a light, 23.7 % of the
+lights share their line with another movement's), and there the check counts the neighbouring lanes' lights and the
+other movements of the agent's own line. `SIM_RED_LIGHT_RULE_LANES` (`fast_step.h`, `check_red_light_by_lane`)
+keeps the reference's footprint test, latch included, and counts the red light it finds only for an agent whose
+movement the light governs. A controlled lane that ends at most 3 m past the line (along the light's heading) is the
+light's approach lane and gives its successors as movement lanes; a controlled lane that reaches further is a
+movement lane itself. The light counts at once for an agent off the lanes (the reference's verdict: no line can be
+driven around) or on one of its approach lanes (CARLA's lights control theirs, so on CARLA's maps the rule is the
+reference's, a front over the line included); on one of its movement lanes, or on a lane all of whose successors are
+its movement lanes, it counts at once unless the agent fits a movement lane of a light that is not red and shares the
+line (a line's movement lanes overlap right past it). On a lane of which only some successors are the light's (nuPlan's
+approach lanes, which lead to several connectors with a light each, or none), the movement the agent takes past the
+line decides, by fit (within 1.5 m and 20 degrees of a centreline), not by the lane association: the light counts
+once the agent fits one of its movement lanes and none of a light on that line that is not red (or follows another red
+light's movement lane from the line), and not once it follows a lane that is not the light's and fits none of its, or
+backs off the line; an agent that leaves the light's 30 m undecided is judged by its lane. The latch then holds
+`SIM_RED_LIGHT_PENDING_FIRST - light` (`sim_api.h`). On any other lane (the neighbouring lane's light, the 15 m
+beyond a line's ends) the light does not count, unless the agent fits one of its movement lanes, and then its
+movement decides. The first check after an agent's reset is not judged (`reset_agent_state` is replaced to mark the
+latch fresh): the reference ends an episode at its reset when its check finds a violation there. Eval mode and the
+co-simulation's semantics keep the reference's check. A light the agent only crosses inside a junction counts nothing:
+the rule's first version (2026-12-06, `k_0126_3000`), which counted an agent's entry into a red light's movement lane
+past its line, counted those, because the lane association names a crossing movement's lane when the agent is more
+than about 1.1 m off its own (`find_lane_and_offroad`), and it counted no front over a line (README.md section 12).
+Tests: `test_tape_worker` (an intersection with both rules, among its cases a light that controls the approach lane
+and a left turn cutting across the neighbouring lane's connector while its light is red), `test_drive_worker`. The
+measurements: `tests/env/replay_audit.cpp` (`redlights` on logged drivers, `selfplay_redlights` with a run's policy).
+A training with it, `k_0127_1000` (README.md section 12), counts on the CARLA maps as the line does (0.0039 red light
+runs per agent and episode at its end, 0.0045 by line) and in the logged scenes 14 times less (0.0019 of the
+episodes, 0.027 by line).
+
+**The store's pages** (`sim_replay_store_populate`). A tape is read through the store's mapping, the file's pages in
+the page cache, and the first read of a page in a process is a page fault. On CephFS that is a fault per 4 KB page
+(no fault-around), and the faults of the processes that read the file wait for each other. Left to the steps, on
+the store of the nuPlan train split (67.17 GB, 16.4 million pages; README.md section 12, jobs 13166 and 13169): one
+thread took 3.2 million faults in its first 3,000 steps of 1,024 rows, a step 5.3 ms instead of 4.3, and in a
+2-rank training the first epoch ran at a fifth of the later epochs' speed and only the sixth came close to it.
+`replay_source_open` (`src/env`) therefore maps every page when it opens the store: one process takes 6.5 to 7.0 s
+for that store, after which a step takes no page fault for a tape. Eight processes at once took 190 s each (job
+13172): a training of eight ranks pays that at its start unless the store is copied to the job's `/dev/shm` first
+(README.md section 12).
+
+**What a replay row costs** (job 13172 on `rtx-01`, one thread on one core, random actions, the store's pages mapped,
+means of two rounds; `env_throughput single` and `tape`; per 1,024 rows; the counters per row from a run of 5,000
+steps minus one of 1,000, user mode):
+
+| | self-play | replay, 200 scenarios of the split | 2,000 | the whole split (169,726) |
+|---|---|---|---|---|
+| ms per step | 2.17 | 3.40 | 4.08 | 4.31 |
+| cycles per row | 9,033 | 14,061 | 16,775 | 17,778 |
+| instructions per row | 16,578 | 21,133 | 21,280 | 21,370 |
+| demand fills from memory per row | 2.4 | 9.2 | 23.2 | 25.3 |
+| second-level TLB misses per row | 6.9 | 29.7 | 38.8 | 38.5 |
+
+A replay row costs 2.0 self-play rows on the whole split (1.6 on 200 of its scenarios; copying every replayed agent,
+`place_all_partners`, 6.2 ms per step in job 13169). From 200 to 2,000 scenarios the work is the same and waits for
+memory: the egos of 2,000 scenarios stand at ten times as many places, so the map data around an ego comes from
+memory, which a self-play row shares with the other agents of its scene. By the profile of the two runs most of the
+additional fills are map data (the road candidates' gathers and lists, `compute_lane_progress`,
+`find_lane_and_offroad`, the road-edge test, `update_agent_z_fast`), fewer are the tape's (`sim_tape_frame_agent` for
+the collision check, the scenario's traffic lists at a switch). Beyond 2,000 scenarios the store's size adds 6 %. The
+heap on transparent huge pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, the maps' tables on 2 MB pages; job 13171)
+gave 4.15 against 4.46 to 4.49 ms on the whole split and 3.98 against 4.01 to 4.26 on 2,000 scenarios, within the
+noise of a node that is not idle; not pursued. Where the tapes lie matters: in the memory of the step's own NUMA node
+a step on the whole split took 3.96 ms, on the other node's 4.47 ms (job 13174, copies in tmpfs; the runs above read
+most tapes from the other node). Not tried: prefetching an ego's map data (the segments its cell's lists name, its
+lane's points) for the sub-environments stepped next, as `sim_tape_prefetch_ahead` does for the first lines of the
+lists.
 
 ## Linking
 
@@ -374,9 +503,11 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
   that takes a second output of the generator).
 - `tests/replay/` (`src/replay/README.md` has the table): the reference's replay mode with one policy-controlled
   ego (`test_replay_mode`), the scenario store and its packer, and `test_replay_tape`: tape environments against
-  the reference's replay of the same scenarios, bit for bit and episode after episode, the at-fault option, the draw
-  of scenarios and what is refused. 64 mutations of `replay_tape.h` and of the at-fault code were tried against it
-  (2026-12-04; one line of the code changed, the test must fail): see `src/replay/README.md`.
+  the reference's replay of the same scenarios, bit for bit and episode after episode, the lean step against the
+  step that copies every replayed agent, the at-fault option in both, the draw of scenarios and what is refused.
+  `tests/replay/mutate_replay_tape.py` changes one place of `replay_tape.h`, of `tape_frame.h` or of what the fast
+  paths do for a tape sub-environment at a time and requires that test to fail (`src/replay/README.md` has the
+  counts).
 - Under the asan preset the reference C tests run with `tests/sim/ubsan_reference_suppressions.txt`: one known
   out-of-bounds read in the reference's `roll_goals` (`list_goal_lane[current_goal_idx - 1]` with index -1, rolling
   goals with route source) is suppressed; every other UBSan finding stays fatal.

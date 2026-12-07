@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sim/sim_api.h" /* SIM_RED_LIGHT_RULE_* of SimFastEnv.red_light_rule */
+
 #define SIM_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,bmi,bmi2,f16c")))
 /* For the few fast-path helpers that gcc 16 leaves as calls although their callers' loops hold every argument in
  * registers (the road candidate scan, the lane segment scan, the road-edge test): inlining them was worth 1 % of a
@@ -363,6 +365,10 @@ typedef struct SimCollisionSnapshot {
  * c_step before compute_metrics runs (sim/fast_step.h). Padded to whole vectors of 16. */
 typedef struct SimTrafficSnapshot {
     int ready;
+    /* 0: red_* list the traffic lights that are red at the step's timestep. 1: every traffic light, whatever it
+     * shows, in a list taken once per scenario (sim/replay_tape.h); check_red_light_violation_avx512 then asks a
+     * light that passes its distance tests for its state. */
+    int red_any_state;
     int red_count;
     int red_capacity;
     float *red_mid_x;
@@ -387,21 +393,34 @@ enum {
     SIM_OBSERVATIONS_FLOAT16 = 2  /* IEEE half rows at observations_float16; env->observations untouched */
 };
 
+typedef struct SimTapeFrame SimTapeFrame; /* sim/tape_frame.h */
+
 typedef struct SimFastEnv {
     const Drive *env;
     const SimFastMap *map; /* NULL: no side table for this map; the functions that need one run the reference's */
     SimCollisionSnapshot collision;
     SimTrafficSnapshot traffic;
+    /* A tape sub-environment that is reset or stepped without Agent structs for its replayed agents
+     * (sim/replay_tape.h, "The lean step"): the frame the fast paths read them from, and with it the scenario's
+     * traffic lists and the observation's constants. NULL in every other call. */
+    const SimTapeFrame *tape_frame;
     /* Float16 transport: where this sub-environment's observation rows go as IEEE half, or NULL (sim.c sets it around
      * each step and reset). The fast compute_observations then converts each agent's row while it is in the core's
      * first-level cache and writes no float32 row at all. */
     uint16_t *observations_float16;
     int observations_written; /* SIM_OBSERVATIONS_* */
-    /* Tape environments (sim/replay_tape.h; neither is a fast path, both hold without AVX-512): a collision counts
-     * only when the sub-environment's agent is at fault (collision_check in sim/fast_step.h), and whether a step or
-     * reset since the flag was last cleared ended its episode over a collision that did not count. */
+    /* Tape environments (sim/replay_tape.h; none of the three is a fast path, all hold without AVX-512): a collision
+     * counts only when the sub-environment's agent is at fault (collision_check in sim/fast_step.h), whether a step or
+     * reset since the flag was last cleared ended its episode over a collision that did not count, and whether
+     * reaching the goal at its route's end ends the ego's episode (generate_new_goals_from_route in
+     * sim/fast_step.h). */
     int at_fault_collisions_only;
     int blameless_collision;
+    int retire_at_route_end;
+    /* Which red-light check counts outside the evaluation's semantics (sim_vec_env_set_red_light_rule; sim/fast_step.h,
+     * "Red lights by lane"; not in the reference): SIM_RED_LIGHT_RULE_LINES, the reference's, or
+     * SIM_RED_LIGHT_RULE_LANES. Not a fast path: it holds whichever functions run. */
+    int red_light_rule;
 } SimFastEnv;
 
 /* The sub-environment the calling thread is in, set by sim.c around each call into the simulator. */

@@ -43,6 +43,13 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
                               settings.adv_filter_enabled ? 1 : 0, selection.index_a, selection.abs_advantage,
                               &valid_count));
     losses.masked_fraction = 1.0 - (double) valid_count / (double) std::max<int64_t>(total_transitions, 1);
+    // log replay: the env batches end with the replay workers' rows (env/env_pool.hpp, EnvBatch)
+    const int32_t first_replay_row = rollout.batch_agent_count - rollout.replay_batch_agent_count;
+    result.valid_count = valid_count;
+    if (rollout.replay_batch_agent_count > 0) {
+        SPC_CUDA(spc_count_batch_tail_rows(stream, selection.index_a, valid_count, rollout.batch_agent_count,
+                                           first_replay_row, &result.replay_valid_count));
+    }
 
     const int64_t optimizer_batch_size = settings.minibatch_size * settings.accumulate_minibatches;
     int32_t *kept_index = selection.index_a;
@@ -81,6 +88,12 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
             std::swap(kept_index, other_index);
         }
         kept_count = min_count;
+    }
+
+    result.kept_count = kept_count;
+    if (rollout.replay_batch_agent_count > 0) {
+        SPC_CUDA(spc_count_batch_tail_rows(stream, kept_index, kept_count, rollout.batch_agent_count, first_replay_row,
+                                           &result.replay_kept_count));
     }
 
     // ---- minibatches (rl.py:631-681)

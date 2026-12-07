@@ -154,6 +154,13 @@ void collect_cross_field_violations(const TrainerConfig &config, std::vector<std
     }
     require(violations, !train.render_num_maps || *train.render_num_maps <= config.env.num_maps,
             "train.render_num_maps: must not exceed env.num_maps");
+    // the replay goals' spacing, a null end being env's (as tape_worker.cpp's replay_source_open takes it)
+    const double replay_min_spacing = config.extensions.log_replay_min_goal_spacing.value_or(config.env.min_goal_spacing);
+    const double replay_max_spacing = config.extensions.log_replay_max_goal_spacing.value_or(config.env.max_goal_spacing);
+    require(violations, replay_min_spacing <= replay_max_spacing,
+            std::format("extensions.log_replay_min_goal_spacing: {} m is more than extensions.log_replay_max_goal_spacing "
+                        "{} m (a null one is env.min_goal_spacing or env.max_goal_spacing)",
+                        replay_min_spacing, replay_max_spacing));
 }
 
 // What the reference can be configured to do but this trainer does not implement. Each line names the key, so a
@@ -367,6 +374,7 @@ ResolvedSizes config_resolve_sizes(const TrainerConfig &config, int world_size) 
     sizes.optimizer_batch_size = sizes.minibatch_size * sizes.accumulate_minibatches;
     sizes.rank_total_timesteps = train.total_timesteps / world_size;
     sizes.schedule_epochs = sizes.rank_total_timesteps / sizes.batch_size;
+    sizes.rollout_transitions = sizes.batch_size;
     return sizes;
 }
 

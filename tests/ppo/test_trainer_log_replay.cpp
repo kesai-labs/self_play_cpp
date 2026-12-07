@@ -1,0 +1,481 @@
+// The trainer with extensions.log_replay (log-replay workers beside the self-play workers; not in the reference) on
+// test_trainer.cpp's tiny configuration and a scenario store packed from the fixtures of tests/replay:
+//   - the rows of a rollout and what counts as a step: the step counter, the lines' step and the schedules stay
+//     self-play's, the replay rows are collected and trained on, and the log_replay/* metrics describe them;
+//   - a run is reproducible bit for bit, in every collection mode, and resumes;
+//   - off means off: the option's other settings change nothing while extensions.log_replay is false;
+//   - what the trainer says at its start, and that a store or weights that do not fit end the start with the reason;
+//   - two ranks under mpirun (where the build has MPI): replay workers on every rank, the ranks stay in sync.
+// What the replay workers compute is tests/env/test_env_pool_replay.cpp's and tests/replay/test_replay_tape.cpp's.
+#include "comm/comm.hpp"
+#include "io/safetensors.hpp"
+#include "ppo/trainer.hpp"
+#include "sim/sim_api.h"
+#include "tests/harness/test_harness.hpp"
+#include "tests/replay/replay_store_test_util.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
+#include <vector>
+
+namespace {
+
+using namespace spc;
+namespace fs = std::filesystem;
+
+// test_trainer.cpp's tiny configuration: 2 workers x 64 agents x 16 steps = 2048 self-play transitions per epoch,
+// minibatches of 512, a 64-wide policy, the eight evaluation maps.
+constexpr const char *TINY_OVERRIDES[] = {
+    "vec.num_envs=2", "env.num_agents=64", "env.map_dir=maps/carla", "env.num_maps=8",
+    "env.scenario_length=40", "env.init_step_min_horizon=20", "train.bptt_horizon=16",
+    "train.minibatch_size=512", "train.max_minibatch_size=512", "train.checkpoint_interval=2",
+    "policy.ego_input_size=64", "policy.partner_input_size=64", "policy.lane_input_size=64",
+    "policy.boundary_input_size=64", "policy.traffic_control_input_size=64", "policy.context_input_size=64",
+    "policy.backbone_hidden_size=64", "policy.actor_hidden_size=64", "policy.critic_hidden_size=64",
+    "runtime.measure_tensor_core_peak=false", "runtime.pin_workers=false",
+};
+constexpr int64_t kSelfPlayRows = 2 * 64 * 16;  // per epoch
+
+// The reference's design as overrides (config_set_reference_design), for the binary's command line.
+constexpr const char *REFERENCE_DESIGN_OVERRIDES[] = {
+    "policy.backbone_activation=gelu", "policy.fp32_heads=true",         "train.tf32=false",
+    "extensions.encoder_norm=layer_norm", "extensions.shared_network=false", "extensions.fp8_emulation=disabled",
+    "extensions.fp8_kernels=emulated",
+};
+
+// The store of the tests above the simulator: four NuRec scenes (dataset nurec) and two synthetic scenarios
+// (dataset synthetic), tapes of 67 frames at the tiny configuration's step of 0.3 s.
+const replay_test::Packed &training_store() {
+    static const replay_test::Packed packed = replay_test::pack_training_store("trainer_store");
+    return packed;
+}
+
+// The log-replay settings for that store: one replay worker beside the one self-play worker of each of the two env
+// batches (the collectors' batches of the tiny configuration are one worker), so as many replay rows as self-play
+// rows.
+std::string log_replay_overrides(const char *ratio = "1") {
+    return std::format("extensions.log_replay=true extensions.log_replay_store_dir='{}' extensions.log_replay_ratio={} "
+                       "extensions.log_replay_dataset_weights=nurec=1,synthetic=1",
+                       training_store().directory, ratio);
+}
+
+// The tiny configuration with the reference's design, without log replay.
+TrainerConfig tiny_config(const std::string &data_dir) {
+    TrainerConfig config;
+    config_set_reference_design(config);
+    for (const char *override_text : TINY_OVERRIDES) {
+        ConfigResult result = config_apply_override(config, override_text);
+        if (!result) test::note(result.error());
+        REQUIRE(result.has_value());
+    }
+    config.train.data_dir = data_dir;
+    config.run_name = fs::path(data_dir).filename().string();
+    REQUIRE(config_validate(config).has_value());
+    return config;
+}
+
+// The same with log replay on the test store.
+TrainerConfig replay_config(const std::string &data_dir, double ratio = 1.0) {
+    TrainerConfig config = tiny_config(data_dir);
+    config.extensions.log_replay = true;
+    config.extensions.log_replay_store_dir = training_store().directory;
+    config.extensions.log_replay_ratio = ratio;
+    config.extensions.log_replay_dataset_weights = "nurec=1,synthetic=1";
+    REQUIRE(config_validate(config).has_value());
+    return config;
+}
+
+std::string fresh_dir(const char *name) {
+    fs::path path = fs::path(SPC_REPO_ROOT) / "build" / "test_scratch" / name;
+    fs::remove_all(path);
+    return path.string();
+}
+
+// The file's bytes; empty when it cannot be read.
+std::string file_text(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return buffer.str();
+}
+
+void run(TrainerConfig config, int epochs) {
+    setenv("SPC_RESOURCE_ROOT", SPC_REPO_ROOT, 1);  // maps/carla is relative to this repository
+    config.train.stop_after_epochs = epochs;
+    Comm comm;
+    CHECK_EQ(trainer_run(config, comm), 0);
+}
+
+std::vector<std::string> lines_of(const std::string &text) {
+    std::vector<std::string> lines;
+    std::stringstream stream(text);
+    for (std::string line; std::getline(stream, line);) lines.push_back(line);
+    return lines;
+}
+
+bool has_key(const std::string &line, std::string_view key) {
+    return line.find(std::format("\"{}\":", key)) != std::string::npos;
+}
+
+// The number behind "key": in a line of metrics.jsonl; the test case ends when the line has no such key.
+double number_of(const std::string &line, std::string_view key) {
+    const std::string quoted = std::format("\"{}\":", key);
+    const size_t at = line.find(quoted);
+    if (at == std::string::npos) test::note(std::format("no {} in: {}", key, line.substr(0, 200)));
+    REQUIRE(at != std::string::npos);
+    return std::stod(line.substr(at + quoted.size()));
+}
+
+std::string metadata_value(const SafetensorsFile &file, std::string_view key) {
+    for (const auto &[metadata_key, value] : file.metadata) {
+        if (metadata_key == key) return value;
+    }
+    return {};
+}
+
+#ifdef SPC_TRAIN_BINARY
+struct BinaryRun {
+    int exit_code;
+    std::string output;
+};
+
+// The trainer binary on the tiny configuration with the reference's design for one epoch, with its output.
+BinaryRun run_trainer_binary(const std::string &data_dir, const std::string &extra_overrides) {
+    std::string command = std::format("SPC_RESOURCE_ROOT='{}' '{}' train", SPC_REPO_ROOT, SPC_TRAIN_BINARY);
+    for (const char *override_text : REFERENCE_DESIGN_OVERRIDES) command += std::format(" {}", override_text);
+    for (const char *override_text : TINY_OVERRIDES) command += std::format(" {}", override_text);
+    const std::string log_path = data_dir + "_binary.log";
+    command += std::format(" train.data_dir='{}' run_name={} train.stop_after_epochs=1 {} > '{}' 2>&1", data_dir,
+                           fs::path(data_dir).filename().string(), extra_overrides, log_path);
+    const int status = std::system(command.c_str());
+    return BinaryRun{WIFEXITED(status) ? WEXITSTATUS(status) : -1, file_text(log_path)};
+}
+#endif
+
+}  // namespace
+
+TEST_CASE(replay_workers_per_env_batch_follow_the_ratio_and_are_at_least_one) {
+    TrainerConfig config;
+    for (int workers_per_batch : {1, 8, 16, 64}) {
+        CHECK_EQ(trainer_replay_workers_per_batch(config, workers_per_batch), 0);
+    }
+    config.extensions.log_replay = true;
+    // the default ratio, 75 B replay steps beside 300 B self-play steps: 4 beside the 16 of a production batch
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 16), 4);
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 8), 2);
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 64), 16);
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 6), 2);   // 1.5: rounded half away from zero
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 5), 1);   // 1.25
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 1), 1);   // 0.25: at least one
+    config.extensions.log_replay_ratio = 1.0;
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 16), 16);
+    config.extensions.log_replay_ratio = 0.01;
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 16), 1);
+    config.extensions.log_replay_ratio = 2.5;
+    CHECK_EQ(trainer_replay_workers_per_batch(config, 2), 5);
+}
+
+// Three epochs with as many replay rows as self-play rows. The steps of the run are the self-play rows alone, and
+// the replay rows are in the update and in metrics of their own.
+TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_do_not_count_as_steps) {
+    const std::string dir = fresh_dir("trainer_replay"), again_dir = fresh_dir("trainer_replay_again");
+    run(replay_config(dir), 3);
+    run(replay_config(again_dir), 3);
+
+    // the counters and the lines' steps are the self-play training's
+    auto state = safetensors_read(dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "3");
+    CHECK_EQ(metadata_value(*state, "global_step"), std::to_string(3 * kSelfPlayRows));
+    const std::vector<std::string> lines = lines_of(file_text(dir + "/metrics.jsonl"));
+    REQUIRE(lines.size() == 3u);
+    bool any_masked_row = false;
+    for (size_t epoch = 0; epoch < lines.size(); ++epoch) {
+        const std::string &line = lines[epoch];
+        const double epochs_done = static_cast<double>(epoch + 1);
+        CHECK_EQ(number_of(line, "step"), epochs_done * static_cast<double>(kSelfPlayRows));
+        // one replay row per self-play row
+        CHECK_EQ(number_of(line, "log_replay/agent_steps"), epochs_done * static_cast<double>(kSelfPlayRows));
+        CHECK(number_of(line, "log_replay/SPS") > 0.0);
+        // both SPS are rows over the same seconds, and the rows are equal in number
+        CHECK_NEAR(number_of(line, "log_replay/SPS") / number_of(line, "SPS"), 1.0, 1e-9);
+        // what the update saw of the replay rows: an ego has mask 0 only in the rows between its episode's end and
+        // the next one's first step, the filter keeps some of the others, and self-play's rows are kept too
+        const double masked = number_of(line, "log_replay/masked_fraction");
+        CHECK(masked >= 0.0 && masked < 0.9);
+        any_masked_row |= masked > 0.0;
+        const double kept = number_of(line, "log_replay/kept_fraction");
+        CHECK(kept > 0.0 && kept <= 1.0);
+        const double share = number_of(line, "log_replay/kept_share");
+        CHECK(share > 0.0 && share < 1.0);
+        // every scenario of the store has an agent beside the ego
+        CHECK(number_of(line, "log_replay/replayed_agents") > 0.0);
+        // every replay step read its replayed agents from the tape (sim/replay_tape.h, "The lean step"): the
+        // simulator's fast paths run and no evaluation metrics are on
+        CHECK_EQ(number_of(line, "log_replay/lean_step_fraction"),
+                 sim_fast_observations_available() != 0 ? 1.0 : 0.0);
+        CHECK(!has_key(line, "log_replay/not_at_fault_collision_rate"));  // only with the at-fault option
+        CHECK(has_key(line, "losses/kept_fraction"));                     // over all rows, as without log replay
+    }
+    // 128 egos under an untrained policy for 48 steps, first episodes of 20 to 66 steps: episodes ended, which masks
+    // rows and brings the replay workers' own environment metrics
+    CHECK(any_masked_row);
+    for (const char *key : {"log_replay/score", "log_replay/collision_rate", "log_replay/offroad_rate",
+                            "log_replay/episode_length", "log_replay/episode_return"}) {
+        bool found = false;
+        for (const std::string &line : lines) found |= has_key(line, key);
+        if (!found) test::note(std::format("no line of metrics.jsonl has {}", key));
+        CHECK(found);
+    }
+
+    // reproducible bit for bit, and another model than the self-play training of the same seed
+    const std::string model = file_text(dir + "/final_model.safetensors");
+    CHECK(model.size() > 100000);
+    CHECK(model == file_text(again_dir + "/final_model.safetensors"));
+    const std::string self_play_dir = fresh_dir("trainer_replay_self_play");
+    run(tiny_config(self_play_dir), 3);
+    CHECK(file_text(self_play_dir + "/final_model.safetensors") != model);
+    const std::vector<std::string> self_play_lines = lines_of(file_text(self_play_dir + "/metrics.jsonl"));
+    REQUIRE(self_play_lines.size() == 3u);
+    for (size_t epoch = 0; epoch < 3; ++epoch) {
+        CHECK(self_play_lines[epoch].find("log_replay") == std::string::npos);
+        // the same steps and the same learning-rate schedule
+        CHECK_EQ(number_of(self_play_lines[epoch], "step"), number_of(lines[epoch], "step"));
+        CHECK_EQ(number_of(self_play_lines[epoch], "learning_rate"), number_of(lines[epoch], "learning_rate"));
+    }
+}
+
+// Off means off: while extensions.log_replay is false its other settings are not read, whatever they say.
+TEST_CASE(the_other_log_replay_settings_change_nothing_while_the_option_is_off) {
+    const std::string plain_dir = fresh_dir("trainer_replay_off_plain"), odd_dir = fresh_dir("trainer_replay_off_odd");
+    run(tiny_config(plain_dir), 2);
+    TrainerConfig odd = tiny_config(odd_dir);
+    odd.extensions.log_replay_store_dir = "/nonexistent/store";
+    odd.extensions.log_replay_ratio = 3.0;
+    odd.extensions.log_replay_dataset_weights = "no such dataset";
+    odd.extensions.log_replay_at_fault_collisions_only = true;
+    REQUIRE(config_validate(odd).has_value());
+    run(odd, 2);
+    CHECK(file_text(plain_dir + "/final_model.safetensors") == file_text(odd_dir + "/final_model.safetensors"));
+    const std::vector<std::string> plain = lines_of(file_text(plain_dir + "/metrics.jsonl"));
+    const std::vector<std::string> other = lines_of(file_text(odd_dir + "/metrics.jsonl"));
+    REQUIRE(plain.size() == 2u && other.size() == 2u);
+    for (size_t epoch = 0; epoch < 2; ++epoch) {
+        CHECK(other[epoch].find("log_replay") == std::string::npos);
+        for (const char *key : {"losses/policy_loss", "losses/value_loss", "losses/entropy", "losses/kept_fraction"}) {
+            CHECK_EQ(number_of(plain[epoch], key), number_of(other[epoch], key));
+        }
+    }
+}
+
+// The collectors and the driver collect the same rows with replay workers too (test_trainer.cpp,
+// every_collection_mode_trains_the_same_model): the trained models are identical byte for byte.
+TEST_CASE(every_collection_mode_trains_the_same_model_with_replay_workers) {
+    struct Variant {
+        const char *name;
+        Collection collection;
+        std::vector<const char *> overrides;
+    };
+    const std::vector<Variant> variants = {
+        {"trainer_replay_driver", Collection::driver, {}},
+        {"trainer_replay_collectors", Collection::collectors, {}},
+        {"trainer_replay_collectors_strict", Collection::collectors,
+         {"runtime.collector_gpu_slots=1", "runtime.collector_lead_steps=0"}},
+        {"trainer_replay_collectors_profiled", Collection::collectors, {"runtime.profile_interval_epochs=1"}},
+    };
+    // four self-play workers in batches of one and of two, with half as many replay workers (at least one per batch)
+    for (const char *workers_per_batch : {"1", "2"}) {
+        std::vector<std::string> models;
+        for (const Variant &variant : variants) {
+            TrainerConfig config = replay_config(fresh_dir(variant.name), 0.5);
+            REQUIRE(config_apply_override(config, "vec.num_envs=4").has_value());
+            REQUIRE(config_apply_override(config, std::string("vec.batch_size=") + workers_per_batch).has_value());
+            config.runtime.collection = variant.collection;
+            for (const char *text : variant.overrides) REQUIRE(config_apply_override(config, text).has_value());
+            REQUIRE(config_validate(config).has_value());
+            run(config, 3);
+            models.push_back(file_text(config.train.data_dir + "/final_model.safetensors"));
+            CHECK(models.back().size() > 100000);
+            const std::vector<std::string> lines = lines_of(file_text(config.train.data_dir + "/metrics.jsonl"));
+            REQUIRE(lines.size() == 3u);
+            // batches of one: a replay worker each, 4 beside 4; batches of two: one beside two, 2 beside 4
+            const double replay_per_self_play = workers_per_batch[0] == '1' ? 1.0 : 0.5;
+            CHECK_EQ(number_of(lines[2], "step"), 3.0 * 4 * 64 * 16);
+            CHECK_EQ(number_of(lines[2], "log_replay/agent_steps"), replay_per_self_play * 3.0 * 4 * 64 * 16);
+        }
+        for (size_t variant_idx = 1; variant_idx < variants.size(); ++variant_idx) {
+            if (models[variant_idx] != models[0]) {
+                test::note(std::format("batch size {}: {} differs from the driver", workers_per_batch,
+                                       variants[variant_idx].name));
+            }
+            CHECK(models[variant_idx] == models[0]);
+        }
+    }
+}
+
+// A relaunch continues the run: the counters go on, self-play's alone, and the replay workers train again.
+TEST_CASE(a_relaunched_run_with_log_replay_resumes) {
+    const std::string dir = fresh_dir("trainer_replay_resume");
+    run(replay_config(dir), 2);
+    const std::string model_before = file_text(dir + "/final_model.safetensors");
+    run(replay_config(dir), 1);
+    auto after = safetensors_read(dir + "/trainer_state.safetensors");
+    REQUIRE(after.has_value());
+    CHECK_EQ(metadata_value(*after, "epoch"), "3");
+    CHECK_EQ(metadata_value(*after, "global_step"), std::to_string(3 * kSelfPlayRows));
+    const std::vector<std::string> lines = lines_of(file_text(dir + "/metrics.jsonl"));
+    REQUIRE(lines.size() == 3u);
+    CHECK_EQ(number_of(lines[2], "step"), 3.0 * static_cast<double>(kSelfPlayRows));
+    CHECK_EQ(number_of(lines[2], "log_replay/agent_steps"), 3.0 * static_cast<double>(kSelfPlayRows));
+    CHECK(file_text(dir + "/final_model.safetensors") != model_before);
+    // a self-play run's state continues with log replay, and the other way round: the option is not in the state
+    const std::string mixed_dir = fresh_dir("trainer_replay_resume_mixed");
+    run(tiny_config(mixed_dir), 1);
+    run(replay_config(mixed_dir), 1);
+    run(tiny_config(mixed_dir), 1);
+    auto mixed = safetensors_read(mixed_dir + "/trainer_state.safetensors");
+    REQUIRE(mixed.has_value());
+    CHECK_EQ(metadata_value(*mixed, "global_step"), std::to_string(3 * kSelfPlayRows));
+    const std::vector<std::string> mixed_lines = lines_of(file_text(mixed_dir + "/metrics.jsonl"));
+    REQUIRE(mixed_lines.size() == 3u);
+    CHECK(mixed_lines[0].find("log_replay") == std::string::npos);
+    CHECK(has_key(mixed_lines[1], "log_replay/SPS"));
+    CHECK(mixed_lines[2].find("log_replay") == std::string::npos);
+}
+
+// The at-fault option reaches the replay workers and brings its metric.
+TEST_CASE(the_at_fault_option_logs_the_collisions_it_excused) {
+    TrainerConfig config = replay_config(fresh_dir("trainer_replay_at_fault"));
+    config.extensions.log_replay_at_fault_collisions_only = true;
+    // only the synthetic scenarios: one of the two has a vehicle that drives into the ego's rear at step 20
+    config.extensions.log_replay_dataset_weights = "nurec=0,synthetic=1";
+    run(config, 4);
+    const std::vector<std::string> lines = lines_of(file_text(config.train.data_dir + "/metrics.jsonl"));
+    REQUIRE(lines.size() == 4u);
+    double highest_rate = 0.0;
+    for (const std::string &line : lines) {
+        // excused collisions per episode begun in the line's epoch
+        const double rate = number_of(line, "log_replay/not_at_fault_collision_rate");
+        CHECK(rate >= 0.0);
+        highest_rate = std::max(highest_rate, rate);
+    }
+    // the follower drives 2 m behind the logged ego and is 1 m inside it from step 20 on: an ego that the untrained
+    // policy slowed down is hit from behind, in some of the 128 sub-environments within 64 steps
+    test::note(std::format("highest not-at-fault collision rate of the four epochs: {:.4f}", highest_rate));
+    CHECK(highest_rate > 0.0);
+}
+
+#ifdef SPC_TRAIN_BINARY
+TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_that_do_not_fit) {
+    // with the replay goals' spacing of its own (the default is env's, the line of every other run says 20 to 200) and
+    // the red-light rule by lane (the default is the reference's)
+    const BinaryRun with_replay = run_trainer_binary(
+        fresh_dir("trainer_replay_says"),
+        log_replay_overrides() + " extensions.log_replay_min_goal_spacing=35 extensions.log_replay_max_goal_spacing=350"
+                                 " extensions.red_light_rule=lanes");
+    if (with_replay.exit_code != 0) test::note(with_replay.output);
+    REQUIRE(with_replay.exit_code == 0);
+    const auto has = [](const BinaryRun &binary_run, std::string_view text) {
+        if (binary_run.output.find(text) == std::string::npos) {
+            test::note(std::format("the output has no \"{}\":\n{}", text, binary_run.output));
+            return false;
+        }
+        return true;
+    };
+    // the rank's line: the store, the datasets' shares, the episodes, the collisions, the goals, the workers
+    CHECK(has(with_replay, std::format("rank 0: log replay: store {}: 6 scenarios on 5 maps; episodes: nurec 50.0 % (4 "
+                                       "scenarios), synthetic 50.0 % (2 scenarios); 66 steps of 0.3 s; collisions: "
+                                       "every one counts; the goal at a route's end: ends the episode; goals 35 to "
+                                       "350 m apart; red lights: by lane; 2 tape workers, 1 per batch of 1 self-play "
+                                       "workers\n",
+                                       training_store().store_path)));
+    // what opening the store took
+    CHECK(has(with_replay, "rank 0: log replay: the store's 0.0"));
+    CHECK(has(with_replay, " s, its 5 maps loaded in "));
+    // the rollout's line and the replay workers' beside it
+    CHECK(has(with_replay, "rollout: 2 workers x 64 agents x 16 steps = 2048 transitions per epoch and rank"));
+    CHECK(has(with_replay, "log replay: 2 replay workers x 64 single-ego scenarios x 16 steps = 2048 more transitions "
+                           "per epoch and rank, 1 replay workers beside the 1 self-play workers of an env batch (1.000 "
+                           "replay steps per self-play step; extensions.log_replay_ratio 1)"));
+    // the epoch's line counts self-play steps
+    CHECK(has(with_replay, "epoch      1 | steps     2.0K |"));
+    const BinaryRun without = run_trainer_binary(fresh_dir("trainer_replay_says_nothing"), "");
+    REQUIRE(without.exit_code == 0);
+    CHECK(without.output.find("log replay") == std::string::npos);
+
+    // no store there, weights for datasets the store does not have, a ratio that is not positive
+    const BinaryRun no_store = run_trainer_binary(
+        fresh_dir("trainer_replay_no_store"),
+        "extensions.log_replay=true extensions.log_replay_store_dir=/nonexistent/log_replay_store");
+    CHECK(no_store.exit_code != 0);
+    CHECK(has(no_store, "creating the environments: log-replay store: "));
+    CHECK(has(no_store, "/nonexistent/log_replay_store/store.bin"));
+    const BinaryRun default_weights = run_trainer_binary(
+        fresh_dir("trainer_replay_default_weights"),
+        std::format("extensions.log_replay=true extensions.log_replay_store_dir='{}'", training_store().directory));
+    CHECK(default_weights.exit_code != 0);
+    CHECK(has(default_weights, "creating the environments: log-replay dataset weights \"nuplan=0.9,nurec=0.1\": the "
+                               "store has no dataset \"nuplan\"; the store's datasets: nurec (4 scenarios), synthetic "
+                               "(2 scenarios)"));
+    const BinaryRun no_ratio = run_trainer_binary(fresh_dir("trainer_replay_no_ratio"),
+                                                  log_replay_overrides("0"));
+    CHECK(no_ratio.exit_code != 0);
+    CHECK(has(no_ratio, "extensions.log_replay_ratio"));
+}
+#endif
+
+#if defined(SPC_TRAIN_BINARY) && defined(SPC_MPIEXEC)
+// Two ranks of the trainer under mpirun, sharing this machine's GPU as in test_multi_rank.cpp, with the defaults'
+// design: every rank has replay workers of its own on the one store, the ranks' parameters stay equal through
+// updates whose kept rows differ per rank, and the log_replay/* metrics pool both ranks.
+TEST_CASE(two_ranks_train_with_log_replay_and_stay_in_sync) {
+    const std::string directory = fresh_dir("trainer_replay_two_ranks");
+    fs::create_directories(directory);
+    const std::string log_path = directory + "/mpirun.log";
+    // --oversubscribe: inside a one-task Slurm job mpirun sees a single slot
+    std::string command = std::format("SPC_COMM_GPU_REDUCE=host SPC_RESOURCE_ROOT='{}' SPC_MPI_INIT_TIMEOUT_SECONDS=60 "
+                                      "'{}' -n 2 --bind-to none --oversubscribe '{}' train",
+                                      SPC_REPO_ROOT, SPC_MPIEXEC, SPC_TRAIN_BINARY);
+    for (const char *override_text : TINY_OVERRIDES) command += std::format(" {}", override_text);
+    command += std::format(" train.stop_after_epochs=3 train.data_dir='{}/run' run_name=trainer_replay_two_ranks {} "
+                           "> '{}' 2>&1",
+                           directory, log_replay_overrides(), log_path);
+    int exit_code = -1;
+    std::string output;
+    // exit code 75: Open MPI's start-up did not finish in time (src/comm/README.md); it is safe to try again
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const int status = std::system(command.c_str());
+        exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        output = file_text(log_path);
+        if (exit_code != 75) break;
+    }
+    if (exit_code != 0) test::note(output);
+    REQUIRE(exit_code == 0);
+    CHECK(output.find("the ranks' parameters differ") == std::string::npos);
+    CHECK(output.find("epoch      3") != std::string::npos);
+    for (const char *rank : {"rank 0", "rank 1"}) {
+        const std::string line = std::format("{}: log replay: store {}: 6 scenarios on 5 maps;", rank,
+                                             training_store().store_path);
+        if (output.find(line) == std::string::npos) test::note(std::format("the output has no \"{}\"", line));
+        CHECK(output.find(line) != std::string::npos);
+    }
+    // the root's lines: both ranks' self-play steps, and as many replay rows
+    const std::vector<std::string> lines = lines_of(file_text(directory + "/run/metrics.jsonl"));
+    REQUIRE(lines.size() == 3u);
+    for (size_t epoch = 0; epoch < lines.size(); ++epoch) {
+        const double steps = 2.0 * static_cast<double>(epoch + 1) * static_cast<double>(kSelfPlayRows);
+        CHECK_EQ(number_of(lines[epoch], "step"), steps);
+        CHECK_EQ(number_of(lines[epoch], "log_replay/agent_steps"), steps);
+        CHECK_NEAR(number_of(lines[epoch], "log_replay/SPS") / number_of(lines[epoch], "SPS"), 1.0, 1e-9);
+        const double share = number_of(lines[epoch], "log_replay/kept_share");
+        CHECK(share > 0.0 && share < 1.0);
+    }
+}
+#endif

@@ -30,8 +30,11 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
   adapted for this trainer's models. Read `eval/README.md` before touching it.
 - Eval jobs run for a full training once it has finished. Every result, log and cache stays in the cluster project
   folder; the environments and checkouts they use outside of it are only read.
-- The evaluations of a run are submitted all at once and run in parallel in `dev` (user, 2026-11-23:
-  "You can let them run in parallel on the dev partition"): `eval/scripts/kesai/submit_run_evals.sh`.
+- A full run evaluates itself: its training job runs the evaluations one after the other once the training has
+  finished (user, 2026-12-06: "also in the future can you start evals alls on the same job as the train sequentially
+  then they dont need to requeue"): submit it with `EVALUATE=1` and `--mem=0` (README.md section 2). The evaluations
+  of a run that has already ended are submitted all at once and run in parallel in `dev` (user, 2026-11-23: "You can
+  let them run in parallel on the dev partition"): `eval/scripts/kesai/submit_run_evals.sh`.
 
 ## wandb
 - Runs go to the server, team and project named in `tools/wandb_env.sh` (user, 2026-11-22): team `bern_jaeger-ke-sai`,

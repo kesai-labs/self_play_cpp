@@ -180,6 +180,28 @@ TEST_CASE(resampling_is_announced_by_a_truncation_step) {
     spc::drive_worker_destroy(worker);
 }
 
+// The red-light rule reaches the worker's sub-environments, and the new ones a resample creates (not in the
+// reference; extensions.red_light_rule): the reference's by default.
+TEST_CASE(the_red_light_rule_reaches_the_sub_environments_also_after_a_resample) {
+    SimEnvConfig config = stagger_config(false);
+    config.resample_frequency = 2;
+    config.num_maps = 8;
+    Buffers buffers(config);
+    spc::DriveWorker *plain = spc::drive_worker_create(config, carla_maps(), 13, std::nullopt, buffers.view());
+    CHECK_EQ(sim_vec_env_red_light_rule(plain->vec_env), SIM_RED_LIGHT_RULE_LINES);
+    spc::drive_worker_destroy(plain);
+    spc::DriveWorker *worker = spc::drive_worker_create(config, carla_maps(), 13, std::nullopt, buffers.view(), nullptr,
+                                                        false, std::nullopt, SIM_RED_LIGHT_RULE_LANES);
+    spc::drive_worker_reset(*worker, 13);
+    CHECK_EQ(sim_vec_env_red_light_rule(worker->vec_env), SIM_RED_LIGHT_RULE_LANES);
+    const SimVecEnv *first = worker->vec_env;
+    SimLogValues log;
+    for (int tick = 1; tick <= 3; ++tick) spc::drive_worker_step(*worker, &log);  // announce at 2, resample at 3
+    CHECK(worker->vec_env != first);
+    CHECK_EQ(sim_vec_env_red_light_rule(worker->vec_env), SIM_RED_LIGHT_RULE_LANES);
+    spc::drive_worker_destroy(worker);
+}
+
 // drive.py reset: a seed reseeds every sub-env from default_rng(seed); truncations are cleared, rewards and terminals
 // keep their values; without a seed the sub-envs continue their own seed streams.
 // A worker with a float16 destination writes there, one sub-environment at a time from a scratch they share,

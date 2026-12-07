@@ -3,16 +3,25 @@
 // same scenario from the file the packer composes for it (replay_compose_oracle), in a sub-environment created for
 // that episode alone. Both get the same actions, and after the reset and after every step they must agree bit for
 // bit in what the policy sees (observation row, reward, terminal, truncation, mask), in the state of the ego and of
-// every replayed agent, and at the episode's end in the episode's log:
+// every replayed agent, and at the episode's end in the episode's log (the one exception: the partner slots in the
+// row of a removed ego, compare_row):
 //   - on every kind of fixture (nuPlan-like scenarios on a city map, the recorded NuRec scenes, synthetic scenarios
-//     with gaps, standing agents, agents of type unknown and a partner the logged ego runs into), with the ego
-//     driving on whatever it hits and with the training defaults (infractions stop the ego, random reward
-//     coefficients, pose noise, the staggered first episode), with the evaluation metrics and in CaRL reward mode;
+//     with gaps, standing agents, agents of type unknown, a partner the logged ego runs into and an ego that starts
+//     at the end of its route), with the ego driving on whatever it hits and with the training defaults (infractions
+//     stop the ego, random reward coefficients, pose noise, the staggered first episode), with the evaluation
+//     metrics and in CaRL reward mode;
 //   - episode after episode: a reset takes another scenario and gives the first episode of a new environment on it,
 //     also with several sub-environments stepped in turn, which share the entries of the replayed agents;
 //   - with the fast paths and with the reference's functions, and as float16 rows;
+//   - the lean step (the replayed agents read from the tape, no Agent structs: what every case above runs wherever
+//     the fast paths run without the evaluation metrics) against the same worker with every replayed agent copied
+//     into its Agent struct;
 //   - at_fault_collisions_only: a collision the ego is not at fault for ends the episode without a penalty, one it is
 //     at fault for counts, and the option changes nothing else;
+//   - retire_at_route_end: the goal at the route's end, which the reference gives again at every step to an ego that
+//     stays inside its radius, ends the ego's episode, and the option changes nothing else;
+//   - ego_follows_log (measurements of a store): the ego replays its log, which is the reference's replay with
+//     sdc_controller replay;
 //   - the draw of scenarios (dataset weights, the seed decides everything) and what is refused;
 //   - with SPC_REPLAY_NUPLAN_DATA set to a folder of real converted nuPlan scenarios (replay_store_test_util.hpp),
 //     every one of them: packed, and played next to the reference on the scenario laid over its city.
@@ -21,6 +30,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <random>
 #include <set>
@@ -29,15 +39,17 @@ namespace {
 
 using replay_test::Buffers;
 using replay_test::contains;
+using replay_test::follower_of;
 using replay_test::Item;
 using replay_test::Packed;
+using replay_test::rear_end_scenario;
 using replay_test::Store;
 using replay_test::subsampled;
 using spc::ScenarioBin;
 
 constexpr double kStep = 0.3;          // seconds between two tape frames
 constexpr int kEpisodeSteps = 66;      // the tapes' frames - 1
-constexpr int kCollisionStep = 20;     // the step at which the rear-end scenarios' follower reaches the ego
+constexpr int kCollisionStep = replay_test::kRearEndStep;  // the rear-end scenarios' follower reaches the ego
 
 // ---- The fixture: one store with every kind of scenario, and the files the reference loads for them ----
 
@@ -55,6 +67,8 @@ struct Mixed {
     int overlap_at_reset_only = 0;  // a standing ego with the same two inside its rear in the first frame only
     int two_collisions = 0;       // a pedestrian in the ego's way that leaves, then a standing vehicle
     int two_lights = 0;           // a second traffic light with its own states, red when the ego crosses its line
+    int goal_at_reset = 0;        // an ego that starts 2.5 m before the end of its route, its only goal
+    int stands_before_route_end = 0;  // an ego that stands 5 m before the end of its route, its only goal
 };
 
 // The store test's scenario of agents that come and go (tests/replay/test_replay_store.cpp).
@@ -99,43 +113,6 @@ ScenarioBin obstacle_scenario() {
     return scenario;
 }
 
-// An agent that keeps `gap` metres between its front and the logged ego's rear (negative: it is inside the ego),
-// driving at the ego's speed.
-spc::BinAgent follower_of(const spc::BinAgent &ego, int id, int type, float gap_before, float gap_after,
-                          size_t change_frame) {
-    spc::BinAgent follower = ego;
-    follower.id = id;
-    follower.type = type;
-    follower.route.clear();
-    for (size_t frame = 0; frame < follower.x.size(); ++frame) {
-        const float gap = frame < change_frame ? gap_before : gap_after;
-        follower.x[frame] = ego.x[frame] - 0.5f * ego.length[frame] - 0.5f * follower.length[frame] - gap;
-    }
-    return follower;
-}
-
-// The small scenario with a vehicle 2 m behind the ego that is 1 m inside it from kCollisionStep on. With
-// `pedestrian`, a pedestrian stands where the ego's front is at that step.
-ScenarioBin rear_end_scenario(bool pedestrian) {
-    ScenarioBin scenario = replay_test::small_scenario();
-    const spc::BinAgent ego = scenario.agents[0];
-    scenario.agents.resize(1);
-    scenario.agents.push_back(follower_of(ego, 1, 1, 2.0f, -1.0f, 3 * kCollisionStep));
-    if (pedestrian) {
-        spc::BinAgent walker = ego;
-        walker.id = 2;
-        walker.type = 2;
-        walker.route.clear();
-        // the ego's front is at 10 + 0.6 * step + 2.25: 23.65 one step before, 24.25 at the step
-        walker.x.assign(walker.x.size(), 24.35f);
-        walker.vx.assign(walker.vx.size(), 0.0f);
-        walker.length.assign(walker.length.size(), 0.8f);
-        walker.width.assign(walker.width.size(), 0.8f);
-        scenario.agents.push_back(walker);
-    }
-    return scenario;
-}
-
 // The small scenario with two agents inside the ego's rear in every frame. The reference takes the first out of
 // frame 0 (the logged ego runs into it); the second is of type unknown, which keeps its motion at a reset, so the
 // ego is not at fault for it.
@@ -165,6 +142,26 @@ ScenarioBin overlap_at_reset_only_scenario() {
     spc::BinAgent leaving = follower_of(ego, 2, 0, -0.5f, -0.5f, 0);
     std::fill(leaving.valid.begin() + 3, leaving.valid.end(), 0);
     scenario.agents.push_back(leaving);
+    return scenario;
+}
+
+// The small scenario with an ego that stands, in the tape's first frame, 2.5 m before the end of the only lane of
+// its route, and drives on afterwards. The route's end is its only goal (no goal fits the 20 m of the smallest
+// spacing), and with drawn reward coefficients the ego is inside the goal's radius at the reset (U(2, 12) m; a
+// standing ego is not too fast for a final goal). A reset scores no goal: it takes the reached goal back for the
+// first step to consume (restore_goal_reached_at_reset). The light is green all the time: the ego stands behind its
+// stop line, and with a red light the reset would count that as a violation, which comes before the goal and, in
+// the training configuration, stops the ego.
+ScenarioBin goal_at_reset_scenario() {
+    ScenarioBin scenario = replay_test::small_scenario();
+    spc::BinAgent &ego = scenario.agents[0];
+    ego.route = {0};
+    for (size_t frame = 0; frame < ego.x.size(); ++frame) {
+        ego.x[frame] = frame < 3 ? 192.5f : 192.5f + 0.2f * static_cast<float>(frame - 3);
+        ego.vx[frame] = frame < 3 ? 0.0f : 2.0f;
+    }
+    std::vector<int> &light = scenario.traffic[0].states;
+    std::fill(light.begin(), light.end(), 3);
     return scenario;
 }
 
@@ -267,6 +264,9 @@ Mixed make_mixed() {
     mixed.overlap_at_reset_only = add_synthetic(overlap_at_reset_only_scenario(), "overlap-at-reset-only");
     mixed.two_collisions = add_synthetic(two_collisions_scenario(), "two-collisions");
     mixed.two_lights = add_synthetic(two_lights_scenario(), "two-lights");
+    mixed.goal_at_reset = add_synthetic(goal_at_reset_scenario(), "goal-at-reset");
+    mixed.stands_before_route_end
+        = add_synthetic(replay_test::stands_before_route_end_scenario(5.0f), "stands-before-route-end");
     mixed.scenario_count = static_cast<int>(items.size());
     mixed.packed = replay_test::pack("mixed", maps, map_names, items);
     mixed.map_dir = mixed.packed.directory + "/maps";
@@ -374,6 +374,8 @@ struct TapeWorker {
 struct Mismatches {
     int count = 0;
     bool silent = false;
+    int parked_rows = 0;           // rows compared while the ego was parked (compare_row)
+    int parked_rows_listing = 0;   // those in which the reference listed parked agents as partners
     std::vector<std::string> kept;
     void add(const std::string &what) {
         if (count++ >= 6) return;
@@ -394,18 +396,46 @@ SimTestAgentState state_of(const SimVecEnv *vec, int env_idx, int agent_idx) {
 }
 
 // What the simulator wrote for one row: the reference's row 0 against the tape's `row`.
-void compare_row(const Buffers &reference, const Buffers &tape, int row, bool after_step, const std::string &where,
-                 Mismatches &mismatches) {
+//
+// parked: the ego was removed (it came to the end of its route) and is parked at the invalid position. There the
+// reference's partner scan finds the replayed agents that are not in the frame, which are parked at the same
+// position, and lists them as partners at distance zero (drive.h write_partner_obs). A tape environment has only the
+// agents of the frame, so its row lists no partner: the one difference to the reference, in a row that nothing
+// trains on (sim/replay_tape.h). For a parked ego the partner slots and their count are therefore the tape's zeros
+// against whatever the reference lists, and the row must be one that training skips: mask 0, and after a step a
+// terminal. Every other column is compared as always.
+void compare_row(const Buffers &reference, const Buffers &tape, int row, bool after_step, bool parked,
+                 const std::string &where, Mismatches &mismatches) {
     const size_t floats = static_cast<size_t>(tape.row_floats);
-    const float *expected = reference.observations.data();
-    const float *actual = tape.observations.data() + static_cast<size_t>(row) * floats;
-    if (!same_bytes(expected, actual, floats * sizeof(float))) {
+    const size_t at = static_cast<size_t>(row);
+    std::vector<float> expected(reference.observations.begin(),
+                                reference.observations.begin() + static_cast<std::ptrdiff_t>(floats));
+    const float *actual = tape.observations.data() + at * floats;
+    if (parked) {
+        const SimObservationLayout &layout = tape.layout;
+        const size_t partners = static_cast<size_t>(layout.ego_feature_count + layout.context_feature_count);
+        const size_t partner_floats = static_cast<size_t>(layout.partner_slot_count * layout.partner_feature_count);
+        // the valid counts behind the slots: lanes, boundaries, partners, traffic controls
+        const size_t partner_count = partners + partner_floats
+                                     + static_cast<size_t>(layout.lane_slot_count * layout.lane_feature_count)
+                                     + static_cast<size_t>(layout.boundary_slot_count * layout.boundary_feature_count)
+                                     + static_cast<size_t>(layout.traffic_control_slot_count
+                                                           * layout.traffic_control_feature_count)
+                                     + 2;
+        REQUIRE(partner_count < floats);
+        ++mismatches.parked_rows;
+        mismatches.parked_rows_listing += expected[partner_count] > 0.0f;
+        std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(partners), partner_floats, 0.0f);
+        expected[partner_count] = 0.0f;
+        if (tape.masks[at] != 0) mismatches.add(where + ": the row of a parked ego has mask 1");
+        if (after_step && tape.terminals[at] != 1) mismatches.add(where + ": a parked ego's step has no terminal");
+    }
+    if (!same_bytes(expected.data(), actual, floats * sizeof(float))) {
         size_t column = 0;
-        while (same_bytes(expected + column, actual + column, sizeof(float))) ++column;
+        while (same_bytes(expected.data() + column, actual + column, sizeof(float))) ++column;
         mismatches.add(std::format("{}: observation column {} is {} in the reference and {} on the tape", where, column,
                                    expected[column], actual[column]));
     }
-    const size_t at = static_cast<size_t>(row);
     if (reference.masks[0] != tape.masks[at]) mismatches.add(where + ": mask");
     if (!after_step) return;  // a reset writes no reward, terminal or truncation
     if (!same_bytes(&reference.rewards[0], &tape.rewards[at], sizeof(float))) {
@@ -417,6 +447,8 @@ void compare_row(const Buffers &reference, const Buffers &tape, int row, bool af
 }
 
 // The ego, and every replayed agent the reference has in the scene against the tape's partners, in agent order.
+// Only right after the tape sub-environment's own reset or step: the sub-environments of a SimVecEnv share the
+// partners' entries, which hold the frame of the one that was reset or stepped last.
 void compare_agents(const SimVecEnv *reference, int agent_count, const SimVecEnv *tape, int env_idx,
                     const std::string &where, Mismatches &mismatches) {
     const SimTestAgentState ego = state_of(reference, 0, 0);
@@ -425,6 +457,14 @@ void compare_agents(const SimVecEnv *reference, int agent_count, const SimVecEnv
         mismatches.add(std::format("{}: the ego is at ({}, {}) with speed {} in the reference and at ({}, {}) with "
                                    "speed {} on the tape, or differs elsewhere",
                                    where, ego.x, ego.y, ego.speed, tape_ego.x, tape_ego.y, tape_ego.speed));
+    }
+    SimTestAgentGoals goals{}, tape_goals{};
+    sim_test_agent_goals(reference, 0, 0, &goals);
+    sim_test_agent_goals(tape, env_idx, 0, &tape_goals);
+    if (!same_bytes(&goals, &tape_goals, sizeof goals)) {
+        mismatches.add(std::format("{}: the ego's goals differ: goal {} of {} in the reference, {} of {} on the tape",
+                                   where, goals.current_goal_idx, goals.goal_count, tape_goals.current_goal_idx,
+                                   tape_goals.goal_count));
     }
     const int partners = sim_test_tape_partner_count(tape, env_idx);
     int entry = 0;
@@ -458,7 +498,9 @@ struct Comparison {
     std::unique_ptr<Buffers> buffers;
     int agent_count = 0;
     int steps = 0;
+    int parked_steps = 0;  // steps after which the ego was parked (see compare_row)
     bool ended = false;
+    float first_reward = 0.0f;  // the first step's
     // the last step's outputs
     float reward = 0.0f;
     unsigned char terminal = 0, truncation = 0;
@@ -469,6 +511,10 @@ struct Comparison {
     Comparison(const Comparison &) = delete;
     Comparison &operator=(const Comparison &) = delete;
     ~Comparison() { sim_vec_env_destroy(reference); }
+
+    // The reference's ego was removed and is parked at the invalid position (compare_agents holds the tape's ego to
+    // the same state).
+    bool parked() const { return state_of(reference, 0, 0).x == replay_test::kInvalidPosition; }
 };
 
 // After tape sub-environment env_idx was reset (by a reset or by the step after its episode's end): creates the
@@ -487,6 +533,7 @@ void begin_comparison(Comparison &comparison, TapeWorker &tape, int env_idx, Sim
                                   sim_replay_store_scenario_id(source.store, comparison.episode.scenario),
                                   comparison.episode.scenario, comparison.episode.seed);
     comparison.steps = 0;
+    comparison.parked_steps = 0;
     comparison.ended = false;
     comparison.has_log = false;
     reference_config.num_agents = 1;
@@ -500,7 +547,7 @@ void begin_comparison(Comparison &comparison, TapeWorker &tape, int env_idx, Sim
     comparison.agent_count = scenario.num_total_agents;
     sim_vec_env_reset(comparison.reference, nullptr);
     const std::string where = comparison.name + " after the reset";
-    compare_row(*comparison.buffers, tape.buffers, env_idx, false, where, mismatches);
+    compare_row(*comparison.buffers, tape.buffers, env_idx, false, comparison.parked(), where, mismatches);
     compare_agents(comparison.reference, comparison.agent_count, tape.vec, env_idx, where, mismatches);
 }
 
@@ -554,9 +601,11 @@ void advance(Comparison &comparison, TapeWorker &tape, float longitudinal, float
     sim_vec_env_step_one(tape.vec, comparison.env_idx);
     comparison.steps++;
     const std::string where = std::format("{} after step {}", comparison.name, comparison.steps);
-    compare_row(*comparison.buffers, tape.buffers, comparison.env_idx, true, where, mismatches);
+    compare_row(*comparison.buffers, tape.buffers, comparison.env_idx, true, comparison.parked(), where, mismatches);
     compare_agents(comparison.reference, comparison.agent_count, tape.vec, comparison.env_idx, where, mismatches);
+    comparison.parked_steps += comparison.parked();
     comparison.reward = tape.buffers.rewards[row];
+    if (comparison.steps == 1) comparison.first_reward = comparison.reward;
     comparison.terminal = tape.buffers.terminals[row];
     comparison.truncation = tape.buffers.truncations[row];
     if (comparison.truncation != 0 || comparison.buffers->truncations[0] != 0) {
@@ -633,8 +682,21 @@ TEST_CASE(a_tape_episode_is_the_first_episode_of_a_reference_environment) {
                 rewards.push_back(comparison.reward);
             }
             CHECK_EQ(comparison.steps, kEpisodeSteps);
-            CHECK_EQ(comparison.terminal, 0);
             REQUIRE(comparison.has_log);
+            if (scenario == mixed.goal_at_reset && actions == Actions::zero) {
+                // the ego comes to the end of its route within a few steps and is removed; the episode still runs
+                // to its time limit (this config ends none early)
+                CHECK(comparison.parked_steps > kEpisodeSteps - 10);
+                CHECK_EQ(comparison.log.values.values[log_key("num_goals_reached")], 1.0f);
+                test::note(std::format("goal-at-reset: the ego is removed after step {}",
+                                       kEpisodeSteps - comparison.parked_steps + 1));
+            }
+            // driving at random from 5 m before the route's end, the ego may come within 2 m of it and be removed
+            if (scenario != mixed.goal_at_reset && scenario != mixed.stands_before_route_end) {
+                CHECK_EQ(comparison.parked_steps, 0);
+            }
+            // every step of a removed ego has a terminal, and in this config no other step has one
+            CHECK_EQ(comparison.terminal, comparison.parked_steps > 0 ? 1 : 0);
             ++episodes;
             if (scenario == mixed.two_collisions && actions == Actions::zero) {
                 // the collision with the vehicle is logged with the first partner, the pedestrian, who has left
@@ -657,6 +719,12 @@ TEST_CASE(a_tape_episode_is_the_first_episode_of_a_reference_environment) {
         }
     }
     CHECK_EQ(mismatches.count, 0);
+    // the one difference (compare_row) was there to be seen: the reference listed the pedestrian, who is not in the
+    // scene yet, as a partner of the parked ego
+    CHECK(mismatches.parked_rows > kEpisodeSteps - 10);
+    CHECK(mismatches.parked_rows_listing > 0);
+    test::note(std::format("{} rows of a parked ego, in {} of them the reference lists parked agents as partners",
+                           mismatches.parked_rows, mismatches.parked_rows_listing));
     const SimTapeStats stats = tape.stats();
     CHECK_EQ(stats.episodes, static_cast<uint64_t>(episodes));
     CHECK_EQ(stats.steps, static_cast<uint64_t>(episodes) * kEpisodeSteps);
@@ -676,7 +744,7 @@ TEST_CASE(the_training_defaults_give_the_reference_s_episodes) {
     later.stagger_first_episode = false;
     Mismatches mismatches;
     std::mt19937 stream(77);
-    int staggered = 0, ended_early = 0, terminals = 0;
+    int staggered = 0, ended_early = 0, terminals = 0, goals_at_first_step = 0;
     std::set<int> drawn;
     for (int scenario = 0; scenario < mixed.scenario_count; ++scenario) {
         for (int repeat = 0; repeat < 2; ++repeat) {
@@ -692,6 +760,11 @@ TEST_CASE(the_training_defaults_give_the_reference_s_episodes) {
             CHECK(comparison.steps <= end);
             ended_early += comparison.steps < end;
             terminals += comparison.terminal;
+            if (scenario == mixed.goal_at_reset) {
+                // the goal the reset took back: the first step consumes it, and no other term of a step's reward
+                // comes near the goal's
+                goals_at_first_step += comparison.first_reward > 0.5f * static_cast<float>(config.reward_goal);
+            }
             for (int episode = 0; episode < 2; ++episode) {
                 // the step after an episode's end resets: another scenario, which the sub-environment draws
                 tape.buffers.actions[0] = tape.buffers.actions[1] = 0.5f;
@@ -713,6 +786,7 @@ TEST_CASE(the_training_defaults_give_the_reference_s_episodes) {
     CHECK(ended_early > 0);
     CHECK(terminals > 0);
     CHECK(drawn.size() > 5u);
+    CHECK_EQ(goals_at_first_step, 2);  // both of its forced episodes draw a radius above the 2.5 m
     test::note(std::format("{} of {} first episodes staggered, {} ended before their time limit, {} episodes ended "
                            "with a terminal, {} scenarios drawn",
                            staggered, 2 * mixed.scenario_count, ended_early, terminals, drawn.size()));
@@ -767,10 +841,13 @@ TEST_CASE(sub_environments_stepped_in_turn_stay_the_reference_s) {
     std::vector<std::mt19937> streams;
     std::vector<int> episodes(static_cast<size_t>(rows), 0);
     std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    // sim_vec_env_reset, row by row: a row's replayed agents can be compared until the next row is reset
+    // (compare_agents)
     const std::vector<uint64_t> seeds = {21, 22, 23};
-    sim_vec_env_reset(tape.vec, seeds.data());
+    sim_vec_env_reseed(tape.vec, seeds.data());
     for (int row = 0; row < rows; ++row) {
         streams.emplace_back(static_cast<unsigned>(100 + row));
+        sim_vec_env_reset_one(tape.vec, row);
         begin_comparison(comparisons[static_cast<size_t>(row)], tape, row, config, false, mismatches);
     }
     std::set<int> scenarios;
@@ -864,13 +941,104 @@ TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
     sim_vec_env_destroy(half);
 }
 
+// The lean step against the same worker with every replayed agent copied into its Agent struct before each step
+// (SimTapeOptions.place_all_partners: how a tape environment steps where it cannot be lean): the same rows, rewards
+// and flags, the same state of the ego and of every replayed agent, the same logs and counts, with every collision
+// counting and with at_fault_collisions_only, whose two forms (the lean check's own and sim_at_fault_collision)
+// must excuse the same collisions.
+TEST_CASE(the_lean_step_changes_no_bit) {
+    if (!sim_fast_observations_available()) {
+        test::note("no AVX-512 on this CPU: no step is lean here");
+        return;
+    }
+    const int rows = 4, steps = 500;
+    const SimEnvConfig config = training_config(rows);
+    const std::vector<uint64_t> seeds = {41, 42, 43, 44};
+    for (int at_fault_only = 0; at_fault_only < 2; ++at_fault_only) {
+        SimTapeOptions lean_options{};
+        lean_options.at_fault_collisions_only = at_fault_only;
+        SimTapeOptions placed_options = lean_options;
+        placed_options.place_all_partners = 1;
+        TapeWorker lean(config, seeds, &lean_options);
+        TapeWorker placed(config, seeds, &placed_options);
+        std::mt19937 stream(static_cast<unsigned>(77 + at_fault_only));
+        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+        const size_t floats = static_cast<size_t>(lean.buffers.row_floats);
+        int different_rows = 0, different_agents = 0, partners_compared = 0, different_logs = 0, logs = 0;
+        // right after both stepped or reset the row: its replayed agents are then the row's in both workers
+        const auto compare = [&](int row) {
+            const size_t at = static_cast<size_t>(row);
+            different_rows += !same_bytes(lean.buffers.observations.data() + at * floats,
+                                          placed.buffers.observations.data() + at * floats, floats * sizeof(float))
+                              || !same_bytes(&lean.buffers.rewards[at], &placed.buffers.rewards[at], sizeof(float))
+                              || lean.buffers.terminals[at] != placed.buffers.terminals[at]
+                              || lean.buffers.truncations[at] != placed.buffers.truncations[at]
+                              || lean.buffers.masks[at] != placed.buffers.masks[at];
+            const int partners = sim_test_tape_partner_count(lean.vec, row);
+            if (partners != sim_test_tape_partner_count(placed.vec, row)) {
+                ++different_agents;
+                return;
+            }
+            for (int agent = 0; agent <= partners; ++agent) {
+                const SimTestAgentState left = state_of(lean.vec, row, agent);
+                const SimTestAgentState right = state_of(placed.vec, row, agent);
+                different_agents += !same_bytes(&left, &right, sizeof left);
+            }
+            partners_compared += partners;
+        };
+        for (int row = 0; row < rows; ++row) {
+            sim_vec_env_reset_one(lean.vec, row);
+            sim_vec_env_reset_one(placed.vec, row);
+            compare(row);
+        }
+        for (int step = 0; step < steps; ++step) {
+            for (int row = 0; row < rows; ++row) {
+                const size_t at = static_cast<size_t>(row);
+                for (size_t action = 2 * at; action < 2 * at + 2; ++action) {
+                    lean.buffers.actions[action] = placed.buffers.actions[action] = uniform(stream);
+                }
+                sim_vec_env_step_one(lean.vec, row);
+                sim_vec_env_step_one(placed.vec, row);
+                compare(row);
+            }
+            SimLogValues lean_log{}, placed_log{};
+            const int lean_logged = sim_vec_env_log(lean.vec, 1.0f, &lean_log);
+            const int placed_logged = sim_vec_env_log(placed.vec, 1.0f, &placed_log);
+            logs += lean_logged;
+            different_logs += lean_logged != placed_logged
+                              || (lean_logged == 1
+                                  && (lean_log.count != placed_log.count
+                                      || !same_bytes(lean_log.values, placed_log.values,
+                                                     static_cast<size_t>(lean_log.count) * sizeof(float))));
+        }
+        CHECK_EQ(different_rows, 0);
+        CHECK_EQ(different_agents, 0);
+        CHECK_EQ(different_logs, 0);
+        CHECK(partners_compared > 1000);
+        CHECK(logs > 2 * rows);
+        const SimTapeStats lean_stats = lean.stats(), placed_stats = placed.stats();
+        CHECK_EQ(lean_stats.episodes, placed_stats.episodes);
+        CHECK_EQ(lean_stats.steps, placed_stats.steps);
+        CHECK_EQ(lean_stats.partner_steps, placed_stats.partner_steps);
+        CHECK_EQ(lean_stats.blameless_collisions, placed_stats.blameless_collisions);
+        CHECK(lean_stats.steps > 0u);
+        CHECK_EQ(lean_stats.lean_steps, lean_stats.steps);  // every step of the one, none of the other
+        CHECK_EQ(placed_stats.lean_steps, 0u);
+        CHECK_EQ(lean_stats.blameless_collisions > 0u, at_fault_only == 1);
+    }
+}
+
 // at_fault_collisions_only. In the rear-end scenario a vehicle drives into the rear of the ego, which keeps its
 // logged speed: without the option that is a collision, which stops the ego with a penalty; with it the step has no
-// collision and ends the episode as a truncation. Up to that step the option changes nothing.
-TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_penalty) {
+// collision and ends the episode as a truncation. Up to that step the option changes nothing. In both forms of the
+// step: lean (the collision check on the tape's frame judges the fault itself) and with the replayed agents placed
+// (sim_at_fault_collision).
+void check_collisions_the_ego_is_not_at_fault_for(int place_all_partners) {
     const Mixed &mixed = shared().mixed;
     SimEnvConfig config = tape_config(1);  // an infraction stops the ego, which ends the episode
-    SimTapeOptions only_at_fault{};
+    SimTapeOptions every_collision{};
+    every_collision.place_all_partners = place_all_partners;
+    SimTapeOptions only_at_fault = every_collision;
     only_at_fault.at_fault_collisions_only = 1;
     const int collision_key = log_key("collision_rate");
     const int pedestrian_key = log_key("pedestrian_collision_rate");
@@ -902,6 +1070,9 @@ TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_pen
         }
         REQUIRE(sim_vec_env_log(tape.vec, 1.0f, &outcome.log) == 1);
         outcome.stats = tape.stats();
+        if (sim_fast_observations_available()) {
+            CHECK_EQ(outcome.stats.lean_steps, place_all_partners != 0 ? 0u : outcome.stats.steps);
+        }
         // an agent that was passed over while the collision was judged is in the scene again
         for (int partner = 1; partner <= sim_test_tape_partner_count(tape.vec, 0); ++partner) {
             CHECK_EQ(state_of(tape.vec, 0, partner).valid, 1);
@@ -910,7 +1081,7 @@ TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_pen
     };
 
     // the follower alone
-    const Outcome counted = run(mixed.rear_end, nullptr);
+    const Outcome counted = run(mixed.rear_end, &every_collision);
     CHECK_EQ(counted.steps, kCollisionStep);
     CHECK_EQ(counted.terminal, 1);
     CHECK_EQ(counted.log.values[collision_key], 1.0f);
@@ -934,7 +1105,7 @@ TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_pen
     // the follower and a standing pedestrian in the ego's way at the same step: the follower comes first in the
     // agents' order, so without the option it is the collision's partner; with it the pedestrian is, for whom the
     // ego is at fault
-    const Outcome first_hit = run(mixed.rear_end_pedestrian, nullptr);
+    const Outcome first_hit = run(mixed.rear_end_pedestrian, &every_collision);
     CHECK_EQ(first_hit.steps, kCollisionStep);
     CHECK_EQ(first_hit.log.values[collision_key], 1.0f);
     CHECK_EQ(first_hit.log.values[pedestrian_key], 0.0f);
@@ -947,7 +1118,7 @@ TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_pen
 
     // an agent inside the ego's rear at the reset: without the option the ego starts stopped, with it the episode
     // ends with its first step
-    const Outcome stopped = run(mixed.rear_end_at_reset, nullptr);
+    const Outcome stopped = run(mixed.rear_end_at_reset, &every_collision);
     CHECK_EQ(stopped.mask_after_reset, 0);
     CHECK_EQ(stopped.steps, 1);
     CHECK_EQ(stopped.terminal, 1);
@@ -966,20 +1137,26 @@ TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_pen
     CHECK_EQ(only_at_reset.log.values[collision_key], 0.0f);
     CHECK_EQ(only_at_reset.log.values[length_key], 1.0f);
     CHECK_EQ(only_at_reset.stats.blameless_collisions, 1u);
-    CHECK_EQ(run(mixed.overlap_at_reset_only, nullptr).mask_after_reset, 0);
+    CHECK_EQ(run(mixed.overlap_at_reset_only, &every_collision).mask_after_reset, 0);
+}
+
+TEST_CASE(a_collision_the_ego_is_not_at_fault_for_ends_the_episode_without_a_penalty) {
+    check_collisions_the_ego_is_not_at_fault_for(0);
+    check_collisions_the_ego_is_not_at_fault_for(1);
 }
 
 // With the option every episode is the reference's up to a step in which the ego overlaps only agents it is not at
 // fault for: there the reference has its collision (a terminal and the penalty) and the tape environment the end of
 // the episode. A collision the ego is at fault for is the reference's collision. Every scenario, with the training
 // defaults, the ego keeping its logged speed and driving at random; without the scenario in which the option gives
-// the collision another partner than the reference's (the test case above has it).
-TEST_CASE(at_fault_collisions_only_changes_nothing_but_the_collisions_it_excuses) {
+// the collision another partner than the reference's (the test case above has it). In both forms of the step.
+void check_at_fault_only_against_the_reference(int place_all_partners) {
     const Mixed &mixed = shared().mixed;
     SimEnvConfig config = training_config(1);
     config.stagger_first_episode = false;
     SimTapeOptions only_at_fault{};
     only_at_fault.at_fault_collisions_only = 1;
+    only_at_fault.place_all_partners = place_all_partners;
     TapeWorker tape(config, {5}, &only_at_fault);
     Mismatches mismatches;
     std::mt19937 stream(12);
@@ -1030,8 +1207,169 @@ TEST_CASE(at_fault_collisions_only_changes_nothing_but_the_collisions_it_excuses
     CHECK(excused > 0);
     CHECK_EQ(excused_at_reset, 8);
     CHECK_EQ(tape.stats().blameless_collisions, static_cast<uint64_t>(excused + excused_at_reset));
-    test::note(std::format("{} episodes with a collision the ego was at fault for, {} ended by one it was not",
-                           collisions, excused + excused_at_reset));
+    test::note(std::format("{}: {} episodes with a collision the ego was at fault for, {} ended by one it was not",
+                           place_all_partners != 0 ? "replayed agents placed" : "lean", collisions,
+                           excused + excused_at_reset));
+}
+
+TEST_CASE(at_fault_collisions_only_changes_nothing_but_the_collisions_it_excuses) {
+    check_at_fault_only_against_the_reference(0);
+    check_at_fault_only_against_the_reference(1);
+}
+
+// retire_at_route_end against the reference. In the scenario made for it the ego stands 5 m before its route's end
+// and keeps its logged speed, 0. In an episode whose drawn goal radius reaches it, the reference gives the goal at
+// every step: the first step consumes the one the reset took back, and every regeneration gives the same goal again,
+// since more than goal_radius of the route is left. With the option that first step ends the ego's episode, with the
+// goal's reward. Every scenario, with the training defaults, the ego keeping its logged speed and driving at random,
+// is the reference's up to a step in which the option removes the ego: there the reference has the same reward and
+// its ego goes on. In both forms of the step.
+void check_retire_at_route_end_against_the_reference(int place_all_partners) {
+    const Mixed &mixed = shared().mixed;
+    SimEnvConfig config = training_config(1);
+    config.stagger_first_episode = false;
+    config.pose_noise_xy_m = 0.0;  // the standing ego stays exactly 5 m from its goal
+    config.pose_noise_yaw_deg = 0.0;
+    SimTapeOptions retire{};
+    retire.retire_at_route_end = 1;
+    retire.place_all_partners = place_all_partners;
+    TapeWorker tape(config, {9}, &retire);
+    Mismatches mismatches;
+    std::mt19937 stream(31);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    const int goals_key = log_key("num_goals_reached");
+    const float half_goal = 0.5f * static_cast<float>(config.reward_goal);
+    constexpr int kStandingEpisodes = 12;
+    int retired = 0, standing_retired = 0, standing_kept = 0;
+    for (int scenario = 0; scenario < mixed.scenario_count; ++scenario) {
+        const bool standing = scenario == mixed.stands_before_route_end;
+        for (int repeat = 0; repeat < (standing ? kStandingEpisodes : 4); ++repeat) {
+            const bool random = !standing && repeat > 0;
+            tape.force(0, scenario, 400 + 13 * static_cast<uint64_t>(scenario) + static_cast<uint64_t>(repeat));
+            sim_vec_env_reset_one(tape.vec, 0);
+            Comparison comparison;
+            begin_comparison(comparison, tape, 0, config, false, mismatches);
+            bool removed = false;
+            while (!comparison.ended) {
+                Mismatches step;
+                step.silent = true;
+                advance(comparison, tape, random ? uniform(stream) : 0.0f, random ? uniform(stream) : 0.0f, step);
+                removed = state_of(tape.vec, 0, 0).x == replay_test::kInvalidPosition && !comparison.parked();
+                if (!removed) {
+                    for (const std::string &what : step.kept) mismatches.add(what);
+                    continue;
+                }
+                // the option's step: the reference's reward, the goal's among it; the ego removed
+                ++retired;
+                CHECK(same_bytes(&comparison.buffers->rewards[0], &tape.buffers.rewards[0], sizeof(float)));
+                CHECK(comparison.reward > half_goal);  // no other term of a step's reward comes near the goal's
+                CHECK_EQ(comparison.terminal, 1);
+                CHECK_EQ(tape.buffers.masks[0], 0);
+                CHECK_EQ(comparison.buffers->terminals[0], 0);
+                CHECK_EQ(comparison.buffers->masks[0], 1);
+                if (standing) {
+                    ++standing_retired;
+                    CHECK_EQ(comparison.steps, 1);
+                    // the reference's ego reaches the same goal again in the next step
+                    comparison.buffers->actions[0] = comparison.buffers->actions[1] = 0.0f;
+                    sim_vec_env_step(comparison.reference);
+                    CHECK(comparison.buffers->rewards[0] > half_goal);
+                    CHECK_EQ(comparison.buffers->terminals[0], 0);
+                }
+                break;
+            }
+            if (!removed) {
+                standing_kept += standing;  // a radius that does not reach the goal: the reference's whole episode
+                continue;
+            }
+            // the tape's episode to its end: the removed ego's steps train nothing, its log has the one goal
+            int steps = comparison.steps;
+            bool ended = false;
+            while (!ended) {
+                tape.buffers.actions[0] = tape.buffers.actions[1] = 0.0f;
+                sim_vec_env_step_one(tape.vec, 0);
+                REQUIRE(++steps <= kEpisodeSteps);
+                CHECK_EQ(tape.buffers.rewards[0], 0.0f);
+                CHECK_EQ(tape.buffers.terminals[0], 1);
+                CHECK_EQ(tape.buffers.masks[0], 0);
+                ended = tape.buffers.truncations[0] != 0;
+            }
+            SimEpisodeLog log{};
+            REQUIRE(sim_vec_env_episode_logs(tape.vec, &log, 1) == 1);
+            if (standing) CHECK_EQ(log.values.values[goals_key], 1.0f);
+            SimLogValues cleared;
+            sim_vec_env_log(tape.vec, 0.0f, &cleared);
+        }
+    }
+    CHECK_EQ(mismatches.count, 0);
+    // both came up: radii that reach the standing ego's goal and radii that do not
+    CHECK(standing_retired > 0);
+    CHECK(standing_kept > 0);
+    CHECK_EQ(standing_retired + standing_kept, kStandingEpisodes);
+    test::note(std::format("{}: {} episodes ended by the option at the route's end, {} of them the standing ego's "
+                           "(the other {} of its episodes draw a radius below its 5 m)",
+                           place_all_partners != 0 ? "replayed agents placed" : "lean", retired, standing_retired,
+                           standing_kept));
+}
+
+TEST_CASE(retire_at_route_end_ends_the_episode_at_the_route_s_end_and_changes_nothing_else) {
+    check_retire_at_route_end_against_the_reference(0);
+    check_retire_at_route_end_against_the_reference(1);
+}
+
+// ego_follows_log (measurements of a store): the ego replays its log and is scored as the policy's ego is, which is
+// the reference's replay with sdc_controller replay, bit for bit; the actions are not read (random ones are given).
+// Every scenario, with the training defaults: after every step the ego is where its log has it. The logged ego of the
+// two-lights scenario crosses the second light's stop line on red: a red light run in its episode's log. In both
+// forms of the step.
+void check_ego_following_its_log(int place_all_partners) {
+    const Mixed &mixed = shared().mixed;
+    SimEnvConfig config = training_config(1);
+    config.stagger_first_episode = false;
+    SimEnvConfig reference_config = config;
+    reference_config.sdc_controller = SIM_CONTROLLER_REPLAY;
+    SimTapeOptions follow{};
+    follow.ego_follows_log = 1;
+    follow.place_all_partners = place_all_partners;
+    TapeWorker tape(config, {21}, &follow);
+    Mismatches mismatches;
+    std::mt19937 stream(5);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    int steps = 0, off_log = 0, parked = 0;
+    for (int scenario = 0; scenario < mixed.scenario_count; ++scenario) {
+        tape.force(0, scenario, 700 + static_cast<uint64_t>(scenario));
+        sim_vec_env_reset_one(tape.vec, 0);
+        Comparison comparison;
+        begin_comparison(comparison, tape, 0, reference_config, false, mismatches);
+        SimReplayAgent logged{};
+        sim_vec_env_replay_agent(comparison.reference, 0, 0, &logged);
+        REQUIRE(logged.trajectory_size == kEpisodeSteps + 1);
+        while (!comparison.ended) {
+            advance(comparison, tape, uniform(stream), uniform(stream), mismatches);
+            const SimTestAgentState ego = state_of(tape.vec, 0, 0);
+            const size_t frame = static_cast<size_t>(comparison.steps);
+            ++steps;
+            // the step that removes the ego at its route's end leaves it parked (the next one's move_expert puts it
+            // back on its log, removed: in the reference too)
+            parked += ego.x == replay_test::kInvalidPosition;
+            off_log += ego.x != replay_test::kInvalidPosition
+                       && (!replay_test::same_bits(ego.x, logged.log_x[frame])
+                           || !replay_test::same_bits(ego.y, logged.log_y[frame]));
+        }
+        if (scenario == mixed.two_lights) {
+            REQUIRE(comparison.has_log);
+            CHECK_EQ(comparison.log.values.values[log_key("red_light_violation_rate")], 1.0f);
+        }
+    }
+    CHECK_EQ(mismatches.count, 0);
+    CHECK_EQ(off_log, 0);
+    CHECK(parked <= 2);  // the logged egos that reach their route's end: goal-at-reset's, perhaps another
+    CHECK(steps > 10 * mixed.scenario_count);
+}
+
+TEST_CASE(an_ego_that_follows_its_log_is_the_reference_s_replayed_ego) {
+    check_ego_following_its_log(0);
+    check_ego_following_its_log(1);
 }
 
 // The scenario of an episode: a dataset by weight, then one of its scenarios; the SimVecEnv's seeds decide the
@@ -1135,6 +1473,9 @@ TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
     bad.control_mode = SIM_CONTROL_MODE_CONTROL_VEHICLES;
     CHECK(contains(create_error(bad, nullptr, 1), "control_sdc_only"));
     bad = good;
+    bad.sdc_controller = SIM_CONTROLLER_REPLAY;  // the reference's logged ego: no row for the policy
+    CHECK(contains(create_error(bad, nullptr, 1), "sdc_controller policy"));
+    bad = good;
     bad.goal_source = SIM_GOAL_SOURCE_GT;
     CHECK(contains(create_error(bad, nullptr, 1), "goal_source route"));
     bad = good;
@@ -1150,15 +1491,32 @@ TEST_CASE(configs_stores_and_maps_that_do_not_fit_are_refused) {
     bad.partner_blindness_prob = 0.1;
     CHECK(contains(create_error(bad, nullptr, 1), "partner_blindness_prob"));
     bad = good;
+    bad.phantom_braking_prob = 0.1;
+    CHECK(contains(create_error(bad, nullptr, 1), "phantom_braking_prob"));
+    bad = good;
+    bad.scripted_pedestrian_ratio = 0.3;  // refused by the reference's own check: its pedestrians need gigaflow mode
+    CHECK(contains(create_error(bad, nullptr, 1), "scripted_pedestrian_ratio"));
+    bad = good;
     bad.scenario_length = 60;
     CHECK(contains(create_error(bad, nullptr, 1), "scenario_length is 60"));
     CHECK(contains(load_error(bad, store, mixed.map_dir), "scenario_length is 60"));
     bad = good;
     bad.dt = 0.1;  // a step of the config is not a frame of the tapes
     CHECK(contains(load_error(bad, store, mixed.map_dir), "between two frames"));
-    bad = good;
-    bad.obs_range_road_front_m += 10.0;  // the maps were loaded for other observation ranges
-    CHECK(contains(create_error(bad, nullptr, 1), "observation ranges"));
+    // the maps were loaded for other road observation ranges or strides: each key of the cached geometry
+    const std::array<void (*)(SimEnvConfig &), 6> other_road_cache = {
+        [](SimEnvConfig &config) { config.obs_range_road_front_m += 10.0; },
+        [](SimEnvConfig &config) { config.obs_range_road_behind_m += 10.0; },
+        [](SimEnvConfig &config) { config.obs_range_road_side_m += 10.0; },
+        [](SimEnvConfig &config) { config.obs_lane_stride += 1; },
+        [](SimEnvConfig &config) { config.obs_boundary_stride += 1; },
+        [](SimEnvConfig &config) { config.obs_stride_merge_segments = !config.obs_stride_merge_segments; },
+    };
+    for (void (*change)(SimEnvConfig &) : other_road_cache) {
+        bad = good;
+        change(bad);
+        CHECK(contains(create_error(bad, nullptr, 1), "observation ranges or strides"));
+    }
     // one row per sub-environment
     CHECK(contains(create_error(tape_config(2), nullptr, 1), "one sub-environment per row"));
     CHECK(contains(create_error(good, nullptr, 0), "one sub-environment per row"));

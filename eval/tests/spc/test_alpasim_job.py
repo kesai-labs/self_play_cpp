@@ -225,8 +225,7 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
         "runtime.simulation_config.force_gt_duration_us=1700000", "runtime.simulation_config.control_timestep_us=100000",
         "runtime.simulation_config.n_sim_steps=4294967295", "+cameras=student", f"scenes.local_usdz_dir={usdz}",
         "defines.physics_cache_size=32", "runtime.scene_provider.usdz.artifact_cache_size=null",
-        "runtime.endpoints.driver.skip=true", "runtime.endpoints.renderer.skip=true",
-        "services.physics.replicas_per_container=4", "runtime.nr_workers=4",
+        "runtime.endpoints.driver.skip=true",
         "wizard.log_level=WARNING", "wizard.prometheus.start_prometheus=false",
         "runtime.simulation_config.save_rollout_log=false", "defines.base_image=alpasim-base:0.55.0",
         f"wizard.sqshcaches=[{job['shared'] / 'sqsh'}]", "wizard.slurm_cpu_bind_none=true",
@@ -238,9 +237,12 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
         (f'services.runtime.volumes=["{usdz}:/mnt/nre-data:ro","{wiz}:/mnt/log_dir","{wiz}:/mnt/array_job_dir",'
          f'"{alpasim}/src:/repo/src:ro","{alpasim}/plugins:/repo/plugins:ro"]'),
         f"wizard.log_dir={wiz}", f'scenes.scene_ids=["{SCENES[0]}","{SCENES[1]}"]',
+        # RENDERER=1 (the default): AlpaSim's NRE renderer with the evaluation's cameras
+        "services.renderer.remap_root=true",
+        f'services.renderer.volumes=["{usdz}:/mnt/nre-data:ro","{alpasim}/data/nre-artifacts/ego-hoods:/mnt/ego-hoods:ro"]',
     ):
         assert expected in arguments, expected
-    assert not any(argument.startswith("services.renderer.") for argument in arguments)  # RENDERER=0 skips NRE
+    assert not any(argument.startswith("runtime.endpoints.renderer.skip") for argument in arguments)
     assert not any(argument.startswith("wizard.fuse_dir=") for argument in arguments)  # pyxis: no fuse tools
     assert not any("route_start_offset_m" in argument for argument in arguments)  # AlpaSim's default: from the ego on
     code, base, _ = port_window(7777)  # the job's SLURM_JOB_ID
@@ -263,19 +265,38 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     assert options["--run-dir"] == str(out / "alpagym") and options["--wizard-dir"] == str(wiz)
     assert options["--scene-file"] == str(out / "scenes.txt")
     assert (options["--parallel"], options["--init-step"], options["--goal-mode"], options["--goal-radius"]) == (
-        "16", "17", "gt_time:5", "2")
+        "4", "17", "gt_time:5", "2")
     assert (options["--vru-size-pad-m"], options["--partner-split-length-m"]) == ("0.8", "7")
     assert options["--aggregation-python"] == str(alpasim / ".venv" / "bin" / "python")
     assert options["--results"] == str(out / "results.txt") and options["--shut-down-runtime"] == "1"
     assert "--obs-replay-dir" not in options  # OBS_REPLAY=0
     assert (out / "results.txt").read_text().startswith("official_score 0.5000  scenes 2  failed 0")
     run_info = (out / "run_info.txt").read_text().splitlines()
-    assert "scenes 2" in run_info and "n_scenes 0" in run_info and "renderer 0" in run_info
+    assert "scenes 2" in run_info and "n_scenes 0" in run_info and "renderer 1" in run_info
     for line in ("protocol 405", f"bins {job['shared'] / 'bins'}", f"scene_list {job['scene_list']}", "scene_checks require"):
         assert line in run_info, line
     assert (out / "scenes.txt").read_text().split() == list(SCENES)
     for name, before in untouched.items():
         assert snapshot(job[name]) == before, name
+
+
+def test_without_the_renderer_the_rollouts_are_headless_in_a_tagged_folder(job):
+    """RENDERER=0: no NRE and no camera (a skipped renderer offers none, and AlpaSim refuses a rollout that declares
+    one), the topology's settings for the freed GPU, a folder that is never a run's wandb number."""
+    result = run_job(job, RENDERER="0")
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = output_folder(job)
+    assert out.name.startswith("alpasim_headless_2"), out.name
+    wiz = out / "alpagym" / "alpasim" / "wizard_0"
+    arguments = job["wizard_record"].read_text().splitlines()
+    for expected in ("runtime.endpoints.renderer.skip=true", "services.physics.replicas_per_container=4",
+                     "runtime.nr_workers=4", "+cameras=student"):
+        assert expected in arguments, expected
+    assert not any(argument.startswith("services.renderer.") for argument in arguments)
+    calls = program_calls(job)
+    assert calls[1] == ["cameras", "--out", f"{wiz}/configs/cameras/student.yaml", "--headless", "1"]
+    assert dict(zip(calls[2][1::2], calls[2][2::2]))["--parallel"] == "16"
+    assert "renderer 0" in (out / "run_info.txt").read_text().splitlines()
 
 
 @pytest.mark.parametrize(
@@ -367,7 +388,7 @@ def test_scenes_given_as_links_run_where_the_site_mounts_their_targets(job):
 def test_enroot_mounts_the_renderers_rc_local_read_only_and_names_the_fuse_tools(job):
     if not Path("/usr/bin/fusermount").exists():
         pytest.skip("the job checks for /usr/bin/fusermount, which this machine lacks")
-    result_skip = run_job(job, CONTAINER_RUNTIME="enroot")
+    result_skip = run_job(job, CONTAINER_RUNTIME="enroot", RENDERER="0")
     assert result_skip.returncode == 0, result_skip.stdout + result_skip.stderr
     skip_args = job["wizard_record"].read_text().splitlines()
     assert "wizard.run_method=SLURM_ENROOT" in skip_args and f"wizard.fuse_dir={job['fuse']}" in skip_args
@@ -375,20 +396,24 @@ def test_enroot_mounts_the_renderers_rc_local_read_only_and_names_the_fuse_tools
 
     shutil.rmtree(job["run_dir"] / "eval")
     job["program_record"].unlink()
-    result = run_job(job, CONTAINER_RUNTIME="enroot", RENDERER="1")
+    result = run_job(job, CONTAINER_RUNTIME="enroot")  # RENDERER=1, the default
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = job["wizard_record"].read_text().splitlines()
     out = output_folder(job)
-    assert out.name.startswith("alpasim_renderer_2"), out.name
+    assert out.name.startswith("alpasim_2"), out.name
     assert "wizard.run_method=SLURM_ENROOT" in arguments and f"wizard.fuse_dir={job['fuse']}" in arguments
     renderer = next(argument for argument in arguments if argument.startswith("services.renderer.volumes="))
     assert renderer.endswith(f',"{out}/nre_rc.local:/etc/rc.local:ro"]')
     assert f"FUSE_CHECK {job['fuse']}" in job["program_record"].read_text().splitlines()  # the wizard's own test
+    # the renderer's three cameras at CAM_W x CAM_H
+    cameras = next(call for call in program_calls(job) if call[0] == "cameras")
+    assert cameras == ["cameras", "--out", f"{out}/alpagym/alpasim/wizard_0/configs/cameras/student.yaml", "--width",
+                       "640", "--height", "360", "--render-video", "0"]
 
 
 def test_skip_renderer_scales_8gpu_and_2gpu_topologies(job):
     make_executable(job["bin"] / "nvidia-smi", "#!/bin/bash\nfor i in $(seq 0 7); do echo \"GPU $i: stand-in\"; done\n")
-    result = run_job(job)
+    result = run_job(job, RENDERER="0")
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = job["wizard_record"].read_text().splitlines()
     for expected in (
@@ -437,7 +462,7 @@ def test_stage_dir_stages_sqsh_bins_source_and_stripped_usdz_and_cleans_up(job, 
     stage_root.mkdir()
     untouched = {name: snapshot(job[name]) for name in ("alpasim", "shared", "fuse")}
     (job["shared"] / "sqsh" / "nre_ga_26.04.sqsh").unlink()  # RENDERER=0 does not need the 22 GB NRE image
-    result = run_job(job, STAGE_DIR=stage_root)
+    result = run_job(job, STAGE_DIR=stage_root, RENDERER="0")
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = job["wizard_record"].read_text().splitlines()
     sqsh_arg = next(arg for arg in arguments if arg.startswith("wizard.sqshcaches="))

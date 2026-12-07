@@ -101,11 +101,11 @@ inline SimEnvConfig undisturbed_config(int rows, double dt, int scenario_length)
 struct Buffers {
     std::vector<float> observations, actions, rewards;
     std::vector<unsigned char> terminals, truncations, masks;
+    SimObservationLayout layout{};
     int row_floats = 0;
     SimAgentBuffers view{};
 
     explicit Buffers(const SimEnvConfig &config) {
-        SimObservationLayout layout;
         sim_observation_layout(&config, &layout);
         row_floats = layout.row_float_count;
         const size_t rows = static_cast<size_t>(config.num_agents);

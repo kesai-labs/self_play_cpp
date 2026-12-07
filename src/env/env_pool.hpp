@@ -17,6 +17,11 @@
 //
 // Buffers: pool-owned, page-aligned, one row per agent (all workers' agents, worker after worker), allocated once at
 // creation; how long the views of an EnvBatch stay valid is stated at the struct.
+//
+// Log replay (not in the reference; EnvPoolConfig::replay_workers_per_batch, tape_worker.hpp): every env batch then
+// ends with tape workers, whose rows are single-ego log-replay sub-environments. They are workers like the others
+// for the protocol and the buffers (rows in batch order: a batch's self-play workers, then its tape workers), and
+// apart from them in everything that is the self-play workers' own: seeds, CPUs, map shares, env logs.
 // Nothing is allocated and no lock is taken per step besides the futex wake/sleep of futex_sequence.hpp.
 //
 // Failures: a worker that cannot create or recreate its scenarios (bad map, ...) makes env_pool_create,
@@ -26,6 +31,7 @@
 
 #include "env/env_config.hpp"
 #include "env/env_metrics.hpp"
+#include "env/tape_worker.hpp"
 #include "sim/sim_api.h"
 
 #include <cstddef>
@@ -65,6 +71,9 @@ struct EnvPoolConfig {
     // Workers compute observations with the reference's functions instead of the exact AVX-512 versions
     // (drive_worker.hpp, sim/fast_observations.h): the same values, slower.
     bool reference_observations = false;
+    // Which red lights count in the self-play workers (sim_vec_env_set_red_light_rule; extensions.red_light_rule). The
+    // replay workers take ReplaySettings::red_light_rule.
+    int red_light_rule = SIM_RED_LIGHT_RULE_LINES;
     // Cache-domain shares that replace the ones derived from the CPU topology (vector.py passes the shares only
     // when pinning). Tests use it to replay a trace recorded on another machine; empty = derive when pinning.
     std::vector<CacheDomainShare> cache_domain_shares_override;
@@ -81,6 +90,16 @@ struct EnvPoolConfig {
     bool worker_order_by_cache_domain = false;
     int map_shard_index = 0;
     int map_shard_count = 1;
+    // Not in the reference (extensions.log_replay). Every env batch gets this many tape workers after its
+    // workers_per_batch self-play workers: each a worker of env.num_agents rows like those, every row a sub-environment
+    // of its own on a scenario of `replay`'s store with the config tape_env_config derives from the pool's. 0: none,
+    // and the pool is the reference's. The self-play workers are the same with any number of tape workers: the child
+    // seeds are spawned for all workers and the self-play workers take the first worker_count of them; the pinning
+    // plan and the map shares are made for the self-play workers, and each tape worker then goes to the cache domain
+    // with the fewest workers per CPU (plan_extra_workers; no CPUs of its own without pin_workers). What a batch's
+    // actions are for the self-play rows depends on the rows before them, though: the trainer draws them by row.
+    int replay_workers_per_batch = 0;
+    ReplaySettings replay;  // read only with replay_workers_per_batch > 0
 };
 
 // Views into pool-owned arrays for the rows of one batch. The row arrays are valid until the batch's actions are
@@ -88,14 +107,18 @@ struct EnvPoolConfig {
 // async_reset and destroy.
 struct EnvBatch {
     int first_agent_row;             // first row of the batch in the whole-pool arrays
-    int agent_row_count;             // workers_per_batch * env.num_agents
+    // (workers_per_batch + replay_workers_per_batch) * env.num_agents: the self-play workers' rows, then the tape
+    // workers' (the last env_pool_replay_batch_agent_count rows)
+    int agent_row_count;
     const uint16_t *observations_float16;  // [agent_row_count][row_float_count] IEEE half bits; nullptr unless float16
     const float *observations_float32;     // [agent_row_count][row_float_count]; nullptr when float16
     const float *rewards;            // [agent_row_count]
     const uint8_t *terminals;        // [agent_row_count], 0 or 1
     const uint8_t *truncations;      // [agent_row_count], 0 or 1
     const uint8_t *masks;            // [agent_row_count], 0 or 1: 0 = the next action is not trained on
-    const SimLogValues *logs;        // [log_count] env logs of this batch, worker order (also in drain_metrics)
+    // [log_count] env logs of this batch's self-play workers, worker order (also in drain_metrics); the tape workers'
+    // logs are in env_pool_drain_replay only
+    const SimLogValues *logs;
     int log_count;
 };
 
@@ -154,16 +177,32 @@ void env_pool_send_batch(EnvPool *pool, int batch_index, const float *actions);
 // merged in batch order, which is reproducible but adds in another order than the reference. Call it from the
 // driver thread while no other thread serves a batch.
 void env_pool_drain_metrics(EnvPool *pool, EnvMetricSums *sums);
+// The same for the tape workers: merges their env logs received since the last drain into *sums and adds what their
+// steps since then did to *stats (SimTapeStats: episodes begun, steps simulated, replayed agents placed, episodes
+// ended as not at fault), then forgets both. Nothing to add without tape workers. Same threading rule.
+void env_pool_drain_replay(EnvPool *pool, EnvMetricSums *sums, SimTapeStats *stats);
 // Waits for in-flight commands, stops the workers, releases the map cache preload, frees the buffers.
 void env_pool_destroy(EnvPool *pool);
 
 // ---- Facts about the pool
 ObservationLayout env_pool_observation_layout(const EnvPool *pool);
-int env_pool_agent_count(const EnvPool *pool);     // worker_count * env.num_agents
-int env_pool_batch_agent_count(const EnvPool *pool);  // workers_per_batch * env.num_agents
+int env_pool_agent_count(const EnvPool *pool);        // all rows: every worker's env.num_agents, tape workers included
+int env_pool_batch_agent_count(const EnvPool *pool);  // the rows of one batch: its self-play and its tape workers'
+// The tape workers' rows: of the whole pool, and of one batch (its last rows). 0 without tape workers.
+int env_pool_replay_agent_count(const EnvPool *pool);
+int env_pool_replay_batch_agent_count(const EnvPool *pool);
+// For the log, with tape workers: describe_replay_source and how many tape workers each cache domain of the plan
+// took ("...; 32 tape workers, 4 per batch of 16 self-play workers; per cache domain: 1, 9, 9, 9, 4"; the last part
+// only with pin_workers). Empty without tape workers.
+std::string env_pool_replay_text(const EnvPool *pool);
+// For the log, with tape workers: describe_replay_source_load, what opening the store and its maps took. Empty
+// without tape workers.
+std::string env_pool_replay_load_text(const EnvPool *pool);
+// The size of the store's file, every page of which the process maps (replay_source_open); 0 without tape workers.
+uint64_t env_pool_replay_store_bytes(const EnvPool *pool);
 EnvPoolObservationBuffer env_pool_observation_buffer(EnvPool *pool);
 EnvPoolPinnedBuffers env_pool_pinned_buffers(EnvPool *pool);
-const std::vector<int> &env_pool_worker_cpus(const EnvPool *pool);   // empty unless pin_workers
+const std::vector<int> &env_pool_worker_cpus(const EnvPool *pool);   // self-play workers; empty unless pin_workers
 const std::vector<int> &env_pool_driver_cpus(const EnvPool *pool);   // empty unless pin_workers and > 1 core
 // describe_worker_plan of the pool's pinning plan (cpu_topology.hpp), for the log; empty unless pin_workers
 std::string env_pool_worker_plan_text(const EnvPool *pool);
@@ -175,7 +214,8 @@ std::vector<int> env_pool_executor_cpus(const EnvPool *pool);
 int64_t env_pool_helped_command_count(const EnvPool *pool);
 const std::vector<CacheDomainShare> &env_pool_worker_shares(const EnvPool *pool);  // empty when no share applies
 // The CPUs each worker could run on after pinning, as recorded by the worker's thread itself or, with
-// worker_executors, by the executors of its cache-domain piece (tests).
+// worker_executors, by the executors of its cache-domain piece (tests). One entry per worker in row order: a batch's
+// self-play workers, then its tape workers.
 const std::vector<std::vector<int>> &env_pool_worker_affinities(const EnvPool *pool);
 
 // vector.py bind_driver_thread / release_driver_thread: move the calling thread onto the core kept free of pinned

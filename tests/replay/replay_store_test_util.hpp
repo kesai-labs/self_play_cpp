@@ -16,6 +16,8 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <utility>
 
 namespace replay_test {
@@ -52,6 +54,21 @@ struct Store {
     Store &operator=(const Store &) = delete;
     ~Store() { sim_replay_store_close(handle); }
 };
+
+// The page faults the calling thread takes while it reads one byte of every page of the store's mapping: none
+// when every page is mapped in this process (sim_replay_store_populate).
+inline uint64_t faults_reading_every_page(const SimReplayStore *store) {
+    const SimReplayStoreHeader *header = sim_replay_store_header(store);
+    const volatile unsigned char *bytes = reinterpret_cast<const volatile unsigned char *>(header);
+    const size_t page_bytes = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    rusage before{}, after{};
+    REQUIRE(getrusage(RUSAGE_THREAD, &before) == 0);
+    unsigned sum = 0;
+    for (size_t offset = 0; offset < header->file_bytes; offset += page_bytes) sum += bytes[offset];
+    REQUIRE(getrusage(RUSAGE_THREAD, &after) == 0);
+    (void) sum;
+    return static_cast<uint64_t>((after.ru_minflt - before.ru_minflt) + (after.ru_majflt - before.ru_majflt));
+}
 
 // The message with which a file is refused as a store; empty when it opens.
 inline std::string open_error(const std::string &path) {
@@ -354,6 +371,269 @@ inline spc::ScenarioBin small_scenario() {
     bin.has_traffic_phase_section = true;
     bin.has_lane_width_section = true;
     return bin;
+}
+
+// An agent that keeps `gap` metres between its front and the logged ego's rear (negative: it is inside the ego),
+// driving at the ego's speed.
+inline spc::BinAgent follower_of(const spc::BinAgent &ego, int id, int type, float gap_before, float gap_after,
+                                 size_t change_frame) {
+    spc::BinAgent follower = ego;
+    follower.id = id;
+    follower.type = type;
+    follower.route.clear();
+    for (size_t frame = 0; frame < follower.x.size(); ++frame) {
+        const float gap = frame < change_frame ? gap_before : gap_after;
+        follower.x[frame] = ego.x[frame] - 0.5f * ego.length[frame] - 0.5f * follower.length[frame] - gap;
+    }
+    return follower;
+}
+
+// The step (of 0.3 s) at which the rear-end scenarios' follower reaches the ego.
+inline constexpr int kRearEndStep = 20;
+
+// The small scenario with a vehicle 2 m behind the ego that is 1 m inside it from kRearEndStep on: an ego that keeps
+// its logged speed is hit from behind, a collision it is not at fault for. With `pedestrian`, a pedestrian stands
+// where the ego's front is at that step.
+inline spc::ScenarioBin rear_end_scenario(bool pedestrian) {
+    spc::ScenarioBin scenario = small_scenario();
+    const spc::BinAgent ego = scenario.agents[0];
+    scenario.agents.resize(1);
+    scenario.agents.push_back(follower_of(ego, 1, 1, 2.0f, -1.0f, 3 * kRearEndStep));
+    if (pedestrian) {
+        spc::BinAgent walker = ego;
+        walker.id = 2;
+        walker.type = 2;
+        walker.route.clear();
+        // the ego's front is at 10 + 0.6 * step + 2.25: 23.65 one step before, 24.25 at the step
+        walker.x.assign(walker.x.size(), 24.35f);
+        walker.vx.assign(walker.vx.size(), 0.0f);
+        walker.length.assign(walker.length.size(), 0.8f);
+        walker.width.assign(walker.width.size(), 0.8f);
+        scenario.agents.push_back(walker);
+    }
+    return scenario;
+}
+
+// The small scenario with an ego that stands, in every frame, `metres` before the end of the only lane of its route
+// (x = 195), so that an ego keeping its logged speed stays there. The route's end is its only goal (no goal fits the
+// 20 m of the smallest spacing). With more than goal_radius (2 m) of the route left the reference never retires the
+// ego; with drawn reward coefficients the goal's radius (U(2, 12) m) reaches it in most episodes, and then the
+// reference gives it that goal again at every step (sim/README.md, "retire_at_route_end"). The light is green all the
+// time, as in test_replay_tape.cpp's goal-at-reset scenario: the ego stands at the light's stop line (x = 190).
+inline spc::ScenarioBin stands_before_route_end_scenario(float metres) {
+    spc::ScenarioBin scenario = small_scenario();
+    spc::BinAgent &ego = scenario.agents[0];
+    ego.route = {0};
+    std::fill(ego.x.begin(), ego.x.end(), 195.0f - metres);
+    std::fill(ego.vx.begin(), ego.vx.end(), 0.0f);
+    std::vector<int> &light = scenario.traffic[0].states;
+    std::fill(light.begin(), light.end(), 3);
+    return scenario;
+}
+
+// ---- An intersection for the red-light rules (sim/fast_step.h, "Red lights by lane") ----
+
+// What the logged ego of intersection_scenario does.
+enum class IntersectionEgo {
+    straight,  // along the approach lane, through the straight connector, at 8 m/s
+    left,      // along the approach lane, through the left connector, at 8 m/s
+    stops,     // drives in at 8 m/s and brakes evenly to stand with its front 1 m past the stop line (its centre 1.25 m
+               // before it); a scene that starts with the ego over a red line is no episode at all in the reference
+    inside,    // starts on the straight connector, 10 m past the line, at 8 m/s
+    cuts_left,  // along the approach lane, then left on an arc of 8 m radius from the line, at 8 m/s: it crosses the
+                // neighbouring lanes' connector 6 at (106.6, 3.5) heading 56 degrees, 1.74 m inside the left
+                // connector, where the lane association names lane 6 (sim/fast_step.h, "Red lights by lane")
+};
+
+// A lane of intersection_scenario: points every `step` metres along `point(s)`, s from 0 to `length`.
+template <class Point>
+spc::BinRoad intersection_lane(int id, float length, float step, Point point) {
+    spc::BinRoad lane;
+    lane.id = id;
+    lane.type = 2;
+    const int count = static_cast<int>(std::lround(length / step)) + 1;
+    for (int k = 0; k < count; ++k) {
+        const float s = length * static_cast<float>(k) / static_cast<float>(count - 1);
+        const std::array<float, 3> p = point(s);  // x, y, heading
+        lane.x.push_back(p[0]);
+        lane.y.push_back(p[1]);
+        lane.z.push_back(0.0f);
+        lane.heading.push_back(p[2]);
+        lane.cum_lengths.push_back(s);
+        lane.widths.push_back(3.5f);
+    }
+    lane.speed_limit = 13.0f;
+    lane.length = length;
+    return lane;
+}
+
+// An intersection on a map of its own: the approach lane 0 (x 0 to 100 m, y 0) ends at a stop line at x = 100 and
+// splits into the straight connector 1 (to x 130) and the left connector 2 (a quarter circle of 15 m radius, to
+// (115, 15)); lanes 3 and 4 follow them. Lights 0 and 1 share that line (y -1.75 to 1.75): the straight one
+// controls connector 1, the left one connector 2, as the nuPlan converter makes a light per lane connector. The
+// neighbouring lanes 5 to 7 (y 3.5) have light 2, its line from y 1.75 to 5.25, which the reference's 15 m beyond
+// either end extends over lane 0. A box of road edges far around everything. The lights keep the given states
+// (sim/drive/constants.h TRAFFIC_CONTROL_STATE_*: 1 red, 3 green) over all 201 frames of 0.1 s. approach_light: light
+// 0 controls the approach lane and both connectors, as CARLA's lights control an approach.
+inline spc::ScenarioBin intersection_scenario(IntersectionEgo kind, int straight_state, int left_state,
+                                              int neighbour_state, bool approach_light = false) {
+    constexpr float radius = 15.0f, cut_radius = 8.0f, speed = 8.0f, pi = 3.14159265f;
+    spc::ScenarioBin bin;
+    const auto along_x = [](float x0, float y) {
+        return [x0, y](float s) { return std::array<float, 3>{x0 + s, y, 0.0f}; };
+    };
+    const auto arc = [&](float s) {
+        const float angle = s / radius;
+        return std::array<float, 3>{100.0f + radius * std::sin(angle), radius - radius * std::cos(angle), angle};
+    };
+    bin.roads.push_back(intersection_lane(0, 100.0f, 5.0f, along_x(0.0f, 0.0f)));
+    bin.roads.push_back(intersection_lane(1, 30.0f, 5.0f, along_x(100.0f, 0.0f)));
+    bin.roads.push_back(intersection_lane(2, 0.5f * pi * radius, 2.5f, arc));
+    bin.roads.push_back(intersection_lane(3, 100.0f, 5.0f, along_x(130.0f, 0.0f)));
+    bin.roads.push_back(intersection_lane(4, 100.0f, 5.0f, [&](float s) {
+        return std::array<float, 3>{100.0f + radius, radius + s, 0.5f * pi};
+    }));
+    bin.roads.push_back(intersection_lane(5, 100.0f, 5.0f, along_x(0.0f, 3.5f)));
+    bin.roads.push_back(intersection_lane(6, 30.0f, 5.0f, along_x(100.0f, 3.5f)));
+    bin.roads.push_back(intersection_lane(7, 100.0f, 5.0f, along_x(130.0f, 3.5f)));
+    bin.roads[0].exit_lanes = {1, 2};
+    bin.roads[1].entry_lanes = {0};
+    bin.roads[1].exit_lanes = {3};
+    bin.roads[2].entry_lanes = {0};
+    bin.roads[2].exit_lanes = {4};
+    bin.roads[3].entry_lanes = {1};
+    bin.roads[4].entry_lanes = {2};
+    bin.roads[5].exit_lanes = {6};
+    bin.roads[6].entry_lanes = {5};
+    bin.roads[6].exit_lanes = {7};
+    bin.roads[7].entry_lanes = {6};
+    const std::array<std::array<float, 4>, 4> edges = {{{-10.0f, -6.0f, 240.0f, -6.0f}, {-10.0f, 130.0f, 240.0f, 130.0f},
+                                                        {-10.0f, -6.0f, -10.0f, 130.0f}, {240.0f, -6.0f, 240.0f, 130.0f}}};
+    for (size_t index = 0; index < edges.size(); ++index) {
+        spc::BinRoad edge;
+        edge.id = static_cast<int>(8 + index);
+        edge.type = 21;
+        const auto &[x0, y0, x1, y1] = edges[index];
+        const float heading = std::atan2(y1 - y0, x1 - x0);
+        for (int point = 0; point <= 50; ++point) {
+            const float t = static_cast<float>(point) / 50.0f;
+            edge.x.push_back(x0 + t * (x1 - x0));
+            edge.y.push_back(y0 + t * (y1 - y0));
+            edge.z.push_back(0.0f);
+            edge.heading.push_back(heading);
+        }
+        bin.roads.push_back(edge);
+    }
+    const int frames = 201;
+    // the ego: where it is at time t
+    constexpr float stop_x = 98.75f, deceleration = speed * speed / (2.0f * (stop_x - 70.0f));
+    const auto ego_at = [&](float t) {
+        if (kind == IntersectionEgo::stops) {
+            const float braking = std::min(t, speed / deceleration);
+            return std::array<float, 3>{70.0f + speed * braking - 0.5f * deceleration * braking * braking, 0.0f, 0.0f};
+        }
+        float s = (kind == IntersectionEgo::inside ? 110.0f : 70.0f) + speed * t;  // along its path from x = 0
+        const bool turns = kind == IntersectionEgo::left || kind == IntersectionEgo::cuts_left;
+        if (!turns || s <= 100.0f) return std::array<float, 3>{s, 0.0f, 0.0f};
+        s -= 100.0f;
+        const float r = kind == IntersectionEgo::cuts_left ? cut_radius : radius;
+        if (s <= 0.5f * pi * r) {
+            const float angle = s / r;
+            return std::array<float, 3>{100.0f + r * std::sin(angle), r - r * std::cos(angle), angle};
+        }
+        return std::array<float, 3>{100.0f + r, r + s - 0.5f * pi * r, 0.5f * pi};
+    };
+    spc::BinAgent ego, parked;
+    ego.id = 0;
+    parked.id = 1;
+    ego.type = parked.type = 1;
+    for (int frame = 0; frame < frames; ++frame) {
+        const float t = 0.1f * static_cast<float>(frame);
+        const std::array<float, 3> p = ego_at(t);
+        const float moving = kind == IntersectionEgo::stops ? std::max(speed - deceleration * t, 0.0f) : speed;
+        ego.x.push_back(p[0]);
+        ego.y.push_back(p[1]);
+        ego.heading.push_back(p[2]);
+        ego.vx.push_back(moving * std::cos(p[2]));
+        ego.vy.push_back(moving * std::sin(p[2]));
+        parked.x.push_back(225.0f);
+        parked.y.push_back(3.5f);
+        parked.heading.push_back(0.0f);
+        parked.vx.push_back(0.0f);
+        parked.vy.push_back(0.0f);
+        for (spc::BinAgent *agent : {&ego, &parked}) {
+            agent->z.push_back(0.0f);
+            agent->length.push_back(4.5f);
+            agent->width.push_back(2.0f);
+            agent->height.push_back(1.7f);
+            agent->valid.push_back(1);
+        }
+    }
+    ego.route = kind == IntersectionEgo::left || kind == IntersectionEgo::cuts_left ? std::vector<int>{0, 2, 4}
+                : kind == IntersectionEgo::inside                                  ? std::vector<int>{1, 3}
+                                                                                   : std::vector<int>{0, 1, 3};
+    ego.gt_goal = {230.0f, 0.0f, 0.0f};
+    parked.gt_goal = {225.0f, 3.5f, 0.0f};
+    bin.agents = {ego, parked};
+    const auto light = [&](int id, float y0, float y1, int state, int lane) {
+        spc::BinTraffic traffic;
+        traffic.id = id;
+        traffic.type = 1;
+        traffic.stop_line = {100.0f, y0, 0.0f, 100.0f, y1, 0.0f};
+        traffic.heading = 0.0f;
+        traffic.states.assign(static_cast<size_t>(frames), state);
+        traffic.controlled_lanes = {lane};
+        return traffic;
+    };
+    bin.traffic = {light(0, -1.75f, 1.75f, straight_state, 1), light(1, -1.75f, 1.75f, left_state, 2),
+                   light(2, 1.75f, 5.25f, neighbour_state, 6)};
+    if (approach_light) bin.traffic[0].controlled_lanes = {0, 1, 2};
+    // the lane graph: from lane f (row) to goal lane g, the length of the lanes from f up to g, -1 when g is not ahead
+    bin.lane_graph_ids = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::array<std::vector<int>, 8> ahead = {{{1, 2, 3, 4}, {3}, {4}, {}, {}, {6, 7}, {7}, {}}};
+    bin.lane_graph_distances.assign(64, -1.0f);
+    for (int from = 0; from < 8; ++from) {
+        bin.lane_graph_distances[static_cast<size_t>(from * 8 + from)] = 0.0f;
+        for (int goal : ahead[static_cast<size_t>(from)]) {
+            float distance = bin.roads[static_cast<size_t>(from)].length;
+            if (goal == 3 || goal == 4) distance += from == 0 ? bin.roads[goal == 3 ? 1u : 2u].length : 0.0f;
+            if (goal == 7 && from == 5) distance += bin.roads[6].length;
+            bin.lane_graph_distances[static_cast<size_t>(from * 8 + goal)] = distance;
+        }
+    }
+    const std::string id = "intersection", dataset = "synthetic";
+    std::copy(id.begin(), id.end(), bin.scenario_id.begin());
+    std::copy(dataset.begin(), dataset.end(), bin.dataset_name.begin());
+    bin.log_length = frames;
+    bin.log_dt = 0.1f;
+    bin.has_traffic_phase_section = true;
+    bin.has_lane_width_section = true;
+    return bin;
+}
+
+// The store that the tests above the simulator train on (the tape workers, the env pool's replay workers, the
+// trainer's log-replay option): the four NuRec scenes, each on its own map (dataset "nurec"), then the small scenario
+// and the rear-end scenario on one map of their own (dataset "synthetic"). Every tape has 67 frames of 0.3 s.
+inline Packed pack_training_store(const std::string &name) {
+    std::vector<spc::ScenarioBin> maps;
+    std::vector<std::string> map_names;
+    std::vector<Item> items;
+    for (const std::string &path : nurec_scene_paths()) {
+        const spc::ScenarioBin scene = read_bin(path);
+        maps.push_back(spc::replay_map_only(scene));
+        map_names.push_back(std::filesystem::path(path).filename().string());
+        items.push_back(Item{subsampled(scene), items.size(), "nurec"});
+    }
+    REQUIRE(items.size() == 4u);
+    maps.push_back(spc::replay_map_only(small_scenario()));
+    map_names.push_back("small.bin");
+    items.push_back(Item{subsampled(small_scenario()), 4, "synthetic"});
+    spc::ScenarioBin rear_end = rear_end_scenario(false);
+    const std::string id = "rear-end";
+    rear_end.scenario_id.fill('\0');
+    std::copy(id.begin(), id.end(), rear_end.scenario_id.begin());
+    items.push_back(Item{subsampled(rear_end), 4, "synthetic"});
+    return pack(name, maps, map_names, items);
 }
 
 // ---- A nuPlan-like scenario, cut from a city map ----

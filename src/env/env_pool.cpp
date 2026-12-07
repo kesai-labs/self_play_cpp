@@ -5,6 +5,7 @@
 #include "env/drive_worker.hpp"
 #include "env/futex_sequence.hpp"
 #include "env/seed_chain.hpp"
+#include "env/tape_worker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -56,10 +57,13 @@ struct ExecutorGroup;
 // wait) or through the group's mutex, so each side reads the other's fields only after seeing the matching sequence.
 struct alignas(64) WorkerSlot {
     // fixed before the thread starts
-    int worker_idx = 0;
+    int row_slot = 0;    // the worker's place in the pool's rows: its rows start at row_slot * agents_per_worker
+    bool tape = false;   // a tape worker (EnvPoolConfig::replay_workers_per_batch) in place of a DriveWorker
+    int worker_idx = 0;  // its index among the workers of its kind: the self-play workers, or the tape workers
+    int seed_idx = 0;    // its child of the pool's seed: worker_idx, for a tape worker after the self-play workers'
     std::vector<int> allowed_cpus;  // the CPUs the thread is restricted to (WorkerPinningPlan); empty = not pinned
     std::optional<uint64_t> creation_seed;
-    std::optional<CacheDomainShare> share;
+    std::optional<CacheDomainShare> share;  // self-play workers only
     // driver -> worker
     WorkerCommand command = WorkerCommand::create;
     std::optional<uint64_t> reset_seed;
@@ -68,11 +72,13 @@ struct alignas(64) WorkerSlot {
     std::atomic<uint32_t> done_sequence{0};
     bool log_emitted = false;
     SimLogValues log{};
+    SimTapeStats step_stats{};  // a tape worker's last step (tape_worker_step); zeros after any other command
     bool failed = false;   // sticky: a failed worker runs no further command
     std::string failure;
     std::vector<int> affinity;
     // the thread that runs the worker's command only (one command of a worker is in flight at a time)
-    DriveWorker *drive_worker = nullptr;
+    DriveWorker *drive_worker = nullptr;  // a self-play worker's
+    TapeWorker *tape_worker = nullptr;    // a tape worker's
     bool rows_touched = false;  // executors: the worker's rows have had their first touch (a worker thread does it at start)
     // driver thread only
     uint32_t posted_sequence = 0;
@@ -131,6 +137,9 @@ struct alignas(64) BatchState {
     bool actions_checked = false;    // the first actions sent to this batch were checked against the action space
     std::vector<SimLogValues> logs;  // [workers_per_batch], filled by env_pool_recv_batch
     EnvMetricSums metric_sums;       // logs received through the batch interface since the last drain
+    // the same for the batch's tape workers (env_pool_drain_replay)
+    EnvMetricSums replay_metric_sums;
+    SimTapeStats replay_stats{};
 };
 
 struct EnvPool {
@@ -143,6 +152,11 @@ struct EnvPool {
     int agents_per_worker = 0;
     int agent_count = 0;
     int batch_agent_count = 0;
+    // Workers in row order: batch after batch, in each its workers_per_batch self-play workers and then its
+    // replay_workers_per_batch tape workers. Without tape workers a worker's slot is its index.
+    int slots_per_batch = 0;  // workers_per_batch + replay_workers_per_batch
+    int slot_count = 0;       // every worker of the pool
+    ReplaySource *replay_source = nullptr;  // the tape workers' store and maps; owned
     // Whole-pool arrays, one row per agent, worker after worker.
     // The observations in the transport dtype: one of the two is allocated. With float16 the workers write the
     // halves themselves and no float32 copy of the observations exists (drive_worker.hpp).
@@ -155,7 +169,8 @@ struct EnvPool {
     PageBuffer masks;                 // [agent_count] uint8
     std::vector<std::unique_ptr<WorkerSlot>> slots;
     std::vector<std::unique_ptr<ExecutorGroup>> executor_groups;  // empty with worker threads
-    WorkerPinningPlan pinning;
+    WorkerPinningPlan pinning;       // of the self-play workers
+    ExtraWorkerPlan replay_pinning;  // the tape workers' CPUs beside that plan
     std::vector<CacheDomainShare> worker_shares;
     std::vector<std::vector<int>> worker_affinities;
     // Protocol state, driver thread only (vector.py flag / next_batch_start / initialized). vector.py holds one
@@ -168,6 +183,8 @@ struct EnvPool {
     int next_log_array = 0;                  // 0 or 1: the log array the next recv fills
     std::array<std::vector<SimLogValues>, 2> batch_logs;  // each [workers_per_batch], filled by alternate recvs
     EnvMetricSums metric_sums;             // logs received by env_pool_recv since the last drain
+    EnvMetricSums replay_metric_sums;      // the tape workers' (env_pool_drain_replay)
+    SimTapeStats replay_stats{};
     std::vector<BatchState> batch_states;  // [worker_count / workers_per_batch]
     std::vector<int> released_driver_cpus;
     bool driver_bound = false;
@@ -184,15 +201,18 @@ Element *rows_of(const PageBuffer &buffer, size_t first_row, size_t values_per_r
     return static_cast<Element *>(buffer.data) + first_row * values_per_row;
 }
 
-// The worker's rows of the float16 transport buffer; null without float16 transport.
-uint16_t *worker_float16_observations(const EnvPool &pool, int worker_idx) {
-    if (!pool.pool_config.observations_float16) return nullptr;
-    size_t first_row = static_cast<size_t>(worker_idx) * static_cast<size_t>(pool.agents_per_worker);
-    return rows_of<uint16_t>(pool.observations_float16, first_row, row_float_count(pool));
+size_t first_row_of(const EnvPool &pool, const WorkerSlot &slot) {
+    return static_cast<size_t>(slot.row_slot) * static_cast<size_t>(pool.agents_per_worker);
 }
 
-SimAgentBuffers worker_buffers(const EnvPool &pool, int worker_idx) {
-    size_t first_row = static_cast<size_t>(worker_idx) * static_cast<size_t>(pool.agents_per_worker);
+// The worker's rows of the float16 transport buffer; null without float16 transport.
+uint16_t *worker_float16_observations(const EnvPool &pool, const WorkerSlot &slot) {
+    if (!pool.pool_config.observations_float16) return nullptr;
+    return rows_of<uint16_t>(pool.observations_float16, first_row_of(pool, slot), row_float_count(pool));
+}
+
+SimAgentBuffers worker_buffers(const EnvPool &pool, const WorkerSlot &slot) {
+    const size_t first_row = first_row_of(pool, slot);
     return SimAgentBuffers{
         pool.pool_config.observations_float16
             ? nullptr
@@ -206,10 +226,10 @@ SimAgentBuffers worker_buffers(const EnvPool &pool, int worker_idx) {
 }
 
 // The worker's first touch of its rows (so they live on its NUMA node) and vector.py:249 masks[:] = True.
-void initialize_worker_rows(const EnvPool &pool, int worker_idx) {
+void initialize_worker_rows(const EnvPool &pool, const WorkerSlot &slot) {
     const size_t rows = static_cast<size_t>(pool.agents_per_worker);
-    const size_t first_row = static_cast<size_t>(worker_idx) * rows;
-    SimAgentBuffers buffers = worker_buffers(pool, worker_idx);
+    const size_t first_row = first_row_of(pool, slot);
+    SimAgentBuffers buffers = worker_buffers(pool, slot);
     if (pool.pool_config.observations_float16) {
         std::memset(rows_of<uint16_t>(pool.observations_float16, first_row, row_float_count(pool)), 0,
                     rows * row_float_count(pool) * sizeof(uint16_t));
@@ -229,16 +249,30 @@ void initialize_worker_rows(const EnvPool &pool, int worker_idx) {
 void run_worker_command(const EnvPool &pool, WorkerSlot &slot, WorkerCommand command) {
     switch (command) {
     case WorkerCommand::create:
+        if (slot.tape) {
+            slot.tape_worker = tape_worker_create(*pool.replay_source, slot.creation_seed, worker_buffers(pool, slot),
+                                                  worker_float16_observations(pool, slot),
+                                                  pool.pool_config.reference_observations);
+            return;
+        }
         slot.drive_worker = drive_worker_create(pool.env_config, pool.map_files, slot.creation_seed, slot.share,
-                                                worker_buffers(pool, slot.worker_idx),
-                                                worker_float16_observations(pool, slot.worker_idx),
-                                                pool.pool_config.reference_observations);
+                                                worker_buffers(pool, slot), worker_float16_observations(pool, slot),
+                                                pool.pool_config.reference_observations, std::nullopt,
+                                                pool.pool_config.red_light_rule);
         return;  // vector.py sends no observations before the first reset
     case WorkerCommand::reset:
-        drive_worker_reset(*slot.drive_worker, slot.reset_seed);
+        if (slot.tape) {
+            tape_worker_reset(*slot.tape_worker, slot.reset_seed);
+        } else {
+            drive_worker_reset(*slot.drive_worker, slot.reset_seed);
+        }
         return;
     case WorkerCommand::step:
-        slot.log_emitted = drive_worker_step(*slot.drive_worker, &slot.log);
+        if (slot.tape) {
+            slot.log_emitted = tape_worker_step(*slot.tape_worker, &slot.log, &slot.step_stats);
+        } else {
+            slot.log_emitted = drive_worker_step(*slot.drive_worker, &slot.log);
+        }
         return;
     case WorkerCommand::exit:
         return;
@@ -250,9 +284,12 @@ void run_worker_command(const EnvPool &pool, WorkerSlot &slot, WorkerCommand com
 void run_posted_command(const EnvPool &pool, WorkerSlot &slot, uint32_t sequence) {
     const WorkerCommand command = slot.command;
     slot.log_emitted = false;
+    slot.step_stats = SimTapeStats{};
     if (command == WorkerCommand::exit) {
         drive_worker_destroy(slot.drive_worker);
         slot.drive_worker = nullptr;
+        tape_worker_destroy(slot.tape_worker);
+        slot.tape_worker = nullptr;
     } else if (!slot.failed) {
         try {
             run_worker_command(pool, slot, command);
@@ -267,7 +304,7 @@ void run_posted_command(const EnvPool &pool, WorkerSlot &slot, uint32_t sequence
 void worker_main(const EnvPool *pool, WorkerSlot *slot) {
     if (!slot->allowed_cpus.empty()) set_current_thread_affinity(slot->allowed_cpus);
     slot->affinity = current_thread_affinity();
-    initialize_worker_rows(*pool, slot->worker_idx);
+    initialize_worker_rows(*pool, *slot);
     uint32_t seen_sequence = 0;
     while (true) {
         seen_sequence = futex_sequence_wait_change(slot->command_sequence, seen_sequence);
@@ -359,7 +396,7 @@ void executor_main(const EnvPool *pool, ExecutorGroup *group, size_t executor_id
             continue;
         }
         if (!posted.slot->rows_touched) {
-            initialize_worker_rows(*pool, posted.slot->worker_idx);
+            initialize_worker_rows(*pool, *posted.slot);
             posted.slot->rows_touched = true;
         }
         run_posted_command(*pool, *posted.slot, posted.sequence);
@@ -367,7 +404,7 @@ void executor_main(const EnvPool *pool, ExecutorGroup *group, size_t executor_id
 }
 
 void post_command(WorkerSlot &slot, WorkerCommand command, std::optional<uint64_t> reset_seed) {
-    SPC_CHECK(!slot.pending, "worker {} still has a command in flight", slot.worker_idx);
+    SPC_CHECK(!slot.pending, "worker {} still has a command in flight", slot.row_slot);
     slot.command = command;
     slot.reset_seed = reset_seed;
     slot.posted_sequence += 1;
@@ -398,7 +435,8 @@ bool wait_command_done(WorkerSlot &slot) {
 }
 
 [[noreturn]] void throw_worker_failure(const WorkerSlot &slot) {
-    throw EnvError(std::format("env worker {} failed: {}", slot.worker_idx, slot.failure));
+    throw EnvError(std::format("env {} {} failed: {}", slot.tape ? "tape worker" : "worker", slot.worker_idx,
+                               slot.failure));
 }
 
 void wait_or_throw(WorkerSlot &slot) {
@@ -433,6 +471,7 @@ void teardown(EnvPool *pool) {
         for (std::thread &executor : group->executors) executor.join();
     }
     if (pool->driver_bound) env_pool_release_driver_thread(pool);
+    replay_source_close(pool->replay_source);  // every tape worker is destroyed by now
     if (pool->map_cache_preloaded) {
         try {
             release_map_list(pool->env_config, pool->preloaded_map_files);
@@ -449,30 +488,50 @@ void teardown(EnvPool *pool) {
 
 void start_workers(EnvPool *pool) {
     const int worker_count = pool->pool_config.worker_count;
-    std::vector<std::optional<uint64_t>> worker_seeds = spawn_child_seeds(pool->pool_config.seed, worker_count);
-    for (int worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
+    const int workers_per_batch = pool->pool_config.workers_per_batch;
+    const int replay_workers_per_batch = pool->pool_config.replay_workers_per_batch;
+    const int replay_worker_count = worker_count / workers_per_batch * replay_workers_per_batch;
+    // one child seed per worker; the self-play workers' are the first worker_count, as without tape workers
+    std::vector<std::optional<uint64_t>> worker_seeds =
+        spawn_child_seeds(pool->pool_config.seed, worker_count + replay_worker_count);
+    pool->replay_pinning = plan_extra_workers(pool->pinning, replay_worker_count);
+    for (int row_slot = 0; row_slot < pool->slot_count; ++row_slot) {
+        const int batch_idx = row_slot / pool->slots_per_batch;
+        const int place = row_slot % pool->slots_per_batch;
         auto slot = std::make_unique<WorkerSlot>();
-        slot->worker_idx = worker_idx;
-        slot->creation_seed = worker_seeds[static_cast<size_t>(worker_idx)];
-        if (!pool->pinning.worker_affinities.empty()) {
-            slot->allowed_cpus = pool->pinning.worker_affinities[static_cast<size_t>(worker_idx)];
+        slot->row_slot = row_slot;
+        slot->tape = place >= workers_per_batch;
+        if (slot->tape) {
+            slot->worker_idx = batch_idx * replay_workers_per_batch + place - workers_per_batch;
+            slot->seed_idx = worker_count + slot->worker_idx;
+            slot->allowed_cpus = pool->replay_pinning.worker_affinities[static_cast<size_t>(slot->worker_idx)];
+        } else {
+            slot->worker_idx = batch_idx * workers_per_batch + place;
+            slot->seed_idx = slot->worker_idx;
+            if (!pool->pinning.worker_affinities.empty()) {
+                slot->allowed_cpus = pool->pinning.worker_affinities[static_cast<size_t>(slot->worker_idx)];
+            }
+            if (!pool->worker_shares.empty()) slot->share = pool->worker_shares[static_cast<size_t>(slot->worker_idx)];
         }
-        if (!pool->worker_shares.empty()) slot->share = pool->worker_shares[static_cast<size_t>(worker_idx)];
+        slot->creation_seed = worker_seeds[static_cast<size_t>(slot->seed_idx)];
         pool->slots.push_back(std::move(slot));
     }
     if (pool->pool_config.worker_executors) {
         // one group per cache-domain piece (the workers of a piece have the same allowed CPUs), in the order in
-        // which the workers name them
-        for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
-            SPC_CHECK(!slot->allowed_cpus.empty(), "worker {} has no CPUs for its executors", slot->worker_idx);
-            for (std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
-                if (group->cpus == slot->allowed_cpus) slot->executor_group = group.get();
+        // which the self-play workers name them; a tape worker's CPUs are a piece of theirs (plan_extra_workers)
+        for (const bool tape : {false, true}) {
+            for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
+                if (slot->tape != tape) continue;
+                SPC_CHECK(!slot->allowed_cpus.empty(), "worker {} has no CPUs for its executors", slot->row_slot);
+                for (std::unique_ptr<ExecutorGroup> &group : pool->executor_groups) {
+                    if (group->cpus == slot->allowed_cpus) slot->executor_group = group.get();
+                }
+                if (slot->executor_group != nullptr) continue;
+                pool->executor_groups.push_back(std::make_unique<ExecutorGroup>());
+                slot->executor_group = pool->executor_groups.back().get();
+                slot->executor_group->cpus = slot->allowed_cpus;
+                slot->executor_group->executor_affinities.resize(slot->allowed_cpus.size());
             }
-            if (slot->executor_group != nullptr) continue;
-            pool->executor_groups.push_back(std::make_unique<ExecutorGroup>());
-            slot->executor_group = pool->executor_groups.back().get();
-            slot->executor_group->cpus = slot->allowed_cpus;
-            slot->executor_group->executor_affinities.resize(slot->allowed_cpus.size());
         }
         for (std::unique_ptr<WorkerSlot> &slot : pool->slots) slot->executor_group->worker_count += 1;
         // who helps whom: only a piece that is clearly fuller gets help (EXECUTOR_HELP_LOAD_RATIO)
@@ -505,7 +564,7 @@ void start_workers(EnvPool *pool) {
     }
     int failed_worker = -1;
     for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
-        if (!wait_command_done(*slot) && failed_worker < 0) failed_worker = slot->worker_idx;
+        if (!wait_command_done(*slot) && failed_worker < 0) failed_worker = slot->row_slot;
         if (slot->executor_group != nullptr) {
             // a worker runs wherever one of its piece's executors runs
             for (const std::vector<int> &executor_affinity : slot->executor_group->executor_affinities) {
@@ -528,6 +587,8 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
     SPC_CHECK(pool_config.cache_domain_shares_override.empty()
                   || pool_config.cache_domain_shares_override.size() == static_cast<size_t>(pool_config.worker_count),
               "cache_domain_shares_override needs one share per worker");
+    SPC_CHECK(pool_config.replay_workers_per_batch >= 0, "replay_workers_per_batch {}",
+              pool_config.replay_workers_per_batch);
     if (pool_config.worker_executors && !pool_config.pin_workers) {
         throw EnvError("worker_executors needs pin_workers: an executor belongs to one hardware thread");
     }
@@ -541,8 +602,10 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
         pool->layout = observation_layout(env_config);
         pool->map_files = list_map_files(env_config);
         pool->agents_per_worker = env_config.num_agents;
-        pool->agent_count = pool_config.worker_count * env_config.num_agents;
-        pool->batch_agent_count = pool_config.workers_per_batch * env_config.num_agents;
+        pool->slots_per_batch = pool_config.workers_per_batch + pool_config.replay_workers_per_batch;
+        pool->slot_count = pool_config.worker_count / pool_config.workers_per_batch * pool->slots_per_batch;
+        pool->agent_count = pool->slot_count * env_config.num_agents;
+        pool->batch_agent_count = pool->slots_per_batch * env_config.num_agents;
         const size_t agents = static_cast<size_t>(pool->agent_count);
         const size_t observation_values = agents * row_float_count(*pool);
         if (pool_config.observations_float16) {
@@ -604,6 +667,13 @@ EnvPool *env_pool_create(const SimEnvConfig &env_config, const EnvPoolConfig &po
             preload_map_list(env_config, pool->preloaded_map_files);
             pool->map_cache_preloaded = true;
         }
+        if (pool_config.replay_workers_per_batch > 0) {
+            pool->replay_source = replay_source_open(env_config, pool_config.replay);
+            // the policy reads the rows of both kinds of worker
+            SPC_CHECK(observation_layout(pool->replay_source->env_config).row_float_count
+                          == pool->layout.row_float_count,
+                      "a tape worker's observation row differs from a self-play worker's");
+        }
         start_workers(pool);
     } catch (...) {
         teardown(pool);
@@ -619,9 +689,10 @@ void env_pool_async_reset(EnvPool *pool, std::optional<uint64_t> seed) {
     pool->next_batch_start = 0;
     pool->held_batch_count = 0;
     for (BatchState &state : pool->batch_states) state.received = false;
-    std::vector<std::optional<uint64_t>> reset_seeds = spawn_child_seeds(seed, pool->pool_config.worker_count);
+    // as at creation: one child per worker, the self-play workers' first
+    std::vector<std::optional<uint64_t>> reset_seeds = spawn_child_seeds(seed, pool->slot_count);
     for (std::unique_ptr<WorkerSlot> &slot : pool->slots) {
-        post_command(*slot, WorkerCommand::reset, reset_seeds[static_cast<size_t>(slot->worker_idx)]);
+        post_command(*slot, WorkerCommand::reset, reset_seeds[static_cast<size_t>(slot->seed_idx)]);
     }
 }
 
@@ -631,12 +702,12 @@ namespace {
 // batch must not be the one the recv would return (its workers have not been stepped since).
 bool recv_allowed(const EnvPool &pool) {
     if (!pool.reset_done || pool.held_batch_count >= 2) return false;
-    const size_t next_batch = static_cast<size_t>(pool.next_batch_start / pool.pool_config.workers_per_batch);
+    const size_t next_batch = static_cast<size_t>(pool.next_batch_start / pool.slots_per_batch);
     if (pool.batch_states[next_batch].received) return false;  // held through the independent-batch interface
     return pool.held_batch_count == 0 || pool.held_batch_start[0] != pool.next_batch_start;
 }
 
-// The views of the batch that starts at worker batch_start, with `logs` as its log array.
+// The views of the batch that starts at worker slot batch_start, with `logs` as its log array.
 EnvBatch batch_views(const EnvPool &pool, int batch_start, const SimLogValues *logs, int log_count) {
     const size_t first_row = static_cast<size_t>(batch_start) * static_cast<size_t>(pool.agents_per_worker);
     const bool float16 = pool.pool_config.observations_float16;
@@ -663,24 +734,51 @@ void check_first_actions(const float *actions, size_t action_count) {
     }
 }
 
-// Copies the actions into the rows of the batch that starts at worker batch_start and steps its workers.
+// Copies the actions into the rows of the batch that starts at worker slot batch_start and steps its workers.
 void step_batch(EnvPool &pool, int batch_start, const float *actions) {
     const size_t action_count = static_cast<size_t>(pool.batch_agent_count) * 2;
     const size_t first_row = static_cast<size_t>(batch_start) * static_cast<size_t>(pool.agents_per_worker);
     std::memcpy(rows_of<float>(pool.actions, first_row, 2), actions, action_count * sizeof(float));
-    const int workers_per_batch = pool.pool_config.workers_per_batch;
-    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
-        post_command(*pool.slots[static_cast<size_t>(worker_idx)], WorkerCommand::step, std::nullopt);
+    for (int row_slot = batch_start; row_slot < batch_start + pool.slots_per_batch; ++row_slot) {
+        post_command(*pool.slots[static_cast<size_t>(row_slot)], WorkerCommand::step, std::nullopt);
     }
 }
 
 bool workers_done(const EnvPool &pool, int batch_start) {
-    const int workers_per_batch = pool.pool_config.workers_per_batch;
-    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
-        const WorkerSlot &slot = *pool.slots[static_cast<size_t>(worker_idx)];
+    for (int row_slot = batch_start; row_slot < batch_start + pool.slots_per_batch; ++row_slot) {
+        const WorkerSlot &slot = *pool.slots[static_cast<size_t>(row_slot)];
         if (slot.pending && slot.done_sequence.load(std::memory_order_acquire) != slot.posted_sequence) return false;
     }
     return true;
+}
+
+void add_tape_stats(SimTapeStats &total, const SimTapeStats &added) {
+    total.episodes += added.episodes;
+    total.steps += added.steps;
+    total.partner_steps += added.partner_steps;
+    total.lean_steps += added.lean_steps;
+    total.blameless_collisions += added.blameless_collisions;
+}
+
+// Waits for the workers of the batch that starts at worker slot batch_start and takes what their last command left:
+// the self-play workers' env logs into logs [workers_per_batch] and metric_sums, the tape workers' into
+// replay_metric_sums, with their steps' counts in replay_stats. Returns the number of logs written to `logs`.
+int receive_batch(EnvPool &pool, int batch_start, SimLogValues *logs, EnvMetricSums &metric_sums,
+                  EnvMetricSums &replay_metric_sums, SimTapeStats &replay_stats) {
+    int log_count = 0;
+    for (int row_slot = batch_start; row_slot < batch_start + pool.slots_per_batch; ++row_slot) {
+        WorkerSlot &slot = *pool.slots[static_cast<size_t>(row_slot)];
+        wait_or_throw(slot);
+        if (slot.tape) {
+            if (slot.log_emitted) env_metric_sums_accumulate(replay_metric_sums, slot.log);
+            add_tape_stats(replay_stats, slot.step_stats);
+            slot.step_stats = SimTapeStats{};  // a batch can be received once per step: nothing is counted twice
+        } else if (slot.log_emitted) {
+            logs[log_count++] = slot.log;
+            env_metric_sums_accumulate(metric_sums, slot.log);
+        }
+    }
+    return log_count;
 }
 
 }  // namespace
@@ -695,21 +793,13 @@ EnvBatch env_pool_recv(EnvPool *pool) {
               "env_pool_recv: the batch of workers {}.. still waits for its actions (env_pool_send); at most two "
               "different batches can be held",
               pool->held_batch_start[0]);
-    const int workers_per_batch = pool->pool_config.workers_per_batch;
     const int batch_start = pool->next_batch_start;
     pool->held_batch_start[static_cast<size_t>(pool->held_batch_count++)] = batch_start;
-    pool->next_batch_start = (batch_start + workers_per_batch) % pool->pool_config.worker_count;
+    pool->next_batch_start = (batch_start + pool->slots_per_batch) % pool->slot_count;
     std::vector<SimLogValues> &batch_logs = pool->batch_logs[static_cast<size_t>(pool->next_log_array)];
     pool->next_log_array = 1 - pool->next_log_array;
-    int log_count = 0;
-    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
-        WorkerSlot &slot = *pool->slots[static_cast<size_t>(worker_idx)];
-        wait_or_throw(slot);
-        if (slot.log_emitted) {
-            batch_logs[static_cast<size_t>(log_count++)] = slot.log;
-            env_metric_sums_accumulate(pool->metric_sums, slot.log);
-        }
-    }
+    const int log_count = receive_batch(*pool, batch_start, batch_logs.data(), pool->metric_sums,
+                                        pool->replay_metric_sums, pool->replay_stats);
     return batch_views(*pool, batch_start, batch_logs.data(), log_count);
 }
 
@@ -736,7 +826,7 @@ bool env_pool_batch_ready(const EnvPool *pool, int batch_index) {
     SPC_CHECK(batch_index >= 0 && batch_index < env_pool_batch_count(pool), "batch {} of {}", batch_index,
               env_pool_batch_count(pool));
     const BatchState &state = pool->batch_states[static_cast<size_t>(batch_index)];
-    return pool->reset_done && !state.received && workers_done(*pool, batch_index * pool->pool_config.workers_per_batch);
+    return pool->reset_done && !state.received && workers_done(*pool, batch_index * pool->slots_per_batch);
 }
 
 EnvBatch env_pool_recv_batch(EnvPool *pool, int batch_index) {
@@ -744,22 +834,14 @@ EnvBatch env_pool_recv_batch(EnvPool *pool, int batch_index) {
     SPC_CHECK(batch_index >= 0 && batch_index < env_pool_batch_count(pool), "batch {} of {}", batch_index,
               env_pool_batch_count(pool));
     BatchState &state = pool->batch_states[static_cast<size_t>(batch_index)];
-    const int workers_per_batch = pool->pool_config.workers_per_batch;
-    const int batch_start = batch_index * workers_per_batch;
+    const int batch_start = batch_index * pool->slots_per_batch;
     SPC_CHECK(!state.received, "env_pool_recv_batch: batch {} still waits for its actions", batch_index);
     for (int held = 0; held < pool->held_batch_count; ++held) {
         SPC_CHECK(pool->held_batch_start[static_cast<size_t>(held)] != batch_start,
                   "env_pool_recv_batch: batch {} is held through env_pool_recv", batch_index);
     }
-    int log_count = 0;
-    for (int worker_idx = batch_start; worker_idx < batch_start + workers_per_batch; ++worker_idx) {
-        WorkerSlot &slot = *pool->slots[static_cast<size_t>(worker_idx)];
-        wait_or_throw(slot);
-        if (slot.log_emitted) {
-            state.logs[static_cast<size_t>(log_count++)] = slot.log;
-            env_metric_sums_accumulate(state.metric_sums, slot.log);
-        }
-    }
+    const int log_count = receive_batch(*pool, batch_start, state.logs.data(), state.metric_sums,
+                                        state.replay_metric_sums, state.replay_stats);
     state.received = true;
     return batch_views(*pool, batch_start, state.logs.data(), log_count);
 }
@@ -774,7 +856,7 @@ void env_pool_send_batch(EnvPool *pool, int batch_index, const float *actions) {
         check_first_actions(actions, static_cast<size_t>(pool->batch_agent_count) * 2);
     }
     state.received = false;
-    step_batch(*pool, batch_index * pool->pool_config.workers_per_batch, actions);
+    step_batch(*pool, batch_index * pool->slots_per_batch, actions);
 }
 
 void env_pool_drain_metrics(EnvPool *pool, EnvMetricSums *sums) {
@@ -785,6 +867,19 @@ void env_pool_drain_metrics(EnvPool *pool, EnvMetricSums *sums) {
     for (BatchState &state : pool->batch_states) {
         env_metric_sums_merge(*sums, state.metric_sums);
         env_metric_sums_clear(state.metric_sums);
+    }
+}
+
+void env_pool_drain_replay(EnvPool *pool, EnvMetricSums *sums, SimTapeStats *stats) {
+    env_metric_sums_merge(*sums, pool->replay_metric_sums);
+    env_metric_sums_clear(pool->replay_metric_sums);
+    add_tape_stats(*stats, pool->replay_stats);
+    pool->replay_stats = SimTapeStats{};
+    for (BatchState &state : pool->batch_states) {  // batch after batch, as env_pool_drain_metrics
+        env_metric_sums_merge(*sums, state.replay_metric_sums);
+        env_metric_sums_clear(state.replay_metric_sums);
+        add_tape_stats(*stats, state.replay_stats);
+        state.replay_stats = SimTapeStats{};
     }
 }
 
@@ -803,6 +898,36 @@ int env_pool_agent_count(const EnvPool *pool) {
 
 int env_pool_batch_agent_count(const EnvPool *pool) {
     return pool->batch_agent_count;
+}
+
+int env_pool_replay_agent_count(const EnvPool *pool) {
+    return env_pool_replay_batch_agent_count(pool) * env_pool_batch_count(pool);
+}
+
+int env_pool_replay_batch_agent_count(const EnvPool *pool) {
+    return pool->pool_config.replay_workers_per_batch * pool->agents_per_worker;
+}
+
+std::string env_pool_replay_text(const EnvPool *pool) {
+    if (pool->replay_source == nullptr) return {};
+    const int replay_workers_per_batch = pool->pool_config.replay_workers_per_batch;
+    std::string text = std::format("{}; {} tape workers, {} per batch of {} self-play workers",
+                                   describe_replay_source(*pool->replay_source),
+                                   env_pool_batch_count(pool) * replay_workers_per_batch, replay_workers_per_batch,
+                                   pool->pool_config.workers_per_batch);
+    for (size_t domain_idx = 0; domain_idx < pool->replay_pinning.domain_worker_counts.size(); ++domain_idx) {
+        text += std::format("{}{}", domain_idx == 0 ? "; per cache domain: " : ", ",
+                            pool->replay_pinning.domain_worker_counts[domain_idx]);
+    }
+    return text;
+}
+
+std::string env_pool_replay_load_text(const EnvPool *pool) {
+    return pool->replay_source == nullptr ? std::string() : describe_replay_source_load(*pool->replay_source);
+}
+
+uint64_t env_pool_replay_store_bytes(const EnvPool *pool) {
+    return pool->replay_source == nullptr ? 0 : sim_replay_store_header(pool->replay_source->store)->file_bytes;
 }
 
 EnvPoolObservationBuffer env_pool_observation_buffer(EnvPool *pool) {

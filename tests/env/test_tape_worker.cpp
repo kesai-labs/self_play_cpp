@@ -1,0 +1,829 @@
+// tape_worker.cpp (the tape workers of log-replay training, not in the reference): the config they derive from the
+// self-play one, a worker against the simulator's tape environments driven by hand (the tape environments themselves
+// are compared with the reference's replay mode in tests/replay/test_replay_tape.cpp), reseeding, the float16 rows,
+// the lean step's count and its switch, the dataset weights, the at-fault option, the option that ends an episode at
+// the route's end, the ego that replays its log (measurements), what a source refuses, and that an open source has
+// every page of its store mapped.
+#include "env/float16.hpp"
+#include "env/tape_worker.hpp"
+#include "tests/harness/test_harness.hpp"
+#include "tests/replay/replay_store_test_util.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <set>
+
+namespace {
+
+using replay_test::contains;
+
+constexpr int kRows = 6;
+
+// The store of the fixtures, packed once: scenarios 0 to 3 are the NuRec scenes, 4 the small scenario, 5 the rear-end
+// scenario.
+const replay_test::Packed &training_store() {
+    static const replay_test::Packed packed = replay_test::pack_training_store("training_store");
+    return packed;
+}
+
+// The training's self-play env config (the defaults) with `rows` agents per worker.
+SimEnvConfig self_play_config(int rows) {
+    SimEnvConfig config{};
+    config.num_agents = rows;
+    return config;
+}
+
+spc::ReplaySettings settings(const std::string &weights = "", bool at_fault_only = false) {
+    return spc::ReplaySettings{training_store().directory, weights, at_fault_only};
+}
+
+// One worker's buffers.
+struct Rows {
+    std::vector<float> observations, actions, rewards;
+    std::vector<unsigned char> terminals, truncations, masks;
+    size_t row_floats;
+
+    explicit Rows(const SimEnvConfig &config)
+        : row_floats(static_cast<size_t>(spc::observation_layout(config).row_float_count)) {
+        const size_t rows = static_cast<size_t>(config.num_agents);
+        observations.assign(rows * row_floats, 0.0f);
+        actions.assign(rows * 2, 0.0f);
+        rewards.assign(rows, 0.0f);
+        terminals.assign(rows, 0);
+        truncations.assign(rows, 0);
+        masks.assign(rows, 1);
+    }
+    SimAgentBuffers view() {
+        return SimAgentBuffers{observations.data(), actions.data(), rewards.data(), terminals.data(),
+                               truncations.data(), masks.data()};
+    }
+};
+
+bool same_floats(const std::vector<float> &left, const std::vector<float> &right) {
+    return left.size() == right.size() && std::memcmp(left.data(), right.data(), left.size() * sizeof(float)) == 0;
+}
+
+// Observations, rewards, terminals, truncations and masks, bit for bit.
+bool same_rows(const Rows &left, const Rows &right) {
+    return same_floats(left.observations, right.observations) && same_floats(left.rewards, right.rewards)
+           && left.terminals == right.terminals && left.truncations == right.truncations && left.masks == right.masks;
+}
+
+// Actions in [-1, 1] from a fixed stream, written to every given buffer.
+struct ActionStream {
+    std::mt19937 stream;
+    std::uniform_real_distribution<float> uniform{-1.0f, 1.0f};
+
+    explicit ActionStream(uint32_t seed) : stream(seed) {}
+    void fill(std::initializer_list<Rows *> all) {
+        const size_t count = (*all.begin())->actions.size();
+        for (size_t index = 0; index < count; ++index) {
+            const float action = uniform(stream);
+            for (Rows *rows : all) rows->actions[index] = action;
+        }
+    }
+};
+
+// The message with which a call is refused; empty when it is not.
+template <class Call>
+std::string refusal(Call &&call) {
+    try {
+        call();
+    } catch (const spc::EnvError &error) {
+        return error.what();
+    }
+    return {};
+}
+
+int log_key(const char *name) {
+    for (int key = 0; key < SIM_LOG_KEY_CAPACITY; ++key) {
+        const char *key_name = sim_log_key_name(key);
+        if (key_name != nullptr && std::strcmp(key_name, name) == 0) return key;
+    }
+    REQUIRE(false);
+    return -1;
+}
+
+}  // namespace
+
+TEST_CASE(the_tape_config_keeps_what_self_play_shares_and_sets_what_a_tape_needs) {
+    const replay_test::Store store(training_store().store_path);
+    SimEnvConfig self_play = self_play_config(kRows);
+    self_play.reward_collision = 2.25;   // shared settings, away from their defaults
+    self_play.pose_noise_xy_m = 0.05;
+    self_play.obs_slots_partners_n = 16;
+    self_play.resample_frequency = 500;  // and settings a tape environment must not take over
+    self_play.init_step = 7;
+    self_play.init_mode = SIM_INIT_MODE_CREATE_CONTROLLABLE_TYPES;
+    const SimEnvConfig tape = spc::tape_env_config(self_play, *sim_replay_store_header(store.handle));
+    // the training's defaults are a self-play configuration
+    CHECK_EQ(self_play.simulation_mode, SIM_SIMULATION_MODE_GIGAFLOW);
+    CHECK_EQ(self_play.scenario_length, 1200);
+    CHECK(self_play.speed_limit_random_prob > 0.0 && self_play.partner_blindness_prob > 0.0
+          && self_play.phantom_braking_prob > 0.0 && self_play.scripted_pedestrian_ratio > 0.0);
+    // what a tape environment is
+    CHECK_EQ(tape.simulation_mode, SIM_SIMULATION_MODE_REPLAY);
+    CHECK_EQ(tape.control_mode, SIM_CONTROL_MODE_CONTROL_SDC_ONLY);
+    CHECK_EQ(tape.sdc_controller, SIM_CONTROLLER_POLICY);
+    CHECK_EQ(tape.non_sdc_controller, SIM_CONTROLLER_REPLAY);
+    CHECK_EQ(tape.non_vehicle_controller, SIM_NON_VEHICLE_CONTROLLER_AUTO);
+    CHECK_EQ(tape.replay_expert_agents, 1);
+    CHECK_EQ(tape.init_mode, SIM_INIT_MODE_CREATE_ALL_VALID);
+    CHECK_EQ(tape.goal_source, SIM_GOAL_SOURCE_ROUTE);
+    CHECK_EQ(tape.init_step, 0);
+    CHECK_EQ(tape.scenario_length, 66);  // the tapes' 67 frames
+    CHECK_EQ(tape.resample_frequency, 0);
+    CHECK_EQ(tape.preload_map_cache, false);
+    CHECK_EQ(tape.speed_limit_random_prob, 0.0);
+    CHECK_EQ(tape.partner_blindness_prob, 0.0);
+    CHECK_EQ(tape.partner_blindness_prob_min, 0.0);
+    CHECK_EQ(tape.phantom_braking_prob, 0.0);
+    CHECK_EQ(tape.scripted_pedestrian_ratio, 0.0);
+    // what the two share
+    CHECK_EQ(tape.num_agents, kRows);
+    CHECK_EQ(tape.dt, self_play.dt);
+    CHECK_EQ(tape.reward_collision, 2.25);
+    CHECK_EQ(tape.pose_noise_xy_m, 0.05);
+    CHECK_EQ(tape.obs_slots_partners_n, 16);
+    CHECK_EQ(tape.reward_randomization, self_play.reward_randomization);
+    CHECK_EQ(tape.stagger_first_episode, self_play.stagger_first_episode);
+    CHECK_EQ(tape.collision_behavior, self_play.collision_behavior);
+    CHECK_EQ(tape.termination_mode, self_play.termination_mode);
+    CHECK_EQ(tape.goal_regen_mode, self_play.goal_regen_mode);
+    CHECK_EQ(tape.num_goals, self_play.num_goals);
+    // and the observation row is the self-play one: the policy reads both
+    CHECK_EQ(spc::observation_layout(tape).row_float_count, spc::observation_layout(self_play).row_float_count);
+    // the simulator takes it (a tape environment refuses every config it was not made for)
+    spc::ReplaySource *source = spc::replay_source_open(self_play, settings());
+    Rows rows(source->env_config);
+    spc::TapeWorker *worker = spc::tape_worker_create(*source, 1, rows.view());
+    CHECK_EQ(worker->env_count, kRows);
+    spc::tape_worker_destroy(worker);
+    spc::replay_source_close(source);
+}
+
+// A tape worker is the simulator's tape SimVecEnv with one row per sub-environment, seeded like a DriveWorker's
+// sub-environments from numpy's stream, plus the log and the step's counts.
+TEST_CASE(a_tape_worker_is_a_tape_vec_env_seeded_from_numpys_stream) {
+    const int steps = 400;
+    spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), settings());
+    Rows worker_rows(source->env_config), hand_rows(source->env_config);
+    spc::TapeWorker *worker = spc::tape_worker_create(*source, 11, worker_rows.view());
+
+    spc::Pcg64 rng = spc::numpy_default_rng(11);
+    std::vector<uint64_t> seeds(kRows);
+    for (uint64_t &seed : seeds) seed = spc::numpy_random_seed_63(rng);
+    char error[SIM_ERROR_CAPACITY] = {};
+    SimVecEnv *hand = sim_vec_env_create_tape(&source->env_config, source->store, source->maps, nullptr, kRows,
+                                              seeds.data(), hand_rows.view(), error, sizeof error);
+    if (hand == nullptr) test::note(error);
+    REQUIRE(hand != nullptr);
+
+    // a reset clears the truncations and leaves rewards and terminals alone, as a DriveWorker's
+    std::fill(worker_rows.truncations.begin(), worker_rows.truncations.end(), 1);
+    std::fill(worker_rows.rewards.begin(), worker_rows.rewards.end(), 0.5f);
+    std::fill(hand_rows.rewards.begin(), hand_rows.rewards.end(), 0.5f);
+    spc::tape_worker_reset(*worker, std::nullopt);
+    sim_vec_env_reset(hand, nullptr);
+    CHECK(same_rows(worker_rows, hand_rows));
+    CHECK_EQ(worker_rows.rewards[0], 0.5f);
+
+    ActionStream actions(5);
+    SimTapeStats total{};
+    int different_steps = 0, different_logs = 0, logs = 0;
+    for (int step = 0; step < steps; ++step) {
+        actions.fill({&worker_rows, &hand_rows});
+        SimLogValues worker_log{}, hand_log{};
+        SimTapeStats step_stats{};
+        const bool worker_logged = spc::tape_worker_step(*worker, &worker_log, &step_stats);
+        sim_vec_env_step(hand);
+        const bool hand_logged = sim_vec_env_log(hand, 1.0f, &hand_log) != 0;
+        different_steps += !same_rows(worker_rows, hand_rows);
+        different_logs += worker_logged != hand_logged
+                          || (worker_logged && std::memcmp(&worker_log, &hand_log, sizeof worker_log) != 0);
+        logs += worker_logged;
+        // every call is, per sub-environment, a simulated step or the reset onto its next scenario
+        const uint64_t resets = step_stats.episodes - (step == 0 ? static_cast<uint64_t>(kRows) : 0u);
+        CHECK_EQ(step_stats.steps + resets, static_cast<uint64_t>(kRows));
+        total.episodes += step_stats.episodes;
+        total.steps += step_stats.steps;
+        total.partner_steps += step_stats.partner_steps;
+        total.lean_steps += step_stats.lean_steps;
+        total.blameless_collisions += step_stats.blameless_collisions;
+    }
+    CHECK_EQ(different_steps, 0);
+    CHECK_EQ(different_logs, 0);
+    CHECK(logs > 10);  // episodes ended, so scenarios were switched in the steps compared
+    SimTapeStats counted{};
+    sim_vec_env_tape_stats(hand, &counted);
+    CHECK_EQ(total.episodes, counted.episodes);
+    CHECK_EQ(total.steps, counted.steps);
+    CHECK_EQ(total.partner_steps, counted.partner_steps);
+    CHECK_EQ(total.lean_steps, counted.lean_steps);
+    // a training's steps read the replayed agents from the tape (the fast paths run, no evaluation metrics)
+    CHECK_EQ(total.lean_steps, sim_fast_observations_available() != 0 ? total.steps : 0u);
+    CHECK_EQ(total.blameless_collisions, 0u);
+    CHECK(total.episodes > static_cast<uint64_t>(3 * kRows));
+    CHECK(total.partner_steps > total.steps);  // the scenes have more than one replayed agent
+    test::note(std::format("{} steps of {} sub-environments: {} episodes, {} logs, {:.1f} replayed agents per step",
+                           steps, kRows, total.episodes, logs,
+                           static_cast<double>(total.partner_steps) / static_cast<double>(total.steps)));
+
+    sim_vec_env_destroy(hand);
+    spc::tape_worker_destroy(worker);
+    spc::replay_source_close(source);
+}
+
+// After a reset with a seed, what a worker gives depends on that seed alone: not on the seed it was created with, nor
+// on what it played before (only a sub-environment's very first episode is staggered).
+TEST_CASE(a_reset_with_a_seed_makes_the_episodes_depend_on_that_seed_only) {
+    spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), settings());
+    Rows first_rows(source->env_config), second_rows(source->env_config), other_rows(source->env_config);
+    spc::TapeWorker *first = spc::tape_worker_create(*source, 1, first_rows.view());
+    spc::TapeWorker *second = spc::tape_worker_create(*source, 2, second_rows.view());
+    spc::TapeWorker *other = spc::tape_worker_create(*source, 1, other_rows.view());
+    SimLogValues log{};
+    SimTapeStats stats{};
+    // different pasts
+    spc::tape_worker_reset(*first, std::nullopt);
+    spc::tape_worker_reset(*second, std::nullopt);
+    spc::tape_worker_reset(*other, std::nullopt);
+    CHECK(!same_rows(first_rows, second_rows));  // other creation seeds, other scenarios
+    CHECK(same_rows(first_rows, other_rows));    // the same creation seed, the same ones
+    ActionStream past(3);
+    for (int step = 0; step < 30; ++step) {
+        past.fill({&first_rows});
+        past.fill({&second_rows});
+        past.fill({&other_rows});
+        spc::tape_worker_step(*first, &log, &stats);
+        if (step < 20) spc::tape_worker_step(*second, &log, &stats);
+        spc::tape_worker_step(*other, &log, &stats);
+    }
+    spc::tape_worker_reset(*first, 5);
+    spc::tape_worker_reset(*second, 5);
+    spc::tape_worker_reset(*other, 6);
+    // the reset leaves the rewards and terminals of the step before it, which differ; what it writes is the same
+    CHECK(same_floats(first_rows.observations, second_rows.observations));
+    CHECK(first_rows.truncations == second_rows.truncations && first_rows.masks == second_rows.masks);
+    CHECK(!same_floats(first_rows.observations, other_rows.observations));
+    ActionStream actions(4);
+    int different_steps = 0, steps_like_the_other_seed = 0;
+    for (int step = 0; step < 200; ++step) {
+        actions.fill({&first_rows, &second_rows, &other_rows});
+        spc::tape_worker_step(*first, &log, &stats);
+        spc::tape_worker_step(*second, &log, &stats);
+        spc::tape_worker_step(*other, &log, &stats);
+        different_steps += !same_rows(first_rows, second_rows);
+        steps_like_the_other_seed += same_floats(first_rows.observations, other_rows.observations);
+    }
+    CHECK_EQ(different_steps, 0);
+    CHECK_EQ(steps_like_the_other_seed, 0);
+    // a reset without a seed goes on in the generators' streams: the two stay together
+    spc::tape_worker_reset(*first, std::nullopt);
+    spc::tape_worker_reset(*second, std::nullopt);
+    CHECK(same_rows(first_rows, second_rows));
+    spc::tape_worker_destroy(first);
+    spc::tape_worker_destroy(second);
+    spc::tape_worker_destroy(other);
+    spc::replay_source_close(source);
+}
+
+// The float16 transport gives the halves of the float32 rows, and the reference's functions the fast paths' bits.
+TEST_CASE(float16_rows_and_the_reference_functions_change_no_value) {
+    spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), settings());
+    Rows plain_rows(source->env_config), half_rows(source->env_config), reference_rows(source->env_config);
+    std::vector<uint16_t> halves(plain_rows.observations.size() + 32, 0);
+    SimAgentBuffers half_view = half_rows.view();
+    half_view.observations = nullptr;
+    if (!sim_fast_observations_available()) {
+        const std::string message =
+            refusal([&] { spc::tape_worker_destroy(spc::tape_worker_create(*source, 3, half_view, halves.data())); });
+        CHECK(contains(message, "AVX-512"));
+        test::note("no AVX-512 on this CPU: the float16 rows cannot run here");
+        spc::replay_source_close(source);
+        return;
+    }
+    spc::TapeWorker *plain = spc::tape_worker_create(*source, 3, plain_rows.view());
+    spc::TapeWorker *half = spc::tape_worker_create(*source, 3, half_view, halves.data());
+    spc::TapeWorker *reference = spc::tape_worker_create(*source, 3, reference_rows.view(), nullptr, true);
+    CHECK_EQ(sim_vec_env_fast_paths_active(plain->vec_env), 1);
+    CHECK_EQ(sim_vec_env_fast_paths_active(reference->vec_env), 0);
+    std::vector<uint16_t> expected(plain_rows.observations.size());
+    int different_halves = 0, different_rows = 0, different_references = 0;
+    const auto compare = [&] {
+        spc::convert_float32_to_float16(plain_rows.observations.data(), expected.data(), expected.size());
+        different_halves += std::memcmp(expected.data(), halves.data(), expected.size() * sizeof(uint16_t)) != 0;
+        different_rows += !same_floats(plain_rows.rewards, half_rows.rewards)
+                          || plain_rows.terminals != half_rows.terminals
+                          || plain_rows.truncations != half_rows.truncations || plain_rows.masks != half_rows.masks;
+        different_references += !same_rows(plain_rows, reference_rows);
+    };
+    spc::tape_worker_reset(*plain, std::nullopt);
+    spc::tape_worker_reset(*half, std::nullopt);
+    spc::tape_worker_reset(*reference, std::nullopt);
+    compare();
+    ActionStream actions(8);
+    SimLogValues log{};
+    SimTapeStats stats{};
+    uint64_t plain_steps = 0, plain_lean_steps = 0, reference_lean_steps = 0;
+    for (int step = 0; step < 300; ++step) {
+        actions.fill({&plain_rows, &half_rows, &reference_rows});
+        spc::tape_worker_step(*plain, &log, &stats);
+        plain_steps += stats.steps;
+        plain_lean_steps += stats.lean_steps;
+        spc::tape_worker_step(*half, &log, &stats);
+        spc::tape_worker_step(*reference, &log, &stats);
+        reference_lean_steps += stats.lean_steps;
+        compare();
+    }
+    CHECK_EQ(different_halves, 0);
+    CHECK_EQ(different_rows, 0);
+    CHECK_EQ(different_references, 0);
+    // the fast paths read the replayed agents from the tape; the reference's functions need them as Agent structs
+    CHECK(plain_steps > 0u);
+    CHECK_EQ(plain_lean_steps, plain_steps);
+    CHECK_EQ(reference_lean_steps, 0u);
+    // the float16 worker never wrote a float32 row, and nothing beyond its rows
+    CHECK(std::all_of(half_rows.observations.begin(), half_rows.observations.end(),
+                      [](float value) { return value == 0.0f; }));
+    CHECK(std::all_of(halves.begin() + static_cast<std::ptrdiff_t>(expected.size()), halves.end(),
+                      [](uint16_t value) { return value == 0; }));
+    spc::tape_worker_destroy(plain);
+    spc::tape_worker_destroy(half);
+    spc::tape_worker_destroy(reference);
+    spc::replay_source_close(source);
+}
+
+// ReplaySettings::place_all_partners reaches the sub-environments: no step of such a worker is lean (every replayed
+// agent is copied into its Agent struct first), every step of a default worker is, and both give the same rows and
+// logs.
+TEST_CASE(place_all_partners_turns_the_lean_step_off_and_changes_no_value) {
+    if (!sim_fast_observations_available()) {
+        test::note("no AVX-512 on this CPU: no step is lean here");
+        return;
+    }
+    spc::ReplaySettings placed_settings = settings();
+    placed_settings.place_all_partners = true;
+    spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), settings());
+    spc::ReplaySource *placed_source = spc::replay_source_open(self_play_config(kRows), placed_settings);
+    Rows lean_rows(source->env_config), placed_rows(placed_source->env_config);
+    spc::TapeWorker *lean = spc::tape_worker_create(*source, 3, lean_rows.view());
+    spc::TapeWorker *placed = spc::tape_worker_create(*placed_source, 3, placed_rows.view());
+    spc::tape_worker_reset(*lean, std::nullopt);
+    spc::tape_worker_reset(*placed, std::nullopt);
+    CHECK(same_rows(lean_rows, placed_rows));
+    ActionStream actions(8);
+    uint64_t lean_steps = 0, lean_lean_steps = 0, placed_steps = 0, placed_lean_steps = 0;
+    int different_rows = 0, different_logs = 0, logs = 0;
+    for (int step = 0; step < 300; ++step) {
+        actions.fill({&lean_rows, &placed_rows});
+        SimLogValues lean_log{}, placed_log{};
+        SimTapeStats lean_stats{}, placed_stats{};
+        const bool lean_logged = spc::tape_worker_step(*lean, &lean_log, &lean_stats);
+        const bool placed_logged = spc::tape_worker_step(*placed, &placed_log, &placed_stats);
+        different_rows += !same_rows(lean_rows, placed_rows);
+        different_logs += lean_logged != placed_logged
+                          || (lean_logged && std::memcmp(&lean_log, &placed_log, sizeof lean_log) != 0);
+        logs += lean_logged;
+        lean_steps += lean_stats.steps;
+        lean_lean_steps += lean_stats.lean_steps;
+        placed_steps += placed_stats.steps;
+        placed_lean_steps += placed_stats.lean_steps;
+    }
+    CHECK_EQ(different_rows, 0);
+    CHECK_EQ(different_logs, 0);
+    CHECK(logs > 10);
+    CHECK(lean_steps > 0u);
+    CHECK_EQ(placed_steps, lean_steps);
+    CHECK_EQ(lean_lean_steps, lean_steps);
+    CHECK_EQ(placed_lean_steps, 0u);
+    spc::tape_worker_destroy(lean);
+    spc::tape_worker_destroy(placed);
+    spc::replay_source_close(source);
+    spc::replay_source_close(placed_source);
+}
+
+TEST_CASE(dataset_weights_are_read_against_the_stores_datasets_and_steer_the_draw) {
+    const replay_test::Store store(training_store().store_path);
+    const SimReplayStore *handle = store.handle;
+    CHECK(spc::replay_dataset_weights(handle, "").empty());
+    CHECK(spc::replay_dataset_weights(handle, "  ").empty());
+    CHECK_EQ(spc::replay_dataset_weights(handle, "nurec=0.9,synthetic=0.1"), (std::vector<double>{0.9, 0.1}));
+    CHECK_EQ(spc::replay_dataset_weights(handle, " synthetic = 1 , nurec = 3e0 "), (std::vector<double>{3.0, 1.0}));
+    CHECK_EQ(spc::replay_dataset_weights(handle, "nurec=0,synthetic=2"), (std::vector<double>{0.0, 2.0}));
+    const auto refused = [&](const char *text) {
+        const std::string message = refusal([&] { spc::replay_dataset_weights(handle, text); });
+        CHECK(contains(message, std::format("log-replay dataset weights \"{}\"", text)));
+        CHECK(contains(message, "the store's datasets: nurec (4 scenarios), synthetic (2 scenarios)"));
+        return message;
+    };
+    CHECK(contains(refused("nurec=0.9"), "the dataset \"synthetic\" has no weight"));
+    CHECK(contains(refused("nurec=0.9,carla=0.1"), "the store has no dataset \"carla\""));
+    CHECK(contains(refused("nurec=0.9,nurec=0.1,synthetic=1"), "\"nurec\" is named twice"));
+    CHECK(contains(refused("nurec,synthetic=1"), "\"nurec\" is not name=weight"));
+    CHECK(contains(refused("nurec=1,synthetic=1,"), "\"\" is not name=weight"));
+    CHECK(contains(refused("nurec=,synthetic=1"), "the weight of \"nurec\" must be a finite number >= 0, got \"\""));
+    CHECK(contains(refused("nurec=much,synthetic=1"), "got \"much\""));
+    CHECK(contains(refused("nurec=1x,synthetic=1"), "got \"1x\""));
+    CHECK(contains(refused("nurec=-1,synthetic=1"), "got \"-1\""));
+    CHECK(contains(refused("nurec=nan,synthetic=1"), "got \"nan\""));
+    CHECK(contains(refused("nurec=inf,synthetic=1"), "got \"inf\""));
+    CHECK(contains(refused("nurec=1e999,synthetic=1"), "got \"1e999\""));
+    CHECK(contains(refused("nurec=0,synthetic=0"), "one weight must be above 0"));
+
+    // the draw: with all the weight on one dataset every episode is one of its scenarios
+    const auto scenarios_played = [&](const std::string &weights) {
+        spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), settings(weights));
+        Rows rows(source->env_config);
+        spc::TapeWorker *worker = spc::tape_worker_create(*source, 21, rows.view());
+        std::set<int> played;
+        for (int reset = 0; reset < 40; ++reset) {
+            spc::tape_worker_reset(*worker, std::nullopt);
+            for (int row = 0; row < kRows; ++row) {
+                SimTapeEpisode episode{};
+                REQUIRE(sim_vec_env_tape_episode(worker->vec_env, row, &episode) == 0);
+                played.insert(episode.scenario);
+            }
+        }
+        spc::tape_worker_destroy(worker);
+        spc::replay_source_close(source);
+        return played;
+    };
+    CHECK_EQ(scenarios_played("nurec=0,synthetic=1"), (std::set<int>{4, 5}));
+    CHECK_EQ(scenarios_played("nurec=2.5,synthetic=0"), (std::set<int>{0, 1, 2, 3}));
+    CHECK_EQ(scenarios_played(""), (std::set<int>{0, 1, 2, 3, 4, 5}));
+    CHECK_EQ(scenarios_played("nurec=0.5,synthetic=0.5"), (std::set<int>{0, 1, 2, 3, 4, 5}));
+}
+
+// The option reaches the sub-environments: an ego that keeps its logged speed is hit from behind in the rear-end
+// scenario. That is a collision by default and none with the option, which ends the episode and counts it.
+TEST_CASE(at_fault_collisions_only_reaches_the_sub_environments) {
+    const int collision_key = log_key("collision_rate");
+    struct Outcome {
+        uint64_t blameless = 0, episodes = 0;
+        double collision_sum = 0.0;
+        int logs = 0;
+    };
+    const auto run = [&](bool at_fault_only) {
+        spc::ReplaySource *source =
+            spc::replay_source_open(self_play_config(kRows), settings("nurec=0,synthetic=1", at_fault_only));
+        Rows rows(source->env_config);  // actions stay 0: no acceleration, no steering
+        spc::TapeWorker *worker = spc::tape_worker_create(*source, 31, rows.view());
+        spc::tape_worker_reset(*worker, std::nullopt);
+        Outcome outcome;
+        for (int step = 0; step < 300; ++step) {
+            SimLogValues log{};
+            SimTapeStats stats{};
+            if (spc::tape_worker_step(*worker, &log, &stats)) {
+                outcome.logs += 1;
+                outcome.collision_sum += static_cast<double>(log.values[collision_key]);
+            }
+            outcome.blameless += stats.blameless_collisions;
+            outcome.episodes += stats.episodes;
+        }
+        spc::tape_worker_destroy(worker);
+        spc::replay_source_close(source);
+        return outcome;
+    };
+    const Outcome every_collision = run(false);
+    CHECK_EQ(every_collision.blameless, 0u);
+    CHECK(every_collision.collision_sum > 0.0);
+    const Outcome at_fault = run(true);
+    CHECK(at_fault.blameless > 5u);
+    CHECK_EQ(at_fault.collision_sum, 0.0);
+    CHECK(at_fault.logs > 0 && every_collision.logs > 0);
+    test::note(std::format("zero actions on the synthetic scenarios: {} episodes with {} collisions' worth of logs by "
+                           "default; {} episodes, {} of them ended as not at fault, with the option",
+                           every_collision.episodes, every_collision.collision_sum, at_fault.episodes,
+                           at_fault.blameless));
+}
+
+// The option reaches the sub-environments: on a store of the scenario whose ego stands 5 m before its route's end
+// (replay_store_test_util.hpp), an ego that keeps its logged speed gets the goal at every step of most episodes by
+// default (the reference), and with the option at most once in an episode, which then ends a step later: about three
+// times the episodes in the same steps (an episode whose drawn radius misses the goal still runs its 66 steps).
+TEST_CASE(retire_at_route_end_reaches_the_sub_environments) {
+    static const replay_test::Packed packed = [] {
+        const spc::ScenarioBin scenario = replay_test::stands_before_route_end_scenario(5.0f);
+        return replay_test::pack("route_end_store", {spc::replay_map_only(scenario)}, {"small.bin"},
+                                 {replay_test::Item{replay_test::subsampled(scenario), 0, "synthetic"}});
+    }();
+    const int goals_key = log_key("num_goals_reached");
+    struct Outcome {
+        double goals_per_episode = 0.0;  // the mean of the logs' per-episode means
+        uint64_t episodes = 0;
+    };
+    const auto run = [&](bool retire) {
+        spc::ReplaySettings route_end{packed.directory, "", false};
+        route_end.retire_at_route_end = retire;
+        spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), route_end);
+        Rows rows(source->env_config);  // actions stay 0: the ego keeps its logged speed, 0
+        spc::TapeWorker *worker = spc::tape_worker_create(*source, 17, rows.view());
+        spc::tape_worker_reset(*worker, std::nullopt);
+        Outcome outcome;
+        int logs = 0;
+        for (int step = 0; step < 400; ++step) {
+            SimLogValues log{};
+            SimTapeStats stats{};
+            if (spc::tape_worker_step(*worker, &log, &stats)) {
+                outcome.goals_per_episode += static_cast<double>(log.values[goals_key]);
+                ++logs;
+            }
+            outcome.episodes += stats.episodes;
+        }
+        REQUIRE(logs > 0);
+        outcome.goals_per_episode /= logs;
+        spc::tape_worker_destroy(worker);
+        spc::replay_source_close(source);
+        return outcome;
+    };
+    const Outcome reference = run(false);
+    const Outcome retired = run(true);
+    CHECK(reference.goals_per_episode > 10.0);
+    CHECK(retired.goals_per_episode > 0.0 && retired.goals_per_episode <= 1.0);
+    CHECK(retired.episodes > 2 * reference.episodes);
+    test::note(std::format("an ego standing 5 m before its route's end: {:.1f} goals per episode in {} episodes by "
+                           "default, {:.2f} in {} with the option",
+                           reference.goals_per_episode, reference.episodes, retired.goals_per_episode,
+                           retired.episodes));
+}
+
+// The goals' spacing reaches the sub-environments and only them: with every goal 40 m beyond the one before (the
+// first 40 m beyond the ego) no two goals in a row of a reset lie further apart than 40 m, and some lie almost 40 m
+// apart; with 150 m some lie further apart than 100 m. The self-play config keeps its own (20 to 200 m).
+TEST_CASE(the_goal_spacing_reaches_the_sub_environments) {
+    const auto goal_steps = [&](double spacing_m) {
+        spc::ReplaySettings spaced = settings();
+        spaced.min_goal_spacing = spacing_m;
+        spaced.max_goal_spacing = spacing_m;
+        const SimEnvConfig self_play = self_play_config(kRows);
+        spc::ReplaySource *source = spc::replay_source_open(self_play, spaced);
+        CHECK_EQ(source->env_config.min_goal_spacing, spacing_m);
+        CHECK_EQ(source->env_config.max_goal_spacing, spacing_m);
+        CHECK_EQ(self_play.min_goal_spacing, 20.0);
+        CHECK_EQ(self_play.max_goal_spacing, 200.0);
+        Rows rows(source->env_config);
+        spc::TapeWorker *worker = spc::tape_worker_create(*source, 29, rows.view());
+        std::vector<double> steps;  // the distances between two goals in a row, at the resets of 8 seeds
+        for (uint64_t seed = 1; seed <= 8; ++seed) {
+            spc::tape_worker_reset(*worker, seed);
+            for (int row = 0; row < kRows; ++row) {
+                SimTestAgentGoals goals{};
+                sim_test_agent_goals(worker->vec_env, row, 0, &goals);
+                for (int slot = goals.current_goal_idx + 1; slot < goals.goal_count; ++slot) {
+                    steps.push_back(std::hypot(static_cast<double>(goals.x[slot] - goals.x[slot - 1]),
+                                               static_cast<double>(goals.y[slot] - goals.y[slot - 1])));
+                }
+            }
+        }
+        spc::tape_worker_destroy(worker);
+        spc::replay_source_close(source);
+        REQUIRE(!steps.empty());
+        std::sort(steps.begin(), steps.end());
+        return steps;
+    };
+    const std::vector<double> near = goal_steps(40.0);
+    CHECK(near.back() <= 40.0 + 0.05);  // a straight line is no longer than the route (float positions: 0.05 m)
+    CHECK(near.back() > 35.0);
+    const std::vector<double> far = goal_steps(150.0);
+    CHECK(far.back() > 100.0);
+    test::note(std::format("two goals in a row at a reset: {} pairs, at most {:.1f} m apart with 40 m, {} pairs, at "
+                           "most {:.1f} m apart with 150 m",
+                           near.size(), near.back(), far.size(), far.back()));
+}
+
+// The measurement hooks of the red-light audit (sim_api.h, sim_test_traffic_controls and sim_test_agent_lights):
+// every traffic control of a scenario with valid types and states, the step before and the step, the ego's route, and
+// no light latched at a reset.
+TEST_CASE(the_red_light_hooks_show_a_scenarios_traffic_controls_and_the_egos_latch) {
+    spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), settings());
+    Rows rows(source->env_config);
+    spc::TapeWorker *worker = spc::tape_worker_create(*source, 31, rows.view());
+    spc::tape_worker_reset(*worker, std::nullopt);
+    std::vector<SimTestTrafficControl> controls(1024);
+    int with_controls = 0;
+    for (int step = 0; step < 3; ++step) {
+        for (int row = 0; row < kRows; ++row) {
+            SimReplayScenario scenario{};
+            sim_vec_env_replay_scenario(worker->vec_env, row, &scenario);
+            const int count = sim_test_traffic_controls(worker->vec_env, row, controls.data(),
+                                                        static_cast<int>(controls.size()));
+            CHECK_EQ(count, scenario.num_traffic_elements);
+            with_controls += count > 0;
+            for (int i = 0; i < std::min(count, static_cast<int>(controls.size())); ++i) {
+                const SimTestTrafficControl &control = controls[static_cast<size_t>(i)];
+                CHECK(control.type >= 0 && control.type <= 3);
+                CHECK(control.state >= -1 && control.state <= 4);
+                CHECK(control.previous_state >= -1 && control.previous_state <= 4);
+                CHECK(control.controlled_lane_count >= 0);
+                if (step == 0) CHECK_EQ(control.previous_state, -1);  // no step before the first
+            }
+            SimTestAgentLights lights{};
+            sim_test_agent_lights(worker->vec_env, row, 0, &lights);
+            CHECK_EQ(lights.timestep, step);
+            CHECK(lights.route_length > 0);  // a replayed ego drives along its logged route
+            if (step == 0) CHECK_EQ(lights.red_light_latched_idx, -1);
+            CHECK(lights.red_light_latched_idx >= -1 && lights.red_light_latched_idx < count);
+        }
+        SimLogValues log{};
+        SimTapeStats stats{};
+        spc::tape_worker_step(*worker, &log, &stats);
+    }
+    CHECK(with_controls > 0);  // the NuRec scenes have traffic controls
+    spc::tape_worker_destroy(worker);
+    spc::replay_source_close(source);
+}
+
+// The red-light rule by lane (ReplaySettings::red_light_rule, sim/fast_step.h "Red lights by lane") against the
+// reference's, on the intersection of replay_store_test_util.hpp with the ego replaying its log: the share of its
+// episodes that end with a red-light violation. By line every red light whose line, extended by 15 m, the footprint
+// crosses counts: another movement's on the ego's line, the neighbouring lane's, the ego stopping over its line. By
+// lane the same footprint test, counted only for the light that governs the ego's movement: at once on a lane the
+// light controls up to the line (as on CARLA's maps, where it also counts the front over the line); else by the
+// connector the ego then follows, so the shared line's other movement and the neighbouring lane's light do not count,
+// nor does a light whose movement the ego only crosses inside the junction (the first version of the rule counted
+// that one: the lane association names the crossed lane), and a front over the line counts only when the ego goes on.
+// Not at the first check of an episode that starts in the junction. Every episode is a real one: the reference ends
+// one at its reset, uncounted and masked, when the check at the reset finds a violation (the ego starts over a red
+// line), and by lane without the latch's fresh mark (sim/fast_step.h) the episode that starts in the junction would end
+// so.
+TEST_CASE(the_red_light_rule_by_lane_counts_the_light_of_the_movement_the_ego_takes) {
+    using replay_test::IntersectionEgo;
+    struct Case {
+        const char *name;
+        IntersectionEgo kind;
+        int straight, left, neighbour;
+        double by_line, by_lane;
+        bool approach_light = false;
+    };
+    constexpr int red = 1, green = 3;
+    const Case cases[] = {
+        {"straight on green beside the red left arrow of its line", IntersectionEgo::straight, green, red, green, 1, 0},
+        {"left on the red arrow beside the green straight light", IntersectionEgo::left, green, red, green, 1, 1},
+        {"straight on green beside the neighbouring lane's red light", IntersectionEgo::straight, green, green, red, 1, 0},
+        {"stopping with its front 1 m over the line on red", IntersectionEgo::stops, red, red, red, 1, 0},
+        {"stopping with its front 1 m over the line on red, its light controlling the approach lane",
+         IntersectionEgo::stops, red, red, red, 1, 1, true},
+        {"straight on red, its light controlling the approach lane", IntersectionEgo::straight, red, green, green, 1, 1,
+         true},
+        {"left on green, cutting across the neighbouring lane's connector while its light is red",
+         IntersectionEgo::cuts_left, green, green, red, 1, 0},
+        {"starting 10 m past the line on red", IntersectionEgo::inside, red, red, red, 0, 0},
+        {"straight on red", IntersectionEgo::straight, red, red, red, 1, 1},
+        {"straight on green", IntersectionEgo::straight, green, green, green, 0, 0},
+    };
+    const int rate_key = log_key("red_light_violation_rate");
+    const int length_key = log_key("episode_length");
+    int index = 0;
+    for (const Case &c : cases) {
+        const spc::ScenarioBin scenario =
+            replay_test::intersection_scenario(c.kind, c.straight, c.left, c.neighbour, c.approach_light);
+        const replay_test::Packed packed = replay_test::pack(
+            std::format("intersection_{}", index++), {spc::replay_map_only(scenario)}, {"intersection.bin"},
+            {replay_test::Item{replay_test::subsampled(scenario), 0, "synthetic"}});
+        for (int rule : {SIM_RED_LIGHT_RULE_LINES, SIM_RED_LIGHT_RULE_LANES}) {
+            spc::ReplaySettings replay{packed.directory, "", false};
+            replay.retire_at_route_end = true;
+            replay.ego_follows_log = true;
+            replay.red_light_rule = rule;
+            spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), replay);
+            Rows rows(source->env_config);
+            spc::TapeWorker *worker = spc::tape_worker_create(*source, 37, rows.view());
+            spc::tape_worker_reset(*worker, std::nullopt);
+            double sum = 0.0, length_sum = 0.0;
+            int logs = 0;
+            bool on_crossed_lane = false;  // cuts_left: the association names lane 6 (light 2's) past light 2's line
+            for (int step = 0; step < 140; ++step) {
+                SimLogValues log{};
+                SimTapeStats stats{};
+                if (spc::tape_worker_step(*worker, &log, &stats)) {
+                    sum += static_cast<double>(log.values[rate_key]);
+                    length_sum += static_cast<double>(log.values[length_key]);
+                    ++logs;
+                }
+                SimTestAgentLights lights{};
+                SimTestRedLightRelation neighbour{};
+                sim_test_agent_lights(worker->vec_env, 0, 0, &lights);
+                sim_test_red_light_relation(worker->vec_env, 0, 0, 2, &neighbour);
+                on_crossed_lane |= lights.current_lane_idx == 6 && neighbour.on && neighbour.past && neighbour.near;
+            }
+            spc::tape_worker_destroy(worker);
+            spc::replay_source_close(source);
+            REQUIRE(logs > 0);
+            // the case the rule's first version counted: the ego on the red light's movement lane past its line, only
+            // because it crosses that lane (its heading is 60 degrees off it); by line the ego stops at the line before
+            if (c.kind == IntersectionEgo::cuts_left && rule == SIM_RED_LIGHT_RULE_LANES) CHECK(on_crossed_lane);
+            const double rate = sum / logs;
+            const double expected = rule == SIM_RED_LIGHT_RULE_LANES ? c.by_lane : c.by_line;
+            if (rate != expected) {
+                test::note(std::format("{}, {}: red-light share {} (expected {})", c.name,
+                                       rule == SIM_RED_LIGHT_RULE_LANES ? "by lane" : "by line", rate, expected));
+            }
+            CHECK_EQ(rate, expected);
+            // the ego reaches the line after about 10 steps; no episode ends at its reset
+            if (!(length_sum / logs > 5.0)) test::note(std::format("{}: episodes of {} steps", c.name, length_sum / logs));
+            CHECK(length_sum / logs > 5.0);
+        }
+    }
+}
+
+// ego_follows_log reaches the sub-environments: the ego replays its log, so the actions change nothing (without the
+// option they change everything).
+TEST_CASE(ego_follows_log_reaches_the_sub_environments) {
+    const auto run = [&](bool follow, bool random) {
+        spc::ReplaySettings logged = settings();
+        logged.ego_follows_log = follow;
+        spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), logged);
+        Rows rows(source->env_config);
+        spc::TapeWorker *worker = spc::tape_worker_create(*source, 23, rows.view());
+        spc::tape_worker_reset(*worker, std::nullopt);
+        std::mt19937 stream(3);
+        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+        std::vector<float> seen;
+        for (int step = 0; step < 40; ++step) {
+            for (float &action : rows.actions) action = random ? uniform(stream) : 0.0f;
+            SimLogValues log{};
+            SimTapeStats stats{};
+            spc::tape_worker_step(*worker, &log, &stats);
+            seen.insert(seen.end(), rows.rewards.begin(), rows.rewards.end());
+        }
+        seen.insert(seen.end(), rows.observations.begin(), rows.observations.end());
+        spc::tape_worker_destroy(worker);
+        spc::replay_source_close(source);
+        return seen;
+    };
+    CHECK(run(true, false) == run(true, true));
+    CHECK(run(false, false) != run(false, true));
+}
+
+TEST_CASE(a_source_describes_itself_and_refuses_what_is_not_a_store_for_the_config) {
+    const int live_maps = sim_map_cache_live_count();
+    const std::string path = training_store().store_path;
+    spc::ReplaySource *source = spc::replay_source_open(self_play_config(kRows), settings());
+    CHECK_EQ(sim_map_cache_live_count(), live_maps + 5);
+    CHECK_EQ(spc::describe_replay_source(*source),
+             std::format("store {}: 6 scenarios on 5 maps; episodes: nurec 66.7 % (4 scenarios), synthetic 33.3 % (2 "
+                         "scenarios); 66 steps of 0.3 s; collisions: every one counts; the goal at a route's end: given "
+                         "again (the reference); goals 20 to 200 m apart; red lights: by line (the reference)",
+                         path));
+    // the open mapped every page of the store: no step of a worker takes a page fault for a tape
+    CHECK_EQ(replay_test::faults_reading_every_page(source->store), 0u);
+    CHECK(source->store_seconds > 0.0);
+    CHECK(source->maps_seconds > 0.0);
+    CHECK_EQ(spc::describe_replay_source_load(*source),
+             std::format("the store's {:.2f} GB mapped in {:.1f} s, its 5 maps loaded in {:.1f} s",
+                         1e-9 * static_cast<double>(sim_replay_store_header(source->store)->file_bytes),
+                         source->store_seconds, source->maps_seconds));
+    spc::replay_source_close(source);
+    CHECK_EQ(sim_map_cache_live_count(), live_maps);
+    spc::ReplaySettings both = settings("nurec=0.9,synthetic=0.1", true);
+    both.retire_at_route_end = true;
+    both.min_goal_spacing = 35.0;
+    both.max_goal_spacing = 350.0;
+    both.red_light_rule = SIM_RED_LIGHT_RULE_LANES;
+    source = spc::replay_source_open(self_play_config(kRows), both);
+    CHECK_EQ(spc::describe_replay_source(*source),
+             std::format("store {}: 6 scenarios on 5 maps; episodes: nurec 90.0 % (4 scenarios), synthetic 10.0 % (2 "
+                         "scenarios); 66 steps of 0.3 s; collisions: only those the ego is at fault for count; the "
+                         "goal at a route's end: ends the episode; goals 35 to 350 m apart; red lights: by lane",
+                         path));
+    spc::replay_source_close(source);
+    spc::replay_source_close(nullptr);
+
+    const auto open_refusal = [&](const SimEnvConfig &config, const spc::ReplaySettings &with) {
+        const std::string message = refusal([&] { spc::replay_source_close(spc::replay_source_open(config, with)); });
+        CHECK(!message.empty());
+        CHECK_EQ(sim_map_cache_live_count(), live_maps);  // nothing stays loaded after a refusal
+        return message;
+    };
+    CHECK(contains(open_refusal(self_play_config(kRows), spc::ReplaySettings{}), "needs the directory"));
+    CHECK(contains(open_refusal(self_play_config(kRows), spc::ReplaySettings{"  ", "", false}), "needs the directory"));
+    const std::string empty_directory = replay_test::fresh_directory("no_store");
+    CHECK(contains(open_refusal(self_play_config(kRows), spc::ReplaySettings{empty_directory, "", false}),
+                   "log-replay store: "));
+    CHECK(contains(open_refusal(self_play_config(kRows), settings("nurec=1")), "has no weight"));
+    // a goal spacing that is no range, also with self-play's other end (max 200 m)
+    spc::ReplaySettings no_range = settings();
+    no_range.min_goal_spacing = 300.0;
+    CHECK(contains(open_refusal(self_play_config(kRows), no_range), "goal spacing from 300 to 200 m is no range"));
+    no_range.max_goal_spacing = 0.0;
+    no_range.min_goal_spacing = 0.0;
+    CHECK(contains(open_refusal(self_play_config(kRows), no_range), "goal spacing from 0 to 0 m is no range"));
+    spc::ReplaySettings no_rule = settings();
+    no_rule.red_light_rule = 7;
+    CHECK(contains(open_refusal(self_play_config(kRows), no_rule), "unknown red-light rule 7"));
+    // a store without its maps
+    const std::string store_only = replay_test::fresh_directory("store_only");
+    std::filesystem::copy_file(path, store_only + "/store.bin");
+    CHECK(contains(open_refusal(self_play_config(kRows), spc::ReplaySettings{store_only, "", false}),
+                   "cannot be read"));
+    // a self-play config the tapes do not fit: another step, no neighbour cache
+    SimEnvConfig other_step = self_play_config(kRows);
+    other_step.dt = 0.1;
+    CHECK(contains(open_refusal(other_step, settings()), "between two frames"));
+    SimEnvConfig no_cache = self_play_config(kRows);
+    no_cache.use_neighbor_cache = false;
+    CHECK(contains(open_refusal(no_cache, settings()), "use_neighbor_cache"));
+}

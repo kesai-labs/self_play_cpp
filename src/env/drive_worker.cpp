@@ -48,6 +48,7 @@ void create_env_batch(DriveWorker &worker) {
         throw EnvError(std::format("worker float16 observations: {}", error));
     }
     sim_vec_env_use_reference_observations(vec_env, worker.reference_observations ? 1 : 0);
+    sim_vec_env_set_red_light_rule(vec_env, worker.red_light_rule);
     worker.vec_env = vec_env;
     worker.env_count = env_count;
 }
@@ -68,7 +69,8 @@ void step_sub_envs(DriveWorker &worker) {
 DriveWorker *drive_worker_create(const SimEnvConfig &env_config, std::span<const std::string> map_files,
                                  std::optional<uint64_t> seed, std::optional<CacheDomainShare> share,
                                  SimAgentBuffers buffers, uint16_t *observations_float16,
-                                 bool reference_observations, std::optional<SimCosimSettings> cosim) {
+                                 bool reference_observations, std::optional<SimCosimSettings> cosim,
+                                 int red_light_rule) {
     SPC_CHECK((buffers.observations || observations_float16) && buffers.actions && buffers.rewards && buffers.terminals
                   && buffers.truncations && buffers.masks,
               "every agent buffer is required");
@@ -95,6 +97,7 @@ DriveWorker *drive_worker_create(const SimEnvConfig &env_config, std::span<const
     worker->observation_scratch = nullptr;
     worker->row_float_count = observation_layout(env_config).row_float_count;
     worker->reference_observations = reference_observations;
+    worker->red_light_rule = red_light_rule;
     worker->cosim = cosim;
     if (observations_float16 != nullptr) {
         // 64-byte aligned and a multiple of 64 bytes long; pages are only touched where a sub-environment writes

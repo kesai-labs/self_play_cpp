@@ -66,6 +66,11 @@ struct EpochResult {
     int64_t trained_transition_count = 0;  // update_epochs * retained transitions: the update's share of the MFU
     int64_t optimizer_step_count = 0;
     int64_t minibatch_count = 0;
+    // This rank's transitions with mask 1, and those of them that train: what the advantage filter kept, or without
+    // the filter the trim to the ranks' smallest count (before a partial minibatch is discarded).
+    int64_t valid_count = 0, kept_count = 0;
+    // Of the two, the rows of the log-replay workers (RolloutBuffer::replay_batch_agent_count); 0 without such rows.
+    int64_t replay_valid_count = 0, replay_kept_count = 0;
 };
 
 // epoch: the trainer's epoch counter (the filter's EMA starts at epoch 0). ema_max: the filter's state, updated.

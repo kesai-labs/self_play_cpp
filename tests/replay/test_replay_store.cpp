@@ -5,10 +5,12 @@
 //     on a scenario whose logged ego runs into a partner (remove_bad_trajectories) and on a nuPlan-like scenario
 //     joined to a city map;
 //   - the nuPlan join finds the city by the route's lanes and moves the scenario into the city's frame;
-//   - scenarios that cannot become tapes are dropped with their reason, and damaged stores and tapes are refused.
+//   - scenarios that cannot become tapes are dropped with their reason, and damaged stores and tapes are refused;
+//   - sim_replay_store_populate maps every page of a store, and says so when the file cannot be read to its end.
 #include "tests/replay/replay_store_test_util.hpp"
 
 #include <cstddef>
+#include <filesystem>
 #include <limits>
 
 namespace {
@@ -18,6 +20,7 @@ using replay_test::block_of;
 using replay_test::check_tape;
 using replay_test::check_tape_against_reference;
 using replay_test::contains;
+using replay_test::faults_reading_every_page;
 using replay_test::file_bytes;
 using replay_test::Item;
 using replay_test::kInvalidPosition;
@@ -673,6 +676,33 @@ TEST_CASE(a_damaged_store_is_refused) {
     CHECK(contains(tape_error(stopped_array, &entry, sizeof entry),
                    std::format("stood for {} steps", target_frame + 1)));
     CHECK(contains(tape_error(block + sizeof(float), &not_a_number, sizeof not_a_number), "not finite"));
+    // The displacement, which a lean step tests collisions with, is the distance to the previous pose: of a partner
+    // that was there one frame earlier (the target frame's first) and of one that was not (the first partner of the
+    // tape's first frame with partners: zero).
+    const uint64_t displacement_array = block + padded * SIM_REPLAY_DISP * sizeof(float);
+    float displacement;
+    std::memcpy(&displacement, good.data() + displacement_array, sizeof displacement);
+    displacement += 0.5f;
+    CHECK(contains(tape_error(displacement_array, &displacement, sizeof displacement),
+                   std::format("frame {} entry 0's displacement is not the distance to its previous pose",
+                               target_frame)));
+    SimReplayTapeFrame first_frame{};
+    uint32_t first_with_partners = 0;
+    for (; first_with_partners < target_frame; ++first_with_partners) {
+        std::memcpy(&first_frame,
+                    good.data() + scenario.tape_offset + tape.frames_offset + first_with_partners * sizeof first_frame,
+                    sizeof first_frame);
+        if (first_frame.count > 0) break;
+    }
+    REQUIRE(first_with_partners < target_frame);  // the target frame's first partner was there one frame earlier
+    const uint64_t first_displacement_array = scenario.tape_offset + first_frame.block_offset
+                                              + sim_replay_padded(first_frame.count) * SIM_REPLAY_DISP * sizeof(float);
+    std::memcpy(&displacement, good.data() + first_displacement_array, sizeof displacement);
+    CHECK_EQ(displacement, 0.0f);
+    displacement = 0.5f;
+    CHECK(contains(tape_error(first_displacement_array, &displacement, sizeof displacement),
+                   std::format("frame {} entry 0's displacement is not the distance to its previous pose",
+                               first_with_partners)));
     SimReplayTapeFrame bad_frame = frame_entry;
     bad_frame.block_offset = tape.tape_bytes - 64;
     if (sim_replay_block_bytes(frame_entry.count) > 64) {
@@ -688,6 +718,49 @@ TEST_CASE(a_damaged_store_is_refused) {
     const Store store(packed.store_path);
     CHECK_EQ(sim_replay_store_check_tape(store.handle, 4, error, sizeof error), -1);
     CHECK(contains(error, "no scenario 4"));
+}
+
+TEST_CASE(populating_a_store_maps_every_page) {
+    const Packed packed = pack_nurec_scenes("nurec_populate");
+    const size_t page_bytes = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    {
+        // What the call is for: a mapping as sim_replay_store_open leaves it takes page faults where it is read first
+        // (the open read the header and the tables; a fault maps at most the 16 pages around it).
+        const Store lazy(packed.store_path);
+        REQUIRE(sim_replay_store_header(lazy.handle)->file_bytes > 64 * page_bytes);
+        const uint64_t faults = faults_reading_every_page(lazy.handle);
+        test::note(std::format("a store of {} bytes that was not populated: {} page faults while every page is read",
+                               sim_replay_store_header(lazy.handle)->file_bytes, faults));
+        CHECK(faults > 0u);
+    }
+    const Store store(packed.store_path);
+    char error[SIM_ERROR_CAPACITY] = {};
+    const int populated = sim_replay_store_populate(store.handle, error, sizeof error);
+    if (populated != 0) test::note(error);
+    REQUIRE(populated == 0);
+    CHECK_EQ(faults_reading_every_page(store.handle), 0u);
+    // a second call finds every page mapped, and the store is the one it was
+    CHECK_EQ(sim_replay_store_populate(store.handle, error, sizeof error), 0);
+    CHECK_EQ(faults_reading_every_page(store.handle), 0u);
+    for (int scenario = 0; scenario < 4; ++scenario) check_tape(store.handle, scenario);
+}
+
+TEST_CASE(a_store_that_lost_its_end_cannot_be_populated) {
+    const Packed packed = pack_nurec_scenes("nurec_cut_short");
+    const std::string path = packed.directory + "/cut_short.bin";
+    write_bytes(path, file_bytes(packed.store_path));
+    const Store store(path);
+    const size_t page_bytes = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uint64_t file_bytes_before = sim_replay_store_header(store.handle)->file_bytes;
+    REQUIRE(file_bytes_before > 8 * page_bytes);
+    // The file is cut to its first four pages while it is mapped (a copy that is still being written, a file
+    // replaced in place): a read behind them would be a SIGBUS in the middle of a rollout. The call reports it.
+    std::filesystem::resize_file(path, 4 * page_bytes);
+    char error[SIM_ERROR_CAPACITY] = {};
+    CHECK_EQ(sim_replay_store_populate(store.handle, error, sizeof error), -1);
+    CHECK(contains(error, std::format("mapping the pages of the scenario store failed in the bytes from 0 of {}: the "
+                                      "file cannot be read there",
+                                      file_bytes_before)));
 }
 
 TEST_CASE(the_writer_refuses_what_is_no_store) {

@@ -16,8 +16,33 @@ pin every default. Parameters that exist only here go into one of this trainer's
 (`runtime`) when they change speed or memory and never what is trained, `ExtensionConfig` (`extensions`) when they
 change the model (`extensions.encoder_norm` and `extensions.shared_network`) or what the training computes
 (`extensions.fp8_emulation`, `extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`,
-and Muon's `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
-`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2).
+Muon's `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
+`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; and log replay, below).
+
+Log replay is seven keys of `extensions` (`src/ppo/README.md`, "Log replay"). `log_replay` (false) is the switch:
+while it is false the other six are not read, whatever they say (but their constraints are checked). `log_replay_store_dir`
+(`experiments/log_replay_store`; a relative path is resolved like `env.map_dir`) is the directory `spc_replay_pack`
+wrote. `log_replay_ratio` (0.25, positive) is replay agent steps per self-play agent step; the trainer turns it into
+whole replay workers per env batch and prints what that gave. `log_replay_dataset_weights` (`nuplan=0.9,nurec=0.1`)
+is each dataset's share of the episodes; it must name exactly the store's datasets, which only the store can tell,
+so it is checked when the store is opened at the start of a run and not by `config_validate` (an empty text makes
+every scenario as likely as any other). `log_replay_at_fault_collisions_only` (false) is the ablation of what a
+collision the ego did not cause does (`sim/sim_api.h`, `SimTapeOptions`). `log_replay_retire_at_route_end` (true,
+2026-12-05) ends the ego's episode when it reaches the goal at its route's end; false is the reference's replay mode,
+which gives that goal again until less than `env.goal_radius` of the route is left (`sim/README.md`,
+"`retire_at_route_end`"; README.md section 12, run `k_0123_1000`). `log_replay_min_goal_spacing` and
+`log_replay_max_goal_spacing` (null, 2026-12-06) space the replay ego's goals along its route instead of
+`env.min_goal_spacing` and `env.max_goal_spacing`, which stay self-play's; null is env's value (the reference's
+replay), and `config_validate` refuses a pair that is no range, a null end counting as env's (`src/env/README.md`,
+"The goals' spacing"; README.md section 12, run `k_0125_1000`). The text of the weights holds a comma, so the YAML
+writer quotes it.
+
+`extensions.red_light_rule` (`lines`, 2026-12-06) is which red lights count in training, in the self-play and the
+replay workers alike: `lines` the reference's (every red light whose line, 15 m longer at either end, lies within
+the agent's footprint), `lanes` the same footprint test with a light counted only for an agent whose movement it
+governs (`sim/README.md`, "Red lights by lane"; README.md section 12, "Red lights in the logged scenes"; until
+2026-12-07 `lanes` counted an entry into a red light's movement lane past its line, the rule `k_0126_3000` trained
+with). The evaluations keep the reference's.
 
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
 name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`

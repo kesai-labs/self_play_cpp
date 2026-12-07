@@ -76,4 +76,11 @@ std::expected<AlpasimSceneSelection, std::string> alpasim_select_scenes(const st
 // distortion-free pinholes, 100 ms frames, 30 ms shutter; render_video: an mp4 per scene with the driver's BEV.
 std::string alpasim_camera_config_yaml(int width, int height, bool render_video);
 
+// The same group for AlpaSim's headless rollouts (the evaluation's RENDERER=0, runtime.endpoints.renderer.skip=true):
+// no camera. A skipped renderer offers none, and the runtime refuses every rollout whose group declares one
+// (camera_catalog.py, merge_local_and_sensorsim_cameras). Without cameras the runtime anchors the render start and the
+// first policy step at the recording's trajectory start instead of the end of the first camera frame
+// (unbound_rollout.py, _build_rollout_timing): the evaluation's protocol differs from the rendered one in that.
+std::string alpasim_headless_camera_config_yaml();
+
 }  // namespace spc

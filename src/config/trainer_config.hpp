@@ -34,6 +34,7 @@ enum class Fp8EmulationKind { disabled, forward, all };
 enum class Fp8GradientFormat { e5m2, e4m3 };
 enum class Fp8KernelsKind { emulated, native };
 enum class Fp8ScalingKind { tensor, block, tensor_sticky, nvfp4 };
+enum class RedLightRule { lines, lanes };
 // How the env workers' steps reach the GPU during a rollout (ppo/rollout.hpp). The collected data is byte-identical
 // in both for the same vec.batch_size.
 //   collectors     every env batch has a collector thread and CUDA streams of its own and cycles between its
@@ -259,6 +260,66 @@ struct ExtensionConfig {
     // null = train.adam_weight_decay. The AdamW parameters keep train.adam_weight_decay either way. The Muon study
     // kept null (0.01): 0 ended at 6.150, 0.1 at 6.205.
     [[=cfg::nonnegative]] std::optional<double> muon_weight_decay;
+    // Log-replay training (user, 2026-12-04; README.md section 12; not in the reference). false, the default: the
+    // self-play training, bit for bit as without the option. true: every env batch gets log-replay workers beside
+    // its self-play workers (env/env_pool.hpp, EnvPoolConfig::replay_workers_per_batch). A replay worker has
+    // env.num_agents sub-environments of one agent each: the ego of a logged scenario, which the policy drives,
+    // among the scenario's other agents, which replay their logs and do not react (sim/replay_tape.h); every
+    // episode is another scenario of the scenario store. The replay rows train together with the self-play rows,
+    // under one advantage filter. train.total_timesteps, the logged step, SPS and the schedules keep counting
+    // self-play steps, so a run with the option is the run without it plus the replay steps; environment/* stays
+    // self-play's and log_replay/* is the replay workers' (src/ppo/README.md). The replay sub-environments take
+    // the env settings that both kinds share (rewards, observations, dt, noise, what an infraction does) and their
+    // own for the rest (env/tape_worker.hpp, tape_env_config).
+    bool log_replay = false;
+    // The scenario store of log_replay: the directory spc_replay_pack wrote, with store.bin and the folder maps
+    // (src/replay/README.md). A relative path is resolved as env.map_dir is (runtime.resource_root, else the
+    // repository's root).
+    [[=cfg::nonempty]] std::string log_replay_store_dir = "experiments/log_replay_store";
+    // Replay agent steps per self-play agent step (user, 2026-12-04: 75 B replay steps beside the 300 B of
+    // self-play). An env batch gets round(log_replay_ratio * its self-play workers) replay workers, at least one:
+    // 4 beside the 16 of a production batch. The trainer's start-up line has the numbers
+    // (trainer_replay_workers_per_batch).
+    [[=cfg::positive]] double log_replay_ratio = 0.25;
+    // The share of each of the store's datasets among the replay episodes, as name=weight pairs separated by
+    // commas (user, 2026-12-04: 90 % nuPlan, 10 % NuRec). An episode's scenario is drawn from a dataset by weight
+    // and then among the dataset's scenarios, each as likely as any other. Every dataset of the store must be
+    // named, with a finite weight >= 0 and one above 0; a text that does not fit the store ends the start with the
+    // store's dataset names. Empty: every scenario of the store is as likely as any other.
+    std::string log_replay_dataset_weights = "nuplan=0.9,nurec=0.1";
+    // What a collision of the replay ego with an agent that does not react counts as (user, 2026-12-04: "Can you
+    // make this a flag to ablate?"). false: every collision is the reference's infraction, also one the ego could
+    // not have avoided (a replayed vehicle driving into its rear). true: a collision counts only when the ego is at
+    // fault by the simulator's at-fault rule; a step in which it overlaps only agents it is not at fault for has no
+    // collision and ends the episode as a truncation (sim_api.h, SimTapeOptions).
+    bool log_replay_at_fault_collisions_only = false;
+    // What reaching the goal at the end of its route does to the replay ego (user, 2026-12-05). true: the ego's
+    // episode ends there, with the goal's reward; it is removed as at the route's end. false: the reference's replay
+    // mode, which gives the ego that goal again until less than env.goal_radius of the route is left; with
+    // env.reward_randomization the radius that reaches a goal is drawn from 2 to 12 m, so an ego that stays inside
+    // it collects env.reward_goal at every step (sim/README.md, "retire_at_route_end"; run k_0123_1000).
+    bool log_replay_retire_at_route_end = true;
+    // The spacing of the replay ego's goals along its route, in m (user, 2026-12-06: "implement the change with the
+    // goals"; README.md section 12). Each goal lies a distance drawn uniformly from [min, max] along the route beyond
+    // the one before, the first beyond the ego, as env.min_goal_spacing and env.max_goal_spacing space them, which stay
+    // self-play's. null: env's, the reference's replay (20 to 200 m). With the same spacing replay pays more than twice
+    // self-play's goals per km driven, because self-play starts every set of goals at a random place on the map
+    // (run k_0124_1000: 6.35 against 2.85), and with gamma = 0.999 the replay rows' values follow that rate. The
+    // observation scales the goals' offsets as self-play's (env.obs_norm_goal_offset_m). The two must make a range,
+    // min <= max, with env's value for one that is null.
+    [[=cfg::nonnegative]] std::optional<double> log_replay_min_goal_spacing;
+    [[=cfg::positive]] std::optional<double> log_replay_max_goal_spacing;
+    // Which red lights count in training, in self-play and in log replay (user, 2026-12-06: "the challenge is to have
+    // a red light infraction test that cant be cheated and has (almost) no false positive"; README.md section 12,
+    // "Red lights in the logged scenes"). lines: the reference's, every red light whose stop line, extended by 15 m
+    // beyond either end, lies within the agent's footprint; on maps with a light per lane or movement (nuPlan's) it
+    // counts the lights of the neighbouring lanes and the other movements of the agent's own line. lanes: the same
+    // footprint test, a red light counted only for an agent whose movement it governs, on its approach lane at once
+    // (CARLA's maps: the reference's verdicts), else by the movement lane the agent takes past the line
+    // (sim/fast_step.h, "Red lights by lane"); an agent on no lane is held to the reference's check. Until 2026-12-07
+    // lanes counted an entry into a red light's movement lane past its line instead (k_0126_3000; README.md section
+    // 12). The evaluations keep the reference's.
+    RedLightRule red_light_rule = RedLightRule::lines;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the
@@ -446,6 +507,13 @@ struct ResolvedSizes {
     int64_t optimizer_batch_size;       // minibatch_size * accumulate_minibatches
     int64_t rank_total_timesteps;       // train.total_timesteps / world_size
     int64_t schedule_epochs;            // cosine schedule length = rank_total_timesteps / batch_size
+    // extensions.log_replay: zeros from config_resolve_sizes; the trainer fills them once it has chosen
+    // workers_per_batch (ppo/trainer.hpp, trainer_replay_workers_per_batch). The sizes above stay self-play's.
+    int replay_workers_per_batch;       // log-replay workers beside the workers_per_batch self-play workers
+    int replay_worker_count;            // of the rank: replay_workers_per_batch * (worker_count / workers_per_batch)
+    int64_t replay_agents;              // replay_worker_count * agents_per_worker: one single-ego scenario each
+    int64_t rollout_transitions;        // batch_size + replay_agents * horizon: the rows of a rollout, which the
+                                        // update's buffers are sized for
 };
 // config must have passed config_validate.
 ResolvedSizes config_resolve_sizes(const TrainerConfig &config, int world_size);

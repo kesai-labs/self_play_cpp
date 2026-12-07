@@ -55,9 +55,15 @@
 #                          (route_start_offset_m, as the reference's wizard call since 2469b83): the route's first
 #                          point is the teacher's first goal
 #   OBS_REPLAY (imperfect) replay pages in $OUT/obs_html: imperfect (score < 1) | failed | all | 0 (none)
-#   RENDERER (0)           0: skip AlpaSim's NRE 3DGS camera renderer (the driver discards camera frames and scoring
-#                          never reads img_is_black), freeing the renderer GPUs for physics and trafficsim | 1: run NRE
-#   CAM_W, CAM_H (640, 360) the cameras AlpaSim declares (16:9; rendered only with RENDERER=1)
+#   RENDERER (1)           1: AlpaSim's NRE 3DGS renderer with the three cameras, the protocol of every score so far |
+#                          0: AlpaSim's headless rollouts, no renderer and no camera (the teacher never looks at the
+#                          cameras; a skipped renderer offers none and the runtime refuses a rollout that declares
+#                          one), the renderer's GPUs for physics and trafficsim, result folder tagged _headless. The
+#                          policy then starts at the recording's trajectory start, not at the end of the first camera
+#                          frame. AlpaSim b04a6ad cannot score such a rollout: its first step logs the actors' poses
+#                          twice at that one time and its scorer refuses the repeated timestamp (job 13652; eval/
+#                          README.md, "AlpaSim without its renderer")
+#   CAM_W, CAM_H (640, 360) the cameras AlpaSim declares with RENDERER=1 (16:9)
 #   STAGE_DIR              node-local folder (the kesai script: /dev/shm) for staging container .sqsh image(s),
 #                          AlpaSim's src/ and plugins/, FUSE tools, bins, model, spc_alpasim + its non-system shared
 #                          libraries, and (with RENDERER=0 when space allows) the selected .usdz scenes stripped of
@@ -110,7 +116,7 @@ GOAL_RADIUS_M=${GOAL_RADIUS_M:-2}             # the radius Damiano's reference e
 VRU_SIZE_PAD_M=${VRU_SIZE_PAD_M:-0.8}         # added to the length and width of every pedestrian and two-wheeler box
 PARTNER_SPLIT_LENGTH_M=${PARTNER_SPLIT_LENGTH_M:-7}  # longer actors reach the driver as touching pieces (training max 7 m)
 OBS_REPLAY=${OBS_REPLAY:-imperfect}
-RENDERER=${RENDERER:-0}
+RENDERER=${RENDERER:-1}
 CAM_W=${CAM_W:-640}
 CAM_H=${CAM_H:-360}
 STAGE_DIR=${STAGE_DIR:-}
@@ -232,7 +238,7 @@ echo "Evaluating checkpoint: $CKPT"
 FOLDER_TAG=$([ "$PROTOCOL" = 405 ] || echo "_p$PROTOCOL")
 FOLDER_TAG=$FOLDER_TAG$([ "$GOAL_MODE" = "$PROTOCOL_GOAL_MODE" ] || echo "_${GOAL_MODE//:/}")$([ "$GOAL_RADIUS_M" = "2" ] || echo "_r$GOAL_RADIUS_M")
 FOLDER_TAG=$FOLDER_TAG$([ "$VRU_SIZE_PAD_M" = "0.8" ] || echo "_vrupad$VRU_SIZE_PAD_M")$([ "$PARTNER_SPLIT_LENGTH_M" = "7" ] || echo "_split$PARTNER_SPLIT_LENGTH_M")
-FOLDER_TAG=$FOLDER_TAG$([ "$RENDERER" = "0" ] || echo "_renderer")
+FOLDER_TAG=$FOLDER_TAG$([ "$RENDERER" = "1" ] || echo "_headless")
 OUT=$RUN_DIR/eval/alpasim${FOLDER_TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 ALPAGYM=$OUT/alpagym          # the reference's layout (alpasim-training's run dir), which tidy_alpasim_run.py tidies
 WIZ=$ALPAGYM/alpasim/wizard_0
@@ -243,7 +249,11 @@ mkdir -p "$WIZ/configs/cameras" "$ALPAGYM/logs" || exit 1
     --checks "$SCENE_CHECKS" > "$OUT/scenes.txt" || { echo "scene selection failed"; exit 1; }
 mapfile -t SCENES < "$OUT/scenes.txt"
 [ ${#SCENES[@]} -gt 0 ] || { echo "no scenes to evaluate"; exit 1; }
-"$SPC_ALPASIM" cameras --out "$WIZ/configs/cameras/student.yaml" --width "$CAM_W" --height "$CAM_H" --render-video 0 || exit 1
+if [ "$RENDERER" = 0 ]; then
+    "$SPC_ALPASIM" cameras --out "$WIZ/configs/cameras/student.yaml" --headless 1 || exit 1
+else
+    "$SPC_ALPASIM" cameras --out "$WIZ/configs/cameras/student.yaml" --width "$CAM_W" --height "$CAM_H" --render-video 0 || exit 1
+fi
 {
     echo "checkpoint $CKPT"; echo "scenes ${#SCENES[@]}"; echo "n_scenes $N_SCENES"; echo "topology $TOPOLOGY parallel $PARALLEL goal_mode $GOAL_MODE goal_radius_m $GOAL_RADIUS_M"
     echo "protocol $PROTOCOL"; echo "bins $BINS"; echo "scene_list ${SCENE_LIST:-none}"; echo "scene_checks $SCENE_CHECKS"

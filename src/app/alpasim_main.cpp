@@ -6,7 +6,9 @@
 //       that passed the conversion checks, of a list the usable ones; ignore: every scene of the manifest, of a list
 //       every scene (one without a manifest row is an error)
 //   spc_alpasim cameras --out <file> --width <w> --height <h> [--render-video 0|1]
-//       the Wizard's camera group (+cameras=<name> with <dir>/cameras/<name>.yaml on its search path)
+//   spc_alpasim cameras --out <file> --headless 1
+//       the Wizard's camera group (+cameras=<name> with <dir>/cameras/<name>.yaml on its search path); --headless 1:
+//       the group without a camera, for AlpaSim's headless rollouts (a skipped renderer, the evaluation's RENDERER=0)
 //   spc_alpasim evaluate --checkpoint <run>/final_model.safetensors --bins <dir> --runtime <host:port>
 //                        --run-dir <dir> --wizard-dir <dir> --scene-file <file> --parallel <n>
 //                        [--goal-mode gt_time:5|gt|route|alpasim_route] [--goal-radius <m>] [--vru-size-pad-m <m>]
@@ -120,19 +122,31 @@ int run_select(Options options) {
 int run_cameras(Options options) {
     auto out = required(options, "out");
     if (!out) return fail(out.error());
-    auto width = number("width", take(options, "width"));
-    auto height = number("height", take(options, "height"));
-    if (!width || !height) return fail(!width ? width.error() : height.error());
-    const bool render_video = take(options, "render-video", "0") == "1";
-    if (auto rest = no_leftovers(options); !rest) return fail(rest.error());
-    // GlobalConfig's checks: a 16:9 size
-    if (static_cast<int>(*width) * 9 != static_cast<int>(*height) * 16) {
-        return fail(std::format("the camera size must be 16:9, got {}x{}", *width, *height));
+    const std::string headless = take(options, "headless", "0");
+    if (headless != "0" && headless != "1") return fail(std::format("--headless: 0 or 1, got '{}'", headless));
+    std::string group;
+    if (headless == "1") {
+        if (options.contains("width") || options.contains("height") || options.contains("render-video")) {
+            return fail("--headless 1 declares no camera: it takes no --width, --height or --render-video");
+        }
+        if (auto rest = no_leftovers(options); !rest) return fail(rest.error());
+        group = spc::alpasim_headless_camera_config_yaml();
+    } else {
+        auto width = number("width", take(options, "width"));
+        auto height = number("height", take(options, "height"));
+        if (!width || !height) return fail(!width ? width.error() : height.error());
+        const bool render_video = take(options, "render-video", "0") == "1";
+        if (auto rest = no_leftovers(options); !rest) return fail(rest.error());
+        // GlobalConfig's checks: a 16:9 size
+        if (static_cast<int>(*width) * 9 != static_cast<int>(*height) * 16) {
+            return fail(std::format("the camera size must be 16:9, got {}x{}", *width, *height));
+        }
+        group = spc::alpasim_camera_config_yaml(static_cast<int>(*width), static_cast<int>(*height), render_video);
     }
     if (auto created = spc::create_directories(fs::path(*out).parent_path().string()); !created) return fail(created.error());
     std::FILE *file = std::fopen(out->c_str(), "w");
     if (file == nullptr) return fail(std::format("cannot write {}", *out));
-    std::fputs(spc::alpasim_camera_config_yaml(static_cast<int>(*width), static_cast<int>(*height), render_video).c_str(), file);
+    std::fputs(group.c_str(), file);
     std::fclose(file);
     return 0;
 }

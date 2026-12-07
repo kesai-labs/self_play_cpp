@@ -399,6 +399,26 @@ TEST_CASE(selection_keeps_valid_transitions_sorted_by_absolute_advantage) {
         CHECK_EQ(count, expected_count);
     }
 
+    // the rows of the env batches' tails among the first transitions of the sorted list (the log-replay rows that the
+    // filter kept, ppo_epoch.cpp): batches of 100 rows whose last 25 are the tail, of 7 with a tail of 7 and of 0
+    const std::pair<int32_t, int32_t> tails[] = {{100, 75}, {7, 0}, {7, 7}, {50021, 50020}};  // rows, first tail row
+    for (auto [batch_rows, tail_first] : tails) {
+        for (int64_t count_of : {int64_t{0}, int64_t{1}, valid_count / 3, valid_count}) {
+            int64_t count = -1;
+            SPC_CUDA(spc_count_batch_tail_rows(device.stream, index_out, count_of, batch_rows, tail_first, &count));
+            const auto in_tail = [&](int32_t index) { return index % batch_rows >= tail_first; };
+            const int64_t expected_count = std::count_if(sorted_index.begin(), sorted_index.begin() + count_of, in_tail);
+            CHECK_EQ(count, expected_count);
+        }
+    }
+    {
+        int64_t count = -1;
+        CHECK(spc_count_batch_tail_rows(device.stream, index_out, valid_count, 100, 101, &count) != 0);
+        CHECK(spc_count_batch_tail_rows(device.stream, index_out, valid_count, 0, 0, &count) != 0);
+        CHECK(spc_count_batch_tail_rows(device.stream, index_out, -1, 100, 75, &count) != 0);
+        CHECK_EQ(count, -1);
+    }
+
     // permutations: every element once, reproducible, different for another permutation number or seed
     uint64_t *keys = gpu::device_alloc<uint64_t>(device, n, "keys");
     int32_t *permutation = gpu::device_alloc<int32_t>(device, n, "permutation");

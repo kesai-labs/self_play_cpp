@@ -162,7 +162,8 @@ kernels 45.56 M (28.0 %), with commit 2de5c1b 45.80 M (29.1 %).
 ### 1.2 Evaluations
 
 Self-play: 80,000 scenarios of 50 agents on the 8 CARLA towns in every row below; 20,000 since 2026-12-04 (section
-8.3). nuPlan: Val14, 1,118 scenarios, closed-loop score.
+8.3). Its infractions are collisions and leaving the road: the benchmark, as the reference's, checks neither red
+lights nor stop signs. nuPlan: Val14, 1,118 scenarios, closed-loop score.
 longest6: 36 routes with 3 traffic seeds, driving score (DS). Reference columns: the user's evaluations of run 0085's
 seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 
@@ -191,6 +192,12 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | the same with 500 B samples (`k_0114_3000`) | 0.9171 | 0.8922 | 64.43 +- 3.11 | | 121 (148,706) | 0.8159 | 0.7307 |
 | the 500 B run again with the tuned kernels of commit c8c1548 (`k_0120_3000`) | 0.9123 | 0.8787 | 67.76 +- 0.80 | | 84 (211,538) | 0.8269 | 0.7140 |
 | the tuned kernels with 300 B samples: the defaults since 2026-12-04 (`k_0117_3000`) | 0.9066 | 0.8780 | 61.57 +- 2.04 | | 96 (182,778) | 0.8237 | 0.7338 |
+| the same with log replay on the nuPlan train split, 7 GPUs, seed 1000 (`k_0123_1000`, section 12: self-play score 0.0008 in training) | 0.8580 | 0.8437 | | | | | 0.7905 |
+| the same with the fix of the route's end (`k_0124_1000`, section 12: self-play score 0.63 in training) | 0.9130 | 0.9057 | 64.32 | | 177 (14,162) | 0.8080 | 0.8594 |
+| the same with 8 GPUs and seed 3000 (`k_0124_3000`) | 0.9070 | 0.9111 | 64.37 | | 171 (24,337) | 0.8287 | 0.8818 |
+| `k_0124_1000` with replay goals 35 to 350 m apart (`k_0125_1000`) | 0.9327 | 0.9198 | 70.77 | | 47 (93,514) | 0.8208 | 0.8770 |
+| the same with the red-light rule by lane (its first version), 8 GPUs, seed 3000 (`k_0126_3000`) | 0.9324 | **0.9342** | 63.58 | | 63 (67,687) | 0.8540 | **0.8945** |
+| `k_0125_1000` with the rule by lane's second version (`k_0127_1000`) | **0.9359** | 0.9265 | **72.03** | | 57 (76,243) | 0.8448 | 0.8853 |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -214,7 +221,13 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   `reference_runs/opengigaflow_v_1_0_0_seed_1000`) scores 0.8898 on the same 400 scenes (job 13072: 8.80 km
   between at-fault incidents, which 8 of the 400 rollouts had; relative progress 0.876), against that 0.8138
   (5.36 km, relative progress 0.826). The released weights' own evaluation is another protocol
-  (441 scenes, another teacher; section 8.3), whose numbers do not belong into this column.
+  (441 scenes, another teacher; section 8.3), whose numbers do not belong into this column. The log-replay runs, the
+  same protocol (AlpaSim b04a6ad with its renderer; their first evaluations ran no scene, `eval/README.md`, "AlpaSim
+  without its renderer"): `k_0123_1000` 0.7905 (job 13659: 2.58 km between at-fault incidents, relative progress
+  0.73), `k_0124_1000` 0.8594 (job 13658: 8.59 km, 0.77), `k_0124_3000` 0.8818 (job 13657: 8.75 km, 0.79),
+  `k_0125_1000` 0.8770 (job 13655: 5.45 km, 0.80), `k_0126_3000` 0.8945 (job 13656: 11.83 km, 0.79), `k_0127_1000`
+  0.8853 (job 13714: 8.72 km, 0.80), against `k_0117_3000`'s 0.8138 (5.36 km, 0.83) and run 0085's 0.8898 (8.80 km,
+  0.88): log replay raises AlpaSim's score by having fewer at-fault incidents at a little less progress.
 - How much these numbers resolve is in section 8.3. In short: an infraction count N carries a counting error of about
   the square root of N, three seeds of one recipe gave 57, 120 and 136, and one longest6 evaluation resolves about 5
   DS. The two 500 B rows are one recipe and seed trained twice (kernels that differ in the last bits): they differ
@@ -842,6 +855,45 @@ only optimizer (section 11). Where the runs, trees and scripts are: section 9.4.
   1 T in training return, nuPlan, self-play and AlpaSim; in longest6 they are below job 10770 by more than the
   evaluation resolves, and below the lowest of the three AdamW seeds by less than that.
 
+### 1.7 300 B samples on the dev PC's RTX 5090
+
+`k_0122_3000` (user, 2026-12-04: "I would like to train a model based on k_0117_3000 on this local computer with its
+5090 and Ryzen 9 to see how long it takes and whether it will work."; "I want the 300B run."): `k_0117_3000`'s
+configuration, seed and 300 B samples on one RTX 5090 (32 GB) and the Ryzen 9 9950X, with half of a rank's rollout
+and minibatch, which is what the card holds (`vec.num_envs=64 train.minibatch_size=196608
+train.max_minibatch_size=196608 runtime.pin_workers=true`; sections 2.3, 6.1 and 6.8): 8,388,608 transitions per
+epoch and 196,608 rows per optimizer step, where `k_0117_3000` had 134,217,728 and 3,145,728 on 8 GPUs. The programs
+of commit 8376477, 2026-12-04 21:13 to 2026-12-05 19:47 without a stop. **It works: 300 B samples in 22 h 34 min on
+one GPU, to `k_0117_3000`'s final return.**
+
+| | `k_0122_3000` (one RTX 5090) | `k_0117_3000` (8 RTX PRO 6000) |
+|---|---|---|
+| Duration | 22 h 34 min (22.6 GPU-hours) | 2 h 13 min (17.7 GPU-hours) |
+| SPS (whole run, section 1.1) | 3.70 M | 38.01 M |
+| Epochs; optimizer steps (from the kept and masked fractions) | 35,763; 1,317,159 | 2,236; 83,100 |
+| Kept fraction (mean over the run) | 0.380 | 0.371 |
+| Final return | 5.714 (its last 1,600 epochs: the samples of the other's last 100) | 5.680 |
+
+- **The time was the estimate's, a little less:** 22 h 34 min against the 23.5 h estimated from two probes (section
+  6.1), 3.70 M SPS against 3.55 M: the rollouts took 1.13 s on average (1.20 s in the probes), 11.3 h in all, and
+  the updates another 11.3 h. The speed rose from 3.3 M SPS in the first hour to 4.0 M in the last 500 epochs as
+  the filter kept less. 1.27 times `k_0117_3000`'s GPU-hours.
+- **The same return at the end, not on the way.** Return at the same samples (means of the 160 and 10 epochs
+  before each mark), `k_0122_3000` against `k_0117_3000`: 25 B 1.69 and 0.88, 50 B 2.48 and 3.19, 100 B 2.77 and
+  4.20, 150 B 3.72 and 4.72, 200 B 4.62 and 5.10, 225 B 5.08 and 5.31, 250 B 5.41 and 5.53, 275 B 5.66 and 5.71,
+  300 B 5.69 and 5.66. Ahead until about 25 B, behind by up to 1.43 from 50 B on, level only in the last tenth,
+  as the cosine schedule took the learning rate to 0. Why is not measured. One reading: Muon's step has a fixed
+  size per element (section 1.6), so 16 times the steps on a sixteenth of the rows move the weights further per
+  sample in noisier directions, until the schedule shrinks the step.
+- **The other training metrics at the end** (its last 1,600 against the last 100 epochs): score 0.777 against
+  0.782, goals reached per episode 6.81 against 6.71, `environment/avg_distance_per_infraction` 22,900 against
+  24,200, collision rate 0.079 against 0.075, offroad rate 0.018 against 0.016, entropy 1.24 against 1.32. The
+  final returns differ by 0.034, twice the spread of the three Muon seeds at 1 T (0.016) with one run each: level.
+  Against the reference's run 0085 (5.867 to 5.931) it is 0.15 to 0.22 below, as `k_0117_3000` is.
+- Not evaluated and not on wandb (section 12). On the dev PC: the run folder `experiments/k_0122_3000` (final
+  model, the best model of epoch 33,650, `metrics.jsonl`, TensorBoard, the programs it ran) and the log
+  `experiments/logs/k_0122_3000.log`; `experiments/scratch/local_5090/progress.py` prints these numbers.
+
 ## 2. Quick start
 
 ### 2.1 Toolchain (no root, no containers)
@@ -906,9 +958,11 @@ build/release/tests/env/env_throughput peak 32 15                               
   the run from `<train.data_dir>/trainer_state.safetensors`. SIGINT or SIGTERM ends the run after the current epoch
   with a checkpoint and exit code 0.
 - A run directory holds `config.yaml` (the reference's keys), `config_full.yaml` (with this trainer's `runtime` and
-  `extensions` sections), `metrics.jsonl` (one line per epoch, about 60 keys), `trainer_state.safetensors`, the newest
-  model in `models/` (every `train.checkpoint_interval` epochs, default 50), the best ones in `best_models/` and, at
-  the end, `final_model.safetensors`.
+  `extensions` sections), `metrics.jsonl` (one line per epoch, about 60 keys), `trainer_state.safetensors`, the
+  newest model in `models/` (every `train.checkpoint_interval` epochs, default 50), the best ones in `best_models/`
+  and, at the end, `final_model.safetensors`; a run that reached its last step also `training_finished.txt` (one
+  line; a run that stopped earlier exits 0 too and has none, and a run that starts in the directory removes it:
+  `src/ppo/trainer.hpp`).
 - The defaults train the best configuration with 300 B samples (section 4.3), whose native FP8 products need FP8
   tensor cores (sm_120 here); `spc_bench`'s design, FP8 mode and optimizer default to the trainer's too (`second_bf16_heads_shared native
   muon`; its measurements from before 2026-12-01 name them or had `reference disabled adamw`).
@@ -919,7 +973,8 @@ build/release/tests/env/env_throughput peak 32 15                               
   (`src/comm/README.md`).
 - A full-length run on the dev PC (one RTX 5090 of 32 GB): `vec.num_envs=64 train.minibatch_size=196608
   train.max_minibatch_size=196608 runtime.pin_workers=true`, half of a rank's rollout and minibatch (sections 6.1
-  and 6.8: what fits, 3.55 M SPS, 300 B samples in about 23.5 h). On the dev PC
+  and 6.8: what fits; section 1.7: `k_0122_3000` trained 300 B samples in 22 h 34 min at 3.70 M SPS, to
+  `k_0117_3000`'s final return). On the dev PC
   `experiments/scratch/local_5090/start_local_run.sh <run name> <train.total_timesteps>` starts or resumes such a
   run as a systemd user service with a memory cap and the run's own copy of the programs; `systemctl --user stop`
   ends it after the current epoch with a checkpoint. `progress.py [run name]` beside it prints where the run
@@ -978,12 +1033,21 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 - The script copies `spc_train` and `spc_wandb` into `<run directory>/programs` at the first start and uses those
   copies at every later start, so a requeued run keeps its trainer while the clone changes. Remove the folder to
   restart with the clone's programs.
-- All evaluations of a finished run, side by side in `dev`, each reporting its result to wandb at its end:
-  `RUN_DIR=<absolute run directory> AFTER_JOB=<training job id> bash eval/scripts/kesai/submit_run_evals.sh`
-  (`eval/README.md`, "On the cluster"): nuPlan reactive and non-reactive, longest6 v2, self-play and AlpaSim
-  (user, 2026-11-29: "when you run eval suites include alpasim"). longest6 v1 runs only when `EVALUATIONS` names it
-  (user, 2026-11-26). One self-play evaluation by hand:
-  `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
+- With `extensions.log_replay=true` the script copies the scenario store into the job's `/dev/shm` before the
+  trainer starts (`tools/stage_log_replay_store.sh`; 20 s for the nuPlan split on a node that holds it in its page
+  cache) and hands the trainer the copy, so `--mem` must also hold the store (67 GB): section 12, "Log-replay
+  training". `LOG_REPLAY_STAGE=no` reads it from where it is.
+- A full run evaluates itself, one evaluation after the other inside its training job, so they wait for no node of
+  their own (user, 2026-12-06, section 11): `EVALUATE=1 sbatch --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=0
+  --time=<the training's + 3 h> ... tools/cluster_train.sbatch train.data_dir=experiments/<name> ...` (the script's
+  head). Once the trainer has left `training_finished.txt`, the job runs `eval/scripts/kesai/run_evals_in_job.sh`:
+  nuPlan reactive and non-reactive, self-play, longest6 v2 and AlpaSim (user, 2026-11-29: "when you run eval suites
+  include alpasim"; `eval/scripts/kesai/default_evaluations.sh`), about 80 minutes on an 8-GPU node, each reporting
+  its result to wandb at its end (`eval/README.md`, "On the cluster"). `--mem=0` because the evaluations ask for a
+  node's whole memory. A run stopped before its last step is not evaluated. The evaluations of a run that has ended,
+  side by side in `dev`: `RUN_DIR=<absolute run directory> [AFTER_JOB=<training job id>] bash
+  eval/scripts/kesai/submit_run_evals.sh`. longest6 v1 runs only when `EVALUATIONS` names it (user, 2026-11-26). One
+  self-play evaluation by hand: `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
 
 ## 3. Repository map and conventions
 
@@ -1086,6 +1150,12 @@ Conventions:
 The defaults (since 2026-12-01) are the rows down to `extensions.fp8_kernels=native`, with `tensor_sticky` scales and
 Muon. The design table with what each part changes is in `src/policy/README.md`. A model trained with FP8 loads
 without it, and the evaluations run it with bf16 or float32 products.
+
+`extensions.log_replay=true` (off by default) trains the same policy on logged nuPlan and NuRec scenarios beside
+self-play: in a replay worker's sub-environments only the ego is the policy's, every other agent replays its log
+(`src/ppo/README.md`, "Log replay"). It changes the data, not the model. Not trained at full scale yet; on 2 GPUs
+with the store of the whole nuPlan train split and the default ratio of 0.25 self-play's SPS falls by 37 %, the
+rollout being 55 % longer and the update 62 % (section 12 has the numbers and the state).
 
 **Muon** (the user's ablation of 2026-11-26, then the setting `extensions.optimizer=muon`; since 2026-12-01 the
 optimizer of every run, when that setting and AdamW for every parameter went; `src/gpu/muon.hpp`, `src/ppo/README.md`):
@@ -1385,7 +1455,8 @@ sort, three permutations). By part, on one RTX PRO 6000 at 393,216 rows (the tab
     and 23.5 h at 3.55 M SPS, 1.33 times the GPU-hours of `k_0117_3000` (2 h 13 min on 8 GPUs); 150 B 11.7 h,
     75 B 5.9 h, 37.5 B 2.9 h, 18.75 B (that run's number of epochs and optimizer steps) 1.5 h. Half of the time
     is rollouts (11.9 h of the 300 B). The other half follows what the filter keeps: 21 h for 300 B at 0.8 times
-    `k_0117_3000`'s kept share, 26.5 h at 1.25 times.
+    `k_0117_3000`'s kept share, 26.5 h at 1.25 times. Measured by `k_0122_3000` (section 1.7): 22 h 34 min at
+    3.70 M SPS, 1.27 times the GPU-hours, with rollouts of 1.13 s on average (11.3 h) and 11.3 h of updates.
 
 ### 6.2 Simulator
 
@@ -2164,7 +2235,9 @@ cache. `eval/README.md`, "What was changed", has the details. On kesai the copie
 (`/dev/shm`; user, 2026-12-04, section 11): that takes 3 to 5 s, and the 89 GB beside the 207 GB of 384 workers are
 a third of a node's memory. `STAGE_DIR=/tmp`, the node's 1 TB local SSD, takes 20 s to fill and no memory, and the
 simulations take the same time (jobs 13009 and 13007): for a job with less memory. CephFS itself delivers 14 to
-18 GB/s to a node that has not read the files (job 12990).
+18 GB/s to a node that has not read the files (job 12990). The maps are copied without their modes (`cp -r
+--no-preserve=mode`, 2026-12-05): kesai's are read-only, folders and files, and job 13361's copies kept that, so its
+last `rm` printed "Permission denied" for every map file (harmless there: Slurm removes a job's `/dev/shm` with it).
 
 | Val14 of `k_0117_3000` on `rtx-01` | Job | Simulations | Whole job | `scenarios.csv` against job 12709 |
 |---|---|---|---|---|
@@ -2377,6 +2450,32 @@ approval of exactly this:
   log-replay item. They read the user's checkouts `123Drive`, `py123d` and `alpasim-training` and the data folders
   `/cephfs/data/nuplan` and `/cephfs/data/nurec`, and write only under `experiments/` in the project folder. The
   conversions that write into `/cephfs/data/nuplan` are the user's own to run (section 12);
+- (user, 2026-12-05, "copy the new code to the cluster (i cant commit currently) and do a training run. the higher
+  time is fine. We will see how it goes", then "do the nuPlan only run now") one 8-GPU training of the uncommitted
+  log-replay code in `dev`, `k_0123_3000` (`k_0117_3000`'s command with log replay on the nuPlan train split,
+  section 12), and its five evaluations (nuPlan reactive and non-reactive, longest6 v2, self-play, AlpaSim);
+- (user, 2026-12-05, "submit this as well with another seed", to the offer of a run of 4 + 4 GPUs over `rtx-01` and
+  `rtx-06`, then "just do a 7 gpu run then instead of a 2x4") `k_0123_1000`: `k_0123_3000` with `train.seed=1000`
+  as 7 ranks on one 7-GPU node in `dev`, and its five evaluations (the two nuPlan ones on a 7-GPU node);
+- (user, 2026-12-06, "once you think you have identified a working fix apply it and start an 8 gpu run to test it")
+  `k_0124_3000`: `k_0123_3000` with the fix of the route's end (section 12), one 8-GPU training in `dev`, and its
+  five evaluations;
+- (user, 2026-12-06, "ok also queue a 7 gpu job", to the offer of a 7-GPU run that starts sooner) `k_0124_1000`:
+  `k_0123_1000` with the fix, 7 ranks on one 7-GPU node in `dev`, and its five evaluations (the two nuPlan ones on a
+  7-GPU node);
+- (user, 2026-12-06, "ok implement the change with the goals and test it on either 7 or 8 gpu node", after the
+  downsides of replay goals as sparse as self-play's) `k_0125_1000`: `k_0124_1000` with the replay goals 35 to 350 m
+  apart, 7 ranks on one 7-GPU node in `dev`, its tree's build and tests before it, and its five evaluations (nuPlan
+  and self-play in the training job, longest6 v2 and AlpaSim on 8-GPU nodes);
+- (user, 2026-12-06, "yes queue the red light as well. if there is a free node use 7 gpu, else 8", to the offer of a
+  run with the red-light rule by lane) `k_0126_3000`: `k_0125_1000`'s settings with
+  `extensions.red_light_rule=lanes`, on 8 GPUs in `dev` (no node was free), and its five evaluations in its training
+  job;
+- (user, 2026-12-07, "ok apply a fix and then queue another run to test it", to the proposal of the reference's
+  footprint test counted only for a light that governs the agent's lane) `k_0127_1000`: `k_0125_1000`'s command
+  with the fixed `extensions.red_light_rule=lanes`, 7 ranks on `rtx-06` or `rtx-01` (a 7-GPU node was free; the
+  rule of 2026-12-06: "if there is a free node use 7 gpu, else 8"), its CPU tests on `rtx-06` first, and its five
+  evaluations (nuPlan and self-play in its training job, longest6 v2 and AlpaSim in `dev` after it);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -2699,39 +2798,23 @@ On the dev PC the studies' records remain:
   section 6.12): "no watchdog needed we want code that has no bugs". Nothing of the kind is built or proposed again.
   This file's reading of it: a hang is answered by finding and removing its cause and by tests and checks that would
   have caught it, not by a guard around the trainer.
+- **A full run evaluates itself in its training job** (2026-12-06): "also in the future can you start evals alls on
+  the same job as the train sequentially then they dont need to requeue". The evaluations of `submit_run_evals.sh`
+  run one after the other in the training's allocation once the run has finished (`EVALUATE=1` of
+  `tools/cluster_train.sbatch`, section 2), in place of jobs of their own that wait for 8-GPU nodes after the
+  training (those of `k_0124_1000` waited more than a day). The decision of 2026-11-23 (side by side in `dev`) stays
+  for a run that has ended without them.
 
 ## 12. Open at the time of writing (2026-11-25, 19:45)
 
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
-- **A local training of `k_0117_3000`'s configuration on the dev PC: `k_0122_3000`, running since 2026-12-04
-  21:13** (user, 2026-12-04: "I would like to train a model based on k_0117_3000 on this local computer with its
-  5090 and Ryzen 9 to see how long it takes and whether it will work."; "I want the 300B run."; the user started
-  it with `experiments/scratch/local_5090/start_local_run.sh k_0122_3000 300000000000`, section 2.3). 300 B
-  samples with half of a rank's rollout and minibatch (sections 6.1 and 6.8), expected to end on 2026-12-05
-  between 20:30 and 20:45 (23.5 h; 18:15 to 23:45 if the advantage filter keeps 0.8 to 1.25 times
-  `k_0117_3000`'s share). It is the systemd user unit `spc_train_k_0122_3000` and runs the programs of commit
-  8376477 from its run folder (saved before other sessions built uncommitted code in `build/release`). Its log
-  is `experiments/logs/k_0122_3000.log`, and `experiments/scratch/local_5090/progress.py` prints where it
-  stands. A logout or reboot of the PC ends it; the start command resumes it from its last checkpoint. Its first
-  12 epochs are bit for bit those of the probe with this seed (section 6.1).
-  **While it runs** the card has 6.6 GiB free and the rollouts use all 32 threads: no GPU tests and no second
-  `spc_train` or `spc_bench` on the dev PC, builds and CPU tests capped (about `-j 8`). That is this session's
-  request to the other sessions; the user has not ruled on it.
-  **Not on wandb:** it was started without `wandb=true` (the dev PC has no key file, and the start script passes
-  no wandb settings). `spc_wandb follow experiments/k_0122_3000 --project self_play_cpp --group <group> --tag
-  <tag>` beside the running trainer, or `spc_wandb upload` with the same options afterwards, sends every epoch
-  (`src/wandb/README.md`); either needs a key on this PC and the user's word.
-  **When it has ended:** its duration, SPS, kept fraction and final return go into section 1 (`progress.py`
-  prints them; the final return is the mean of its last 1,600 epochs, the samples of `k_0117_3000`'s last 100).
-  Whether and where the model is evaluated is the user's decision (the cluster's suite needs the run folder
-  there).
-  **Not known before its end:** how training goes with a sixteenth of the rows per optimizer step. The full runs
-  of section 1 had 3.1 to 8.4 M rows per step, this one has 196,608, with 16 times the steps for the same
-  samples at the same learning rate. In its first 12 epochs the KL (0.010 to 0.015), the clip fraction (0.19) and
-  the fall of the kept fraction (0.91 to 0.66) were those of `k_0117_3000`'s first 12 epochs (0.009 to 0.017,
-  0.12 to 0.24, 0.92 to 0.58), which had 16 times the samples.
+- **`k_0122_3000`, the 300 B run on the dev PC, finished on 2026-12-05 at 19:47 (section 1.7): not evaluated,
+  not on wandb.** Both wait for the user's word. wandb: it trained without `wandb=true`, and the dev PC has no key
+  file; `spc_wandb upload experiments/k_0122_3000 --project self_play_cpp --group <group> --tag <tag>`
+  (`src/wandb/README.md`) sends it from where a key is. Evaluations: the cluster's suite
+  (`eval/scripts/kesai/submit_run_evals.sh`) needs the run folder there (the model is 16 MB).
 
 - **AlpaSim of the released weights (opengigaflow v1.0.0: the reference's run 0085, seeds 1000, 2000 and 3000), to
   compare with the numbers of their own evaluation** (user, 2026-12-04: "Is is possible for you to eval the
@@ -2766,17 +2849,543 @@ item here when it is settled.
   reproduces to the digit and applies scene by scene): seed 2000 score 84.06, 10.65 km per infraction (7 rollouts);
   seed 3000 82.32, 6.18 km (12 rollouts). It has no run of seed 1000 there.
 
-- **Log-replay training: in work, nothing of it trains yet** (user, 2026-12-04; the decisions are in section 11,
-  the approval for the data jobs in section 9.2).
-  *State (2026-12-04, 20:00).* Stage 0's code is done: the scenario store, its packer `spc_replay_pack` and
-  their tests (`src/replay/README.md` has the format, the commands and what was measured; `tests/replay`). A tape
-  of the store holds, per frame, the state the reference's replay shows for the replayed agents, and the tests
-  compare it with the reference bit for bit at every frame, on the four NuRec scenes of `tests/golden/alpasim`, on
-  synthetic scenarios and on six real nuPlan scenarios joined to the Pittsburgh city map. Next: the tape
-  environment in `sim/` (stage 1), not started. Data: step 2a is done (200 scenarios, 18:23), step 2b runs as job
-  13080 since 19:10 (about 540 files a minute, so about five hours for 170,000), step 3 (NuRec) is not run.
-  Once 2b and 3 are done: the pack as a CPU job on `low` (`src/replay/README.md` has the command; the output
-  `experiments/log_replay_store`), then `spc_replay_pack check`.
+- **Log-replay training: the first full run, `k_0123_1000`, failed at self-play (score 0.0008 against 0.78): the
+  goal at a route's end paid again at every step, and the advantage filter then trained on about 1 % of the
+  self-play rows. Fixed (`extensions.log_replay_retire_at_route_end`): with the fix, `k_0124_1000` scores nuPlan
+  non-reactive 0.9057 and reactive 0.9130 (`k_0117_3000`: 0.8780 and 0.9066), but self-play 0.63 in training (0.78):
+  in its last 40 % the replay rows' advantages grow to 2.5 times self-play's (job 13482) and the filter keeps 5 % of
+  the self-play rows. `k_0124_3000` waits for an 8-GPU node (job 13457)** (user, 2026-12-04; the decisions are in
+  section 11, the approvals for the data jobs and for these runs in section 9.2).
+  *State (2026-12-05, 12:45).* Stages 0 to 3 are written and tested, all of it uncommitted in the dev PC's working
+  tree. On the store of the whole nuPlan train split a 2-rank training collects 7.10 M self-play steps per second
+  against 11.31 M without the option (-37 %): the rollout takes 55 % longer and the update 62 % (job 13172, below).
+  A full run takes about 3 h 30 min instead of `k_0117_3000`'s 2 h 13 min. Most of the difference is the update's:
+  the advantage filter keeps 74 % of the replay rows and 31 % of the self-play rows, so 43 % of what the update
+  trains on is replay data (`log_replay/kept_share`) where 20 % of the rows are; whether that share falls as the
+  policy learns the logged scenes, eight epochs do not show. The user kept it (2026-12-05: "the higher time is
+  fine. We will see how it goes"; the alternatives were a filter that keeps replay rows as often as self-play
+  rows, about 3 h, and a lower `extensions.log_replay_ratio`) and, NuRec not being converted, chose a run on the
+  nuPlan split alone ("do the nuPlan only run now").
+  - **The full run `k_0123_3000`** (job 13250, submitted 2026-12-05 12:41 to `dev`), cancelled with its five
+    evaluations on 2026-12-06 before it started: its code had no fix of the route's end (user: "yes do all three").
+    It waited for an 8-GPU node. The two that freed in the afternoon (`rtx-04` at 13:49, `rtx-05` at 16:04, their
+    jobs cancelled by their owner) went to jobs submitted before it: another user's CPU-only jobs, which held 72
+    CPUs of `rtx-04` until 16:32, and two 8-GPU jobs of a third user that had waited for a dependency (section 9.1:
+    a job's place is fixed when it is submitted). One more of those is ahead of it; at 17:00 Slurm's estimate from
+    the time limits was 2026-12-07 19:27. `k_0117_3000`'s command (job 12477) with `extensions.log_replay=true`, the
+    project folder's `experiments/log_replay_store_nuplan` as `extensions.log_replay_store_dir` and
+    `extensions.log_replay_dataset_weights=nuplan=1` (the default names NuRec, which that store refuses), run
+    directory `experiments/k_0123_3000`, wandb group `log_replay` and tag `nuplan_only_300b`; `--mem=320G` (the
+    store's 67 GB in `/dev/shm`, about 6 GiB per rank) and a limit of 6 h. Against `k_0117_3000` the printed
+    configuration differs in nothing else (`--print-config` against its `config_full.yaml`); the code differs by
+    commit 2de5c1b's kernels and simulator (`k_0121_1000`, section 1.1), the fix of the MFU count (logging only),
+    the evaluations' changes and the uncommitted log-replay code. Its programs are the tree's tested build
+    (`spc_train` of job 13176, the others of job 13177), copied into the run directory's `programs/` with
+    `built_from.txt` and the tree's file list (`tree_files.sha256`), so the run and its evaluations keep them
+    whatever the tree holds later. The five evaluations (jobs 13251 to 13255: nuPlan reactive and non-reactive,
+    longest6 v2, self-play, AlpaSim) wait for the training (`afterok`) and run the same programs (section 9.3). The
+    training reads the CARLA maps from the tree (`SPC_RESOURCE_ROOT`) and the evaluations run from the tree's
+    `eval/`, so the tree stays until they have ended. Expected: about 3 h 30 min, 300 B self-play and about 75 B
+    replay samples. `k_0117_3000`'s evaluations to compare with (section 1.2): nuPlan reactive 0.9066 and
+    non-reactive 0.8780, longest6 v2 61.57, self-play 182,778 km per infraction (96 infractions in 80,000 scenarios;
+    the new run's evaluation has 20,000, so about a quarter of the infractions and a counting error near 20 %),
+    AlpaSim 0.8138 (checkout b04a6ad, job 13030; 0.7338 in the table is b52dbf2's).
+  - **`k_0123_1000`** (job 13360, submitted 2026-12-05 17:10; evaluations 13361 to 13365): the same with
+    `train.seed=1000` as 7 ranks on `rtx-01` or `rtx-06`, whichever frees first (`--ntasks=7 --gres=gpu:7
+    --cpus-per-task=68 --mem=320G`, the 8-GPU nodes excluded; wandb tag `nuplan_only_300b_7gpu`). Not exactly
+    `k_0123_3000`'s training: the sizes are per rank, so 7 ranks collect 7/8 of the rows of an epoch, the gradient
+    is the mean of 7 ranks, and the same 300 B samples take 2,554 epochs instead of 2,235. The user chose it instead
+    of a run of 4 + 4 GPUs over both nodes (job 13353, cancelled before it started). Its two nuPlan evaluations run
+    on a 7-GPU node (`--gres=gpu:7`, section 9.3), the other three on an 8-GPU node; of those, longest6 v2 and
+    self-play (13363, 13364: CARLA's towns, where it scores 0.0008 in training) were cancelled on 2026-12-06,
+    AlpaSim (13365) waits. Its programs are copies of `k_0123_3000`'s. It started at 18:42 on `rtx-06`: the store
+    copied into `/dev/shm` in 24 s, mapped in 2.1 s, its 4 maps loaded in 18.2 s; rank 0 bound to 58 CPUs (4 ranks
+    on its NUMA node).
+    *The run* (2,554 epochs in 1 h 56 min, 18:44 to 20:40, 2.72 s an epoch: rollout 2.21 s, update 0.51 s; on
+    wandb). The advantage filter does not do what the 8 epochs of job 13172 from a trained state showed. Its
+    threshold is 1 % of an average of the largest |advantage| of an epoch (`losses/ema_max`): 12.7 at the first
+    epoch, medians of 42, 51, 54 and 75 in the four quarters of the run (`k_0117_3000`: 3.4 at the first epoch,
+    medians of 9.0, 12.3, 14.5 and 15.6). From 3.4 B steps on the update keeps 1.3 to 14 % of the rows, 63 to 98 %
+    of them replay rows (`log_replay/kept_share`); from 6 B steps on the self-play rows it trains on are, per rank
+    and epoch, 0.07 M in the median (0.02 to 0.25 M; 0.2 to 2 % of them), where `k_0117_3000` trains on 4 to 7.7 M
+    (29 to 62 %). The policy learnt the logged scenes and not self-play. In the last 20 epochs: self-play score
+    0.0008 (`k_0117_3000`: 0.78), 1.25 m/s (5.84), off-road rate 0.31 (0.017), 0.04 goals per episode (6.7),
+    episodes of 63 steps (1,200); in the logged scenes score 0.048, 5.57 m/s, 1.09 goals per episode, collision rate
+    0.065, off-road rate 0.053, red light run 0.126. nuPlan reactive 0.8580 and non-reactive 0.8437 (jobs 13361 and
+    13362, 3 min 29 s and 2 min 34 s; `k_0117_3000` 0.9066 and 0.8780). It loses on speed limits (SLC 0.900 and
+    0.883, against 0.996 and 0.988), time to collision (TTC 0.904 and 0.897, against 0.954 and 0.915), the drivable
+    area (DAC 0.978 and 0.979, against 0.993 and 0.995) and, reactive, at-fault collisions (NAC 0.960, against
+    0.981), and gains on progress along the expert's route (EPAR 0.908 and 0.918, against 0.860 and 0.874; the runs'
+    `overview.csv`): it drives further and less carefully. In the logged scenes 11 to 13 % of the episodes end with
+    a red light run in every quarter of the run (5 % in its first five epochs; the self-play policy of `k_0117_3000`
+    8.7 %, job 13172), and the overspeed penalty per episode grew from 0.009 to 0.125 (per step about 3.5 times: the
+    episodes grew from 14 to 53 steps), while collisions and off-road fell. The large advantages came from the
+    route's end (the fix and its checks below): an ego between the two radii collects `reward_goal` at every step,
+    worth tens with γ = 0.999. At the first epoch `ema_max` is that epoch's own largest |advantage|, of an untrained
+    value function (self-play's is 3.4 there), and 12.7 takes about 20 rewards of 1 in a row (λ = 0.95). Nothing
+    else comes near that: an infraction ends the agent's episode (at most about -5), the shaping terms are a few
+    tenths a step at most, and two goals lie at least 20 m apart, so it is most likely the same goal reached again,
+    which only the route's end allows. The filter also keeps only the replay rows of the largest advantages, so the
+    replay training is skewed toward them as well. Because the update normalises the advantages per minibatch, a
+    threshold of its own for each kind of row would still leave such replay rows the scale of every minibatch.
+  - **The fix of the route's end** (2026-12-06; user, to the offer of a check of the logged drivers, the fix behind
+    an option with a 2-GPU check, and the cancellations: "yes do all three").
+    `extensions.log_replay_retire_at_route_end` (true by default; `SimTapeOptions.retire_at_route_end`,
+    `sim/README.md`): reaching the goal at its route's end
+    ends the ego's episode with that goal's reward, where the reference's replay gives the same goal again until less
+    than 2 m of the route is left. `sim/fast_step.h` replaces the reference's `generate_new_goals_from_route` (the
+    build renames it, as the other replaced functions), so the option holds in both forms of the step; off, every
+    bit is the reference's. Tests: `test_replay_tape` (a scenario of its own, an ego standing 5 m before its route's
+    end: the reference pays the goal at every step, with the option the first step ends the episode; every scenario
+    otherwise the reference's, in both forms of the step), `test_tape_worker` (that ego: 39.9 goals per episode by
+    default, 0.70 with the option), the config, goldens and start-up lines. The dev PC's whole suite passes (104
+    tests, 2026-12-06).
+    *The check* (jobs 13454 and 13456, 2026-12-06 00:22 to 00:36: 2 ranks each from scratch on `rtx-01` and
+    `rtx-06`, seed 1000, the nuPlan store, `train.stop_after_epochs=150`, 5.0 B self-play steps; the new tree's
+    `experiments/scratch/ab_retire_false`, `ab_retire_true`), means over the epochs named:
+
+    | | epoch 0 | 10 | 28 to 31 | 70 to 79 | 140 to 149 |
+    |---|---|---|---|---|---|
+    | `losses/ema_max`, without the fix | 10.3 | 14.5 | 27.0 | 43.0 | 46.5 |
+    | with the fix | 6.5 | 4.3 | 4.5 | 5.8 | 7.0 |
+    | self-play rows kept, without | 80 % | 17 % | 3.6 % | 1.1 % | 0.8 % |
+    | with | 85 % | 54 % | 37 % | 29 % | 29 % |
+    | replay rows kept, without | 96 % | 42 % | 24 % | 15 % | 14 % |
+    | with | 97 % | 75 % | 69 % | 71 % | 67 % |
+    | value loss, without | 0.45 | 0.10 | 0.23 | 0.50 | 0.79 |
+    | with | 0.45 | 0.04 | 0.03 | 0.04 | 0.06 |
+
+    Without the fix the run is `k_0123_1000` again (`ema_max` 43 at epoch 30, self-play rows kept 1.6 %); with it
+    the maximum stays near self-play's (`k_0117_3000`: 3.3 to 4.6 over its first 150 epochs) and self-play keeps
+    about 30 % of its rows. At 5.0 B steps the self-play score is 0.0149 with the fix and 0.0000 without (episode
+    return -0.13 and -0.35). The replay rows are still kept about twice as often as the self-play rows, as in job
+    13172 from a trained state (74 against 31 %; the user kept that on 2026-12-05).
+    *What the logged scenes give an ego* (`tests/env/replay_audit.cpp`, a measurement program beside
+    `env_throughput`, on the dev PC's 200-scenario sample of the train split, `experiments/scratch/
+    log_replay_sample/store`, with the replay workers' config; 3,000 episodes each). The route's end lies within the
+    first set of goals in 18.5 % of the episodes (fewer than three goals placed). The goal's reward in consecutive
+    steps, which only the same goal reached again gives (two goals lie at least 20 m apart): 0.13 % of the episodes
+    with random actions (the longest run 10 steps), 0.57 % with the ego replaying its log (`SimTapeOptions.
+    ego_follows_log`; 9 steps), none with the fix. The logged drivers, scored as the ego: no collision, but 10.3 %
+    of the episodes end with a red light run, 3.1 % off the road and 2.0 % with a stop-sign violation, and their
+    overspeed penalty is 0.057 per episode. That red-light rate is the one `k_0123_1000`'s policy kept in those
+    scenes (11 to 13 %): the light check, not driving (below, "Red lights in the logged scenes"). Where the goals lie: in replay the first goal of a set is 98 m from the ego in the mean (median 95,
+    p90 166; along its route), two in a row 92 m apart (median 87), and 81.5 % of the sets have three goals. In
+    self-play (`replay_audit selfplay 4`: 4,096 sets at the reset on the 128 training maps) a set starts at a
+    random place of the map: its first goal is 285 m from the agent in the mean (median 209, p90 544), two in a
+    row 82 m apart (median 73), one to three goals in equal shares. So replay pays goals more often per step
+    (`k_0123_1000`'s last 20 epochs: 1.09 goals in an episode of 53 steps, self-play 6.7 in 1,200), which is why
+    the filter keeps its rows about twice as often.
+  - **`k_0124_3000`** (job 13457, submitted 2026-12-06 00:28 to `dev`; user, 2026-12-06: "once you think you have
+    identified a working fix apply it and start an 8 gpu run to test it"): `k_0123_3000`'s command with
+    `extensions.log_replay_retire_at_route_end=true` (the new default, set explicitly), run directory
+    `experiments/k_0124_3000`, wandb tag `nuplan_only_300b_retire`. Submitted from the tree of the fix,
+    `experiments/scratch/trees/log_replay_end_goal`: the old tree without its build and job output, plus the 31
+    files that differed from the dev PC's working tree, sent one by one; all 831 files of that working tree checked
+    by checksum (`TREE_FILES.sha256`, `TREE_NOTE.txt`; the audit program and its two simulator additions,
+    `ego_follows_log` and `sim_test_agent_goals`, came later and are in the dev PC's working tree only, whose whole
+    suite passes with them: 104 tests). Its programs are that tree's build of job 13459 (the
+    change's tests in full and the whole suite on `rtx-06`), pinned in `programs/` before the run starts. Every
+    8-GPU node is busy: at 00:28 Slurm's estimate from the time limits was 2026-12-07 19:23. Its five evaluations:
+    jobs 13461 to 13465 (nuPlan reactive and non-reactive, longest6 v2, self-play, AlpaSim; `afterok`, the run's
+    pinned programs). It ran from 14:30 to 17:28 on `rtx-00` (2 h 58 min). nuPlan reactive 0.9070, non-reactive
+    0.9111, longest6 v2 64.37, self-play 171 infractions over 4.16 M km, 24,337 km per infraction (`k_0117_3000`
+    182,778), lane-centre rate 0.8287 (section 1.2); AlpaSim failed in every scene (job 13465; "AlpaSim without its
+    renderer" below).
+  - **`k_0124_1000`** (job 13460, submitted 2026-12-06 00:45; user: "ok also queue a 7 gpu job"): `k_0123_1000`'s
+    command (7 ranks on `rtx-01` or `rtx-06`, the 8-GPU nodes excluded, seed 1000) with the fix, tag
+    `nuplan_only_300b_7gpu_retire`, from the same tree, after job 13459 (`afterok`: the project then holds no more
+    than 7 GPUs on those nodes). The only difference to `k_0123_1000` is the fix. Its evaluations, as
+    `k_0123_1000`'s (the two nuPlan ones on a 7-GPU node): jobs 13466 to 13470. Its programs are the same pinned
+    build (identical checksums). It ran from 00:46 to 04:00 on `rtx-06` (the store copied into `/dev/shm` in 24 s):
+    2,555 epochs in 3 h 12 min, 4.5 s an epoch (rollout 2.22 s; update 3.2 s in the first quarter, 0.74 s in the
+    last). Its first 30 epochs against `k_0123_1000`'s: `losses/ema_max` 5.0 at the first epoch (12.7) and 4.8 at
+    the 30th (43.1), self-play rows kept 85 % and 36 % (71 % and 1.8 %), value loss 0.22 and 0.031 (0.23 and 0.47).
+    *nuPlan* (jobs 13466 and 13467, 3 min 22 s and 2 min 35 s; the runs' `overview.csv`): reactive 0.9130
+    (`k_0117_3000` 0.9066, `k_0123_1000` 0.8580), non-reactive 0.9057 (0.8780, 0.8437). Non-reactive is above every
+    run of this repository (best 0.8922, `k_0114_3000`) and of the reference's ten (0.8526 to 0.8864); there the
+    other agents follow their logs, as in the logged scenes. Against `k_0117_3000`, reactive: progress along the
+    expert's route up (EPAR 0.898 against 0.860), speed limits down (SLC 0.979 against 0.996), the rest within 0.01;
+    non-reactive: at-fault collisions (NAC 0.982 against 0.958), time to collision (TTC 0.945 against 0.915), EPAR
+    (0.905 against 0.874) and EIC (0.945 against 0.930) up, SLC down (0.961 against 0.988). Speeding is what replay
+    costs (`k_0123_1000`: SLC 0.900 and 0.883): in the logged scenes the overspeed penalty per step is four times
+    self-play's (0.0015 against 0.00034, last 20 epochs). Another seed and GPU count than `k_0117_3000`: run 0085's
+    three seeds spread 0.003 reactive and 0.010 non-reactive (section 1.2). Longest6 v2 64.32 (job 13468), self-play
+    177 infractions over 2.51 M km, 14,162 km per infraction (job 13469; its agents drove 2.5 km each where
+    `k_0124_3000`'s drove 4.2), lane-centre rate 0.8080; AlpaSim failed in every scene (job 13470, below).
+    *Training*, medians by quarter of the run and of its last 20 epochs, against `k_0117_3000` (8 GPUs, seed 3000,
+    no replay) and `k_0123_1000` (without the fix):
+
+    | | Q1 | Q2 | Q3 | Q4 | last 20 epochs |
+    |---|---|---|---|---|---|
+    | `losses/ema_max` | 11.2 | 14.6 | 17.9 | 35.1 | 34.7 |
+    | `k_0117_3000` | 9.0 | 12.3 | 14.5 | 15.6 | 15.9 |
+    | `k_0123_1000` | 42.4 | 51.0 | 53.5 | 74.6 | 76.1 |
+    | self-play rows kept | 37 % | 32 % | 24 % | 4.8 % | 5.4 % |
+    | `k_0117_3000` | 44 % | 39 % | 34 % | 30 % | 29 % |
+    | `k_0123_1000` | 0.8 % | 0.9 % | 1.2 % | 0.3 % | 0.3 % |
+    | replay rows kept | 61 % | 55 % | 47 % | 17 % | 17 % |
+    | replay share of the kept rows | 34 % | 35 % | 37 % | 50 % | 49 % |
+    | value loss | 0.12 | 0.16 | 0.21 | 0.53 | 0.50 |
+    | `k_0117_3000` | 0.054 | 0.089 | 0.11 | 0.13 | 0.13 |
+    | self-play score | 0.43 | 0.57 | 0.63 | 0.63 | 0.63 |
+    | `k_0117_3000` | 0.45 | 0.67 | 0.74 | 0.78 | 0.78 |
+
+    At the end in self-play (last 20 epochs; `k_0117_3000` in brackets): return 3.71 (5.67), 4.76 goals per episode
+    (6.71), 4.64 m/s (5.84), collision rate 0.072 (0.076), off-road 0.039 (0.017), red light 0.016 (0.004), 12.9 km
+    per infraction (23.7; 1,669 m and 0.129 infractions per episode against 2,103 m and 0.089). Its km per
+    infraction by tenth of the run (medians): 1.2, 6.0, 8.5, 9.5, 10.2, 12.1, 14.0, 16.9, 13.6, 12.1 (`k_0117_3000`:
+    0.1, 8.8, 13.1, 14.4, 14.7, 17.0, 19.1, 21.0, 23.7, 24.6), so it fell back when the replay rows took over the
+    filter. These are training numbers (sampled actions, the training's coefficients and time step); the measure
+    that counts is the self-play evaluation's (section 8.3; job 13469). In the logged scenes (`k_0123_1000` in
+    brackets): collision rate 0.008 (0.065), off-road 0.003 (0.053), red light run 0.025 (0.126; the logged drivers
+    0.103, above), 0.64 goals in an episode of 60 steps (1.09 in 53), 5.3 m/s (5.6). The fix held for the first
+    half: the filter's maximum and the self-play rows kept stayed near `k_0117_3000`'s. Then each epoch's own
+    largest |advantage| (from `losses/ema_max`, an EMA of weight 0.25) left `k_0117_3000`'s 14 to 16: medians of
+    15.6, 17.9, 22.1, 36.6 and 36.0 in the sixth to tenth tenth of the run (`k_0117_3000` 13.7 to 15.7). In the last
+    quarter the update kept 5 % of the self-play rows and half of what it trained on was replay data, and the
+    self-play score stayed at 0.63 from the third quarter on. The value loss rose while the explained variance rose
+    too (0.984 to 0.992): the value loss over (1 - explained variance), which goes with the returns' variance, grew
+    fivefold from the third quarter to the fourth and is seven times `k_0117_3000`'s, so a small set of rows has
+    large returns.
+    *Which rows* (job 13482, 2026-12-06 04:11, 4 min on `rtx-06`; the tree's `experiments/scratch/adv_probe.sbatch`,
+    output in its `experiments/scratch/adv_probe/13482`): one rank continues from the run's final state (its
+    programs, weights and trainer state) for 6 epochs at a learning rate below 1e-8, three ways. Each epoch's own
+    largest |advantage| in epochs 2 to 5: log replay as in the run 36 to 38, log replay off 13 to 15 (`k_0117_3000`
+    16), replay with `extensions.log_replay_at_fault_collisions_only=true` 35 to 46. So the large advantages are
+    replay rows', and not those of collisions the ego is not at fault for. The value loss is 0.41 with replay and
+    0.09 without; with the replay rows' share of the valid rows (23 %), their mean value is about 8.6 against
+    self-play's 2.4 (self-play episodes fresh from a reset; the run's own were higher) and their value loss about
+    1.5. The likely reason: a replay episode is a window of at most 66 steps of 0.3 s (60 on average) in a problem
+    of γ = 0.999, a horizon of 1,000 steps, and it ends in a truncation that bootstraps with γ·V, so about 94 % of a
+    replay row's value is the critic's own estimate at the log's end: the value of driving on at the logged scenes'
+    rate of reward. Replay pays 2.7 times as many goals per step as self-play (0.0107 against 0.0039; the goals'
+    geometry above) and 2.6 times the reward (0.0081 against 0.0031), and the values follow (8.6 against 2.4). An
+    episode that ends in a terminal (a collision, off the road, the goal at the route's end) falls from such a value
+    to about 0. One threshold for both kinds of rows then keeps replay rows over self-play rows (17 % against 5 % in
+    the last quarter). Which replay rows exactly (the route's end, collisions, the first steps of an episode) the
+    probe does not show.
+  - Stage 0, the scenario store and its packer `spc_replay_pack`: `src/replay/README.md` (format, commands, what
+    was measured). A tape holds, per frame, the state the reference's replay shows for the replayed agents; the
+    tests compare it with the reference bit for bit at every frame.
+  - Stage 1, the tape environments (`sim/replay_tape.h`; `sim/README.md`, "Tape environments"): an episode is, bit
+    for bit, the first episode of a reference environment created on the same scenario with the same seed
+    (observation rows, rewards, terminals, truncations, masks, agent states, the episode's log; `test_replay_tape`
+    on 15 scenarios, on the dev PC's six real nuPlan scenarios and on the cluster's 200). One difference, in rows
+    that nothing trains on (mask 0, terminal 1): an ego that was removed at the end of its route sees no partners
+    where the reference lists the agents parked with it at the invalid position. `tests/replay/mutate_replay_tape.py`
+    changes one place of that code at a time and requires the test to fail (163 mutations: 144 caught, 19
+    equivalent, each with its reason).
+  - Stage 2, the trainer (`src/ppo/README.md`, "Log replay"; `src/env/README.md`, "Tape workers";
+    `src/config/README.md`): tape workers in the env pool beside the self-play workers, the five settings
+    `extensions.log_replay` (false), `log_replay_store_dir`, `log_replay_ratio` (0.25: 4 replay workers beside the
+    16 self-play workers of an env batch), `log_replay_dataset_weights` (`nuplan=0.9,nurec=0.1`) and
+    `log_replay_at_fault_collisions_only` (false; the user's ablation), the `log_replay/*` metrics, and the
+    advantage filter's counts per source. A line's `step`, `SPS`, the schedules and `environment/*` are self-play's
+    alone; the replay rows are trained on beside them.
+  - Stage 3, speed (`sim/README.md`: "The lean step", "The store's pages", "What a replay row costs"):
+    - The lean step: a replay step reads its replayed agents from the tape's frame block instead of copying each
+      into an `Agent` struct, and what is the same for a whole scenario is done once, at its switch. The bits stay
+      the reference's: every case of `test_replay_tape` runs lean and is compared with the reference, and one
+      steps a lean worker beside a copying one. `log_replay/lean_step_fraction` is 1 in a training.
+    - Every rank maps all pages of the store when it opens it (`sim_replay_store_populate`). Left to the steps,
+      the first touches of the tapes (on CephFS a page fault per 4 KB page, and the ranks' faults wait for each
+      other) slowed the first six epochs of a run (job 13166: 1.42 M SPS in the first epoch, 6.95 M in the
+      eighth; with the populate 6.84 M in the first). From CephFS one rank maps the store in 7 s, two at once take
+      38 to 44 s each, eight at once 190 s each; from a copy in tmpfs eight take 2 s (jobs 13172, 13174). So
+      `tools/cluster_train.sbatch` copies the store into the job's `/dev/shm` when the option is on
+      (`tools/stage_log_replay_store.sh`; Slurm gives every job a private one and removes it with the job) and
+      hands the trainer the copy, in 20 s on a node that holds the store in its page cache (job 13175).
+      `LOG_REPLAY_STAGE=no` reads the store where it is. CephFS gave 0.53 GB/s to one stream and 0.74 GB/s to
+      eight that bypass the page cache, so a node without the store in its page cache takes one to two minutes
+      (not measured).
+    - A replay row on one thread: 4.3 ms per 1,024 rows on the whole split against 2.17 ms for self-play, 2.0
+      self-play rows (before the lean step 2.3, on 200 scenarios). What is left is memory: the egos of 169,726
+      scenarios stand at as many places, so the map data around each comes from memory, where a self-play row
+      shares it with its scene. With the tapes in the memory of the step's own NUMA node a step took 3.96 ms, on
+      the other node 4.47 ms (job 13174). The staged copy lies on both nodes in turn, so every rank reads half of
+      its tapes from its own node; a copy per node would save another 6 % of a replay row for 67 GB more memory
+      (not done).
+  - The `gpu` tests cannot run on the dev PC, whose GPU trains `k_0122_3000` until about 2026-12-05 20:45, and the
+    cluster's clone is at 8376477. They ran on `rtx-01` from a copy of the uncommitted tree (section 9.1's recipe:
+    the clone's `git archive HEAD` in the project folder's `experiments/scratch/trees/log_replay`, then the 133
+    files that differ from that commit sent one by one and compared by checksum, `TREE_FILES.sha256`). Jobs 13142
+    (2026-12-04, after stage 2), 13167 (2026-12-05 00:57, after the lean step) and 13177 (01:49, after the populate
+    and the staging; the tree's `experiments/scratch/log_replay_tests.sbatch`) built it without a warning and passed
+    the tests of the change in full and then the whole suite (104 tests; `eval_python_tests` is skipped there).
+    Among them is `test_trainer_log_replay` (the trainer with the option on a test store: what counts as a step,
+    the metrics, reproducibility, every collection mode, resume, off means identical, start-up lines and refusals,
+    two ranks). The dev PC's CPU suite passes too (80 tests, 2026-12-05 01:50), and the replay tests pass with the
+    200 real scenarios (job 13172). The jobs from that tree ran in `dev` with limits of 15 to 40 minutes, as
+    `tools/cluster_build_test.sbatch` does: in `low` they were planned hours ahead behind another user's jobs. Logs
+    in the tree's `experiments/logs/`. **Delete that tree once the code is committed and pulled and
+    `k_0123_1000`'s AlpaSim evaluation (13365, which runs from its `eval/`) has ended**; the same for the tree of
+    the fix, `experiments/scratch/trees/log_replay_end_goal`, once `k_0124_3000` and its evaluations have ended.
+  - Two ranks from `k_0117_3000`'s final state, 8 epochs, the option off and on in turns (job 13172, 2026-12-05
+    01:31, `rtx-01` with another user's jobs on it, 2 GPUs, 60 CPUs per rank; the tree's
+    `experiments/scratch/log_replay_populate.sbatch`; weights `nuplan=1`, the store read from CephFS, most of its
+    pages in the other NUMA node's memory); means of epochs 3 to 8, of two runs where there are two values:
+
+    | | SPS, M | Epoch, s | Rollout, s | Update, s | Rows kept | MFU, % |
+    |---|---|---|---|---|---|---|
+    | off | 11.33, 11.29 | 2.96, 2.97 | 1.22, 1.23 | 1.74, 1.74 | 0.308 | 31.1, 31.0 |
+    | on, the whole nuPlan split | 7.09, 7.10 | 4.73, 4.73 | 1.91, 1.90 | 2.83, 2.82 | 0.382 | 28.4, 28.4 |
+    | on, 200 scenarios (the sample of job 13144) | 7.22 | 4.65 | 1.73 | 2.91 | 0.395 | 29.4 |
+    | on, the 200, before stage 3 (job 13144) | 6.89, 6.88 | 4.87, 4.87 | 1.96, 1.98 | 2.91, 2.90 | 0.395 | 28.0, 28.0 |
+
+    On the whole split the replay workers collect 1.78 M rows per second (`log_replay/SPS`), 84 replayed agents in
+    a step's scene. The self-play policy has not seen such scenes: of their episodes 15.4 % end in a collision,
+    10.2 % off the road and 8.7 % with a red light run (`log_replay/collision_rate`, `offroad_rate`,
+    `red_light_violation_rate`; self-play's collision and off-road rates are 5.5 % and 0.9 %), and the update
+    keeps 74 % of their rows. `log_replay/score` (0.007) says nothing: a route's end is out of reach in 19.8 s. The
+    two runs with the option have the same `log_replay/*` values to the last digit, and `environment/*` is the
+    same with and without it (score 0.574 and 0.576). Estimates for a full run from these: about 3 h 30 min while
+    the kept share stays, about 3 h once the replay rows are kept like the self-play rows (the update then a
+    quarter longer than without the option). Two ranks on a node that was not idle: a first look, not the
+    measurement of a full run.
+  - Chosen while implementing, not yet seen by the user: a ratio as the setting (not a worker count); the names of
+    the metrics (also `log_replay/lean_step_fraction`); that a line's `step` and `SPS` count self-play alone, so
+    that a run with the option has the x axis and the schedules of the run without it; that the job script copies
+    the store into the job's memory.
+  - Answered (user, 2026-12-05: "yes do all three", to retiring the ego at its route's last goal; the fix above):
+    with random reward coefficients a goal counts as reached within a drawn radius of 2 to 12 m, but the ego is
+    retired only within `env.goal_radius` (2 m) of its route's end, and the goals of a route that is nearly used up
+    are aligned to its end. An ego that stands or creeps between those two radii of the route's end reaches the same
+    end goal again at every step, `reward_goal` each time. On the dev PC's sample (six nuPlan scenarios, four NuRec
+    scenes) the routes are 288 to 957 m long and 277 to 947 m of them lie ahead of the ego at the start, so the end
+    is out of reach in most 19.8 s episodes, but not on a fast road with a short route. Whether to retire the ego at
+    its last goal instead is the user's call; how many scenarios of the full store have their route's end within
+    reach can be counted from the store.
+  - A 2-rank run through `tools/cluster_train.sbatch` with the store staged (job 13176, 10 epochs from
+    `k_0117_3000`'s final state): the copy took 43 s beside another job that copied the same store, each rank mapped
+    it in 1.4 to 1.6 s, 6.92 M SPS in the first epoch and 7.12 M on average from the third, `profile/host_memory_gib`
+    74 for the two ranks with the store counted once.
+  - **`k_0125_1000`** (job 13550, submitted 2026-12-06 12:20; user: "ok implement the change with the goals and test
+    it on either 7 or 8 gpu node"): `k_0124_1000`'s command with `extensions.log_replay_min_goal_spacing=35
+    extensions.log_replay_max_goal_spacing=350`, tag `nuplan_only_300b_7gpu_retire_spacing35_350`, run directory
+    `experiments/k_0125_1000`. The spacing, chosen to pay self-play's goals per km driven: with the logged ego on
+    the dev PC's 200-scenario sample (`replay_audit tape ... expert retire spacing=<min>,<max>`, 3,000 episodes
+    each) 20 to 200 m give 5.63 goals per km, 30 to 300 3.25, 35 to 350 2.59, 40 to 400 2.05, 50 to 500 1.51, 60 to
+    600 1.08; the policy drives further in a window than the logged drivers (101 against 76 m) and got 6.35 with 20
+    to 200 m, 1.13 times their 5.63, so 35 to 350 should give it about 2.9, self-play's 2.85 (`k_0124_1000`) to 3.2
+    (`k_0117_3000`). The first goal then lies 156 m ahead in the mean (98 before; self-play's first goal 285 m,
+    straight line), two in a row 117 m apart (92). From the scratch tree
+    `experiments/scratch/trees/log_replay_goal_spacing` (`log_replay_end_goal` without its build plus the 43 files
+    that differed from the dev PC's working tree, all 835 checked by checksum, `TREE_NOTE.txt`), after its build and
+    tests (job 13545, 2026-12-06 11:23 to 11:42 on `rtx-01`: no build warning, every test of the change passes, the
+    whole suite 104 of 105; the one failure, twice, is `test_tape_worker`'s check that reading every page of a
+    freshly opened store takes no page fault, 1 fault, which passed in job 13459 on `rtx-06` and on the dev PC and
+    which nothing of this change touches; job 13549 ran the previous tree's binary of that test on `rtx-01`: the
+    same 1 fault, so the node, not the code). The first submission, job 13546 behind job 13545 (`afterok`), was
+    cancelled with its evaluations 13547 and 13548 and submitted again without the dependency. Its first evaluations
+    run in the training job after the training (`EVALUATE=1`, section 11): nuPlan reactive and non-reactive and
+    self-play, the latter on 7 shards (`GPUS_PER_NODE=7`: the same 20,000 scenarios over 7 ranks, so the rate
+    compares with the 8-shard evaluations and single scenarios do not); `--mem=480G` for them. longest6 v2 and
+    AlpaSim need 8 GPUs: jobs 13551 and 13552 in `dev` (`afterok`). Against `k_0124_1000` it changes only the replay
+    goals' spacing. It started at 11:47 on `rtx-01` (the store copied in 24 s). Its first 93 epochs pay 2.8 to 3.0
+    replay goals per km driven (the policy's distance per replay episode growing from 13 to 76 m), as the
+    calibration expected (`k_0124_1000`: 6.35 at its end). The training ended at 15:28 (2,555 epochs, 3 h 41 min with
+    the build), the three evaluations in the job took 20 min (`training_finished.txt` was there; the in-job
+    evaluations' first use). *Evaluations* (section 1.2): nuPlan reactive 0.9327 and non-reactive 0.9198, the best
+    reactive score of this repository, inside the reference's ten (0.9166 to 0.9298 reactive, 0.8526 to 0.8864
+    non-reactive: above them); longest6 v2 70.77 (job 13551; `k_0124_1000` 64.32, `k_0117_3000` 61.57); self-play
+    47 infractions over 4.40 M km, 93,514 km per infraction (`k_0124_1000` 14,162; the four self-play runs with
+    Muon 0.98, `k_0109_3000` to `k_0117_3000`, 148,706 to 257,296; 47 carries about 15 %), lane-centre rate 0.8208;
+    AlpaSim failed in every scene (job 13552, below). *Training*, last epoch (`k_0124_1000` in brackets): replay
+    goals per km 2.83 (6.35), `losses/ema_max` 15.5 (34.1; `k_0117_3000` 15.8), rows kept 30 % of all and 29 % of
+    the replay rows (7.8 % and 17 %; `k_0117_3000` 29 %), self-play score 0.765 (0.615; 0.776), return 5.46 (3.64;
+    5.66), self-play km per infraction 22.6 (12.9; 23.7). So the sparser goals did what they were for: the advantage
+    filter keeps rows as in `k_0117_3000`, and self-play's training numbers are near its; in the self-play
+    evaluation it makes half `k_0117_3000`'s km per infraction.
+  - **Red lights in the logged scenes** (2026-12-06; user: "my guess is that the way we define red light infractions
+    in carla maps (extending the lines) leads tonproblems in real maps which are more complex. the challenge is to
+    have a red light infraction test that cant be cheated and has (almost) no false positive."). The check
+    (`drive.h` `check_red_light_footprint`): every light that is red at the step, within 30 m, with a heading within
+    90 degrees of the ego's, whose stop line the segment from 1 m behind the ego's rear to 0.3 m before its front
+    crosses anywhere within the line's length plus 15 m beyond each end (`RED_LIGHT_LATERAL_EXTENSION_M`). A
+    violation ends the ego's episode (`traffic_light_behavior` stop). `replay_audit redlights` (the logged ego on
+    the dev PC's 200-scenario sample, 3,000 episodes, 12.8 % with a violation; the hooks `sim_test_traffic_controls`
+    and `sim_test_agent_lights`): 27 distinct violations in 24 of the 200 scenes. 13 (48 %) cross only the 15 m
+    beyond a line's end, another lane's light; 4 (15 %) cross the line where a green light's own line lies too or a
+    green light governs the ego's logged route, another movement's light at a shared line; 6 (22 %) are on the line
+    of a light that neither governs the route nor is green, also another movement's (the ego's own has none); 3 (11
+    %) are the red light of the ego's route with the ego standing at or creeping over the line (below 2 m/s; 5 of
+    the 27 come in an episode's first two steps, the scene starting with the ego on the line); 1 (4 %) drives
+    through the red light of its route at 5.3 m/s, the only candidate for a real run. In none was the light yellow a
+    step before. The maps: nuPlan's lights control 1.96 lanes each, 23.7 % share their stop line with another light,
+    the lines are one lane wide (median 4.2 m); the CARLA training maps' lights control 4.94 lanes each, none shares
+    a line, and a line spans the approach (median 7.0 m). The 15 m and the missing test of the lane were made for
+    CARLA's one light per approach. Every light of both kinds of maps has its controlled lanes
+    (`TrafficControlElement.controlled_lanes`; only the IDM controller reads them). The rule by lane (user,
+    2026-12-06: "yes try your red light idea"): `extensions.red_light_rule=lanes` (`lines`, the reference's, by
+    default), for the self-play and the replay workers; `sim/README.md`, "Red lights by lane". A light counts only
+    for the agent that enters one of its movement lanes, its centre past the line, while the light is red: a
+    controlled lane that reaches more than 3 m past the line is one, the successors of one that ends before are.
+    While the agent fits a movement lane of a light that is not red (within 1.5 m and 20 degrees: the movements
+    overlap right past a line), that light clears it; an agent on no lane is held to the reference's check; the
+    first check after a reset is not judged (the reference ends an episode at its reset when that check finds a
+    violation, so an ego that starts in a junction would lose its episode). Measured where the controlled lanes lie:
+    on CARLA's training maps 1,407 of 2,239 start within 3 m of their line, 735 end there, 97 neither; in the nuPlan
+    scenes 739, 1,266 and 652 (lines built from nuPlan's stop polygons lie a few metres before the lanes' ends),
+    which is why a lane is classed by where it ends along the light's heading. The logged drivers on the
+    200-scenario sample (`replay_audit tape ... expert retire rule=lanes` and `redlights ... rule=lanes`): 3.2 % of
+    the episodes end with a red light at first (9 violations in 8 scenes, 6 of them the lane association naming an
+    overlapping movement's lane), then with the fit 7 in 6, then, without the lanes after a movement lane (which
+    also catch unlit merges, a right turn from the cross street into the lane after a red straight movement), 1
+    violation in 1 scene, 0.67 % of the episodes: the Boston scene at 4.9 m/s through the red light that the
+    reference's check also gives on the ego's route, a run or a wrong light state. By line: 27 in 24 scenes, 10.3 %.
+    Episodes run 62.8 steps instead of 57.5 (a false violation ends one); off-road (3.1 %) and stop signs (1.9 %) as
+    before. Not caught by lane: an agent that leaves one movement for another inside a junction without ever fitting
+    or being associated with the other's lane. Tests: `test_tape_worker` (an intersection,
+    `replay_store_test_util.hpp` `intersection_scenario`, with both rules: straight on green beside the red arrow of
+    its line, the left turn on that arrow, the neighbouring lane's red light, stopping with the front 1 m over the
+    line, starting in the junction on red, straight on red and on green; with the latch's fresh mark removed the
+    case that starts in the junction loses its episodes), `test_drive_worker`, the config, goldens and start-up
+    lines. Not yet in a training: a run with it is the user's to decide.
+  - **`k_0126_3000`** (job 13593, submitted 2026-12-06 13:10; user: "yes queue the red light as well. if there is a
+    free node use 7 gpu, else 8"): `k_0125_1000`'s settings (the fix of the route's end, replay goals 35 to 350 m
+    apart) with `extensions.red_light_rule=lanes`, seed 3000 as the 8-GPU runs before, tag
+    `nuplan_only_300b_retire_spacing35_350_redlanes`, run directory `experiments/k_0126_3000`. No node was free:
+    every 8-GPU node ran other users' jobs of one to four days, and the project's 7 GPUs on `rtx-01` and `rtx-06`
+    were `k_0125_1000`'s; so 8 GPUs in `dev` (Slurm's earliest estimate for an 8-GPU node 2026-12-07 19:27, behind
+    five 8-GPU jobs of this project). All five evaluations run in its training job after the training (`EVALUATE=1`,
+    `--mem=0`, `--time=8:00:00`). From the scratch tree `experiments/scratch/trees/log_replay_red_lights`
+    (`log_replay_goal_spacing` without its build plus the 36 files that differed from the dev PC's working tree at
+    13:00, all 835 checked by checksum, `TREE_NOTE.txt`). Its CPU tests passed in job 13594 on `rtx-06` (2026-12-06
+    12:47 to 12:55: no build warning, the changed CPU tests in full and the batch script's test pass, every one of
+    the 81 tests labelled cpu; job 13592 had stopped at the toolchain check, whose CUDA probe needs a GPU) (no GPU:
+    the project's 7 were taken; the GPU tests of the change passed on the dev PC, whose whole suite passes, 105
+    tests); the run has no dependency on them, as it waits for its node far longer. Against `k_0125_1000` it changes
+    the red-light rule, the GPU count (8 against 7) and the seed. It got `rtx-00` at 18:13, trained until 21:40 (2,236
+    epochs, 3 h 27 min with the build; `k_0124_3000` 2 h 58 min on the same node, its rollout 2.43 s an epoch against
+    2.57 s here and its update 1.72 s against 2.39 s: this run's update keeps 31 % of the rows, that one's 23 %), then ran nuPlan,
+    self-play and longest6 v2 in the job (30 min); its AlpaSim step failed in every scene, so the job ended with exit
+    code 1 at 22:13 (below). *Evaluations* (section 1.2): nuPlan reactive 0.9324 and non-reactive 0.9342 (the best
+    non-reactive score of this repository), longest6 v2 63.58, self-play 63 infractions over 4.26 M km, 67,687 km
+    per infraction, lane-centre rate 0.8540 (`k_0125_1000`: 0.9327, 0.9198, 70.77, 93,514, 0.8208). The self-play
+    difference is 1.7 standard errors of the two counts (47 and 63), longest6's 7 DS is beyond the 5 that one
+    evaluation resolves, and seed and GPU count differ too. *Training*, last epoch (`k_0125_1000` in brackets): red
+    light runs in the logged scenes 0.0019 of the episodes (0.027, by line), replay episodes 65.0 steps (60.2) and
+    134 m (103), 2.89 replay goals per km (2.83), `losses/ema_max` 14.3 (15.5). *Its self-play return is lower*
+    (medians of the last 20 epochs 5.03 against 5.38, `k_0117_3000` 5.67), from the second tenth of the run on by
+    0.2 to 0.45. All of it is goals: 5.92 against 6.38 an episode (-0.46), while the lane, alignment and overspeed
+    penalties are 0.11 smaller; the agents drive 3 % slower (5.52 against 5.69 m/s) and reach 4.5 % fewer goals per
+    km, with a higher lane-centre rate (0.568 against 0.553). The rule by lane holds in self-play too, and on the
+    CARLA maps it counts far more: in the first epoch, with `k_0124_3000`'s seed, GPU count and so its initial
+    policy, 0.0143 red light runs per agent and episode against that run's 0.0052 by line (collisions, off-road and
+    goals the same), and 0.0154 against `k_0125_1000`'s 0.0046 at the end. A counted run stops the agent for the rest
+    of its 1,200-step episode (`traffic_light_behavior: stop`: masked, no more goals, and it stays where it stopped,
+    right past a stop line, an obstacle that others collide with or queue behind). So the likely cause is the rule,
+    through those stopped cars and a more careful policy; seed and GPU count differ from `k_0125_1000` too.
+    *Why the rule by lane counts more on the CARLA maps* (2026-12-06; user: "why does your method flag more than the
+    old carla one?"; `tests/env/replay_audit.cpp` mode `selfplay_redlights`: two DriveWorkers of a run's self-play
+    config, one per rule, the same seed and actions, the step's own check off and each rule's check run after it,
+    `sim_test_check_red_light`, so the drives are the same at every step; 6,000 steps, 6,144 agent-episodes each, on the
+    dev PC with the runs' models on the CPU): with `k_0125_1000`'s policy the line counts 0.6 % of the agent-episodes
+    and the lane 31 %; with `k_0126_3000`'s the lane 1.1 % and the line 37 %; with random actions 0.45 and 1.2 % (the
+    first epochs: 0.52 and 1.43 %). The two rules count almost disjoint events. What only the lane counts
+    (`k_0125_1000`'s drives, 1,882): 85 % never crossed that light's line, 91 % do not fit the lane, 45 % cross it at
+    90 degrees or more (the reference's heading test excludes those), 93 % in the step the lane association jumped,
+    77 % after leaving the movement of a light entered while not red. In CARLA's junctions the movements of the
+    approaches cross; find_lane_and_offroad scores lanes by distance and heading (0.7 d / 4 m + 0.3 |dh| / pi, 0.05
+    hysteresis), so an agent more than about 1.1 m off its own lane where a crossing lane passes is associated with
+    that lane, whose light is red while its own is green; its own light protects it only while it fits its own
+    lane (1.5 m, 20 degrees). False runs, then, inside the junction. `k_0126_3000`'s policy learned to avoid them by
+    keeping to its lanes and driving slower (its lower return), and, since the lane rule judges only the centre past
+    the line, to stand with its front over the line: what only the line counts on its drives (2,295) is 92 % centre
+    before the line at 1 to 3 m/s. CARLA's own check in longest6 v2 counts 0.144 red light infractions per km for
+    `k_0126_3000` against 0.0064 for `k_0125_1000` (`k_0117_3000` 0.0066, `k_0124_3000` 0.099). So the rule by lane is
+    too strict inside junctions and too lenient at the line; hence its second version (below). The self-play
+    evaluation reports no red light run for any run because its benchmark, as the reference's
+    (`opengigaflow/config/evaluation/benchmark.yaml`), turns the red-light and stop-sign checks off
+    (`disable_red_light_infractions`, `disable_stop_sign_infractions` in `src/eval/benchmark.yaml`): its infractions
+    are collisions and leaving the road (`spc_eval ... eval.disable_red_light_infractions=false` counts red lights).
+  - **The rule by lane, second version** (2026-12-07; user: "ok apply a fix and then queue another run to test it";
+    `sim/README.md`, "Red lights by lane"; `sim/fast_step.h`). The reference's footprint test, latch included, finds
+    the red light; it counts at once for an agent off the lanes or on the light's approach lane (on CARLA's maps the
+    reference's verdicts, a front over the line included), on one of its movement lanes, or on a lane all of whose
+    successors are; where the lane at the line leads to several movements (nuPlan's approach lanes), the movement the
+    agent then follows decides, by fit and not by the lane association: the light's (or another red light's from the
+    same lanes) counts, a sibling movement on green or without a light does not; a light whose lane the agent only
+    crosses in a junction counts nothing, nor does the neighbouring lane's light through the 15 m beyond its line.
+    Measured (`replay_audit`, as above): on the CARLA maps the second version counts a subset of what the line counts,
+    nothing else: random actions 0.42 % of the agent-episodes (the line 0.45 %), `k_0125_1000`'s policy 0.57 % (0.63
+    %), `k_0126_3000`'s 36.8 % (37.5 %: its front over the line); the logged drivers of the 200-scenario nuPlan sample
+    2 violations in 2 scenes (the line 27 in 24): Boston's run at 4.9 m/s and one in Las Vegas at 4.4 m/s straight
+    through the middle of a red line on that light's own lane, no green or unlit movement there, a run or a wrong light
+    state. Tests: `test_tape_worker` (three cases more: a light that controls the approach lane, the front over its line
+    counted; straight on red under it; a left turn on green cutting across the neighbouring lane's connector, on which
+    the lane association names that lane while its light is red, the case of the first version, now uncounted).
+  - **`k_0127_1000`** (job 13712, submitted 2026-12-07 00:50; user: "ok apply a fix and then queue another run to
+    test it"): `k_0125_1000`'s command (7 ranks, seed 1000, 68 CPUs a rank, a 7-GPU node: `rtx-06` and `rtx-01` were
+    free) with the second version of `extensions.red_light_rule=lanes`, tag
+    `nuplan_only_300b_7gpu_retire_spacing35_350_redlanes2`, run directory `experiments/k_0127_1000`: against
+    `k_0125_1000` the rule is the only difference. nuPlan and self-play in its training job (`EVALUATE=1`, 7 shards),
+    longest6 v2 and AlpaSim in `dev` after it (jobs 13713 and 13714, `afterok`). From the scratch tree
+    `experiments/scratch/trees/red_lights_v2` (`alpasim_headless` without its build plus the 12 files that differed
+    from the dev PC's working tree at 00:40, all 835 checked by checksum, `TREE_NOTE.txt`), whose CPU tests passed on
+    `rtx-06` (job 13711, 00:21 to 00:26: no build warning, the changed and related CPU tests in full, the batch
+    script's test, all 81 tests labelled cpu); the dev PC's whole suite passes (105 tests). It started at 00:26 on
+    `rtx-01` (the store copied in 20 s), trained until 04:10 (2,555 epochs, 3 h 44 min with the build; `k_0125_1000`
+    3 h 41 min) and ran nuPlan and self-play in the job (21 min); longest6 v2 and AlpaSim ran from 04:31 to 04:44 and
+    05:08 (`rtx-00`, `rtx-07`); every evaluation reported to wandb. *Evaluations* (section 1.2; `k_0125_1000` in
+    brackets): nuPlan reactive 0.9359 (0.9327; the best of this repository) and non-reactive 0.9265 (0.9198),
+    longest6 v2 72.03 (70.77; inside the 5 DS one evaluation resolves), self-play 57 infractions over 4.35 M km,
+    76,243 km per infraction (47, 93,514: 1.0 standard errors of the two counts), lane-centre rate 0.8448 (0.8208),
+    AlpaSim 0.8853 (0.8770; 8.72 km between at-fault incidents against 5.45). longest6's red lights, counted from
+    `results.csv` (36 routes with 3 traffic seeds, 145 to 157 km driven): 5 in 5 routes (1; `k_0117_3000` 1 and
+    `k_0124_3000` 15 in 8 routes, both trained by line; `k_0126_3000` 21 in 11), 0.034 per km; its collisions with
+    vehicles 8 (34; `k_0117_3000` 60, `k_0124_3000` 31, `k_0126_3000` 22). *Training*, medians of the last 20 epochs
+    (`k_0125_1000` in brackets, `k_0126_3000` after the semicolon): self-play return 5.46 (5.38; 5.03), goals 6.45
+    (6.38; 5.92), 5.72 m/s (5.69; 5.52), red light runs per agent and episode 0.0039 (0.0045; 0.0156), collisions
+    0.077 (0.078; 0.076), km per infraction 22.9 (22.5; 19.6); in the logged scenes red light runs 0.0019 of the
+    episodes (0.027; 0.0020), episodes 65.0 steps (60.2; 65.0) and 139 m (103; 134), 0.40 replay goals (0.29; 0.39),
+    collisions 0.0091 (0.0105; 0.0086). Its self-play return was below `k_0125_1000`'s in the second to fourth tenth
+    of the run (by 0.21 to 0.04) and above it from the fifth on (by 0.05 to 0.15). So the second version does what it
+    was for: on the CARLA maps it counts as the line does and self-play's return and goals are `k_0125_1000`'s
+    again; in the logged scenes it counts as rarely as the first version, 14 times less than the line; no evaluation
+    differs from `k_0125_1000`'s by more than one evaluation resolves, longest6's red lights within the 1 to 15 of
+    the runs trained by line.
+  - **AlpaSim without its renderer** (2026-12-06; `eval/README.md`, "AlpaSim without its renderer"): no AlpaSim
+    evaluation since commit 8088a43 ran a scene (jobs 13365, 13465, 13470, 13552 and `k_0126_3000`'s in-job step).
+    Without the renderer the job still declared the cameras, which AlpaSim refuses; with no camera (`spc_alpasim
+    cameras --headless 1`) the rollouts run, 32 scenes in about a minute on 2 GPUs, but AlpaSim b04a6ad's scorer
+    refuses every headless rollout (job 13652, `k_0117_3000`'s model on `rtx-06`). So the renderer is the default
+    again (`RENDERER=1`), the protocol of every AlpaSim score here: job 13654 (`k_0117_3000`'s first 12 scenes, one
+    GPU on `rtx-06`) gives job 13030's values bit for bit (372 of 372). The five runs' AlpaSim evaluations ran again
+    with it, jobs 13655 (`k_0125_1000`), 13656 (`k_0126_3000`), 13657 (`k_0124_3000`), 13658 (`k_0124_1000`) and
+    13659 (`k_0123_1000`) in `dev` (2026-12-06 22:34 to 2026-12-07 01:01, 35 to 37 min each, all 400 scenes; scores in
+    section 1.2), each reporting to wandb, from the scratch tree
+    `experiments/scratch/trees/alpasim_headless` (`log_replay_red_lights` without its build plus the changed files,
+    all 835 checked by checksum, `TREE_NOTE.txt`). Headless scoring needs a change of
+    AlpaSim's (its first step logs the actors' poses twice when the policy starts at the trajectory's start): the
+    user's call, and then a new baseline, since the headless protocol's start and step times differ.
+  - Next: what to do about the replay rows' larger values and advantages (job 13482 above; the user's call). Replay
+    goals as sparse as self-play's (the user's question of 2026-12-05, the goals' geometry above; the user on
+    2026-12-06: "this sounds good", asking for its downsides): replay pays 6.35 goals per km against self-play's
+    2.85 (`k_0124_1000`'s last 20 epochs). Its costs: a replay window covers about 100 m, so with the first goal as
+    far as self-play's most windows would reach none and the ego would drive on by the critic's estimate of nearing
+    a goal, which may cost part of nuPlan's progress gain (EPAR 0.860 to 0.898 reactive); and a full run to judge it
+    (the trouble starts after epoch 1,300). It should help the speed limits (dense goals pay more per metre, so
+    speeding pays more in replay: the overspeed penalty per step is four times self-play's). Not fixed by it: the
+    goal at a route's end ends the episode in a terminal, while the window's end bootstraps the critic's estimate,
+    so finishing the route costs the ego that estimate (about 8.6 now, 2.4 with sparser goals); the reference does
+    the same; how often it happens is not measured (`replay_audit` can count it). The other options: a filter
+    threshold of its own for each kind of row, advantages normalised per kind of row, a lower
+    `extensions.log_replay_ratio`. Then `k_0124_3000` and the other three evaluations of both runs; the logged
+    drivers' red light runs and off-road episodes in the converted scenes (10.3 % and 3.1 %, the audit above), to
+    look into; the user's answers to the choices made while implementing; the store of both datasets once NuRec is
+    converted (step 3, the user's), and a run with it. The next full run evaluates itself in its training job
+    (`EVALUATE=1`, section 11).
+    Not measured yet: the option off against the commit before on an idle node (the simulator's
+    collision check has one branch more; the runs above give the same 11.3 M SPS as job 13144 did) and the
+    half-scale copy with the option on (section 6.11).
+  Data: step 2 is done: job 13080 converted the nuPlan train split into
+  `/cephfs/data/nuplan/PufferDrive_log_replay/train` (169,726 scenarios; 4 failed, "Route computation failed for
+  ego vehicle"), and job 13157 packed it into the project folder's `experiments/log_replay_store_nuplan` (67.17 GB,
+  no drop; `src/replay/README.md`, "Measured"). Step 3 (NuRec) is not run. The store of a full run is packed from
+  both datasets once it is done (`src/replay/README.md` has the command; the output `experiments/log_replay_store`),
+  then `spc_replay_pack check`.
   *What it is.* Next to the 128 self-play workers of a rank, replay workers whose sub-environments each hold one
   logged scenario: the ego is the policy's, every other agent replays its log, and the rows train together with the
   self-play rows. Off by default (`extensions.log_replay`), and off means today's bytes.
@@ -2793,11 +3402,18 @@ item here when it is settled.
   `log_replay/*` is new.
   *How it is checked.* (1) The reference's replay mode gets its first tests. (2) A tape environment gives the bits
   of the reference's loader and step on the same scenario. (3) A reset by switching tapes gives the bits of a
-  fresh environment. (4) The fast replay step, when it comes, gives the bits of (2).
+  fresh environment. (4) The lean step gives the bits of (2).
   *Stages.* 0 data and the packer; 1 simulator (tape environment, reset by switch, tests, the cost of a replay
   step); 2 trainer (replay workers, the setting, metrics, resume, the off-means-identical test, 2-GPU checks on
   `rtx-01` or `rtx-06`); 3 speed; 4 the full run, after the list of changes against `k_0117_3000` and the user's
   go, with the evaluation suite.
+  *Memory a run with the option needs more:* the rollout holds a quarter more rows, on a rank of the production
+  shape 20,971,520 instead of 16,777,216, so its observations take about 32.2 GiB of device memory instead of
+  25.75 (section 6.8; measured in job 13144: 52.2 GiB allocated on a rank's GPU against 45.5). Each rank loads the
+  store's maps: 2.9 GiB of host memory for the four city maps (measured), about 5 GB more for the 1,201 NuRec
+  scenes (an estimate). The store is mapped by every rank and held once per node: in the job's `/dev/shm`, whose
+  pages count against the job's `--mem` (the nuPlan split: 67 GB, with NuRec somewhat more), or in the page cache
+  when the ranks read it from CephFS. `profile/host_memory_gib` counts it once.
   *Data, which the user runs.* The converter is the user's checkout `/cephfs/home/bjaeger/py123d_flow`
   (`github.com/OpenGigaflow/py123d_flow`, version 0.3.2, commit aae6d5e; "The converter now is here, it was
   renamed"). It is the older checkout `123Drive` (commit 74696f2) without the CARLA stop-line option; for nuPlan
@@ -2859,10 +3475,10 @@ item here when it is settled.
   `f736f22f` and still names the converter as `github.com/vcharraut/123Drive.git` at `d993101e` (whether that
   address still answers after the rename is not checked); the last stage needs a built PufferDrive checkout, and the
   scene files and `metadata.jsonl` are written before it.
-  *Not measured yet:* what a replay ego step costs against a self-play agent step (the estimate of the run time
-  hangs on it), the store's size on the full set (an estimate from the 200 scenarios' agent counts: about 330 KB
-  per scenario, 56 GB in all, which a job stages to `/dev/shm`), the memory of the neighbour cache on the scene
-  maps and the city maps.
+  *Not measured yet:* self-play's SPS with the option off after the changes to the simulator's collision check
+  (one branch more per check; needs an idle machine), the memory and the loading time of the NuRec scenes' maps
+  per rank (the four city maps: 2.9 GiB and 18 s), the staging on a node without the store in its page cache, how
+  the kept share of the replay rows moves over a training.
 - **The nuPlan evaluation is six times faster since commit 449320c, and checked through the site scripts** (user,
   2026-12-04: "Try speeding it up then", and whether more than 384 workers help; section 8.1 has the measurements
   and the answer: no; then "I pulled the changed on the cluster. Run 2 nuPlan evals for both settings to test it").

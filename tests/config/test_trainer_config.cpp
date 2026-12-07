@@ -250,6 +250,118 @@ TEST_CASE(the_even_worker_spread_is_off_by_default_and_an_own_setting) {
     CHECK(config_to_yaml(config, false).find("even_worker_spread") == std::string::npos);
 }
 
+// The red-light rule (extensions.red_light_rule, not in the reference): the reference's by default, lanes by name,
+// another name refused; only config_full.yaml carries it.
+TEST_CASE(the_red_light_rule_is_the_references_by_default) {
+    TrainerConfig config;
+    CHECK(config.extensions.red_light_rule == RedLightRule::lines);
+    CHECK(config_to_yaml(config, true).find("  red_light_rule: lines\n") != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("red_light_rule") == std::string::npos);
+    ConfigResult applied = config_apply_override(config, "extensions.red_light_rule=lanes");
+    if (!applied) test::note(applied.error());
+    REQUIRE(applied.has_value());
+    CHECK(config.extensions.red_light_rule == RedLightRule::lanes);
+    CHECK(config_validate(config).has_value());
+    CHECK(!config_apply_override(config, "extensions.red_light_rule=extended").has_value());
+}
+
+// Log-replay training (extensions.log_replay, user 2026-12-04) is off by default and has seven settings of its own,
+// with the user's decisions as defaults: 75 B replay steps beside 300 B self-play steps, 90 % nuPlan and 10 % NuRec,
+// every collision counts, the goal at a route's end ends the episode, the goals spaced as env spaces them (null).
+// Only config_full.yaml carries them. The sizes config_resolve_sizes gives stay the self-play training's: the trainer
+// adds the replay workers' (tests/ppo/test_trainer.cpp).
+TEST_CASE(log_replay_is_off_by_default_and_has_seven_settings_of_its_own) {
+    TrainerConfig config;
+    CHECK(!config.extensions.log_replay);
+    CHECK_EQ(config.extensions.log_replay_store_dir, "experiments/log_replay_store");
+    CHECK_EQ(config.extensions.log_replay_ratio, 0.25);
+    CHECK_EQ(config.extensions.log_replay_dataset_weights, "nuplan=0.9,nurec=0.1");
+    CHECK(!config.extensions.log_replay_at_fault_collisions_only);
+    CHECK(config.extensions.log_replay_retire_at_route_end);
+    CHECK(!config.extensions.log_replay_min_goal_spacing);
+    CHECK(!config.extensions.log_replay_max_goal_spacing);
+    const std::string defaults_yaml = config_to_yaml(config, true);
+    CHECK(defaults_yaml.find("  log_replay: false\n  log_replay_store_dir: experiments/log_replay_store\n"
+                             "  log_replay_ratio: 0.25\n  log_replay_dataset_weights: \"nuplan=0.9,nurec=0.1\"\n"
+                             "  log_replay_at_fault_collisions_only: false\n"
+                             "  log_replay_retire_at_route_end: true\n"
+                             "  log_replay_min_goal_spacing: null\n  log_replay_max_goal_spacing: null\n")
+          != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("log_replay") == std::string::npos);
+    const ResolvedSizes sizes = config_resolve_sizes(config, 8);
+    CHECK_EQ(sizes.replay_workers_per_batch, 0);
+    CHECK_EQ(sizes.replay_worker_count, 0);
+    CHECK_EQ(sizes.replay_agents, (int64_t) 0);
+    CHECK_EQ(sizes.rollout_transitions, sizes.batch_size);
+
+    // the overrides; the weights' text has '=' and ',' of its own
+    for (const char *assignment :
+         {"extensions.log_replay=true", "extensions.log_replay_store_dir=/data/a store",
+          "extensions.log_replay_ratio=0.5", "extensions.log_replay_dataset_weights=nuplan=1, nurec=0",
+          "extensions.log_replay_at_fault_collisions_only=true", "extensions.log_replay_retire_at_route_end=false",
+          "extensions.log_replay_min_goal_spacing=35", "extensions.log_replay_max_goal_spacing=350"}) {
+        ConfigResult applied = config_apply_override(config, assignment);
+        if (!applied) test::note(applied.error());
+        CHECK(applied.has_value());
+    }
+    CHECK(config.extensions.log_replay);
+    CHECK_EQ(config.extensions.log_replay_store_dir, "/data/a store");
+    CHECK_EQ(config.extensions.log_replay_ratio, 0.5);
+    CHECK_EQ(config.extensions.log_replay_dataset_weights, "nuplan=1, nurec=0");
+    CHECK(config.extensions.log_replay_at_fault_collisions_only);
+    CHECK(!config.extensions.log_replay_retire_at_route_end);
+    CHECK_EQ(config.extensions.log_replay_min_goal_spacing, std::optional<double>(35.0));
+    CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(350.0));
+    ConfigResult valid = config_validate(config);
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+    // the self-play sizes do not move with the option
+    const ResolvedSizes with_replay = config_resolve_sizes(config, 8);
+    CHECK_EQ(with_replay.batch_size, sizes.batch_size);
+    CHECK_EQ(with_replay.schedule_epochs, sizes.schedule_epochs);
+    CHECK_EQ(with_replay.rollout_transitions, sizes.batch_size);
+
+    // the file reads back, with the texts as they are
+    TrainerConfig reloaded;
+    ConfigResult loaded = config_load_yaml_text(reloaded, config_to_yaml(config, true), "round trip");
+    if (!loaded) test::note(loaded.error());
+    REQUIRE(loaded.has_value());
+    CHECK(key_values_of(reloaded) == key_values_of(config));
+    // an empty weights text (every scenario as likely as any other) too
+    config.extensions.log_replay_dataset_weights = "";
+    CHECK(config_validate(config).has_value());
+    // the replay goals' spacing must be a range, a null end being env's (20 or 200 m)
+    TrainerConfig spaced;
+    spaced.extensions.log_replay_min_goal_spacing = 300.0;
+    ConfigResult no_range = config_validate(spaced);
+    REQUIRE(!no_range.has_value());
+    CHECK(no_range.error().find("extensions.log_replay_min_goal_spacing: 300 m is more than "
+                                "extensions.log_replay_max_goal_spacing 200 m") != std::string::npos);
+    spaced.extensions.log_replay_max_goal_spacing = 300.0;
+    CHECK(config_validate(spaced).has_value());
+    spaced.extensions.log_replay_min_goal_spacing.reset();
+    spaced.extensions.log_replay_max_goal_spacing = 10.0;
+    CHECK(!config_validate(spaced).has_value());  // env's 20 m is more than 10
+    spaced.extensions.log_replay_max_goal_spacing = 0.0;
+    CHECK(!config_validate(spaced).has_value());  // a positive one
+    spaced.extensions.log_replay_max_goal_spacing.reset();
+    spaced.extensions.log_replay_min_goal_spacing = -1.0;
+    CHECK(!config_validate(spaced).has_value());  // a non-negative one
+    TrainerConfig reloaded_empty;
+    REQUIRE(config_load_yaml_text(reloaded_empty, config_to_yaml(config, true), "round trip").has_value());
+    CHECK_EQ(reloaded_empty.extensions.log_replay_dataset_weights, "");
+
+    // refused: a ratio that is not positive, no store directory
+    for (const char *assignment : {"extensions.log_replay_ratio=0", "extensions.log_replay_ratio=-0.25"}) {
+        TrainerConfig bad;
+        REQUIRE(config_apply_override(bad, assignment).has_value());
+        CHECK(error_mentions(config_validate(bad), "extensions.log_replay_ratio"));
+    }
+    TrainerConfig no_store;
+    no_store.extensions.log_replay_store_dir = "";
+    CHECK(error_mentions(config_validate(no_store), "extensions.log_replay_store_dir"));
+}
+
 // runtime.worker_executors is not in the reference: on by default (user decision of 2026-11-25), only
 // config_full.yaml carries it, and it is valid with every runtime.pin_workers: a rank whose workers are not pinned
 // has no executors and says so in its log (tests/ppo/test_trainer.cpp, tests/ppo/test_multi_rank.cpp).

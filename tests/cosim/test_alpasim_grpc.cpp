@@ -768,6 +768,10 @@ TEST_CASE(the_program_selects_scenes_and_writes_the_camera_group) {
     CHECK_EQ(read_file(cameras), read_file(kGolden + "/camera_config.yaml"));
     CHECK_EQ(run_program(std::format("cameras --out='{}' --width=640 --height=360 --render-video=1", cameras)).exit_code, 0);
     CHECK_EQ(read_file(cameras), spc::alpasim_camera_config_yaml(640, 360, true));
+    CHECK_EQ(run_program(std::format("cameras --out '{}' --headless 1", cameras)).exit_code, 0);
+    CHECK_EQ(read_file(cameras), spc::alpasim_headless_camera_config_yaml());
+    CHECK_EQ(run_program(std::format("cameras --out '{}' --headless 0 --width 640 --height 360", cameras)).exit_code, 0);
+    CHECK_EQ(read_file(cameras), read_file(kGolden + "/camera_config.yaml"));
 
     const std::vector<std::pair<std::string, std::string>> refusals = {
         {"", "usage: spc_alpasim select|cameras|evaluate|shut-down"},
@@ -781,6 +785,12 @@ TEST_CASE(the_program_selects_scenes_and_writes_the_camera_group) {
          "scene clipgt-not-a-converted-scene has no row in"},
         {std::format("cameras --out '{}' --width 640 --height 400", cameras), "the camera size must be 16:9, got 640x400"},
         {std::format("cameras --out '{}' --width wide --height 360", cameras), "--width: a number, got 'wide'"},
+        {std::format("cameras --out '{}' --headless 2", cameras), "--headless: 0 or 1, got '2'"},
+        {std::format("cameras --out '{}' --headless 1 --width 640 --height 360", cameras),
+         "--headless 1 declares no camera: it takes no --width, --height or --render-video"},
+        {std::format("cameras --out '{}' --headless 1 --render-video 0", cameras),
+         "--headless 1 declares no camera: it takes no --width, --height or --render-video"},
+        {std::format("cameras --out '{}' --headless 1 --bogus 1", cameras), "unknown option --bogus"},
         {"evaluate --checkpoint c --bins b --runtime localhost:1 --run-dir r --wizard-dir w --scene-file s --parallel 0",
          "--parallel must be positive"},
         {"shut-down", "--runtime is required"},

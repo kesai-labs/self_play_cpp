@@ -6,7 +6,8 @@
 //   end       final checkpoint, copy of the final model
 //
 // Rank 0 writes the run directory (train.data_dir): config.yaml (reference keys only), config_full.yaml,
-// metrics.jsonl, TensorBoard event files when `tb` is set, models/, trainer_state.safetensors, the final model.
+// metrics.jsonl, TensorBoard event files when `tb` is set, models/, trainer_state.safetensors, the final model, and
+// TRAINING_FINISHED_FILE_NAME once the run has reached its last step.
 // Relaunching with the same train.data_dir resumes from trainer_state.safetensors.
 #pragma once
 
@@ -15,6 +16,13 @@
 #include "policy/policy.hpp"
 
 namespace spc {
+
+// The mark of a finished run in its directory: one line (the epoch, the step, the final model's file), written after
+// the final model once the run's global step has reached train.total_timesteps, and removed when a run starts in that
+// directory. A run that ends earlier (stop_after_epochs, a termination signal) exits 0 as well and has no mark, so the
+// mark, not the exit code, tells a finished run from a stopped one: tools/cluster_train.sbatch evaluates a run only
+// with it (EVALUATE=1).
+inline constexpr const char *TRAINING_FINISHED_FILE_NAME = "training_finished.txt";
 
 // Runs training to completion (total_timesteps, stop_after_epochs or a termination signal). config must have
 // passed config_validate. Returns the process exit code.
@@ -57,5 +65,10 @@ FlopWindow trainer_flop_window(int64_t window_agent_steps, int64_t window_traine
 //   workers are pinned and have fewer cores than half of the workers; else half, as in the reference.
 // worker_core_count: physical cores the rank's workers can use; only read when pin_workers is set.
 int trainer_workers_per_batch(const TrainerConfig &config, bool pin_workers, int worker_core_count);
+
+// Log-replay workers per env batch, beside its workers_per_batch self-play workers: 0 without extensions.log_replay,
+// else round(extensions.log_replay_ratio * workers_per_batch), at least 1 (4 beside 16 at the default ratio 0.25).
+// A replay worker has as many rows as a self-play worker, so that is also the ratio of replay to self-play steps.
+int trainer_replay_workers_per_batch(const TrainerConfig &config, int workers_per_batch);
 
 }  // namespace spc

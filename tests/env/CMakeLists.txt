@@ -22,6 +22,17 @@ spc_add_env_test(test_drive_worker LABELS cpu)
 # sim/fast_observations.h against the reference's observation functions, bit for bit
 spc_add_env_test(test_fast_observations LABELS cpu parity)
 spc_add_env_test(test_env_pool LABELS cpu)
+# The tape workers of log-replay training (tape_worker.hpp) on a store packed from the fixtures of tests/replay.
+if(TARGET spc_replay)
+    spc_add_test(test_tape_worker SOURCES test_tape_worker.cpp LIBS spc_env spc_replay spc_io LABELS cpu)
+    target_compile_definitions(test_tape_worker PRIVATE
+                               SPC_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_tape_worker_output")
+    # The env pool with tape workers beside its self-play workers (EnvPoolConfig::replay_workers_per_batch).
+    spc_add_test(test_env_pool_replay SOURCES test_env_pool_replay.cpp LIBS spc_env spc_replay spc_io LABELS cpu
+                 TIMEOUT 300)
+    target_compile_definitions(test_env_pool_replay PRIVATE
+                               SPC_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_env_pool_replay_output")
+endif()
 spc_add_env_test(test_simulator_peak LABELS cpu TIMEOUT 120)
 spc_add_env_test(test_env_trace_parity LABELS cpu parity golden TIMEOUT 1800)
 # YAML default config with 128 preloaded maps: about 30 s and 5 GB, so release only (no cpu label: the sanitizer
@@ -30,6 +41,9 @@ spc_add_env_test(test_env_trace_parity_maps128 LABELS parity slow golden TIMEOUT
 
 # Throughput measurement on the default config (not a test): see env_throughput.cpp.
 spc_add_executable(env_throughput SOURCES env_throughput.cpp LIBS spc_env)
+# What the scenes of a scenario store give an ego, and where goals lie in log replay and self-play (not a test): see
+# replay_audit.cpp.
+spc_add_executable(replay_audit SOURCES replay_audit.cpp LIBS spc_env spc_cosim)
 # The eval workers (eval_worker.hpp, eval_pool.hpp) against the eval traces (tests/golden/eval/trace_*.txt). In the
 # golden update mode it writes their reset, step and episode lines, under the header that test_eval_config
 # (tests/eval) writes first.

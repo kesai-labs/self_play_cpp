@@ -188,6 +188,21 @@ int sim_fast_observations_available(void);
  * step on (creation runs none); the name predates the fast paths outside the observations. For the tests that compare
  * the two and for measuring. */
 void sim_vec_env_use_reference_observations(SimVecEnv *vec, int enabled);
+/* The red-light check of the sub-environments outside the evaluation's semantics (not in the reference; sim/fast_step.h,
+ * "Red lights by lane"). SIM_RED_LIGHT_RULE_LINES (the default) is the reference's: every light that is red, whose
+ * stop line extended by 15 m beyond either end lies within the agent's footprint. SIM_RED_LIGHT_RULE_LANES keeps that
+ * footprint test and counts the light it finds only for an agent whose movement the light governs: on the light's
+ * approach lane or movement lane, or past the line in one of its movement lanes when the lane at the line led to
+ * several movements; an agent on no lane is held to the reference's check. Eval mode and the co-simulation's
+ * semantics keep the reference's check whatever is set here. The rule by lane keeps in Agent.red_light_latched_idx,
+ * besides a light's index and -1, SIM_RED_LIGHT_LATCH_FRESH (not checked since its reset) and
+ * SIM_RED_LIGHT_PENDING_FIRST - i (light i's line crossed on red, the movement not known yet). */
+#define SIM_RED_LIGHT_RULE_LINES 0
+#define SIM_RED_LIGHT_RULE_LANES 1
+#define SIM_RED_LIGHT_LATCH_FRESH (-2)
+#define SIM_RED_LIGHT_PENDING_FIRST (-3)
+void sim_vec_env_set_red_light_rule(SimVecEnv *vec, int rule);
+int sim_vec_env_red_light_rule(const SimVecEnv *vec);
 /* 1 when every fast path runs for this SimVecEnv: the CPU has AVX-512, it does not use the reference's functions, and
  * every sub-environment's map has its side table. For the tests that compare the fast paths with the reference's. */
 int sim_vec_env_fast_paths_active(const SimVecEnv *vec);
@@ -223,8 +238,8 @@ int sim_test_subsample_road_rows(int reference, uint64_t seed, int *lane_order, 
  * replayed agents of the reference's replay mode with a tape of the scenario store. agent_idx is below the scenario's
  * num_total_agents (sim_vec_env_replay_scenario). In a tape SimVecEnv agent 0 is the sub-environment's ego and agent
  * k in 1 .. sim_test_tape_partner_count the k-th replayed agent of the frame the sub-environment is at, whose id is
- * its agent index in the scenario; they are the sub-environment's only until another sub-environment of the
- * SimVecEnv is reset or stepped. */
+ * its agent index in the scenario; ask for them before another sub-environment of the SimVecEnv is reset or stepped
+ * (the sub-environments share the replayed agents' Agent structs). */
 typedef struct SimTestAgentState {
     float x, y, z, heading, cos_heading, sin_heading, vx, vy, speed, speed_signed, length, width, height, radius;
     float prev_x, prev_y, prev_cos_heading, prev_sin_heading, seconds_stopped;
@@ -233,6 +248,66 @@ typedef struct SimTestAgentState {
 void sim_test_agent_state(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentState *state);
 /* Test hook: the replayed agents in the frame a tape sub-environment is at (0 for a SimVecEnv without tapes). */
 int sim_test_tape_partner_count(const SimVecEnv *vec, int env_idx);
+/* Test and measurement hook: an agent's goals (agent_idx as for sim_test_agent_state). Slots current_goal_idx ..
+ * goal_count - 1 hold the goals still ahead of it, in the order it is to reach them (a slot below current_goal_idx
+ * may hold a reached goal, or nothing when the goals did not fill the window: zeros and lane -1); current_goal_idx ==
+ * goal_count right after it reached the last one, which the step then replaces. */
+#define SIM_TEST_GOAL_CAPACITY 20
+typedef struct SimTestAgentGoals {
+    int goal_count, current_goal_idx;
+    float x[SIM_TEST_GOAL_CAPACITY], y[SIM_TEST_GOAL_CAPACITY], z[SIM_TEST_GOAL_CAPACITY];
+    int lane[SIM_TEST_GOAL_CAPACITY];
+} SimTestAgentGoals;
+void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentGoals *goals);
+/* Measurement hook (tests/env/replay_audit.cpp, mode redlights): a sub-environment's traffic controls as its current
+ * step reads them, at most capacity of them (the return value is their count), and an agent's red-light state.
+ * state and previous_state are the control's states at the sub-environment's step and the step before
+ * (TRAFFIC_CONTROL_STATE_*, -1 where it has none); stop_line and heading are the simulator's (stop_line in the
+ * agents' frame, as SimTestAgentState). red_light_latched_idx is the index of the light whose red stop line the
+ * agent's footprint lies on (drive.h check_red_light_footprint; -1: none): the step that sets it from -1 is a red-light
+ * violation. current_lane_idx is the road element the agent was last matched to and route its route's lanes (the
+ * first SIM_TEST_ROUTE_CAPACITY of route_length; a replayed ego's route is its logged path), both in controlled_lanes'
+ * numbering. With the rule by lane the latch may also hold SIM_RED_LIGHT_PENDING_FIRST - i (light i's line crossed
+ * on red, the agent's movement not known yet; sim/fast_step.h) or -2 (not checked since its reset). red_light_violation:
+ * the agent's last step counted a red-light violation, by its SimVecEnv's rule (drive.h metrics_array[RED_LIGHT_IDX];
+ * a stopped agent's is from the step that stopped it); stopped: an infraction whose behavior is stop has stopped it
+ * (it stands where it was for the rest of the episode). */
+#define SIM_TEST_CONTROLLED_LANE_CAPACITY 16
+typedef struct SimTestTrafficControl {
+    int type, state, previous_state, junction_id, controlled_lane_count;
+    int controlled_lanes[SIM_TEST_CONTROLLED_LANE_CAPACITY]; /* the first ones, up to the capacity */
+    /* each controlled lane's first and last point's distance from the stop line, in m (-1: no such lane) */
+    float controlled_lane_start_m[SIM_TEST_CONTROLLED_LANE_CAPACITY], controlled_lane_end_m[SIM_TEST_CONTROLLED_LANE_CAPACITY];
+    float stop_line[6], heading;
+} SimTestTrafficControl;
+int sim_test_traffic_controls(const SimVecEnv *vec, int env_idx, SimTestTrafficControl *controls, int capacity);
+#define SIM_TEST_ROUTE_CAPACITY 64
+typedef struct SimTestAgentLights {
+    int red_light_latched_idx, current_lane_idx, timestep, route_length, red_light_violation, stopped;
+    int route[SIM_TEST_ROUTE_CAPACITY];
+} SimTestAgentLights;
+void sim_test_agent_lights(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentLights *lights);
+/* Measurement hook (tests/env/replay_audit.cpp, mode selfplay_redlights), for a SimVecEnv whose config disables the
+ * step's own red-light check (disable_red_light_infractions): after a step, runs the check of the SimVecEnv's rule for
+ * one agent as the step would have (drive.h compute_metrics: the step's light states, the agent's latch, which it
+ * updates), so that two SimVecEnvs that differ only in their rule drive alike and each keeps its rule's latches.
+ * 1 when the check counts a violation; 0 for an agent the step does not check (stopped, removed, invalid, a map
+ * without lights) and for a tape SimVecEnv. */
+int sim_test_check_red_light(SimVecEnv *vec, int env_idx, int agent_idx);
+/* Measurement hook (tests/env/replay_audit.cpp, mode selfplay_redlights): how an agent stands to traffic control
+ * light_idx as the rule by lane sees it (sim/fast_step.h check_red_light_by_lane): near, its centre within the
+ * reference's trigger distance of the stop line's middle and within Z_BUFFER of its height; past, its centre beyond
+ * the line along the light's heading; on, its current lane is one of the light's movement lanes; approach, one of its
+ * approach lanes; fits, it fits a movement lane (within 1.5 m and 20 degrees). along_m is the centre's signed distance
+ * past the line, lateral_m its distance from the line's middle along the line, half_length_m half the line's length,
+ * heading_diff the agent's heading minus the light's, wrapped to [-pi, pi] (the reference's check needs |heading_diff|
+ * < pi / 2). All zero for no such control. */
+typedef struct SimTestRedLightRelation {
+    int near, past, on, fits, approach;
+    float along_m, lateral_m, half_length_m, heading_diff;
+} SimTestRedLightRelation;
+void sim_test_red_light_relation(const SimVecEnv *vec, int env_idx, int agent_idx, int light_idx,
+                                 SimTestRedLightRelation *relation);
 
 /* Log keys of my_log, in its insertion order; the eval-only keys come next and are present only when
  * compute_eval_metrics is set. Ours, not the reference's: in reward_mode carl the four keys carl/<penalty>_share
@@ -432,6 +507,12 @@ typedef struct SimReplayStore SimReplayStore;
 /* Maps the file and checks its header and tables completely (not the tapes: sim_replay_store_check_tape). NULL with
  * a message on failure. */
 SimReplayStore *sim_replay_store_open(const char *path, char *error, size_t error_capacity);
+/* Maps every page of the store in the calling process, and reads from the file those the page cache does not hold,
+ * so that nothing that reads the store afterwards takes a page fault (sim/replay_store.h: on CephFS every 4 KB page
+ * faults on its own under a lock of the file). The memory is the file's page cache, shared by every process that
+ * maps the store; the process's resident size grows by the store's size. Returns 0, or -1 with a message: the file
+ * cannot be read to the end it had when it was opened, no memory, or a kernel before 5.14. */
+int sim_replay_store_populate(const SimReplayStore *store, char *error, size_t error_capacity);
 /* NULL is ignored. Nothing may still point into the store. */
 void sim_replay_store_close(SimReplayStore *store);
 const SimReplayStoreHeader *sim_replay_store_header(const SimReplayStore *store);
@@ -451,7 +532,9 @@ int sim_replay_store_check_tape(const SimReplayStore *store, int scenario, char 
  *
  * A tape environment has one policy agent, the ego of a logged scenario, and replays every other agent from the
  * scenario's tape. Each reset takes another scenario of the store, and the episode is, bit for bit, the first episode
- * of a sub-environment that sim_vec_env_create makes for that scenario in replay mode with the scenario's seed.
+ * of a sub-environment that sim_vec_env_create makes for that scenario in replay mode with the scenario's seed
+ * (except that the row of an ego that was removed at the end of its route, which has mask 0, lists no partner where
+ * the reference lists the agents parked with it: sim/replay_tape.h, "The one difference").
  * The config: simulation_mode replay, control_mode control_sdc_only, sdc_controller policy, goal_source route,
  * init_step 0, use_neighbor_cache, scenario_length = the tapes' frames - 1, dt = the tapes' step, and
  * speed_limit_random_prob, partner_blindness_prob, phantom_braking_prob and scripted_pedestrian_ratio 0. */
@@ -477,6 +560,21 @@ typedef struct SimTapeOptions {
      * simulator's at-fault rule; a step in which it overlaps only agents it is not at fault for has no collision
      * and ends the episode as a truncation (sim/fast_step.h sim_at_fault_collision). */
     int at_fault_collisions_only;
+    /* 0: a step reads the replayed agents from the tape where it can (sim/replay_tape.h, "The lean step"). 1: it
+     * copies every replayed agent of the frame into an Agent struct first, as it does anyway where it cannot (the
+     * reference's functions, the evaluation metrics). The results are the same; this is slower, and for tests. */
+    int place_all_partners;
+    /* 0: the reference's replay mode: an ego that has reached the goal at its route's end is given that goal again
+     * (the route has no room for another), until less than goal_radius of the route is left. With
+     * reward_randomization the radius within which a goal counts as reached is drawn from 2 to 12 m, so an ego that
+     * stays inside it reaches the goal again at every step, each time with reward_goal. 1: reaching the goal at the
+     * route's end ends the ego's episode, with the goal's reward: the ego is removed, as at the route's end
+     * (sim/fast_step.h generate_new_goals_from_route). */
+    int retire_at_route_end;
+    /* For measurements of a store (not a training): 1: the ego replays its own log, as a replayed agent does
+     * (move_expert), and is scored as the policy's ego is (metrics, rewards, goals, its episode's log); the actions
+     * are not read. What the logged drivers do in the simulator's terms: their infractions, their goals. */
+    int ego_follows_log;
 } SimTapeOptions;
 
 /* A SimVecEnv of env_count tape environments, one row each (config->num_agents == env_count; the buffers as for
@@ -504,7 +602,9 @@ int sim_vec_env_tape_episode(const SimVecEnv *vec, int env_idx, SimTapeEpisode *
 typedef struct SimTapeStats {
     uint64_t episodes;             /* scenarios switched in */
     uint64_t steps;                /* steps simulated; the resets are not among them */
-    uint64_t partner_steps;        /* replayed agents placed in those steps */
+    uint64_t partner_steps;        /* replayed agents in the frames of those steps */
+    uint64_t lean_steps;           /* those steps that read the replayed agents from the tape and made no Agent
+                                      structs of them (sim/replay_tape.h, "The lean step") */
     uint64_t blameless_collisions; /* episodes that at_fault_collisions_only ended */
 } SimTapeStats;
 void sim_vec_env_tape_stats(const SimVecEnv *vec, SimTapeStats *stats);

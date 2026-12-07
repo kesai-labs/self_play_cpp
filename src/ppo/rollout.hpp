@@ -29,6 +29,10 @@ struct RolloutBuffer {
     int horizon = 0;            // steps per agent and epoch
     int agent_count = 0;        // all agents of this rank
     int batch_agent_count = 0;  // agents of one env batch
+    // extensions.log_replay: the last rows of every env batch are its log-replay workers' (env/env_pool.hpp,
+    // EnvBatch); 0 without. Nothing in the rollout treats them differently: the update counts what it trains on per
+    // source (ppo_epoch.hpp, EpochResult).
+    int replay_batch_agent_count = 0;
     int row_float_count = 0;    // observation values per agent
     int action_count = 0;       // discrete action classes
 

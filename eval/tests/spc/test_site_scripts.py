@@ -52,6 +52,16 @@ SITE_SCRIPTS_WITH_A_RUN = (
     "6_eval_longest6_v2.sh",
     "7_eval_alpasim.sh",
 )
+# The evaluations of a run (scripts/kesai/default_evaluations.sh): no longest6 v1 (user, 2026-11-26), AlpaSim since
+# 2026-11-29 (user: "when you run eval suites include alpasim"), the short ones first (inside a training job they run
+# one after the other), nuPlan before every other (it copies the job's logs that exist when it ends).
+DEFAULT_EVALUATIONS = (
+    "3_eval_nuplan_reactive.sh",
+    "4_eval_nuplan_nonreactive.sh",
+    "2_eval_selfplay.sh",
+    "6_eval_longest6_v2.sh",
+    "7_eval_alpasim.sh",
+)
 # the name under which each site script's evaluation is reported to wandb (scripts/kesai/report_run_evals.sh)
 REPORT_KINDS = {
     "2_eval_selfplay.sh": "selfplay",
@@ -528,19 +538,9 @@ def test_the_evaluations_of_a_run_are_submitted_all_at_once(site):
     run_dir = make_run(site["inside"])
     result, calls, report_settings = run_submit_run_evals(site, [], RUN_DIR=run_dir, AFTER_JOB="77")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls == [  # no longest6 v1
-        "--parsable --dependency=afterok:77 scripts/kesai/3_eval_nuplan_reactive.sh",
-        "--parsable --dependency=afterok:77 scripts/kesai/4_eval_nuplan_nonreactive.sh",
-        "--parsable --dependency=afterok:77 scripts/kesai/6_eval_longest6_v2.sh",
-        "--parsable --dependency=afterok:77 scripts/kesai/2_eval_selfplay.sh",
-        "--parsable --dependency=afterok:77 scripts/kesai/7_eval_alpasim.sh",
-    ]
+    assert calls == [f"--parsable --dependency=afterok:77 scripts/kesai/{script}" for script in DEFAULT_EVALUATIONS]
     assert result.stdout.splitlines() == [
-        "3_eval_nuplan_reactive.sh: job 101, starts afterok:77",
-        "4_eval_nuplan_nonreactive.sh: job 102, starts afterok:77",
-        "6_eval_longest6_v2.sh: job 103, starts afterok:77",
-        "2_eval_selfplay.sh: job 104, starts afterok:77",
-        "7_eval_alpasim.sh: job 105, starts afterok:77",
+        f"{script}: job {101 + index}, starts afterok:77" for index, script in enumerate(DEFAULT_EVALUATIONS)
     ]
     # every job reports its own result to wandb at its end: there is no report job
     assert report_settings == ["1"] * 5
@@ -569,3 +569,92 @@ def test_a_failed_submission_ends_the_submitting(site):
     assert result.stdout.splitlines() == ["3_eval_nuplan_reactive.sh: job 101"]
     without_run, calls, _ = run_submit_run_evals(site, ["-w", "some-node"])
     assert without_run.returncode != 0 and calls == []
+
+
+# ---- scripts/kesai/run_evals_in_job.sh: the evaluations inside the training job (user, 2026-12-06)
+
+# a generic job that also shows what a job of its own would see differently from the training job
+GENERIC_JOB_SHOWING_THE_JOB = GENERIC_JOB_STAND_IN.replace(
+    'exit "${GENERIC_JOB_EXIT_CODE:-0}"',
+    'echo "JOB PD=$PD SLURM_NTASKS=$SLURM_NTASKS SLURM_NPROCS=$SLURM_NPROCS SLURM_TASKS_PER_NODE=$SLURM_TASKS_PER_NODE'
+    ' SLURM_CPUS_PER_TASK=$SLURM_CPUS_PER_TASK SLURM_NTASKS_PER_NODE=${SLURM_NTASKS_PER_NODE-<unset>}"\n'
+    'exit "${GENERIC_JOB_EXIT_CODE:-0}"',
+)
+
+
+def run_evals_in_job(site, **settings):
+    """As tools/cluster_train.sbatch calls it at the end of an 8-GPU training: from the repository's root (here a
+    folder outside eval/, also the job's SLURM_SUBMIT_DIR), in job 4242 of eight ranks with 60 CPUs each.
+    -> (result, the report calls)."""
+    record = put_report_stand_in(site)
+    training_job = {
+        "SLURM_SUBMIT_DIR": site["outside"], "SLURM_JOB_ID": 4242, "SLURM_NTASKS": 8, "SLURM_NPROCS": 8,
+        "SLURM_TASKS_PER_NODE": 8, "SLURM_NTASKS_PER_NODE": 8, "SLURM_CPUS_PER_TASK": 60, "SLURM_CPUS_ON_NODE": 480,
+    }  # fmt: skip
+    environment = site_environment(site, {**training_job, "REPORT_RECORD": record, **settings})
+    command = ["bash", str(site["root"] / "scripts" / "kesai" / "run_evals_in_job.sh")]
+    result = subprocess.run(command, cwd=site["outside"], env=environment, capture_output=True, text=True)
+    return result, report_calls(record)
+
+
+def job_log(site, script, ending=".out"):
+    return (site["root"] / "experiments" / "logs" / f"{script[: -len('.sh')]}_4242{ending}").read_text()
+
+
+def test_a_training_job_runs_the_evaluations_of_its_run_one_after_the_other(site):
+    run_dir = make_run(site["inside"])
+    for generic_job in (site["root"] / "scripts" / "slurm").glob("eval_*.sh"):
+        generic_job.write_text(GENERIC_JOB_SHOWING_THE_JOB)
+    result, reports = run_evals_in_job(site, RUN_DIR=run_dir, **own_city_bins(site))
+    assert result.returncode == 0, result.stdout + result.stderr
+    # every evaluation of the default list, in its order, each reporting its own result at its end
+    assert reports == [f"{REPORT_KINDS[script]} | RUN_DIR={run_dir}" for script in DEFAULT_EVALUATIONS]
+    started = [line.split()[3].rstrip(",") for line in result.stdout.splitlines() if ", log " in line]
+    assert started == list(DEFAULT_EVALUATIONS)
+    for script in DEFAULT_EVALUATIONS:
+        log = job_log(site, script)
+        assert "REACHED eval_" in log and f"SETTING RUN_DIR={run_dir}" in log
+        # what a job of its own would see: eval/ as the checkout, one task with every CPU of the node
+        assert (
+            f"JOB PD={site['root']} SLURM_NTASKS=1 SLURM_NPROCS=1 SLURM_TASKS_PER_NODE=1 SLURM_CPUS_PER_TASK=480"
+            " SLURM_NTASKS_PER_NODE=<unset>"
+        ) in log, log
+        assert f"reporting {REPORT_KINDS[script]} to wandb" in log
+    # nothing written where it was called from, a log of each evaluation in eval/'s experiments/logs
+    assert sorted(path.name for path in site["outside"].iterdir()) == []
+    assert "ended with exit code 0" in result.stdout
+
+
+def test_the_evaluations_after_a_failed_one_still_run_and_the_job_fails(site):
+    run_dir = make_run(site["inside"])
+    (site["root"] / "scripts" / "slurm" / "eval_selfplay_cpp.sh").write_text("#!/bin/bash\necho broken >&2\nexit 3\n")
+    result, reports = run_evals_in_job(site, RUN_DIR=run_dir, **own_city_bins(site))
+    assert result.returncode == 1
+    assert "failed: 2_eval_selfplay.sh" in result.stderr
+    assert "2_eval_selfplay.sh ended with exit code 3" in result.stdout
+    # the failed evaluation reports nothing, the ones before and after it report theirs
+    assert reports == [
+        f"{REPORT_KINDS[script]} | RUN_DIR={run_dir}" for script in DEFAULT_EVALUATIONS if script != "2_eval_selfplay.sh"
+    ]
+    assert "broken" in job_log(site, "2_eval_selfplay.sh", ".err")
+
+
+def test_evaluations_named_replace_the_list_and_the_report_can_be_switched_off(site):
+    run_dir = make_run(site["inside"])
+    chosen = "2_eval_selfplay.sh 5_eval_longest6_v1.sh"
+    result, reports = run_evals_in_job(site, RUN_DIR=run_dir, EVALUATIONS=chosen, REPORT_TO_WANDB=0)
+    assert result.returncode == 0, result.stdout + result.stderr
+    started = [line.split()[3].rstrip(",") for line in result.stdout.splitlines() if ", log " in line]
+    assert started == chosen.split() and reports == []
+    assert "REACHED eval_longest6_v1.sh" in job_log(site, "5_eval_longest6_v1.sh")
+
+
+def test_the_runner_refuses_before_it_runs_anything(site):
+    run_dir = make_run(site["inside"])
+    relative, reports = run_evals_in_job(site, RUN_DIR="a_run")
+    assert relative.returncode != 0 and "absolute path" in relative.stderr and reports == []
+    missing, reports = run_evals_in_job(site, RUN_DIR=site["inside"] / "no_such_run")
+    assert missing.returncode != 0 and "is not a directory" in missing.stderr and reports == []
+    unknown, reports = run_evals_in_job(site, RUN_DIR=run_dir, EVALUATIONS="2_eval_selfplay.sh 9_eval_something.sh")
+    assert unknown.returncode != 0 and "no scripts/kesai/9_eval_something.sh" in unknown.stderr
+    assert reports == [] and ", log " not in unknown.stdout  # not even the evaluation named before it

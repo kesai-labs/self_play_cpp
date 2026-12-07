@@ -194,7 +194,9 @@ starts AlpaSim's own wizard, which starts AlpaSim's services in containers and s
   order, batches of the topology's capacity, failed rollouts recorded and scored 0, AlpaSim's own
   `eval.aggregation.main` for the official score.
 - `alpasim_eval.hpp`: `evaluation.yaml`, `failed_rollouts.json`, the official score, `results.txt`, the scene selection
-  and the camera group, as the reference wrote them.
+  and the camera group, as the reference wrote them; and the group without a camera for AlpaSim's headless rollouts
+  (`spc_alpasim cameras --headless 1`, the evaluation without the renderer: `eval/README.md`, "AlpaSim without its
+  renderer").
 - `alpasim_pages.hpp` (`spc_cosim_pages --alpasim`): the replay pages (the reference's `render_alpasim_obs_html.py`),
   after `eval/scripts/eval/alpasim_page_data.py` read AlpaSim's per-step parquet metrics with AlpaSim's own pandas.
 
@@ -240,7 +242,8 @@ scenes closed loop through a stand-in AlpaSim with the evaluation's settings and
 - CPython's `math.hypot`, `math.dist` and numpy's `arange`, which the teacher's arithmetic relies on (libm's `hypot`
   differs in 0.5 % of cases), on 4,400 values of Python 3.12 (`test_alpasim_bridge`).
 - `results.txt` byte for byte as the reference job's snippet writes it, the official score's rounding, PyYAML's float
-  spellings, the scene selection as the reference job's, the camera group as the host's (`test_alpasim_eval`).
+  spellings, the scene selection as the reference job's, the camera group as the host's, the headless group with the
+  camera group's keys and no camera (`test_alpasim_eval`; the program's options and refusals: `test_alpasim_grpc`).
 - **The replay pages byte for byte** (`test_alpasim_pages`, which rewrites `pages_expected.txt` in the golden update
   mode; `eval/tests/spc/test_alpasim_page_data.py` checks and rewrites the folder's `page_data.json`):
   `tools/export_alpasim_page_goldens.py` (removed 2026-11-25; git history) ran the reference's

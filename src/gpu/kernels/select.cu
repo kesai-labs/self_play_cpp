@@ -123,6 +123,12 @@ struct AtLeast {
     __host__ __device__ bool operator()(float value) const { return value >= threshold; }
 };
 
+struct InBatchTail {
+    int32_t batch_rows;
+    int32_t tail_first;
+    __host__ __device__ bool operator()(int32_t transition) const { return transition % batch_rows >= tail_first; }
+};
+
 // A 64-bit sort key per element; equal keys are astronomically unlikely and the stable sort keeps them in order.
 struct PermutationKey {
     uint64_t seed;
@@ -170,6 +176,20 @@ int spc_count_at_least(spc_stream_t stream, const float *sorted_descending, int6
         *count_out = n == 0 ? 0
                             : thrust::count_if(thrust::cuda::par(alloc).on(stream), sorted_descending,
                                                sorted_descending + n, AtLeast{threshold});
+    } catch (...) {
+        return (int) cudaErrorUnknown;
+    }
+    return (int) cudaGetLastError();
+}
+
+int spc_count_batch_tail_rows(spc_stream_t stream, const int32_t *index, int64_t n, int32_t batch_rows,
+                              int32_t tail_first, int64_t *count_out) {
+    if (n < 0 || batch_rows <= 0 || tail_first < 0 || tail_first > batch_rows) return (int) cudaErrorInvalidValue;
+    try {
+        StreamCachingAllocator alloc{stream};
+        *count_out = n == 0 ? 0
+                            : thrust::count_if(thrust::cuda::par(alloc).on(stream), index, index + n,
+                                               InBatchTail{batch_rows, tail_first});
     } catch (...) {
         return (int) cudaErrorUnknown;
     }
