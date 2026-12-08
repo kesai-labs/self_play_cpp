@@ -209,8 +209,9 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 | the same and a replay car that can drive its log (`k_0142_1000`, 100 B) | 0.9363 | 0.9230 | 72.63 | | 174 (24,914) | 0.812 | |
 | the same with NuRec's highway scenes eight times as often (`k_0144_1000`, 100 B) | 0.9346 | 0.9269 | | | 165 (25,611) | 0.823 | |
 | `k_0136_1000` with a replay car that can drive its log and hits from behind excused (`k_0146_1000`, 100 B) | 0.9232 | 0.9279 | 68.61 | | 79 (52,827) | 0.839 | 0.9117 |
-| `k_0129_1000` with the same two replay settings (`k_0148_1000`, 300 B) | 0.9224 | 0.9111 | running | | 45 (95,714) | 0.814 | running |
-| `k_0132_1000` with the comfort bounds at 4.05 m/s² (`k_0147_1000`, 100 B) | 0.9261 | 0.9211 | running | | 145 (31,456) | 0.820 | running |
+| `k_0129_1000` with the same two replay settings (`k_0148_1000`, 300 B) | 0.9224 | 0.9111 | 70.66 | | 45 (95,714) | 0.814 | 0.9630 (corrected steering; `k_0129_1000` 0.9183) |
+| `k_0132_1000` with a replay car that can drive its log (`k_0149_1000`, 100 B) | 0.9352 | 0.9288 | 65.21 | | 110 (38,337) | 0.837 | 0.9364 (corrected steering; `k_0132_1000` 0.9248) |
+| `k_0132_1000` with the comfort bounds at 4.05 m/s² (`k_0147_1000`, 100 B) | 0.9261 | 0.9211 | 57.15 | | 145 (31,456) | 0.820 | 0.9316 (corrected steering; `k_0132_1000` 0.9248) |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -2572,6 +2573,8 @@ approval of exactly this:
   free? One would have only the top-speed fix, the other both changes.": "Make an option where the policy gets some sort of flag
   with the last goal ...", section 12) `k_0149_1000`, `k_0132_1000`'s setting with `extensions.log_replay_top_speed_covers_log=true`, and
   after the option is written a second run with both, 100 B samples and 7 ranks in `dev` each, with their five evaluations;
+- (user, 2026-12-08: "Then make a 300B version of 149, seems to also be good on nuPlan") the full run `k_0151_1000`: `k_0129_1000`'s
+  setting with `extensions.log_replay_top_speed_covers_log=true`, 300 B samples, 7 ranks in `dev`, and its five evaluations;
 - (user, 2026-12-08: "Yes you can do that", to replacing the AlpaSim scores on wandb of `k_0129_1000`, `k_0132_1000` and `k_0146_1000` with
   the corrected ones) `report_run_evals.sh alpasim` for these runs, as a step inside a job that runs;
 - (user, 2026-12-08: "you can use idle gpus via the low partition") tests on idle GPUs of any node in `low`, where every `dev` job
@@ -2980,22 +2983,59 @@ item here when it is settled.
     0.9111 (-0.013 +- 0.005, -0.020 +- 0.006): less progress (-0.010, -0.013), more scenarios without any (-0.009, -0.008), more
     speeding (-0.011 both), comfort (-0.011, -0.018). Self-play 95,714 km per infraction (88,970), return 5.16 (5.27), the speed test 94
     km/h (94), no parked car hit. The stand-in's 400 scenes without the correction 0.9326, of the 77 highway ones 7.0 failed (`k_0139_1000`
-    0.9001 and 14.0). longest6 v2 and AlpaSim: jobs 14329, 14330 (uncorrected) and 14340 (corrected). Two suspects, not told
+    0.9001 and 14.0). longest6 v2 70.66 (62.64). **AlpaSim with the corrected steering 0.9630 against 0.9183 (+0.045 +- 0.012), 11 scenes
+    at 0 (27)**. For nuPlan two suspects, not told
     apart: the excused hits (`k_0146_1000` lost progress too) and the advantage filter, which kept 10 % of the transitions from 240 B on
     (`k_0129_1000` 22 %) and 4 % at 190 to 196 B. Why so few: one NuRec scene (1877 of the dev PC's store) whose value had run away, 78
     to 92 where an episode earns about 0: the ego stands beside a car, and the log's end pays the critic's own value of the same
     view (`experiments/scratch/filter_0148/probe.sh`). So the two settings do not become defaults together.
   - *`k_0147_1000`, the comfort bounds at 4.05 on all towns, is faster and half as safe* (15:22, against `k_0132_1000`): self-play 145
     infractions, 31,456 km each (72, 58,698), at 7.60 m/s (7.04); Town06's fastest 10 % 102 km/h (92); nuPlan -0.005 +- 0.005 and -0.009
-    +- 0.006, with more speeding (-0.005, -0.012). So the bounds stay at 3.
-  - *Running* (15:35): `k_0149_1000` (job 14598 on `rtx-01`): `k_0132_1000`'s setting with the replay car that can keep up alone, which shows
-    whether that ends the swerving. Next, from the cluster's clone once the user has committed and pulled: `k_0150_1000`, the same with
-    `env.parking_goal_share=0.1` (none in replay). AlpaSim with the corrected steering: jobs 14595 (`k_0147_1000`), 14596 (`k_0132_1000`), 14600
-    (`k_0149_1000`) and 14340 (`k_0148_1000`); 14596 and 14340 do not report themselves: their scores, `k_0129_1000`'s and `k_0146_1000`'s go to
-    wandb as steps inside a job that runs.
-  - *For the user to decide:* `adv_filter_quantile` and the comfort bounds' two settings: keep or remove.
-  - *To delete after the commit and the pull:* the cluster's `experiments/scratch/trees/*`, `experiments/scratch/town06_test/programs*`, and
-    `experiments/log_replay_store_nuplan_nurec_highway8` (70 GB; `k_0144_1000` trained on it).
+    +- 0.006, with more speeding (-0.005, -0.012); longest6 v2 57.15 (73.62); AlpaSim with the corrected steering 0.9316 (+0.007 +-
+    0.013). So the bounds stay at 3.
+  - *Running* (16:45): `k_0151_1000` (job 14613 on `rtx-06`, longest6 v2 and AlpaSim jobs 14614 and 14615 behind it): `k_0149_1000`'s setting with 300
+    B samples, to compare with `k_0129_1000` and `k_0148_1000`. Watch its advantage filter: nothing holds the critic's value at a log's end.
+    At 115 B (18:08) it is healthy: 29 % kept, largest |advantage| 16.9 (`k_0129_1000` 26 % and 17.3 there, `k_0148_1000` 35 % and 14.5).
+    The local tests follow by themselves: `experiments/scratch/town06_test/after_goal_runs.sh k_0129_1000 k_0151_1000`.
+  - *`k_0149_1000`, the replay car that can keep up alone, every collision counted* (training ended 16:23, against `k_0132_1000`): nuPlan 0.9352
+    and 0.9288 (+0.004 +- 0.004, -0.002 +- 0.006), self-play 110 infractions, 38,337 km each (72, 58,698), return 4.48, Town06 96 km/h (92). NuRec's highways: 0.79 of the human's speed after 6 s
+    (0.69), lane changes with a car close behind 0.33 an episode (0.47; `k_0146_1000` with both settings 0.05). The stand-in's 77 highway
+    scenes with corrected steering 0.942, 3.7 failed (0.899, 5.0; `k_0146_1000` 0.964, 1.0).
+    **AlpaSim itself** (17:26, corrected steering): 0.9364 (`k_0132_1000` 0.9248, `k_0146_1000` 0.9306), the 77 highway scenes 0.964 and 2 at 0
+    (0.901 and 5; 0.965 and 1). So at 100 B the car that can keep up brings the highway gain alone, without excusing hits from behind;
+    `k_0151_1000` shows whether that holds at 300 B. longest6 v2 65.21 (73.62).
+  - *`k_0150_1000`, the same with parking goals, failed, and shows that they work on highways* (16:30). NuRec's highways: 121 km/h where the
+    human drives 112 to 144 (123; `k_0149_1000` 78), hit from behind 0.09 %. But the critic ran away in log replay: largest |advantage|
+    447 (15), 0.7 % of the transitions kept, return -0.34, nuPlan 0.7773 and 0.7595. Not the route's end: the log's end. A scene's value is
+    the rewards of a pass plus 0.936 (gamma^66) times the critic's own value of the last observation, and where that is more than
+    1.068 times the first one's, it grows without end. That holds for 44 % of NuRec's scenes (`k_0149_1000` 11 %, slow ones with
+    little reward): an ego that drives on past its goals ends a log fast and with goals ahead, where it used to brake. Scene 202:
+    2,174 for a pass that earns 2.7 (`filter_0148/value_ends.py`, `loop_gain.py`). The same weakness as `k_0148_1000`'s scene 1877.
+    *Proposed, not built:* a cap on the value paid at a log's end (10; healthy runs have 10 to 14 in NuRec's scenes, 3 in nuPlan's).
+  - *If parking goals work:* try the highway scenes eight times as often again (`k_0144_1000`'s store,
+    `experiments/log_replay_store_nuplan_nurec_highway8`, 70 GB, stays for it): that run practised braking for the last goal, and hits
+    cost it nothing.
+  - *For the user to decide:* `adv_filter_quantile` and the comfort bounds' two settings: keep or remove (proposed: remove all three, their
+    runs `k_0131_1000` and `k_0147_1000` lost).
+  - *Proposed to delete, not approved* (sizes of 2026-12-08, 18:10; the account has 1.85 of 5.5 TB in use): the replay pages of the cluster's
+    self-play evaluations (`k_*/eval/selfplay_*/*/obs_html`, 1.09 TB of `experiments/`'s 1.40, about 620 MB a page, 20 runs since
+    `k_0127_1000`) except `k_0129_1000`'s and `k_0148_1000`'s; `experiments/scratch/trees/*` (11 GB; committed and pulled as 19e5317, save
+    each tree's changed sources first; `rear_hits`, the code `k_0148_1000` trained with, stays until `k_0151_1000` is judged) and
+    `experiments/scratch/town06_test/programs*` (0.4 GB). Dev PC: the pages in the copies of `k_0127_1000` and `k_0128_1000` (59 GB).
+
+- **Model 148 as a PyTorch teacher** (user, 2026-12-08: a writeup for the agents of the colleague who distills it in alpasim-training;
+  https://claude.ai/artifact/NaXna1QLapYtNaH7ftJjdC, private until the user shares it). It has the network, the filter for our extra
+  `env` settings and the corrected steering, for their teacher and their student. *Checked* (`experiments/scratch/pytorch_teacher_148/`,
+  with the patch for their `main` at 5538ae0): on the 727 drives of `tests/golden/alpasim_route` their teacher with `k_0148_1000` sends our
+  driver's corrected commands within 8.1e-6 rad and 3.0e-5 m/s^2 (logits within 1.2e-4). *Their goals* (`alpasim_route`) in the stand-in,
+  400 scenes, three starts, the route rebuilt from the recorded drive; v1.0.0 is seed 2000:
+  | goals | v1.0.0 | corrected | `k_0148_1000` | corrected |
+  |---|---|---|---|---|
+  | `alpasim_route` | 0.828 | 0.833 | 0.925 | 0.949 |
+  | `gt_time:5` | 0.828 | 0.839 | 0.933 | 0.954 |
+
+  So their goals cost `k_0148_1000` nothing measurable (-0.005 +- 0.009), and the correction gains 0.024 +- 0.008 with them. Not run:
+  AlpaSim itself with these goals (`PROTOCOL=441 CORRECT_COMMANDS=1`, one GPU, about 2 h 15 min), the user's call.
 
 - **`k_0122_3000`, the 300 B run on the dev PC (section 1.7), is not evaluated.** That needs the user's word. The
   cluster's `experiments/k_0122_3000` holds its `config.yaml`, `config_full.yaml` and `metrics.jsonl` (copied on
