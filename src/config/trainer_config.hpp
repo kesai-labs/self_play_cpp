@@ -344,12 +344,6 @@ struct ExtensionConfig {
     // default since 2026-12-07 (run k_0127_1000's); until that day lanes counted an entry into a red light's movement
     // lane past its line instead (k_0126_3000; README.md section 12). The evaluations keep the reference's.
     RedLightRule red_light_rule = RedLightRule::lanes;
-    // What the advantage filter's threshold is train.adv_filter_threshold_scale times the running mean of (user, 2026-12-07:
-    // "test the more robust filter idea"). 1: the batch's largest |advantage|, the reference's. Below 1: the |advantage|
-    // that a share of 1 - adv_filter_quantile of a rank's valid transitions exceeds, so that a few outliers (a critic's
-    // value that has run away in one logged scene) do not decide what trains. It needs a larger scale than the maximum:
-    // 0.0175 with 0.9999 gives a healthy run's threshold (README.md section 12, "The filter on a quantile").
-    [[=cfg::probability]] double adv_filter_quantile = 1.0;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the

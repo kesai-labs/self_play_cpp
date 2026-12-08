@@ -101,8 +101,6 @@ std::string field_constraint_error(const SimEnvConfig &c) {
         finite_number("reward_offroad", c.reward_offroad),
         finite_number("reward_stop_line", c.reward_stop_line),
         finite_number("reward_comfort", c.reward_comfort),
-        positive_number("comfort_max_brake_mps2", c.comfort_max_brake_mps2),
-        positive_number("comfort_max_lateral_mps2", c.comfort_max_lateral_mps2),
         finite_number("reward_lane_align", c.reward_lane_align),
         finite_number("reward_vel_align", c.reward_vel_align),
         finite_number("reward_lane_center", c.reward_lane_center),

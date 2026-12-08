@@ -32,7 +32,6 @@ struct EpochSettings {
     bool adv_filter_enabled = true;
     double adv_filter_ewma_beta = 0.25;
     double adv_filter_threshold_scale = 0.01;
-    double adv_filter_quantile = 1.0;  // 1: the threshold follows the largest |advantage|; below: this quantile of it
     std::optional<int> adv_filter_fixed_minibatch_count;
     float ent_coef = 0.01f;            // entropy coefficient in effect this epoch
     double learning_rate = 5e-4;       // learning rate in effect this epoch

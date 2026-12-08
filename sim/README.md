@@ -86,16 +86,6 @@ straight chord (`merge_strided_observation_segments`, `drive/map_data.h`; a chor
 degrees). Longer strides see further with the same rows, but a chord cuts the bends: its middle is up to 0.0086 times the
 radius beside the lane.
 
-## The comfort term's bounds
-
-GigaFlow's comfort term costs an agent its coefficient (drawn from [0, 0.1]) for each part a step violates: longitudinal
-acceleration above 3 m/s^2, lateral above 3, jerk above 5 m/s^3 (`comfort_parts_violated`, `drive/drive.h`). The action moves
-the acceleration in steps of about 1.2 m/s^2, so a driver that avoids the penalty brakes with 2.4 at most.
-`env.comfort_max_brake_mps2` and `env.comfort_max_lateral_mps2` (ours, 2026-12-08; 3, the default, is the reference's) are the bounds
-for braking and cornering; nuPlan's comfort score allows 4.05 and 4.89. The logged comfort numbers follow the run's bounds; the
-self-play benchmark sets both to 3 (`src/eval/benchmark.yaml`), so its comfort score compares between runs. The CaRL reward's
-comfort parts keep the reference's bounds.
-
 ## Parking goals
 
 GigaFlow's rule: the last goal of a set counts only at `goal_speed` (3 m/s) or less, so a policy brakes for every last goal it

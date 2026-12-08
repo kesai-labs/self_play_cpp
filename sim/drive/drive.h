@@ -223,8 +223,6 @@ struct Drive {
     float reward_collision;
     float reward_offroad;
     float reward_comfort;
-    float comfort_brake_extra_mps2;   // added to the comfort bound for braking (comfort_parts_violated); 0: the reference's
-    float comfort_lateral_extra_mps2; // and to the one for the lateral acceleration
     float reward_lane_align;
     float reward_vel_align;
     float reward_lane_center;
@@ -4259,17 +4257,6 @@ static void subsample_road_observation_rows(Rng *rng_state, int *row_order, int 
     }
 }
 
-// The comfort parts this step violates, 0 to 3: the longitudinal acceleration, the lateral one, the jerk
-static int comfort_parts_violated(const Drive *env, const Agent *agent) {
-    int accel_violation
-        = (agent->accel_long > COMFORT_ACCEL_THRESHOLD_MPS2
-           || agent->accel_long < -(COMFORT_ACCEL_THRESHOLD_MPS2 + env->comfort_brake_extra_mps2))
-        + (fabsf(agent->accel_lat) > COMFORT_ACCEL_THRESHOLD_MPS2 + env->comfort_lateral_extra_mps2);
-    int jerk_violation
-        = fabsf(agent->jerk_long) > COMFORT_JERK_THRESHOLD_MPS3 || fabsf(agent->jerk_lat) > COMFORT_JERK_THRESHOLD_MPS3;
-    return accel_violation + jerk_violation;
-}
-
 static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
     Agent *agent = &env->agents[agent_idx];
     Log *agent_log = &env->logs[log_idx];
@@ -4334,7 +4321,11 @@ static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
         }
     }
 
-    agent->metrics_array[COMFORT_VIOLATION_IDX] = (float) comfort_parts_violated(env, agent);
+    int accel_violation = (fabsf(agent->accel_long) > COMFORT_ACCEL_THRESHOLD_MPS2)
+        + (fabsf(agent->accel_lat) > COMFORT_ACCEL_THRESHOLD_MPS2);
+    int jerk_violation
+        = fabsf(agent->jerk_long) > COMFORT_JERK_THRESHOLD_MPS3 || fabsf(agent->jerk_lat) > COMFORT_JERK_THRESHOLD_MPS3;
+    agent->metrics_array[COMFORT_VIOLATION_IDX] = (float) (accel_violation + jerk_violation);
 
     // infraction flags are exclusive, by priority: offroad, collision, red light, stop sign
     if (is_offroad) {

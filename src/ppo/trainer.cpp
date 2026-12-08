@@ -1093,7 +1093,6 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             .adv_filter_enabled = train.adv_filter_enabled,
             .adv_filter_ewma_beta = train.adv_filter_ewma_beta,
             .adv_filter_threshold_scale = train.adv_filter_threshold_scale,
-            .adv_filter_quantile = config.extensions.adv_filter_quantile,
             .adv_filter_fixed_minibatch_count = train.adv_filter_fixed_minibatch_count,
             .ent_coef = (float) entropy_coefficient(),
             .learning_rate = learning_rate,

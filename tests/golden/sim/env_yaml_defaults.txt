@@ -71,8 +71,6 @@ reward_velocity float 0x1.47ae147ae147bp-9
 reward_reverse float 0x1.47ae147ae147bp-8
 reward_timestep float 0x1.a36e2eb1c432dp-16
 reward_overspeed float 0x1.47ae147ae147bp-8
-comfort_max_brake_mps2 float 0x1.8000000000000p+1
-comfort_max_lateral_mps2 float 0x1.8000000000000p+1
 reward_mode str gigaflow
 carl_lane_center_strength float 0x1.0000000000000p-1
 carl_wrong_way_strength float 0x1.0000000000000p-1

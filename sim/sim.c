@@ -481,8 +481,6 @@ static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCos
     env->reward_collision = (float) c->reward_collision;
     env->reward_offroad = (float) c->reward_offroad;
     env->reward_comfort = (float) c->reward_comfort;
-    env->comfort_brake_extra_mps2 = (float) c->comfort_max_brake_mps2 - COMFORT_ACCEL_THRESHOLD_MPS2;
-    env->comfort_lateral_extra_mps2 = (float) c->comfort_max_lateral_mps2 - COMFORT_ACCEL_THRESHOLD_MPS2;
     env->reward_lane_align = (float) c->reward_lane_align;
     env->reward_vel_align = (float) c->reward_vel_align;
     env->reward_lane_center = (float) c->reward_lane_center;

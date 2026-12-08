@@ -1191,7 +1191,6 @@ a replay episode at the ego's route's end as a truncation instead of a terminal,
 `extensions.log_replay_top_speed_covers_log=true` gives the replay ego a car that can drive its log's speed, and
 `env.parking_goal_share=<share>` lets the last goal of a set count at any speed, but for that share of the sets, whose last goal
 asks for a stop, in place of 3 m/s at every one; the policy is told which (`sim/README.md`, "Parking goals").
-`env.comfort_max_brake_mps2` and `env.comfort_max_lateral_mps2` (3) are the comfort penalty's bounds.
 
 **Muon** (the user's ablation of 2026-11-26, then the setting `extensions.optimizer=muon`; since 2026-12-01 the
 optimizer of every run, when that setting and AdamW for every parameter went; `src/gpu/muon.hpp`, `src/ppo/README.md`):
@@ -2936,10 +2935,13 @@ On the dev PC the studies' records remain:
   if you disagree." Built as `env.parking_goal_share` (`sim/README.md`, "Parking goals"; off by default until a run has shown what
   it does). In log replay, whose recorded cars do not react, the share is 0 (the agent's proposal; user: "0% is ok I
   think"; `extensions.log_replay_parking_goal_share`).
+- **No cap on the critic's value at a log's end** (2026-12-08): "I don't think your cap is a good idea thats a hack that will bite us down
+  the line."
 - **Options removed** (2026-12-08): "Ok remove those then" (`extensions.light_traffic_maps`, `_max_agents` and `_penalty_scale`,
   `overspeed_reward_scale`, `crashed_agent_seconds`, `goal_reward_spread`, `env.obs_merge_max_deviation_m`,
   `log_replay_at_fault_collisions_only`), "Yes since it gave no benefit" (`log_replay_excuse_hits_from_behind`), "The experiment showed
-  this didn't help right? Then remove it" (`log_replay_next_scenario_at_route_end`). The runs that name them still load
+  this didn't help right? Then remove it" (`log_replay_next_scenario_at_route_end`), "Ok do it" (`adv_filter_quantile`,
+  `env.comfort_max_brake_mps2` and `_lateral_mps2`; their code is in commit 026f38b). The runs that name them still load
   (`REMOVED_SETTINGS`, `src/config/trainer_config.cpp`). The code they trained with: the two patches against commit 63fe7ce in the
   dev PC's `experiments/scratch/removed_options/`, and the cluster's `experiments/scratch/trees/rear_hits`.
 - **The defaults are run `k_0129_1000`'s settings** (2026-12-07, after that run's evaluations, section 1.2): "k_0129_1000
@@ -3011,12 +3013,31 @@ item here when it is settled.
     1.068 times the first one's, it grows without end. That holds for 44 % of NuRec's scenes (`k_0149_1000` 11 %, slow ones with
     little reward): an ego that drives on past its goals ends a log fast and with goals ahead, where it used to brake. Scene 202:
     2,174 for a pass that earns 2.7 (`filter_0148/value_ends.py`, `loop_gain.py`). The same weakness as `k_0148_1000`'s scene 1877.
-    *Proposed, not built:* a cap on the value paid at a log's end (10; healthy runs have 10 to 14 in NuRec's scenes, 3 in nuPlan's).
+    A cap on the value paid at a log's end (10) was proposed and refused (section 11).
+  - *What a log's end is worth* (2026-12-08 18:50; user: "This is want to understand better"). A log has 20 s, gamma 0.999 looks 300 s ahead:
+    V(start) = the rewards of a pass + 0.936 V(last view). The simulator masks that last view (no step follows it), so the critic is never
+    trained on it. In self-play other episodes drive on from such views; no ego ever drives past a log's end, so nothing corrects the
+    guess. It settles at "like this forever" (a pass's rewards / 0.064), or grows without end where the last view looks 7 % better than
+    the first. NuRec's highway scenes (`filter_0148/end_views.py`; rewards as the critic sees them, a goal is 0.69): `k_0129_1000` a pass
+    earns 1.18, forever 18.4, value 17.7; `k_0150_1000` 1.51, 23.6 (at most 35.5), value 152 in the median and 2,195 at most, above "forever"
+    in every scene. `k_0150_1000` parted from `k_0149_1000` at 3 B samples (largest |advantage| 7.1 against 5.3, at 5 B 12.6 against 5.5).
+    Milder in the runs before: self-play alone ends with 16, `k_0129_1000` 19.5, `k_0148_1000` up to 30 (6 % kept), `k_0124_1000` 35 (7 %).
+    PufferDrive marks no terminal at a log's end either, so its next episode's first view follows, with gamma 0.98 (5 s for logs of 9).
+    *Tested on the dev PC* (`experiments/scratch/log_end/`, not in the code): another scene follows, so a log's end pays gamma times the mean value of
+    the replay episodes' first views, and a route's end its goal and the same. `k_0150_1000`'s setting from scratch, 200 epochs, one seed:
+    | after 200 epochs | today's rule | another scene follows |
+    |---|---|---|
+    | largest advantage (5 at epoch 30), transitions kept | 14.4, 22 % | 6.7, 32 % |
+    | value of a highway scene's first view, median and largest | 7.3, 20 | 2.7, 4 |
+    | passes with an infraction: nuPlan / NuRec | 17.4 / 32.9 % | 3.7 / 23.9 % |
+    | the same in NuRec's highway scenes | 11.7 % | 18.3 % |
+
+    So the inflated values made the highway scenes most of what the filter keeps; without them the rest learns faster and the highways
+    slower. *For the user to decide:* build it as an option and repeat `k_0150_1000` with it. To watch: the highways (more of their scenes
+    if they stay behind) and what the ego does in a log's last seconds, which then has no consequences.
   - *If parking goals work:* try the highway scenes eight times as often again (`k_0144_1000`'s store,
     `experiments/log_replay_store_nuplan_nurec_highway8`, 70 GB, stays for it): that run practised braking for the last goal, and hits
     cost it nothing.
-  - *For the user to decide:* `adv_filter_quantile` and the comfort bounds' two settings: keep or remove (proposed: remove all three, their
-    runs `k_0131_1000` and `k_0147_1000` lost).
   - *Proposed to delete, not approved* (sizes of 2026-12-08, 18:10; the account has 1.85 of 5.5 TB in use): the replay pages of the cluster's
     self-play evaluations (`k_*/eval/selfplay_*/*/obs_html`, 1.09 TB of `experiments/`'s 1.40, about 620 MB a page, 20 runs since
     `k_0127_1000`) except `k_0129_1000`'s and `k_0148_1000`'s; `experiments/scratch/trees/*` (11 GB; committed and pulled as 19e5317, save
@@ -4147,9 +4168,7 @@ item here when it is settled.
   | easy with far goals: bounds of 3 / both 4.05 / no penalty | 114 / 126 / 126 | 16.8 / 20.4 / 20.5 |
 
   The training's return with both 7.81 and 7.62 (7.22 and 7.11), collisions 3.2 and 2.9 % (2.5 and 2.6). Infractions 0.1 to 0.7 per
-  100 km. So two settings now: `env.comfort_max_brake_mps2` and
-  `env.comfort_max_lateral_mps2` (3 by default; `sim/README.md`, "The comfort term's bounds"); the jerk bound stays, nuPlan's along the
-  road is tighter than ours. On all towns not tested yet (`k_0143_1000` was cancelled a minute after its start for another run). And the view once more: strides 8 / 4, 400 m and no hidden rows (`t06v_s8_f400_nodrop_1000`) 100 km/h.
+  100 km. On all towns the wider bounds lost (`k_0147_1000`, above), and their two settings were removed. And the view once more: strides 8 / 4, 400 m and no hidden rows (`t06v_s8_f400_nodrop_1000`) 100 km/h.
   *The slow car on the highway* (2026-12-08 07:10; `highway_speed/fault.py`, `k_0136_1000` in NuRec's 218 highway scenes, human 27 m/s):
   why the policy swerves for cars behind it. A replay ego's top speed is drawn like self-play's, between 10 and 40 m/s, half of
   them below 20. It starts with the log's speed, and the first step cuts that to the top speed: in 65 % of the highway episodes
@@ -4323,7 +4342,7 @@ item here when it is settled.
   in pick-up and drop-off zones. In the reactive mode 10 scenarios newly end in an at-fault collision and 1 no longer does.
   Not established: why it speeds in replay (overspeed penalty 0.101 an episode against 0.070, self-play unchanged).
   *The filter on a quantile* (user, 2026-12-07: "yes test the more robust filter idea and submit a run to test it";
-  `extensions.adv_filter_quantile`, 1 by default: the maximum). The threshold follows the |advantage| that a share of 1 -
+  `extensions.adv_filter_quantile`, removed on 2026-12-08). The threshold followed the |advantage| that a share of 1 -
   quantile of a rank's valid transitions exceeds, so a few outliers do not decide what trains. Calibrated on `k_0129_1000`'s
   final model (`experiments/scratch/robust_filter/calibrate.py`; self-play and replay rows four to one): with `k_0130_1000`'s
   replay rows in place of `k_0129_1000`'s the maximum goes from 16.6 to 81.7, the 0.9999 quantile from 8.8 to 10.2. 0.0175

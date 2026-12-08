@@ -143,8 +143,6 @@ TEST_CASE(schema_rules_of_the_env_section) {
         {[](SimEnvConfig &c) { c.resample_frequency = -1; }, "env.resample_frequency: must be a non-negative integer"},
         {[](SimEnvConfig &c) { c.inactive_agent_threshold = 1.5; }, "env.inactive_agent_threshold: must be in [0, 1]"},
         {[](SimEnvConfig &c) { c.reward_goal = INFINITY; }, "env.reward_goal: must be finite"},
-        {[](SimEnvConfig &c) { c.comfort_max_brake_mps2 = 0.0; }, "env.comfort_max_brake_mps2: must be positive"},
-        {[](SimEnvConfig &c) { c.comfort_max_lateral_mps2 = -1.0; }, "env.comfort_max_lateral_mps2: must be positive"},
         {[](SimEnvConfig &c) { c.max_speed_mps = SimOptionalDouble{true, 0.0}; }, "env.max_speed_mps: must be positive"},
         {[](SimEnvConfig &c) { c.parking_goal_share = SimOptionalDouble{true, 1.5}; }, "env.parking_goal_share"},
         {[](SimEnvConfig &c) { c.obs_lane_stride = 0; }, "env.obs_lane_stride"},

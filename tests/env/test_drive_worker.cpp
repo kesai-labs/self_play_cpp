@@ -216,50 +216,6 @@ SimEnvConfig throttle_config() {
     return config;
 }
 
-// env.comfort_max_brake_mps2 and env.comfort_max_lateral_mps2 at 4.05: the drives are the same to the bit, and a step's reward
-// is larger by the agent's comfort coefficient for braking and once more for cornering between 3 and 4.05 m/s^2. The agents
-// speed up, corner and brake in turns.
-TEST_CASE(the_comfort_bounds_excuse_firmer_braking_and_cornering_and_nothing_else) {
-    const SimEnvConfig config = throttle_config();
-    SimEnvConfig firmer = config;
-    firmer.comfort_max_brake_mps2 = firmer.comfort_max_lateral_mps2 = 4.05;
-    Buffers plain(config), excused(firmer);
-    spc::DriveWorker *three = spc::drive_worker_create(config, carla_maps(), 5, std::nullopt, plain.view());
-    spc::DriveWorker *four = spc::drive_worker_create(firmer, carla_maps(), 5, std::nullopt, excused.view());
-    spc::drive_worker_reset(*three, 5);
-    spc::drive_worker_reset(*four, 5);
-    const size_t row_floats = static_cast<size_t>(spc::observation_layout(config).row_float_count);
-    int braking = 0, cornering = 0, same = 0, wrong = 0;
-    SimLogValues log;
-    for (int step = 0; step < 200; ++step) {
-        const int phase = step % 20;
-        for (size_t row = 0; row < 256; ++row) {
-            plain.actions[2 * row] = excused.actions[2 * row] = phase < 10 ? 1.0f : phase < 14 ? 0.0f : -0.27f;
-            plain.actions[2 * row + 1] = excused.actions[2 * row + 1] = phase >= 10 && phase < 14 ? 1.0f : 0.0f;
-        }
-        spc::drive_worker_step(*three, &log);
-        spc::drive_worker_step(*four, &log);
-        REQUIRE(plain.observations == excused.observations);
-        REQUIRE(plain.terminals == excused.terminals && plain.truncations == excused.truncations);
-        for (size_t row = 0; row < 256; ++row) {
-            if (plain.terminals[row] || plain.truncations[row]) continue;  // the row may be another state than the rewarded one
-            const float *ego = &plain.observations[row * row_floats];
-            const double along = 5.0 * static_cast<double>(ego[4]), across = std::fabs(4.0 * static_cast<double>(ego[5]));
-            const bool brakes = along < -3.0001 && along > -4.0499, corners = across > 3.0001 && across < 4.0499;
-            // the agent's coefficient, drawn from [0, 0.1], as the observation shows it (column 11 + 4, in [-1, 1])
-            const double coefficient = 0.05 * (static_cast<double>(ego[15]) + 1.0);
-            const double difference = static_cast<double>(excused.rewards[row]) - static_cast<double>(plain.rewards[row]);
-            wrong += std::fabs(difference - coefficient * (brakes + corners)) > 1e-5;
-            braking += brakes, cornering += corners, same += !brakes && !corners;
-        }
-    }
-    CHECK_EQ(wrong, 0);
-    test::note(std::format("steps that brake with 3 to 4.05 m/s^2 {}, that corner so {}, with neither {}", braking, cornering, same));
-    CHECK(braking > 50 && cornering > 50 && same > 200);
-    spc::drive_worker_destroy(three);
-    spc::drive_worker_destroy(four);
-}
-
 // env.parking_goal_share in self-play: the goal-speed column (11 + 1, 0 to 20 m/s as -1 to 1) shows every agent whether the last
 // goal of its set is a parking goal (-1) or counts at any speed (1), drawn for each new set: it changes only where an agent
 // reaches a goal or an episode starts. Without the setting it shows goal_speed. Goals a few metres apart on the agents' lanes;

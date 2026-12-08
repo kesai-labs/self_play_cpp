@@ -178,11 +178,6 @@ typedef struct SimEnvConfig {
     double reward_reverse SIM_DEFAULT(0.005);
     double reward_timestep SIM_DEFAULT(2.5e-05);
     double reward_overspeed SIM_DEFAULT(0.005);
-    /* Ours, not the reference's: the braking and the lateral acceleration above which a step of GigaFlow's comfort term counts
-       as uncomfortable, m/s^2 (sim/README.md "The comfort term's bounds"). 3 is the reference's bound for both; the one for
-       speeding up (3) and the jerk's (5 m/s^3) have no setting. */
-    double comfort_max_brake_mps2 SIM_DEFAULT(3.0);
-    double comfort_max_lateral_mps2 SIM_DEFAULT(3.0);
     /* Ours, not the reference's (sim/README.md "CaRL reward mode"). carl: the reward_* keys above except reward_goal
        are not used (with carl_gigaflow_penalties and without reward_randomization reward_collision, reward_offroad
        and reward_stop_line are); the observation's reward coefficients are the carl_* strengths. */

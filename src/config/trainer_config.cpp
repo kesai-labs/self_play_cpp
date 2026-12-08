@@ -26,7 +26,10 @@ constexpr std::string_view HIGH_SPEED_NOTE =
 constexpr std::string_view COLLISION_RULE_NOTE =
     "was removed on 2026-12-08: every collision of the replay ego counts; policies trained without some of them drove less "
     "safely (README.md section 12, \"The stop at the last goal\")";
-constexpr std::array<RemovedSetting, 11> REMOVED_SETTINGS = {{
+constexpr std::string_view COMFORT_BOUNDS_NOTE =
+    "was removed on 2026-12-08: the comfort term's bounds are the reference's; run k_0147_1000 with 4.05 m/s^2 drove half as far per "
+    "infraction as k_0132_1000 (README.md section 12)";
+constexpr std::array<RemovedSetting, 14> REMOVED_SETTINGS = {{
     {"extensions.optimizer",
      "was removed on 2026-12-01: every run steps the hidden layers' weight matrices with Muon and the other parameters "
      "with AdamW (extensions.muon_*, train.adam_*; README.md section 4.2)"},
@@ -42,6 +45,11 @@ constexpr std::array<RemovedSetting, 11> REMOVED_SETTINGS = {{
     {"extensions.log_replay_next_scenario_at_route_end",
      "was removed on 2026-12-08: run k_0130_1000 with it was worse than k_0129_1000 with "
      "extensions.log_replay_truncate_at_route_end (README.md section 12)"},
+    {"extensions.adv_filter_quantile",
+     "was removed on 2026-12-08: the advantage filter's threshold follows the largest |advantage|; run k_0131_1000 with a quantile "
+     "was no better than k_0130_1000 (README.md section 12, \"The filter on a quantile\")"},
+    {"env.comfort_max_brake_mps2", COMFORT_BOUNDS_NOTE},
+    {"env.comfort_max_lateral_mps2", COMFORT_BOUNDS_NOTE},
 }};
 
 const RemovedSetting *removed_setting(std::string_view path) {
@@ -126,11 +134,6 @@ void collect_cross_field_violations(const TrainerConfig &config, std::vector<std
 
     int64_t effective_minibatch_size = std::min(train.minibatch_size, train.max_minibatch_size);
     int64_t total_agents = (int64_t) vec.num_envs * config.env.num_agents;
-    require(violations,
-            config.extensions.adv_filter_quantile == 1.0 ||
-                (train.adv_filter_enabled && !train.adv_filter_fixed_minibatch_count),
-            "extensions.adv_filter_quantile: below 1 it requires train.adv_filter_enabled without "
-            "train.adv_filter_fixed_minibatch_count");
     if (train.adv_filter_fixed_minibatch_count) {
         const char *path = "train.adv_filter_fixed_minibatch_count";
         require(violations, train.adv_filter_enabled, std::format("{}: requires train.adv_filter_enabled", path));

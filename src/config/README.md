@@ -19,9 +19,7 @@ what is trained, `ExtensionConfig` (`extensions`) when they change the model (`e
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
 `extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, Muon's
 `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
-`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; `extensions.adv_filter_quantile` (1, the
-reference's maximum; below 1 the advantage filter's threshold follows that quantile of |advantage|, which a few outliers do
-not move; it needs a larger `train.adv_filter_threshold_scale`); and log replay, below). A setting that is removed goes into
+`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; and log replay, below). A setting that is removed goes into
 `REMOVED_SETTINGS` (`trainer_config.cpp`): for a training it is then an error that says so, and the runs whose
 `config_full.yaml` holds it still load.
 

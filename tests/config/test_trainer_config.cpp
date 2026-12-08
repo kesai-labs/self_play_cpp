@@ -523,21 +523,6 @@ TEST_CASE(validation_ports_the_reference_cross_field_rules) {
         config.train.adv_filter_enabled = false;
         CHECK(error_mentions(config_validate(config), "requires train.adv_filter_enabled"));
     }
-    {  // the filter's threshold on a quantile of |advantage|: the threshold filter's alone; 1, the default, is the maximum
-        TrainerConfig config = small_valid_config();
-        CHECK_EQ(config.extensions.adv_filter_quantile, 1.0);
-        REQUIRE(config_apply_override(config, "extensions.adv_filter_quantile=0.9999").has_value());
-        CHECK_EQ(config.extensions.adv_filter_quantile, 0.9999);
-        CHECK(config_validate(config).has_value());
-        config.train.adv_filter_fixed_minibatch_count = 3;
-        CHECK(error_mentions(config_validate(config), "extensions.adv_filter_quantile: below 1 it requires"));
-        config.train.adv_filter_fixed_minibatch_count.reset();
-        config.train.adv_filter_enabled = false;
-        CHECK(error_mentions(config_validate(config), "extensions.adv_filter_quantile: below 1 it requires"));
-        config.train.adv_filter_enabled = true;
-        config.extensions.adv_filter_quantile = 1.5;
-        CHECK(error_mentions(config_validate(config), "extensions.adv_filter_quantile"));
-    }
     {
         TrainerConfig config = small_valid_config();
         config.vec.seed = (int64_t) 0x80000000;
@@ -901,9 +886,10 @@ TEST_CASE(muon_is_the_optimizer_with_three_settings_and_the_optimizer_setting_is
     CHECK_EQ(reloaded.extensions.muon_weight_decay.value_or(-1.0), 0.05);
 }
 
-// Ten settings were removed on 2026-12-08 (user: "Ok remove those then"), seven of the high-speed work and three of log replay. As
-// a setting for training each is an error that says so; from a run's file they are dropped, so that the runs that had them
-// still load (k_0136_1000's, k_0146_1000's and k_0130_1000's files hold values that are not the defaults).
+// Thirteen settings were removed on 2026-12-08 (user: "Ok remove those then", "Ok do it"): seven of the high-speed work, three of
+// log replay, the comfort term's two bounds and the advantage filter's quantile. As a setting for training each is an error that
+// says so; from a run's file they are dropped, so that the runs that had them still load (k_0136_1000's, k_0146_1000's,
+// k_0130_1000's, k_0147_1000's and k_0131_1000's files hold values that are not the defaults).
 TEST_CASE(the_settings_removed_on_december_8_are_errors_for_a_training_and_dropped_from_a_runs_file) {
     TrainerConfig config = small_valid_config();
     const std::pair<const char *, const char *> removed[] = {
@@ -911,7 +897,9 @@ TEST_CASE(the_settings_removed_on_december_8_are_errors_for_a_training_and_dropp
         {"extensions", "light_traffic_maps: \"Town04,Town06\""}, {"extensions", "light_traffic_max_agents: 30"},
         {"extensions", "light_traffic_penalty_scale: 1.0"}, {"extensions", "goal_reward_spread: 0.0"},
         {"env", "obs_merge_max_deviation_m: 0.0"},        {"extensions", "log_replay_at_fault_collisions_only: true"},
-        {"extensions", "log_replay_excuse_hits_from_behind: true"}, {"extensions", "log_replay_next_scenario_at_route_end: true"}};
+        {"extensions", "log_replay_excuse_hits_from_behind: true"}, {"extensions", "log_replay_next_scenario_at_route_end: true"},
+        {"env", "comfort_max_brake_mps2: 4.05"},          {"env", "comfort_max_lateral_mps2: 4.05"},
+        {"extensions", "adv_filter_quantile: 0.9999"}};
     const std::string dir = scratch_dir("config_removed_settings");
     std::string run_file = config_to_yaml(config, true);
     for (const auto &[section, line] : removed) {

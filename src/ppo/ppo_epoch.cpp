@@ -64,12 +64,7 @@ EpochResult ppo_update_epoch(gpu::Device &device, Comm &comm, Policy &policy, Up
                 threshold = gpu::device_download(device, selection.abs_advantage + kept_count - 1, 1)[0];
             }
         } else {
-            // the largest |advantage|, or with adv_filter_quantile q < 1 the one that (1 - q) * valid_count others exceed
-            const int64_t scale_rank =
-                std::clamp<int64_t>((int64_t) ((1.0 - settings.adv_filter_quantile) * (double) valid_count), 0,
-                                    std::max<int64_t>(valid_count - 1, 0));
-            double current_max =
-                valid_count > 0 ? gpu::device_download(device, selection.abs_advantage + scale_rank, 1)[0] : 0.0;
+            double current_max = valid_count > 0 ? gpu::device_download(device, selection.abs_advantage, 1)[0] : 0.0;
             ema_max = epoch == 0 ? current_max
                                  : settings.adv_filter_ewma_beta * current_max +
                                        (1.0 - settings.adv_filter_ewma_beta) * ema_max;
