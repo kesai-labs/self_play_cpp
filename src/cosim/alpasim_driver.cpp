@@ -456,6 +456,43 @@ std::expected<void, std::string> AlpasimDriver::advance(const std::array<float, 
     return {};
 }
 
+namespace {
+// AlpaSim's vehicle model (VehicleModel.Parameters at b04a6ad)
+constexpr double kAlpasimWheelbase = 2.85, kAlpasimRearAxleToCg = 1.59, kAlpasimMass = 2014.4;
+constexpr double kAlpasimFrontStiffness = 2.0 * 93534.5, kAlpasimRearStiffness = 2.0 * 176162.1;  // N/rad an axle, two tyres
+constexpr double kAlpasimLagSeconds = 0.1, kAlpasimSubstep = 0.01;                               // ten substeps a control step
+constexpr double kAlpasimSlipFromSpeed = 5.0;  // m/s: below it the model is kinematic
+// steering angle = curvature * (wheelbase + this * speed^2) in a steady turn, s^2/m
+constexpr double kAlpasimUndersteer
+    = kAlpasimMass
+      * (kAlpasimRearAxleToCg * kAlpasimRearStiffness - (kAlpasimWheelbase - kAlpasimRearAxleToCg) * kAlpasimFrontStiffness)
+      / (kAlpasimWheelbase * kAlpasimFrontStiffness * kAlpasimRearStiffness);
+// The share of its way to the command that a lag goes in a control step: ten midpoint steps.
+constexpr double kAlpasimLagGain = [] {
+    const double step = kAlpasimSubstep / kAlpasimLagSeconds;
+    double left = 1.0;
+    for (int substep = 0; substep < 10; ++substep) left *= 1.0 - step + 0.5 * step * step;
+    return 1.0 - left;
+}();
+}  // namespace
+
+AlpasimAppliedCommand alpasim_applied_at_handover(double forward_speed, double yaw_rate) {
+    if (forward_speed <= 0.25) return {};
+    return {.steering_rad = std::atan(yaw_rate / forward_speed * kAlpasimWheelbase), .accel_mps2 = 0.0};
+}
+
+AlpasimCommand alpasim_correct_command(const AlpasimCommand &wanted, double forward_speed, AlpasimAppliedCommand &applied) {
+    const double curvature = std::tan(wanted.steering_rad) / kAlpasimWheelbase;
+    const double slip = forward_speed >= kAlpasimSlipFromSpeed ? kAlpasimUndersteer * forward_speed * forward_speed : 0.0;
+    const double steering = curvature * (kAlpasimWheelbase + slip);
+    const AlpasimCommand command{
+        .steering_rad = std::clamp(applied.steering_rad + (steering - applied.steering_rad) / kAlpasimLagGain, -0.78, 0.78),
+        .accel_mps2 = std::clamp(applied.accel_mps2 + (wanted.accel_mps2 - applied.accel_mps2) / kAlpasimLagGain, -8.0, 6.0)};
+    applied.steering_rad += (command.steering_rad - applied.steering_rad) * kAlpasimLagGain;
+    applied.accel_mps2 += (command.accel_mps2 - applied.accel_mps2) * kAlpasimLagGain;
+    return command;
+}
+
 std::expected<AlpasimCommand, std::string> AlpasimDriver::step(const AlpasimTick &tick) {
     if (closed_ || worker_ == nullptr) return std::unexpected("the driver is closed");
     // TeacherDriver.step: sync the world, the policy's action, integrate, DirectControl
@@ -522,7 +559,11 @@ std::expected<AlpasimCommand, std::string> AlpasimDriver::step(const AlpasimTick
     accel_lat_state_ = accel_lat;
     accel_long_state_ = accel_long;
     steering_state_ = steering_state;
-    return AlpasimCommand{.steering_rad = alpasim_steering(steering_state, ego_wheelbase_), .accel_mps2 = accel_long};
+    const AlpasimCommand wanted{.steering_rad = alpasim_steering(steering_state, ego_wheelbase_), .accel_mps2 = accel_long};
+    if (!settings_.correct_commands) return wanted;
+    const double forward_speed = std::max(0.0, tick.ego.velocity_xy_rig[0]);
+    if (!applied_command_) applied_command_ = alpasim_applied_at_handover(forward_speed, tick.ego.yaw_rate);
+    return alpasim_correct_command(wanted, forward_speed, *applied_command_);
 }
 
 std::expected<std::string, std::string> AlpasimDriver::close() {

@@ -223,6 +223,8 @@ struct Drive {
     float reward_collision;
     float reward_offroad;
     float reward_comfort;
+    float comfort_brake_extra_mps2;   // added to the comfort bound for braking (comfort_parts_violated); 0: the reference's
+    float comfort_lateral_extra_mps2; // and to the one for the lateral acceleration
     float reward_lane_align;
     float reward_vel_align;
     float reward_lane_center;
@@ -249,6 +251,9 @@ struct Drive {
     float conditioning_accel_scale; // eval C_acc: scales the positive accel cap (ACCEL_LONG_LIMIT[1]); 1.0 = paper eval
     float conditioning_speed_scale; // training C_vel ~ X(a): speed cap = base_max_speed_mps * [1/a, a]; 1.5 = paper
     int goal_reach_requires_speed;  // 1: final goal is consumed only below goal speed (paper semantics)
+    int parking_goals;              // 1: a set's last goal counts at any speed or is a parking goal (draw_parking_goal); 0: the
+                                    // reference's rule
+    float parking_goal_share;       // with parking_goals: the probability that a set's last goal is one
     int num_goals;
     int goal_regen_mode;
     int goal_source;
@@ -981,6 +986,27 @@ static inline void set_current_goal(Agent *agent, int goal_idx) {
     agent->current_goal_z = agent->list_goal_z[goal_idx];
 }
 
+// Parking goals (ours, sim/README.md "Parking goals"), drawn for every new set of goals: is its last goal a parking goal, which
+// counts only for an agent that stands, or does it count at any speed? The answer is in the goal-speed coefficient, which the
+// policy sees: 0 or the end of its range.
+static void draw_parking_goal(Drive *env, Agent *agent) {
+    if (env->parking_goals) {
+        bool parking = rng_uniform_f32(&env->rng_state) < env->parking_goal_share;
+        agent->reward_coefs[REWARD_COEF_GOAL_SPEED]
+            = parking ? REWARD_BOUNDS[REWARD_COEF_GOAL_SPEED].min_val : REWARD_BOUNDS[REWARD_COEF_GOAL_SPEED].max_val;
+    }
+}
+
+// Whether the agent is too fast for the last goal of its set: above the goal speed, or with parking goals moving at one.
+static bool too_fast_for_last_goal(const Drive *env, const Agent *agent) {
+    float goal_speed = agent->reward_coefs[REWARD_COEF_GOAL_SPEED];
+    if (env->parking_goals) {
+        return goal_speed == REWARD_BOUNDS[REWARD_COEF_GOAL_SPEED].min_val
+            && agent->sim_speed >= AGENT_STOPPED_SPEED_THRESHOLD;
+    }
+    return agent->sim_speed > goal_speed;
+}
+
 static void commit_goals(
     Drive *env,
     Agent *agent,
@@ -1007,6 +1033,7 @@ static void commit_goals(
     }
     agent->goal_count = start_slot_idx + valid_goal_count;
     set_current_goal(agent, start_slot_idx);
+    draw_parking_goal(env, agent);
 }
 
 static void compute_new_route(Drive *env, Agent *agent, int current_lane_idx) {
@@ -2256,6 +2283,7 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
     if (env->reward_mode == REWARD_MODE_CARL) {
         carl_set_reward_coefs(env, agent);
     }
+    draw_parking_goal(env, agent); // self-play makes an episode's first goals before its coefficients
 }
 
 typedef struct {
@@ -4231,6 +4259,17 @@ static void subsample_road_observation_rows(Rng *rng_state, int *row_order, int 
     }
 }
 
+// The comfort parts this step violates, 0 to 3: the longitudinal acceleration, the lateral one, the jerk
+static int comfort_parts_violated(const Drive *env, const Agent *agent) {
+    int accel_violation
+        = (agent->accel_long > COMFORT_ACCEL_THRESHOLD_MPS2
+           || agent->accel_long < -(COMFORT_ACCEL_THRESHOLD_MPS2 + env->comfort_brake_extra_mps2))
+        + (fabsf(agent->accel_lat) > COMFORT_ACCEL_THRESHOLD_MPS2 + env->comfort_lateral_extra_mps2);
+    int jerk_violation
+        = fabsf(agent->jerk_long) > COMFORT_JERK_THRESHOLD_MPS3 || fabsf(agent->jerk_lat) > COMFORT_JERK_THRESHOLD_MPS3;
+    return accel_violation + jerk_violation;
+}
+
 static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
     Agent *agent = &env->agents[agent_idx];
     Log *agent_log = &env->logs[log_idx];
@@ -4295,11 +4334,7 @@ static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
         }
     }
 
-    int accel_violation = (fabsf(agent->accel_long) > COMFORT_ACCEL_THRESHOLD_MPS2)
-        + (fabsf(agent->accel_lat) > COMFORT_ACCEL_THRESHOLD_MPS2);
-    int jerk_violation
-        = fabsf(agent->jerk_long) > COMFORT_JERK_THRESHOLD_MPS3 || fabsf(agent->jerk_lat) > COMFORT_JERK_THRESHOLD_MPS3;
-    agent->metrics_array[COMFORT_VIOLATION_IDX] = (float) (accel_violation + jerk_violation);
+    agent->metrics_array[COMFORT_VIOLATION_IDX] = (float) comfort_parts_violated(env, agent);
 
     // infraction flags are exclusive, by priority: offroad, collision, red light, stop sign
     if (is_offroad) {
@@ -4346,8 +4381,8 @@ static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
         agent->sim_x,
         agent->sim_y);
     float goal_z_dist = fabsf(agent->sim_z - agent->current_goal_z);
-    bool final_goal_too_fast = env->goal_reach_requires_speed && agent->current_goal_idx == agent->goal_count - 1
-        && agent->sim_speed > agent->reward_coefs[REWARD_COEF_GOAL_SPEED];
+    bool final_goal_too_fast = (env->goal_reach_requires_speed || env->parking_goals)
+        && agent->current_goal_idx == agent->goal_count - 1 && too_fast_for_last_goal(env, agent);
     if (agent->current_goal_idx < agent->goal_count && distance_to_goal < agent->reward_coefs[REWARD_COEF_GOAL_RADIUS]
         && goal_z_dist < Z_BUFFER && !final_goal_too_fast) {
         agent->metrics_array[REACHED_GOAL_IDX] = 1.0f;
@@ -4395,7 +4430,7 @@ static void compute_rewards_gigaflow(Drive *env, int i, Agent *agent, Log *agent
 
     if (agent->metrics_array[REACHED_GOAL_IDX] > 0.0f) {
         bool final_waypoint = (agent->current_goal_idx == agent->goal_count);
-        bool speeding = (agent->sim_speed > agent->reward_coefs[REWARD_COEF_GOAL_SPEED]);
+        bool speeding = too_fast_for_last_goal(env, agent);
         float reward_goal = (final_waypoint && speeding) ? 0.0f : env->reward_goal;
         env->rewards[i] += reward_goal;
         agent_log->reward_goal += reward_goal;
@@ -4584,7 +4619,7 @@ static void compute_rewards_carl(Drive *env, int i, Agent *agent, Log *agent_log
     if (agent->metrics_array[REACHED_GOAL_IDX] > 0.0f) {
         // compute_rewards_gigaflow's rule: the last waypoint of a set pays nothing when reached too fast
         bool final_waypoint = (agent->current_goal_idx == agent->goal_count);
-        bool speeding = (agent->sim_speed > agent->reward_coefs[REWARD_COEF_GOAL_SPEED]);
+        bool speeding = too_fast_for_last_goal(env, agent);
         float reward_goal = (final_waypoint && speeding) ? 0.0f : env->reward_goal * carl_ride_factor(env, agent);
         env->rewards[i] += reward_goal;
         agent_log->reward_goal += reward_goal;

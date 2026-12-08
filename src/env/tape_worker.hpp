@@ -35,10 +35,6 @@ struct ReplaySettings {
     // as likely as any other. Every dataset of the store must be named, with a finite weight >= 0, one above 0. Empty:
     // every scenario of the store is as likely as any other.
     std::string dataset_weights;
-    // false: every collision of the ego is the reference's infraction. true: a collision counts only when the ego is
-    // at fault by the simulator's rule; a step in which it overlaps only agents it is not at fault for has no
-    // collision and ends the episode as a truncation (SimTapeOptions).
-    bool at_fault_collisions_only = false;
     // false: the reference's replay mode, which gives an ego that has reached the goal at its route's end that goal
     // again until less than goal_radius of the route is left. true: reaching that goal ends the ego's episode
     // (SimTapeOptions).
@@ -46,13 +42,17 @@ struct ReplaySettings {
     // true: reaching that goal ends the episode as its time limit does, a truncation with the goal still in the last
     // observation and without its reward, whatever retire_at_route_end says (SimTapeOptions).
     bool truncate_at_route_end = false;
-    // true: an ego that reaches that goal is paid for it and goes on in another scenario, whatever the two settings above
-    // say: a truncation whose row is the next episode's first, with that episode's mask (SimTapeOptions).
-    bool next_scenario_at_route_end = false;
     // false: an episode starts wherever its scenario's log does, the reference's replay. true: a reset draws another
     // scenario while the ego's logged start fails self-play's road-edge test of a spawn (its box, 10 % larger, crosses
     // a road edge) or the reset itself ends the episode (SimTapeOptions).
     bool valid_starts_only = false;
+    // true: the ego's top speed is at least 1.1 times the fastest speed of its log (SimTapeOptions). false: the drawn one,
+    // the reference's replay.
+    bool top_speed_covers_log = false;
+    // With env.parking_goal_share: the sub-environments' share of goal sets whose last goal is a parking goal, in place of
+    // self-play's (extensions.log_replay_parking_goal_share). Without it every last goal has the reference's rule and this is
+    // not read.
+    double parking_goal_share = 0.0;
     // The spacing of the ego's goals along its route, in m: the sub-environments' min_goal_spacing and
     // max_goal_spacing (the reference's generate_new_goals_from_route draws each goal's distance beyond the one before
     // from [min, max]). Unset: the self-play config's, the reference's replay. Self-play's config keeps its own.
@@ -91,11 +91,10 @@ struct ReplaySource {
     SimTapeMaps *maps = nullptr;          // owned; the store's maps, resident
     SimEnvConfig env_config{};            // tape_env_config
     std::vector<double> dataset_weights;  // replay_dataset_weights
-    bool at_fault_collisions_only = false;
     bool retire_at_route_end = false;
     bool truncate_at_route_end = false;
-    bool next_scenario_at_route_end = false;
     bool valid_starts_only = false;
+    bool top_speed_covers_log = false;
     bool place_all_partners = false;
     bool ego_follows_log = false;
     int red_light_rule = SIM_RED_LIGHT_RULE_LINES;
@@ -146,8 +145,8 @@ void tape_worker_reset(TapeWorker &worker, std::optional<uint64_t> seed);
 // step, as a self-play one resets). Returns true and fills *log when at least one episode ended since the last log
 // (drive_worker_step). *step_stats receives what happened since the last step: the episodes begun (those of a reset
 // are in the step after it), the steps simulated, the replayed agents in their frames, how many of the steps were
-// lean (sim/replay_tape.h: all of them where the fast paths run), the episodes that at_fault_collisions_only ended,
-// and the scenarios that valid_starts_only drew and did not play.
+// lean (sim/replay_tape.h: all of them where the fast paths run), the episodes that ended at the route's end, and the
+// scenarios that valid_starts_only drew and did not play.
 bool tape_worker_step(TapeWorker &worker, SimLogValues *log, SimTapeStats *step_stats);
 
 // Closes the sub-environments and frees the worker. nullptr is ignored.

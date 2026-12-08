@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <random>
 
 namespace {
@@ -280,6 +281,48 @@ TEST_CASE(threshold_filter_keeps_large_advantages_and_tracks_the_running_maximum
     CHECK(new_advantages == advantages);  // advantages depend on the rollout only, not on the updated policy
     CHECK_NEAR(second.losses.ema_max, 0.25 * max_abs + 0.75 * previous, 1e-12);
     gpu::device_close(fixture.device);
+}
+
+// extensions.adv_filter_quantile below 1: the threshold follows a quantile of |advantage|, so that one huge advantage, which
+// with the maximum leaves nearly nothing to train on, changes nothing.
+TEST_CASE(quantile_filter_is_not_moved_by_one_huge_advantage) {
+    const auto epoch_with = [](double quantile, float added_reward) {
+        Fixture fixture;
+        open_fixture(fixture, 16, 100, 7, 5);
+        std::vector<float> rewards = gpu::device_download(fixture.device, fixture.rollout.rewards, 1600);
+        std::vector<uint8_t> masks = gpu::device_download(fixture.device, fixture.rollout.masks, 1600);
+        size_t spiked = 0;  // a valid transition of the first step: no step before it inherits the advantage
+        while (!masks[spiked]) ++spiked;
+        REQUIRE(spiked < 100u);
+        rewards[100 + spiked] += added_reward;  // a step's reward stands in the next step's row
+        gpu::device_upload<float>(fixture.device, fixture.rollout.rewards, rewards);
+        EpochSettings settings = base_settings();
+        settings.adv_filter_enabled = true;
+        settings.adv_filter_threshold_scale = 0.3;
+        settings.adv_filter_quantile = quantile;
+        settings.discard_partial_minibatch = false;
+        double ema_max = 0.0;
+        uint64_t permutation_counter = 0;
+        const EpochResult result = run_epoch(fixture, settings, 0, ema_max, permutation_counter);
+        std::vector<float> advantages = gpu::device_download(fixture.device, fixture.rollout.advantages, 1600);
+        std::vector<double> sorted;
+        for (size_t index = 0; index < advantages.size(); ++index) {
+            if (masks[index]) sorted.push_back(std::abs(advantages[index]));
+        }
+        std::sort(sorted.begin(), sorted.end(), std::greater<>());
+        // 1,371 valid transitions: the quantile 0.99 is the one that 13 others exceed
+        const double expected = quantile == 1.0 ? sorted[0] : sorted[13];
+        CHECK_EQ(sorted.size(), 1371u);
+        CHECK_NEAR(result.losses.ema_max, expected, 1e-12);
+        CHECK_NEAR(result.losses.filter_threshold, 0.3 * expected, 1e-12);
+        gpu::device_close(fixture.device);
+        return result.losses;
+    };
+    const EpochLosses max_plain = epoch_with(1.0, 0.0f), max_spiked = epoch_with(1.0, 1000.0f);
+    CHECK(max_spiked.kept_fraction < 0.01 && max_plain.kept_fraction > 0.1);
+    const EpochLosses plain = epoch_with(0.99, 0.0f), spiked = epoch_with(0.99, 1000.0f);
+    CHECK(plain.kept_fraction > max_plain.kept_fraction);  // the same scale on a smaller value
+    CHECK(std::abs(spiked.kept_fraction - plain.kept_fraction) < 0.02);
 }
 
 TEST_CASE(fixed_count_filter_keeps_the_top_transitions_for_whole_optimiser_batches) {

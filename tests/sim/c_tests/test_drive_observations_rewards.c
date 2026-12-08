@@ -199,6 +199,65 @@ static int test_reward_goal_speed_gating(void) {
     return 0;
 }
 
+// Parking goals: a last goal that counts at any speed pays at any speed, a parking goal pays the agent that stands at it.
+static int test_reward_parking_goals(void) {
+    const struct {
+        float goal_speed, sim_speed, reward;
+    } cases[] = {{20.0f, 35.0f, 2.0f}, {20.0f, 0.0f, 2.0f}, {0.0f, 0.0f, 2.0f}, {0.0f, 3.0f, 0.0f}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        Drive env;
+        Agent agent;
+        Log log;
+        int active[1];
+        float reward[1] = {0};
+        init_reward_env(&env, &agent, &log, active, reward);
+        reward[0] = 0.0f;
+        env.parking_goals = 1;
+        agent.metrics_array[REACHED_GOAL_IDX] = 1.0f;
+        agent.current_goal_idx = agent.goal_count;
+        agent.reward_coefs[REWARD_COEF_GOAL_SPEED] = cases[c].goal_speed;
+        agent.sim_speed = cases[c].sim_speed;
+        compute_rewards(&env, 0);
+        EXPECT_NEAR(log.reward_goal, cases[c].reward, 1e-5f);
+    }
+    return 0;
+}
+
+// The draw: the goal-speed coefficient is 0 (a parking goal) in the set share of the draws and 20, the end of its range, in the
+// others, with every reward setting; without parking goals it stays goal_speed and nothing is drawn.
+static int test_parking_goals_are_drawn(void) {
+    const float shares[] = {0.0f, 0.1f, 1.0f};
+    for (int randomization = 0; randomization < 2; randomization++) {
+        for (size_t s = 0; s < sizeof(shares) / sizeof(shares[0]); s++) {
+            Drive env = {0};
+            Agent agent = {0};
+            env.reward_randomization = randomization;
+            env.goal_speed = 3.0f;
+            env.base_max_speed_mps = 20.0f;
+            env.conditioning_speed_scale = 2.0f;
+            rng_seed(&env.rng_state, 7);
+            Rng before = env.rng_state;
+            draw_parking_goal(&env, &agent);
+            EXPECT_TRUE(memcmp(&before, &env.rng_state, sizeof before) == 0);
+            env.parking_goals = 1;
+            env.parking_goal_share = shares[s];
+            int parking = 0;
+            for (int draw = 0; draw < 4000; draw++) {
+                if (draw % 2 == 0) {
+                    generate_reward_coefs(&env, &agent);
+                } else {
+                    draw_parking_goal(&env, &agent);
+                }
+                float goal_speed = agent.reward_coefs[REWARD_COEF_GOAL_SPEED];
+                EXPECT_TRUE(goal_speed == 0.0f || goal_speed == 20.0f);
+                parking += goal_speed == 0.0f;
+            }
+            EXPECT_NEAR((float) parking / 4000.0f, shares[s], s == 1 ? 0.02f : 0.0f);
+        }
+    }
+    return 0;
+}
+
 static int test_reward_coef_goal_speed_pinned(void) {
     Drive env = {0};
     Agent agent = {0};
@@ -510,6 +569,8 @@ int main(void) {
     RUN_TEST(test_reward_terminal_components);
     RUN_TEST(test_reward_goal_speed_gating);
     RUN_TEST(test_reward_coef_goal_speed_pinned);
+    RUN_TEST(test_reward_parking_goals);
+    RUN_TEST(test_parking_goals_are_drawn);
     RUN_TEST(test_partner_obs_relative_velocity);
     RUN_TEST(test_partner_obs_split_long_partner);
     RUN_TEST(test_partner_obs_blind_step_hides_every_partner);

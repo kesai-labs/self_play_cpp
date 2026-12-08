@@ -11,7 +11,7 @@ reference go into the section they have there, in the YAML's order (`opengigaflo
 reference's default, except the design: since 2026-12-01 the defaults are this trainer's best configuration (root
 `README.md` section 4.3), and `config_set_reference_design` sets the seven settings that differ back to the reference's
 values; the sample budget: `train.total_timesteps` is 300 B since 2026-12-04 (run `k_0117_3000`'s), the reference's 1
-T, which `config_set_reference_design` leaves alone; and the training data: since 2026-12-07 run `k_0127_1000`'s log
+T, which `config_set_reference_design` leaves alone; and the training data: since 2026-12-07 run `k_0129_1000`'s log
 replay and red-light rule (below), which `config_set_reference_data` sets back to the reference's (`log_replay=false`,
 `red_light_rule=lines`). The golden files of `tests/golden/config/` pin every default. Parameters that exist only here
 go into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
@@ -19,29 +19,34 @@ what is trained, `ExtensionConfig` (`extensions`) when they change the model (`e
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
 `extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, Muon's
 `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
-`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; and log replay, below).
+`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; `extensions.adv_filter_quantile` (1, the
+reference's maximum; below 1 the advantage filter's threshold follows that quantile of |advantage|, which a few outliers do
+not move; it needs a larger `train.adv_filter_threshold_scale`); and log replay, below). A setting that is removed goes into
+`REMOVED_SETTINGS` (`trainer_config.cpp`): for a training it is then an error that says so, and the runs whose
+`config_full.yaml` holds it still load.
 
 Log replay is eleven keys of `extensions` (`src/ppo/README.md`, "Log replay"). `log_replay` (true since 2026-12-07,
 false before) is the switch: while it is false the other ten are not read, whatever they say (but their constraints are
-checked). `log_replay_store_dir` (`experiments/log_replay_store_nuplan`, the nuPlan train split's store in the
-cluster's project folder; a relative path is resolved like `env.map_dir`) is the directory `spc_replay_pack` wrote;
+checked). `log_replay_store_dir` (`experiments/log_replay_store_nuplan_nurec`, the store of the nuPlan train split and NuRec's train
+scenes in the cluster's project folder; until 2026-12-07 nuPlan's alone; a relative path is resolved like `env.map_dir`) is the directory `spc_replay_pack` wrote;
 without a store there a training stops at its start. `log_replay_ratio` (0.25, positive) is replay agent steps per
 self-play agent step; the trainer turns it into whole replay workers per env batch and prints what that gave.
-`log_replay_dataset_weights` (`nuplan=1`, what that store needs) is each dataset's share of the episodes; it must name
+`log_replay_dataset_weights` (`nuplan=0.9,nurec=0.1`; a store of nuPlan alone needs `nuplan=1`) is each dataset's share of the episodes; it must name
 exactly the store's datasets, which only the store can tell, so it is checked when the store is opened at the start of
 a run and not by `config_validate` (an empty text makes every scenario as likely as any other).
-`log_replay_at_fault_collisions_only` (false) is the ablation of what a collision the ego did not cause does
-(`sim/sim_api.h`, `SimTapeOptions`). `log_replay_retire_at_route_end` (true, 2026-12-05) ends the ego's episode when it
+`log_replay_top_speed_covers_log` (false, 2026-12-08) gives the replay ego a top speed of at
+least 1.1 times its log's fastest speed; as drawn, its first step may cut the log's speed (README.md section 12, "The slow car
+on the highway"). `log_replay_retire_at_route_end` (true, 2026-12-05) ends the ego's episode when it
 reaches the goal at its route's end; false is the reference's replay mode, which gives that goal again until less than
 `env.goal_radius` of the route is left (`sim/README.md`, "`retire_at_route_end`"; README.md section 12, run
 `k_0123_1000`). `log_replay_valid_starts_only` (true, 2026-12-07) makes a reset draw another scenario while the ego's
 logged start fails self-play's road-edge test of a spawn (off the road or next to its edge) or the reset itself ends the
 episode; false is the reference's replay mode, which plays every start (`sim/README.md`, "`valid_starts_only`").
-`log_replay_truncate_at_route_end` (false, 2026-12-07) makes reaching the goal at the route's end a truncation with the
+`log_replay_truncate_at_route_end` (true since 2026-12-07, run `k_0129_1000`'s) makes reaching the goal at the route's end a truncation with the
 goal unpaid and still in the last observation, in place of `log_replay_retire_at_route_end`'s terminal, whose policies
 avoid that goal; that key is then not read (`sim/README.md`, "`truncate_at_route_end`").
-`log_replay_next_scenario_at_route_end` (false, 2026-12-07) pays the goal and lets the ego go on in another scenario; the
-two other route-end keys are then not read (`sim/README.md`, "`next_scenario_at_route_end`").
+`log_replay_parking_goal_share` (0, 2026-12-08) is the replay ego's share of parking goals with `env.parking_goal_share`, and not
+read without it (`sim/README.md`, "Parking goals").
 `log_replay_min_goal_spacing` and `log_replay_max_goal_spacing` (35 and 350 since 2026-12-07, null
 before) space the replay ego's goals along its route instead of `env.min_goal_spacing` and `env.max_goal_spacing`,
 which stay self-play's; null is env's value (the reference's replay), and `config_validate` refuses a pair that is no

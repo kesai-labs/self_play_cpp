@@ -147,49 +147,6 @@ SIM_AVX512 static int collision_check_avx512(Drive *env, int agent_idx, const Si
     return -1;
 }
 
-/* The step's collision does not count, and its episode ends with the step through the reference's time limit: c_step
- * compares the limit after its metrics loop; a reset is at timestep 0, and its episode ends with the first step. */
-static void sim_end_episode_blameless(Drive *env, SimFastEnv *context) {
-    env->episode_end_timestep = env->timestep > 0 ? env->timestep : 1;
-    context->blameless_collision = 1;
-}
-
-/* at_fault_collisions_only (tape environments, sim/replay_tape.h; not in the reference): a collision counts only when
- * the agent is at fault by the reference's own rule, is_at_fault_collision (nuPlan's: the agent moves, and the other
- * one stands, or is hit by the agent's front, or the agent is outside its lane; not when the other one comes from
- * behind). `hit` is the agent collision_check found. Returns the first agent, in collision_check's order, that the
- * agent overlaps and is at fault for. When it overlaps only agents it is not at fault for, returns -1, so the step
- * has no collision (no metric, no penalty, no stop), and ends the episode at this step through the reference's time
- * limit: a truncation, whose last observation the value bootstrap reads like any time limit's.
- *
- * The agents that do not count are hidden from the reference's collision_check one by one (it skips an agent whose
- * sim_valid is not 1) so that it finds the next one; they are valid again when this returns. The agent's own state
- * is what compute_metrics has set by then (the lane association before the collision check), as for the reference's
- * at-fault metric. */
-static int sim_at_fault_collision(Drive *env, int agent_idx, int hit, SimFastEnv *context) {
-    enum { SIM_COLLISION_HIDDEN = -2 };
-    int hidden = 0;
-    while (hit != -1 && !is_at_fault_collision(env, agent_idx, hit)) {
-        env->agents[hit].sim_valid = SIM_COLLISION_HIDDEN;
-        hidden++;
-        hit = collision_check_reference(env, agent_idx);
-    }
-    if (hidden == 0) {
-        return hit;
-    }
-    for (int i = 0; i < env->num_agents; i++) {
-        int index = (i < env->active_agent_count) ? env->active_agent_indices[i]
-                                                  : env->static_agent_indices[i - env->active_agent_count];
-        if (env->agents[index].sim_valid == SIM_COLLISION_HIDDEN) {
-            env->agents[index].sim_valid = 1;
-        }
-    }
-    if (hit == -1) {
-        sim_end_episode_blameless(env, context);
-    }
-    return hit;
-}
-
 /* collision_check for a tape sub-environment whose replayed agents are the context's tape frame (sim/tape_frame.h).
  * The reference's loop runs over the policy agents and then the replayed ones: the sub-environment's one policy
  * agent is the agent itself, which the loop skips, and the replayed agents are the frame's entries in their order,
@@ -197,11 +154,8 @@ static int sim_at_fault_collision(Drive *env, int agent_idx, int hit, SimFastEnv
  * on the frame's own arrays: x, y, the radius, and the distance to the previous pose (disp), which
  * sim_replay_store_check_tape holds to compute_euclidean_distance of the two poses the entry is made an Agent with.
  * An entry that passes becomes that Agent (sim_tape_frame_agent) for the reference's box test, and the first hit is
- * returned as its index in env->agents.
- * at_fault_collisions_only (sim_at_fault_collision above says what it means): the first hit the agent is at fault
- * for is returned; the entries it only overlaps are passed over as that function hides them, and when no other is
- * left the episode ends as there. */
-SIM_AVX512 static int collision_check_tape_avx512(Drive *env, int agent_idx, SimFastEnv *fast) {
+ * returned as its index in env->agents. */
+SIM_AVX512 static int collision_check_tape_avx512(Drive *env, int agent_idx, const SimFastEnv *fast) {
     const SimTapeFrame *frame = fast->tape_frame;
     Agent *agent = &env->agents[agent_idx];
     if (agent->sim_x == INVALID_POSITION || agent->removed) {
@@ -214,7 +168,6 @@ SIM_AVX512 static int collision_check_tape_avx512(Drive *env, int agent_idx, Sim
     const __m512 margin = _mm512_set1_ps(COLLISION_PAIR_MARGIN_M);
     const __m512 ego_step = _mm512_set1_ps(ego_disp);
     const __m512 invalid_x = _mm512_set1_ps(INVALID_POSITION);
-    int overlapped = 0; /* at_fault_collisions_only: the agent overlaps one it is not at fault for */
     for (uint32_t j = 0; j < frame->count; j += 16) {
         uint32_t remaining = frame->count - j;
         __mmask16 in_frame = remaining >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << remaining) - 1u);
@@ -237,18 +190,10 @@ SIM_AVX512 static int collision_check_tape_avx512(Drive *env, int agent_idx, Sim
             candidates &= candidates - 1;
             Agent *other = &frame->entries[entry];
             sim_tape_frame_agent(frame, entry, other);
-            if (!check_moving_obb_collision(agent, other, ego_disp, frame->disp[entry])) {
-                continue;
+            if (check_moving_obb_collision(agent, other, ego_disp, frame->disp[entry])) {
+                return frame->first_entry + (int) entry;
             }
-            int other_idx = frame->first_entry + (int) entry;
-            if (!fast->at_fault_collisions_only || is_at_fault_collision(env, agent_idx, other_idx)) {
-                return other_idx;
-            }
-            overlapped = 1;
         }
-    }
-    if (overlapped) {
-        sim_end_episode_blameless(env, fast);
     }
     return -1;
 }
@@ -258,14 +203,8 @@ static int collision_check(Drive *env, int agent_idx) {
     if (fast != NULL && fast->tape_frame != NULL) {
         return collision_check_tape_avx512(env, agent_idx, fast);
     }
-    int hit = (fast != NULL && fast->collision.ready) ? collision_check_avx512(env, agent_idx, &fast->collision)
-                                                      : collision_check_reference(env, agent_idx);
-    /* the flag is the sub-environment's whichever functions run, so it is read from the thread's context itself */
-    SimFastEnv *context = t_sim_fast_env;
-    if (hit != -1 && context != NULL && context->env == env && context->at_fault_collisions_only) {
-        return sim_at_fault_collision(env, agent_idx, hit, context);
-    }
-    return hit;
+    return (fast != NULL && fast->collision.ready) ? collision_check_avx512(env, agent_idx, &fast->collision)
+                                                   : collision_check_reference(env, agent_idx);
 }
 
 /* ---- check_red_light_violation & update_stop_sign_state --------------------------------------------------------- */
@@ -1835,8 +1774,7 @@ static bool sim_reached_route_end_goal(const Drive *env, const Agent *agent) {
  * the route's end again, which a goal radius drawn above goal_radius (reward_randomization: 2 to 12 m) lets it reach
  * again at every step, each time with reward_goal.
  *   retire_at_route_end: reaching the goal at the route's end removes the ego.
- *   truncate_at_route_end, which next_scenario_at_route_end sets too: no ego is removed. Reaching that goal has ended the
- *     episode already (compute_rewards below).
+ *   truncate_at_route_end: no ego is removed. Reaching that goal has ended the episode already (compute_rewards below).
  *     What is left is the last goal of a full set that lies within goal_radius of the route's end: the ego gets the
  *     route's end as its next goal (no remaining length is below a negative radius), usually to reach it in the next
  *     step.
@@ -1874,19 +1812,13 @@ static bool generate_new_goals_from_route(Drive *env, Agent *agent) {
  * count it twice, and with the observation before it nearly the same, the value would grow by a goal at every update.
  * Without this option the ego's episode ends there with a terminal, reward_goal and nothing after it; policies trained
  * so avoid that goal and wait for the log's end, which pays the critic's value (README.md section 12, "The ego that
- * avoids its last goal"). An infraction in the same step comes first: compute_metrics returns before the goal check.
- * With next_scenario_at_route_end the goal is not taken back: the step has its reward, and sim_tape_step_one resets the
- * sub-environment in the same step, so the last observation is another scenario's first, and its value stands for what
- * follows the goal. A real reward then says that the goal is worth reaching, where the unpaid one leaves that to what the
- * critic knows from self-play. */
+ * avoids its last goal"). An infraction in the same step comes first: compute_metrics returns before the goal check. */
 static void compute_rewards(Drive *env, int i) {
     SimFastEnv *context = t_sim_fast_env;
     if (context != NULL && context->truncate_at_route_end && context->env == env) {
         Agent *agent = &env->agents[env->active_agent_indices[i]];
         if (sim_reached_route_end_goal(env, agent)) {
-            if (!context->next_scenario_at_route_end) {
-                restore_goal_reached_at_reset(agent, &env->logs[i]);
-            }
+            restore_goal_reached_at_reset(agent, &env->logs[i]);
             env->episode_end_timestep = env->timestep;
             context->route_end = 1;
         }

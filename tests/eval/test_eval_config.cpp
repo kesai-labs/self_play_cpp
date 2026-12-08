@@ -177,6 +177,29 @@ TEST_CASE(eval_setup_resolves_the_trace_cases_as_the_reference) {
     }
 }
 
+// A run that trained with parking goals is evaluated without them: every last goal counts at any speed. Another run keeps the
+// reference's rule (the benchmark's goal_speed).
+TEST_CASE(a_run_with_parking_goals_is_evaluated_without_one) {
+    const BenchmarkFile file = reference_benchmark_file();
+    golden::use_eval_resources();
+    for (const bool parking : {false, true}) {
+        const std::string run_dir = make_default_run_dir(parking ? "parking_goals" : "no_parking_goals");
+        if (parking) {
+            TrainerConfig run;
+            run.env.parking_goal_share = SimOptionalDouble{true, 0.1};
+            std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(run, true);
+        }
+        auto arguments = eval_parse_arguments(std::vector<std::string>{"load_model_path=" + run_dir + "/final_model.safetensors"});
+        REQUIRE(arguments.has_value());
+        auto setup = eval_setup(*arguments, "selfplay_fast", file, std::nullopt, std::nullopt);
+        if (!setup) std::print(stderr, "  {}\n", setup.error());
+        REQUIRE(setup.has_value());
+        CHECK_EQ(setup->env.parking_goal_share.has_value, parking);
+        CHECK_EQ(setup->env.parking_goal_share.value, 0.0);
+        CHECK_EQ(setup->env.goal_speed, 3.0);
+    }
+}
+
 TEST_CASE(what_spc_eval_does_not_do_is_refused) {
     const std::string run_dir = make_default_run_dir("refusals");
     const BenchmarkFile file = reference_benchmark_file();

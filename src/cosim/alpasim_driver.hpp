@@ -86,6 +86,8 @@ struct AlpasimDriverSettings {
     int init_step = 0;                    // AlpaSim's force_gt_duration_us / control_timestep_us
     double vru_size_pad_m = 0.0;          // added to pedestrian and two-wheeler boxes' length and width
     double partner_split_length_m = 0.0;  // obs_partner_split_length_m; 0: one box per actor
+    bool correct_commands = false;        // commands that make AlpaSim's car drive what the policy's car would
+                                          // (alpasim_correct_command); false: the reference's, the policy's own
     std::string obs_replay_dir;           // empty: no observation replay
     int obs_replay_max_steps = 800;       // ObsReplayCapture's default
 };
@@ -107,6 +109,23 @@ struct AlpasimCommand {
     double steering_rad = 0.0;  // front-wheel steering angle
     double accel_mps2 = 0.0;    // longitudinal acceleration
 };
+
+// What AlpaSim's car applies at the moment: the states of its vehicle model's two first-order lags.
+struct AlpasimAppliedCommand {
+    double steering_rad = 0.0;
+    double accel_mps2 = 0.0;
+};
+// The lags' states when AlpaSim hands over to the driver: the steering its vehicle model takes from the ego's motion
+// (VehicleModel.__init__ and coerce_dynamic_state), and no acceleration (the drive request does not tell it).
+AlpasimAppliedCommand alpasim_applied_at_handover(double forward_speed, double yaw_rate);
+// The command for which AlpaSim's car drives `wanted`, the policy's car's steering angle and acceleration, at the end of
+// the next 0.1 s. AlpaSim moves the ego with a dynamic bicycle model (controller/vehicle_model.py at b04a6ad: tyre slip
+// above 5 m/s, steering and acceleration behind lags of 0.1 s), the policy was trained with a kinematic one: with the
+// same steering angle AlpaSim's car turns 11 % less at 10 m/s and half as much at 30 (README.md section 12, "AlpaSim's car is
+// not the training's"). The steering is raised by the model's understeer, and both are sent so far beyond the wanted
+// value that the lags reach it in one step, within +-0.78 rad and -8 to 6 m/s^2. applied: the lags' states, moved on by
+// this command.
+AlpasimCommand alpasim_correct_command(const AlpasimCommand &wanted, double forward_speed, AlpasimAppliedCommand &applied);
 
 // ShadowScene's FAR_AWAY: where slots without a live actor are parked, outside every observation range.
 inline constexpr float kAlpasimFarAway = 1.0e6f;
@@ -197,6 +216,7 @@ class AlpasimDriver {
     // TeacherDriver's per-session state
     std::optional<int64_t> previous_time_now_us_;
     double accel_long_state_ = 0.0, accel_lat_state_ = 0.0, steering_state_ = 0.0;
+    std::optional<AlpasimAppliedCommand> applied_command_;  // correct_commands: AlpaSim's lags, from the first step on
     std::optional<CosimObsReplay> obs_replay_;
     std::vector<int64_t> capture_times_us_;
     bool closed_ = false;

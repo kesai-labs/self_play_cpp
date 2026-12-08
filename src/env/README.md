@@ -234,24 +234,21 @@ side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/REA
   `cpu_topology.hpp`): with executors it joins their piece, with one hardware thread per worker it floats over the
   domain's planned threads. The planned workers keep their places. `env_pool_replay_text` ends with the tape
   workers each domain took.
-- **The at-fault option** (`ReplaySettings::at_fault_collisions_only`, the user's ablation of 2026-12-04) reaches
-  the sub-environments as `SimTapeOptions`: a collision counts only when the ego is at fault by the simulator's rule;
-  a step in which it overlaps only agents it is not at fault for has no collision and ends the episode as a
-  truncation.
 - **The route's end** (`ReplaySettings::retire_at_route_end`; false in `ReplaySettings`, true in a training through
-  `extensions.log_replay_retire_at_route_end`) reaches them the same way: reaching the goal at the route's end ends
+  `extensions.log_replay_retire_at_route_end`) reaches the sub-environments as `SimTapeOptions`: reaching the goal at the route's end ends
   the ego's episode, where the reference gives that goal again (`sim/README.md`, "`retire_at_route_end`"). With
-  `ReplaySettings::truncate_at_route_end` (false, also in a training: `extensions.log_replay_truncate_at_route_end`) it
+  `ReplaySettings::truncate_at_route_end` (false, in a training true: `extensions.log_replay_truncate_at_route_end`) it
   ends the episode as the log's end does instead, a truncation with the goal unpaid and still in the last observation
-  (`sim/README.md`, "`truncate_at_route_end`"). With `ReplaySettings::next_scenario_at_route_end` (false, also in a
-  training: `extensions.log_replay_next_scenario_at_route_end`) the ego is paid for it and goes on in another scenario: a
-  truncation whose row is the next episode's first, with that episode's mask.
+  (`sim/README.md`, "`truncate_at_route_end`").
   `ReplaySettings::ego_follows_log` (measurements only; no config key sets it) makes the ego replay its own log:
   `tests/env/replay_audit.cpp` measures with it what the logged drivers do in the simulator's terms.
 - **The starts** (`ReplaySettings::valid_starts_only`; false in `ReplaySettings`, true in a training through
   `extensions.log_replay_valid_starts_only`): a reset draws another scenario while the ego's logged start fails
   self-play's road-edge test of a spawn or ends the episode (`sim/README.md`, "`valid_starts_only`"). The start-up line
   names it.
+- **Parking goals** (`ReplaySettings::parking_goal_share`, 0; in a training `extensions.log_replay_parking_goal_share`): with
+  `env.parking_goal_share` the tape workers' share of goal sets that end with one, in place of self-play's (`sim/README.md`,
+  "Parking goals").
 - **The goals' spacing** (`ReplaySettings::min_goal_spacing`, `max_goal_spacing`; unset in `ReplaySettings`, and a
   training sets them from `extensions.log_replay_min_goal_spacing` and `log_replay_max_goal_spacing`, 35 and 350 m by
   default since 2026-12-07): `replay_source_open` puts them into the sub-environments' config after `tape_env_config`,

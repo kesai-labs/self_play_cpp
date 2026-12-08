@@ -311,6 +311,7 @@ TEST_CASE(validation_rejects_what_the_reference_rejects) {
         {[](SimEnvConfig &c) { c.goal_heading_max_deg = 200.0; }, "goal_heading_max_deg"},
         {[](SimEnvConfig &c) { c.partner_blindness_prob_min = 0.5; }, "partner_blindness_prob_min"},
         {[](SimEnvConfig &c) { c.max_speed_mps = SimOptionalDouble{true, -1.0}; }, "max_speed_mps"},
+        {[](SimEnvConfig &c) { c.parking_goal_share = SimOptionalDouble{true, -0.1}; }, "parking_goal_share"},
         {[](SimEnvConfig &c) { c.goal_source = static_cast<SimGoalSource>(9); }, "enum"},
         {[](SimEnvConfig &c) { c.carl_share_length_m = -1.0; }, "carl_share_length_m must be finite and >= 0"},
     };

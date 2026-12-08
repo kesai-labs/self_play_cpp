@@ -66,6 +66,7 @@ env:
   goal_radius: 2.0
   goal_speed: 3.0
   goal_reach_requires_speed: true
+  parking_goal_share: null
   num_goals: 3
   min_goal_spacing: 20.0
   max_goal_spacing: 200.0
@@ -85,6 +86,8 @@ env:
   reward_reverse: 0.005
   reward_timestep: 2.5e-05
   reward_overspeed: 0.005
+  comfort_max_brake_mps2: 3.0
+  comfort_max_lateral_mps2: 3.0
   reward_mode: gigaflow
   carl_lane_center_strength: 0.5
   carl_wrong_way_strength: 0.5

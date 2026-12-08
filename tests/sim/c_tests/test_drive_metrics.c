@@ -144,6 +144,37 @@ static int test_metric_final_goal_requires_speed(void) {
     return 0;
 }
 
+// Parking goals: the last goal of a set counts at any speed, or, as a parking goal, only for a standing agent. Neither goal_speed
+// nor goal_reach_requires_speed is read, and the goals before the last one count at any speed as ever.
+static int test_metric_parking_goals(void) {
+    srand(11);
+    Drive env = drive_test_make_env(drive_carla_map(), SIMULATION_MODE_GIGAFLOW, 1, 0);
+    int agent_idx = env.active_agent_indices[0];
+    Agent *agent = &env.agents[agent_idx];
+    EXPECT_TRUE(agent->goal_count >= 2);
+    int final_idx = agent->goal_count - 1;
+    const struct {
+        int goal_idx;
+        float goal_speed, sim_speed;
+        int reached;
+    } cases[] = {
+        {final_idx, 20.0f, 35.0f, 1}, {final_idx, 20.0f, 0.0f, 1},  {final_idx, 0.0f, 35.0f, 0}, {final_idx, 0.0f, 0.2f, 0},
+        {final_idx, 0.0f, 0.19f, 1},  {final_idx, 0.0f, 0.0f, 1},   {0, 0.0f, 35.0f, 1},         {0, 20.0f, 35.0f, 1},
+    };
+    env.parking_goals = 1;
+    for (int requires_speed = 0; requires_speed < 2; requires_speed++) {
+        env.goal_reach_requires_speed = requires_speed;
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            place_agent_on_goal(agent, cases[c].goal_idx, cases[c].goal_speed, cases[c].sim_speed);
+            compute_metrics(&env, agent_idx, 0);
+            EXPECT_NEAR(agent->metrics_array[REACHED_GOAL_IDX], (float) cases[c].reached, 1e-6f);
+            EXPECT_EQ_INT(agent->current_goal_idx, cases[c].goal_idx + cases[c].reached);
+        }
+    }
+    free_allocated(&env);
+    return 0;
+}
+
 static void overlap_agent_with(Drive *env, int agent_idx, int target_idx) {
     Agent *agent = &env->agents[agent_idx];
     Agent *target = &env->agents[target_idx];
@@ -240,6 +271,7 @@ int main(void) {
     RUN_TEST(test_metric_invalid_position_resets);
     RUN_TEST(test_metric_on_road_lane_alignment);
     RUN_TEST(test_metric_final_goal_requires_speed);
+    RUN_TEST(test_metric_parking_goals);
     RUN_TEST(test_metric_stop_sign_infraction_can_be_disabled);
     RUN_TEST(test_metric_mutual_collision_counts_one_infraction);
     RUN_TEST(test_metric_non_mutual_collision_counts_per_agent);

@@ -12,7 +12,7 @@
 //   spc_alpasim evaluate --checkpoint <run>/final_model.safetensors --bins <dir> --runtime <host:port>
 //                        --run-dir <dir> --wizard-dir <dir> --scene-file <file> --parallel <n>
 //                        [--goal-mode gt_time:5|gt|route|alpasim_route] [--goal-radius <m>] [--vru-size-pad-m <m>]
-//                        [--partner-split-length-m <m>] [--init-step <k>] [--obs-replay-dir <dir>]
+//                        [--partner-split-length-m <m>] [--correct-commands 0|1] [--init-step <k>] [--obs-replay-dir <dir>]
 //                        [--startup-timeout-s 1200] [--simulation-timeout-s 600] [--aggregation-python <python>]
 //                        [--results <file>] [--shut-down-runtime 0|1]
 //       serves the egodriver service on localhost, runs the scenes in the runtime and writes evaluation.yaml,
@@ -20,7 +20,9 @@
 //       teacher (src/cosim/alpasim_driver.hpp): gt_time:<s>, gt and route are alpasim-training 3b8a0b0's (goals from
 //       the logged drive or the bin's route; --goal-radius defaults to 6), alpasim_route is 2469b83's (three goals
 //       from AlpaSim's route every step, a takeover that continues the ego's motion; --goal-radius defaults to 2;
-//       the runtime must send its route from 40 m ahead: runtime.simulation_config.route_start_offset_m=40.0)
+//       the runtime must send its route from 40 m ahead: runtime.simulation_config.route_start_offset_m=40.0).
+//       --correct-commands 1: steering and acceleration commands that make AlpaSim's car drive what the policy's car
+//       would (alpasim_correct_command); 0, the default, sends the policy's own
 //   spc_alpasim shut-down --runtime <host:port>
 //
 // Exit code 0 when the evaluation completed, 1 on any error (the message on stderr).
@@ -171,6 +173,8 @@ int run_evaluate(Options options) {
     const std::string goal_radius_text = take(options, "goal-radius");
     auto vru_pad = number("vru-size-pad-m", take(options, "vru-size-pad-m", "0"));
     auto split = number("partner-split-length-m", take(options, "partner-split-length-m", "0"));
+    const std::string correct_commands = take(options, "correct-commands", "0");
+    if (correct_commands != "0" && correct_commands != "1") return fail("--correct-commands must be 0 or 1, got " + correct_commands);
     auto init_step = number("init-step", take(options, "init-step", "17"));
     auto startup_timeout = number("startup-timeout-s", take(options, "startup-timeout-s", "1200"));
     auto simulation_timeout = number("simulation-timeout-s", take(options, "simulation-timeout-s", "600"));
@@ -232,6 +236,7 @@ int run_evaluate(Options options) {
                                                          .init_step = static_cast<int>(*init_step),
                                                          .vru_size_pad_m = *vru_pad,
                                                          .partner_split_length_m = *split,
+                                                         .correct_commands = correct_commands == "1",
                                                          .obs_replay_dir = obs_replay_dir};
     if (!obs_replay_dir.empty()) {
         if (auto created = spc::create_directories(obs_replay_dir); !created) return fail(created.error());

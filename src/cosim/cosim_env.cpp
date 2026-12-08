@@ -54,6 +54,12 @@ constexpr std::pair<std::string_view, std::string_view> kCosimEvalOverrides[] = 
 constexpr double kDefaultBaseMaxSpeedMps = 20.0;
 constexpr double kDefaultConditioningSpeedScale = 1.5;
 
+// A run with parking goals (sim/README.md "Parking goals"): no goal asks for a stop. The last one of a window counts at any
+// speed, and the goal-speed column tells the policy so; goal_speed below is for the other runs.
+void no_parking_goals(TrainerConfig &config) {
+    if (config.env.parking_goal_share.has_value) config.env.parking_goal_share.value = 0.0;
+}
+
 std::expected<void, std::string> apply(TrainerConfig &config, std::string_view key, std::string_view value) {
     if (ConfigResult applied = config_apply_override(config, std::format("env.{}={}", key, value)); !applied) {
         return std::unexpected(std::format("shadow env setting env.{}={}: {}", key, value, applied.error()));
@@ -66,6 +72,7 @@ std::expected<void, std::string> apply(TrainerConfig &config, std::string_view k
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
                                                                 const CosimCarlaSettings &settings) {
     TrainerConfig config = run;
+    no_parking_goals(config);
     for (const auto &[key, value] : kCleanEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }
@@ -138,6 +145,7 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
 std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerConfig &run,
                                                                  const CosimNuplanSettings &settings) {
     TrainerConfig config = run;
+    no_parking_goals(config);
     for (const auto &[key, value] : kCleanEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }
@@ -200,6 +208,7 @@ double cosim_alpasim_max_speed_mps(const TrainerConfig &run) {
 std::expected<CosimEnvSetup, std::string> cosim_alpasim_env_setup(const TrainerConfig &run,
                                                                   const CosimAlpasimSettings &settings) {
     TrainerConfig config = run;
+    no_parking_goals(config);
     for (const auto &[key, value] : kCleanEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }

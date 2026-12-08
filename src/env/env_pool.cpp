@@ -757,7 +757,6 @@ void add_tape_stats(SimTapeStats &total, const SimTapeStats &added) {
     total.steps += added.steps;
     total.partner_steps += added.partner_steps;
     total.lean_steps += added.lean_steps;
-    total.blameless_collisions += added.blameless_collisions;
     total.route_ends += added.route_ends;
     total.rejected_starts += added.rejected_starts;
 }

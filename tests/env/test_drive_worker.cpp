@@ -204,6 +204,113 @@ TEST_CASE(the_red_light_rule_reaches_the_sub_environments_also_after_a_resample)
     spc::drive_worker_destroy(worker);
 }
 
+// Agents on CARLA's maps at full throttle: they speed, crash and leave the road.
+SimEnvConfig throttle_config() {
+    SimEnvConfig config = stagger_config(false);
+    config.num_agents = 256;
+    config.min_agents_per_env = 16;
+    config.max_agents_per_env = 64;
+    config.num_maps = 8;
+    config.scenario_length = 2000;
+    config.scripted_pedestrian_ratio = 0.0;
+    return config;
+}
+
+// env.comfort_max_brake_mps2 and env.comfort_max_lateral_mps2 at 4.05: the drives are the same to the bit, and a step's reward
+// is larger by the agent's comfort coefficient for braking and once more for cornering between 3 and 4.05 m/s^2. The agents
+// speed up, corner and brake in turns.
+TEST_CASE(the_comfort_bounds_excuse_firmer_braking_and_cornering_and_nothing_else) {
+    const SimEnvConfig config = throttle_config();
+    SimEnvConfig firmer = config;
+    firmer.comfort_max_brake_mps2 = firmer.comfort_max_lateral_mps2 = 4.05;
+    Buffers plain(config), excused(firmer);
+    spc::DriveWorker *three = spc::drive_worker_create(config, carla_maps(), 5, std::nullopt, plain.view());
+    spc::DriveWorker *four = spc::drive_worker_create(firmer, carla_maps(), 5, std::nullopt, excused.view());
+    spc::drive_worker_reset(*three, 5);
+    spc::drive_worker_reset(*four, 5);
+    const size_t row_floats = static_cast<size_t>(spc::observation_layout(config).row_float_count);
+    int braking = 0, cornering = 0, same = 0, wrong = 0;
+    SimLogValues log;
+    for (int step = 0; step < 200; ++step) {
+        const int phase = step % 20;
+        for (size_t row = 0; row < 256; ++row) {
+            plain.actions[2 * row] = excused.actions[2 * row] = phase < 10 ? 1.0f : phase < 14 ? 0.0f : -0.27f;
+            plain.actions[2 * row + 1] = excused.actions[2 * row + 1] = phase >= 10 && phase < 14 ? 1.0f : 0.0f;
+        }
+        spc::drive_worker_step(*three, &log);
+        spc::drive_worker_step(*four, &log);
+        REQUIRE(plain.observations == excused.observations);
+        REQUIRE(plain.terminals == excused.terminals && plain.truncations == excused.truncations);
+        for (size_t row = 0; row < 256; ++row) {
+            if (plain.terminals[row] || plain.truncations[row]) continue;  // the row may be another state than the rewarded one
+            const float *ego = &plain.observations[row * row_floats];
+            const double along = 5.0 * static_cast<double>(ego[4]), across = std::fabs(4.0 * static_cast<double>(ego[5]));
+            const bool brakes = along < -3.0001 && along > -4.0499, corners = across > 3.0001 && across < 4.0499;
+            // the agent's coefficient, drawn from [0, 0.1], as the observation shows it (column 11 + 4, in [-1, 1])
+            const double coefficient = 0.05 * (static_cast<double>(ego[15]) + 1.0);
+            const double difference = static_cast<double>(excused.rewards[row]) - static_cast<double>(plain.rewards[row]);
+            wrong += std::fabs(difference - coefficient * (brakes + corners)) > 1e-5;
+            braking += brakes, cornering += corners, same += !brakes && !corners;
+        }
+    }
+    CHECK_EQ(wrong, 0);
+    test::note(std::format("steps that brake with 3 to 4.05 m/s^2 {}, that corner so {}, with neither {}", braking, cornering, same));
+    CHECK(braking > 50 && cornering > 50 && same > 200);
+    spc::drive_worker_destroy(three);
+    spc::drive_worker_destroy(four);
+}
+
+// env.parking_goal_share in self-play: the goal-speed column (11 + 1, 0 to 20 m/s as -1 to 1) shows every agent whether the last
+// goal of its set is a parking goal (-1) or counts at any speed (1), drawn for each new set: it changes only where an agent
+// reaches a goal or an episode starts. Without the setting it shows goal_speed. Goals a few metres apart on the agents' lanes;
+// the second episode is a resample's.
+TEST_CASE(parking_goals_are_drawn_for_every_set_and_shown_to_the_policy) {
+    for (const double share : {-1.0, 0.0, 0.3, 1.0}) {
+        SimEnvConfig config = throttle_config();
+        config.resample_frequency = 150;
+        config.goal_source = SIM_GOAL_SOURCE_ROUTE;
+        config.min_goal_spacing = 5.0;
+        config.max_goal_spacing = 15.0;
+        if (share >= 0.0) config.parking_goal_share = SimOptionalDouble{true, share};
+        Buffers buffers(config);
+        spc::DriveWorker *worker = spc::drive_worker_create(config, carla_maps(), 5, std::nullopt, buffers.view());
+        spc::drive_worker_reset(*worker, 5);
+        const size_t row_floats = static_cast<size_t>(spc::observation_layout(config).row_float_count);
+        std::vector<float> shown(256);
+        std::vector<char> starts_now(256, 1);
+        int starts = 0, parking = 0, other = 0, goals = 0, changed = 0, changed_alone = 0;
+        SimLogValues log;
+        for (int step = 0; step <= 290; ++step) {
+            for (size_t row = 0; row < 256; ++row) {
+                const float now = buffers.observations[row * row_floats + 12];
+                other += share >= 0.0 ? now != -1.0f && now != 1.0f : std::fabs(now + 0.7f) > 1e-5f;
+                const bool goal = buffers.rewards[row] > 0.5f;
+                if (starts_now[row]) {
+                    ++starts;
+                    parking += now == -1.0f;
+                } else {
+                    goals += goal;
+                    changed += now != shown[row];
+                    changed_alone += now != shown[row] && !goal;
+                }
+                shown[row] = now;
+                starts_now[row] = buffers.truncations[row] != 0;
+            }
+            for (size_t row = 0; row < 256; ++row) buffers.actions[2 * row] = step % 20 < 2 ? 0.5f : step % 20 == 19 ? -0.05f : 0.0f;
+            spc::drive_worker_step(*worker, &log);
+        }
+        test::note(std::format("share {}: {} of {} first sets end with a parking goal; {} goals reached, the column changed {} times",
+                               share, parking, starts, goals, changed));
+        CHECK_EQ(other, 0);
+        CHECK_EQ(changed_alone, 0);
+        CHECK_EQ(starts, 512);
+        CHECK(std::fabs(static_cast<double>(parking) / starts - std::max(share, 0.0)) < (share == 0.3 ? 0.08 : 1e-9));
+        CHECK(goals > 20);
+        CHECK(share == 0.3 ? changed > 10 : changed == 0);
+        spc::drive_worker_destroy(worker);
+    }
+}
+
 // The red-light rule by lane against the reference's on CARLA's maps (sim/fast_step.h, "Red lights by lane"): two workers
 // on the same drives, whose steps check no red light, each asked by its own rule after every step
 // (sim_test_check_red_light). By lane counts most of what the line counts, the agents on their light's lanes at once, in

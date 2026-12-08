@@ -105,7 +105,7 @@ struct RankLogPayload {
     // the filter; all rows with mask 1, kept by the filter; the replay workers' episodes begun, steps simulated,
     // replayed agents in those steps' frames, episodes ended as not at fault, lean steps among the simulated ones,
     // episodes ended at the ego's route's end
-    double replay[12] = {};
+    double replay[11] = {};
     double replay_env_value_sum[SIM_LOG_KEY_CAPACITY] = {};
     double replay_env_weight_sum[SIM_LOG_KEY_CAPACITY] = {};
     double replay_env_present[SIM_LOG_KEY_CAPACITY] = {};
@@ -460,9 +460,8 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
         payload.replay[6] = (double) trainer.window_replay_stats.episodes;
         payload.replay[7] = (double) trainer.window_replay_stats.steps;
         payload.replay[8] = (double) trainer.window_replay_stats.partner_steps;
-        payload.replay[9] = (double) trainer.window_replay_stats.blameless_collisions;
-        payload.replay[10] = (double) trainer.window_replay_stats.lean_steps;
-        payload.replay[11] = (double) trainer.window_replay_stats.route_ends;
+        payload.replay[9] = (double) trainer.window_replay_stats.lean_steps;
+        payload.replay[10] = (double) trainer.window_replay_stats.route_ends;
         for (int key = 0; key < SIM_LOG_KEY_CAPACITY; ++key) {
             payload.replay_env_value_sum[key] = trainer.window_replay_env_sums.value_sum[key];
             payload.replay_env_weight_sum[key] = trainer.window_replay_env_sums.weight_sum[key];
@@ -569,14 +568,10 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
         metrics.push_back({"log_replay/replayed_agents", ratio(payload.replay[8], payload.replay[7])});
         // the share of the simulated steps that read the replayed agents from the tape (sim/replay_tape.h, "The lean
         // step"): 1 in a training; below it the replay rows cost about twice the simulator time
-        metrics.push_back({"log_replay/lean_step_fraction", ratio(payload.replay[10], payload.replay[7])});
+        metrics.push_back({"log_replay/lean_step_fraction", ratio(payload.replay[9], payload.replay[7])});
         // episodes that ended at the ego's route's end, per episode begun in the window: whether the policy drives to its
         // last goal (README.md section 12, "The ego that avoids its last goal")
-        metrics.push_back({"log_replay/route_end_rate", ratio(payload.replay[11], payload.replay[6])});
-        if (config.extensions.log_replay_at_fault_collisions_only) {
-            // episodes that a collision the ego was not at fault for ended, per episode begun in the window
-            metrics.push_back({"log_replay/not_at_fault_collision_rate", ratio(payload.replay[9], payload.replay[6])});
-        }
+        metrics.push_back({"log_replay/route_end_rate", ratio(payload.replay[10], payload.replay[6])});
         EnvMetricSums replay_merged;
         for (int key = 0; key < SIM_LOG_KEY_CAPACITY; ++key) {
             replay_merged.value_sum[key] = payload.replay_env_value_sum[key];
@@ -765,11 +760,11 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
     if (config.extensions.log_replay) {
         pool_config.replay.store_dir = config.extensions.log_replay_store_dir;
         pool_config.replay.dataset_weights = config.extensions.log_replay_dataset_weights;
-        pool_config.replay.at_fault_collisions_only = config.extensions.log_replay_at_fault_collisions_only;
         pool_config.replay.retire_at_route_end = config.extensions.log_replay_retire_at_route_end;
         pool_config.replay.truncate_at_route_end = config.extensions.log_replay_truncate_at_route_end;
-        pool_config.replay.next_scenario_at_route_end = config.extensions.log_replay_next_scenario_at_route_end;
         pool_config.replay.valid_starts_only = config.extensions.log_replay_valid_starts_only;
+        pool_config.replay.top_speed_covers_log = config.extensions.log_replay_top_speed_covers_log;
+        pool_config.replay.parking_goal_share = config.extensions.log_replay_parking_goal_share;
         pool_config.replay.min_goal_spacing = config.extensions.log_replay_min_goal_spacing;
         pool_config.replay.max_goal_spacing = config.extensions.log_replay_max_goal_spacing;
         pool_config.replay.red_light_rule = red_light_rule;
@@ -1098,6 +1093,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             .adv_filter_enabled = train.adv_filter_enabled,
             .adv_filter_ewma_beta = train.adv_filter_ewma_beta,
             .adv_filter_threshold_scale = train.adv_filter_threshold_scale,
+            .adv_filter_quantile = config.extensions.adv_filter_quantile,
             .adv_filter_fixed_minibatch_count = train.adv_filter_fixed_minibatch_count,
             .ent_coef = (float) entropy_coefficient(),
             .learning_rate = learning_rate,

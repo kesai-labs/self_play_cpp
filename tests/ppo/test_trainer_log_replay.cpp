@@ -225,7 +225,6 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_do_not_count_as_steps)
         // simulator's fast paths run and no evaluation metrics are on
         CHECK_EQ(number_of(line, "log_replay/lean_step_fraction"),
                  sim_fast_observations_available() != 0 ? 1.0 : 0.0);
-        CHECK(!has_key(line, "log_replay/not_at_fault_collision_rate"));  // only with the at-fault option
         CHECK(has_key(line, "log_replay/route_end_rate"));
         CHECK(has_key(line, "losses/kept_fraction"));                     // over all rows, as without log replay
     }
@@ -257,9 +256,9 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_do_not_count_as_steps)
     }
 }
 
-// The defaults are run k_0127_1000's settings since 2026-12-07 (README.md section 4.3): the best configuration's design
-// with log replay beside self-play, the replay ego retired at its route's end, its goals 35 to 350 m apart, and red
-// lights counted by lane. They train reproducibly bit for bit; only the store and its datasets' weights are the test's.
+// The defaults are run k_0129_1000's settings since 2026-12-07 (README.md section 4.3): the best configuration's design
+// with log replay beside self-play, only starts on the road, the route's end as a truncation, the replay ego's goals 35 to
+// 350 m apart, and red lights counted by lane. They train reproducibly bit for bit; only the store and its datasets' weights are the test's.
 TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly) {
     auto defaults = [](const std::string &dir) {
         TrainerConfig config;
@@ -285,7 +284,7 @@ TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly
     const std::string full_yaml = file_text(first_dir + "/config_full.yaml");
     for (const char *line : {"  shared_network: true\n", "  fp8_kernels: native\n", "  log_replay: true\n",
                              "  log_replay_retire_at_route_end: true\n", "  log_replay_valid_starts_only: true\n",
-                             "  log_replay_min_goal_spacing: 35.0\n",
+                             "  log_replay_truncate_at_route_end: true\n", "  log_replay_min_goal_spacing: 35.0\n",
                              "  log_replay_max_goal_spacing: 350.0\n", "  red_light_rule: lanes\n"}) {
         if (full_yaml.find(line) == std::string::npos) test::note(std::format("config_full.yaml has no \"{}\"", line));
         CHECK(full_yaml.find(line) != std::string::npos);
@@ -306,7 +305,7 @@ TEST_CASE(the_other_log_replay_settings_change_nothing_while_the_option_is_off) 
     odd.extensions.log_replay_store_dir = "/nonexistent/store";
     odd.extensions.log_replay_ratio = 3.0;
     odd.extensions.log_replay_dataset_weights = "no such dataset";
-    odd.extensions.log_replay_at_fault_collisions_only = true;
+    odd.extensions.log_replay_top_speed_covers_log = true;
     REQUIRE(config_validate(odd).has_value());
     run(odd, 2);
     CHECK(file_text(plain_dir + "/final_model.safetensors") == file_text(odd_dir + "/final_model.safetensors"));
@@ -396,28 +395,6 @@ TEST_CASE(a_relaunched_run_with_log_replay_resumes) {
     CHECK(mixed_lines[2].find("log_replay") == std::string::npos);
 }
 
-// The at-fault option reaches the replay workers and brings its metric.
-TEST_CASE(the_at_fault_option_logs_the_collisions_it_excused) {
-    TrainerConfig config = replay_config(fresh_dir("trainer_replay_at_fault"));
-    config.extensions.log_replay_at_fault_collisions_only = true;
-    // only the synthetic scenarios: one of the two has a vehicle that drives into the ego's rear at step 20
-    config.extensions.log_replay_dataset_weights = "nurec=0,synthetic=1";
-    run(config, 4);
-    const std::vector<std::string> lines = lines_of(file_text(config.train.data_dir + "/metrics.jsonl"));
-    REQUIRE(lines.size() == 4u);
-    double highest_rate = 0.0;
-    for (const std::string &line : lines) {
-        // excused collisions per episode begun in the line's epoch
-        const double rate = number_of(line, "log_replay/not_at_fault_collision_rate");
-        CHECK(rate >= 0.0);
-        highest_rate = std::max(highest_rate, rate);
-    }
-    // the follower drives 2 m behind the logged ego and is 1 m inside it from step 20 on: an ego that the untrained
-    // policy slowed down is hit from behind, in some of the 128 sub-environments within 64 steps
-    test::note(std::format("highest not-at-fault collision rate of the four epochs: {:.4f}", highest_rate));
-    CHECK(highest_rate > 0.0);
-}
-
 #ifdef SPC_TRAIN_BINARY
 TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_that_do_not_fit) {
     // with the defaults' goal spacing and, the reference's training data having red lights by line, the defaults' rule
@@ -432,13 +409,12 @@ TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_
         }
         return true;
     };
-    // the rank's line: the store, the datasets' shares, the episodes, the collisions, the goals, the workers
+    // the rank's line: the store, the datasets' shares, the episodes, the goals, the workers
     CHECK(has(with_replay, std::format("rank 0: log replay: store {}: 6 scenarios on 5 maps; episodes: nurec 50.0 % (4 "
-                                       "scenarios), synthetic 50.0 % (2 scenarios); 66 steps of 0.3 s; collisions: "
-                                       "every one counts; the goal at a route's end: ends the episode; starts: on the "
-                                       "road only; goals 35 to "
-                                       "350 m apart; red lights: by lane; 2 tape workers, 1 per batch of 1 self-play "
-                                       "workers\n",
+                                       "scenarios), synthetic 50.0 % (2 scenarios); 66 steps of 0.3 s; the goal at a "
+                                       "route's end: ends the episode as the log's end "
+                                       "does, unpaid; starts: on the road only; goals 35 to 350 m apart; red lights: by "
+                                       "lane; 2 tape workers, 1 per batch of 1 self-play workers\n",
                                        training_store().store_path)));
     // what opening the store took
     CHECK(has(with_replay, "rank 0: log replay: the store's 0.0"));
@@ -465,8 +441,9 @@ TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_
         fresh_dir("trainer_replay_default_weights"),
         std::format("extensions.log_replay=true extensions.log_replay_store_dir='{}'", training_store().directory));
     CHECK(default_weights.exit_code != 0);
-    CHECK(has(default_weights, "creating the environments: log-replay dataset weights \"nuplan=1\": the store has no "
-                               "dataset \"nuplan\"; the store's datasets: nurec (4 scenarios), synthetic (2 scenarios)"));
+    CHECK(has(default_weights, "creating the environments: log-replay dataset weights \"nuplan=0.9,nurec=0.1\": the "
+                               "store has no dataset \"nuplan\"; the store's datasets: nurec (4 scenarios), synthetic "
+                               "(2 scenarios)"));
     const BinaryRun no_ratio = run_trainer_binary(fresh_dir("trainer_replay_no_ratio"),
                                                   log_replay_overrides("0"));
     CHECK(no_ratio.exit_code != 0);

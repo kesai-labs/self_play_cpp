@@ -369,7 +369,6 @@ typedef struct SimTapeEnv {
     uint32_t scenario;
     uint64_t seed;                    /* the seed the scenario was switched in with (Drive.init_seed) */
     uint32_t collision_track;         /* the ego's first collision partner of the episode, or SIM_REPLAY_NO_TRACK */
-    int blameless_collision;          /* at_fault_collisions_only excused a collision in this episode */
     int has_next;                     /* sim_vec_env_tape_next: the next reset takes next_scenario and next_seed */
     uint32_t next_scenario;
     uint64_t next_seed;
@@ -406,6 +405,7 @@ struct SimTapeVec {
     int place_all_partners;     /* SimTapeOptions: no lean step */
     int ego_follows_log;        /* SimTapeOptions: the ego replays its log (measurements) */
     int valid_starts_only;      /* SimTapeOptions: a reset draws again while the ego's start is no valid one */
+    int top_speed_covers_log;   /* SimTapeOptions: the ego's top speed allows what its log drives */
     /* The lean step: what the fast observation computes from the config alone (sim/fast_observations.h). */
     float *partner_row_divisors;  /* [sim_partner_value_capacity] */
     uint16_t *partner_row_capped; /* [sim_partner_value_capacity / 16] */
@@ -633,7 +633,6 @@ static void sim_tape_switch(SimVecEnv *vec, int env_idx) {
     te->scenario = scenario;
     te->seed = seed;
     te->collision_track = SIM_REPLAY_NO_TRACK;
-    te->blameless_collision = 0;
     te->fast_map = map->fast;
     te->neighbor_cells = map->neighbor_cells;
     vec->fast[0].map = map->fast;
@@ -697,6 +696,29 @@ static void sim_tape_switch(SimVecEnv *vec, int env_idx) {
     }
 }
 
+/* top_speed_covers_log, after the draw of the ego's coefficients: its top speed, C_vel times base_max_speed_mps, is at
+ * least SIM_TAPE_TOP_SPEED_MARGIN times the fastest speed of its log, at most the largest C_vel. A draw below that goes
+ * linearly from [the smallest C_vel, that] to [that, the largest C_vel]: no draw more, and the top speeds stay spread. */
+#define SIM_TAPE_TOP_SPEED_MARGIN 1.1f
+static void sim_tape_cover_log_speed(const Drive *env, Agent *ego) {
+    float fastest_squared = 0.0f;
+    for (int frame = 0; frame < ego->trajectory_size; frame++) {
+        float vx = ego->log_velocity_x[frame];
+        float vy = ego->log_velocity_y[frame];
+        fastest_squared = fmaxf(fastest_squared, vx * vx + vy * vy);
+    }
+    const float largest = env->conditioning_speed_scale;
+    const float smallest = 1.0f / largest;
+    const float needed
+        = fminf(SIM_TAPE_TOP_SPEED_MARGIN * sqrtf(fastest_squared) / env->base_max_speed_mps, largest);
+    float *coef = &ego->reward_coefs[REWARD_COEF_SPEED];
+    if (*coef >= needed) {
+        return;
+    }
+    const float share = env->reward_randomization ? (*coef - smallest) / (needed - smallest) : 0.0f;
+    *coef = needed + share * (largest - needed);
+}
+
 /* c_reset in replay mode for a sub-environment that was just switched (see the file comment). */
 static void sim_tape_reset(SimVecEnv *vec, int env_idx) {
     SimTapeVec *tv = vec->tape;
@@ -732,6 +754,9 @@ static void sim_tape_reset(SimVecEnv *vec, int env_idx) {
         reset_agent_state(agent);
         sample_erratic_flags(env, agent);
         generate_reward_coefs(env, agent);
+        if (tv->top_speed_covers_log) {
+            sim_tape_cover_log_speed(env, agent);
+        }
         if (agent->sim_valid == 1) {
             init_dynamics_state_from_log(env, agent);
         }
@@ -749,33 +774,20 @@ static void sim_tape_reset(SimVecEnv *vec, int env_idx) {
     sim_tape_note_collision_partner(tv, te, &tv->agents[env_idx]);
 }
 
-/* at_fault_collisions_only: collision_check (sim/fast_step.h) says when it excused a collision. */
-static void sim_tape_count_blameless(SimVecEnv *vec, SimTapeEnv *te) {
-    SimFastEnv *context = &vec->fast[0];
-    if (context->blameless_collision) {
-        context->blameless_collision = 0;
-        if (!te->blameless_collision) {
-            te->blameless_collision = 1;
-            vec->tape->stats.blameless_collisions++;
-        }
-    }
-}
-
 /* valid_starts_only, right after a reset: the ego starts alive and on the road. A log starts where the recorded car
  * was, by the map's road edges sometimes off the road: a car parked at the kerb whose box reaches a few centimetres
  * over it. The reference tests the logged vehicles it gives to a policy (replay_spawn_fit_for_control) but not the ego
  * of control_sdc_only. Not valid is
  *   - a start that ends the episode: the reset's compute_metrics stopped the ego (off the road, inside another agent;
- *     its first row has mask 0 and the next step is its last), excused a collision (at_fault_collisions_only, which
- *     ends the episode with its first step), or generate_new_goals_from_route removed it (its route is used up);
+ *     its first row has mask 0 and the next step is its last) or generate_new_goals_from_route removed it (its route is
+ *     used up);
  *   - a box that crosses a road edge once it is SPAWN_OFFROAD_SCALE_FACTOR larger: spawn_agent's test in a training.
  *     Nearer to an edge the pose noise (env.pose_noise_xy_m, 2.5 cm a step) puts the ego off the road by itself.
  * spawn_agent's other tests (1.5 m to every other agent, no red or yellow stop line under the footprint) are not asked
  * for: logged cars stand closer than that in a queue, and at the line. */
 static int sim_tape_start_is_valid(const SimVecEnv *vec, int env_idx) {
     Agent *ego = &vec->tape->agents[env_idx];
-    return !ego->stopped && !ego->removed && !vec->fast[0].blameless_collision
-        && !check_spawn_offroad(vec->envs[env_idx], ego, 0.0f);
+    return !ego->stopped && !ego->removed && !check_spawn_offroad(vec->envs[env_idx], ego, 0.0f);
 }
 
 /* Draws in a row without a valid start after which a reset gives up: in the nuPlan train split and in NuRec's train
@@ -783,11 +795,11 @@ static int sim_tape_start_is_valid(const SimVecEnv *vec, int env_idx) {
 #define SIM_TAPE_MAX_START_DRAWS 1000
 
 /* sim_vec_env_reset_one for a tape sub-environment, between sim_enter and sim_leave: another scenario, then its
- * reset. valid_start: a scenario that is drawn has a valid start, also without valid_starts_only. */
-static void sim_tape_reset_one(SimVecEnv *vec, int env_idx, int valid_start) {
+ * reset. */
+static void sim_tape_reset_one(SimVecEnv *vec, int env_idx) {
     SimTapeVec *tv = vec->tape;
     Drive *env = vec->envs[env_idx];
-    const int draw_again = (tv->valid_starts_only || valid_start) && !tv->envs[env_idx].has_next;
+    const int draw_again = tv->valid_starts_only && !tv->envs[env_idx].has_next;
     const int first_reset_pending = env->first_reset_pending;
     sim_tape_switch(vec, env_idx);
     sim_tape_reset(vec, env_idx);
@@ -799,13 +811,11 @@ static void sim_tape_reset_one(SimVecEnv *vec, int env_idx, int valid_start) {
         }
         tv->stats.episodes--;
         tv->stats.rejected_starts++;
-        vec->fast[0].blameless_collision = 0;
         env->first_reset_pending = first_reset_pending; /* the first episode played is the staggered one */
         sim_tape_switch(vec, env_idx);
         sim_tape_reset(vec, env_idx);
     }
     sim_tape_leave_frame(vec);
-    sim_tape_count_blameless(vec, &tv->envs[env_idx]);
 }
 
 /* Prefetches for the sub-environments that sim_vec_env_step steps after the current one. A sub-environment's step
@@ -879,7 +889,7 @@ static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
         memset(env->rewards, 0, env->active_agent_count * sizeof(float));
         memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
         memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));
-        sim_tape_reset_one(vec, env_idx, 0);
+        sim_tape_reset_one(vec, env_idx);
         return;
     }
     uint32_t next = (uint32_t) (env->timestep + 1);
@@ -897,16 +907,9 @@ static void sim_tape_step_one(SimVecEnv *vec, int env_idx) {
     c_step(env);
     sim_tape_leave_frame(vec);
     sim_tape_note_collision_partner(tv, te, ego);
-    sim_tape_count_blameless(vec, te);
     if (vec->fast[0].route_end) {
         vec->fast[0].route_end = 0;
         tv->stats.route_ends++;
-        if (vec->fast[0].next_scenario_at_route_end) {
-            /* The ego goes on in another scenario at once: the reward and the truncation stay the step's, the row and
-             * its mask are the new episode's first. The critic's value of that row is what the trainer adds to the
-             * reward, so the start has to be one the ego can drive from. */
-            sim_tape_reset_one(vec, env_idx, 1);
-        }
     }
 }
 
@@ -1081,16 +1084,12 @@ SimVecEnv *sim_vec_env_create_tape(const SimEnvConfig *config, const SimReplaySt
         sim_tape_destroy(vec);
         return NULL;
     }
-    vec->fast[0].at_fault_collisions_only = options != NULL && options->at_fault_collisions_only != 0;
     vec->fast[0].retire_at_route_end = options != NULL && options->retire_at_route_end != 0;
     vec->fast[0].truncate_at_route_end = options != NULL && options->truncate_at_route_end != 0;
-    if (options != NULL && options->next_scenario_at_route_end != 0) {
-        vec->fast[0].next_scenario_at_route_end = 1;
-        vec->fast[0].truncate_at_route_end = 1;
-    }
     tv->place_all_partners = options != NULL && options->place_all_partners != 0;
     tv->ego_follows_log = options != NULL && options->ego_follows_log != 0;
     tv->valid_starts_only = options != NULL && options->valid_starts_only != 0;
+    tv->top_speed_covers_log = options != NULL && options->top_speed_covers_log != 0;
     for (size_t i = 0; i < agent_count; i++) {
         tv->indices[i] = (int) i;
     }

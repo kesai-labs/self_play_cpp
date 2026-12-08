@@ -81,8 +81,36 @@ static int test_jerk_stop_reset_keeps_driver_jerk(void) {
     return 0;
 }
 
+// The comfort parts a step violates, by the reference's bounds (an env without the extra ones) and with 1.05 m/s^2 more for
+// braking and sideways: the bounds for speeding up and the jerk stay.
+static int test_comfort_parts_and_their_bounds(void) {
+    const struct {
+        float accel_long, accel_lat, jerk_long, jerk_lat;
+        int reference, wider;
+    } cases[] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 0, 0},    {-3.0f, 3.0f, 5.0f, -5.0f, 0, 0}, {-3.1f, 0.0f, 0.0f, 0.0f, 1, 0},
+        {-4.0f, 0.0f, 0.0f, 0.0f, 1, 0},   {-4.1f, 0.0f, 0.0f, 0.0f, 1, 1},  {3.1f, 0.0f, 0.0f, 0.0f, 1, 1},
+        {0.0f, 3.1f, 0.0f, 0.0f, 1, 0},    {0.0f, -4.0f, 0.0f, 0.0f, 1, 0},  {0.0f, -4.1f, 0.0f, 0.0f, 1, 1},
+        {0.0f, 0.0f, -5.1f, 0.0f, 1, 1},   {0.0f, 0.0f, 0.0f, 5.1f, 1, 1},   {0.0f, 0.0f, 6.0f, 6.0f, 1, 1},
+        {-3.5f, 3.5f, -15.0f, 0.0f, 3, 1}, {-4.5f, 4.5f, 0.0f, 9.0f, 3, 3},
+    };
+    Drive reference = {0};
+    Drive wider = {.comfort_brake_extra_mps2 = 1.05f, .comfort_lateral_extra_mps2 = 1.05f};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        Agent agent = {
+            .accel_long = cases[c].accel_long,
+            .accel_lat = cases[c].accel_lat,
+            .jerk_long = cases[c].jerk_long,
+            .jerk_lat = cases[c].jerk_lat};
+        EXPECT_EQ_INT(comfort_parts_violated(&reference, &agent), cases[c].reference);
+        EXPECT_EQ_INT(comfort_parts_violated(&wider, &agent), cases[c].wider);
+    }
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
+    RUN_TEST(test_comfort_parts_and_their_bounds);
     RUN_TEST(test_jerk_action_clipping);
     RUN_TEST(test_dynamics_stopped_agent_clears_motion);
     RUN_TEST(test_dynamics_removed_agent_invalidated);

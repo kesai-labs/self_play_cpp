@@ -277,10 +277,10 @@ struct ExtensionConfig {
     bool log_replay = true;
     // The scenario store of log_replay: the directory spc_replay_pack wrote, with store.bin and the folder maps
     // (src/replay/README.md). A relative path is resolved as env.map_dir is (runtime.resource_root, else the
-    // repository's root). The default is the nuPlan train split's store in the cluster's project folder (67 GB);
-    // where there is none, as on the dev PC, a training needs extensions.log_replay=false or another store (the dev
-    // PC's: README.md section 2.3).
-    [[=cfg::nonempty]] std::string log_replay_store_dir = "experiments/log_replay_store_nuplan";
+    // repository's root). The default is the store of the nuPlan train split and NuRec's train scenes in the cluster's
+    // project folder (67.5 GB; run k_0129_1000's, until 2026-12-07 nuPlan's alone); where there is none, as on the dev PC,
+    // a training needs extensions.log_replay=false or another store (the dev PC's: README.md section 2.3).
+    [[=cfg::nonempty]] std::string log_replay_store_dir = "experiments/log_replay_store_nuplan_nurec";
     // Replay agent steps per self-play agent step (user, 2026-12-04: 75 B replay steps beside the 300 B of
     // self-play). An env batch gets round(log_replay_ratio * its self-play workers) replay workers, at least one:
     // 4 beside the 16 of a production batch. The trainer's start-up line has the numbers
@@ -290,15 +290,9 @@ struct ExtensionConfig {
     // commas. An episode's scenario is drawn from a dataset by weight and then among the dataset's scenarios, each as
     // likely as any other. Every dataset of the store must be named, with a finite weight >= 0 and one above 0; a text
     // that does not fit the store ends the start with the store's dataset names. Empty: every scenario of the store
-    // is as likely as any other. The default fits the default store, nuPlan alone (until 2026-12-07
-    // nuplan=0.9,nurec=0.1: user, 2026-12-04, 90 % nuPlan and 10 % NuRec).
-    std::string log_replay_dataset_weights = "nuplan=1";
-    // What a collision of the replay ego with an agent that does not react counts as (user, 2026-12-04: "Can you
-    // make this a flag to ablate?"). false: every collision is the reference's infraction, also one the ego could
-    // not have avoided (a replayed vehicle driving into its rear). true: a collision counts only when the ego is at
-    // fault by the simulator's at-fault rule; a step in which it overlaps only agents it is not at fault for has no
-    // collision and ends the episode as a truncation (sim_api.h, SimTapeOptions).
-    bool log_replay_at_fault_collisions_only = false;
+    // is as likely as any other. The default fits the default store: 90 % nuPlan and 10 % NuRec (user, 2026-12-04; run
+    // k_0129_1000's). A store of nuPlan alone needs nuplan=1.
+    std::string log_replay_dataset_weights = "nuplan=0.9,nurec=0.1";
     // What reaching the goal at the end of its route does to the replay ego (user, 2026-12-05). true: the ego's
     // episode ends there, with the goal's reward; it is removed as at the route's end. false: the reference's replay
     // mode, which gives the ego that goal again until less than env.goal_radius of the route is left; with
@@ -316,13 +310,18 @@ struct ExtensionConfig {
     // env.reward_goal is not paid, and the critic's value of that observation stands for both and what would follow;
     // log_replay_retire_at_route_end is then not read. false: that setting decides. With its terminal a policy learns to
     // avoid the goal at its route's end (README.md section 12, "The ego that avoids its last goal"; sim/README.md,
-    // "truncate_at_route_end"). Off until a run has shown what it does.
-    bool log_replay_truncate_at_route_end = false;
-    // The same question, the other answer (user, 2026-12-07: "I guess fix it then"). true: a replay ego that reaches the
-    // goal at its route's end gets env.reward_goal and goes on in another scenario, and the critic's value of that
-    // scenario's first observation stands for what follows the goal (a truncation); the two settings above are then not
-    // read (sim/README.md, "next_scenario_at_route_end"). Off until a run has shown what it does.
-    bool log_replay_next_scenario_at_route_end = false;
+    // "truncate_at_route_end"). On by default since 2026-12-07 (user: "k_0129_1000 seems superior to 128 so it can become the
+    // new default").
+    bool log_replay_truncate_at_route_end = true;
+    // The replay ego's top speed (C_vel times env.base_max_speed_mps, drawn per episode). false: as drawn, the reference's
+    // replay: where the log is faster, the ego's first step cuts the log's speed to it, in 65 % of NuRec's highway episodes
+    // from 28 to 16 m/s on average, in front of recorded cars that do not brake. true: at least 1.1 times the fastest speed
+    // of the log (sim_api.h, SimTapeOptions; README.md section 12, "The slow car on the highway").
+    bool log_replay_top_speed_covers_log = false;
+    // With env.parking_goal_share: the share of the replay ego's goal sets whose last goal is a parking goal, in place of
+    // self-play's. 0: every last goal counts at any speed, as recorded cars do not react to a car that stops in front of them.
+    // Not read without env.parking_goal_share.
+    [[=cfg::probability]] double log_replay_parking_goal_share = 0.0;
     // The spacing of the replay ego's goals along its route, in m (user, 2026-12-06: "implement the change with the
     // goals"; README.md section 12). Each goal lies a distance drawn uniformly from [min, max] along the route beyond
     // the one before, the first beyond the ego, as env.min_goal_spacing and env.max_goal_spacing space them, which stay
@@ -345,6 +344,12 @@ struct ExtensionConfig {
     // default since 2026-12-07 (run k_0127_1000's); until that day lanes counted an entry into a red light's movement
     // lane past its line instead (k_0126_3000; README.md section 12). The evaluations keep the reference's.
     RedLightRule red_light_rule = RedLightRule::lanes;
+    // What the advantage filter's threshold is train.adv_filter_threshold_scale times the running mean of (user, 2026-12-07:
+    // "test the more robust filter idea"). 1: the batch's largest |advantage|, the reference's. Below 1: the |advantage|
+    // that a share of 1 - adv_filter_quantile of a rank's valid transitions exceeds, so that a few outliers (a critic's
+    // value that has run away in one logged scene) do not decide what trains. It needs a larger scale than the maximum:
+    // 0.0175 with 0.9999 gives a healthy run's threshold (README.md section 12, "The filter on a quantile").
+    [[=cfg::probability]] double adv_filter_quantile = 1.0;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the
@@ -480,7 +485,7 @@ using ConfigResult = std::expected<void, std::string>;
 
 // Applies YAML text in the reference's file format on top of config. Unknown keys are errors. The sections `eval`
 // and `git` and the key `no_model_upload` belong to the Python tooling: they are accepted and ignored. A setting this
-// trainer had and removed (extensions.optimizer, 2026-12-01) is an error that says so; only
+// trainer had and removed (trainer_config.cpp, REMOVED_SETTINGS) is an error that says so; only
 // config_load_run_settings reads past it.
 ConfigResult config_load_yaml_text(TrainerConfig &config, std::string_view text, std::string_view source_name);
 ConfigResult config_load_yaml_file(TrainerConfig &config, const std::string &path);
@@ -510,7 +515,7 @@ void config_set_reference_data(TrainerConfig &config);
 // extensions.log_replay_retire_at_route_end (false before 2026-12-05, as k_0123_1000 trained),
 // extensions.log_replay_min_goal_spacing and _max_goal_spacing (null, env's, before 2026-12-06) and
 // extensions.log_replay_valid_starts_only (false before 2026-12-07). Every other missing
-// key takes its default. Removed settings (extensions.optimizer) are read and dropped.
+// key takes its default. Removed settings (trainer_config.cpp, REMOVED_SETTINGS) are read and dropped.
 struct RunSettings {
     TrainerConfig config;
     std::string path;  // the file read

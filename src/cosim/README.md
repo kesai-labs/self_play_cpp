@@ -225,6 +225,11 @@ code path.
 - **The same in both:** the simulator behind `2469b83` is PufferDrive `cda8d310`, the parent of the reference commit
   `c36636c5` with the same C code; its `use_neighbor_cache=false` gives the same observations
   (`tests/sim/c_tests/test_drive_map_cache.c`); VRU pad, partner split, force-GT phase and step are the values here.
+- **The commands** (2026-12-08; not in the reference). The driver sends the steering angle and acceleration of the policy's own
+  car, a kinematic one. AlpaSim's car has tyre slip and two lags of 0.1 s, and turns 0.89, 0.67 and 0.48 of what the policy
+  wants at 10, 20 and 30 m/s. With `AlpasimDriverSettings.correct_commands` (`--correct-commands 1`; off by default) the driver
+  sends what makes AlpaSim's car drive the wanted path (`alpasim_correct_command`; the test drives a copy of AlpaSim's vehicle
+  model with it).
 - **Scores of the two do not compare:** other goals, another handover, other scenes (441: the AlpaSim challenge's
   validation split `nurec_curated_val`, which holds the 405 of `eval/cosim/alpasim_eval_405.txt` and 36 more, every
   scene whatever its conversion checks) and other bins (the stop-mark build, in which 175 of the 405 scenes' bins

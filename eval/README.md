@@ -215,8 +215,10 @@ training once it has finished.
 - **AlpaSim's two protocols** (`PROTOCOL`, `scripts/slurm/eval_alpasim.sh`). **405** is the default and what every
   evaluation suite runs: the scenes of `cosim/alpasim_eval_405.txt` that passed the conversion checks (400), the
   teacher with goals every 5 s of the logged drive, the bins `/cephfs/data/nurec/bins/eval405_130kmh_ndshoulders`, the
-  scenes of `/cephfs/data/nurec/usdz`; its result folder is `alpasim_<date>_<job>`, the one a run's wandb number is
-  read from. **441** (2026-12-04) is the evaluation the released opengigaflow v1.0.0 weights were evaluated with,
+  scenes of `/cephfs/data/nurec/usdz`. Our site script runs it with the corrected steering (`CORRECT_COMMANDS=1`; off by
+  default in the generic job and the driver; user, 2026-12-08: "Off by default but on in our evals"): result folder
+  `alpasim_corrected_<date>_<job>`, the one a run's wandb number is read from. Runs evaluated before 2026-12-08 have the
+  number without it there (`alpasim_<date>_<job>`), 0.016 and 0.019 lower in the two runs that have both. **441** (2026-12-04) is the evaluation the released opengigaflow v1.0.0 weights were evaluated with,
   for comparing with those numbers: every scene of `cosim/alpasim_eval_441.txt` whatever its conversion checks (12
   fail the logged-replay check), the route teacher (`GOAL_MODE=alpasim_route`: goals from AlpaSim's route, which the
   wizard then sends from 40 m ahead; the handover continues the ego's motion), bins built with stop marks; result

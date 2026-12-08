@@ -192,10 +192,12 @@ for version in v2 v1; do
     report "longest6_$version" "$result" "$count"
 done
 wanted selfplay && report selfplay "$(newest_result 'selfplay_*/*' evaluation_summary.json)" ""
-# AlpaSim: the newest evaluation with the default settings (no tag: alpasim_<date>_<job>), only a complete one (the
-# reference reported neither a subset nor a run with failed scenes): its scene count from its run_info.txt
+# AlpaSim: the newest evaluation with the corrected steering and no other setting changed (alpasim_corrected_<date>_<job>;
+# user, 2026-12-08: "The alpasim score in our evals should include it"; until then the one without it,
+# alpasim_<date>_<job>), only a complete one (the reference reported neither a subset nor a run with failed scenes): its
+# scene count from its run_info.txt
 if wanted alpasim; then
-    result=$(newest_result 'alpasim_2[0-9]*' results.txt)
+    result=$(newest_result 'alpasim_corrected_2[0-9]*' results.txt)
     if [ -n "$result" ]; then
         info=$(dirname "$result")/run_info.txt
         count=$(awk '$1 == "n_scenes" && $2 != "0" {subset = 1} $1 == "scenes" {count = $2} END {if (!subset) print count}' "$info" 2>/dev/null)

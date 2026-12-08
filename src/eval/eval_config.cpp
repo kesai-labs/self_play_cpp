@@ -365,6 +365,8 @@ std::expected<EvalSetup, std::string> eval_setup(const EvalArguments &arguments,
         auto applied = apply_env_setting(holder, setup.max_scenarios_per_batch, key, text, std::format("eval.{}", key));
         if (!applied) return std::unexpected(applied.error());
     }
+    // a run with parking goals: no goal asks for a stop, every last one counts at any speed (sim/README.md "Parking goals")
+    if (holder.env.parking_goal_share.has_value) holder.env.parking_goal_share.value = 0.0;
     if (eval.dt) {  // the same simulated duration: Python's int(round(length * dt / new_dt)), round half to even
         const double steps = std::nearbyint(static_cast<double>(holder.env.scenario_length) * holder.env.dt / *eval.dt);
         holder.env.scenario_length = std::max(1, static_cast<int>(steps));

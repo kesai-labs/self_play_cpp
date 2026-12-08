@@ -26,7 +26,7 @@ ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # 
 REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
-    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS"
+    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -332,17 +332,30 @@ def test_alpasims_protocol_441_reads_its_scenes_from_the_project_folders_copy(si
     assert (named["BINS"], named["USDZ_DIR"], named["USDZ_LINKS"]) == ("/some/bins", "/some/usdz", "refuse")
 
 
-def test_alpasim_reports_only_protocol_405_to_wandb(site):
-    """A run's AlpaSim number on wandb is protocol 405's: another protocol's job that would report is refused before
-    it starts; without the report it runs."""
+def test_our_alpasim_evaluation_corrects_the_steering(site):
+    """On in our evaluations (user, 2026-12-08), off by default in the generic job; off for protocol 441, whose numbers
+    are compared with an evaluation without it. A named value wins."""
+    run_dir = make_run(site["inside"])
+    for settings, expected in (({}, "1"), ({"PROTOCOL": 405}, "1"), ({"PROTOCOL": 441}, "0"), ({"CORRECT_COMMANDS": 0}, "0"),
+                               ({"PROTOCOL": 441, "CORRECT_COMMANDS": 1}, "1")):
+        result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, **settings)
+        assert reported(result)["CORRECT_COMMANDS"] == expected, settings
+
+
+def test_alpasim_reports_only_protocol_405_with_the_corrected_steering_to_wandb(site):
+    """A run's AlpaSim number on wandb is protocol 405's with the corrected steering: a job of another protocol or
+    without the correction that would report is refused before it starts; without the report it runs."""
     run_dir = make_run(site["inside"])
     record = site["inside"] / "report_record.txt"
-    result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441, REPORT_TO_WANDB=1,
-                             REPORT_RECORD=record)
-    assert_refused(result, "PROTOCOL=441 is not what a run's AlpaSim number on wandb means")
-    assert not record.exists()
-    reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441, REPORT_TO_WANDB=0))
-    reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=441))
+    for settings, message in (({"PROTOCOL": 441}, "PROTOCOL=441 CORRECT_COMMANDS=0"),
+                              ({"PROTOCOL": 441, "CORRECT_COMMANDS": 1}, "PROTOCOL=441 CORRECT_COMMANDS=1"),
+                              ({"CORRECT_COMMANDS": 0}, "PROTOCOL=405 CORRECT_COMMANDS=0")):
+        result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record,
+                                 **settings)
+        assert_refused(result, f"{message} is not what a run's AlpaSim number on wandb means")
+        assert not record.exists()
+        reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, REPORT_TO_WANDB=0, **settings))
+        reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, **settings))
 
 
 def test_nuplan_reads_the_city_bins_from_a_copy_inside_the_project(site):

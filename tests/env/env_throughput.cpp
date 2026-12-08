@@ -23,8 +23,7 @@
 // they wait at lights and pass them as the logged drivers do.
 // `tape` compares with `single`: both step one worker's rows on one thread, so the two times per row say what a
 // replay row costs against a self-play row. SPC_REPLAY_WEIGHTS is extensions.log_replay_dataset_weights (unset:
-// every scenario as likely as any other), SPC_AT_FAULT_ONLY sets log_replay_at_fault_collisions_only, and
-// SPC_REPLAY_PLACE_ALL steps without the lean step (ReplaySettings::place_all_partners): what the lean step saves.
+// every scenario as likely as any other), and SPC_REPLAY_PLACE_ALL steps without the lean step (ReplaySettings::place_all_partners): what the lean step saves.
 // `tape` also prints what opening the store took (replay_source_open maps every page of it), the time per step of
 // each quarter of the run, the process's page faults and system time during the steps (no faults of the store: its
 // pages are mapped), and how much of its memory is in transparent huge pages (run it with
@@ -201,7 +200,6 @@ int run_tape(const char *store_dir, int steps, bool zero_actions) {
     spc::ReplaySettings settings;
     settings.store_dir = store_dir;
     if (const char *weights = std::getenv("SPC_REPLAY_WEIGHTS")) settings.dataset_weights = weights;
-    settings.at_fault_collisions_only = std::getenv("SPC_AT_FAULT_ONLY") != nullptr;
     settings.place_all_partners = std::getenv("SPC_REPLAY_PLACE_ALL") != nullptr;
     settings.ego_follows_log = std::getenv("SPC_EGO_FOLLOWS_LOG") != nullptr;
     settings.red_light_rule = red_light_rule();
@@ -231,7 +229,7 @@ int run_tape(const char *store_dir, int steps, bool zero_actions) {
     double count_sums[4] = {0.0, 0.0, 0.0, 0.0};
     double stepping_seconds = 0.0, conversion_seconds = 0.0, masked_rows = 0.0;
     double quarter_seconds[4] = {0.0, 0.0, 0.0, 0.0};
-    uint64_t episodes = 0, ego_steps = 0, partner_steps = 0, lean_steps = 0, blameless_collisions = 0;
+    uint64_t episodes = 0, ego_steps = 0, partner_steps = 0, lean_steps = 0;
     std::vector<uint16_t> observations_float16(observations.size());
     rusage usage_before{};
     getrusage(RUSAGE_SELF, &usage_before);
@@ -249,7 +247,6 @@ int run_tape(const char *store_dir, int steps, bool zero_actions) {
         ego_steps += step_stats.steps;
         partner_steps += step_stats.partner_steps;
         lean_steps += step_stats.lean_steps;
-        blameless_collisions += step_stats.blameless_collisions;
         for (size_t row = 0; row < rows; ++row) {
             const float *counts = &observations[(row + 1) * row_floats - 4];
             for (int block = 0; block < 4; ++block) count_sums[block] += counts[block];
@@ -279,14 +276,12 @@ int run_tape(const char *store_dir, int steps, bool zero_actions) {
                  100.0 * conversion_seconds / stepping_seconds);
     // a row that resets its sub-environment (the switch to the next scenario) is not a simulated step
     std::println("of the rows: {:.1f} % simulated steps ({:.1f} % of them lean), {:.1f} % with mask 0; {} episodes "
-                 "begun, {:.1f} simulated steps per episode, {:.1f} replayed agents per simulated step, {} episodes "
-                 "ended as not at fault",
+                 "begun, {:.1f} simulated steps per episode, {:.1f} replayed agents per simulated step",
                  100.0 * static_cast<double>(ego_steps) / row_steps,
                  100.0 * static_cast<double>(lean_steps) / static_cast<double>(std::max<uint64_t>(ego_steps, 1)),
                  100.0 * masked_rows / row_steps, episodes,
                  static_cast<double>(ego_steps) / static_cast<double>(std::max<uint64_t>(episodes, 1)),
-                 static_cast<double>(partner_steps) / static_cast<double>(std::max<uint64_t>(ego_steps, 1)),
-                 blameless_collisions);
+                 static_cast<double>(partner_steps) / static_cast<double>(std::max<uint64_t>(ego_steps, 1)));
     std::println("mean valid slots per row: lanes {:.1f} of {}, boundaries {:.1f} of {}, partners {:.1f} of {}, "
                  "traffic controls {:.2f} of {}",
                  count_sums[0] / row_steps, layout.lane_slot_count, count_sums[1] / row_steps,

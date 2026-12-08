@@ -77,6 +77,44 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 - **Defaults** of `SimEnvConfig` exist only in C++ (`SIM_DEFAULT`); C code always receives a filled struct.
   Enum values equal the simulator's `#define`s (`_Static_assert`s at the top of `sim.c`).
 
+## How far the road rows reach
+
+The road observation has a fixed number of rows (`obs_slots_lane_n` 70, `obs_slots_boundary_n` 50): the nearest pieces of
+every lane and edge around the car, so on a road with many lanes they end long before `obs_range_road_front_m` (numbers:
+README.md section 12, "It drives in fog, but that is not why it is slow"). Up to `obs_lane_stride` or `obs_boundary_stride` map segments make one piece, a
+straight chord (`merge_strided_observation_segments`, `drive/map_data.h`; a chord ends where the heading has turned by 15
+degrees). Longer strides see further with the same rows, but a chord cuts the bends: its middle is up to 0.0086 times the
+radius beside the lane.
+
+## The comfort term's bounds
+
+GigaFlow's comfort term costs an agent its coefficient (drawn from [0, 0.1]) for each part a step violates: longitudinal
+acceleration above 3 m/s^2, lateral above 3, jerk above 5 m/s^3 (`comfort_parts_violated`, `drive/drive.h`). The action moves
+the acceleration in steps of about 1.2 m/s^2, so a driver that avoids the penalty brakes with 2.4 at most.
+`env.comfort_max_brake_mps2` and `env.comfort_max_lateral_mps2` (ours, 2026-12-08; 3, the default, is the reference's) are the bounds
+for braking and cornering; nuPlan's comfort score allows 4.05 and 4.89. The logged comfort numbers follow the run's bounds; the
+self-play benchmark sets both to 3 (`src/eval/benchmark.yaml`), so its comfort score compares between runs. The CaRL reward's
+comfort parts keep the reference's bounds.
+
+## Parking goals
+
+GigaFlow's rule: the last goal of a set counts only at `goal_speed` (3 m/s) or less, so a policy brakes for every last goal it
+sees, also on an empty highway. In log replay that was what held the highway speed down: with the last goal out of reach the
+same models drive 100 to 113 km/h where the human drives 112 to 144, with the goals as trained 74 to 82 (README.md section 12,
+"The stop at the last goal").
+`env.parking_goal_share` (ours, 2026-12-08; null, the default, is the reference's rule) replaces it. User: "the policy gets some sort
+of flag with the last goal. If the flag is true to policy needs to slow down to 0 m/s to get the goal ... and if not any speed
+collects the goal. We can then randomize that in maybe 10% of goals the car has to park?" For every new set of goals it is drawn
+whether the last one is a parking goal (probability `parking_goal_share`), which counts only for an agent slower than 0.2 m/s
+(`AGENT_STOPPED_SPEED_THRESHOLD`), or counts at any speed. The flag is the goal-speed column of the observation (column 12), which
+had shown the constant 3 m/s: 0 (-1) for a parking goal, 20 m/s, the end of its range (1), for any speed. So the row and the
+network keep their size (`draw_parking_goal`, `too_fast_for_last_goal`, `drive/drive.h`). `goal_speed` and `goal_reach_requires_speed`
+are then not read. The draw is the sub-environment's generator's; without the setting there is none.
+Log replay has a share of its own, `extensions.log_replay_parking_goal_share` (0): recorded cars do not react to a car that stops
+in front of them. The evaluations of a run with the setting use 0 (`src/eval/eval_config.cpp`, `src/cosim/cosim_env.cpp`): no goal
+asks for a stop. Its self-play kilometres per infraction therefore do not compare exactly with a run's under the old rule,
+whose agents slow down at every last goal there.
+
 ## CaRL reward mode
 
 `env.reward_mode: carl` (ours, 2026-11-27; the user's design after CaRL, arXiv 2504.17838, for the on-policy study of
@@ -308,10 +346,10 @@ terminal 1 (`compare_row`; fixture: a scenario whose ego starts at its route's e
 | Call | What it does |
 |---|---|
 | `sim_tape_maps_load(config, store, map_dir)` | Once per process and store. Loads every map of the store's table into the map cache, after comparing the file's size and hash with the table, and makes the fast paths' side table and the speed limits of each map. Refuses a store packed where `cosf` and `sinf` give other bits, and a config whose step is not the tapes' time between two frames (1 %). With `use_neighbor_cache: false` the maps' road lists are built on demand (below). |
-| `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other), `at_fault_collisions_only`, `retire_at_route_end`, `truncate_at_route_end`, `next_scenario_at_route_end`, and for tests and measurements `place_all_partners` (no lean step) and `ego_follows_log` (the ego replays its log: what the logged drivers do in the simulator's terms, `tests/env/replay_audit.cpp`). `sim_test_agent_goals` reads an agent's goals. |
+| `sim_vec_env_create_tape(config, store, maps, options, env_count, env_seeds, buffers)` | One worker: `env_count == config.num_agents` sub-environments of one row each. `SimTapeOptions`: the datasets' weights in the draw (none: every scenario is as likely as any other), `retire_at_route_end`, `truncate_at_route_end`, `valid_starts_only`, `top_speed_covers_log`, and for tests and measurements `place_all_partners` (no lean step) and `ego_follows_log` (the ego replays its log: what the logged drivers do in the simulator's terms, `tests/env/replay_audit.cpp`). `sim_test_agent_goals` reads an agent's goals. |
 | `sim_vec_env_reset`, `_reset_one`, `_step`, `_step_one`, `_log`, `_episode_logs`, `_share_observations`, `_publish_float16`, `_use_reference_observations`, `_destroy` | As for every `SimVecEnv`. `sim_vec_env_reseed` seeds the generators that draw the scenarios. |
 | `sim_vec_env_tape_next(vec, env_idx, scenario, seed)` | The next reset of that sub-environment takes this scenario and seed instead of drawing (tests, checks of a store). |
-| `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, how many of them were lean, replayed agent steps, episodes that `at_fault_collisions_only` ended). |
+| `sim_vec_env_tape_episode`, `sim_vec_env_tape_stats` | The scenario, seed and step of a sub-environment's episode; a worker's counts (episodes, ego steps, how many of them were lean, replayed agent steps, episodes that ended at the route's end, rejected starts). |
 | `sim_tape_maps_release(maps)` | After the last tape `SimVecEnv` of the maps is destroyed; refuses before. |
 | `sim_test_tape_grid_cells`, `sim_test_tape_road_list` | Test hooks: a map's number of grid cells, and the road list of one as an ego's observation gets it. |
 | `sim_test_agent_state`, `sim_test_agent_goals`, `sim_test_traffic_controls`, `sim_test_agent_lights` | Measurement and test hooks (also for a `SimVecEnv` without tapes): an agent's state and goals; a sub-environment's traffic controls at its step (type, state at the step and the step before, stop line, heading, controlled lanes); an agent's red-light latch (`drive.h` `check_red_light_footprint`: the step that sets it from -1 is a violation; by lane it is a light only once that light counted, and the lights the rule holds are listed), lane, route and the step. `tests/env/replay_audit.cpp` measures stores with them. |
@@ -368,7 +406,7 @@ paths read them there (`SimFastEnv.tape_frame`).
 
 | What the reference does | In a lean step |
 |---|---|
-| `collision_check` over every agent | The reference's pre-test on the block's `x`, `y`, `radius` and displacement arrays, 16 entries at a time (`fast_step.h` `collision_check_tape_avx512`). An entry that passes is made an `Agent` (`sim_tape_frame_agent`) for the reference's own box test. `at_fault_collisions_only` is judged there, entry by entry. |
+| `collision_check` over every agent | The reference's pre-test on the block's `x`, `y`, `radius` and displacement arrays, 16 entries at a time (`fast_step.h` `collision_check_tape_avx512`). An entry that passes is made an `Agent` (`sim_tape_frame_agent`) for the reference's own box test. |
 | `c_step`'s update of every agent's `seconds_stopped` | The ego's alone. A replayed agent's is computed where it is read, from the block's `stopped_steps` (`sim_tape_frame_seconds_stopped`). No collision snapshot is taken. |
 | `check_red_light_violation`, `update_stop_sign_state` | The fast step's lists, made once per scenario at the switch instead of at every step: every traffic light is in them, and the state is tested for the lights that pass the distance test (`sim_take_traffic_snapshot` with `red_any_state`). |
 | the partner observation | The scan reads the block's `x`, `y` and `z`; the rows of the partners it keeps are gathered from the block (`fast_observations.h` `SimPartnerScan`). |
@@ -384,28 +422,11 @@ lean where it can and is compared with the reference, and one case steps a lean 
 Which functions read a replayed agent as an `Agent` during a step, and so what a lean step has to provide, is listed
 in the file comment of `replay_tape.h`: re-check it when `drive/` changes.
 
-**`at_fault_collisions_only`** (`SimTapeOptions`; off by default, and off is the reference). Replayed agents do not
-react, so they drive into an ego that stands where the logged vehicle did not. With the option, `collision_check`
-(`fast_step.h`) judges every agent the ego overlaps with the reference's `is_at_fault_collision`, the function behind
-its at-fault metric. That rule: an ego slower than 0.2 m/s is never at fault; a moving ego is at fault for an agent
-slower than 0.2 m/s; it is not at fault for an agent behind its rear (within 30 degrees of straight behind);
-otherwise it is at fault when its front bumper is in the agent's box, when it is on no lane, or when its outer
-edge is more than 2.05 m from its lane's centre (a sideswipe while it keeps its lane is not its fault).
-
-- An overlap the ego is at fault for is the reference's collision, with that agent as its partner, also when an
-  agent it is not at fault for is hit in the same step and comes first in the agents' order.
-- A step in which the ego overlaps only agents it is not at fault for has no collision: no penalty, no metric, no
-  stop. The episode ends with that step as a truncation (through the episode's time limit, so the value of the last
-  state is bootstrapped), and the worker counts it (`SimTapeStats.blameless_collisions`).
-- An overlap the ego starts with ends the episode with its first step, in which the same agent need not hit again
-  (it may have left the log; while it is in the scene it does hit, because the collision test sweeps both boxes
-  from their previous pose, `check_moving_obb_collision`). At a reset the reference gives every typed replayed
-  agent its logged pose without its motion (`set_start_position`): a moving ego is at fault for a typed agent it
-  starts inside, an ego that stands in frame 0 for none. Agents of type unknown keep the motion that init's pass
-  over the log left them, which is none if they leave the log.
-
-With random driving both kinds occur in the recorded NuRec scenes of the test fixture (`test_replay_tape`: 11
-episodes with a collision at fault, 13 ended by one that was not), so the option changes what is trained.
+**Every collision counts**, also one the ego could not have avoided: replayed agents do not react and drive into an ego that
+stands or slows down where the logged vehicle did not. Two options that excused some of them were removed on 2026-12-08
+(`at_fault_collisions_only`, `excuse_hits_from_behind`): policies trained with the first crashed 2.5 times as often in
+self-play, with the second they were hit from behind in 21 % of the highway episodes (0.1 %) and in some scenes braked until
+they were, because the excused hit pays the critic's own value (README.md section 12, "The stop at the last goal").
 
 **`retire_at_route_end`** (`SimTapeOptions`; off by default, and off is the reference; on in a training,
 `extensions.log_replay_retire_at_route_end`). In replay mode the goals lie along the ego's logged route, and when
@@ -421,7 +442,7 @@ reward, and the ego is removed as at the route's end (mask 0 and a terminal; the
 back to the reference's for everything else). The first full run with log replay (`k_0123_1000`, README.md section
 12) had it off.
 
-**`truncate_at_route_end`** (`SimTapeOptions`; off by default, also in a training,
+**`truncate_at_route_end`** (`SimTapeOptions`; off by default, on in a training since 2026-12-07,
 `extensions.log_replay_truncate_at_route_end`). Reaching the goal at the route's end ends the episode as its time limit
 does, whatever `retire_at_route_end` says: a truncation and no terminal, with the goal still in the last observation and
 without its reward. The critic's value of that observation stands for the goal's reward and for what would follow it, as
@@ -438,20 +459,6 @@ route's end is the next goal. An ego with no route left at its reset is removed 
 draws again for it). `SimTapeStats.route_ends` counts the episodes that a step ended at the route's end, with any of
 these options or none.
 
-**`next_scenario_at_route_end`** (`SimTapeOptions`; off by default, also in a training,
-`extensions.log_replay_next_scenario_at_route_end`). An ego that reaches the goal at its route's end gets the goal's
-reward and goes on in another scenario, whatever the two options above say. The step that reaches it is a truncation and
-no terminal, and its row and mask are already the first of the next episode (no row with mask 0 in between), so what the
-trainer adds to the reward is the critic's value of that scenario's start: it stands for what follows the goal, as new
-goals follow the last one of a set in self-play. With `truncate_at_route_end` the critic alone has to know that the goal
-is worth reaching, and one that has learned otherwise is corrected by no reward; here the reward does it (README.md
-section 12, "The ego that avoids its last goal").
-How: `compute_rewards` ends the episode as for `truncate_at_route_end` but leaves the goal reached, and
-`sim_tape_step_one` resets the sub-environment in the same step. The next scenario is the one `sim_vec_env_tape_next`
-named, or drawn with a valid start, also without `valid_starts_only`: the value of a row whose ego cannot drive would
-stand for nothing. What `truncate_at_route_end` does after a last goal shortly before the route's end and at a reset holds
-here too; the route's end is then paid as well.
-
 **`valid_starts_only`** (`SimTapeOptions`; off by default, and off is the reference; on in a training,
 `extensions.log_replay_valid_starts_only`). An episode starts where the recorded car was, and by the map's road edges
 that is sometimes off the road: a car parked at the kerb, its box centimetres over the edge. The reference tests logged
@@ -466,6 +473,13 @@ and no red or yellow stop line under the box: logged cars queue closer than that
 their order are those without the option; `SimTapeStats.rejected_starts` counts what was not played; a scenario named
 by `sim_vec_env_tape_next` is played as it is; 1,000 rejected draws in a row stop the program. Measured: README.md
 section 12, "Starts off the road".
+
+**`top_speed_covers_log`** (`SimTapeOptions`; off by default, and off is the reference; in a training
+`extensions.log_replay_top_speed_covers_log`, off by default). The ego's top speed, C_vel times `base_max_speed_mps`, is drawn
+like a self-play agent's, 10 to 40 m/s. The ego starts with its log's speed, and where that is higher, the first step's clip
+cuts it to the top speed, whatever the car could brake. With the option the top speed is at least 1.1 times the fastest speed
+of the log, at most the largest C_vel: a smaller draw goes linearly from [the smallest C_vel, that] to [that, the largest]
+(`sim_tape_cover_log_speed`), so the generator's stream, the larger draws and every other column of the row stay as they are.
 
 **Red lights by lane** (`sim_vec_env_set_red_light_rule`, `SimFastEnv.red_light_rule`; `SIM_RED_LIGHT_RULE_LINES` by
 default, the reference's; a training sets `extensions.red_light_rule`, lanes by default since 2026-12-07, for self-play

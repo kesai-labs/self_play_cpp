@@ -393,6 +393,74 @@ TEST_CASE(the_route_teacher_refuses_what_the_reference_refuses) {
     }
 }
 
+// AlpaSim's vehicle model (controller/vehicle_model.py at b04a6ad), written again from its source: yaw, forward and sideways
+// speed of the centre of gravity, yaw rate, steering angle, acceleration.
+struct AlpasimCar {
+    std::array<double, 6> state{};  // yaw, vx, vy, yaw rate, steering, acceleration
+    static std::array<double, 6> change(const std::array<double, 6> &s, const spc::AlpasimCommand &command) {
+        constexpr double l = 2.85, lr = 1.59, lf = l - lr, m = 2014.4, inertia = 3414.2, cf = 93534.5, cr = 176162.1, tau = 0.1;
+        const double vx = s[1], vy = s[2], r = s[3], d = s[4];
+        double dvy, dr;
+        if (vx < 5.0) {
+            dvy = 10.0 * (vx * d * lr / l - vy);
+            dr = 10.0 * (vx * d / l - r);
+        } else {
+            dvy = -2 * (cf + cr) / (m * vx) * vy + (-vx - 2 * (lf * cf - lr * cr) / (m * vx)) * r + 2 * cf / m * d;
+            dr = -2 * (lf * cf - lr * cr) / (inertia * vx) * vy - 2 * (lf * lf * cf + lr * lr * cr) / (inertia * vx) * r
+                + 2 * lf * cf / inertia * d;
+        }
+        return {r, s[5], dvy, dr, (command.steering_rad - d) / tau, (command.accel_mps2 - s[5]) / tau};
+    }
+    void step(const spc::AlpasimCommand &command) {  // 0.1 s in ten midpoint steps
+        for (int substep = 0; substep < 10; ++substep) {
+            std::array<double, 6> middle = state;
+            const std::array<double, 6> first = change(state, command);
+            for (size_t i = 0; i < 6; ++i) middle[i] += 0.005 * first[i];
+            const std::array<double, 6> second = change(middle, command);
+            for (size_t i = 0; i < 6; ++i) state[i] += 0.01 * second[i];
+            state[1] = std::max(0.0, state[1]);
+        }
+    }
+};
+
+// AlpaSim's car in a turn of 0.5 m/s^2 to 2.5 m/s^2 at a constant speed. With the policy's own steering angle it turns less
+// than the policy's car, the more the faster; with the corrected command as much, and the driver's record of the lags is
+// the model's state. A wanted acceleration is there after one step.
+TEST_CASE(corrected_commands_make_alpasims_car_drive_what_the_policys_car_would) {
+    for (const double speed : {3.0, 10.0, 20.0, 30.0}) {
+        const double curvature = (speed < 25.0 ? 2.5 : 1.5) / (speed * speed) * (speed < 5.0 ? 0.2 : 1.0);
+        const spc::AlpasimCommand wanted{.steering_rad = std::atan(2.85 * curvature), .accel_mps2 = 0.0};
+        AlpasimCar plain{.state = {0.0, speed, 0.0, 0.0, 0.0, 0.0}}, corrected = plain;
+        spc::AlpasimAppliedCommand applied = spc::alpasim_applied_at_handover(speed, 0.0);
+        CHECK_EQ(applied.steering_rad, 0.0);
+        for (int step = 0; step < 60; ++step) {
+            plain.step(wanted);
+            corrected.step(spc::alpasim_correct_command(wanted, corrected.state[1], applied));
+            CHECK(std::fabs(applied.steering_rad - corrected.state[4]) < 1e-9);
+            CHECK(std::fabs(applied.accel_mps2 - corrected.state[5]) < 1e-9);
+        }
+        const double wanted_rate = curvature * speed, plain_share = plain.state[3] / wanted_rate;
+        CHECK(std::fabs(corrected.state[3] / wanted_rate - 1.0) < 0.005);
+        CHECK(speed < 5.0 ? std::fabs(plain_share - 1.0) < 0.02 : plain_share < (speed < 15.0 ? 0.92 : speed < 25.0 ? 0.75 : 0.6));
+        test::note(std::format("at {:.0f} m/s AlpaSim's car turns {:.2f} of what is wanted, with the correction {:.3f}", speed, plain_share,
+                               corrected.state[3] / wanted_rate));
+    }
+    // the lags: a wanted steering angle and acceleration are reached within a step, as long as the limits allow
+    AlpasimCar car{.state = {0.0, 4.0, 0.0, 0.0, 0.0, 0.0}};
+    spc::AlpasimAppliedCommand applied;
+    for (const spc::AlpasimCommand wanted : {spc::AlpasimCommand{0.1, 1.0}, spc::AlpasimCommand{-0.05, 2.0}, spc::AlpasimCommand{0.0, -1.0}}) {
+        car.step(spc::alpasim_correct_command(wanted, car.state[1], applied));
+        CHECK(std::fabs(car.state[4] - std::tan(wanted.steering_rad)) < 1e-9);
+        CHECK(std::fabs(car.state[5] - wanted.accel_mps2) < 1e-9);
+    }
+    const spc::AlpasimCommand hard = spc::alpasim_correct_command({0.7, -8.0}, 4.0, applied);
+    CHECK_EQ(hard.steering_rad, 0.78);
+    CHECK_EQ(hard.accel_mps2, -8.0);
+    // the handover: the steering AlpaSim's model takes from the ego's motion
+    CHECK(std::fabs(spc::alpasim_applied_at_handover(10.0, 0.2).steering_rad - std::atan(0.2 / 10.0 * 2.85)) < 1e-12);
+    CHECK_EQ(spc::alpasim_applied_at_handover(0.2, 0.2).steering_rad, 0.0);
+}
+
 TEST_CASE(the_driver_refuses_what_the_teacher_refuses) {
     const spc::TrainerConfig run = golden_run();
     auto manifest = spc::alpasim_manifest_read(kGolden);

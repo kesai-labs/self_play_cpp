@@ -44,12 +44,17 @@ FUSE_DIR=${FUSE_DIR:-$EXTERNAL_HOME/.cache/alpasim-fuse-tools}  # squashfuse + f
 CONTAINER_RUNTIME=${CONTAINER_RUNTIME:-enroot}  # enroot | pyxis
 STAGE_DIR=${STAGE_DIR-$([ "$CLUSTER" = kesai ] && echo /dev/shm)}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
+# The corrected steering: off by default in the driver and the generic job, on in our evaluations (user, 2026-12-08: "Off by
+# default but on in our evals", "The alpasim score in our evals should include it"). Protocol 441 compares with an evaluation
+# without it.
+CORRECT_COMMANDS=${CORRECT_COMMANDS:-$([ "$PROTOCOL" = 405 ] && echo 1 || echo 0)}
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 set +a
 require_inside_project "$RUN_DIR" RUN_DIR || exit 1
-# a run's AlpaSim number on wandb is protocol 405's (report_run_evals.sh reports the newest untagged result folder)
-if [ "$PROTOCOL" != 405 ] && [ "$REPORT_TO_WANDB" = 1 ]; then
-    echo "7_eval_alpasim.sh: PROTOCOL=$PROTOCOL is not what a run's AlpaSim number on wandb means; submit it with REPORT_TO_WANDB=0" >&2
+# a run's AlpaSim number on wandb is protocol 405's with the corrected steering (report_run_evals.sh reports the newest
+# alpasim_corrected_<date>_<job>)
+if { [ "$PROTOCOL" != 405 ] || [ "$CORRECT_COMMANDS" != 1 ]; } && [ "$REPORT_TO_WANDB" = 1 ]; then
+    echo "7_eval_alpasim.sh: PROTOCOL=$PROTOCOL CORRECT_COMMANDS=$CORRECT_COMMANDS is not what a run's AlpaSim number on wandb means; submit it with REPORT_TO_WANDB=0" >&2
     exit 1
 fi
 

@@ -259,6 +259,33 @@ TEST_CASE(the_value_head_adds_its_own_inputs_and_the_actor_ignores_them) {
     }
 }
 
+// The co-simulations of a run that trained with parking goals have none: the last goal of a window counts at any speed, and the
+// goal-speed column says so. Another run keeps the reference's rule.
+TEST_CASE(a_run_with_parking_goals_drives_without_one_in_the_co_simulations) {
+    spc::TrainerConfig run;
+    const auto check = [&](bool parking) {
+        spc::CosimCarlaSettings town;
+        town.town_bin = "maps/carla/opendrive__Town01.bin";
+        spc::CosimNuplanSettings scenario;
+        scenario.city_bin = "city.bin", scenario.dt = 0.1, scenario.iterations = 150;
+        spc::CosimAlpasimSettings scene;
+        scene.scene_bin = "scene.bin";
+        const auto carla = spc::cosim_carla_env_setup(run, town);
+        const auto nuplan = spc::cosim_nuplan_env_setup(run, scenario);
+        const auto alpasim = spc::cosim_alpasim_env_setup(run, scene);
+        for (const auto *setup : {&carla, &nuplan, &alpasim}) {
+            if (!setup->has_value()) test::note(setup->error());
+            REQUIRE(setup->has_value());
+            CHECK_EQ((*setup)->env.parking_goal_share.has_value, parking);
+            CHECK_EQ((*setup)->env.parking_goal_share.value, 0.0);
+            CHECK_EQ((*setup)->env.goal_speed, 3.0);
+        }
+    };
+    check(false);
+    run.env.parking_goal_share = SimOptionalDouble{true, 0.1};
+    check(true);
+}
+
 TEST_CASE(a_run_with_continuous_actions_is_refused) {
     spc::TrainerConfig config = run_config("reference");
     config.policy.action_type = spc::ActionType::continuous;

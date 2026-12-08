@@ -43,7 +43,9 @@ SimEnvConfig small_config() {
 }
 
 spc::ReplaySettings replay_settings() {
-    return spc::ReplaySettings{training_store().directory, "", false};
+    spc::ReplaySettings replay;
+    replay.store_dir = training_store().directory;
+    return replay;
 }
 
 spc::EnvPoolConfig pool_config(int replay_workers_per_batch, bool float16 = false) {
@@ -122,8 +124,7 @@ bool same_sums(const spc::EnvMetricSums &left, const spc::EnvMetricSums &right) 
 
 bool same_stats(const SimTapeStats &left, const SimTapeStats &right) {
     return left.episodes == right.episodes && left.steps == right.steps && left.partner_steps == right.partner_steps
-           && left.lean_steps == right.lean_steps && left.blameless_collisions == right.blameless_collisions
-           && left.route_ends == right.route_ends;
+           && left.lean_steps == right.lean_steps && left.route_ends == right.route_ends;
 }
 
 void add_stats(SimTapeStats &total, const SimTapeStats &added) {
@@ -131,7 +132,6 @@ void add_stats(SimTapeStats &total, const SimTapeStats &added) {
     total.steps += added.steps;
     total.partner_steps += added.partner_steps;
     total.lean_steps += added.lean_steps;
-    total.blameless_collisions += added.blameless_collisions;
     total.route_ends += added.route_ends;
 }
 
@@ -166,7 +166,7 @@ TEST_CASE(a_batch_is_its_self_play_workers_rows_then_its_tape_workers) {
     CHECK(spc::env_pool_replay_text(plain).empty());
     CHECK_EQ(spc::env_pool_replay_text(pool),
              std::format("store {}: 6 scenarios on 5 maps; episodes: nurec 66.7 % (4 scenarios), synthetic 33.3 % (2 "
-                         "scenarios); 66 steps of 0.3 s; collisions: every one counts; the goal at a route's end: "
+                         "scenarios); 66 steps of 0.3 s; the goal at a route's end: "
                          "given again (the reference); starts: every one (the reference); goals 20 to 200 m apart; "
                          "red lights: by line (the reference); "
                          "2 tape workers, 1 per batch of 2 self-play workers",

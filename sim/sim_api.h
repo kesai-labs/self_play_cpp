@@ -570,10 +570,6 @@ typedef struct SimTapeOptions {
      * scenario: a dataset by weight, then one of its scenarios, each as likely as any other. NULL: the datasets'
      * scenario counts, that is every scenario of the store as likely as any other. */
     const double *dataset_weights;
-    /* 0: every collision is the reference's infraction. 1: a collision counts only when the ego is at fault by the
-     * simulator's at-fault rule; a step in which it overlaps only agents it is not at fault for has no collision
-     * and ends the episode as a truncation (sim/fast_step.h sim_at_fault_collision). */
-    int at_fault_collisions_only;
     /* 0: a step reads the replayed agents from the tape where it can (sim/replay_tape.h, "The lean step"). 1: it
      * copies every replayed agent of the frame into an Agent struct first, as it does anyway where it cannot (the
      * reference's functions, the evaluation metrics). The results are the same; this is slower, and for tests. */
@@ -590,19 +586,16 @@ typedef struct SimTapeOptions {
      * value of that observation stands for the goal and what would follow it (sim/fast_step.h compute_rewards). An ego
      * that has no route left at its reset is removed there, as without the option. */
     int truncate_at_route_end;
-    /* 1: an ego that reaches the goal at its route's end gets the goal's reward and goes on in another scenario, whatever
-     * the two options above say. The step that reaches it is a truncation, and its row and mask are already the first of
-     * the next episode, so the critic's value of that row stands for what follows the goal (sim/fast_step.h
-     * compute_rewards, sim/replay_tape.h sim_tape_step_one). That scenario is the one sim_vec_env_tape_next named, or
-     * drawn with a valid start, also without valid_starts_only. An ego that has no route left at its reset is removed
-     * there, as without the option. sim_vec_env_episode_logs after such a step gives the ended episode's values under the
-     * next scenario's id. */
-    int next_scenario_at_route_end;
     /* 0: an episode starts wherever its scenario's log does. 1: a reset that draws its scenario draws again while the
      * ego's logged start fails self-play's road-edge test of a spawn (its box, 10 % larger, crosses a road edge) or the
      * reset itself ends the episode (off the road, inside another agent, its route used up): sim/replay_tape.h
      * sim_tape_start_is_valid. A scenario named by sim_vec_env_tape_next is played as it is. */
     int valid_starts_only;
+    /* 0: the ego's top speed is the drawn one (C_vel), also where its log is faster: the ego starts with the log's speed
+     * and the first step cuts it to the top speed, in front of replayed agents that do not react. 1: the top speed is at
+     * least 1.1 times the fastest speed of the log, as far as conditioning_speed_scale allows; a smaller draw is moved into
+     * the range from there to the largest top speed, with no draw more (sim/replay_tape.h sim_tape_cover_log_speed). */
+    int top_speed_covers_log;
     /* For measurements of a store (not a training): 1: the ego replays its own log, as a replayed agent does
      * (move_expert), and is scored as the policy's ego is (metrics, rewards, goals, its episode's log); the actions
      * are not read. What the logged drivers do in the simulator's terms: their infractions, their goals. */
@@ -637,12 +630,9 @@ typedef struct SimTapeStats {
     uint64_t partner_steps;        /* replayed agents in the frames of those steps */
     uint64_t lean_steps;           /* those steps that read the replayed agents from the tape and made no Agent
                                       structs of them (sim/replay_tape.h, "The lean step") */
-    uint64_t blameless_collisions; /* episodes that at_fault_collisions_only ended */
     uint64_t route_ends;           /* episodes a step ended at the route's end: the ego removed there (the reference,
-                                      retire_at_route_end) or the episode truncated (truncate_at_route_end,
-                                      next_scenario_at_route_end) */
-    uint64_t rejected_starts;      /* scenarios drawn and not played, for valid_starts_only or
-                                      next_scenario_at_route_end; not among the episodes */
+                                      retire_at_route_end) or the episode truncated (truncate_at_route_end) */
+    uint64_t rejected_starts;      /* scenarios drawn and not played, for valid_starts_only; not among the episodes */
 } SimTapeStats;
 void sim_vec_env_tape_stats(const SimVecEnv *vec, SimTapeStats *stats);
 

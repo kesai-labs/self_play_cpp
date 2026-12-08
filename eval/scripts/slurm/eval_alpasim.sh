@@ -54,6 +54,10 @@
 #                          With GOAL_MODE alpasim_route AlpaSim sends its route from 40 m ahead
 #                          (route_start_offset_m, as the reference's wizard call since 2469b83): the route's first
 #                          point is the teacher's first goal
+#   CORRECT_COMMANDS (0)   1: the driver's commands cancel the understeer and the lags of AlpaSim's car, so that it drives
+#                          what the policy's car would (src/cosim/alpasim_driver.hpp, alpasim_correct_command); not in the
+#                          reference; result folder tagged _corrected. Our site script sets it (scripts/kesai/
+#                          7_eval_alpasim.sh), and a run's AlpaSim number on wandb is the one with it
 #   OBS_REPLAY (imperfect) replay pages in $OUT/obs_html: imperfect (score < 1) | failed | all | 0 (none)
 #   RENDERER (1)           1: AlpaSim's NRE 3DGS renderer with the three cameras, the protocol of every score so far |
 #                          0: AlpaSim's headless rollouts, no renderer and no camera (the teacher never looks at the
@@ -115,6 +119,7 @@ GOAL_MODE=${GOAL_MODE:-$PROTOCOL_GOAL_MODE}
 GOAL_RADIUS_M=${GOAL_RADIUS_M:-2}             # the radius Damiano's reference evals use; the teacher's gt_time default is 6
 VRU_SIZE_PAD_M=${VRU_SIZE_PAD_M:-0.8}         # added to the length and width of every pedestrian and two-wheeler box
 PARTNER_SPLIT_LENGTH_M=${PARTNER_SPLIT_LENGTH_M:-7}  # longer actors reach the driver as touching pieces (training max 7 m)
+CORRECT_COMMANDS=${CORRECT_COMMANDS:-0}       # 1: commands that make AlpaSim's car drive what the policy's car would
 OBS_REPLAY=${OBS_REPLAY:-imperfect}
 RENDERER=${RENDERER:-1}
 CAM_W=${CAM_W:-640}
@@ -238,6 +243,7 @@ echo "Evaluating checkpoint: $CKPT"
 FOLDER_TAG=$([ "$PROTOCOL" = 405 ] || echo "_p$PROTOCOL")
 FOLDER_TAG=$FOLDER_TAG$([ "$GOAL_MODE" = "$PROTOCOL_GOAL_MODE" ] || echo "_${GOAL_MODE//:/}")$([ "$GOAL_RADIUS_M" = "2" ] || echo "_r$GOAL_RADIUS_M")
 FOLDER_TAG=$FOLDER_TAG$([ "$VRU_SIZE_PAD_M" = "0.8" ] || echo "_vrupad$VRU_SIZE_PAD_M")$([ "$PARTNER_SPLIT_LENGTH_M" = "7" ] || echo "_split$PARTNER_SPLIT_LENGTH_M")
+FOLDER_TAG=$FOLDER_TAG$([ "$CORRECT_COMMANDS" = "0" ] || echo "_corrected")
 FOLDER_TAG=$FOLDER_TAG$([ "$RENDERER" = "1" ] || echo "_headless")
 OUT=$RUN_DIR/eval/alpasim${FOLDER_TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 ALPAGYM=$OUT/alpagym          # the reference's layout (alpasim-training's run dir), which tidy_alpasim_run.py tidies
@@ -257,7 +263,7 @@ fi
 {
     echo "checkpoint $CKPT"; echo "scenes ${#SCENES[@]}"; echo "n_scenes $N_SCENES"; echo "topology $TOPOLOGY parallel $PARALLEL goal_mode $GOAL_MODE goal_radius_m $GOAL_RADIUS_M"
     echo "protocol $PROTOCOL"; echo "bins $BINS"; echo "scene_list ${SCENE_LIST:-none}"; echo "scene_checks $SCENE_CHECKS"
-    echo "vru_size_pad_m $VRU_SIZE_PAD_M"
+    echo "vru_size_pad_m $VRU_SIZE_PAD_M"; echo "correct_commands $CORRECT_COMMANDS"
     echo "partner_split_length_m $PARTNER_SPLIT_LENGTH_M"
     echo "renderer $RENDERER"
     echo "container_runtime $CONTAINER_RUNTIME"
@@ -446,7 +452,7 @@ echo "AlpaSim runtime ready on port $RUNTIME_PORT"
 export OMP_NUM_THREADS=1
 "$EVAL_SPC_ALPASIM" evaluate --checkpoint "$EVAL_CKPT" --bins "$EVAL_BINS" --runtime "127.0.0.1:$RUNTIME_PORT" \
     --run-dir "$ALPAGYM" --wizard-dir "$WIZ" --scene-file "$OUT/scenes.txt" --parallel "$PARALLEL" \
-    --goal-mode "$GOAL_MODE" --goal-radius "$GOAL_RADIUS_M" --vru-size-pad-m "$VRU_SIZE_PAD_M" \
+    --goal-mode "$GOAL_MODE" --goal-radius "$GOAL_RADIUS_M" --vru-size-pad-m "$VRU_SIZE_PAD_M" --correct-commands "$CORRECT_COMMANDS" \
     --partner-split-length-m "$PARTNER_SPLIT_LENGTH_M" --init-step $((FORCE_GT_DURATION_US / CONTROL_TIMESTEP_US)) \
     $([ "$OBS_REPLAY" != 0 ] && echo --obs-replay-dir "$ALPAGYM/obs_replays") \
     --startup-timeout-s "$STARTUP_TIMEOUT_S" --simulation-timeout-s "$SIM_TIMEOUT_S" \

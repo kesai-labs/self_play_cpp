@@ -153,6 +153,11 @@ typedef struct SimEnvConfig {
     double goal_radius SIM_DEFAULT(2.0);           /* distance at which a goal counts as reached, m */
     double goal_speed SIM_DEFAULT(3.0);            /* maximum speed at the final waypoint for the goal reward, m/s */
     bool goal_reach_requires_speed SIM_DEFAULT(true); /* final goal is consumed only below goal_speed */
+    /* Ours, not the reference's (user, 2026-12-08; sim/README.md "Parking goals"). null: the reference's rule, the last goal of
+       every set counts only at goal_speed or less. A share from 0 to 1: that share of the sets ends with a parking goal, which
+       counts only for a car that stands; every other last goal counts at any speed. The policy sees which one it is in the
+       goal-speed column, and the two keys above are not read. Log replay: extensions.log_replay_parking_goal_share. */
+    SimOptionalDouble parking_goal_share SIM_DEFAULT({false, 0.0});
     int num_goals SIM_DEFAULT(3);                  /* target waypoints in the observation, including the goal */
     double min_goal_spacing SIM_DEFAULT(20.0);     /* waypoint spacing range, m */
     double max_goal_spacing SIM_DEFAULT(200.0);
@@ -173,6 +178,11 @@ typedef struct SimEnvConfig {
     double reward_reverse SIM_DEFAULT(0.005);
     double reward_timestep SIM_DEFAULT(2.5e-05);
     double reward_overspeed SIM_DEFAULT(0.005);
+    /* Ours, not the reference's: the braking and the lateral acceleration above which a step of GigaFlow's comfort term counts
+       as uncomfortable, m/s^2 (sim/README.md "The comfort term's bounds"). 3 is the reference's bound for both; the one for
+       speeding up (3) and the jerk's (5 m/s^3) have no setting. */
+    double comfort_max_brake_mps2 SIM_DEFAULT(3.0);
+    double comfort_max_lateral_mps2 SIM_DEFAULT(3.0);
     /* Ours, not the reference's (sim/README.md "CaRL reward mode"). carl: the reward_* keys above except reward_goal
        are not used (with carl_gigaflow_penalties and without reward_randomization reward_collision, reward_offroad
        and reward_stop_line are); the observation's reward coefficients are the carl_* strengths. */

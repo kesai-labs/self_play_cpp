@@ -36,8 +36,8 @@ ROUTE_OFFSET = "runtime.simulation_config.route_start_offset_m=40.0"  # the rout
 NOT_INHERITED = {"PD", "SLURM_SUBMIT_DIR", "SLURM_CPUS_PER_TASK", "SLURM_JOB_ID", "RUN_DIR", "ALPASIM_ROOT", "BINS",
                  "USDZ_DIR", "USDZ_LINKS", "SQSH_DIR", "FUSE_DIR", "CONTAINER_RUNTIME", "PROTOCOL", "SCENE_LIST",
                  "SCENE_CHECKS", "N_SCENES", "TOPOLOGY", "GOAL_MODE", "GOAL_RADIUS_M", "VRU_SIZE_PAD_M",
-                 "PARTNER_SPLIT_LENGTH_M", "OBS_REPLAY", "RENDERER", "CAM_W", "CAM_H", "STAGE_DIR", "SIM_TIMEOUT_S",
-                 "ALPASIM_LOG_LEVEL", "PROMETHEUS", "KEEP_ROLLOUT_LOGS", "SPC_ALPASIM", "SPC_COSIM_PAGES",
+                 "PARTNER_SPLIT_LENGTH_M", "CORRECT_COMMANDS", "OBS_REPLAY", "RENDERER", "CAM_W", "CAM_H", "STAGE_DIR",
+                 "SIM_TIMEOUT_S", "ALPASIM_LOG_LEVEL", "PROMETHEUS", "KEEP_ROLLOUT_LOGS", "SPC_ALPASIM", "SPC_COSIM_PAGES",
                  "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "JOB_ENV_PRINTED_FOR"}
 
 # AlpaSim's interpreter: the wizard serves a stand-in runtime; everything else (the tidy) runs in this Python
@@ -306,8 +306,9 @@ def test_without_the_renderer_the_rollouts_are_headless_in_a_tagged_folder(job):
 )
 def test_a_protocol_sets_the_scenes_the_checks_the_teacher_and_the_folder(job, protocol, checks, goal_mode, folder):
     """Without SCENE_LIST, SCENE_CHECKS and GOAL_MODE the protocol decides: 405 (also without PROTOCOL) is this
-    repository's evaluation, whose folder has no tag (scripts/kesai/report_run_evals.sh reads a run's wandb number
-    from the newest untagged one); 441 is the released weights' evaluation."""
+    repository's evaluation, whose folder has no tag but that of the corrected steering, which our site script switches on
+    (scripts/kesai/report_run_evals.sh reads a run's wandb number from the newest alpasim_corrected_<date>); 441 is the
+    released weights' evaluation."""
     result = run_job(job, PROTOCOL=protocol, SCENE_LIST=None)
     assert result.returncode == 0, result.stdout + result.stderr
     out = output_folder(job)
@@ -346,6 +347,7 @@ def test_the_protocols_lists_are_the_evaluations_scenes():
         ({"PROTOCOL": "441", "GOAL_MODE": "gt_time:5"}, "alpasim_p441_gt_time5_2", False),
         ({"PROTOCOL": "441", "GOAL_RADIUS_M": "6", "VRU_SIZE_PAD_M": "0"}, "alpasim_p441_r6_vrupad0_2", True),
         ({"GOAL_MODE": "gt", "PARTNER_SPLIT_LENGTH_M": "0"}, "alpasim_gt_split0_2", False),
+        ({"CORRECT_COMMANDS": "1"}, "alpasim_corrected_2", False),
     ],
 )
 def test_a_setting_that_differs_from_the_protocols_tags_the_folder(job, settings, folder, route_offset):
@@ -359,6 +361,7 @@ def test_a_setting_that_differs_from_the_protocols_tags_the_folder(job, settings
     options = dict(zip(evaluate[1::2], evaluate[2::2]))
     assert options["--goal-mode"] == settings.get("GOAL_MODE", "alpasim_route" if settings.get("PROTOCOL") == "441" else "gt_time:5")
     assert options["--goal-radius"] == settings.get("GOAL_RADIUS_M", "2")
+    assert options["--correct-commands"] == settings.get("CORRECT_COMMANDS", "0")
 
 
 def test_scene_checks_and_the_list_can_be_set_apart_from_the_protocol(job):

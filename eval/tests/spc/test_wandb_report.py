@@ -119,7 +119,7 @@ def add_all_results(site):
         "longest6_v2": add_result(site, "carla_longest6_v2_20261122_005726_6826", "results.csv", "seeds 0 1 2\nrepetitions 1\n"),
         "longest6_v1": add_result(site, "carla_longest6_v1_20261122_012205_6827", "aggregate/results.csv", "seeds 0 1 2\nrepetitions 1\n"),
         "selfplay": add_result(site, "selfplay_cpp_run/20261122_021500", "evaluation_summary.json"),
-        "alpasim": add_result(site, "alpasim_20261122_030000_6829", "results.txt", "checkpoint x\nscenes 405\nn_scenes 0\n"),
+        "alpasim": add_result(site, "alpasim_corrected_20261122_030000_6829", "results.txt", "checkpoint x\nscenes 405\nn_scenes 0\n"),
     }  # fmt: skip
 
 
@@ -474,10 +474,13 @@ def test_a_named_program_that_is_no_program_is_an_error(site):
 
 
 def test_an_alpasim_subset_or_an_ablation_is_not_reported(site):
-    """The reference reported only a complete AlpaSim evaluation with its default settings: a run of N_SCENES scenes
-    (n_scenes in run_info.txt) is left out, a tagged ablation (alpasim_r6_...) is not the evaluation's result."""
-    subset = add_result(site, "alpasim_20261122_030000_6829", "results.txt", "scenes 2\nn_scenes 2\n")
-    add_result(site, "alpasim_r6_20261123_030000_6830", "results.txt", "scenes 405\nn_scenes 0\n")
+    """Only a complete AlpaSim evaluation with our settings is reported: a run of N_SCENES scenes (n_scenes in
+    run_info.txt) is left out; one without the corrected steering (alpasim_2..., a run's number until 2026-12-08) or with
+    another setting changed (alpasim_r6_...) is not the evaluation's result."""
+    subset = add_result(site, "alpasim_corrected_20261122_030000_6829", "results.txt", "scenes 2\nn_scenes 2\n")
+    for other in ("alpasim_20261123_030000_6830", "alpasim_r6_20261123_030000_6831", "alpasim_r6_corrected_20261123_030000_6832",
+                  "alpasim_corrected_headless_20261123_030000_6833", "alpasim_p441_corrected_20261123_030000_6834"):
+        add_result(site, other, "results.txt", "scenes 405\nn_scenes 0\n")
     result = run_report(site, arguments=["alpasim"])
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls(site) == []
