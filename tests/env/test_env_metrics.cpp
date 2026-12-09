@@ -81,6 +81,25 @@ TEST_CASE(merging_ranks_adds_sums_and_counts) {
     CHECK(spc::finalize_env_metrics(merged).empty());
 }
 
+// The trainer's total/episode_return: the sums of the self-play workers and of the replay workers, merged like two
+// ranks, give the mean over the episodes of both kinds, whatever each kind's count.
+TEST_CASE(merging_two_kinds_of_workers_gives_the_mean_over_all_their_episodes) {
+    spc::EnvMetricSums self_play, replay, both;
+    spc::env_metric_sums_accumulate(self_play, log_with({{"n", 2.0f}, {"episode_return", 4.0f}}));
+    spc::env_metric_sums_accumulate(replay, log_with({{"n", 5.0f}, {"episode_return", 1.0f}}));
+    spc::env_metric_sums_accumulate(replay, log_with({{"n", 3.0f}, {"episode_return", 0.5f}}));
+    spc::env_metric_sums_merge(both, self_play);
+    spc::env_metric_sums_merge(both, replay);
+    CHECK_EQ(finalized(both)["n"], 10.0);
+    CHECK_NEAR(finalized(both)["episode_return"], (2 * 4.0 + 5 * 1.0 + 3 * 0.5) / 10, 1e-12);
+    CHECK_EQ(finalized(self_play)["episode_return"], 4.0);
+    CHECK_NEAR(finalized(replay)["episode_return"], (5 * 1.0 + 3 * 0.5) / 8, 1e-12);
+    // a window in which only one kind ended an episode: that kind's own mean, bit for bit
+    spc::EnvMetricSums only_self_play = self_play;
+    spc::env_metric_sums_merge(only_self_play, spc::EnvMetricSums{});
+    CHECK_EQ(finalized(only_self_play)["episode_return"], finalized(self_play)["episode_return"]);
+}
+
 TEST_CASE(window_sum_metrics_are_not_charted) {
     CHECK(spc::is_uncharted_env_metric("n"));
     CHECK(spc::is_uncharted_env_metric("total_distance_travelled"));

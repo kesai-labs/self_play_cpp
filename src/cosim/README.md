@@ -108,7 +108,8 @@ gets hit), with two small runs (the reference design; the second design with bf1
   drives an agent, it sends the route and tick messages, returns the controls and changes the world exactly as the
   two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`; its exporter
   `tools/export_carla_agent_goldens.py` went on 2026-11-25, git history; the test rewrites it in the golden update
-  mode).
+  mode). One difference since 2026-12-10, written into the golden by that mode: the route message names no stop
+  waypoint the leaderboard cannot score (`eval/cosim/README.md`; 3 of the stand-in world's 5 are such).
 - The protocol over a socket, the settings and their refusals, numpy's .npz, Python's and numpy's arithmetic.
 - **The replay pages are the reference's files:** a synthetic run folder (`tests/golden/cosim/pages_input/`: route
   folders and tidied flat files, a crashed attempt, a route whose replay survives only in its page, an older page, a
@@ -130,7 +131,7 @@ Not in the reference, whose CARLA co-sim knows Town01 to Town06 and Town10HD: To
 Leaderboard 2.0's validation routes (`eval/README.md`, "CARLA Town13 validation"). Four things carry it, each with the
 other towns' results unchanged:
 
-- **The map** is `opendrive__Town13.bin`, 858 MB and not in git (`maps/README.md`, "Town13"); the job names its
+- **The map** is `opendrive__Town13.bin`, 857 MB and not in git (`maps/README.md`, "Town13"); the job names its
   folder to the server (`COSIM_TOWN_BIN_DIR`).
 - **The town's offset has a height** (`carla_town_offset`: tx, ty, tz = -1100.98, 2642.11, -164.79). The map pipeline
   centres a bin on the mean of its lane points, and Town13 lies 165 m up in CARLA, so its bin is 165 m lower than
@@ -147,7 +148,7 @@ other towns' results unchanged:
   borders and far outside, and five cell sizes; Town13 itself was compared at 3,831 points (2026-12-09, the dev PC).
 - **The CARLA shadow env has no neighbour cache** (`cosim_carla_env_setup`, since 2026-12-09; nuPlan's has none since
   2026-12-04, below). The simulator's cache names a map's grid entities with 16 bits and refuses a map with more than
-  65,535 (`map_data.h` `cache_neighbor_offsets`); Town13 has 280,559. Without the cache the reference's own function
+  65,535 (`map_data.h` `cache_neighbor_offsets`); Town13 has 251,000. Without the cache the reference's own function
   writes the same road rows, so the setting is the same for every town; `test_cosim_shadow`'s goldens, recorded with
   the cache, hold.
 

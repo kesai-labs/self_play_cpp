@@ -198,6 +198,9 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
   Job 7498's CARLA evaluations ran with the Python policy server, those of job 7630 and of every later run with the
   C++ servers.
+- CARLA Town13 validation (Leaderboard 2.0's 20 validation routes, three seeds) has one score and no column yet:
+  `k_0151_1000` DS 2.92, route completion 9.51 % (job 14772, 2026-12-09; `eval/README.md`, "CARLA Town13
+  validation").
 - AlpaSim (official score, 400 scenes): the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) 0.7901,
   with the reference's pipeline (the user's job 6823) and with `spc_alpasim`; since 2026-11-29 in every evaluation
   suite (user). Job 10770's run 0.7427 (5.83 km per at-fault incident, a collision in 11.5 % of the scenes) and

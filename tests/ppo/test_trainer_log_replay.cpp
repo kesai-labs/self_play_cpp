@@ -238,12 +238,27 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_count_as_steps) {
                  sim_fast_observations_available() != 0 ? 1.0 : 0.0);
         CHECK(has_key(line, "log_replay/route_end_rate"));
         CHECK(has_key(line, "losses/kept_fraction"));                     // over all rows, as without log replay
+        // total/episode_return is the mean over the episodes of both kinds that ended in the window: between the two
+        // returns, and the one kind's own where the other ended no episode
+        const bool self_play_ended = has_key(line, "environment/episode_return");
+        const bool replay_ended = has_key(line, "log_replay/episode_return");
+        CHECK_EQ(has_key(line, "total/episode_return"), self_play_ended || replay_ended);
+        if (self_play_ended && replay_ended) {
+            const double self_play_return = number_of(line, "environment/episode_return");
+            const double replay_return = number_of(line, "log_replay/episode_return");
+            const double total_return = number_of(line, "total/episode_return");
+            CHECK(total_return >= std::min(self_play_return, replay_return) - 1e-9);
+            CHECK(total_return <= std::max(self_play_return, replay_return) + 1e-9);
+        } else if (self_play_ended || replay_ended) {
+            CHECK_EQ(number_of(line, "total/episode_return"),
+                     number_of(line, self_play_ended ? "environment/episode_return" : "log_replay/episode_return"));
+        }
     }
     // 128 egos under an untrained policy for 48 steps, first episodes of 20 to 66 steps: episodes ended, which masks
-    // rows and brings the replay workers' own environment metrics
+    // rows and brings the replay workers' own environment metrics, and the return over both kinds
     CHECK(any_masked_row);
     for (const char *key : {"log_replay/score", "log_replay/collision_rate", "log_replay/offroad_rate",
-                            "log_replay/episode_length", "log_replay/episode_return"}) {
+                            "log_replay/episode_length", "log_replay/episode_return", "total/episode_return"}) {
         bool found = false;
         for (const std::string &line : lines) found |= has_key(line, key);
         if (!found) test::note(std::format("no line of metrics.jsonl has {}", key));
@@ -264,6 +279,13 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_count_as_steps) {
     REQUIRE(self_play_lines.size() == 3u);
     for (size_t epoch = 0; epoch < 3; ++epoch) {
         CHECK(self_play_lines[epoch].find("log_replay") == std::string::npos);
+        // without replay workers the total return is self-play's
+        CHECK_EQ(has_key(self_play_lines[epoch], "total/episode_return"),
+                 has_key(self_play_lines[epoch], "environment/episode_return"));
+        if (has_key(self_play_lines[epoch], "total/episode_return")) {
+            CHECK_EQ(number_of(self_play_lines[epoch], "total/episode_return"),
+                     number_of(self_play_lines[epoch], "environment/episode_return"));
+        }
         CHECK_EQ(number_of(self_play_lines[epoch], "step"),
                  number_of(lines[epoch], "step") - number_of(lines[epoch], "log_replay/agent_steps"));
         CHECK_EQ(number_of(self_play_lines[epoch], "learning_rate"), number_of(lines[epoch], "learning_rate"));

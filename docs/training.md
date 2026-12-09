@@ -89,15 +89,25 @@ logged pose, and with `pose` the human's pose relative to the ego. It needs `ext
 columns the shared network. The evaluations keep the option as they keep a run's other env keys: their agents have no
 log, so the columns are 0 and nothing is paid. `docs/history/human_pose_reward.md` ("A reward for being where the human is") has the local
 tests and the full run `k_0154_1000` (0.01 per second, training since 2026-12-09).
-How strong (measured 2026-12-09; the same file, the item on the strength): the rate is what a second on the pose pays, so
-a replay episode of 19.65 s earns at most 19.65 times it and, at the share of 0.26 that a run at 0.01 reaches, 5 times
-it. 0.01 is 12 % of the episode's goal reward (0.43) and 0.085 equals it. A probe of 300 epochs from a trained model:
-0.1 raises the share from 0.27 to 0.38 and leaves self-play alone, 0.3 reaches 0.43 and costs self-play 13 % of its
-return, 1.0 reaches no more than 0.3 does and costs 63 %, 10 stops self-play within five epochs. Self-play pays for a
-reward it never receives because the advantage filter's threshold is 1 % of the largest |advantage| of all rows and a
-minibatch's advantages are normalised together: the rows that earn more take the update (at 1.0 four of five kept rows
-are replay rows, which are a fifth of all rows). Full runs at 0.1, 0.3 and 1.0: `k_0156_1000`, `k_0157_1000` and
-`k_0158_1000` (section 12).
+How strong (measured 2026-12-09; the same file, its last two items): the rate is what a second on the pose pays, so a
+replay episode of 19.65 s earns at most 19.65 times it and, at the share of 0.26 that a run at 0.01 reaches, 5 times
+it. 0.01 is 12 % of the episode's goal reward (0.43) and 0.085 equals it. Full runs: 0.01 (`k_0155_1000`) reaches a
+share of 0.26 to 0.28 and leaves self-play's return where it is without the reward; 0.1 (`k_0156_1000`) holds 0.47
+from its first 100 epochs on, at the humans' speed in replay (5.0 m/s where the others drive 6.8), and is 9 to 12 %
+behind in self-play's return at epochs 900 to 1,500; 0.3 (`k_0157_1000`) reaches 0.50 and does not learn self-play
+(0.8 goals at epoch 900 where the others have 4.9). Self-play pays for a reward it never receives because the
+advantage filter's threshold is 1 % of the largest |advantage| of all rows and a minibatch's advantages are normalised
+together: the rows that earn more take the update (at 0.3 two thirds of the kept rows are replay rows, a fifth of the
+data, from epoch 100 on), and the one policy carries the humans' pace into self-play. A probe that continued a trained
+model for 300 epochs understated this (no cost at 0.1, 13 % at 0.3; 63 % at 1.0 and the end of self-play at 10): a
+trained policy goes on driving where a new one does not learn to. The return to read: `environment/episode_return` is
+self-play's alone and holds no human reward, `log_replay/episode_return` is replay's and holds it, and
+`total/episode_return` (added 2026-12-09; the runs up to `k_0157_1000` do not log it) is the mean over the episodes
+of both kinds, of which about five of six are replay's (`src/ppo/README.md`, "Log replay", its metrics). By that total
+a stronger reward collects more (at epoch 1,220: 0.89 without, 0.94 at 0.01, 1.56 at 0.1, 2.33 at 0.3, estimated from
+the runs' logs with episode counts of valid rows over episode length), which is why the optimiser gives up self-play
+for it. `avg_distance_per_infraction` at epoch 1,700: in replay 7,346 m without, 7,781 m at 0.01 and 11,132 m at 0.1; in
+self-play 18,671, 18,383 and 18,533 m, so 0.1 is as safe per metre in self-play and drives 7 % less far per episode.
 
 `extensions.truncation_value_max=<value>` (ours; user, 2026-12-09; default null, off; `ExtensionConfig` in
 `src/config/trainer_config.hpp`) bounds what a truncated step pays: its reward gets `gamma x min(V, the bound)` in
@@ -120,8 +130,10 @@ full run). It makes replay values above 30 real (an ego on the pose earns 300 ti
 the bound protects is the filter, whose scale the rest of the training sets: in the probe of 2026-12-09 a bound raised
 with the reward (330 at 1.0 per second) let the largest advantage climb to 53 and rising where 30 held it at 36,
 self-play's return fell to a quarter of the other arm's, and the share earned was the same. With 30 a replay value
-stays below 30 plus what the episode still pays, and the runs of the stronger reward keep it (`k_0156_1000` to
-`k_0158_1000`). A run prints the bound at its start, with a warning when `env.reward_goal`,
+stays below 30 plus what the episode still pays, and the runs of the stronger reward keep it. It does not hold the
+filter's scale there: in the full run at 0.1 (`k_0156_1000`) `losses/ema_max` climbs from 18 at epoch 900 to 22 at
+epoch 1,500 where the run at 0.01 stays at 17, and the filter keeps 0.17 of the self-play rows instead of 0.25. A run
+prints the bound at its start, with a warning when `env.reward_goal`,
 `env.reward_mode`, `train.normalize_rewards` or `train.gamma` are not the ones 30 was chosen for
 (`config_truncation_value_max_text`); the goal spacings it does not check.
 

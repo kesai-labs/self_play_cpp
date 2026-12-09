@@ -22,7 +22,7 @@
 #   longest6    (default) CaRL's 36 longest6 routes on Town01 to Town06; results in eval/carla_longest6_v2_<date>_<job>
 #   town13_val  Leaderboard 2.0's 20 validation routes on Town13 (routes_validation.xml of CaRL's original_leaderboard,
 #               about 12 km each with scenarios); results in eval/carla_town13_val_<date>_<job>; the town map is
-#               experiments/carla_large_maps/opendrive__Town13.bin of the checkout (858 MB, so not in git;
+#               experiments/carla_large_maps/opendrive__Town13.bin of the checkout (857 MB, so not in git;
 #               maps/README.md says how it is made); every route run gets a worker of its own, because one route
 #               takes about as long as the whole of longest6; the other vehicles' stopped time is the measured one
 #               (COSIM_ZERO_PARTNER_STOPPED_TIME 0; user, 2026-12-09: "turn it off for town 13 please.")
@@ -82,6 +82,10 @@
 #   COSIM_OBS_SLOTS_PARTNERS_N (empty)  partner slots in the policy's obs; empty = the checkpoint's training value
 #   COSIM_STATIC_PROPS (0)     1 = the agent also sends the static props on a driving lane (a construction site's
 #                              warning sign and cones) as standing partners (not in the reference; cosim/carla_agent.py)
+#   COSIM_PARKED_CARS (0)      1 = the agent also sends the static props on a parking lane (the parked cars
+#                              Leaderboard 2.0 puts along a route of Town12 and Town13) as standing partners: the
+#                              policy's maps hold a parking lane as road (not in the reference; cosim/carla_agent.py).
+#                              The results folder's name gets _parkedcars
 #   COSIM_OPEN_DOORS (1)       1 = the agent sends the open door of a vehicle (the scenario VehicleOpensDoorTwoWays;
 #                              no longest6 route has it, 40 of town13_val's scenarios are it) as a standing partner
 #                              beside the vehicle; 0 = the vehicle's box only, as in the reference and in every
@@ -159,6 +163,8 @@ STAGE_DIR=${STAGE_DIR:-}
 [ "$CARLA_VIEW" = "1" ] && [ "$LOGGING" != "1" ] && { echo "CARLA_VIEW=1 needs LOGGING=1"; exit 1; }
 COSIM_STATIC_PROPS=${COSIM_STATIC_PROPS:-0}
 case "$COSIM_STATIC_PROPS" in 0|1) ;; *) echo "COSIM_STATIC_PROPS=\"$COSIM_STATIC_PROPS\" must be 0 or 1"; exit 1 ;; esac
+COSIM_PARKED_CARS=${COSIM_PARKED_CARS:-0}
+case "$COSIM_PARKED_CARS" in 0|1) ;; *) echo "COSIM_PARKED_CARS=\"$COSIM_PARKED_CARS\" must be 0 or 1"; exit 1 ;; esac
 COSIM_OPEN_DOORS=${COSIM_OPEN_DOORS:-1}
 case "$COSIM_OPEN_DOORS" in 0|1) ;; *) echo "COSIM_OPEN_DOORS=\"$COSIM_OPEN_DOORS\" must be 0 or 1"; exit 1 ;; esac
 OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; all: every route run; 0: none
@@ -233,6 +239,7 @@ TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}$ZERO_STO
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N:+_partners$COSIM_OBS_SLOTS_PARTNERS_N}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
 [ "$COSIM_STATIC_PROPS" = "1" ] && TAG=${TAG}_staticprops
+[ "$COSIM_PARKED_CARS" = "1" ] && TAG=${TAG}_parkedcars
 [ "$COSIM_OPEN_DOORS" = "0" ] && TAG=${TAG}_nodoors
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$DEFAULT_TOWN_BIN_DIR") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
@@ -243,6 +250,7 @@ mkdir -p "$OUT/routes" "$OUT/aggregate"
     echo "checkpoint $CKPT"; echo "benchmark $BENCHMARK"; echo "routes $ROUTES"; echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
     echo "dynamics_source carla_pedals"
     echo "static_props $COSIM_STATIC_PROPS"
+    echo "parked_cars $COSIM_PARKED_CARS"
     echo "open_doors $COSIM_OPEN_DOORS"
     echo "policy_server cpp"
     echo "git $(git -C "$PD" rev-parse --short HEAD 2>/dev/null) $(git -C "$PD" diff --quiet 2>/dev/null || echo dirty)"

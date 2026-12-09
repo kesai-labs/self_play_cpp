@@ -238,6 +238,17 @@ that number:
   1000 times fails the condition, 30 times takes its place, and 100 times runs last although it is past what the
   probe finds reasonable, because the user named it. The bound of `k_0155_1000` stays 30 in all three: raised with the
   reward it did harm in the probe (section 4.2). `docs/history/human_pose_reward.md`, the item on the strength.
+  With the first two running (the same evening): "It seems 157 is not learning well in terms of return. if that was
+  30x maybe we need to tune more around 10x and cancel the 100x run." `k_0157_1000` is the run at 30 times, so
+  `k_0158_1000` was cancelled before it started. Which strengths come next is open: the agent proposed 0.03 and 0.05,
+  below 10 times, because the share is nearly as high at 10 times as at 30 (0.47, 0.50) and self-play pays already
+  there (the history's last item).
+  - **Two more at 5 and 15 times** (user, 2026-12-10: "ok now submit 2 more runs to tune around the 10x model which seems to
+    learn fine and then we finish and wait for results tomorrow. Maybe 5x and 15x?"): `k_0159_1000` (0.05, job 14790) and
+    `k_0160_1000` (0.15, job 14793), bound 30, tree `truncation_bound`, evaluations as for `k_0156_1000`.
+- **One return over self-play and replay is logged** (user, 2026-12-09: "We need one plot with the total return, even
+  though we can have each one seperate as well"): `total/episode_return`, the mean over the episodes of both kinds;
+  `environment/episode_return` and `log_replay/episode_return` stay (`src/ppo/README.md`, "Log replay", its metrics).
 - **wandb shows all samples** (2026-12-09, asked why a log-replay run of 300 B shows 300 B): "Clearly wandb should show
   all samples. Fix it", "and log replay samples should also be included in SPS". So a log line's `step` and `SPS` count
   the replay rows with self-play's (section 4.2). The agent first left `train.total_timesteps` counting self-play steps

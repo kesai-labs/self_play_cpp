@@ -18,7 +18,7 @@ NOT_INHERITED = {
     "SPC_COSIM_PAGES", "ROUTES", "SCENARIOS", "SEEDS", "REPETITIONS", "ROUTE_SUBSET", "WORKERS", "NUM_GPUS",
     "STAGGER_S", "MAX_ATTEMPTS", "PORT_BASE", "LOGGING", "CARLA_VIEW", "OBS_HTML", "REPORT", "TIDY", "WANDB_REPORT",
     "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
-    "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS",
+    "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
 }
 
 ROUTES_XML = """<routes>
@@ -170,6 +170,7 @@ def carla_v2_job(tmp_path):
         "            f\"towns={town_dir}|routes={args.routes}|town_files={town_files}|\"\n"
         "            f\"cuda={os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>')}|\"\n"
         "            f\"props={os.environ.get('COSIM_STATIC_PROPS', '<unset>')}|\"\n"
+        "            f\"parked={os.environ.get('COSIM_PARKED_CARS', '<unset>')}|\"\n"
         "            f\"doors={os.environ.get('COSIM_OPEN_DOORS', '<unset>')}|\"\n"
         "            f\"zero_stopped={os.environ.get('COSIM_ZERO_PARTNER_STOPPED_TIME', '<unset>')}\\n\")\n"
         f"fail_once = Path({str(records)!r}) / 'fail_once'\n"
@@ -594,6 +595,36 @@ def test_an_open_doors_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
     res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_OPEN_DOORS="yes")
     assert res.returncode != 0
     assert 'COSIM_OPEN_DOORS="yes" must be 0 or 1' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+@pytest.mark.parametrize("setting, tagged", [(None, False), ("0", False), ("1", True)])
+def test_parked_cars_reach_the_agent_and_name_the_results_folder(carla_v2_job, setting, tagged):
+    """COSIM_PARKED_CARS (the agent's option: static props on a parking lane as partners) reaches every evaluator as
+    0 or 1; run_info.txt has it, and a results folder of a run with the parked cars says so in its name."""
+    settings = {} if setting is None else {"COSIM_PARKED_CARS": setting}
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    assert ("_parkedcars_" in out_dirs[0].name) == tagged
+    assert "_staticprops_" not in out_dirs[0].name
+    expected = "1" if tagged else "0"
+    run_info = (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    assert f"parked_cars {expected}" in run_info
+    assert "static_props 0" in run_info
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert len(calls) == 3
+    for call in calls:
+        assert call_fields(call)["parked"] == expected, call
+        assert call_fields(call)["props"] == "0", call
+
+
+def test_a_parked_cars_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_PARKED_CARS="yes")
+    assert res.returncode != 0
+    assert 'COSIM_PARKED_CARS="yes" must be 0 or 1' in res.stdout + res.stderr
     assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
     assert not carla_v2_job["server_starts"].exists()
 

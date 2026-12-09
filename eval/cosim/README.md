@@ -19,8 +19,8 @@ folder holds it and nothing else:
 
 Python 3.7 (`carla_agent.py`, `server_link.py`: carla_garage's env), standard library, numpy and each simulator's API
 only; nothing imports `opengigaflow`. Tests: `eval/tests/cosim/` (the agent against a stand-in CARLA world, with the
-messages of the two agents it replaced as the golden; the link with the real servers; the planner's messages,
-lifecycle and map queries).
+messages of the two agents it replaced as the golden, but for the stop waypoints the leaderboard cannot score, which
+this agent leaves out; the link with the real servers; the planner's messages, lifecycle and map queries).
 
 **History.** Not in the reference (PufferDrive at commit `c36636c5`), whose co-simulation was a Python package,
 `opengigaflow/ocean/cosim/carla/` and `nuplan/`. Its servers and their numerics were ported to C++ on 2026-11-23/24
@@ -61,9 +61,10 @@ The 0.9.10 egg links `libtiff.so.5`, which newer distros no longer ship (Ubuntu 
 `conda install -n garage "libtiff<4.5"` and the env's `lib/` on `LD_LIBRARY_PATH`, or a link
 `libtiff.so.5 -> /usr/lib/x86_64-linux-gnu/libtiff.so.6` in a folder on it (`eval_longest6_v1.sh` does either).
 The agent's variables are in `carla_agent.py`'s docstring, the server's (`COSIM_*`: telemetry, world log, replay)
-in `src/cosim/README.md`. Two of the agent's change what the policy is shown (`../README.md`, "CARLA Town13
+in `src/cosim/README.md`. Three of the agent's change what the policy is shown (`../README.md`, "CARLA Town13
 validation"): `COSIM_STATIC_PROPS=1` adds the static props on a driving lane (a construction site's warning sign and
-cones) to the partners it sends (default 0), and `COSIM_OPEN_DOORS=0` leaves out the open door of a vehicle, which on
+cones) to the partners it sends (default 0), `COSIM_PARKED_CARS=1` those on a parking lane (Leaderboard 2.0's parked
+cars; default 0), and `COSIM_OPEN_DOORS=0` leaves out the open door of a vehicle, which on
 Leaderboard 2.0 is otherwise a partner of its own beside the vehicle (default 1; the scenario
 VehicleOpensDoorTwoWays, which CARLA's bounding boxes do not show).
 
@@ -91,6 +92,18 @@ failure categories, per-route diagnosis, top-down strips over the bin map, speed
 - The ego is `vehicle.lincoln.mkz2017` (2.0: `mkz_2020`); routes carry weather.
 - CARLA 0.9.10 has no `get_stop_waypoints`: the lights' stop waypoints come from the trigger volume (both leaderboards
   use that reading, `light_stop_waypoints`).
+- **A stop waypoint the leaderboard can never score is not sent** (2026-12-10; not in the agents this one replaced).
+  `RunningRedLightTest` looks at a light only while the ego's centre is within 15 m of the trigger volume's centre, so
+  a waypoint farther from that centre than 15 m + the ego's half length + 1 m (the tail the test follows) + 0.6 lane
+  widths (the scored line's half width) is left out: 20.55 m for the leaderboards' ego on a 3.5 m lane. In Town13
+  that is 50 of 1,370 waypoints, one each at 50 of 1,138 lights (67 to 200 m from the trigger; all others within
+  3.4 m): the trigger volume reaches over a lane that leaves the junction, whose waypoint advances to the next
+  junction or to the 200 m of `MAX_JUNCTION_ADVANCE_STEPS`. With them the server tied the light to the other
+  junction's light as well (29 of the 50 end on another light's stop line) and moved the light's own stop line by
+  that distance where the route crosses it (routes 2 and 12 of the Town13 validation: one line by 202.3 m, job
+  14772). In Town01 to Town07 and Town10HD no waypoint is farther than 13.5 m from its trigger (246 lights, 400
+  waypoints; job 14796, `experiments/scratch/town13_stop_points/light_reach/` on the cluster), so nothing changes
+  there.
 - The telemetry's `carla_*` ground truth: on 1.0 the server's own criteria on what the agent measures (a collision
   sensor, the ego's lane; `src/cosim/cosim_ground_truth.hpp`), on 2.0 CaRL's criteria run in the agent.
 

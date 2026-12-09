@@ -116,8 +116,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   waits for the GPU (`runtime.reserve_driver_core`). `vec.batch_size: auto` is a quarter of the workers when such
   a batch has at least 16,384 agents or the rank has fewer cores than half of the workers, else half as in the
   reference (`choose_workers_per_batch`).
-- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*` and
-  `log_replay/*` ("Log replay" below) are ours. `profile/*`: seconds per log window and rank for the rollout (mean
+- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*`,
+  `log_replay/*` and `total/episode_return` ("Log replay" below, its metrics) are ours. `profile/*`: seconds per log window and rank for the rollout (mean
   over the ranks, the slowest and the fastest rank's, and the slowest rank's index, `profile/rollout_slowest_rank`:
   every rank waits for the slowest), the update, the wait for the simulator and the GPU part of the rollout;
   `profile/rollout_received_ahead_fraction`; the utilisation metrics of the point above; and
@@ -179,7 +179,8 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
     the entropy annealing and the mark of a finished run go by the same count.
   - The `step` of a log line (wandb's x axis, TensorBoard's, the console line's "steps") is the ranks' rows of both
     kinds, and `SPS` is all rows per second. `log_replay/agent_steps` and `log_replay/SPS` are the replay rows'
-    part; `environment/*` is self-play's alone (the replay workers': `log_replay/*`).
+    part; `environment/*` is self-play's alone (the replay workers': `log_replay/*`), and `total/episode_return` is
+    the return over the episodes of both kinds.
   - The default 375 B with the default ratio of 0.25 are 300 B self-play steps and 75 B replay steps in 2,236 epochs
     on 8 GPUs. That is the training of `train.total_timesteps=300000000000` before 2026-12-09, when the budget, the
     step and `SPS` counted self-play alone (run `k_0151_1000` and every run with log replay before that day: on
@@ -210,6 +211,7 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
   | `log_replay/lean_step_fraction` | Share of the simulated replay steps that read their replayed agents from the store instead of copying each into an `Agent` struct (`sim/README.md`, "The lean step"). 1 in a training; below 1 the replay rows cost about twice as much. |
   | `log_replay/route_end_rate` | Episodes that ended at the ego's route's end (`SimTapeStats.route_ends`: removed there, or truncated with `extensions.log_replay_truncate_at_route_end`), per episode begun in the window. Whether the policy drives to its last goal (`docs/history/log_replay.md`, "The ego that avoids its last goal"). |
   | `log_replay/<name>` | The replay workers' own `environment/<name>`: `score`, `collision_rate`, `offroad_rate`, `episode_length`, `episode_return`, `num_goals_reached` and the rest. |
+  | `total/episode_return` | One return over everything the run trains on (user, 2026-12-09: "We need one plot with the total return, even though we can have each one seperate as well"): the mean return of all episodes that ended in the window, self-play's and the replay workers' together, so `environment/episode_return` and `log_replay/episode_return` weighted by their episode counts (the two kinds' sums merged like two ranks', `env_metric_sums_merge`). Logged without the option too, where it equals `environment/episode_return`. A replay episode lasts about 66 steps and a self-play episode 1,200, so about five of six episodes are replay's although a fifth of the rows are: it follows `log_replay/episode_return` closely and says how much reward the run collects in all, not how well it drives in self-play. |
 
   The counts behind the three filter metrics come from `spc_count_batch_tail_rows` over the valid and the kept
   transitions (`EpochResult::replay_valid_count`, `replay_kept_count`); the two after them from the tape workers'

@@ -555,4 +555,368 @@ Which numbers above are not the benchmark's:
 Job 14770 (`low`, 4 CPUs and 40 GB on `rtx-01` or `rtx-06`, which were full with the runs `k_0155_1000` and
 `k_0156_1000`; two workers) drives all 20 routes of seed 0 from the official file with the tree's defaults: the
 scripts and the agent of the working tree of 21:54 in `experiments/scratch/trees/town13_eval`, the programs of
-`experiments/scratch/trees/replay_parts` (job 14755's build), `k_0151_1000`'s model. Submitted at 21:54.
+`experiments/scratch/trees/replay_parts` (job 14755's build), `k_0151_1000`'s model. Submitted at 21:54. Its 8 h limit put
+its planned start at 10:25 the next morning (the scheduler keeps a node free for a waiting full run until then); with
+6 h 30 min it started at 22:18:39 on `rtx-01`. Cancelled at 22:43, 25 minutes in, when its map turned out to be the
+fault of the parking starts (next section); its folder
+`experiments/scratch/town13_tryout/k_0151_1000/eval/carla_town13_val_seeds0_*_14770` holds no result.
+
+## The map from an old py123d
+
+User, 2026-12-09, on a replay page of route 0's first minute (cut from job 14766's page: the ego in the parking
+lane, a closed ring of road edges around it): "Ok so there is a bug in the map here. If I remember correctly we have
+changed the definition of maps so that parking lanes are driveable areas yet it is a closed off area here. So either
+this map was not generated with the latest version of py123d (v8) and py123d_flow or some other bug".
+
+It was the first. What made the Town13 map on the dev PC ("Why it is more than another routes file", point 1):
+
+- py123d: the local branch `1_bernhard_dev` at `e3ab057c` (2026-10-14) with an uncommitted draft of 2026-11-01 (a
+  light's stop zone at CARLA 0.9.10's scored waypoints, `signal_stop_waypoints`). The commit that makes parking
+  lanes road, `279c1d3a` of 2026-11-17 ("Update to make parking lanes driveable and change red lights to match carla
+  leaderboard": `drivable_parking_lanes`, on in the CARLA conversion's config), was on GitHub and on the cluster and
+  not on this PC; it is in `main` since 2026-12-08 (v0.8.0, `0ce1fa35`), and the branch is deleted there.
+- 123Drive: the local branch `0_bernhard_dev` at `aa59ab2` (2026-10-14), four commits behind, with uncommitted
+  changes in `traffic_controls.py`. The user: "123Drive should be dreprecated (though similar) the new repo is called
+  /home/jaeger/ordnung/kesai/py123d_flow". py123d_flow's `main` (`aae6d5e`) is 123Drive's `main` (`b449a53`,
+  2026-11-16) renamed: its bin factory differs in 9 lines of text.
+
+That the training maps have drivable parking lanes, and so that the Town13 map was the odd one: Town03, Town10HD and
+Town01 through py123d v0.8.0 and py123d_flow have the road elements of `maps/carla` exactly (1,041, 385 and 269; one
+heading of Town01 as its 2 pi equivalent).
+
+The rebuild (the dev PC, 22:26 to 22:36; py123d's source as an export of `origin/main` in the scratch folder, because
+the checkout stood on the old branch; `maps/README.md` has the commands): `opendrive__Town13.bin` of 857,182,988
+bytes, md5 `01e0b3b820a0422e560aa8d2ededd8e2`. Against the first map:
+
+- The 14,574 lanes are equal in every field and id, the 5,121 lines in every field; 10,288 road edges in place of
+  13,081, so 29,983 road elements in place of 32,776 and 251,000 grid entries in place of 280,559.
+- Route 0's start (`route_frame.py`): the first map had road edges 1.54 to 4.04 m to the right of the lane (the ring
+  around the parking lane), 4.68 m (the kerb), and 4.46 to 6.96 m to the left (the other side's parking lane); the
+  new one has the kerbs only, 4.7 m to the right and 7.6 m to the left.
+- The town offset holds: every waypoint of the 20 routes within 0.13 m of a lane and 0.12 m of its height
+  (`check_town13_fit.py`).
+- 2,228 of the 2,457 traffic controls differ in heading or stop line, by up to 2.6 m
+  (`compare_lanes_traffic.py`): the conversion's own placement of a stop line changed between the two states of the
+  tools. Neither map has the lines where the leaderboard scores them (below).
+
+**The red lights of py123d_flow are not the training maps'.** Through v0.8.0 and py123d_flow, Town01, Town03 and
+Town10HD differ from `maps/carla` in their lights only: 36 of 36, 50 of 53 and 19 of 19 lights, stop lines by up to
+0.72, 8.5 and 0.81 m, headings, and two controlled lanes where the training map has three (the lanes leading to the
+line). The stage that makes the training maps' lights (`carla_light_stop_lines`: the line where CARLA's
+RunningRedLightTest scores, the approach lanes among the controlled ones) is in the two commits of 2026-11-17 on
+123Drive's branch `0_bernhard_dev` (`af6a11b`, `74696f2`), a day after that branch went into `main`, and so not in
+py123d_flow. Its data file (`data/carla_light_stop_points.json`, written by `tools/dump_carla_light_stop_points.py`
+from a running CARLA, for the eight training towns) is in no checkout on the dev PC or the cluster. The first Town13
+pipeline had matched the training maps' lights on Town01 to 9 mm because of the py123d draft of 2026-11-01, an
+earlier form of the same alignment with its own data file. The user removed that draft from the checkout when
+bringing it to `main` ("i dont need to keep the local branch"); that it was the only local copy of its data came out
+only afterwards. Town13 had no data in either form. Job 14731's red-light rate was 0.04 per km. Open, the user's
+call: Town13's stop points from CARLA 0.9.15, and the stage in py123d_flow.
+
+The user's checkouts, by their own commands: py123d on `main` at `0ce1fa35`; py123d_flow already was GitHub's `main`,
+which pins `py123d>=0.6.0,<0.8` (user: "py123d_flow might be wrong in the way it pins"; its bin factory ran on
+0.8.0 here, with py123d's interpreter).
+
+User, 2026-12-09: "Once you have the fixed town 13 map put it on the cluster and rerun the Town 13 evaluation
+including all the other fixes from the recent commits from other agetns."
+
+- The map on the cluster: uploaded and checked by md5, then put in place at 22:47 as
+  `experiments/carla_large_maps/opendrive__Town13.bin`; the first map and its `SOURCE.txt` were moved to
+  `experiments/carla_large_maps/replaced_20261209_parking_lanes_closed/` (nothing deleted), the new `SOURCE.txt`
+  describes both. No Town13 job was running: job 14770 had been cancelled. The scratch trees link to that folder, so
+  every later Town13 job reads the new map, the trainings' own evaluations included.
+- The evaluation: job 14772, the whole benchmark (20 routes x seeds 0, 1 and 2 = 60 route runs) for `k_0151_1000`
+  (`RUN_DIR` the run's own folder, so the result lies in `experiments/k_0151_1000/eval/`), submitted from the
+  cluster's clone, which the user had brought to `7e92244` (clean; all sessions' work of that day is in it), with the
+  job's defaults (open doors sent, static props not, the measured stopped time, the replay in parts) and no report to
+  wandb. The clone's programs were of 2026-12-08, so the job builds `spc_cosim_server` and `spc_cosim_pages` itself
+  (`build_spc_program.sh`).
+- Where it runs: `rtx-01` and `rtx-06` were full with `k_0156_1000` and `k_0157_1000` (4 free CPUs each), and no node
+  was empty, so the site script's whole 8-GPU node would have waited for hours. The job needs no GPU: it was
+  submitted as `NUM_GPUS=0 WORKERS=48 sbatch -p dev --ntasks=1 --nodes=1 --cpus-per-task=160 --mem=536G
+  --time=6:00:00 --wrap="bash scripts/kesai/8_eval_town13_val.sh"` and started at 22:48:09 on `rtx-00` beside an
+  AlpaSim evaluation (96 CPUs, 400 GB, the node's 8 GPUs). A first submission with 600 GB and 52 workers (job 14771)
+  was planned for 01:39, the other job's end: the node keeps 64 GB to itself (`MemSpecLimit`), so 549 GB were free,
+  not 615. 48 route runs at a time are 456 GB at the 9.5 GB a route run took at most; the last 12 start as workers
+  come free.
+
+## The parking starts on the corrected map
+
+Job 14772's first 12 route runs with a parking start (routes 0, 9, 10 and 19, three seeds; telemetry and evaluator
+logs read while the job ran): on the corrected map the policy still does not pull out, and now drives into a parked
+car.
+
+- For the 240 s of the ParkingExit scenario the ego stands in the parking lane, its nose turned 14 to 15 degrees
+  towards the lane after 1.9 m of creeping (the first map: 4 m of creeping against the edge), while the scenario's
+  traffic passes in the route's lane.
+- Then the scenario gives up, its parked vehicle 9 m in front of the ego is gone, and the ego drives on along the
+  parking lane, which is road now, at up to 7.4 to 10.5 m/s, and hits a parked car of the leaderboard's own
+  (`static.prop.mesh`, which the agent does not send): "Collision with static.prop.mesh" in all 12 runs, in the
+  three read tick by tick at 1.7 to 3.9 m/s, 14.5 m from where it stood on route 0 and 38 m on route 9. It stands
+  against the car until the route timeout ends the route, after 319 s of game time on routes 0 and 10 and 347 to
+  349 s on routes 9 and 19 (DS 0.06 and 0.14 to 0.15).
+
+**Parked cars as partners (`COSIM_PARKED_CARS`, not in the reference, default 0).** The agent's rule for static props
+(a box with its centre or a corner on a driving lane, `COSIM_STATIC_PROPS`) left the parked cars out because they
+stand in parking lanes, "outside the policy's road edges"; with the corrected map they stand on the policy's road.
+`COSIM_PARKED_CARS=1` sends the static props whose box lies on a parking lane by the same code
+(`static_prop_on_lane` with the lane type; the two settings are independent). The job hands it on, names the results
+folder `_parkedcars` and writes `parked_cars` into `run_info.txt`. Tests: `eval/tests/cosim/test_carla_agent.py`
+(the stand-in map answers a parking-lane query without projection only on the lane itself; the parked car's mesh is
+sent with the setting and not without, the cone whose box reaches into the parking lane too),
+`eval/tests/spc/test_carla_v2_job.py`.
+
+Tried on the two starts (jobs 14773 and 14774, 2026-12-09 23:02: route 0 on `rtx-01`, route 9 on `rtx-06`, seed 0,
+each 4 CPUs and 24 GB in `low`, the scripts of the working tree in `experiments/scratch/trees/town13_eval`, the
+clone's programs of 22:49; results in `experiments/scratch/town13_tryout/k_0151_1000/eval/carla_town13_val_seeds0_parkedcars_*`,
+the routes' logs on the dev PC in `experiments/scratch/town13_eval/parked_cars_tryout/`):
+
+| | Job 14772 (parked cars unseen) | With `COSIM_PARKED_CARS=1` |
+|---|---|---|
+| Route 0, first 240 s | stands, 1.7 m of creeping | stands, 1.5 m of creeping, nose 15 degrees to the lane |
+| Route 0, after | 14.5 m on, hits a parked car at 2.7 m/s, route timeout after 319 s: DS 0.06, route completion 0.14 % | 8.8 m on (3.7 m/s at most), stops behind the parked car, route timeout after 312 s: DS 0.06, route completion 0.09 % |
+| Route 9, after | 38 m on, hits a parked car at 3.9 m/s, route timeout after 349 s: DS 0.15, route completion 0.32 % | 35 m on (9.1 m/s at most), stops, no collision in CARLA (the shadow env's own test flags a touch for 15 ticks at standstill), route timeout: DS 0.20, route completion 0.29 % |
+
+So seeing the parked cars takes the collision away and nothing else: the ego stops behind the car and does not move
+into the lane beside it.
+
+**What the traffic leaves the ego** (`lane_gaps.py` on the two world logs, ticks 1 to 4,800): the scenario sends a
+vehicle about every 4 s at 8.0 m/s, 32 m apart, 59 in the 240 s. Beside the ego the lane is free for 20 m behind and
+8 m ahead during 28 % of the time, in windows of 1.1 s (the longest 1.9 s); for 10 m behind and 6 m ahead during
+54 %, in windows of 2.2 s (the longest 3.0 s). A start from standstill into such a gap makes the vehicle behind slow
+down (CARLA's traffic manager brakes for a vehicle ahead). The policy does not take it. Written here first as "the
+policy's driving, not the map and not what it is shown"; the user then read the replay of job 14772's route 0
+(2026-12-09: "the map is now correct and the policy nows it can exit the parking lot. However it still seems stuck.
+From the action it looks like it is attempting a backwards driving maneuver"), and the telemetry agrees: over the
+240 s the policy's longitudinal action (`ego_action`) is negative on 92 % of the standing ticks on route 0, 99 % on
+route 9, 86 % on route 1 and 89 % on route 2 (mean -0.11, -0.19, -0.12, -0.14 of its range; 89 and 97 % in the
+try-outs with the parked cars shown), and the shadow env's ego speed dips to -0.005 m/s on 53 to 95 % of the ticks
+before the server holds it. The CARLA path has no reverse: `ShadowEgo::plant_state` holds the ego at standstill when
+the intended acceleration is negative, `cosim_pedals` has forward gears only, the agent's `carla.VehicleControl`
+never sets `reverse`; the training env reverses down to -2 m/s (`MAX_BACKWARD_SPEED`). So the stand in the parking
+lane is, at least in part, the harness: the policy is not allowed the manoeuvre it asks for. After the scenario vehicles still pass in the lane (route 0, ticks 5,201 and
+5,601), and the ego stays behind the parked car.
+
+## The first score of the whole benchmark (job 14772)
+
+Job 14772 ended at 23:23 after 35 min 1 s, every one of the 60 route runs with a result at its first attempt (the
+routes 0.56 h, 8.13 h of game time, pace 0.73 times real time with 48 route runs at a time on 160 CPUs; 2.3 GB of
+results, 2.0 GB of them the replay pages). Mean driving score 2.92, route completion 9.51 %, infraction penalty
+0.588 (`results.csv`; normalized DS 1.69). Ended as: 29 blocked, 16 off the route, 14 route timeout, 1 completed. The
+infractions of the 60 runs: 49 scenario timeouts, 40 layout collisions (15 `static.prop.trafficwarning`, 12
+`static.prop.mesh`, 7 `static.prop.constructioncone`, 4 `static.prop.dirtdebris02`, 2 `static.terrain`), 31 vehicle
+collisions, 18 times outside the route's lanes, 4 stop signs, no red light, no pedestrian. Per km driven (71 km): 0.44
+vehicle collisions, 0.57 layout collisions, 0.70 scenario timeouts, 0.057 stop signs. By seed: DS 2.22, 3.02 and 3.52,
+route completion 16.25, 5.45 and 6.82 % (seed 0 holds the two runs that came past 90 %). By start: the 8 routes with a
+parking start DS 1.79 and route completion 5.81 %, the other 12 DS 3.67 and 11.97 %.
+
+"Metre" is the ego's last place on the dense route (`run_summary.py`; the copies of the job's `routes/` on the dev PC
+are in `experiments/scratch/town13_eval/job14772/`):
+
+| Route | Start | DS | RC % | Seed 0 | Seed 1 | Seed 2 |
+|---|---|---|---|---|---|---|
+| 0 | parking lane | 0.06 | 0.14 | route timeout at metre 17, DS 0.06 | route timeout at metre 17, DS 0.06 | route timeout at metre 17, DS 0.06 |
+| 1 | parking lane | 4.11 | 9.92 | blocked at metre 1,153, DS 7.15 | blocked at metre 973, DS 2.60 | blocked at metre 1,153, DS 2.58 |
+| 2 | parking lane | 2.23 | 10.82 | off the route at metre 1,862, DS 2.38 | route timeout at metre 98, DS 0.35 | off the route at metre 1,862, DS 3.96 |
+| 3 | lane | 5.42 | 44.77 | off the route at metre 11,891, DS 0.05 | blocked at metre 2,488, DS 3.86 | off the route at metre 2,163, DS 12.33 |
+| 4 | lane | 6.38 | 7.09 | blocked at metre 930, DS 4.92 | off the route at metre 940, DS 7.11 | off the route at metre 940, DS 7.11 |
+| 5 | lane | 1.79 | 1.79 | blocked at metre 226, DS 1.79 | blocked at metre 226, DS 1.79 | blocked at metre 225, DS 1.79 |
+| 6 | lane | 1.31 | 1.46 | blocked at metre 134, DS 0.70 | blocked at metre 228, DS 1.61 | blocked at metre 225, DS 1.61 |
+| 7 | lane | 2.49 | 4.16 | blocked at metre 641, DS 3.03 | blocked at metre 759, DS 3.70 | blocked at metre 133, DS 0.76 |
+| 8 | lane | 4.16 | 4.81 | blocked at metre 655, DS 2.90 | blocked at metre 648, DS 4.80 | blocked at metre 646, DS 4.78 |
+| 9 | parking lane | 0.14 | 0.31 | route timeout at metre 42, DS 0.15 | route timeout at metre 40, DS 0.14 | route timeout at metre 40, DS 0.14 |
+| 10 | parking lane | 0.06 | 0.14 | route timeout at metre 17, DS 0.06 | route timeout at metre 17, DS 0.06 | route timeout at metre 17, DS 0.06 |
+| 11 | parking lane | 4.80 | 14.03 | off the route at metre 1,831, DS 4.06 | off the route at metre 1,831, DS 4.14 | off the route at metre 974, DS 6.20 |
+| 12 | parking lane | 2.76 | 10.82 | off the route at metre 1,862, DS 3.96 | route timeout at metre 98, DS 0.35 | off the route at metre 1,862, DS 3.96 |
+| 13 | lane | 6.80 | 45.08 | **completed**, DS 0.04 | off the route at metre 2,163, DS 12.33 | off the route at metre 2,162, DS 8.01 |
+| 14 | lane | 6.23 | 16.76 | off the route at metre 4,750, DS 4.46 | off the route at metre 940, DS 7.11 | off the route at metre 940, DS 7.11 |
+| 15 | lane | 2.08 | 7.26 | blocked at metre 225, DS 1.79 | blocked at metre 226, DS 1.79 | blocked at metre 2,306, DS 2.65 |
+| 16 | lane | 1.09 | 1.46 | blocked at metre 134, DS 0.70 | blocked at metre 229, DS 0.97 | blocked at metre 225, DS 1.61 |
+| 17 | lane | 2.17 | 4.17 | blocked at metre 644, DS 3.15 | blocked at metre 758, DS 2.59 | blocked at metre 133, DS 0.76 |
+| 18 | lane | 4.16 | 4.81 | blocked at metre 655, DS 2.90 | blocked at metre 648, DS 4.80 | blocked at metre 646, DS 4.78 |
+| 19 | parking lane | 0.14 | 0.31 | route timeout at metre 42, DS 0.15 | route timeout at metre 40, DS 0.14 | route timeout at metre 40, DS 0.14 |
+
+What the world logs and the telemetry show (`stand_scene.py`, `green_stands.py`, `lights_at_stop.py`, `ego_scene.py`
+in `experiments/scratch/town13_eval/scripts/`):
+
+- **Parking starts** (24 runs). In every one the ego is 5 m from its start only after 242 to 247 s: it stood the
+  240 s of ParkingExit. Routes 0, 9, 10, 19: the parked car, above. Routes 1, 2, 11, 12: 20 s after the scenario's
+  end the ego is in the route's lane (0.2 to 0.4 m beside the route) and 97 to 177 m on.
+- **Route 5 and 15, metre 226** (5 of 6 runs). The ego stops 10 m before a first stop sign, waits and passes;
+  at the next junction of stop signs it passes its stop line at 3.8 m/s, turns and stops 17 m past the line, with a
+  vehicle standing at the stop line of the opposite approach 6 m ahead and 4 m to its left, two more behind that one,
+  a queue on the crossing road and a vehicle behind the ego. All of them stand for the 180 s until the leaderboard
+  ends the route as blocked; the policy's target speed is 0.00 throughout.
+- **The measured stopped time decides that, not the map** (jobs 14775 and 14776, 2026-12-09 23:30, route 5 with seed
+  0, each 4 CPUs and 24 GB in `low` on `rtx-01` and `rtx-06`; results in
+  `experiments/scratch/town13_tryout/k_0151_1000/eval/`, `carla_town13_val_seeds0_zerostopped1_*_14775` and
+  `..._binsreplaced_20261209_parking_lanes_closed_*_14776`):
+
+  | Route 5, seed 0 | Stopped time zeroed | Stopped time measured |
+  |---|---|---|
+  | First map | job 14731: through the junction, blocked at metre 2,307 (route completion 18.21 %, DS 8.60) | job 14776: stands in the junction at metre 226, blocked (1.79 %, DS 1.79) |
+  | Corrected map | job 14775: through the junction, blocked after 389 s at 7.2 % of the route (DS 6.92) | job 14772: stands in the junction at metre 226, blocked (1.79 %, DS 1.79; seeds 1 and 2 and two of route 15's three the same) |
+
+  The measured time is the user's setting for Town13 ("turn it off for town 13 please.", above). What the policy
+  reads with it is each standing vehicle's seconds at standstill; CARLA's vehicles at the junction stand while the
+  ego is inside it. One route and one seed were compared; what the setting does to the mean of the benchmark is not
+  measured.
+- **Routes 6, 16 (metre 134) and 7, 17 (metre 133)**, one run each: the ego stands for about 400 s at a junction of
+  stop signs where the route turns left, 2 to 6 m beside the route, through a scenario's timeout, the target speed 0.
+  Not separated from the stopped time: no try-out.
+- **Routes 7, 17 at metre 641 to 644 and 758 to 759** (4 runs): the ego stands on its route, 5 to 9 m in front of a
+  standing oncoming vehicle whose centre is 0 to 2 m beside the ego's line. Job 14731 ended at the same two places
+  (metres 642 and 759) with the time zeroed.
+- **Routes 6, 16 at metre 225 to 229** (4 runs): after the left turn, 1.4 to 2.4 m beside the route, an oncoming
+  vehicle standing 5 to 10 m ahead and standing vehicles of its own direction beside and behind.
+- **Routes 8, 18 at metre 646 to 655** (6 runs): 14 to 20 m beside the route, as in job 14731: the route changes to
+  the left lane at metre 226, the ego stays in the right one, which leaves the road.
+- **Left the route** (16 runs): at metre 940 the route turns right and the ego drives straight on (routes 4 and 14,
+  4 runs; the fifth run there, route 4 seed 0, stood 415 s 14.5 m before the stop sign, as both did in job 14731);
+  at metre 1,862 (routes 2 and 12, 4 runs) and 2,163 (routes 3 and 13, 3 runs) the route turns by 85 to 89 degrees
+  and the ego drives straight on at 4 to 7 m/s; route 11 at metre 1,831 (2 runs) and 974 (1), route 14 seed 0 at
+  metre 4,750, route 3 seed 0 at metre 11,891 (96.5 % of the route).
+- **Standing at a green light** (4 runs, 15 green phases of 5 to 10 s): route 3 seed 1 stood 411 s at 4.2 m before
+  its stop line, through 7 green phases, while a scenario's crossing traffic passed 11 m in front of it at 9 m/s also
+  during its green; routes 2 and 12 seed 1 (metre 98, route timeout) and route 1 seed 1 (metre 973) likewise stood
+  through 2 and 4 green phases. Job 14731 had the same on routes 1, 11 and 19 (10 green phases): not new with this
+  map or the measured time.
+- **Route 13 seed 0** drove the 12.4 km in 1,806 s of game time (job 14731: 1,881 s) with 11 layout collisions, all
+  with construction sites' signs, cones and debris, 4 vehicle collisions and 3 scenario timeouts: DS 0.04.
+
+Seed 0 of the 12 routes without a parking start, whose routes file is the same in both jobs: DS 2.20 and route
+completion 22.1 % here, DS 3.59 and 24.5 % in job 14731 (first map, time zeroed).
+
+## The policy asks to drive backwards, and the CARLA path has no reverse
+
+User, 2026-12-09, after the replay of route 0 on the corrected map: "the map is now correct and the policy nows it
+can exit the parking lot. However it still seems stuck. From the action it looks like it is attempting a backwards
+driving maneuver. Do we still have the option where we can allow backwards driving in CARLA evals?"
+
+- No. The CARLA path: `ShadowEgo::plant_state` (`src/cosim/cosim_shadow.cpp`) holds the ego at standstill when the
+  intended acceleration is negative ("the ego never reverses"), `cosim_pedals` (the reference's `controller.py`) has
+  gains for forward gears only and throws for another gear, and `eval/cosim/carla_agent.py` builds
+  `carla.VehicleControl(steer, throttle, brake)`. The reference had a pedal reverse and removed it before this
+  port: its one trace is `eval/scripts/slurm/eval_longest6_v1.sh`, which refuses to complete a run whose
+  `run_info.txt` has `pedal_reverse` other than 0 ("written by runs from before reverse was removed"); the reference
+  checkout is not on this PC, so how it worked was not read. nuPlan has `BICYCLE_MIN_SPEED_MPS`
+  (`bicycle_min_speed_mps`, 0 = CaRL's no-reverse, down to -2 = the training env's floor `MAX_BACKWARD_SPEED`).
+- What the policy asks for while it stands (`ego_action`, the first action, of job 14772's telemetry; standing =
+  below 0.05 m/s):
+
+  | Stand | Mean action | Negative on |
+  |---|---|---|
+  | at a red light, routes 13 and 3 seed 0 (667 and 717 ticks) | -0.01, +0.01 | 23 %, 16 % of the ticks |
+  | in the stop-sign junction, route 5 seed 0 (3,667 ticks) | +0.00 | 0 % |
+  | in the parking lane, the 240 s of ParkingExit, all 24 runs | -0.11 to -0.20 (median -0.16) | 86 to 100 % (median 92 %) |
+  | at the light with the crossing flow, route 3 seed 1 (7,926 ticks) | -0.14 | 79 % |
+  | in the lane that leaves the road, route 8 seed 1 (last 150 s) | -0.44 | 100 % |
+
+  So a wait reads as 0, and the parking lane does not read as a wait.
+- The last stand of each run (the standing ticks up to the end, at least 10 s), "asks to reverse" = mean below -0.05
+  and below -0.05 on more than 60 % of its ticks: of the 29 blocked runs 17 ask to reverse (routes 1 seed 1, 3 seed
+  1, 4 seed 0, 6 seeds 0 and 2, 7 seeds 1 and 2, 8 and 18 all seeds, 15 seed 2, 16 seed 0, 17 seeds 0 and 1; means
+  -0.11 to -0.54), 6 are mixed (routes 1 seeds 0 and 2, 6 seed 1, 16 seeds 1 and 2, 17 seed 2; means -0.06 to
+  -0.13) and 6 wait (routes 5 all seeds, 15 seeds 0 and 1, 7 seed 0). Of the 14 route timeouts the 12 of routes 0,
+  9, 10 and 19 stand against the parked car (the four with a still last stand: means -0.54 to -0.88) and two wait
+  at a light (routes 2 and 12 seed 1). The 16 runs that left the route and the completed one ended moving.
+- Not done: a reverse for the CARLA path (the hold in the shadow ego, a reverse gear with measured pedal gains in
+  the controller, `reverse` in the agent's control, the steering's sign backwards). The user's call.
+
+## The stop lines the leaderboard scores (123Drive's `0_bernhard_dev`)
+
+User, 2026-12-09, to the report that py123d_flow lacks the stage that puts a light's stop line where the leaderboard
+scores it: "Ah I see we forgot to merge 0_bernhard_dev. Use that branch then to convert the maps."
+
+- The branch (`origin/0_bernhard_dev` of 123Drive, tip `74696f2` of 2026-11-17) is 123Drive's `main` (`b449a53`, the
+  squash that py123d_flow's `main` is under its new name) plus seven files: the stage
+  `src/bin_factory/transforms/carla_light_stop_lines.py` with its test, the switch `--carla_light_stop_lines` (on in
+  the preset `opendrive`), and `tools/dump_carla_light_stop_points.py`. The stage reads
+  `src/bin_factory/data/carla_light_stop_points.json`, which the tool writes from a running CARLA; that file was
+  never committed and is on neither machine. Exported with `git archive` to
+  `experiments/scratch/town13_eval/123drive_0_bernhard_dev_74696f2/` on the dev PC (the checkout is not touched).
+- The stop points, dumped again: job 14777 (2026-12-09 23:41, `rtx-06`, `low`, 4 CPUs and 24 GB, 1 min 38 s) starts
+  a CARLA 0.9.15 server as the evaluation does (no renderer) and runs the branch's tool unchanged with CaRL's
+  Python, once for Town13 and once for Town01, Town03 and Town10HD: 1,370 scored points at 1,138 lights for Town13
+  (906 lights span one lane, 232 two; none inside a junction), 36, 60 (11 inside a junction) and 30 for the three
+  training towns. Script, tool and results: `experiments/scratch/town13_stop_points/` of the cluster project folder;
+  on the dev PC `experiments/scratch/town13_eval/stop_points/` (`carla_light_stop_points.json` holds the four towns,
+  md5 `f18e51f9...`).
+- The check that this is the training maps' pipeline: the three training towns through py123d v0.8.0's Arrow maps
+  and the branch's `bin_factory.main --preset opendrive` with the dumped points. Town03 and Town10HD come out byte
+  for byte as `maps/carla` has them, Town01 with one lane heading written as its 2 pi equivalent and nothing else
+  (the 36 traffic controls are equal). So CARLA 0.9.15's stop points give the lines the training maps were made
+  with, and nothing else of the pipeline differs.
+- Town13 itself stops the stage as the branch has it: `ValueError: traffic light 1508: no CARLA scored stop point at
+  its stop line`. The lights 1508, 1509 and 1510 of the OpenDRIVE file (one junction, CARLA x 7,007 to 7,022, y 5,511
+  to 5,532) have no traffic-light actor in CARLA 0.9.15: the nearest scored point is 227 m away, and in the
+  evaluation these three read state 4 (off). The stage is patched in the scratch copy
+  (`123drive_0_bernhard_dev_74696f2_patched/`; the patch and the test added to the stage's test:
+  `stop_points/patch/*.patch`): a light without a scored point keeps the line the conversion gave it, gets its
+  approach lanes and the aligned heading like the others, and is named in one warning. The stage's 10 tests pass
+  (9 of the branch and the new one), and the three training towns come out the same bytes with the patched stage.
+- The Town13 map of the patched stage (2026-12-09 23:55, 5.5 minutes; `bins_stoplines_patched/`): 857,188,284
+  bytes, md5 `b9cf1a7ef2c8c48a4384c83a6c3bbe72`. Against the map in place since 22:47: the 14,574 lanes, the 5,121
+  lines and the road edges are the same values; 2,245 of the 2,457 traffic controls differ (stop lines by up to
+  1.11 m, headings aligned with the lanes, approach lanes among the controlled lanes: per light 2: 1, 3: 390,
+  4: 584, 5: 138, 6: 28, where the map in place has 1: 1, 2: 407, 3: 705, 4: 28). The scored point nearest to a
+  light's line is now 0.06 m away at the median and 0.25 m (the stage's setback before the junction) at most, for
+  1,138 lights; the three lights without a CARLA actor are the rest.
+
+## Stop waypoints far from their light (the agent, 2026-12-10)
+
+Found while checking the new map against the scored points: 34 scored points had no stop line within 0.5 m. 13 of
+them are the second lane of a light whose two lanes' waypoints end 0.5 to 0.6 m apart along the road (the stage
+takes the upstream one). The other 21 lie 28 to 993 m from every stop line of their direction.
+
+- Where they come from: `light_stop_waypoints` of the agent (and the branch's dump tool, which reads the same way)
+  takes one waypoint per lane the light's trigger volume spans and advances it to the junction entry, as
+  `RunningRedLightTest.get_traffic_light_waypoints` does. At 50 of Town13's 1,138 lights the trigger volume reaches
+  over a lane that leaves the junction; its waypoint advances to the next junction (35, 67 to 197 m from the trigger
+  centre) or to the 200 m at which the agent stops advancing (15). 29 of the 50 end on another light's stop line
+  (within 0.8 m), the others at junctions without a light or on the open road. All other waypoints of Town13 are
+  within 3.4 m of their trigger centre (job 14796, 2026-12-10, `rtx-06`, `low`, 4 CPUs, 1 min 31 s: every light's
+  trigger centre and stop waypoints of Town01 to Town07, Town10HD and Town13;
+  `experiments/scratch/town13_stop_points/light_reach/`). In the eight small towns no waypoint is farther than
+  13.5 m from its trigger centre (Town02; 246 lights, 400 waypoints), so the longest6 evaluations never had one.
+- The leaderboard never scores them: `RunningRedLightTest.update` skips a light while the ego's centre is more than
+  `DISTANCE_LIGHT` = 15 m from the trigger volume's centre
+  (`CaRL/CARLA/original_leaderboard/scenario_runner/srunner/scenariomanager/scenarioatomics/atomic_criteria.py`).
+- What they did in the policy server: `carla_light_stop_line_overrides` takes the most upstream of a light's stop
+  waypoints as the scored line, so the far waypoint moved the light's own stop line by its distance where the route
+  crosses that line: job 14772's log has "light stop lines: 1 on the route moved onto the leaderboard's red-light
+  lines (max 202.3 m)" in all six runs of routes 2 and 12 and in no other. And `carla_map_lights_to_bin` ties a
+  CARLA light to the map light whose lanes a stop waypoint's probes meet, so a far waypoint on another light's line
+  gave that map light a second CARLA light, whose state it shows whenever that one is written later and the ego is
+  not in its own light's trigger volume. Routes 3 and 13 cross one such line (map light 861, tied to the CARLA
+  lights 1648 and 1929 of the junction 71 m before it, about 2.3 km into the route). Not measured: what either did
+  to a score (job 14772 has no red-light infraction).
+- The fix is in the agent, which is where the reading of the trigger volume lives: a waypoint farther from the
+  trigger centre than 15 m + the ego's half length + 1 m + 0.6 lane widths (what the test's crossing check can
+  reach; 20.55 m for the leaderboards' ego on a 3.5 m lane) is not sent. Tests: the stand-in world's three such
+  waypoints (the golden route messages lose them, rewritten by the golden update mode) and the bound itself (sent at
+  20.5 m, not at 21 m). The server is unchanged.
+- The first version of the fix was wrong in CARLA and right in the tests: it transformed the location of the trigger
+  volume it went on to sample, and CARLA's `Transform.transform` changes the point it is given (checked with CARLA
+  0.9.15's Python API; a bounding box's `location` is a reference into the box, while every reading of an actor's
+  `trigger_volume` or `bounding_box` is an object of its own). All sample points were off, no light was tied to a
+  map light, and in the try-out (job 14797, route 13 seed 0 on the new map, cancelled after 3,000 ticks) the ego saw
+  the first light as off and ran it at red at tick 553. The stand-in world's `Transform.transform`, `bounding_box`
+  and `trigger_volume` now behave as CARLA's, which fails that version (light 2001 without a stop waypoint, light
+  2002's 16 m off).
+- The try-out with the fixed agent on the new map (job 14798, 2026-12-10 00:16, `rtx-06`, `low`, 4 CPUs: routes 13
+  and 2, seed 0, the map from the staging folder `experiments/scratch/town13_stop_points/bins/`). Neither route's
+  setup prints a moved stop line (job 14772: one by 202.3 m on route 2). Route 13: the first light reads green at
+  173 m, red from tick 449, the ego stands 3.1 m before the line from tick 579 and leaves at green at tick 889, as
+  in job 14772; the light states shown over the first 10,180 ticks are 4,549 red, 427 yellow, 1,464 green and 3,740
+  none (job 14772: 4,550, 427, 1,464, 3,739). The route ended blocked at 21.95 % with DS 2.71 (job 14772, seed 0:
+  completed with DS 0.04): the ego stood 185 s in a junction through three green phases until a scenario timed out
+  (action -0.25 to -0.55 for most of it), drove on, entered the next junction at green with 10 to 12 m/s and hit a
+  standing police car at its exit (job 14772 braked to 0.5 m/s there and passed). The red light counted at that
+  tick is the opposite direction's: the hit turned the ego from heading west to north-east within 8 ticks, and its
+  rear crossed that lane's stop waypoint. Route 2 was still driving when this was written.
+- In place: 2026-12-10 00:51, `experiments/carla_large_maps/opendrive__Town13.bin` of the cluster project folder
+  (md5 `b9cf1a7e...`); the second map and its `SOURCE.txt` moved into
+  `replaced_20261210_lights_off_the_scored_lines/`, the stop points, the two patches and the dump tool are in
+  `stop_lines_source/`, and a new `SOURCE.txt` has the recipe. A job that starts from an older tree reads the new
+  map with the old agent, which is no worse than before (the far stop waypoints act as they did).

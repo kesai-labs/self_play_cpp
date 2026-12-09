@@ -75,13 +75,16 @@ class Transform:
         self.rotation = rotation if rotation is not None else Rotation()
 
     def transform(self, local):
+        """As CARLA's: the point given is changed in place (a bounding box's location with it, which is a reference
+        into the box) and a copy of it returned."""
         yaw = math.radians(self.rotation.yaw)
         cos, sin = math.cos(yaw), math.sin(yaw)
-        return Location(
+        local.x, local.y, local.z = (
             self.location.x + cos * local.x - sin * local.y,
             self.location.y + sin * local.x + cos * local.y,
             self.location.z + local.z,
         )
+        return Location(local.x, local.y, local.z)
 
     def get_forward_vector(self):
         yaw = math.radians(self.rotation.yaw)
@@ -164,7 +167,11 @@ class Map:
         if abs(location.y) > 40.0:  # nothing near: CARLA 0.9.10 answers None
             return None
         if str(lane_type) == "Parking":
-            return Waypoint(x, 2, LaneType.Parking) if PARKING_X[0] <= x <= PARKING_X[1] else None
+            if not PARKING_X[0] <= x <= PARKING_X[1]:
+                return None
+            if not project_to_road and abs(location.y - LANE_Y[2]) > 0.5 * LANE_WIDTH[2]:
+                return None  # only a point on the parking lane itself has a waypoint
+            return Waypoint(x, 2, LaneType.Parking)
         lane_id = 1 if location.y >= 0.0 else -1
         if not project_to_road:  # only a point on the lane itself has a waypoint
             on_road = 0.0 <= location.x <= ROAD_END_X
@@ -190,6 +197,20 @@ class BoundingBox:
         self.location = Location(x, y, z)
         self.rotation = Rotation(yaw=yaw)
 
+    def copy(self):
+        extent, location = self.extent, self.location
+        return BoundingBox((extent.x, extent.y, extent.z), location.z, location.x, location.y, self.rotation.yaw)
+
+
+class TriggerVolume:
+    def __init__(self, location, extent):
+        self.location = Location(*location)
+        self.extent = Vector3D(*extent)
+
+    def copy(self):
+        location, extent = self.location, self.extent
+        return TriggerVolume((location.x, location.y, location.z), (extent.x, extent.y, extent.z))
+
 
 class Actor:
     """An actor whose state is a function of the world's tick: x = x0 + speed * tick along its heading."""
@@ -201,7 +222,16 @@ class Actor:
         self.world, self.id, self.type_id = world, actor_id, type_id
         self.x0, self.y, self.z, self.yaw, self.speed = x0, y, z, yaw, speed
         self.attributes = {} if wheels is None else {"number_of_wheels": str(wheels)}
-        self.bounding_box = BoundingBox(extent, extent[2], box_offset[0], box_offset[1], box_yaw)
+        self._bounding_box = BoundingBox(extent, extent[2], box_offset[0], box_offset[1], box_yaw)
+
+    @property
+    def bounding_box(self):
+        """As CARLA's: every reading is a box of its own, so what Transform.transform does to one stays in it."""
+        return self._bounding_box.copy()
+
+    @bounding_box.setter
+    def bounding_box(self, box):
+        self._bounding_box = box
 
     def _x(self):
         return self.x0 + self.speed * math.cos(math.radians(self.yaw)) * self.world.tick_count
@@ -235,8 +265,12 @@ class Actor:
 class TrafficLight(Actor):
     def __init__(self, world, actor_id, x, y, yaw, trigger_location, trigger_extent, phase):
         super().__init__(world, actor_id, "traffic.traffic_light", x, y, yaw=yaw)
-        self.trigger_volume = types.SimpleNamespace(location=Location(*trigger_location), extent=Vector3D(*trigger_extent))
+        self._trigger_volume = TriggerVolume(trigger_location, trigger_extent)
         self.phase = phase
+
+    @property
+    def trigger_volume(self):
+        return self._trigger_volume.copy()  # as CARLA's: every reading is a volume of its own
 
     def get_transform(self):
         return Transform(Location(self.x0, self.y, 0.0), Rotation(yaw=self.yaw))
@@ -259,7 +293,11 @@ class TrafficLight(Actor):
 class StopSign(Actor):
     def __init__(self, world, actor_id, x, y):
         super().__init__(world, actor_id, "traffic.stop", x, y, yaw=90.0)
-        self.trigger_volume = types.SimpleNamespace(location=Location(1.0, 0.5, 0.0), extent=Vector3D(1.5, 2.0, 1.0))
+        self._trigger_volume = TriggerVolume((1.0, 0.5, 0.0), (1.5, 2.0, 1.0))
+
+    @property
+    def trigger_volume(self):
+        return self._trigger_volume.copy()  # as CARLA's: every reading is a volume of its own
 
     def get_transform(self):
         return Transform(Location(self.x0, self.y, 0.0), Rotation(yaw=self.yaw))
@@ -547,7 +585,7 @@ def patched(modules, environment):
     sys.modules.update(modules)
     for name in (
         "COSIM_TELEMETRY", "COSIM_DEBUG_CARLA_VIEW", "CARL_WORK_DIR", "COSIM_LEADERBOARD", "COSIM_STATIC_PROPS",
-        "COSIM_OPEN_DOORS",
+        "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
     ):
         os.environ.pop(name, None)
     os.environ.update(environment)

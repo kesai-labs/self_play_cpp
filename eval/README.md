@@ -155,10 +155,22 @@ table and replay pages, and the headline number is the mean driving score over t
   --gres=gpu:1 --time=8:00:00 --output=experiments/logs/%x_%j.out --error=experiments/logs/%x_%j.err
   --wrap="bash scripts/kesai/8_eval_town13_val.sh"`. Without `ROUTE_SUBSET` and with `WORKERS=20 --cpus-per-task=64
   --mem=220G` that is one seed of the whole benchmark.
-- **The map** is `experiments/carla_large_maps/opendrive__Town13.bin` of the checkout's root (858 MB, so not in git;
+- **The map** is `experiments/carla_large_maps/opendrive__Town13.bin` of the checkout's root (857 MB, so not in git;
   `maps/README.md`, "Town13", has how it was made and its md5). The job stops before it starts a CARLA server when
   the file is missing; `COSIM_TOWN_BIN_DIR` names another folder. What Town13 needed in the policy server (an offset
   with a height, lane searches on a grid, no neighbour cache) is in `src/cosim/README.md`, "Town13".
+- **The lights' stop lines are the leaderboard's since 2026-12-10 00:51** (user, 2026-12-09: "Ah I see we forgot to
+  merge 0_bernhard_dev. Use that branch then to convert the maps."): the map in place is converted with the
+  stop-line stage of 123Drive's branch `0_bernhard_dev`, as the training maps are (`maps/README.md`, "Town13"). No
+  whole-benchmark score on it yet: job 14772 drove the map before it, whose lines lay 0.24 to 0.98 m past the
+  scored points. With it came a fix of the agent (`cosim/README.md`): 50 of Town13's 1,370 stop waypoints lie 67 to
+  200 m from their light, are never scored, and are no longer sent; in job 14772 one of them moved a stop line by
+  202 m on routes 2 and 12, and 29 tied a light to another junction's light. Try-out on the new map with the fixed
+  agent (job 14798, routes 13 and 2, seed 0): no line is moved at run time, the ego stops at red and leaves at green
+  at its first light as in job 14772, and the light states it is shown over the first 10,180 ticks of route 13 are
+  that run's (one tick apart). Route 13 ended blocked at 21.95 % (DS 2.71; job 14772: completed, DS 0.04) after it
+  hit a standing police car at a junction's exit at 12 m/s; the one red light counted there is the opposite
+  direction's, whose line the ego's rear crossed as the hit turned it round.
 - **What a route run costs** (jobs 14723, 14730 and 14731 on `rtx-01`, 2026-12-09): the world and the agent are up
   within a minute; the pace is about real time (0.97 and 1.09 with two route runs on the node); 9 GB of memory (CARLA
   3.9 to 6.1 GB, the policy server 1.85 GB, the evaluator 1.4 to 1.6 GB), so 60 route runs take about 550 GB of a
@@ -166,18 +178,15 @@ table and replay pages, and the headline number is the mean driving score over t
   `-nullrhi`, the policy on the CPU).
 - **Parking starts.** Routes 0, 1, 2, 9, 10, 11, 12 and 19 start with the scenario ParkingExit: the ego stands in
   the parking lane beside the route's first waypoint, 9 m behind and 9 m in front of a parked car, while traffic passes
-  in the route's lane. The policy does not get out. On the map as it is, the parking lane is a hole in the road (road
-  edges on both sides, the ego's side on one of them): route 0 crept 4 m in 240 s, DS 0.06 (job 14723). With both
-  edges turned into road lines between the two parked cars (a patch of the map, tried and not kept: job 14730,
-  `docs/history/town13_val.md`) the ego turns its nose 11 to 14 degrees towards the lane within 3 m and then waits
-  beside the passing traffic until the scenario gives up after 240 s; three of four such routes then ran into the
-  leaderboard's route timeout (DS 0.06 to 0.09), the fourth went on to DS 1.55. With the job's settings since that
-  evening (open doors, the measured stopped time) route 0 ended the same way: the route timeout after 301 s, DS 0.007
-  (job 14766). The routes are driven as they are all the same (user, 2026-12-09: "we definetly don't drop scenarios or hack the benchmark in any other way. [...] If there is an issue with
+  in the route's lane. The map holds a parking lane as road, as the training maps do, since the evening of
+  2026-12-09 (`maps/README.md`, "Town13": py123d v0.8.0 or newer). The first Town13 map, made from an older py123d,
+  held it as a hole in the road, with road edges on both sides and the ego's side on one of them (user, 2026-12-09:
+  "there is a bug in the map here"), and every job up to 14770 drove on it. On that map the policy did not get out:
+  route 0 crept 4 m in 240 s, DS 0.06 (job 14723), and 0.007 with open doors and the measured stopped time (job
+  14766). The routes are driven as they are (user, 2026-12-09: "we definetly don't drop scenarios or hack the benchmark in any other way. [...] If there is an issue with
   parking we work on the harness or policy"): for this benchmark the job takes no routes file but
   `routes_validation.xml` of CaRL's `original_leaderboard` (`ROUTES` with another file is refused) and has no setting
-  that leaves a scenario out. A setting that did (`DROP_SCENARIOS`, a few hours old) was removed on those words. So
-  these 8 routes score about 0 until the harness or the policy gets the ego out of the parking lane.
+  that leaves a scenario out. A setting that did (`DROP_SCENARIOS`, a few hours old) was removed on those words.
 - **Turn lanes of 2.5 m.** Town13's rural junctions split an arm into two turn lanes around a triangle; such a lane
   is 2.50 m wide at its mouth in CARLA's OpenDRIVE, without a shoulder, and the map has a road edge on each of its
   borders and around the triangle: 2.51 m for an ego of 2.13 m. The shadow env then marks the ego off-road
@@ -188,7 +197,7 @@ table and replay pages, and the headline number is the mean driving score over t
   wider edges in the map are the user's call (`docs/history/town13_val.md`, "The turn lanes of 2.5 m").
 - **What the policy does not see:** the agent sends vehicles, pedestrians and open doors (next point;
   `cosim/carla_agent.py`, `_nearby_partner_rows`). Leaderboard 2.0 also puts static actors on and beside the lane: parked cars along the route
-  (`static.prop.mesh`, on Town12 and Town13 only; they stand in parking lanes, outside the policy's road edges), the
+  (`static.prop.mesh`, on Town12 and Town13 only; they stand in parking lanes, which the policy's map holds as road), the
   warning sign, dirt and cones of ConstructionObstacle (74 scenarios in the 20 routes) and InvadingTurn, the warning
   sign of Accident and ParkedObstacle beside the road (their cars are vehicles and are sent). CaRL's own observation
   draws every static actor but the dirt. A construction site stands in the ego's lane 50 to 100 m behind its trigger
@@ -204,8 +213,28 @@ table and replay pages, and the headline number is the mean driving score over t
   evaluation, which sends cones, barriers and signs where their box lies on a lane (`cosim/nuplan_planner.py`,
   `partner_tracked_objects`). The policy server needs no change: it takes any partner row, the shadow env's own
   collision test then counts the props, and the replay page and the world log show them. The results folder's name
-  gets `_staticprops`, `run_info.txt` the line `static_props 1`. Parked cars stay unseen: they stand in a parking
-  lane.
+  gets `_staticprops`, `run_info.txt` the line `static_props 1`.
+  **`COSIM_PARKED_CARS=1`** (not in the reference; default 0) sends by the same rule the static props whose box lies
+  on a parking lane: the parked cars. Without it the policy does not see them, and since its map holds a parking
+  lane as road it drives into them: in job 14772 (2026-12-09, the first on the corrected map) the ego of all 12
+  route runs of routes 0, 9, 10 and 19 stood the 240 s of the ParkingExit scenario beside the passing traffic, then
+  drove on along the parking lane, hit a parked car ("Collision with static.prop.mesh", at 1.7 to 3.9 m/s in the
+  three runs read tick by tick, 14 m from its start on route 0) and stood against it until the route timeout (DS
+  0.06 to 0.15). The results folder's name gets `_parkedcars`, `run_info.txt` the line
+  `parked_cars 1`. The setting takes partner slots (20 in the runs so far) for the parked cars nearest to the ego.
+  Tried on routes 0 and 9 (jobs 14773 and 14774): no collision, and no way out either. The ego stops behind the
+  parked car and stays there until the route timeout (DS 0.06 and 0.20). In the 240 s before, the scenario's traffic
+  passes every 4 s at 8 m/s and the policy takes none of the gaps (`docs/history/town13_val.md`, "The parking starts
+  on the corrected map"). **The policy asks to drive backwards there, and the CARLA path cannot** (user,
+  2026-12-09, from the replay: "From the action it looks like it is attempting a backwards driving maneuver"): in the
+  parking lane its longitudinal action is negative on 86 to 100 % of the standing ticks (mean -0.11 to -0.20 of its
+  range; all 24 parking starts of job 14772; waiting at a red light it is 0.00 on average). Training lets the ego
+  reverse down to -2 m/s
+  (`MAX_BACKWARD_SPEED`, `sim/drive/constants.h`); here the policy server holds the ego at standstill when the
+  intended acceleration is negative (`ShadowEgo::plant_state`, `src/cosim/cosim_shadow.cpp`: "the ego never
+  reverses"), the pedal controller has forward gears only and the agent never sets `reverse` in its control. The
+  reference's pedal reverse was removed before this port (`eval_longest6_v1.sh` still refuses to complete a run
+  driven with it); nuPlan has the speed floor `BICYCLE_MIN_SPEED_MPS` (0 to -2 m/s), CARLA has no setting.
 - **Open doors** (user, 2026-12-09: "We should add these open doors into the observation of the policy"). The
   scenario VehicleOpensDoorTwoWays (40 of the 20 routes' scenarios; no longest6 route has it) parks a car in the
   lane to the right of the route's, close to the route's lane, and opens its front door on the ego's side when the
@@ -233,8 +262,14 @@ table and replay pages, and the headline number is the mean driving score over t
   for every other car and two-wheeler, however long it has stood (the reference's setting; walkers keep their
   counter). The generic job sets the 0 for `BENCHMARK=town13_val` when the caller sets none, so the standard results
   folder has no tag for it; `run_info.txt` has the line `zero_partner_stopped_time 0`. A value the caller sets wins
-  and names the folder (`_zerostopped1`). No route has been driven with it yet: every Town13 number below is from
-  before, with the time zeroed.
+  and names the folder (`_zerostopped1`). Job 14772 is the first run with the measured time. **With it the ego
+  stands in a junction of stop signs until the leaderboard ends the route as blocked:** on routes 5 and 15 it enters
+  the junction at route metre 226 and stops 17 m past its stop line, the vehicles on the other three approaches and
+  behind it stand, their stopped time grows in what the policy is shown, and it does not move again (5 of the 6
+  runs of job 14772, DS 1.79). The setting decides
+  it, not the map: with the time zeroed the ego drives through that junction on the corrected map (job 14775) as it
+  did on the first one (job 14731, routes 5 and 15), and with the measured time it stands there on the first map
+  too (job 14776). How much of the whole benchmark that costs is not measured: one seed of route 5 was compared.
 - **Limits a long route can reach:** the policy server ends a route after 100,000 ticks (5,000 s of game time; the
   leaderboard's own timeout grows with the progress and can be later: `src/cosim/README.md`, "Town13"). In job 14731
   the longest route run took 78,887 ticks (route 16, driven to its end in 66 minutes of game time, standing on 56 %
@@ -253,17 +288,49 @@ table and replay pages, and the headline number is the mean driving score over t
   step 11") with a link to their page, and its panel says which ticks of the route it shows. The server's memory and
   a page's size stay what they were; the folder grows with what was cut (job 14731's 849 MB of pages by about 0.4).
   `COSIM_OBS_HTML_MAX_PARTS=1` gives the cut back.
-- **No score of the whole benchmark yet.** The one run of all 20 routes (job 14731, 2026-12-09: `k_0151_1000`,
-  65.89 DS on longest6 v2; seed 0; 20 workers on 64 CPUs, 220 GB and one GPU of `rtx-01`) drove a routes file without
-  the 8 ParkingExit scenarios, so its mean (DS 3.72, route completion 20.07 %) is no Town13 validation score: the
-  benchmark is driven as it is (user, 2026-12-09, "Parking starts" above). Its 12 routes without a parking start
-  are the benchmark's own: mean DS 3.59, route completion 24.5 %; two driven to their end (DS 0.01 and 0.26, with 17
-  and 7 collisions), the others blocked or off the route, none of those past 36 % of its length. What the 8 routes
-  with a parking start scored there (mean DS 3.91) they scored from a start in their lane; from the parking lane,
-  route 0 scored 0.06 and 0.007 (jobs 14723 and 14766). The job took 1 h 8 min, as long as its slowest route; 26 of
-  its 30 layout collisions were with a construction site's warning signs, cones and debris, which the policy does not
-  see. The results folder holds 984 MB, 849 MB of it the replay pages. Route by route:
-  `docs/history/town13_val.md`.
+- **The first score of the whole benchmark: DS 2.92** (job 14772, 2026-12-09: `k_0151_1000`, which has 65.89 DS on
+  longest6 v2; the 20 routes with seeds 0, 1 and 2 on the corrected map with the job's defaults: open doors sent,
+  static props and parked cars not, the measured stopped time). Mean over the 60 route runs: driving score 2.92,
+  route completion 9.51 %, infraction penalty 0.588. One route run reached its end (route 13, seed 0: DS 0.04 with
+  11 layout and 4 vehicle collisions), 29 ended blocked, 16 off the route and 14 with the route timeout; 57 of the
+  60 ended in the first 2.5 km. Per km driven: 0.44 collisions with vehicles, 0.57 with layout (of the 40, 26 with
+  a construction site's warning signs, cones and debris, 12 with a parked car), 0.70 scenario timeouts, 0.057 stop
+  signs run; no red light and no pedestrian. Where the runs ended (routes 10 to 19 drive the waypoints of routes 0
+  to 9, and the pairs end alike; route by route in `docs/history/town13_val.md`, "The first score of the whole
+  benchmark"):
+  - *The 8 routes with a parking start* (0, 1, 2, 9, 10, 11, 12 and 19; mean DS 1.79): in all 24 runs the ego stood
+    the 240 s of ParkingExit and moved when the scenario gave up, which costs a scenario timeout. On routes 0, 9, 10
+    and 19 it then hit a parked car and stood until the route timeout (DS 0.06 to 0.15; `COSIM_PARKED_CARS` above);
+    on routes 1, 2, 11 and 12 it reached the route's lane and came 0.1 to 1.9 km.
+  - *Routes 5 to 8 and 15 to 18* (mean DS 2.41): 23 of the 24 runs ended blocked in the first 760 m. Nine stood at a
+    junction of stop signs until the end (routes 5 and 15 at metre 226, five runs: the measured stopped time, above;
+    routes 6 and 16 at metre 134 and 7 and 17 at metre 133, where the route turns left, one run each), eight stood
+    among standing vehicles further on (routes 7 and 17 at metre 641 to 644 and at 758 to 759, 5 to 9 m in front of
+    a standing oncoming vehicle, as on the first map; routes 6 and 16 at metre 225 to 229, 1.4 to 2.4 m beside the
+    route between a standing oncoming vehicle and standing vehicles of their own direction), and all six of routes
+    8 and 18 stood at metre 650 in the right lane, which leaves the road there, after the route had changed to the
+    left one (as on the first map).
+  - *Routes 3, 4, 13 and 14* (mean DS 6.21) hold the three runs that came further than 2.5 km (route 13 to its end,
+    route 3 to 96 %, route 14 to 36 %). Of the other nine, seven left the route where it turns (metre 940 and metre
+    2,163) and two stood: 14.5 m before a stop sign, and at a traffic light through seven green phases while a
+    scenario's crossing traffic passed 11 m in front of the ego.
+  - 16 runs left the route, 11 of them at three places: metre 940 (routes 4 and 14), 1,862 (routes 2 and 12) and
+    2,163 (routes 3 and 13).
+  - *What the policy asks for in its last stand:* in 17 of the 29 blocked runs it asks to drive backwards (its
+    longitudinal action below -0.05 on more than 60 % of the stand's ticks, mean -0.11 to -0.54; routes 8 and 18
+    in the lane that leaves the road are six of them), in six more the mean is negative (-0.06 to -0.13), and in six
+    it waits (0.00: the five stands in the stop-sign junction of routes 5 and 15, and route 7 seed 0). The CARLA
+    path has no reverse (`COSIM_PARKED_CARS` above), so what the ego would do with one is not known.
+  The job took 35 minutes: 48 route runs at a time on 160 CPUs and 536 GB of `rtx-00`, without a GPU and beside
+  another job (pace 0.73 times real time, 8.1 h of game time). The results folder holds 2.3 GB, 2.0 GB of it the
+  replay pages.
+- **The first map's numbers do not stand.** The one run of all 20 routes on it (job 14731, 2026-12-09: seed 0, the
+  stopped time zeroed, a routes file without the 8 ParkingExit scenarios) had a mean DS of 3.72 and a route
+  completion of 20.07 %, which is no Town13 validation score: the benchmark is driven as it is (user, 2026-12-09,
+  "Parking starts" above). Its 12 routes without a parking start, the benchmark's own, had DS 3.59 and route
+  completion 24.5 %; the same 12 with seed 0 in job 14772 have DS 2.20 and route completion 22.1 %.
+  26 of its 30 layout collisions were with a construction site's warning signs, cones and debris, which the policy
+  does not see. Route by route: `docs/history/town13_val.md`, "The first run of all 20 routes".
 
 ## Build and test
 

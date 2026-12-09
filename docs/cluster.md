@@ -31,7 +31,9 @@ that number:
 - Every job that builds does so under `build/.build_release.lock` (`tools/with_build_lock.sh`), because all jobs build
   in one `build/release`.
 - `experiments/carla_large_maps/` of the project folder holds the town maps that are too large for git: Town13's
-  `opendrive__Town13.bin` (858 MB, uploaded 2026-12-09, with a `SOURCE.txt`; `maps/README.md`, "Town13"). The Town13
+  `opendrive__Town13.bin` (857 MB, the third one, in place since 2026-12-10 00:51, with a `SOURCE.txt`, the two
+  maps before it in `replaced_<date>_<reason>/` folders and what the conversion needs beyond the user's repositories
+  in `stop_lines_source/`; `maps/README.md`, "Town13"). The Town13
   validation evaluation reads it there; a scratch tree needs a link to the folder at the same place.
 - `experiments/scratch/carla_port_locks/` of the project folder holds the empty lock files by which the CARLA jobs of
   a node take their port ranges (`spc_carla_ports_<node>_<base>.lock`, since 2026-12-09; section 9.3). Never delete
@@ -85,7 +87,24 @@ approval of exactly this:
   evaluations) with `env.human_pose_reward` at 0.1, 0.3 and 1.0 and nothing else changed. 1000 times failed the user's
   condition and is not among them. A probe on the idle GPUs of `rtx-01` in `low` came first
   (`experiments/scratch/human_pose_strength/`, which also has `submit.sh`; `docs/history/human_pose_reward.md`, the
-  item on the strength);
+  item on the strength). `k_0158_1000` (1.0) was cancelled before it started, with its two evaluation jobs (user,
+  the same day, of `k_0157_1000`: "if that was 30x maybe we need to tune more around 10x and cancel the 100x run");
+  runs at other strengths are not approved by these words;
+  - **Two more at 5 and 15 times** (user, 2026-12-10: "ok now submit 2 more runs to tune around the 10x model which seems to
+    learn fine and then we finish and wait for results tomorrow. Maybe 5x and 15x?"): `k_0159_1000` (0.05, job 14790) and
+    `k_0160_1000` (0.15, job 14793), bound 30, tree `truncation_bound`, evaluations as for `k_0156_1000`.
+- (user, 2026-12-09, after the first Town13 map turned out to hold parking lanes as holes of the road: "Once you have
+  the fixed town 13 map put it on the cluster and rerun the Town 13 evaluation including all the other fixes from the
+  recent commits from other agetns.") the rebuilt `opendrive__Town13.bin` in `experiments/carla_large_maps/` (the
+  first one moved into `replaced_20261209_parking_lanes_closed/` there, nothing deleted) and one Town13 validation of
+  `k_0151_1000` from the clone at `7e92244`: job 14772, in `dev` with 160 CPUs and 536 GB, no GPU and not the whole
+  node, 48 route runs at a time (`docs/history/town13_val.md`, "The map from an old py123d"). Used up by that job;
+- (user, 2026-12-09, to the report that py123d_flow lacks the stage that puts a light's stop line where the
+  leaderboard scores it: "Ah I see we forgot to merge 0_bernhard_dev. Use that branch then to convert the maps.") the
+  Town13 map converted with that branch in `experiments/carla_large_maps/` (the second one moved into
+  `replaced_20261210_lights_off_the_scored_lines/` there, nothing deleted). It names no evaluation: what was run
+  for it are debugging jobs on `rtx-06` in `low` (14777 and 14796: CARLA dumps on 4 CPUs; 14797 and 14798:
+  try-outs of two routes on 4 CPUs). A whole Town13 validation on the new map waits for the user's word;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

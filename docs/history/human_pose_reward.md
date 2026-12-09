@@ -312,7 +312,8 @@ the order they had. Add to the log as the work goes on.
     minibatch's advantages are normalised together, so replay rows with larger advantages lift the threshold over
     self-play's rows (0.18 at 0.01 and 0.1, then 0.23, 0.36 and 1.75) and shrink the rest. In these arms the kept
     share of the self-play rows halves for every 10 that `losses/ema_max` rises. The probe is a jump of the reward
-    under a trained policy, not a training from scratch, and 300 epochs of 2,555.
+    under a trained policy, not a training from scratch, and 300 epochs of 2,555: the full runs cost self-play far
+    more (the next item: 0.1 9 to 12 % of its return, 0.3 all of its learning).
   - *What the bound does there.* It does not blunt the reward: it bounds what a log's end pays, not what the steps
     pay, and the share with the bound at 30 is the one with the raised bound (0.432 and 0.434, 0.439 and 0.431).
     Raised with the reward it lets the damage grow: at 1.0 the largest advantage is 53 and rising with 330 (40, 47,
@@ -360,3 +361,86 @@ the order they had. Add to the log as the work goes on.
     share 0.458 against 0.307, self-play return 1.10 against 1.26, `losses/ema_max` 9.3 against 8.5.
   - *Left on the cluster*, to delete on the user's word: `experiments/scratch/human_pose_strength/probe_14745` (the
     seven arms with their models, 664 MB) and `start/` (the copied model, 16 MB).
+- **`k_0156_1000` and `k_0157_1000` after 1,553 and 949 epochs: self-play's return is lower because the replay rows take
+  the update; `k_0158_1000` is cancelled** (user, 2026-12-09 23:30: "156 and 157 are running. It seems 157 is not
+  learning well in terms of return. if that was 30x maybe we need to tune more around 10x and cancel the 100x run. I
+  don't quite understand why these runs have lower returns even though they get an extra reward. Is the replay reward
+  not counted in the episode_return metric (it should be). Can you look at the wandb logs and see if you can find the
+  reason").
+  - *Read from* the runs' `metrics.jsonl` on the cluster, the lines the trainer uploads to wandb; no request to the
+    server. `k_0155_1000` had ended by then (22:21, 2,555 epochs, no dip: return 5.31 and `losses/ema_max` 17.2 over
+    its last 50 epochs).
+  - *Which return.* `environment/episode_return` is self-play's alone, and self-play pays no human reward
+    (`environment/reward_components/` has no `human_pose`). Replay's return is `log_replay/episode_return`, and the
+    human reward is in it: the logged components sum to the logged return in every run (0.2245 + 0.9260 = 1.1505 in
+    `k_0156_1000`, 0.1550 + 2.9456 = 3.1006 in `k_0157_1000`). The extra reward shows where it is paid.
+  - *Numbers* (means over epochs 851 to 900; in brackets over 1,504 to 1,553, which `k_0157_1000` had not reached):
+
+    | | `k_0151_1000`, none | `k_0155_1000`, 0.01 | `k_0156_1000`, 0.1 | `k_0157_1000`, 0.3 |
+    |---|---|---|---|---|
+    | self-play return | 3.80 (4.61) | 3.91 (4.65) | 3.51 (4.14) | 0.22 |
+    | self-play goals | 4.82 (5.55) | 4.94 (5.61) | 4.50 (5.07) | 0.78 |
+    | self-play speed, m/s | 4.76 (5.20) | 4.86 (5.26) | 4.55 (4.89) | 1.82 |
+    | self-play episodes not finished | 0.079 | 0.075 | 0.093 | 0.410 |
+    | replay return | 0.251 (0.284) | 0.303 (0.336) | 1.141 (1.151) | 3.108 |
+    | replay return without the human reward | 0.251 | 0.249 | 0.218 | 0.156 |
+    | replay goals | 0.401 | 0.402 | 0.278 | 0.262 |
+    | replay speed, m/s | 6.75 | 6.78 | 5.00 | 4.85 |
+    | replay collision rate | 0.0205 (0.0136) | 0.0206 (0.0138) | 0.0079 (0.0055) | 0.0114 |
+    | `log_replay/human_pose_share` | | 0.277 | 0.472 | 0.505 |
+    | `losses/ema_max` | 16.1 (16.7) | 17.3 (17.2) | 18.5 (22.2) | 26.4 |
+    | self-play rows the filter keeps | 0.292 (0.263) | 0.250 (0.247) | 0.242 (0.163) | 0.096 |
+    | replay rows among the kept | 0.256 (0.273) | 0.267 (0.257) | 0.341 (0.407) | 0.675 |
+
+  - *Why 0.3 does not learn self-play.* The filter trains the rows above 1 % of the running largest |advantage| of all
+    rows. From epoch 30 on that largest advantage is replay's and twice the other runs' (13.4 against 6.1 at epoch
+    100, 26 against 17 at epoch 900). Until epoch 80 the three runs reach the same 0.06 goals in self-play; at epoch
+    100, when self-play's first goals come, the filter keeps 17 % of its rows instead of 34 %, and at epoch 200 the
+    run has 0.36 goals where the others have 2.2 and 2.6. From there 9 to 12 % of the self-play rows train, two
+    thirds of every update are replay rows (a fifth of the data), a minibatch's advantages are normalised together,
+    and self-play stays where a run is at epoch 120: 1.3 to 1.8 m/s, 41 % of the episodes not finished, no rise since
+    epoch 500. Replay is learned at once: share 0.49 at epoch 100, the humans' speed.
+  - *Why 0.1 is behind.* Until epoch 900 the filter keeps as many self-play rows as in `k_0155_1000` (0.26), and
+    self-play is 9 % behind already, at a 6 % lower speed: the one policy that learns the humans' pace in replay (5.0
+    m/s where the others drive 6.8) also drives slower where nothing pays for it. From epoch 900 `losses/ema_max`
+    climbs away from the baseline's 17 (18, 20, 21, 22 by epoch 1,500) as replay values rise towards the bound, which
+    the probe could not show; the filter then keeps 0.17 of the self-play rows against 0.25, and the gap widens to
+    12 %.
+  - *In replay itself* the return without the human reward falls (0.22 and 0.16 against 0.25): an ego at the human's
+    pace reaches 0.28 and 0.26 goals instead of 0.40, which fewer collisions (0.008 against 0.021) do not make up.
+    0.3 gains only 0.03 of share over 0.1.
+  - *The probe understated the cost.* A trained policy goes on driving under 0.3 (13 % less return in 300 epochs) and
+    under 0.1 (2 % less); learning self-play under 0.3 from the start does not happen, and under 0.1 it costs 9 to
+    12 %. Section 4.2 and the item above carry the correction.
+  - *Done.* `k_0158_1000` (1.0) and its evaluation jobs cancelled before the run started (jobs 14762 to 14764, 23:38),
+    its empty run folder removed. `k_0157_1000` runs on, the user's call: it ends about 02:05 and its nuPlan numbers
+    would be those of a policy trained on replay almost alone.
+  - *Proposed, the user's call.* Strengths below 0.1, where the share moves (0.27 at 0.01, 0.47 at 0.1, 0.50 at 0.3):
+    0.03 and 0.05. And for the cause of 0.3's failure, not built: the filter's threshold and the advantage
+    normalisation for self-play rows and replay rows apart, so that a reward of one kind of row cannot take the
+    update from the other.
+
+- **The total return and the distance per infraction of the four runs (2026-12-09/10)**. User: "We need one plot with
+  the total return, even though we can have each one seperate as well", and of `avg_distance_per_infraction`: "This
+  seems a fair metric that seems to suggest 156 is doing well compared to past runs".
+  - **The metric**: `total/episode_return`, the mean return of all episodes that ended in the window, self-play's and
+    the replay workers' together (`src/ppo/trainer.cpp`: the two kinds' sums merged with `env_metric_sums_merge`;
+    `src/ppo/README.md`, "Log replay", its metrics). Logged without log replay too. Late in a training about 82,000
+    self-play episodes and 442,000 replay episodes end per epoch on 7 GPUs, so replay's weight is 0.84.
+  - **The four runs, estimated** from their `metrics.jsonl` (episode counts as rows with mask 1 over the mean episode
+    length; counting every self-play row instead gives a total a tenth higher), at epoch 1,220, total / self-play /
+    replay: `k_0151_1000` 0.89 / 4.31 / 0.27, `k_0155_1000` 0.94 / 4.30 / 0.32, `k_0156_1000` 1.56 / 3.87 / 1.14,
+    `k_0157_1000` 2.33 / 0.25 / 3.13. The plots: https://claude.ai/artifact/WQjcVA86WgGW9LYMVoRY99.
+  - **Distance per infraction** at epoch 1,700, `k_0151_1000` / `k_0155_1000` / `k_0156_1000`: replay 7,346 / 7,781 /
+    11,132 m (infractions per episode 0.0189 / 0.0178 / 0.0090, distance per episode 138 / 138 / 100 m); self-play
+    18,671 / 18,383 / 18,533 m with 1,907 / 1,904 / 1,770 m per episode. 0.1 is as safe per metre in self-play and
+    slower; in replay it is 45 % further per infraction, where the human's path is free by construction because the
+    other road users follow their logs. `k_0157_1000` at epoch 1,100: 4,491 m in replay, 1,279 m in self-play.
+  - **Checked** in the scratch tree `experiments/scratch/trees/total_return` on the cluster (commit 7e92244 with the
+    three changed source files), job script `experiments/scratch/total_return/check.sbatch`.
+
+- **Two more full runs around 0.1 (2026-12-10)**. User: "ok now submit 2 more runs to tune around the 10x model which
+  seems to learn fine and then we finish and wait for results tomorrow. Maybe 5x and 15x?" `k_0159_1000` (0.05, job
+  14790, longest6 v2 and AlpaSim 14791/14792) and `k_0160_1000` (0.15, job 14793, 14794/14795), submitted 00:05 with
+  `submit.sh 14745 <run> <reward> <tag part>`: `k_0156_1000`'s tree and command, so without `total/episode_return`.
+  The name `k_0158_1000` stays the cancelled run at 1.0.

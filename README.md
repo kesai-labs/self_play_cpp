@@ -300,12 +300,16 @@ Running:
   and 14737. Code: `experiments/scratch/trees/truncation_bound`. Read at its end: `losses/ema_max` near 18, kept
   fraction near 0.2, no dip after epoch 2,189; then whether the human-pose reward helps against `k_0151_1000`.
   `docs/history/human_pose_reward.md`, the item on the bound.
-- **The human-pose reward at 10, 30 and 100 times: `k_0156_1000` (0.1), `k_0157_1000` (0.3), `k_0158_1000` (1.0)**
-  (user, 2026-12-09), `k_0155_1000`'s command otherwise, the bound still 30. Job 14756 trains on `rtx-01` since
-  2026-12-09 21:20; 14759 and 14762 wait for `rtx-06` and `rtx-01` (3 h 43 min a run with its nuPlan and self-play);
-  longest6 v2 and AlpaSim behind them (14757/58, 14760/61, 14763/64). A probe saw 0.1 cost self-play nothing, 0.3 13 %
-  and 1.0 63 % of its return: read the share against self-play's return, `losses/ema_max` and the kept fraction.
-  `docs/history/human_pose_reward.md`, the item on the strength.
+- **The human-pose reward at 10 and 30 times: `k_0156_1000` (0.1) and `k_0157_1000` (0.3)** (user, 2026-12-09), jobs
+  14756 (`rtx-01`, since 21:20) and 14759 (`rtx-06`, since 22:22), longest6 v2 and AlpaSim behind them (14757/58,
+  14760/61). 0.3 does not learn self-play (0.8 goals at epoch 900 against 4.9), 0.1 is 12 % behind in self-play
+  return at epoch 1,500: the replay rows take the update. `k_0158_1000` (1.0) is cancelled on the user's word; runs
+  below 0.1 are the user's call. `docs/history/human_pose_reward.md`, its last two items.
+- **The human-pose reward at 5 and 15 times: `k_0159_1000` (0.05) and `k_0160_1000` (0.15)** (user, 2026-12-10),
+  jobs 14790 and 14793, queued in `dev` behind `k_0156_1000` and `k_0157_1000` on `rtx-01`/`rtx-06`, longest6 v2 and
+  AlpaSim behind them (14791/92, 14794/95). Same tree and command as `k_0156_1000`
+  (`experiments/scratch/human_pose_strength/submit.sh`). Job 14786 (`low`) tests `total/episode_return` in the tree
+  `experiments/scratch/trees/total_return` when a GPU is free. `docs/history/human_pose_reward.md`, its last items.
 - **A CARLA replay of the whole route, as one page per 20,000 ticks** (user, 2026-12-09: "Can we store the whole
   run?"; until then a page ended after a route's first 20,000 ticks). Uncommitted, built and tested in the scratch
   tree `experiments/scratch/trees/replay_parts` (job 14755). No real route has been written in parts yet: jobs
@@ -320,12 +324,11 @@ Open, the newest first:
   begins. The cars are there 0.3 s later. One step of 66 in NuRec's rows, 0.03 % of a training's. Nothing is changed:
   NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
   `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
-- **CARLA's Town13 validation is the last of a run's evaluations; it has no score of the whole benchmark yet**
-  (user, 2026-12-09). Uncommitted and not in the cluster's clone: that list, longest6 v2 on 128 CPUs and 160 GB
-  without a GPU, Town13 with the measured stopped time and open doors as partners. Job 14731's DS 3.72 dropped
-  ParkingExit and is no score: the routes are driven as they are (user); job 14770 drives one seed so. Open: the 60
-  route runs at once, 8 parking starts (harness or policy), unseen static actors, 2.5 m turn lanes, passing a door.
-  `eval/README.md`, "CARLA Town13 validation"; `docs/history/town13_val.md`.
+- **CARLA's Town13 validation: the first score of the whole benchmark is DS 2.92** (job 14772, `k_0151_1000`; route
+  completion 9.51 %). All 24 parking starts stand the 240 s of ParkingExit, and with the measured stopped time the
+  ego stands in a junction of stop signs until blocked. The policy asks to reverse where it stands; the CARLA path
+  has no reverse. Since 2026-12-10 the map's lights are on the leaderboard's lines and the agent sends no stop
+  waypoint that is never scored: not rerun yet (the user's word). `eval/README.md`, "CARLA Town13 validation".
 - **`k_0154_1000` (`env.human_pose_reward=0.01`) dips from epoch 2,189 on and does not answer whether the reward
   helps** (user, 2026-12-09). One replay scene's value ran away to 600 through the log's end, which pays the critic's
   own value; its advantages starve the filter (kept 0.20 to 0.02) and return, speed and nuPlan fall below
