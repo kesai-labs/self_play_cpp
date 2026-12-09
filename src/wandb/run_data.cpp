@@ -3,7 +3,6 @@
 
 #include "base/check.hpp"
 #include "config/yaml_subset.hpp"
-#include "io/jsonl_writer.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -241,13 +240,6 @@ std::expected<MetricsRow, std::string> wandb_parse_metrics_line(std::string_view
     if (!has_step) return std::unexpected("no \"step\"");
     if (!has_wall_time) return std::unexpected("no \"wall_time\"");
     return row;
-}
-
-double wandb_self_play_steps(const MetricsRow &row) {
-    const JsonValue *self_play_steps = json_find(row.metrics, METRICS_SELF_PLAY_STEPS_KEY);
-    if (self_play_steps && self_play_steps->kind == JsonKind::integer) return (double) self_play_steps->integer_value;
-    if (self_play_steps && self_play_steps->kind == JsonKind::number) return self_play_steps->number_value;
-    return (double) row.step;
 }
 
 double wandb_runtime_advance(WandbRuntimeClock &clock, const MetricsRow &row) {

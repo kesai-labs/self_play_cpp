@@ -10,8 +10,9 @@ Adding a parameter = adding one member with its default (and an annotation if it
 reference go into the section they have there, in the YAML's order (`opengigaflow/config/opengigaflow.yaml`), with the
 reference's default, except the design: since 2026-12-01 the defaults are this trainer's best configuration (root
 `README.md` section 4.3), and `config_set_reference_design` sets the seven settings that differ back to the reference's
-values; the sample budget: `train.total_timesteps` is 300 B since 2026-12-04 (run `k_0117_3000`'s), the reference's 1
-T, which `config_set_reference_design` leaves alone; and the training data: since 2026-12-07 run `k_0129_1000`'s log
+values; the sample budget: `train.total_timesteps` is 375 B since 2026-12-09, every row counted (300 B self-play
+steps, run `k_0117_3000`'s budget and the default since 2026-12-04, and the 75 B replay rows of the default log
+replay), the reference's 1 T, which `config_set_reference_design` leaves alone; and the training data: since 2026-12-07 run `k_0129_1000`'s log
 replay and red-light rule (below), which `config_set_reference_data` sets back to the reference's (`log_replay=false`,
 `red_light_rule=lines`). The golden files of `tests/golden/config/` pin every default. Parameters that exist only here
 go into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never

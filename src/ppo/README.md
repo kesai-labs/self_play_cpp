@@ -110,8 +110,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   waits for the GPU (`runtime.reserve_driver_core`). `vec.batch_size: auto` is a quarter of the workers when such
   a batch has at least 16,384 agents or the rank has fewer cores than half of the workers, else half as in the
   reference (`choose_workers_per_batch`).
-- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*`,
-  `log_replay/*` and `self_play/agent_steps` ("Log replay" below) are ours. `profile/*`: seconds per log window and rank for the rollout (mean
+- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*` and
+  `log_replay/*` ("Log replay" below) are ours. `profile/*`: seconds per log window and rank for the rollout (mean
   over the ranks, the slowest and the fastest rank's, and the slowest rank's index, `profile/rollout_slowest_rank`:
   every rank waits for the slowest), the update, the wait for the simulator and the GPU part of the rollout;
   `profile/rollout_received_ahead_fraction`; the utilisation metrics of the point above; and
@@ -164,24 +164,24 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
   `t % batch_agent_count >= batch_agent_count - replay_batch_agent_count`. The self-play workers keep the seeds they
   have without the option (the pool spawns theirs first). Their sampled actions differ all the same: sampling is
   keyed by the agent row, and the rows of every batch but the first move back by the replay rows before them.
-- **What counts as a step.** Two counts, both in the trainer state (`TrainerCounters`):
-  - What is shown counts every collected row (user, 2026-12-09: "Clearly wandb should show all samples", "and log
-    replay samples should also be included in SPS"): the `step` of a log line (wandb's x axis, TensorBoard's, the
-    console line's "steps") is the ranks' `global_step + replay_step`, and `SPS` is all rows per second. A default
-    300 B run ends at step 375 B. Lines written before 2026-12-09 count self-play alone in both, so on wandb a run
-    from before that day ends at 300 B where the same training now ends at 375 B, and its `SPS` reads a fifth lower.
-  - The budget counts self-play's rows alone (`global_step`): `train.total_timesteps`, the schedules
-    (`ResolvedSizes::schedule_epochs`), the entropy annealing and the mark of a finished run. A run with log replay
-    has the epochs, the learning rates and the checkpoints of the same run without it, and the change of 2026-12-09
-    touches no number of the training: four epochs with the defaults on the dev PC's store give the same final model
-    byte for byte with that morning's trainer and with the new one, every metric but `step`, `SPS` and the timings
-    equal (`experiments/scratch/step_count_ab`, `old` and `new`: steps 8.4 M and 10.5 M, `SPS` 1.31 M and 1.62 M). `environment/*` is self-play's too (the replay workers': `log_replay/*`).
-  - A line whose step holds replay rows names its self-play steps as `self_play/agent_steps`
-    (`METRICS_SELF_PLAY_STEPS_KEY`, `io/jsonl_writer.hpp`): the progress towards `train.total_timesteps`, by which
-    `spc_wandb` tells a finished run from a stopped one, and the x axis to compare with a self-play run. A line
-    without the key has self-play steps as its step.
-  - `ResolvedSizes::batch_size` stays the self-play transitions of an epoch; `rollout_transitions` (`batch_size` plus
-    `replay_agents * horizon`) sizes the rollout, the selection and the update's buffers.
+- **What counts as a step.** Every collected row, whichever worker it came from (user, 2026-12-09: "Clearly wandb
+  should show all samples", "and log replay samples should also be included in SPS", "Can't we rather put total
+  timesteps to 375B?"):
+  - `train.total_timesteps` is the samples the run trains on, and the `step` of its last log line. The schedules
+    follow it: `ResolvedSizes::schedule_epochs` is the rank's share of the budget over `rollout_transitions`, the
+    rows of a rollout (`batch_size`, self-play's, plus `replay_agents * horizon`; `config_set_replay_workers`), and
+    the entropy annealing and the mark of a finished run go by the same count.
+  - The `step` of a log line (wandb's x axis, TensorBoard's, the console line's "steps") is the ranks' rows of both
+    kinds, and `SPS` is all rows per second. `log_replay/agent_steps` and `log_replay/SPS` are the replay rows'
+    part; `environment/*` is self-play's alone (the replay workers': `log_replay/*`).
+  - The default 375 B with the default ratio of 0.25 are 300 B self-play steps and 75 B replay steps in 2,236 epochs
+    on 8 GPUs. That is the training of `train.total_timesteps=300000000000` before 2026-12-09, when the budget, the
+    step and `SPS` counted self-play alone (run `k_0151_1000` and every run with log replay before that day: on
+    wandb they end at 300 B and their `SPS` reads a fifth lower). A run of that time called 100 B or 300 B with
+    log replay is `125000000000` or `375000000000` now; without log replay nothing changed, and a self-play run
+    with the default budget trains 375 B of self-play.
+  - The trainer state counts the two kinds apart (`TrainerCounters::global_step` self-play's rows,
+    `replay_step` the replay workers'; `trainer_collected_steps` is their sum).
 - **The update** treats a replay row as any other: advantages per row, mask 0 out, one advantage filter over all
   rows with mask 1, minibatches drawn from everything it kept. `losses/*` are over all rows. An epoch therefore has
   more minibatches and optimizer steps than without the option, by the replay rows' share of the kept rows.
@@ -195,7 +195,7 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
 
   | Metric | What it is |
   |---|---|
-  | `log_replay/agent_steps` | Replay rows collected so far, all ranks (`TrainerCounters::replay_step`): the part of the line's `step` that is not `self_play/agent_steps`. |
+  | `log_replay/agent_steps` | Replay rows collected so far, all ranks (`TrainerCounters::replay_step`): the part of the line's `step` that is not self-play's. |
   | `log_replay/SPS` | Replay rows per second of the window: the part of `SPS` that is not self-play's. |
   | `log_replay/masked_fraction` | Share of the replay rows with mask 0 (an ego between its episode's end and the next episode's first step). |
   | `log_replay/kept_fraction` | Share of the replay rows with mask 1 that the advantage filter kept (`losses/kept_fraction` is the same over all rows). |
@@ -220,11 +220,14 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
   67 GB). Each rank's resident size includes the store; `profile/host_memory_gib` counts it once.
 - **Files.** No new file. The trainer state does not record the option, and a run continues with or without it
   (`a_relaunched_run_with_log_replay_resumes`), for example a self-play model with log replay added. It records the
-  replay rows collected so far (metadata `replay_step`, beside `global_step`), so a line's step goes on from the
-  rows that were collected, whatever the parts of a run trained. A state from before 2026-12-09 has no such count and
-  continues with the one its present settings give (`replay_step_of_an_older_state`: `global_step` times replay
-  agents per self-play agent, right for a run that had these settings from its start); in a run folder from before
-  that day the step then jumps from the self-play steps to all rows at the relaunch.
+  replay rows collected so far (metadata `replay_step`, beside `global_step`, which stays self-play's), so the
+  budget and a line's step go on from the rows that were collected, whatever the parts of a run trained. A state
+  from before 2026-12-09 has no such count and continues with the one its present settings give
+  (`replay_step_of_an_older_state`: `global_step` times replay agents per self-play agent, right for a run that had
+  these settings from its start), so a finished run of 300 B self-play steps stands at 375 B. **A run from before
+  that day that is not finished must not be relaunched with its old command:** its `train.total_timesteps` named
+  self-play steps and now names all rows (a 300 B run would end after 240 B of self-play, on a shorter schedule);
+  name a quarter more, and expect its step to jump from the self-play steps to all rows at the relaunch.
 
 ## Tests
 `tests/ppo/`: `test_ppo_kernels` (GAE against the reference op, sampling, selection), `test_ppo_update` (loss
@@ -241,8 +244,9 @@ its advantages, `tests/golden/README.md`),
 other one), `test_trainer` (also a run with Muon: reproducible, recorded, continued, refused by AdamW; end to end with
 the real simulator on the eight
 evaluation maps), `test_trainer_log_replay` (the trainer with `extensions.log_replay` on a store packed from the
-fixtures of `tests/replay`: replay rows are trained on and count in a line's step and `SPS` but not towards the
-budget, the `log_replay/*` metrics, the same model in every collection mode, resuming with and without the option and
+fixtures of `tests/replay`: replay rows are trained on and count in a line's step, `SPS` and the budget (the
+schedule of a run with as many replay rows is that of the self-play run with half the budget), the `log_replay/*`
+metrics, the same model in every collection mode, resuming with and without the option and
 from a state without the replay count, the at-fault option's metric, the start-up lines
 and refusals, that the option's other settings change nothing while it is off, and `env.human_pose_reward` with each
 kind of the value head's columns: reproducible, its two metrics among the replay workers' alone, the columns' weight

@@ -44,8 +44,9 @@ left, with their models and evaluations (section 9.4).
 
 Definitions, which reports keep (user, 2026-11-23): **SPS (whole run)** is the transitions per epoch divided by the
 mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean reads about 0.1 M higher; with log
-replay the logged `SPS` and a line's `step` count the replay rows too since 2026-12-09 and self-play's alone in the
-runs before, section 4.2). **MFU
+replay the logged `SPS`, a line's `step` and `train.total_timesteps` count the replay rows too since 2026-12-09 and
+self-play's alone in the runs before, section 4.3: the tables' 100 B and 300 B runs with log replay name self-play
+steps). **MFU
 (whole run)** is weighted by time the same way and counts the FLOPs as section 5 defines them; the brackets hold
 what the run logged, which is what wandb shows (the bullets below the table). **Final return** is the mean
 `environment/episode_return` of the last 100 epochs. Each row's configuration contains the rows above it, down to "new defaults"; the rows below that one are
@@ -983,7 +984,8 @@ build/release/tests/env/env_throughput peak 32 15                               
   and, at the end, `final_model.safetensors`; a run that reached its last step also `training_finished.txt` (one
   line; a run that stopped earlier exits 0 too and has none, and a run that starts in the directory removes it:
   `src/ppo/trainer.hpp`).
-- The defaults train the best configuration with 300 B samples and log replay (section 4.3). Its scenario store,
+- The defaults train the best configuration with 375 B samples, 300 B of self-play and 75 B of log replay (section
+  4.3). Its scenario store,
   `experiments/log_replay_store_nuplan_nurec` (67.5 GB), is in the cluster's project folder only: on the dev PC a training needs
   `extensions.log_replay=false`, as above, or the dev PC's own store of 200 nuPlan scenarios and NuRec's 1,739 train
   scenes (2026-12-07, 2 GB; 10 GB of host memory with 16 workers): `extensions.log_replay_store_dir=experiments/log_replay_store_local`. What it was packed from is in `experiments/log_replay_data/`
@@ -1026,7 +1028,7 @@ sbatch -w rtx-06 --ntasks=2 --gres=gpu:2 --cpus-per-task=64 --mem=64G --time=60 
        tools/cluster_train.sbatch train.data_dir=experiments/<name> run_name=<name> <settings>
 ```
 
-A full 8-GPU run of the best configuration, the defaults, with 300 B samples and log replay in about 3 h to 3 h 30 min
+A full 8-GPU run of the best configuration, the defaults, with 375 B samples (300 B self-play, 75 B log replay) in about 3 h to 3 h 30 min
 (`k_0124_3000` 2 h 58 min, `k_0126_3000` 3 h 27 min, both with the build; each run needs the user's word; `dev`, any
 8-GPU node; `--mem` holds the store's 67 GB in `/dev/shm` too):
 
@@ -1042,12 +1044,15 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   before named `policy.backbone_activation=relu extensions.encoder_norm=rms_norm policy.fp32_heads=false
   train.tf32=true extensions.shared_network=true extensions.fp8_emulation=all extensions.fp8_gradient_format=e5m2
   extensions.fp8_kernels=native` and, for Muon, `extensions.optimizer=muon`. Since 2026-12-04 the command names no
-  sample budget either: the default is 300 B; the runs before trained 1 T unless they named
+  sample budget either: the default is 375 B, every row counted (300 B self-play and 75 B replay steps; from
+  2026-12-04 to 2026-12-09 it was 300 B of self-play steps, with log replay the same training); the runs before
+  trained 1 T unless they named
   `train.total_timesteps`, and a run to compare with them names `train.total_timesteps=1000000000000`. Since
   2026-12-07 it trains log replay beside self-play and counts red lights by lane (section 4.3). **A binary built from
   an older tree trains another configuration with this command** (before 2026-12-01 the reference design with AdamW,
-  before 2026-12-04 1 T samples, before 2026-12-07 self-play alone): before queueing, check that `spc_train
-  --print-config` prints `shared_network: true`, `total_timesteps: 300000000000`, `log_replay: true` and
+  before 2026-12-04 1 T samples, before 2026-12-07 self-play alone; before 2026-12-09 the budget named self-play
+  steps, so a budget on the command line means a quarter more training there): before queueing, check that `spc_train
+  --print-config` prints `shared_network: true`, `total_timesteps: 375000000000`, `log_replay: true` and
   `red_light_rule: lanes` and no `optimizer` key. The seven settings of section 4.3 with
   `train.total_timesteps=1000000000000 extensions.log_replay=false extensions.red_light_rule=lines` give the reference
   design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
@@ -1195,11 +1200,10 @@ without it, and the evaluations run it with bf16 or float32 products.
 `extensions.log_replay=true` (the default since 2026-12-07, section 4.3) trains the same policy on logged scenarios
 beside self-play, by default 90 % the nuPlan train split's and 10 % NuRec's: in a replay worker's sub-environments only the ego is the
 policy's, every other agent replays its log (`src/ppo/README.md`, "Log replay"). It changes the data, not the model.
-A log line's `step` (wandb's x axis) and `SPS` count every collected row, the replay rows with self-play's (since
-2026-12-09, section 11; `log_replay/agent_steps` and `log_replay/SPS` are the replay rows' part, and
-`self_play/agent_steps` the self-play steps). `train.total_timesteps` and the schedules count self-play's rows alone,
-so a run of the default 300 B ends at step 375 B, and a run from before that day, whose lines count self-play alone,
-at 300 B (`src/ppo/README.md`, "What counts as a step").
+`train.total_timesteps`, a log line's `step` (wandb's x axis) and `SPS` count every collected row, the replay rows
+with self-play's (since 2026-12-09, section 11; `log_replay/agent_steps` and `log_replay/SPS` are the replay rows'
+part), so the option takes its rows out of the budget: a fifth at the default ratio (section 4.3, "The sample
+budget"; `src/ppo/README.md`, "What counts as a step").
 At the default ratio of 0.25 it costs about a third of self-play's SPS (37 % on 2 GPUs, the rollout 55 % longer and the
 update 62 %; section 12). `extensions.log_replay_truncate_at_route_end=true` (the default since 2026-12-07) ends
 a replay episode at the ego's route's end as a truncation instead of a terminal, whose policies avoid that goal (section 12,
@@ -1283,19 +1287,32 @@ the best config the default", section 11). Its design differs from the reference
   `spc_bench ... adamw`. The setting is refused in a config file or override with that note, read past in a run's
   saved settings, and a trainer state of AdamW is refused (`src/ppo/checkpoint.hpp`).
 
-**The sample budget.** Since 2026-12-04 `train.total_timesteps` is 300 B where the reference's is 1 T: the defaults
-are run `k_0117_3000`'s settings (user: "Make the config of this run the default (using 300 B samples)", section
-11), which were the defaults above with that budget. The cosine schedule ends there: 2,236 epochs on 8 GPUs, 2 h 13
-min on one node. That run reached the training return of AdamW's 1 T runs (5.680 against 5.633 to 5.686) and their
+**The sample budget.** `train.total_timesteps` is 375 B where the reference's is 1 T, and counts every row a run
+trains on, the log-replay workers' as much as self-play's (since 2026-12-09, user: "Can't we rather put total
+timesteps to 375B?", section 11): 300 B self-play steps and, at the default ratio of one replay worker beside four
+self-play workers, 75 B replay steps. It is the last step a run logs. Until that day the budget counted self-play
+steps alone and was 300 B, which with log replay was the same training: the same 2,236 epochs on 8 GPUs and the same
+schedules, so the defaults still train run `k_0151_1000`'s configuration. What follows from the count:
+- A run with log replay from before that day that this README calls 100 B or 300 B (sections 1 and 12) named
+  self-play steps; the same run is `train.total_timesteps=125000000000` or `375000000000` now.
+- Without log replay every row is self-play's: `extensions.log_replay=false` with the default budget trains 375 B of
+  self-play, and run `k_0117_3000`'s training is `train.total_timesteps=300000000000` with it.
+- Another `extensions.log_replay_ratio` divides the same budget differently (0.5: 250 B and 125 B).
+
+The 300 B of self-play are run `k_0117_3000`'s settings, the default since 2026-12-04 (user: "Make the config of this
+run the default (using 300 B samples)", section 11), which were the defaults above with that budget. The cosine
+schedule ends there: 2,236 epochs on 8 GPUs, 2 h 13 min on one node. That run reached the training return of AdamW's 1 T runs (5.680 against 5.633 to 5.686) and their
 evaluations in nuPlan, self-play and AlpaSim, not in longest6 (section 1.6); Muon's 500 B and 1 T runs end higher
 (5.99 to 6.00 and 6.26 to 6.27). `config_set_reference_design` sets the design back, not the budget: run 0085's
 recipe also needs `train.total_timesteps=1000000000000`, and so does a run to compare with the 1 T rows of section 1.
-A run's saved settings always hold the budget it trained, so evaluations and resumes are unaffected.
+A run's saved settings always hold the budget it trained, so evaluations are unaffected; a run with log replay from
+before 2026-12-09 holds it in self-play steps, and one that is not finished is relaunched with a quarter more
+(`src/ppo/README.md`, "Log replay", Files).
 
 **The training data.** Since 2026-12-07 the defaults train run `k_0129_1000`'s data (user: "k_0129_1000 seems superior to
 128 so it can become the new default", section 11; earlier that day `k_0127_1000`'s): log replay of the nuPlan train split
-(90 %) and NuRec's train scenes (10 %) beside self-play (75 B replay steps beside the 300 B of self-play, which
-`train.total_timesteps` counts: the last step on wandb is 375 B), and red lights
+(90 %) and NuRec's train scenes (10 %) beside self-play (75 B replay steps beside the 300 B of self-play: the 375 B
+of `train.total_timesteps`), and red lights
 counted by lane; since 2026-12-08 with a replay ego whose top speed covers its log, which makes them run `k_0151_1000`'s
 (section 11). `config_set_reference_data` sets the first and the last back, which
 makes it self-play as the reference trains it:
@@ -2049,7 +2066,8 @@ the update, and the rollout is the simulator-bound half of an epoch.
   of epochs 3 to 8. Twice its SPS predicted a full run to about 1 % (job 7630's binary: 16.93 M in the copy, 34.07 M
   logged at the run's end). `load_model_path` also loads the `trainer_state.safetensors` beside the model (optimizer
   and epoch counter), so `k_0114_3000`'s final state (epoch 3,726) sits at 99 % with
-  `train.total_timesteps=252597764096` at 4 ranks; `experiments/scratch/opt_check_249b514/half_scale.sbatch` in the
+  `train.total_timesteps=252597764096` at 4 ranks (a self-play run's number, `extensions.log_replay=false`; the
+  budget counts the replay rows since 2026-12-09, so with the default log replay it is a quarter more); `experiments/scratch/opt_check_249b514/half_scale.sbatch` in the
   project folder is such a job, with two saved binaries in turns. The script that ran such sweeps was removed with the reference tooling:
   `git show 277ff0e:tools/cluster_collect_sweep.sbatch`.
 - **Full runs on different nodes do not compare in speed** (2026-12-02). `k_0120_3000` (commit c8c1548, `rtx-03`)
@@ -2093,8 +2111,8 @@ the update, and the rollout is the simulator-bound half of an epoch.
   time as a fixed part plus a time per optimizer step.
 - **Short 2-rank checks** (100 epochs from scratch): compare three seeds each; one pair differing by 0.015 in
   explained variance was noise. Their update is two thirds of the epoch, and they cannot see late instabilities.
-  `train.total_timesteps=75000000000` makes 2 ranks follow the 8-rank schedule of the default 300 B
-  (`250000000000` that of 1 T).
+  `train.total_timesteps=93750000000` makes 2 ranks follow the 8-rank schedule of the default 375 B (a quarter of
+  it; without log replay `75000000000` that of 300 B of self-play and `250000000000` that of 1 T).
 - **A model-hash check needs equal CPU layouts,** or `runtime.deterministic=true`, or `runtime.pin_workers=false`
   (section 7.1).
 - **Comparing two trainers or binaries statistically** (how the reference's trainer was compared, section 4.4; the
@@ -3069,11 +3087,13 @@ On the dev PC the studies' records remain:
   is"; section 9.2) and the choice is the user's to revise.
 - **wandb shows all samples** (2026-12-09, asked why a log-replay run of 300 B shows 300 B): "Clearly wandb should show
   all samples. Fix it", "and log replay samples should also be included in SPS". So a log line's `step` and `SPS` count
-  the replay rows with self-play's (section 4.2). The agent's choice with it, the user's to revise: `train.total_timesteps`
-  keeps counting self-play steps, so the default run trains what it trained (300 B self-play and 75 B replay steps, 2,236
-  epochs on 8 GPUs) and ends at step 375 B; counting the replay rows towards the budget would have cut a 300 B run to
-  240 B of self-play. Runs from before that day stay on the server as they are (their x axis ends at 300 B, their `SPS`
-  is self-play's): nothing there is rewritten.
+  the replay rows with self-play's (section 4.2). The agent first left `train.total_timesteps` counting self-play steps
+  (commit 9507a32: a default run ended at step 375 B of a budget of 300 B); the user, the same day: "Can't we rather put
+  total timesteps to 375B?", "so 375B => ~ 300B self-play and 75B replay, doesn't need to be exact but roughly", "so that
+  the config trains the roughly same model as 151". So the budget counts every row too and its default is 375 B (section
+  4.3, "The sample budget"): with the default log replay 300 B self-play and 75 B replay steps, the epochs and schedules
+  of `k_0151_1000`. Runs from before that day stay on the server as they are (their x axis ends at 300 B, their `SPS` is
+  self-play's): nothing there is rewritten.
 - **The defaults are run `k_0151_1000`'s settings** (2026-12-08, after that run's evaluations, section 1.2): "So the results seem
   strong enough for k_0151_1000 to become the new default?" The agent answered yes and changed the one default that makes them
   so, `extensions.log_replay_top_speed_covers_log=true` (section 4.3; a finished run's file without the key still reads as
@@ -3948,8 +3968,8 @@ item here when it is settled.
     brackets their defaults then; today's: section 4.3) `extensions.log_replay` (false), `log_replay_store_dir`, `log_replay_ratio` (0.25: 4 replay workers beside the
     16 self-play workers of an env batch), `log_replay_dataset_weights` (`nuplan=0.9,nurec=0.1`) and
     `log_replay_at_fault_collisions_only` (false; the user's ablation), the `log_replay/*` metrics, and the
-    advantage filter's counts per source. The schedules and `environment/*` are self-play's alone, and until
-    2026-12-09 a line's `step` and `SPS` were too (since then they count the replay rows, section 4.2); the replay rows
+    advantage filter's counts per source. `environment/*` is self-play's alone, and until 2026-12-09 the budget, the
+    schedules, a line's `step` and `SPS` were too (since then they count the replay rows, section 4.3); the replay rows
     are trained on beside them.
   - Stage 3, speed (`sim/README.md`: "The lean step", "The store's pages", "What a replay row costs"):
     - The lean step: a replay step reads its replayed agents from the tape's frame block instead of copying each
@@ -4014,7 +4034,7 @@ item here when it is settled.
   - Chosen while implementing, not yet seen by the user: a ratio as the setting (not a worker count); the names of
     the metrics (also `log_replay/lean_step_fraction`); that a line's `step` and `SPS` count self-play alone, so
     that a run with the option has the x axis and the schedules of the run without it (the user saw it on 2026-12-09
-    and had both count every row; the schedules stayed, section 11); that the job script copies
+    and had both and the budget count every row, section 11); that the job script copies
     the store into the job's memory.
   - Answered (user, 2026-12-05: "yes do all three", to retiring the ego at its route's last goal; the fix above):
     with random reward coefficients a goal counts as reached within a drawn radius of 2 to 12 m, but the ego is
@@ -4987,8 +5007,8 @@ item here when it is settled.
   sub-environment at another tape, drawn from the whole store. The tapes hold every third 10 Hz frame, so a step is
   0.3 s as in self-play and a 20 s scenario is 66 steps.
   *Mix.* 4 replay workers of 1,024 single-ego scenarios beside the 16 self-play workers of every env batch (a
-  rank: 131,072 self-play and 32,768 replay rows). `train.total_timesteps` keeps counting self-play steps; the
-  advantage filter runs over all rows and logs what it kept per source; `environment/*` stays self-play,
+  rank: 131,072 self-play and 32,768 replay rows). `train.total_timesteps` counted self-play steps alone until 2026-12-09
+  (section 4.3); the advantage filter runs over all rows and logs what it kept per source; `environment/*` stays self-play,
   `log_replay/*` is new.
   *How it is checked.* (1) The reference's replay mode gets its first tests. (2) A tape environment gives the bits
   of the reference's loader and step on the same scenario. (3) A reset by switching tapes gives the bits of a

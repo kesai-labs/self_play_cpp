@@ -5,10 +5,6 @@
 // Values are doubles written with the shortest round-trip representation; NaN and infinities become null
 // (json.hpp). Metric names are the TensorBoard tags (for example "losses/policy_loss").
 //
-// The trainer's step (ppo/trainer.cpp, log_window) is every row collected so far by all ranks, the log-replay
-// workers' included (since 2026-12-09; in older lines the self-play steps alone). A line whose step holds replay rows
-// names the self-play steps among them as METRICS_SELF_PLAY_STEPS_KEY: those are what train.total_timesteps counts.
-//
 // Durability: the file is opened with O_APPEND and every line goes to the kernel in one write() call, so a line is
 // never left in a user-space buffer. No fsync. Reopening an existing file appends (resume); if the file does not
 // end with '\n' (a crash in the middle of a line), a '\n' is written first so the partial line stays on its own and
@@ -22,8 +18,6 @@
 #include <string_view>
 
 namespace spc {
-
-inline constexpr std::string_view METRICS_SELF_PLAY_STEPS_KEY = "self_play/agent_steps";
 
 struct JsonlMetric {
     std::string_view name;  // valid UTF-8, unique within one line, not "step" or "wall_time"

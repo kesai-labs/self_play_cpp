@@ -104,7 +104,7 @@ struct TrainConfig {
     [[=cfg::nonempty]] std::string final_model_name = "final_model.pt";
     bool torch_deterministic = false;
     std::string device = "cuda";
-    // Cosine annealing of the learning rate to 0 over total_timesteps / batch_size epochs.
+    // Cosine annealing of the learning rate to 0 over the run's epochs (ResolvedSizes::schedule_epochs).
     bool anneal_lr = true;
     Precision precision = Precision::bfloat16;
     // TensorFloat-32 for float32 matrix products. This trainer has none with policy.fp32_heads=false, so the value
@@ -112,11 +112,14 @@ struct TrainConfig {
     // 2026-12-01; the reference's is false) and false with float32 heads.
     bool tf32 = true;
     RolloutDtype rollout_dtype = RolloutDtype::float16;
-    // Self-play agent steps to train for, summed over all ranks (the rows of extensions.log_replay's workers come on
-    // top and do not count here; the logged step counts them). 300 B since 2026-12-04 (the user: "Make the config of
-    // this run the default (using 300 B samples)", run k_0117_3000: the training return of AdamW's 1 T runs in
-    // 2 h 13 min on 8 GPUs; README.md section 1.6); the reference's is 1 T (1000000000000).
-    [[=cfg::positive]] int64_t total_timesteps = 300000000000;
+    // Samples to train on, summed over all ranks: every collected row, the rows of extensions.log_replay's workers
+    // as much as self-play's (since 2026-12-09, the user: "Can't we rather put total timesteps to 375B?"; before,
+    // self-play's alone). It is the last step a run logs. 375 B: with the default log replay 300 B self-play steps
+    // and 75 B replay steps, the training of the 300 B before that day (300 B since 2026-12-04, the user: "Make the
+    // config of this run the default (using 300 B samples)", run k_0117_3000: the training return of AdamW's 1 T
+    // runs in 2 h 13 min on 8 GPUs; README.md section 1.6). Without log replay all 375 B are self-play's: that
+    // run's budget is train.total_timesteps=300000000000. The reference's is 1 T (1000000000000).
+    [[=cfg::positive]] int64_t total_timesteps = 375000000000;
     [[=cfg::nonnegative]] double learning_rate = 0.0005;
     [[=cfg::probability]] double gamma = 0.999;
     [[=cfg::probability]] double gae_lambda = 0.95;
@@ -270,10 +273,10 @@ struct ExtensionConfig {
     // env.num_agents sub-environments of one agent each: the ego of a logged scenario, which the policy drives,
     // among the scenario's other agents, which replay their logs and do not react (sim/replay_tape.h); every
     // episode is another scenario of the scenario store. The replay rows train together with the self-play rows,
-    // under one advantage filter. train.total_timesteps and the schedules keep counting self-play steps, so a run
-    // with the option is the run without it plus the replay steps; the logged step and SPS count every row, the
-    // replay rows too (since 2026-12-09; src/ppo/README.md, "What counts as a step"); environment/* stays
-    // self-play's and log_replay/* is the replay workers'. The replay sub-environments take
+    // under one advantage filter. train.total_timesteps, the logged step, SPS and the schedules count every row,
+    // the replay rows too (since 2026-12-09; src/ppo/README.md, "What counts as a step"), so the option takes its
+    // rows out of the budget: at the default ratio a fifth of it. environment/* stays self-play's and
+    // log_replay/* is the replay workers'. The replay sub-environments take
     // the env settings that both kinds share (rewards, observations, dt, noise, what an infraction does) and their
     // own for the rest (env/tape_worker.hpp, tape_env_config).
     bool log_replay = true;
@@ -542,10 +545,11 @@ struct ResolvedSizes {
     int64_t minibatch_size;             // min(train.minibatch_size, train.max_minibatch_size)
     int accumulate_minibatches;         // max(1, train.minibatch_size / train.max_minibatch_size)
     int64_t optimizer_batch_size;       // minibatch_size * accumulate_minibatches
-    int64_t rank_total_timesteps;       // train.total_timesteps / world_size
-    int64_t schedule_epochs;            // cosine schedule length = rank_total_timesteps / batch_size
-    // extensions.log_replay: zeros from config_resolve_sizes; the trainer fills them once it has chosen
-    // workers_per_batch (ppo/trainer.hpp, trainer_replay_workers_per_batch). The sizes above stay self-play's.
+    int64_t rank_total_timesteps;       // train.total_timesteps / world_size: rows of both kinds
+    int64_t schedule_epochs;            // cosine schedule length = rank_total_timesteps / rollout_transitions
+    // extensions.log_replay: zeros from config_resolve_sizes, which leaves the sizes of the training without the
+    // option; the trainer sets them once it has chosen workers_per_batch (config_set_replay_workers with
+    // ppo/trainer.hpp's trainer_replay_workers_per_batch). The sizes above schedule_epochs stay self-play's.
     int replay_workers_per_batch;       // log-replay workers beside the workers_per_batch self-play workers
     int replay_worker_count;            // of the rank: replay_workers_per_batch * (worker_count / workers_per_batch)
     int64_t replay_agents;              // replay_worker_count * agents_per_worker: one single-ego scenario each
@@ -554,5 +558,9 @@ struct ResolvedSizes {
 };
 // config must have passed config_validate.
 ResolvedSizes config_resolve_sizes(const TrainerConfig &config, int world_size);
+// Gives every env batch of sizes.workers_per_batch self-play workers replay_workers_per_batch log-replay workers:
+// sets the four replay sizes and, a rollout having more rows, schedule_epochs. The budget counts those rows too, so
+// the run has fewer epochs than without them.
+void config_set_replay_workers(ResolvedSizes &sizes, int replay_workers_per_batch);
 
 }  // namespace spc

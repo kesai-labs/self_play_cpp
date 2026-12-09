@@ -41,15 +41,19 @@ inline constexpr const char *TRAINER_STATE_VERSION = "spc-1";
 // The counters of a run that a checkpoint carries besides the tensors.
 struct TrainerCounters {
     int64_t epoch = 0;                 // completed epochs
-    int64_t global_step = 0;           // self-play agent steps collected by this rank: what train.total_timesteps
-                                       // and the schedules count
-    int64_t replay_step = 0;           // log-replay rows collected by this rank beside them (extensions.log_replay);
-                                       // a log line's step is the ranks' sum of both
+    int64_t global_step = 0;           // self-play agent steps collected by this rank
+    int64_t replay_step = 0;           // log-replay rows collected by this rank beside them (extensions.log_replay)
     int64_t optimizer_step_count = 0;  // AdamW's t
     uint64_t permutation_counter = 0;  // permutations drawn so far
     double ema_max = 0.0;              // state of the advantage filter
     double best_score = 0.0;           // best environment score seen (-infinity before the first)
 };
+
+// Every row the rank has collected: what train.total_timesteps counts (a rank's share of it) and, summed over the
+// ranks, a log line's step.
+inline int64_t trainer_collected_steps(const TrainerCounters &counters) {
+    return counters.global_step + counters.replay_step;
+}
 
 struct TrainerStateTensors {
     std::vector<float> params;         // flat-buffer order of the layout
@@ -75,9 +79,9 @@ std::expected<void, std::string> checkpoint_save_trainer_state(const std::string
 struct LoadedTrainerState {
     TrainerStateTensors tensors;
     TrainerCounters counters;
-    // false: the state has no "replay_step" (written before 2026-12-09, when a line's step was the self-play steps
-    // alone) and counters.replay_step is 0. The trainer then takes the count its present settings give
-    // (trainer.cpp, replay_step_of_an_older_state).
+    // false: the state has no "replay_step" (written before 2026-12-09, when the budget and a line's step were the
+    // self-play steps alone) and counters.replay_step is 0. The trainer then takes the count its present settings
+    // give (trainer.cpp, replay_step_of_an_older_state).
     bool replay_step_recorded = true;
 };
 // optimizer: the configured one; a state of another optimizer is refused

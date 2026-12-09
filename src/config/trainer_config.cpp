@@ -1,5 +1,6 @@
 #include "config/trainer_config.hpp"
 
+#include "base/check.hpp"
 #include "config/yaml_subset.hpp"
 
 #include <array>
@@ -437,9 +438,17 @@ ResolvedSizes config_resolve_sizes(const TrainerConfig &config, int world_size) 
     sizes.accumulate_minibatches = (int) std::max<int64_t>(1, train.minibatch_size / train.max_minibatch_size);
     sizes.optimizer_batch_size = sizes.minibatch_size * sizes.accumulate_minibatches;
     sizes.rank_total_timesteps = train.total_timesteps / world_size;
-    sizes.schedule_epochs = sizes.rank_total_timesteps / sizes.batch_size;
-    sizes.rollout_transitions = sizes.batch_size;
+    config_set_replay_workers(sizes, 0);
     return sizes;
+}
+
+void config_set_replay_workers(ResolvedSizes &sizes, int replay_workers_per_batch) {
+    SPC_CHECK(replay_workers_per_batch >= 0 && sizes.workers_per_batch > 0);
+    sizes.replay_workers_per_batch = replay_workers_per_batch;
+    sizes.replay_worker_count = replay_workers_per_batch * (sizes.worker_count / sizes.workers_per_batch);
+    sizes.replay_agents = (int64_t) sizes.replay_worker_count * sizes.agents_per_worker;
+    sizes.rollout_transitions = sizes.batch_size + sizes.replay_agents * sizes.horizon;
+    sizes.schedule_epochs = sizes.rank_total_timesteps / sizes.rollout_transitions;
 }
 
 }  // namespace spc

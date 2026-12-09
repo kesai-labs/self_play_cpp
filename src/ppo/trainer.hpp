@@ -18,8 +18,8 @@
 namespace spc {
 
 // The mark of a finished run in its directory: one line (the epoch, the step, the final model's file), written after
-// the final model once the run's global step has reached train.total_timesteps, and removed when a run starts in that
-// directory. A run that ends earlier (stop_after_epochs, a termination signal) exits 0 as well and has no mark, so the
+// the final model once the run's step (every collected row) has reached train.total_timesteps, and removed when a
+// run starts in that directory. A run that ends earlier (stop_after_epochs, a termination signal) exits 0 as well and has no mark, so the
 // mark, not the exit code, tells a finished run from a stopped one: tools/cluster_train.sbatch evaluates a run only
 // with it (EVALUATE=1).
 inline constexpr const char *TRAINING_FINISHED_FILE_NAME = "training_finished.txt";

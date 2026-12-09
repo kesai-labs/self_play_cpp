@@ -19,8 +19,7 @@
 // the trainer writes later go behind what is there.
 //
 // When the run ends, the server is told how:
-//   finished   {"complete":true,"exitcode":0}       the training reached train.total_timesteps (self-play steps:
-//                                                   wandb_self_play_steps of the last line, run_data.hpp)
+//   finished   {"complete":true,"exitcode":0}       the training reached train.total_timesteps
 //   failed     {"complete":true,"exitcode":<code>}   the trainer ended with an error
 //   stopped    {"complete":false,"preempting":true}  the trainer stopped before the end and can go on later
 // A run that gets lines again after any of these shows as running again.
@@ -86,8 +85,8 @@ struct WandbUploadOptions {
     WandbUploadMode mode = WandbUploadMode::upload;
     WandbUploadTiming timing;
 
-    // upload: the state to report instead of the one the folder shows (finished when the last line's self-play
-    // steps reached train.total_timesteps, else stopped).
+    // upload: the state to report instead of the one the folder shows (finished when the last step reached
+    // train.total_timesteps, else stopped).
     std::optional<WandbRunEnd> mark;
 
     // follow, started by the trainer (both -1 otherwise):

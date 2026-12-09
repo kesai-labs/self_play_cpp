@@ -191,15 +191,19 @@ TEST_CASE(replay_workers_per_env_batch_follow_the_ratio_and_are_at_least_one) {
     CHECK_EQ(trainer_replay_workers_per_batch(config, 2), 5);
 }
 
-// Three epochs with as many replay rows as self-play rows. A line's step and SPS count both (user, 2026-12-09); the
-// budget and the schedules count the self-play rows alone, and the replay rows are in the update and in metrics of
-// their own.
-TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_count_as_steps_but_not_towards_the_budget) {
+// Three epochs with as many replay rows as self-play rows. A line's step and SPS count both, and so do the budget
+// and the schedules (user, 2026-12-09); the replay rows are in the update and in metrics of their own.
+TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_count_as_steps) {
     const std::string dir = fresh_dir("trainer_replay"), again_dir = fresh_dir("trainer_replay_again");
-    run(replay_config(dir), 3);
-    run(replay_config(again_dir), 3);
+    // a budget of ten epochs: the rows of both kinds
+    const auto with_budget = [](TrainerConfig config, int64_t total_timesteps) {
+        config.train.total_timesteps = total_timesteps;
+        return config;
+    };
+    run(with_budget(replay_config(dir), 10 * 2 * kSelfPlayRows), 3);
+    run(with_budget(replay_config(again_dir), 10 * 2 * kSelfPlayRows), 3);
 
-    // the state's counters: the self-play training's, and the replay rows beside them
+    // the state's counters: the self-play rows, and the replay rows beside them
     auto state = safetensors_read(dir + "/trainer_state.safetensors");
     REQUIRE(state.has_value());
     CHECK_EQ(metadata_value(*state, "epoch"), "3");
@@ -211,9 +215,8 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_count_as_steps_but_not
     for (size_t epoch = 0; epoch < lines.size(); ++epoch) {
         const std::string &line = lines[epoch];
         const double epochs_done = static_cast<double>(epoch + 1);
-        // one replay row per self-play row: the step is all rows, and the line says how many are whose
+        // one replay row per self-play row: the step is all rows, and the line says how many are the replay workers'
         CHECK_EQ(number_of(line, "step"), epochs_done * static_cast<double>(2 * kSelfPlayRows));
-        CHECK_EQ(number_of(line, "self_play/agent_steps"), epochs_done * static_cast<double>(kSelfPlayRows));
         CHECK_EQ(number_of(line, "log_replay/agent_steps"), epochs_done * static_cast<double>(kSelfPlayRows));
         CHECK(number_of(line, "log_replay/SPS") > 0.0);
         // both SPS are rows over the same seconds, and the replay rows are half of all rows
@@ -251,19 +254,57 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_count_as_steps_but_not
     const std::string model = file_text(dir + "/final_model.safetensors");
     CHECK(model.size() > 100000);
     CHECK(model == file_text(again_dir + "/final_model.safetensors"));
+    // The self-play training with the budget of its rows alone, half of the other's: ten epochs as well, so the
+    // same self-play steps and the same learning-rate schedule (the default 375 B with log replay against 300 B
+    // without).
     const std::string self_play_dir = fresh_dir("trainer_replay_self_play");
-    run(tiny_config(self_play_dir), 3);
+    run(with_budget(tiny_config(self_play_dir), 10 * kSelfPlayRows), 3);
     CHECK(file_text(self_play_dir + "/final_model.safetensors") != model);
     const std::vector<std::string> self_play_lines = lines_of(file_text(self_play_dir + "/metrics.jsonl"));
     REQUIRE(self_play_lines.size() == 3u);
     for (size_t epoch = 0; epoch < 3; ++epoch) {
         CHECK(self_play_lines[epoch].find("log_replay") == std::string::npos);
-        // a line without replay rows: its step is the self-play steps, and it does not name them again
-        CHECK(!has_key(self_play_lines[epoch], "self_play/agent_steps"));
-        // the same self-play steps and the same learning-rate schedule
-        CHECK_EQ(number_of(self_play_lines[epoch], "step"), number_of(lines[epoch], "self_play/agent_steps"));
+        CHECK_EQ(number_of(self_play_lines[epoch], "step"),
+                 number_of(lines[epoch], "step") - number_of(lines[epoch], "log_replay/agent_steps"));
         CHECK_EQ(number_of(self_play_lines[epoch], "learning_rate"), number_of(lines[epoch], "learning_rate"));
+        CHECK(number_of(lines[epoch], "learning_rate") < replay_config(dir).train.learning_rate);  // it anneals
     }
+    // with the same budget the self-play training has twice the epochs, and its learning rate falls half as fast
+    const std::string same_budget_dir = fresh_dir("trainer_replay_self_play_same_budget");
+    run(with_budget(tiny_config(same_budget_dir), 10 * 2 * kSelfPlayRows), 1);
+    const std::vector<std::string> same_budget_lines = lines_of(file_text(same_budget_dir + "/metrics.jsonl"));
+    REQUIRE(same_budget_lines.size() == 1u);
+    CHECK(number_of(same_budget_lines[0], "learning_rate") > number_of(lines[0], "learning_rate"));
+}
+
+// train.total_timesteps counts the replay rows (user, 2026-12-09): a budget of three epochs' rows of both kinds is
+// reached after three epochs, at which self-play alone has collected half of it. The run's last step is the budget,
+// the learning rate has reached the end of its schedule, and the run leaves the mark of a finished run.
+TEST_CASE(the_budget_counts_the_replay_rows) {
+    const std::string dir = fresh_dir("trainer_replay_budget");
+    const int64_t budget = 3 * 2 * kSelfPlayRows;
+    TrainerConfig config = replay_config(dir);
+    config.train.total_timesteps = budget;
+    REQUIRE(config.train.anneal_lr);
+    run(config, 10);
+    const std::vector<std::string> lines = lines_of(file_text(dir + "/metrics.jsonl"));
+    REQUIRE(lines.size() == 3u);
+    CHECK_EQ(number_of(lines[2], "step"), static_cast<double>(budget));
+    CHECK_EQ(number_of(lines[2], "log_replay/agent_steps"), static_cast<double>(budget / 2));
+    // a line's learning rate is the next epoch's: a cosine over three epochs, 0.75 of the first after one and 0 at
+    // the end
+    CHECK_NEAR(number_of(lines[0], "learning_rate") / config.train.learning_rate, 0.75, 1e-12);
+    CHECK_NEAR(number_of(lines[2], "learning_rate") / config.train.learning_rate, 0.0, 1e-12);
+    auto state = safetensors_read(dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "3");
+    CHECK_EQ(metadata_value(*state, "global_step"), std::to_string(budget / 2));
+    CHECK_EQ(metadata_value(*state, "replay_step"), std::to_string(budget / 2));
+    CHECK_EQ(file_text(dir + "/" + TRAINING_FINISHED_FILE_NAME),
+             std::format("epoch 3, global step {} of {} (rank 0), final model final_model.safetensors\n", budget, budget));
+    // started again, the finished run trains no further epoch
+    run(config, 10);
+    CHECK_EQ(lines_of(file_text(dir + "/metrics.jsonl")).size(), 3u);
 }
 
 // The defaults are run k_0129_1000's settings since 2026-12-07 (README.md section 4.3): the best configuration's design
@@ -305,7 +346,6 @@ TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly
     const std::vector<std::string> lines = lines_of(file_text(first_dir + "/metrics.jsonl"));
     REQUIRE(lines.size() == 2u);
     CHECK_EQ(number_of(lines[1], "step"), 2.0 * static_cast<double>(2 * kSelfPlayRows));
-    CHECK_EQ(number_of(lines[1], "self_play/agent_steps"), 2.0 * static_cast<double>(kSelfPlayRows));
     CHECK_EQ(number_of(lines[1], "log_replay/agent_steps"), 2.0 * static_cast<double>(kSelfPlayRows));
     CHECK(number_of(lines[1], "log_replay/kept_share") > 0.0);
 }
@@ -487,7 +527,6 @@ TEST_CASE(every_collection_mode_trains_the_same_model_with_replay_workers) {
             // batches of one: a replay worker each, 4 beside 4; batches of two: one beside two, 2 beside 4
             const double replay_per_self_play = workers_per_batch[0] == '1' ? 1.0 : 0.5;
             CHECK_EQ(number_of(lines[2], "step"), (1.0 + replay_per_self_play) * 3.0 * 4 * 64 * 16);
-            CHECK_EQ(number_of(lines[2], "self_play/agent_steps"), 3.0 * 4 * 64 * 16);
             CHECK_EQ(number_of(lines[2], "log_replay/agent_steps"), replay_per_self_play * 3.0 * 4 * 64 * 16);
         }
         for (size_t variant_idx = 1; variant_idx < variants.size(); ++variant_idx) {
@@ -515,7 +554,6 @@ TEST_CASE(a_relaunched_run_with_log_replay_resumes) {
     const std::vector<std::string> lines = lines_of(file_text(dir + "/metrics.jsonl"));
     REQUIRE(lines.size() == 3u);
     CHECK_EQ(number_of(lines[2], "step"), 3.0 * static_cast<double>(2 * kSelfPlayRows));
-    CHECK_EQ(number_of(lines[2], "self_play/agent_steps"), 3.0 * static_cast<double>(kSelfPlayRows));
     CHECK_EQ(number_of(lines[2], "log_replay/agent_steps"), 3.0 * static_cast<double>(kSelfPlayRows));
     CHECK(file_text(dir + "/final_model.safetensors") != model_before);
     // A self-play run's state continues with log replay, and the other way round: the option is not in the state,
@@ -535,13 +573,10 @@ TEST_CASE(a_relaunched_run_with_log_replay_resumes) {
     CHECK(has_key(mixed_lines[1], "log_replay/SPS"));
     CHECK(mixed_lines[2].find("log_replay") == std::string::npos);
     CHECK_EQ(number_of(mixed_lines[0], "step"), 1.0 * static_cast<double>(kSelfPlayRows));
-    CHECK(!has_key(mixed_lines[0], "self_play/agent_steps"));
     CHECK_EQ(number_of(mixed_lines[1], "step"), 3.0 * static_cast<double>(kSelfPlayRows));
-    CHECK_EQ(number_of(mixed_lines[1], "self_play/agent_steps"), 2.0 * static_cast<double>(kSelfPlayRows));
     CHECK_EQ(number_of(mixed_lines[1], "log_replay/agent_steps"), 1.0 * static_cast<double>(kSelfPlayRows));
     // the third part trains no replay rows, and its line still counts the second part's
     CHECK_EQ(number_of(mixed_lines[2], "step"), 4.0 * static_cast<double>(kSelfPlayRows));
-    CHECK_EQ(number_of(mixed_lines[2], "self_play/agent_steps"), 3.0 * static_cast<double>(kSelfPlayRows));
 }
 
 // A trainer state from before 2026-12-09 does not record the replay rows behind it. The run continues with the count
@@ -668,7 +703,6 @@ TEST_CASE(two_ranks_train_with_log_replay_and_stay_in_sync) {
     for (size_t epoch = 0; epoch < lines.size(); ++epoch) {
         const double steps = 2.0 * static_cast<double>(epoch + 1) * static_cast<double>(kSelfPlayRows);
         CHECK_EQ(number_of(lines[epoch], "step"), 2.0 * steps);
-        CHECK_EQ(number_of(lines[epoch], "self_play/agent_steps"), steps);
         CHECK_EQ(number_of(lines[epoch], "log_replay/agent_steps"), steps);
         CHECK_NEAR(number_of(lines[epoch], "log_replay/SPS") / number_of(lines[epoch], "SPS"), 0.5, 1e-9);
         const double share = number_of(lines[epoch], "log_replay/kept_share");
