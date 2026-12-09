@@ -284,6 +284,8 @@ TEST_CASE(validation_rejects_what_the_reference_rejects) {
         void (*edit)(SimEnvConfig &);
         const char *expected_text;
     };
+    static const char *const human_pose_radii_message =
+        "human_pose_reward_radius_m and human_pose_reward_along_radius_m must be finite and > 0";
     const Case cases[] = {
         {[](SimEnvConfig &c) { c.speed_limit_random_prob = 1.5; }, "speed_limit_random_prob"},
         {[](SimEnvConfig &c) { c.speed_limit_random_delta_mps = -1.0; }, "speed_limit_random_delta_mps"},
@@ -314,6 +316,12 @@ TEST_CASE(validation_rejects_what_the_reference_rejects) {
         {[](SimEnvConfig &c) { c.parking_goal_share = SimOptionalDouble{true, -0.1}; }, "parking_goal_share"},
         {[](SimEnvConfig &c) { c.goal_source = static_cast<SimGoalSource>(9); }, "enum"},
         {[](SimEnvConfig &c) { c.carl_share_length_m = -1.0; }, "carl_share_length_m must be finite and >= 0"},
+        {[](SimEnvConfig &c) { c.human_pose_reward = -0.001; }, "human_pose_reward must be finite and >= 0"},
+        {[](SimEnvConfig &c) { c.human_pose_reward = INFINITY; }, "human_pose_reward must be finite and >= 0"},
+        {[](SimEnvConfig &c) { c.human_pose_reward_radius_m = 0.0; }, human_pose_radii_message},
+        {[](SimEnvConfig &c) { c.human_pose_reward_radius_m = NAN; }, human_pose_radii_message},
+        {[](SimEnvConfig &c) { c.human_pose_reward_along_radius_m = -2.0; }, human_pose_radii_message},
+        {[](SimEnvConfig &c) { c.human_pose_reward_along_radius_m = INFINITY; }, human_pose_radii_message},
     };
     for (const Case &test_case : cases) {
         SimEnvConfig config{};
@@ -347,7 +355,11 @@ TEST_CASE(log_keys_follow_my_log) {
     // ours: the reward_mode carl keys behind the eval-only ones (sim_api.h)
     CHECK_EQ(std::string(sim_log_key_name(40)), "carl/lane_center_share");
     CHECK_EQ(std::string(sim_log_key_name(43)), "carl/reverse_share");
-    CHECK(sim_log_key_name(44) == nullptr);
+    // ours: human_pose_reward's two keys behind those, the last of the capacity
+    CHECK_EQ(SIM_LOG_KEY_CAPACITY, 46);
+    CHECK_EQ(std::string(sim_log_key_name(44)), "reward_components/human_pose");
+    CHECK_EQ(std::string(sim_log_key_name(45)), "human_pose_share");
+    CHECK(sim_log_key_name(SIM_LOG_KEY_CAPACITY) == nullptr);
 }
 
 // reward_mode carl (ours): the value head's columns at the end of the row; none in the reference's mode
@@ -362,6 +374,43 @@ TEST_CASE(the_carl_reward_mode_adds_the_value_head_columns_to_the_layout) {
     CHECK_EQ(carl.critic_feature_count, 9);
     CHECK_EQ(carl.row_float_count, gigaflow.row_float_count + 9);
     CHECK_EQ(carl.valid_count_feature_count, gigaflow.valid_count_feature_count);
+}
+
+// human_pose_reward (ours): with the reward on, the value head gets the columns human_pose_critic_inputs names (pose 7,
+// flag 1, none 0), on top of reward_mode carl's 9; with the reward off none, whatever human_pose_critic_inputs says
+TEST_CASE(the_human_pose_reward_adds_the_critic_inputs_columns_to_the_layout) {
+    struct Case {
+        SimRewardMode reward_mode;
+        double reward;
+        SimHumanPoseCriticInputs inputs;
+        int critic_feature_count;
+    };
+    const Case cases[] = {
+        {SIM_REWARD_MODE_GIGAFLOW, 0.0, SIM_HUMAN_POSE_CRITIC_INPUTS_POSE, 0},
+        {SIM_REWARD_MODE_GIGAFLOW, 0.0, SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG, 0},
+        {SIM_REWARD_MODE_GIGAFLOW, 0.0, SIM_HUMAN_POSE_CRITIC_INPUTS_NONE, 0},
+        {SIM_REWARD_MODE_GIGAFLOW, 0.0025, SIM_HUMAN_POSE_CRITIC_INPUTS_POSE, 7},
+        {SIM_REWARD_MODE_GIGAFLOW, 0.0025, SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG, 1},
+        {SIM_REWARD_MODE_GIGAFLOW, 0.0025, SIM_HUMAN_POSE_CRITIC_INPUTS_NONE, 0},
+        {SIM_REWARD_MODE_CARL, 0.0, SIM_HUMAN_POSE_CRITIC_INPUTS_POSE, 9},
+        {SIM_REWARD_MODE_CARL, 0.0025, SIM_HUMAN_POSE_CRITIC_INPUTS_POSE, 16},
+        {SIM_REWARD_MODE_CARL, 0.0025, SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG, 10},
+        {SIM_REWARD_MODE_CARL, 0.0025, SIM_HUMAN_POSE_CRITIC_INPUTS_NONE, 9},
+    };
+    for (const Case &test_case : cases) {
+        SimEnvConfig config{};
+        config.reward_mode = test_case.reward_mode;
+        config.human_pose_reward = test_case.reward;
+        config.human_pose_critic_inputs = test_case.inputs;
+        SimObservationLayout layout{};
+        sim_observation_layout(&config, &layout);
+        if (!CHECK_EQ(layout.critic_feature_count, test_case.critic_feature_count)) {
+            test::note(std::format("reward_mode {}, human_pose_reward {}, human_pose_critic_inputs {}",
+                                   static_cast<int>(test_case.reward_mode), test_case.reward,
+                                   static_cast<int>(test_case.inputs)));
+        }
+        CHECK_EQ(layout.row_float_count, 824 + test_case.critic_feature_count);
+    }
 }
 
 TEST_CASE(gigaflow_partition_covers_every_agent_within_the_bounds) {

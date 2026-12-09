@@ -1103,6 +1103,7 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
         obs[obs_idx++] = (float) partner_count;
         obs[obs_idx++] = (float) traffic_control_count;
         obs_idx = write_carl_critic_obs(env, ego, obs, obs_idx);
+        obs_idx = write_human_pose_critic_obs(env, ego, obs, obs_idx);
         assert(obs_idx == obs_per_agent);
         if (half_rows != NULL) {
             sim_stream_row_float16(obs, half_rows + (size_t) i * (size_t) obs_per_agent, obs_per_agent);

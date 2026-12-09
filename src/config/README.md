@@ -60,6 +60,12 @@ lies within the agent's footprint), `lanes` the same footprint test with a light
 a way that was red (`sim/README.md`, "Red lights by lane", also for the two earlier versions that `k_0126_3000`,
 `k_0127_1000` and `k_0128_1000` trained with). The evaluations keep the reference's.
 
+`env.human_pose_reward` above 0 (2026-12-09; the reward of a replay ego at the human's logged pose, `sim/README.md`, "The
+human's pose in log replay") needs `extensions.log_replay=true`: without replay workers it would pay nobody
+(`config_validate`). Its `env.human_pose_critic_inputs` `flag` and `pose` need `extensions.shared_network=true`, as the
+CaRL reward mode does: the value head's own columns exist for the shared network only; `none` and a reward of 0 ask
+for nothing.
+
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
 name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`
 (`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon), thirteen settings on 2026-12-08 (root `README.md`

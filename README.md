@@ -1211,6 +1211,17 @@ step that reaches an episode's time limit is a terminal) and `extensions.log_rep
 route ends where the human's log does). A training that names one of them is refused with a note, and `k_0153_1000`'s
 settings still load (`REMOVED_SETTINGS`, `src/config/README.md`).
 
+`env.human_pose_reward=<per second>` (ours; user, 2026-12-09; default 0, off; `sim/README.md`, "The human's pose in log
+replay") pays a log-replay ego for being where the human of its log is at the same step: the rate at the logged pose,
+falling linearly to 0 at `env.human_pose_reward_radius_m` across the human's heading and
+`env.human_pose_reward_along_radius_m` along it (2 m each by default), measured over the four corners of the ego's
+box, so that the heading counts too. The actor is not shown the logged pose. `env.human_pose_critic_inputs` (`pose`,
+the default; `flag`; `none`) gives the value head alone columns for it: a flag that the row is a replay row with a
+logged pose, and with `pose` the human's pose relative to the ego. It needs `extensions.log_replay=true`, and for the
+columns the shared network. The evaluations keep the option as they keep a run's other env keys: their agents have no
+log, so the columns are 0 and nothing is paid. Section 12 ("A reward for being where the human is") has the local
+tests and the full run `k_0154_1000` (0.01 per second, training since 2026-12-09).
+
 **Muon** (the user's ablation of 2026-11-26, then the setting `extensions.optimizer=muon`; since 2026-12-01 the
 optimizer of every run, when that setting and AdamW for every parameter went; `src/gpu/muon.hpp`, `src/ppo/README.md`):
 - Muon steps the 2-D weights between activations (`policy_hidden_matrices`): the encoders' second layers, the trunk
@@ -2620,6 +2631,14 @@ approval of exactly this:
   `experiments/scratch/trees/finite`: the clone's own commit unpacked there, and the dev PC's uncommitted working tree as one
   patch file. A job that builds that tree, runs its suite and trains the settings for three epochs comes first, and the run
   starts only if it succeeds. (`k_0152_1000` stays unused: the withdrawn run above.);
+- (user, 2026-12-09, while the local tests of `env.human_pose_reward` ran: "Once you are confident you found a decent config you
+  can copy the code onto the cluster and start a full training run already I will review later and we can revise if
+  necessary") the full run `k_0154_1000`: `k_0151_1000`'s command (the defaults, 300 B samples, seed 1000, 7 ranks in `dev` on
+  `rtx-01` or `rtx-06`, its five evaluations) with the reward at the human's pose in the configuration the local tests
+  gave (section 12, "A reward for being where the human is", names it). The code goes to the cluster as the scratch tree
+  `experiments/scratch/trees/human_pose`: the clone's own commit 72801ee unpacked there, and the dev PC's uncommitted working
+  tree as one patch file (`experiments/scratch/human_pose_run/`). A job that builds that tree, runs its suite and trains the
+  run's settings for three epochs comes first, and the run starts only if it succeeds;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -3026,6 +3045,20 @@ On the dev PC the studies' records remain:
   on hold, finite episodes preferred. The analysis asked for is in section 12 ("What is left of `k_0151_1000`'s AlpaSim
   problems"); it answers the premise (the run does not hold 130 km/h, AlpaSim's score cannot show it) and names the measure with
   which a benefit would show.
+- **A reward for being where the human is in log replay, as an ablation behind a config flag** (2026-12-09): "we will have a
+  new reward only in the log replay scenes where the policy gets rewarded for being close to the human position during log
+  replay. The policy of course is not told where the human is so it needs to figure this out from the traffic situation. The
+  reward should be relatively small for example like the velocity bonus [...] It is only meant to regularize such that
+  everything else equal the policy will prefer human like actions." A reward per second, within about 2 m, rising towards
+  the human's centre, perhaps over the four corner points for the orientation; for the value head alone a flag that the
+  episode is a replay episode, and perhaps the human's relative pose ("might help it predict the return but might also be a
+  shortcut for the value function to predict higher returns when closer to the human vehicle which is another pull for the
+  policy"). Built as `env.human_pose_reward` (section 4.2), off by default. "Do some local experiments to see what exact
+  implementation details you would recommend. Then report back and I will review your report. Afterwards I will give the go
+  ahead to start a full scale run". While the tests ran (the same day): "Once you are confident you found a decent config you
+  can copy the code onto the cluster and start a full training run already I will review later and we can revise if
+  necessary", so the run `k_0154_1000` was started with the agent's choice (section 12, "A reward for being where the human
+  is"; section 9.2) and the choice is the user's to revise.
 - **The defaults are run `k_0151_1000`'s settings** (2026-12-08, after that run's evaluations, section 1.2): "So the results seem
   strong enough for k_0151_1000 to become the new default?" The agent answered yes and changed the one default that makes them
   so, `extensions.log_replay_top_speed_covers_log=true` (section 4.3; a finished run's file without the key still reads as
@@ -3045,6 +3078,88 @@ On the dev PC the studies' records remain:
 Other sessions were running these when this file was written. Their results belong in sections 1 and 6.8; remove an
 item here when it is settled.
 
+- **A reward for being where the human is: the full run `k_0154_1000` is training** (user, 2026-12-09, section 11; the option
+  is `env.human_pose_reward`, section 4.2 and `sim/README.md`, "The human's pose in log replay"; off by default).
+  - *The run* (submitted 2026-12-09 13:51 on the user's word of that day, section 9.2): `k_0151_1000`'s command (the defaults,
+    300 B samples, seed 1000, 7 ranks) with `env.human_pose_reward=0.01`, the two radii at 2 m and
+    `env.human_pose_critic_inputs=pose` (both defaults), on `rtx-06`, the node `k_0151_1000` trained on. Job 14694 with nuPlan
+    reactive and non-reactive and self-play on 7 shards inside it; longest6 v2 and AlpaSim are jobs 14695 and 14696 behind it.
+    Started 13:52; at epoch 58 the replay egos' share is 0.34 and the reward 0.042 per episode.
+    wandb group `human_pose`, tag `nuplan90_nurec10_human_pose_0p01_300b_7gpu`. Compare with `k_0151_1000` (section 1.2).
+    **It runs from uncommitted code:** the scratch tree `experiments/scratch/trees/human_pose` in the cluster's project folder
+    (commit 72801ee with the dev PC's working tree of 12:56 as one patch, 46 files equal by sha256; scripts and patch in
+    `experiments/scratch/human_pose_run/` on both machines). Its check job 14691 built it with no warning, passed the whole
+    suite and trained three epochs of the command (with 0.025 per second: the rate was chosen after it). Once the change is
+    committed and pulled and the run's evaluations have ended, the tree is no longer needed; deleting it is the user's to do
+    or to approve.
+  - *How the local tests were made* (`experiments/scratch/human_reward/`: `arm.sh`, `split_arm.sh`, `summary.py`, `compare.py`,
+    `ends.py`). An arm continues `k_0151_1000`'s final model for 250 epochs at a constant learning rate of 1e-4 on the dev PC
+    (9 minutes) and then plays 8,000 nuPlan replay episodes on the CPU, the same scenarios and seeds for every arm. "Share" is
+    what the 2 m cone pays as a share of its maximum (1: always at the logged pose), "+-" the standard error over the scenarios
+    of an arm's difference to the control, scenario by scenario. One seed per arm; the second control seed shows what that is
+    worth. **The dev PC's store has 200 nuPlan scenarios, so an arm is played on the scenes it trained on**, and 250 epochs on
+    them change a model by themselves: the control ends 49 of 8,000 episodes with an infraction where `k_0151_1000`'s untouched
+    model ends 98, and its share is 0.039 +- 0.012 lower (0.203 against 0.242). What generalises is the split below.
+
+    | Arm | Rate per second | Value-head columns | Share in the plays | Ego's path over the human's | Median distance after 6 s, at the log's end | Replay speed in training (m/s) | Replay goals per episode | Explained variance | `MFU_train` (%) |
+    |---|---|---|---|---|---|---|---|---|---|
+    | control, seed 1000 | off | | 0.203 | 1.41 | 7.0 m, 24.2 m | 6.92 | 0.411 | 0.9846 | 51.1 |
+    | control, seed 2000 | off | | 0.208 (+0.006 +- 0.011) | 1.42 | 7.2 m, 23.0 m | 7.02 | 0.417 | 0.9847 | 51.2 |
+    | the velocity bonus's rate | 0.0025 | pose | 0.226 (+0.023 +- 0.012) | 1.46 | 6.7 m, 24.2 m | 7.07 | 0.418 | 0.9840 | 49.1 |
+    | **the full run's** | 0.01 | pose | 0.274 (+0.071 +- 0.013) | 1.40 | 6.0 m, 23.4 m | 6.82 | 0.405 | 0.9851 | 49.1 |
+    | ten times the bonus | 0.025 | pose | 0.334 (+0.132 +- 0.015) | 1.34 | 2.9 m, 16.6 m | 6.55 | 0.390 | 0.9866 | 48.6 |
+    | the same, a flag only | 0.025 | flag | 0.333 (+0.131 +- 0.015) | 1.39 | 3.1 m, 17.6 m | 6.91 | 0.419 | 0.9844 | 49.3 |
+    | the same, no columns | 0.025 | none | 0.327 (+0.124 +- 0.015) | 1.39 | 3.6 m, 17.8 m | 6.82 | 0.409 | 0.9850 | 51.2 |
+    | 10 m along the road | 0.025 | pose | 0.335 (+0.133 +- 0.013) | 1.31 | 2.3 m, 9.6 m | 6.56 | 0.399 | 0.9867 | 48.7 |
+
+  - *What they show.*
+    - **The reward works, in proportion to its rate:** +0.023, +0.071 and +0.132 of share at 1, 4 and 10 times the velocity
+      bonus's rate, against +0.006 between the two controls. At the bonus's rate little is to be seen after 250 epochs: over
+      the horizon of the advantage estimate the reward is then at most 0.015, a tenth of what the advantage filter keeps a
+      row for (1 % of the largest advantage, 0.15).
+    - **A part of it is the scenes it trained on, a part is not** (`split_arm.sh`: trained on 150 of the 200 scenarios, played on
+      the 50 others, at 0.025 with the pose columns against a control trained the same way): on scenes never seen the share
+      rises by 0.064 +- 0.025 (0.198 to 0.262), on the trained ones by 0.154 +- 0.017; the ego's path over the human's falls
+      from 1.36 to 1.26 on the unseen scenes and the median distance at the log's end from 16.5 m to 7.4 m. So about 40 % of
+      the closeness carries over, mostly as the human's pace. The full run trains on 169,726 nuPlan scenarios, where no
+      log can be learned by heart: expect the smaller number. (The unseen scenes also show what this recipe costs: both arms
+      fail whole scenes they were not trained on, the control 612 of 4,000 episodes and the reward's arm 372, per scenario
+      -0.057 +- 0.027. Read that as no harm, not as a gain.)
+    - **Which columns the value head gets does not change how close the ego comes** (0.334, 0.333, 0.327 at 0.025), but at that
+      rate the arms with the human's pose are the ones that slow towards the human's pace (6.55 and 6.56 m/s; flag 6.91, no
+      columns 6.82, controls 6.92 and 7.02; the split's pair 6.66 against 7.30) and whose critic explains more (0.9866 and
+      0.9867; flag 0.9844, no columns 0.9850, controls 0.9846 and 0.9847). That fits the user's guess that the pose is a
+      second pull on the policy; it is three arms against two, one seed each. The flag alone does nothing the arm without
+      columns does not do.
+    - **The columns cost 4 % of the update on the dev PC:** `MFU_train` is 51.1 to 51.2 % in the four arms without them (the
+      split's control included) and 48.6 to 49.3 % in the six with them (49.1 to 49.2 in the three that trained with nothing
+      else running). With value-head-only columns the two heads compute one after the other instead of side by side
+      (`src/policy/README.md`); how much of the 4 % that is and how much the columns themselves was not measured. The
+      rollout is unchanged there.
+      **On the cluster it is more: `k_0154_1000` runs 7 % slower than `k_0151_1000`** on the same node over the same epochs
+      (20 to 62, the same kept fraction of 0.418): 20.8 M against 22.4 M SPS, the update 3.15 s against 2.89 s (+9 %), the
+      rollout 2.46 s against 2.36 s (+4 %, its GPU time 1.75 s against 1.68 s).
+    - **At ten times the bonus the reward is no longer small:** 0.144 per replay episode beside 0.39 to 0.42 for the goals
+      and 0.033 for the velocity bonus; goals fall by 5 % and the speed by 0.4 m/s. At 0.01 it earns 0.048 per episode,
+      the size of the velocity bonus, and goals (0.405 against 0.411 and 0.417) and speed are at the edge of what two
+      controls differ by. That is why the full run has 0.01: the smallest rate with a plain effect here, and a full
+      training gives it 300 B samples instead of 250 epochs.
+    - **Infractions and self-play: nothing to tell at this size.** Replay infractions per agent in training are 0.0044 to
+      0.0068 over the arms (controls 0.0050 and 0.0054), the training's self-play score 0.625 to 0.649 (controls 0.635 and
+      0.658). In the plays three scenes hold about half of the infraction ends (scenarios 152, 196 and 25: 23 of the
+      control's 49), so the arms' counts (17 to 49 of 8,000) say little.
+    - **Corners instead of centres cost nothing:** within 2 m the mean corner distance and the centres' distance differ by 3
+      to 4 mm in the median, since an ego that close has the human's heading (`shapes.py`).
+    - **The 10 m radius along the road** keeps the ego with its human for longer (9.6 m apart at the log's end against 16.6 m)
+      but had 8 times the control's red-light rate in training (0.0025 against 0.0003) and 12 red-light episodes of 8,065
+      in a play against 2. In the recorded play 17 of its 38 infraction ends are in one scene, scenario 25 (5 of the
+      control's 49), 10 of them with the ego creeping at 0.3 to 0.8 m/s, 1.5 to 1.6 m in front of its standing human. That
+      reads as waiting where the human waits and rolling over the stop line; the recording does not hold the infraction's
+      kind, so it is a reading. One scene of 194, not looked into further; the user asked for 2 m, and the run has 2 m.
+  - *Open:* the run's result; everything above is one seed per arm on 200 scenarios. If the run shows nothing, 0.025 is the
+    next rate (the effect there is plain, at the price above). The pose columns' 7 % of a run's speed: `none` came as
+    close to the human in the local test without them; keeping them for good would mean two heads that run side by side
+    with the extra columns.
 - **Driving up to 130 km/h on highways without losing the other evaluations** (user, 2026-12-08; "as a side I think the policy
   should then not do these evasive manuevers for cars coming from behind anymore on alpasim"). Where it stands at 15:15 that
   day; the details are below from "Why it does not drive faster" on.
@@ -3174,6 +3289,28 @@ item here when it is settled.
       py123d, 123Drive or this project. Not looked at: how many of the store's 1,739 NuRec training scenes have such lanes.
     - Not checked: whether the policy sees traffic lights in these scenes (the ego often drives ahead of a human who waits); the
       362 scenes with a full score have no replay page, so their goals are not known.
+  - *Replay pages of `k_0151_1000`'s training scenes* (2026-12-09; user: "I want to inspect the current log replay training with
+    a few dozen html examples [...] make them ~50/50" between nuPlan and NuRec): the dev PC's
+    `experiments/k_0151_1000/training_replays/index.html`, 50 pages: nuPlan 12 random and 13 failures, NuRec 17 random and 8
+    failures (NuRec has no light states and few failures). Made by `experiments/scratch/training_replays_0151/` (its `README.md`:
+    the program of 2026-12-07 ported to commit 19e5317, the run's code, with one pass per dataset and a page kind for a stuck
+    ego), which plays the training's replay workers with the final model on the CPU, as a resumed training at learning rate 0
+    would. 3,000 episodes per dataset; nuPlan is the dev PC's 200-scenario sample, NuRec all 1,739 train scenes:
+
+    | Per episode | nuPlan | NuRec |
+    |---|---|---|
+    | steps, metres, goals, return | 64.6, 125, 0.37, 0.225 | 65.9, 244, 0.85, 0.838 |
+    | collision (at fault) | 1.33 % (1.00 %) | 0.13 % (0.10 %) |
+    | off the road | 0.23 % | 0.07 % |
+    | red light counted | 0.07 % | none |
+    | truncated at the route's end | 2.8 % | 0.4 % |
+    | stuck: within 2 m for 5 s or more while the human drives 15 m or more | 2.5 % | 1.8 % |
+
+    In the six stuck pages the ego stands on a free road while its human drives away; the policy puts on average 0.2 to 11 %
+    per step on a positive jerk and the value stays at 2 to 10 (cause not looked into; related: "How a jam starts" below).
+    Three counted collisions have boxes that never touch in the last step: two with the partner's logged heading flipping by
+    about 180 degrees (known since 2026-12-07, "Collisions without contact"), one with a static object (agent 104 of
+    `nuplan_3_collision-without-contact_02_las-vegas`, heading unchanged; not looked into).
   - *`k_0149_1000`, the replay car that can keep up alone, every collision counted* (training ended 16:23, against `k_0132_1000`): nuPlan 0.9352
     and 0.9288 (+0.004 +- 0.004, -0.002 +- 0.006), self-play 110 infractions, 38,337 km each (72, 58,698), return 4.48, Town06 96 km/h (92). NuRec's highways: 0.79 of the human's speed after 6 s
     (0.69), lane changes with a car close behind 0.33 an episode (0.47; `k_0146_1000` with both settings 0.05). The stand-in's 77 highway

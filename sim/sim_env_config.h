@@ -96,6 +96,14 @@ typedef enum SimRewardMode {
                                      factors of the soft penalties of the ride to the goal */
 } SimRewardMode;
 
+/* Which of the value head's own columns go with human_pose_reward (sim/README.md "The human's pose in log replay") */
+typedef enum SimHumanPoseCriticInputs {
+    SIM_HUMAN_POSE_CRITIC_INPUTS_NONE = 0, /* none: the value head sees what the actor sees */
+    SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG = 1, /* one column: 1 in a log-replay row, 0 in a self-play row */
+    SIM_HUMAN_POSE_CRITIC_INPUTS_POSE = 2, /* seven: the flag, the reward's share, the human's pose and speed
+                                              relative to the ego */
+} SimHumanPoseCriticInputs;
+
 typedef struct SimEnvConfig {
     /* --- Simulation --- */
     SimSimulationMode simulation_mode SIM_DEFAULT(SIM_SIMULATION_MODE_GIGAFLOW); /* gigaflow or replay */
@@ -198,6 +206,17 @@ typedef struct SimEnvConfig {
        ride's distance (their share at most 1), so a metre costs the same on any ride: at 30 m and strength 0.9 a
        metre of full wrong-way driving costs 3 % of the goal (user, 2026-11-30); 0: the ride's distance */
     double carl_share_length_m SIM_DEFAULT(0.0);
+    /* Ours, not the reference's (user, 2026-12-09; sim/README.md "The human's pose in log replay"). The reward per
+       second of a log-replay ego at the pose its log has at the same step, 0: off. It falls linearly to 0 at
+       human_pose_reward_radius_m across the human's heading and at human_pose_reward_along_radius_m along it, the
+       distance being the mean over the four corners of the ego's box. Self-play has no such reward. The policy never
+       sees the logged pose; with the reward on, the value head alone gets the columns human_pose_critic_inputs
+       names, in self-play rows as zeros. */
+    double human_pose_reward SIM_DEFAULT(0.0);
+    double human_pose_reward_radius_m SIM_DEFAULT(2.0);
+    double human_pose_reward_along_radius_m SIM_DEFAULT(2.0);
+    /* none, flag or pose */
+    SimHumanPoseCriticInputs human_pose_critic_inputs SIM_DEFAULT(SIM_HUMAN_POSE_CRITIC_INPUTS_POSE);
     /* --- Map --- */
     /* directory of .bin maps (or one .bin file); relative paths resolve against $SPC_RESOURCE_ROOT, else this
        repository's root (src/env/env_config.hpp: resolve_resource_path); the default is maps/README.md's

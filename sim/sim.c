@@ -58,6 +58,9 @@ _Static_assert(SIM_GOAL_SOURCE_EXTERNAL == GOAL_SOURCE_EXTERNAL, "goal_source");
 _Static_assert(SIM_GOAL_SOURCE_GT_MAP == GOAL_SOURCE_GT_MAP, "goal_source");
 _Static_assert(SIM_REWARD_MODE_GIGAFLOW == REWARD_MODE_GIGAFLOW, "reward_mode");
 _Static_assert(SIM_REWARD_MODE_CARL == REWARD_MODE_CARL, "reward_mode");
+_Static_assert(SIM_HUMAN_POSE_CRITIC_INPUTS_NONE == HUMAN_POSE_CRITIC_INPUTS_NONE, "human_pose_critic_inputs");
+_Static_assert(SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG == HUMAN_POSE_CRITIC_INPUTS_FLAG, "human_pose_critic_inputs");
+_Static_assert(SIM_HUMAN_POSE_CRITIC_INPUTS_POSE == HUMAN_POSE_CRITIC_INPUTS_POSE, "human_pose_critic_inputs");
 /* C and C++ must lay SimEnvConfig out identically: every enum field is int-sized in both languages. */
 _Static_assert(sizeof(SimSimulationMode) == sizeof(int), "enum size");
 _Static_assert(sizeof(SimRewardMode) == sizeof(int), "enum size");
@@ -151,6 +154,12 @@ void sim_observation_layout(const SimEnvConfig *config, SimObservationLayout *la
     layout->traffic_control_state_count = NUM_TRAFFIC_CONTROL_STATES;
     layout->valid_count_feature_count = OBS_VALID_COUNT_FEATURES;
     layout->critic_feature_count = config->reward_mode == SIM_REWARD_MODE_CARL ? CARL_CRITIC_FEATURES : 0;
+    if (config->human_pose_reward > 0.0) {
+        layout->critic_feature_count
+            += config->human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_POSE   ? HUMAN_POSE_CRITIC_POSE_FEATURES
+            : config->human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG ? HUMAN_POSE_CRITIC_FLAG_FEATURES
+                                                                                    : 0;
+    }
     layout->row_float_count = layout->ego_feature_count + layout->context_feature_count
         + layout->partner_slot_count * layout->partner_feature_count
         + layout->lane_slot_count * layout->lane_feature_count
@@ -169,6 +178,8 @@ void sim_observation_layout(const SimEnvConfig *config, SimObservationLayout *la
     probe.reward_conditioning = (int) config->reward_conditioning;
     probe.num_goals = config->num_goals;
     probe.reward_mode = (int) config->reward_mode;
+    probe.human_pose_reward = (float) config->human_pose_reward;
+    probe.human_pose_critic_inputs = (int) config->human_pose_critic_inputs;
     if (compute_observation_size(&probe) != layout->row_float_count) {
         fprintf(stderr, "sim_observation_layout: row size %d differs from compute_observation_size %d\n",
                 layout->row_float_count, compute_observation_size(&probe));
@@ -449,6 +460,19 @@ int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t erro
     if (!(c->carl_share_length_m >= 0.0) || !isfinite(c->carl_share_length_m)) {
         return sim_fail(error, error_capacity, "carl_share_length_m must be finite and >= 0");
     }
+    if (!(c->human_pose_reward >= 0.0) || !isfinite(c->human_pose_reward)) {
+        return sim_fail(error, error_capacity, "human_pose_reward must be finite and >= 0");
+    }
+    if (!(c->human_pose_reward_radius_m > 0.0) || !isfinite(c->human_pose_reward_radius_m)
+        || !(c->human_pose_reward_along_radius_m > 0.0) || !isfinite(c->human_pose_reward_along_radius_m)) {
+        return sim_fail(error, error_capacity,
+                        "human_pose_reward_radius_m and human_pose_reward_along_radius_m must be finite and > 0");
+    }
+    if (c->human_pose_critic_inputs != SIM_HUMAN_POSE_CRITIC_INPUTS_NONE
+        && c->human_pose_critic_inputs != SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG
+        && c->human_pose_critic_inputs != SIM_HUMAN_POSE_CRITIC_INPUTS_POSE) {
+        return sim_fail(error, error_capacity, "human_pose_critic_inputs must be none, flag or pose");
+    }
     return 0;
 }
 
@@ -500,6 +524,10 @@ static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCos
     env->carl_gigaflow_penalties = (int) c->carl_gigaflow_penalties;
     env->carl_velocity_reward = (float) c->carl_velocity_reward;
     env->carl_share_length_m = (float) c->carl_share_length_m;
+    env->human_pose_reward = (float) c->human_pose_reward;
+    env->human_pose_reward_radius_m = (float) c->human_pose_reward_radius_m;
+    env->human_pose_reward_along_radius_m = (float) c->human_pose_reward_along_radius_m;
+    env->human_pose_critic_inputs = (int) c->human_pose_critic_inputs;
     env->collision_behavior = (int) c->collision_behavior;
     env->offroad_behavior = (int) c->offroad_behavior;
     env->disable_red_light_infractions = (int) c->disable_red_light_infractions;
@@ -1643,9 +1671,14 @@ static const char *const SIM_LOG_KEY_NAMES[SIM_LOG_KEY_CAPACITY] = {
     "carl/wrong_way_share",
     "carl/overspeed_share",
     "carl/reverse_share",
+    /* human_pose_reward only (ours; sim_api.h) */
+    "reward_components/human_pose",
+    "human_pose_share",
 };
 #define SIM_LOG_TRAINING_KEY_COUNT 32
 #define SIM_LOG_EVAL_KEY_COUNT 40
+#define SIM_LOG_CARL_KEY_COUNT (SIM_LOG_EVAL_KEY_COUNT + CARL_STATE_PENALTIES)
+_Static_assert(SIM_LOG_CARL_KEY_COUNT + 2 == SIM_LOG_KEY_CAPACITY, "the log keys' capacity");
 
 int sim_log_key_count(int compute_eval_metrics) {
     return compute_eval_metrics ? SIM_LOG_EVAL_KEY_COUNT : SIM_LOG_TRAINING_KEY_COUNT;
@@ -1714,6 +1747,15 @@ static void sim_my_log(SimLogValues *values, const Drive *env, const Log *log, f
         for (int penalty = 0; penalty < CARL_STATE_PENALTIES; penalty++) {
             out[k++] = log->carl_share[penalty];
         }
+    }
+    if (env->human_pose_reward > 0.0f) {
+        while (k < SIM_LOG_CARL_KEY_COUNT) {
+            out[k++] = NAN; /* a key of another option: no metric */
+        }
+        /* only a replay environment has logged poses: no metric in self-play, where both would read 0 */
+        const int replay = env->simulation_mode == SIMULATION_MODE_REPLAY;
+        out[k++] = replay ? log->reward_human_pose : NAN;
+        out[k++] = replay ? log->human_pose_share : NAN;
     }
     values->count = k;
 }

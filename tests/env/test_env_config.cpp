@@ -158,6 +158,12 @@ TEST_CASE(schema_rules_of_the_env_section) {
         {[](SimEnvConfig &c) { c.speed_limit_random_delta_mps = INFINITY; }, "speed_limit_random_delta_mps"},
         {[](SimEnvConfig &c) { c.conditioning_speed_scale = 0.5; }, "conditioning_speed_scale must be finite and >= 1"},
         {[](SimEnvConfig &c) { c.carl_share_length_m = -1.0; }, "env.carl_share_length_m: must be non-negative"},
+        {[](SimEnvConfig &c) { c.human_pose_reward = -0.001; }, "env.human_pose_reward: must be non-negative"},
+        {[](SimEnvConfig &c) { c.human_pose_reward = INFINITY; }, "env.human_pose_reward: must be non-negative"},
+        {[](SimEnvConfig &c) { c.human_pose_reward_radius_m = 0.0; },
+         "env.human_pose_reward_radius_m: must be positive"},
+        {[](SimEnvConfig &c) { c.human_pose_reward_along_radius_m = -2.0; },
+         "env.human_pose_reward_along_radius_m: must be positive"},
     };
     for (const Case &test_case : cases) {
         SimEnvConfig config{};

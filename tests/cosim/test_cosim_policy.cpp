@@ -179,19 +179,18 @@ TEST_CASE(the_dot_product_sums_in_its_documented_order) {
     CHECK_EQ(spc::cosim_dot_f32(a.data(), b.data(), 17), 1.0f);
 }
 
-// A run trained with the CaRL reward (env.reward_mode carl; policy/policy.hpp "Value-head-only inputs"): the shadow
-// env's rows end in the value head's own columns, which the actor never reads and the value head adds as Wc times
-// them before its ReLU, as a bias of that size would. The network: the shared golden run's weights, with a random Wc.
-TEST_CASE(the_value_head_adds_its_own_inputs_and_the_actor_ignores_them) {
-    const spc::TrainerConfig config = run_config("shared");
+// A run trained with the CaRL reward (env.reward_mode carl; policy/policy.hpp "Value-head-only inputs") or with the
+// reward at the human's pose (env.human_pose_reward): the shadow env's rows end in the value head's own columns
+// (nine; seven, or one for `flag`), which the actor never reads and the value head adds as Wc times them before its
+// ReLU, as a bias of that size would. The network: the shared golden run's weights, with a random Wc.
+void check_the_value_head_adds_its_own_inputs(const spc::TrainerConfig &config, const spc::TrainerConfig &carl_config,
+                                              int expected_inputs, int expected_pad) {
     const spc::ObservationLayout layout = shadow_layout(config);
     auto plain = spc::cosim_policy_load(config, layout, std::format("{}/run_shared/final_model.safetensors", kGoldenDir));
     REQUIRE(plain.has_value());
-    spc::TrainerConfig carl_config = config;
-    carl_config.env.reward_mode = SIM_REWARD_MODE_CARL;
     const spc::ObservationLayout carl_layout = shadow_layout(carl_config);
     const int inputs = carl_layout.critic_feature_count;
-    REQUIRE(inputs == 9);
+    REQUIRE(inputs == expected_inputs);
     REQUIRE(carl_layout.row_float_count == layout.row_float_count + inputs);
 
     spc::CosimPolicy carl = *plain;
@@ -202,7 +201,7 @@ TEST_CASE(the_value_head_adds_its_own_inputs_and_the_actor_ignores_them) {
     REQUIRE(carl.shape.critic_input_column == layout.row_float_count);
     const int width = carl.shape.sizes.critic_head_width;
     const int pad = carl.shape.critic_input_pad;
-    REQUIRE(pad >= inputs);
+    REQUIRE(pad == expected_pad);
     carl.params.assign(static_cast<size_t>(carl.layout.total_count), 0.0f);
     for (const spc::ParamTensor &tensor : carl.layout.tensors) {
         const auto same = std::ranges::find(plain->layout.tensors, tensor.name, &spc::ParamTensor::name);
@@ -257,6 +256,18 @@ TEST_CASE(the_value_head_adds_its_own_inputs_and_the_actor_ignores_them) {
         spc::cosim_policy_forward(*plain, row, false, without_inputs);
         CHECK(!close(actual.value, without_inputs.value, 1e-3f));  // the inputs count
     }
+}
+
+TEST_CASE(the_value_head_adds_its_own_inputs_and_the_actor_ignores_them) {
+    const spc::TrainerConfig config = run_config("shared");
+    spc::TrainerConfig carl = config;
+    carl.env.reward_mode = SIM_REWARD_MODE_CARL;
+    check_the_value_head_adds_its_own_inputs(config, carl, 9, 16);
+    spc::TrainerConfig human_pose = config;
+    human_pose.env.human_pose_reward = 0.0025;
+    check_the_value_head_adds_its_own_inputs(config, human_pose, 7, 8);
+    human_pose.env.human_pose_critic_inputs = SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG;
+    check_the_value_head_adds_its_own_inputs(config, human_pose, 1, 8);
 }
 
 // The co-simulations of a run that trained with parking goals have none: the last goal of a window counts at any speed, and the

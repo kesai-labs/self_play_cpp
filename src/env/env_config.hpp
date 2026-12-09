@@ -35,7 +35,7 @@ struct ObservationLayout {
     int traffic_control_slot_count, traffic_control_feature_count;   // 4, 8 (last two columns: type and state index)
     int traffic_control_type_count, traffic_control_state_count;     // 4, 5
     int valid_count_feature_count;                                   // 4
-    int critic_feature_count;                                        // 9 in reward_mode carl, else 0
+    int critic_feature_count;                                        // carl mode: 9; human_pose_reward: 1 or 7 more
     int row_float_count;                                             // 824 by default
 };
 ObservationLayout observation_layout(const SimEnvConfig &env_config);

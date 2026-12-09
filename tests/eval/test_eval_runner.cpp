@@ -416,11 +416,12 @@ TEST_CASE(a_run_trained_with_the_carl_reward_is_evaluated) {
     REQUIRE(result.rows.size() == trace.episodes.size());
     for (size_t row = 0; row < result.rows.size(); ++row) {
         const SimLogValues &values = result.rows[row].values;
-        REQUIRE(values.count == SIM_LOG_KEY_CAPACITY);
-        for (int key = SIM_LOG_KEY_CAPACITY - 12; key < SIM_LOG_KEY_CAPACITY - 4; ++key) {
+        const int carl_key_count = 44;  // the evaluation's keys and the CaRL mode's four; human_pose_reward's two not
+        REQUIRE(values.count == carl_key_count);
+        for (int key = carl_key_count - 12; key < carl_key_count - 4; ++key) {
             CHECK(!std::isnan(values.values[key]));  // the evaluation's keys
         }
-        for (int key = SIM_LOG_KEY_CAPACITY - 4; key < SIM_LOG_KEY_CAPACITY; ++key) {
+        for (int key = carl_key_count - 4; key < carl_key_count; ++key) {
             CHECK(std::string_view(sim_log_key_name(key)).starts_with("carl/"));
             CHECK(values.values[key] >= 0.0f && values.values[key] <= 1.0f);
         }
@@ -437,6 +438,75 @@ TEST_CASE(a_run_trained_with_the_carl_reward_is_evaluated) {
     std::string header;
     std::getline(csv, header);
     CHECK(header.find("carl/reverse_share") != std::string::npos);
+    gpu::device_close(device);
+}
+
+// A run trained with the reward at the human's pose (env.human_pose_reward, sim/README.md "The human's pose in log
+// replay") is evaluated like any other: the evaluation's env keeps the option, so its rows carry the value head's
+// seven columns (all 0: a self-play agent has no logged pose) and the policy loads with the run's extra weight. The
+// benchmark's episodes report the evaluation's keys; the option's two keys, and the CaRL mode's four in front of them,
+// are "no metric" in every episode, and the results are written all the same.
+TEST_CASE(a_run_trained_with_the_human_pose_reward_is_evaluated) {
+    const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/run_human_pose";
+    std::filesystem::create_directories(run_dir);
+    TrainerConfig config;
+    config.policy.backbone_activation = Activation::relu;
+    config.policy.fp32_heads = false;
+    config.extensions.encoder_norm = EncoderNormKind::rms_norm;
+    config.extensions.shared_network = true;
+    config.env.human_pose_reward = 0.0025;
+    REQUIRE(config.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_POSE);
+    std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(config, true);
+    std::ofstream(run_dir + "/config.yaml") << config_to_yaml(config, false);
+    const ParamLayout layout = param_layout(trainer_policy_shape(config, observation_layout(config.env)));
+    const auto weight = std::ranges::find_if(layout.tensors, [](const ParamTensor &tensor) {
+        return tensor.name.ends_with("critic_head.value_inputs.weight");
+    });
+    REQUIRE(weight != layout.tensors.end());
+    CHECK(weight->shape == (std::vector<int64_t>{256, 8}));
+    // a weight that is not 0, so that the columns would count if they were not 0
+    std::vector<float> params = policy_init_params(layout, 7);
+    for (int64_t i = 0; i < weight->element_count; ++i) params[static_cast<size_t>(weight->offset + i)] = 0.25f;
+    auto model = checkpoint_save_model(run_dir, layout, params, 0);
+    REQUIRE(model.has_value());
+    REQUIRE(checkpoint_copy_file(*model, run_dir + "/final_model.safetensors").has_value());
+
+    const golden::EvalTraceCase trace = golden::load_eval_trace_case("selfplay_small");
+    const EvalSetup setup = trace_setup(trace, run_dir);
+    CHECK_EQ(setup.env.human_pose_reward, 0.0025);
+    CHECK_EQ(observation_layout(setup.env).critic_feature_count, 7);
+    gpu::Device device;
+    gpu::device_open(device, 0);
+    Policy policy;
+    eval_load_policy(device, policy, setup);
+    CHECK_EQ(policy.shape.observation.critic_feature_count, 7);
+    const EvalRunResult result = eval_run(device, policy, setup, false, {});
+    REQUIRE(result.rows.size() == trace.episodes.size());
+    for (size_t row = 0; row < result.rows.size(); ++row) {
+        const SimLogValues &values = result.rows[row].values;
+        REQUIRE(values.count == SIM_LOG_KEY_CAPACITY);
+        for (int key = SIM_LOG_KEY_CAPACITY - 14; key < SIM_LOG_KEY_CAPACITY - 6; ++key) {
+            CHECK(!std::isnan(values.values[key]));  // the evaluation's keys
+        }
+        for (int key = SIM_LOG_KEY_CAPACITY - 6; key < SIM_LOG_KEY_CAPACITY; ++key) {
+            CHECK(std::isnan(values.values[key]));  // the CaRL mode's shares, and the option's keys in self-play
+        }
+        CHECK(std::string_view(sim_log_key_name(SIM_LOG_KEY_CAPACITY - 1)) == "human_pose_share");
+        for (const golden::EvalTraceField &field : trace.episodes[row].fields) {
+            if (field.key == "seed") CHECK_EQ(std::to_string(result.rows[row].seed), field.value);
+            if (field.key == "map_name") CHECK_EQ(result.rows[row].map_name, eval_map_name(field.value));
+        }
+    }
+    const std::string results = std::string(SPC_TEST_OUTPUT_DIR) + "/results_human_pose_" + std::to_string(getpid());
+    REQUIRE(eval_create_results_directory(results).has_value());
+    REQUIRE(eval_write_results(results, result.rows, setup.num_scenarios, eval_setup_to_yaml(setup), nullptr)
+                .has_value());
+    std::ifstream csv(results + "/details/episode_metrics.csv");
+    std::string header, first_row;
+    std::getline(csv, header);
+    std::getline(csv, first_row);
+    CHECK(header.find("human_pose_share") != std::string::npos);
+    CHECK(!first_row.empty());
     gpu::device_close(device);
 }
 

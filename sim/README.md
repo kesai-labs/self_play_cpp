@@ -163,6 +163,51 @@ README.md section 1.5; its runs: section 1.3). The default, `gigaflow`, is the r
   `num_goals_reached` (with `reward_goal` 1).
 - **Tests:** `tests/sim/c_tests/test_drive_carl_reward.c`.
 
+## The human's pose in log replay
+
+`env.human_pose_reward` (ours; user, 2026-12-09: "the policy gets rewarded for being close to the human position
+during log replay ... It is only meant to regularize such that everything else equal the policy will prefer human like
+actions"). Default 0, off: no reward, no column, the same bits as before. README.md section 12 ("A reward for being
+where the human is") has what the local tests showed.
+- **Reward.** In replay mode an agent with a log earns `human_pose_reward x dt x share` per step, on top of either
+  reward mode's own terms (`compute_reward_human_pose`, called by `compute_rewards`): a reward per second, as
+  GigaFlow's shaping terms are. The actor's columns do not show the logged pose, so the policy has to tell from the
+  traffic where a human would be.
+- **Share** (`human_pose_relation`): 1 at the pose the log has at the same step (frame `env->timestep`), falling
+  linearly to 0. The distance is the mean over the four corners of the agent's box of the way from the corner at the
+  agent's pose to the same corner at the logged pose (the agent's own length and width for both), each way measured
+  in radii in the human's frame: its part across the human's heading divided by `human_pose_reward_radius_m`, its part
+  along it by `human_pose_reward_along_radius_m`. `share = max(0, 1 - mean)`.
+  - With equal headings and equal radii this is the user's cone over the centres' distance ("within 2 meters radius
+    ... starts at 0 and then increases its strength the closer the center of the policy vehicle is to the center of
+    the human vehicle").
+  - The corners make the heading count without an angle in the formula (the user's "distance between the 4 corner
+    points"): a box turned by an angle a about its centre moves each corner by 2 sin(a / 2) times the half diagonal
+    (4.5 cm per degree for a 4.6 m x 1.9 m car).
+  - Two radii because a policy's ego leaves its log along the road far sooner than across it (README.md section 12,
+    as above).
+- **Who earns nothing:** a self-play agent (no log), a step behind the log's end, a frame the log marks invalid, and
+  an ego the reset stopped (its rewards are not computed). The step that removes an ego at its route's end pays, as
+  it pays the other terms.
+- **Value-head-only columns** (`human_pose_critic_inputs`, `write_human_pose_critic_obs`, behind the CaRL mode's
+  nine): a self-play row has no such reward and what a replay row still earns depends on the logged pose, neither of
+  which the actor's columns show. Only with the reward on.
+  - `flag`: one column, 1 while the agent has a logged pose at this step, 0 in every self-play row.
+  - `pose` (default): the flag and six more: the share, the human's centre in the agent's frame ahead and to the
+    left as m / (|m| + 5 m), sine and cosine of the human's heading minus the agent's, and the human's logged speed
+    minus the agent's signed speed as v / (|v| + 5 m/s). All 0 without a logged pose.
+  - `none`: no column; the critic then sees a replay row as a self-play row.
+  - `flag` and `pose` need the shared network (`src/policy/policy.hpp`, "Value-head-only inputs"); a truncation
+    writes the columns with the pre-reset observation, as the CaRL mode's.
+- **Logs.** Two keys behind the CaRL mode's four (`sim_api.h`, keys 44 and 45; a log without the option ends before
+  them): `reward_components/human_pose`, the reward's sum per episode, and `human_pose_share`, the mean share over
+  an agent's steps (1: always at the logged pose). Both are "no metric" in self-play, so a training has them as
+  `log_replay/...` only.
+- **Tests:** `tests/sim/c_tests/test_drive_human_pose.c` (the geometry, the columns, the reward in both modes, the
+  log), `tests/replay/test_replay_tape.cpp` (the tape's log of the ego is the reference's; an ego that follows its
+  log earns the whole rate at every step; fast paths and float16 rows), `tests/ppo/test_trainer_log_replay.cpp` (a
+  training with each kind of columns).
+
 ## Fast paths
 
 Replacements for the hottest functions of the reference's step that give its results bit for bit. Each file's
@@ -560,9 +605,9 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
 
 - `tests/sim/`: the simulator's 16 C tests (`c_tests/`: the reference's `tests/drive/*.c`, copied on 2026-11-25
   without the five cases that needed a nuPlan scenario map; they compile `drive/drive.h` by itself, without the fast
-  paths, and read `maps/carla`) and ours, `test_drive_carl_reward.c` (the CaRL reward mode), `test_sim_api.cpp`
-  (SimEnvConfig vs the YAML via reflection, enum naming, layout,
-  action tables, validation, partition, map cache, map-load failures).
+  paths, and read `maps/carla`) and ours, `test_drive_carl_reward.c` (the CaRL reward mode) and
+  `test_drive_human_pose.c` (`human_pose_reward`), `test_sim_api.cpp` (SimEnvConfig vs the YAML via reflection, enum
+  naming, layout, action tables, validation, partition, map cache, map-load failures).
 - Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`); they
   run the fast paths on every machine of this project.
 - `tests/env/test_fast_observations.cpp`: every fast path against the reference's functions, bit for bit over every

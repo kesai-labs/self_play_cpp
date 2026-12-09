@@ -225,5 +225,7 @@ the real simulator on the eight
 evaluation maps), `test_trainer_log_replay` (the trainer with `extensions.log_replay` on a store packed from the
 fixtures of `tests/replay`: replay rows are trained on and are not steps, the `log_replay/*` metrics, the same model
 in every collection mode, resuming with and without the option, the at-fault option's metric, the start-up lines
-and refusals, and that the option's other settings change nothing while it is off), `test_multi_rank` (two ranks
+and refusals, that the option's other settings change nothing while it is off, and `env.human_pose_reward` with each
+kind of the value head's columns: reproducible, its two metrics among the replay workers' alone, the columns' weight
+leaves 0, a relaunch continues), `test_multi_rank` (two ranks
 under `mpirun` on one GPU: they train in sync, and a run whose ranks differ is ended).

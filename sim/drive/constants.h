@@ -370,6 +370,19 @@ static const int ROAD_OFFSETS[ROAD_QUERY_CELL_COUNT][2]
 // The value-head-only observation columns behind the valid counts: ride distance, the four state shares, the three
 // comfort part flags, the ride's factor so far (write_carl_critic_obs)
 #define CARL_CRITIC_FEATURES 9
+// The human's pose in log replay (human_pose_reward; ours, not the reference's; drive.h, "The human's pose in log
+// replay"). The value head's own columns for it, behind reward_mode carl's (write_human_pose_critic_obs):
+// human_pose_critic_inputs flag: 1 for an agent that has a logged pose at this step (a replay ego), 0 for every other.
+// pose: the flag, the share of the reward this step earns, the human's centre ahead and to the left of the ego as
+// m / (|m| + HUMAN_POSE_OFFSET_HALF_M), sine and cosine of the human's heading minus the ego's, and the human's speed
+// minus the ego's as v / (|v| + HUMAN_POSE_SPEED_HALF_MPS); all 0 without a logged pose.
+#define HUMAN_POSE_CRITIC_INPUTS_NONE 0
+#define HUMAN_POSE_CRITIC_INPUTS_FLAG 1
+#define HUMAN_POSE_CRITIC_INPUTS_POSE 2
+#define HUMAN_POSE_CRITIC_FLAG_FEATURES 1
+#define HUMAN_POSE_CRITIC_POSE_FEATURES 7
+#define HUMAN_POSE_OFFSET_HALF_M 5.0f
+#define HUMAN_POSE_SPEED_HALF_MPS 5.0f
 
 // obs_html_frame array field counts
 #define AGENT_F32_GOAL_RADIUS_IDX 12

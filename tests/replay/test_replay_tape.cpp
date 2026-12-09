@@ -29,6 +29,9 @@
 //     nothing else;
 //   - ego_follows_log (measurements of a store): the ego replays its log, which is the reference's replay with
 //     sdc_controller replay;
+//   - the env setting human_pose_reward: the reward and the value head's columns are the reference's replay mode's
+//     (the same functions on the tape's log of the ego), in the fast paths and float16 rows too, and an ego that
+//     follows its log earns the whole rate at every step;
 //   - the draw of scenarios (dataset weights, the seed decides everything) and what is refused;
 //   - with SPC_REPLAY_NUPLAN_DATA set to a folder of real converted nuPlan scenarios (replay_store_test_util.hpp),
 //     every one of them: packed, and played next to the reference on the scenario laid over its city.
@@ -814,10 +817,15 @@ TEST_CASE(the_training_defaults_give_the_reference_s_episodes) {
     check_training_episodes_are_the_reference_s(config);
     config.parking_goal_share = SimOptionalDouble{true, 0.3};
     check_training_episodes_are_the_reference_s(config);
+    // the reward at the human's pose with the value head's seven columns: the tape's log of the ego is the reference's
+    SimEnvConfig human_pose = training_config(1);
+    human_pose.human_pose_reward = 0.0025;
+    human_pose.human_pose_reward_along_radius_m = 10.0;
+    check_training_episodes_are_the_reference_s(human_pose);
 }
 
 // The evaluation metrics (time to collision over all agents, the at-fault metric) and the CaRL reward mode, whose
-// coefficients are set after the draws.
+// coefficients are set after the draws; and behind the CaRL mode's columns the flag of human_pose_reward.
 TEST_CASE(evaluation_metrics_and_the_carl_reward_mode_match_the_reference) {
     const Mixed &mixed = shared().mixed;
     std::vector<SimEnvConfig> configs;
@@ -836,6 +844,10 @@ TEST_CASE(evaluation_metrics_and_the_carl_reward_mode_match_the_reference) {
     carl_fixed.reward_randomization = false;
     carl_fixed.compute_eval_metrics = true;
     configs.push_back(carl_fixed);
+    SimEnvConfig carl_human_pose = carl;
+    carl_human_pose.human_pose_reward = 0.01;
+    carl_human_pose.human_pose_critic_inputs = SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG;
+    configs.push_back(carl_human_pose);
     Mismatches mismatches;
     std::mt19937 stream(4);
     for (size_t index = 0; index < configs.size(); ++index) {
@@ -899,13 +911,9 @@ TEST_CASE(sub_environments_stepped_in_turn_stay_the_reference_s) {
 }
 
 // The same episodes with the reference's functions and with the fast paths, and as float16 rows.
-TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
-    if (!sim_fast_observations_available()) {
-        test::note("no AVX-512 on this CPU: the fast paths and the float16 rows cannot run here");
-        return;
-    }
-    const int rows = 4, steps = 400;
-    const SimEnvConfig config = lists_on_demand(training_config(rows));
+void check_fast_paths_and_float16_rows(const SimEnvConfig &config) {
+    const int rows = config.num_agents, steps = 400;
+    REQUIRE(rows == 4);
     const std::vector<uint64_t> seeds = {7, 8, 9, 10};
     TapeWorker fast(config, seeds);
     TapeWorker reference(config, seeds);
@@ -964,6 +972,19 @@ TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
     CHECK(fast.stats().episodes > static_cast<uint64_t>(2 * rows));
     CHECK(fast.stats().route_ends > 0u);
     sim_vec_env_destroy(half);
+}
+
+TEST_CASE(fast_paths_and_float16_rows_change_no_bit) {
+    if (!sim_fast_observations_available()) {
+        test::note("no AVX-512 on this CPU: the fast paths and the float16 rows cannot run here");
+        return;
+    }
+    const SimEnvConfig config = lists_on_demand(training_config(4));
+    check_fast_paths_and_float16_rows(config);
+    // human_pose_reward: seven more columns behind the actor's, so a row of an odd length
+    SimEnvConfig human_pose = config;
+    human_pose.human_pose_reward = 0.0025;
+    check_fast_paths_and_float16_rows(human_pose);
 }
 
 // The lean step against the same worker with every replayed agent copied into its Agent struct before each step
@@ -1377,6 +1398,97 @@ void check_ego_following_its_log(int place_all_partners) {
 TEST_CASE(an_ego_that_follows_its_log_is_the_reference_s_replayed_ego) {
     check_ego_following_its_log(0);
     check_ego_following_its_log(1);
+}
+
+// env.human_pose_reward (ours; sim/README.md "The human's pose in log replay") on an ego that follows its log: after
+// every step it is at the human's pose of that step, so the step pays human_pose_reward x dt on top of what the same
+// step pays without the option (a reward that read the frame before or after would pay a driving ego less), and the
+// value head's seven columns say: a logged pose, the whole share, no offset, the same heading. The step that removes
+// the ego at its route's end pays as well (the reward is the step's, the ego is parked after it) and its row, of an
+// ego parked far from its log, shows no share. An ego the reset finds inside another agent earns nothing, as with
+// every other reward. The episode's log has the reward's sum and a mean share of 1; a log without the option ends
+// before the two keys. Every scenario, with the training defaults, in both forms of the step; `flag` writes the
+// first column alone and pays the same.
+void check_human_pose_reward_of_an_ego_on_its_log(int place_all_partners, SimHumanPoseCriticInputs inputs) {
+    const Mixed &mixed = shared().mixed;
+    SimEnvConfig plain = training_config(1);
+    plain.stagger_first_episode = false;
+    SimEnvConfig paid = plain;
+    paid.human_pose_reward = 0.02;
+    paid.human_pose_critic_inputs = inputs;
+    const float per_step = static_cast<float>(paid.human_pose_reward * kStep);
+    SimTapeOptions follow{};
+    follow.ego_follows_log = 1;
+    follow.place_all_partners = place_all_partners;
+    TapeWorker with(paid, {21}, &follow), without(plain, {21}, &follow);
+    const bool pose = inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_POSE;
+    const size_t actor_floats = static_cast<size_t>(without.buffers.row_floats);
+    REQUIRE(with.buffers.row_floats == without.buffers.row_floats + (pose ? 7 : 1));
+    REQUIRE(with.buffers.layout.critic_feature_count == (pose ? 7 : 1));
+    int steps = 0, on_log = 0, parked = 0, driving = 0, logs = 0;
+    for (int scenario = 0; scenario < mixed.scenario_count; ++scenario) {
+        for (TapeWorker *tape : {&with, &without}) {
+            tape->force(0, scenario, 800 + static_cast<uint64_t>(scenario));
+            sim_vec_env_reset_one(tape->vec, 0);
+            SimLogValues cleared;  // the episode before this one: its log is not this one's
+            sim_vec_env_log(tape->vec, 0.0f, &cleared);
+        }
+        const float *columns = with.buffers.observations.data() + actor_floats;
+        // an ego the reset finds inside another agent is stopped there: its row is masked, its one step pays nothing
+        // of any reward, this one included
+        const bool left_out = with.buffers.masks[0] == 0;
+        CHECK_EQ(left_out, scenario == mixed.rear_end_at_reset || scenario == mixed.overlap_at_reset_only);
+        CHECK_EQ(columns[0], 1.0f);  // the reset's row: frame 0 of the log, the ego beside it by the pose noise
+        if (pose) CHECK(columns[1] > 0.9f && columns[1] <= 1.0f);
+        int episode_steps = 0;
+        bool ended = false;
+        while (!ended) {
+            sim_vec_env_step_one(with.vec, 0);
+            sim_vec_env_step_one(without.vec, 0);
+            ++episode_steps;
+            ended = with.buffers.terminals[0] != 0 || with.buffers.truncations[0] != 0;
+            REQUIRE(ended == (without.buffers.terminals[0] != 0 || without.buffers.truncations[0] != 0));
+            CHECK(same_bytes(with.buffers.observations.data(), without.buffers.observations.data(),
+                             actor_floats * sizeof(float)));
+            const float extra = with.buffers.rewards[0] - without.buffers.rewards[0];
+            const SimTestAgentState ego = state_of(with.vec, 0, 0);
+            const bool is_parked = ego.x == replay_test::kInvalidPosition;
+            CHECK_EQ(columns[0], 1.0f);
+            CHECK_NEAR(static_cast<double>(extra), left_out ? 0.0 : static_cast<double>(per_step), 2e-6);
+            parked += is_parked;
+            driving += !is_parked && std::hypot(ego.vx, ego.vy) > 2.0f;
+            if (pose && !is_parked) {
+                on_log += columns[1] > 1.0f - 1e-5f && std::fabs(columns[2]) < 1e-5f && std::fabs(columns[3]) < 1e-5f
+                          && std::fabs(columns[4]) < 1e-5f && columns[5] > 1.0f - 1e-5f;
+            }
+            if (pose && is_parked) CHECK_EQ(columns[1], 0.0f);
+        }
+        steps += episode_steps;
+        SimEpisodeLog log{};
+        // (the ego of goal-at-reset is removed at its route's end in its second step: no log at that step, in the
+        // reference too)
+        if (sim_vec_env_episode_logs(with.vec, &log, 1) == 1) {
+            ++logs;
+            CHECK_EQ(log.values.count, SIM_LOG_KEY_CAPACITY);
+            CHECK_NEAR(static_cast<double>(log.values.values[log_key("reward_components/human_pose")]),
+                       left_out ? 0.0 : static_cast<double>(per_step) * episode_steps, 1e-5);
+            CHECK_NEAR(static_cast<double>(log.values.values[log_key("human_pose_share")]), left_out ? 0.0 : 1.0,
+                       1e-5);
+            REQUIRE(sim_vec_env_episode_logs(without.vec, &log, 1) == 1);
+            CHECK(log.values.count <= log_key("reward_components/human_pose"));  // off: the log ends before the keys
+        }
+    }
+    if (pose) CHECK_EQ(on_log, steps - parked);
+    CHECK(parked <= 2);
+    CHECK(logs >= mixed.scenario_count - 1);
+    CHECK(driving > 5 * mixed.scenario_count);  // egos for which a neighbouring frame would be somewhere else
+    CHECK(steps > 10 * mixed.scenario_count);
+}
+
+TEST_CASE(the_human_pose_reward_pays_an_ego_on_its_log_the_whole_rate) {
+    check_human_pose_reward_of_an_ego_on_its_log(0, SIM_HUMAN_POSE_CRITIC_INPUTS_POSE);
+    check_human_pose_reward_of_an_ego_on_its_log(1, SIM_HUMAN_POSE_CRITIC_INPUTS_POSE);
+    check_human_pose_reward_of_an_ego_on_its_log(0, SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG);
 }
 
 // The scenario of an episode: a dataset by weight, then one of its scenarios; the SimVecEnv's seeds decide the

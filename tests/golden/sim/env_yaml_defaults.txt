@@ -81,6 +81,10 @@ carl_terminal_penalty float 0x0.0p+0
 carl_gigaflow_penalties bool false
 carl_velocity_reward float 0x0.0p+0
 carl_share_length_m float 0x0.0p+0
+human_pose_reward float 0x0.0p+0
+human_pose_reward_radius_m float 0x1.0000000000000p+1
+human_pose_reward_along_radius_m float 0x1.0000000000000p+1
+human_pose_critic_inputs str pose
 map_dir str maps/carla_128_affine_aug
 num_maps int 128
 allow_map_subset bool false

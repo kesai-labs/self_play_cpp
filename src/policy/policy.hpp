@@ -56,9 +56,10 @@
 // (policy_shape checks it), with either encoder norm.
 //
 // Value-head-only inputs (PolicyObservationLayout::critic_feature_count; ours, for env.reward_mode carl, after CaRL's
-// value measurements, arXiv 2504.17838 appendix B.3): a few observation columns behind the valid counts that only
-// the critic head reads, the state of the reward that the actor must not see (sim/drive/drive.h
-// write_carl_critic_obs). The critic head's first layer then computes relu(trunk_out @ W1^T + b1 + inputs @ Wc^T):
+// value measurements, arXiv 2504.17838 appendix B.3, and for env.human_pose_reward): a few observation columns behind
+// the valid counts that only the critic head reads, the state of the reward that the actor must not see
+// (sim/drive/drive.h write_carl_critic_obs, write_human_pose_critic_obs). The critic head's first layer then computes
+// relu(trunk_out @ W1^T + b1 + inputs @ Wc^T):
 // the product with W1 and the bias as before (without the fused ReLU), then one kernel adds the inputs' product with
 // Wc ("critic_head.value_inputs.weight", [head width][critic_input_pad], zero at the start) and applies the ReLU
 // (spc_add_inputs_product_relu_bf16). The backward pass adds Wc's gradient, the product of the head's hidden
@@ -106,8 +107,9 @@ struct PolicyObservationLayout {
     int traffic_control_slot_count = 4, traffic_control_feature_count = 8;
     int traffic_control_type_count = 4, traffic_control_state_count = 5;
     int valid_count_feature_count = 4;
-    // the value head's own inputs at the end of the row (env.reward_mode carl: the CaRL reward's state, which the
-    // actor must not see; file comment, "Value-head-only inputs"); 0: none
+    // the value head's own inputs at the end of the row (env.reward_mode carl: the CaRL reward's state;
+    // env.human_pose_reward: the logged human's pose; neither for the actor to see; file comment, "Value-head-only
+    // inputs"); 0: none
     int critic_feature_count = 0;
     int row_float_count = 824;
 };

@@ -40,14 +40,17 @@ config's defaults are all parts of the second design with native FP8 (root `READ
   backbone and both heads of the design with two networks.
 - Checkpoints record the design, including the heads' precision and whether the backbone is shared, and refuse to
   load into another one (`ppo/checkpoint.hpp`).
-- **Value-head-only inputs** (ours, 2026-11-27, for `env.reward_mode: carl`; `policy.hpp` file comment): the
-  observation's last `critic_feature_count` columns (9, the CaRL reward's state: `sim/README.md` "CaRL reward mode")
-  reach only the critic head, `relu(trunk_out @ W1^T + b1 + inputs @ Wc^T)` with `critic_head.value_inputs.weight`
-  [256][16] (zero at the start, padding columns stay 0, AdamW like the encoders' first layers). Shared network only;
+- **Value-head-only inputs** (ours, 2026-11-27, for `env.reward_mode: carl`, and since 2026-12-09 for
+  `env.human_pose_reward`; `policy.hpp` file comment): the observation's last `critic_feature_count` columns (9, the
+  CaRL reward's state: `sim/README.md` "CaRL reward mode"; 7 or 1, the logged human's pose or its flag: "The human's
+  pose in log replay"; both: 16 or 10) reach only the critic head, `relu(trunk_out @ W1^T + b1 + inputs @ Wc^T)` with
+  `critic_head.value_inputs.weight` [256][the columns padded to a multiple of 8] (zero at the start, padding columns
+  stay 0, AdamW like the encoders' first layers). Shared network only;
   its heads then compute one after the other instead of side by side, and the NVFP4 trunk (side by side only) is
-  unavailable. Tests: `tests/policy/test_critic_inputs.cpp` (layout and initialization; logits keep their bits
-  whatever the inputs; with a zero weight the outputs are the network's without the inputs, bit-identical on an RTX
-  5090; the weight's gradient against a host sum) and `tests/gpu/test_dense.cpp` (both kernels bit for bit).
+  unavailable. Tests: `tests/policy/test_critic_inputs.cpp` (for 9, 7 and 1 columns: layout and initialization;
+  logits keep their bits whatever the inputs; with a zero weight the outputs are the network's without the inputs,
+  bit-identical on an RTX 5090; the weight's gradient against a host sum) and `tests/gpu/test_dense.cpp` (both
+  kernels bit for bit).
 - The ReLU trunk's forward pass is bit-identical to the reference's (`backbone_activation: relu` there). Its weight
   gradients are too while cuBLASLt makes one pass over the rows; for large batches it splits the rows into groups
   and adds the groups in float32, which is closer to the exactly rounded product than what PyTorch calls (98.5 %

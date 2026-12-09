@@ -97,6 +97,10 @@ gets hit), with two small runs (the reference design; the second design with bf1
   (`the_value_head_adds_its_own_inputs_and_the_actor_ignores_them`). The shadow env steps the simulator every policy
   step (`drive_worker_step`), so the ride those columns describe follows the ego as in training; only the value on
   the replay pages depends on them.
+- **A run with `env.human_pose_reward`** (`sim/README.md`, "The human's pose in log replay") goes the same way: the
+  shadow env keeps the option, so its rows end in the value head's seven columns (one with `flag`), which are 0 there
+  (the shadow ego has no log), and the network loads with the run's `critic_head.value_inputs.weight` [256][8]; the
+  same test covers both column counts.
 - **The agent** (`eval/tests/cosim/test_carla_agent.py`): on a stand-in CARLA world, driven the way each leaderboard
   drives an agent, it sends the route and tick messages, returns the controls and changes the world exactly as the
   two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`; its exporter

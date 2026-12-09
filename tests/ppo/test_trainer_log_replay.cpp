@@ -3,6 +3,8 @@
 //   - the rows of a rollout and what counts as a step: the step counter, the lines' step and the schedules stay
 //     self-play's, the replay rows are collected and trained on, and the log_replay/* metrics describe them;
 //   - a run is reproducible bit for bit, in every collection mode, and resumes;
+//   - env.human_pose_reward: the reward at the human's pose and the value head's own columns for it train reproducibly,
+//     its metrics are the replay workers' alone;
 //   - off means off: the option's other settings change nothing while extensions.log_replay is false;
 //   - what the trainer says at its start, and that a store or weights that do not fit end the start with the reason;
 //   - two ranks under mpirun (where the build has MPI): replay workers on every rank, the ranks stay in sync.
@@ -15,14 +17,17 @@
 #include "tests/replay/replay_store_test_util.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -297,6 +302,127 @@ TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly
     CHECK_EQ(number_of(lines[1], "step"), 2.0 * static_cast<double>(kSelfPlayRows));
     CHECK_EQ(number_of(lines[1], "log_replay/agent_steps"), 2.0 * static_cast<double>(kSelfPlayRows));
     CHECK(number_of(lines[1], "log_replay/kept_share") > 0.0);
+}
+
+// env.human_pose_reward (ours; user, 2026-12-09; sim/README.md "The human's pose in log replay"): the defaults with
+// the reward train reproducibly bit for bit. The replay workers' metrics name the reward and the mean share of it an
+// ego earned (an untrained policy's ego starts on its log and leaves it, so the share is between 0 and 1); the
+// self-play workers, whose agents have no log, have neither. The value head's weight of its own inputs leaves its
+// initial 0 in the columns that meet an input (seven with `pose`, one with `flag`) and keeps it in the padding;
+// `none` has no such tensor and still trains another model than the defaults, by the reward alone. A relaunch
+// continues with the same layout.
+TEST_CASE(the_human_pose_reward_trains_reproducibly_with_each_kind_of_value_head_columns) {
+    auto with_reward = [](const std::string &dir, const char *inputs) {  // inputs null: the defaults, no reward
+        TrainerConfig config;
+        for (const char *override_text : TINY_OVERRIDES) {
+            REQUIRE(config_apply_override(config, override_text).has_value());
+        }
+        if (inputs != nullptr) {
+            REQUIRE(config_apply_override(config, "env.human_pose_reward=0.02").has_value());
+            REQUIRE(config_apply_override(config, std::format("env.human_pose_critic_inputs={}", inputs)).has_value());
+        }
+        config.extensions.log_replay_store_dir = training_store().directory;
+        config.extensions.log_replay_dataset_weights = "nurec=1,synthetic=1";
+        config.train.data_dir = dir;
+        config.run_name = fs::path(dir).filename().string();
+        ConfigResult valid = config_validate(config);
+        if (!valid) test::note(valid.error());
+        REQUIRE(valid.has_value());
+        return config;
+    };
+    const std::string pose_dir = fresh_dir("trainer_human_pose"), again_dir = fresh_dir("trainer_human_pose_again");
+    const std::string flag_dir = fresh_dir("trainer_human_pose_flag"), none_dir = fresh_dir("trainer_human_pose_none");
+    const std::string plain_dir = fresh_dir("trainer_human_pose_off");
+    run(with_reward(pose_dir, "pose"), 3);
+    run(with_reward(again_dir, "pose"), 3);
+    run(with_reward(flag_dir, "flag"), 3);
+    run(with_reward(none_dir, "none"), 3);
+    run(with_reward(plain_dir, nullptr), 3);
+    const std::string model = file_text(pose_dir + "/final_model.safetensors");
+    CHECK(model.size() > 100000);
+    CHECK(model == file_text(again_dir + "/final_model.safetensors"));
+    const std::string full_yaml = file_text(pose_dir + "/config_full.yaml");
+    for (const char *line : {"  human_pose_reward: 0.02\n", "  human_pose_reward_radius_m: 2.0\n",
+                             "  human_pose_reward_along_radius_m: 2.0\n", "  human_pose_critic_inputs: pose\n",
+                             "  shared_network: true\n", "  log_replay: true\n"}) {
+        if (full_yaml.find(line) == std::string::npos) test::note(std::format("config_full.yaml has no \"{}\"", line));
+        CHECK(full_yaml.find(line) != std::string::npos);
+    }
+
+    // the metrics: the replay workers' alone, and none in a run without the reward
+    for (const std::string &dir : {pose_dir, flag_dir, none_dir}) {
+        const std::vector<std::string> lines = lines_of(file_text(dir + "/metrics.jsonl"));
+        REQUIRE(lines.size() == 3u);
+        int with_share = 0;
+        for (const std::string &line : lines) {
+            CHECK(line.find("environment/human_pose_share") == std::string::npos);
+            CHECK(line.find("environment/reward_components/human_pose") == std::string::npos);
+            if (!has_key(line, "log_replay/human_pose_share")) continue;
+            ++with_share;
+            const double share = number_of(line, "log_replay/human_pose_share");
+            const double reward = number_of(line, "log_replay/reward_components/human_pose");
+            const double length = number_of(line, "log_replay/episode_length");
+            CHECK(share > 0.0 && share < 1.0);
+            // the episodes' mean reward against their mean length times their mean share: equal for episodes of one
+            // length, and never more than the whole rate for the longest episode (66 steps of 0.3 s)
+            CHECK(reward > 0.0 && reward <= 0.02 * 0.3 * 66.0);
+            test::note(std::format("{}: a replay ego earned {:.4f} per episode of {:.1f} steps, mean share {:.3f}",
+                                   fs::path(dir).filename().string(), reward, length, share));
+        }
+        CHECK(with_share > 0);
+    }
+    CHECK(file_text(plain_dir + "/metrics.jsonl").find("human_pose") == std::string::npos);
+
+    // the value head's weight of its own inputs
+    for (const auto &[dir, columns] : {std::pair{pose_dir, 7}, std::pair{flag_dir, 1}}) {
+        auto file = safetensors_read(dir + "/final_model.safetensors");
+        REQUIRE(file.has_value());
+        const TensorEntry *weight = file->find("critic_head.value_inputs.weight");
+        REQUIRE(weight != nullptr);
+        REQUIRE(weight->shape.size() == 2u);
+        CHECK_EQ(weight->shape[0], int64_t{64});  // policy.critic_hidden_size of the tiny configuration
+        const int64_t pad = weight->shape[1];
+        CHECK_EQ(pad, int64_t{8});  // the columns, padded for the kernel (policy.hpp, critic_input_pad)
+        const std::span<const float> values = tensor_entry_as_span<float>(*weight, "F32");
+        REQUIRE(static_cast<int64_t>(values.size()) == 64 * pad);
+        std::vector<int> moved(static_cast<size_t>(pad), 0);
+        bool finite_values = true;
+        for (int64_t row = 0; row < 64; ++row) {
+            for (int64_t column = 0; column < pad; ++column) {
+                const float value = values[static_cast<size_t>(row * pad + column)];
+                finite_values = finite_values && std::isfinite(value);
+                moved[static_cast<size_t>(column)] += value != 0.0f;
+            }
+        }
+        CHECK(finite_values);
+        for (int64_t column = 0; column < pad; ++column) {
+            if (column < columns) {
+                CHECK(moved[static_cast<size_t>(column)] > 0);
+            } else {
+                CHECK_EQ(moved[static_cast<size_t>(column)], 0);  // the padding meets no input
+            }
+        }
+    }
+    auto none = safetensors_read(none_dir + "/final_model.safetensors");
+    REQUIRE(none.has_value());
+    CHECK(none->find("critic_head.value_inputs.weight") == nullptr);
+    const std::string plain_model = file_text(plain_dir + "/final_model.safetensors");
+    CHECK(plain_model.size() == file_text(none_dir + "/final_model.safetensors").size());
+    CHECK(plain_model != file_text(none_dir + "/final_model.safetensors"));
+    CHECK(file_text(flag_dir + "/final_model.safetensors") != model);
+
+    // a relaunch continues with the same layout (its episodes start anew, so it is not the run of 3 epochs)
+    const std::string resume_dir = fresh_dir("trainer_human_pose_resume");
+    run(with_reward(resume_dir, "pose"), 2);
+    const std::string model_before = file_text(resume_dir + "/final_model.safetensors");
+    run(with_reward(resume_dir, "pose"), 1);
+    auto state = safetensors_read(resume_dir + "/trainer_state.safetensors");
+    REQUIRE(state.has_value());
+    CHECK_EQ(metadata_value(*state, "epoch"), "3");
+    CHECK(file_text(resume_dir + "/final_model.safetensors") != model_before);
+    auto resumed = safetensors_read(resume_dir + "/final_model.safetensors");
+    REQUIRE(resumed.has_value());
+    CHECK(resumed->find("critic_head.value_inputs.weight") != nullptr);
 }
 
 // Off means off: while extensions.log_replay is false its other settings are not read, whatever they say.

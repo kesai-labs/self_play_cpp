@@ -195,6 +195,10 @@ void collect_cross_field_violations(const TrainerConfig &config, std::vector<std
             "train.use_value_bootstrapping: false needs extensions.log_replay_truncate_at_route_end=false in a training "
             "with log replay (the goal at a route's end is then paid, with a terminal: "
             "extensions.log_replay_retire_at_route_end)");
+    // only a log-replay ego has a logged pose: without replay workers the reward pays nobody
+    require(violations, config.extensions.log_replay || !(config.env.human_pose_reward > 0.0),
+            "env.human_pose_reward: above 0 needs extensions.log_replay=true (self-play has no logged pose to pay "
+            "for)");
     // the replay goals' spacing, a null end being env's (as tape_worker.cpp's replay_source_open takes it)
     const double replay_min_spacing = config.extensions.log_replay_min_goal_spacing.value_or(config.env.min_goal_spacing);
     const double replay_max_spacing = config.extensions.log_replay_max_goal_spacing.value_or(config.env.max_goal_spacing);
@@ -236,6 +240,12 @@ void collect_unsupported_settings(const TrainerConfig &config, std::vector<std::
                 || (policy.backbone_activation == Activation::relu && !policy.fp32_heads),
             "extensions.shared_network: true (one backbone for actor and critic) is implemented for "
             "policy.backbone_activation=relu with policy.fp32_heads=false only");
+    // the value head's own inputs are implemented for the shared network (src/policy/policy.hpp)
+    require(violations,
+            config.extensions.shared_network || !(config.env.human_pose_reward > 0.0)
+                || config.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_NONE,
+            "env.human_pose_critic_inputs: flag and pose need extensions.shared_network=true (the value head's own "
+            "inputs are implemented for the shared network only); none trains without them");
     require(violations,
             config.extensions.fp8_emulation == Fp8EmulationKind::disabled
                 || (policy.backbone_activation == Activation::relu && !policy.fp32_heads),

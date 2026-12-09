@@ -102,6 +102,11 @@ and `runtime.pin_workers` (auto: pin when the rank was bound to its GPU's socket
   keeps the run's reward mode, so its rows carry the value head's own columns and the policy loads with the run's
   extra weight; the episodes are the benchmark's scenarios, and each reports the evaluation's keys and the four
   `carl/*_share` keys, also in `details/episode_metrics.csv` (`a_run_trained_with_the_carl_reward_is_evaluated`).
+- **A run with `env.human_pose_reward`** (`sim/README.md`, "The human's pose in log replay") likewise: the benchmark's
+  env keeps the option, its rows end in the value head's seven columns (or one), all 0 because a self-play agent has
+  no log, and the policy loads with the run's extra weight. Each episode's log has 46 keys, of which the option's two
+  and the CaRL mode's four in front of them are "no metric" (empty in `details/episode_metrics.csv`)
+  (`a_run_trained_with_the_human_pose_reward_is_evaluated`).
 
 ## Not ported
 

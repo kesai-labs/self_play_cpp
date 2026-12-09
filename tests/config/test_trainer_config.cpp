@@ -426,6 +426,82 @@ TEST_CASE(log_replay_is_on_by_default_and_has_ten_settings_of_its_own) {
     CHECK(config_validate(all_terminal).has_value());
 }
 
+// The reward at the human's logged pose (env.human_pose_reward and three more env keys, ours, 2026-12-09): off by
+// default, written with the env keys after carl_share_length_m, read back. With the reward on it needs log replay
+// (only a replay ego has a logged pose), and the value head's own columns (flag, pose) need the shared network; none
+// does not.
+TEST_CASE(the_human_pose_reward_is_off_by_default_and_needs_log_replay_and_for_its_critic_inputs_the_shared_network) {
+    const char *needs_replay = "env.human_pose_reward: above 0 needs extensions.log_replay=true";
+    const char *needs_shared = "env.human_pose_critic_inputs: flag and pose need extensions.shared_network=true";
+    TrainerConfig config;
+    CHECK_EQ(config.env.human_pose_reward, 0.0);
+    CHECK_EQ(config.env.human_pose_reward_radius_m, 2.0);
+    CHECK_EQ(config.env.human_pose_reward_along_radius_m, 2.0);
+    CHECK(config.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_POSE);
+    const char *default_lines = "  carl_share_length_m: 0.0\n  human_pose_reward: 0.0\n"
+                                "  human_pose_reward_radius_m: 2.0\n  human_pose_reward_along_radius_m: 2.0\n"
+                                "  human_pose_critic_inputs: pose\n";
+    CHECK(config_to_yaml(config, true).find(default_lines) != std::string::npos);
+    CHECK(config_to_yaml(config, false).find(default_lines) != std::string::npos);
+
+    for (const char *assignment : {"env.human_pose_reward=0.0025", "env.human_pose_reward_radius_m=1.5",
+                                   "env.human_pose_reward_along_radius_m=3.0", "env.human_pose_critic_inputs=flag"}) {
+        ConfigResult applied = config_apply_override(config, assignment);
+        if (!applied) test::note(applied.error());
+        CHECK(applied.has_value());
+    }
+    CHECK_EQ(config.env.human_pose_reward, 0.0025);
+    CHECK_EQ(config.env.human_pose_reward_radius_m, 1.5);
+    CHECK_EQ(config.env.human_pose_reward_along_radius_m, 3.0);
+    CHECK(config.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG);
+    CHECK(!config_apply_override(config, "env.human_pose_critic_inputs=banana").has_value());
+    CHECK(config.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG);  // a refused value changes nothing
+    REQUIRE(config_apply_override(config, "env.human_pose_critic_inputs=none").has_value());
+    CHECK(config.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_NONE);
+    REQUIRE(config_apply_override(config, "env.human_pose_critic_inputs=pose").has_value());
+    CHECK(config.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_POSE);
+    ConfigResult valid = config_validate(config);  // the defaults have log replay and the shared network
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+
+    // the file reads back
+    REQUIRE(config_apply_override(config, "env.human_pose_critic_inputs=flag").has_value());
+    TrainerConfig reloaded;
+    ConfigResult loaded = config_load_yaml_text(reloaded, config_to_yaml(config, true), "round trip");
+    if (!loaded) test::note(loaded.error());
+    REQUIRE(loaded.has_value());
+    CHECK_EQ(reloaded.env.human_pose_reward, 0.0025);
+    CHECK_EQ(reloaded.env.human_pose_reward_radius_m, 1.5);
+    CHECK_EQ(reloaded.env.human_pose_reward_along_radius_m, 3.0);
+    CHECK(reloaded.env.human_pose_critic_inputs == SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG);
+    CHECK(key_values_of(reloaded) == key_values_of(config));
+
+    // the reward needs log replay, whatever the critic's inputs; off, nothing is asked of replay
+    TrainerConfig self_play = config;
+    self_play.extensions.log_replay = false;
+    CHECK(error_mentions(config_validate(self_play), needs_replay));
+    self_play.env.human_pose_critic_inputs = SIM_HUMAN_POSE_CRITIC_INPUTS_NONE;
+    CHECK(error_mentions(config_validate(self_play), needs_replay));
+    self_play.env.human_pose_reward = 0.0;
+    CHECK(!error_mentions(config_validate(self_play), needs_replay));
+
+    // two networks: flag and pose are refused with the reward on, none is not, and with the reward off neither is
+    for (const SimHumanPoseCriticInputs inputs :
+         {SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG, SIM_HUMAN_POSE_CRITIC_INPUTS_POSE, SIM_HUMAN_POSE_CRITIC_INPUTS_NONE}) {
+        TrainerConfig two_networks = config;
+        two_networks.extensions.shared_network = false;
+        two_networks.env.human_pose_critic_inputs = inputs;
+        const bool own_columns = inputs != SIM_HUMAN_POSE_CRITIC_INPUTS_NONE;
+        CHECK_EQ(error_mentions(config_validate(two_networks), needs_shared), own_columns);
+        CHECK(!error_mentions(config_validate(two_networks), needs_replay));
+        two_networks.env.human_pose_reward = 0.0;
+        CHECK(!error_mentions(config_validate(two_networks), needs_shared));
+        TrainerConfig shared = config;
+        shared.env.human_pose_critic_inputs = inputs;
+        CHECK(!error_mentions(config_validate(shared), needs_shared));
+    }
+}
+
 // runtime.worker_executors is not in the reference: on by default (user decision of 2026-11-25), only
 // config_full.yaml carries it, and it is valid with every runtime.pin_workers: a rank whose workers are not pinned
 // has no executors and says so in its log (tests/ppo/test_trainer.cpp, tests/ppo/test_multi_rank.cpp).

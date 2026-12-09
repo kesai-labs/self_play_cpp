@@ -222,8 +222,8 @@ PolicyShape policy_shape(const PolicyObservationLayout &observation, const Polic
               critic_column + observation.critic_feature_count, observation.row_float_count);
     SPC_CHECK(observation.valid_count_feature_count == 4, "expected four valid-count columns");
     SPC_CHECK(observation.critic_feature_count == 0 || design.shared_network,
-              "value-head-only inputs (env.reward_mode: carl) are implemented for the shared network only "
-              "(extensions.shared_network: true)");
+              "value-head-only inputs (env.reward_mode: carl, env.human_pose_reward) are implemented for the shared "
+              "network only (extensions.shared_network: true)");
     shape.critic_input_column = critic_column;
     shape.critic_input_pad = (observation.critic_feature_count + 7) / 8 * 8;
 

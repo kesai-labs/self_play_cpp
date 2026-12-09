@@ -74,6 +74,10 @@ struct Log {
     // (CARL_* order), the episode's log in carl_share the sum over its agents of each agent's share (add_log)
     float carl_distance;
     float carl_share[CARL_STATE_PENALTIES];
+    // human_pose_reward (ours): the reward's sum, and the mean over an agent's steps of the share of the reward's
+    // maximum it earned (an agent's log holds the sum over its steps; add_log divides)
+    float reward_human_pose;
+    float human_pose_share;
 };
 
 struct GridMapEntity {
@@ -239,6 +243,13 @@ struct Drive {
     int carl_gigaflow_penalties; // GigaFlow's four infraction penalties too (compute_rewards_carl)
     float carl_velocity_reward;
     float carl_share_length_m; // wrong way and overspeed: shares over this fixed length, 0 the ride's (carl_ride_share)
+    // Ours, not the reference's ("The human's pose in log replay" below): the reward per second of an agent at its
+    // log's pose (0: off), the distances across and along the human's heading at which it reaches 0, and which of the
+    // value head's own columns go with it (HUMAN_POSE_CRITIC_INPUTS_*; read only with the reward on)
+    float human_pose_reward;
+    float human_pose_reward_radius_m;
+    float human_pose_reward_along_radius_m;
+    int human_pose_critic_inputs;
     int reward_conditioning;
     int reward_randomization;
     float goal_radius;
@@ -2206,6 +2217,8 @@ static void add_log(Drive *env) {
                 episode_log.carl_share[k] += distance > 0.0f ? env->logs[i].carl_share[k] / distance : 0.0f;
             }
         }
+        episode_log.reward_human_pose += env->logs[i].reward_human_pose;
+        episode_log.human_pose_share += env->logs[i].human_pose_share / safe_timestep;
         episode_log.n += 1;
     }
 
@@ -3630,9 +3643,21 @@ static inline int traffic_control_feature_count(const Drive *env) {
         + (env->obs_traffic_light_yellow_remaining ? TRAFFIC_CONTROL_YELLOW_REMAINING_FEATURES : 0);
 }
 
-// The value head's own columns at the end of a row (write_carl_critic_obs): CaRL mode only
+// The value head's own columns for the human's pose (write_human_pose_critic_obs): with human_pose_reward on, the
+// ones human_pose_critic_inputs names
+static inline int human_pose_critic_feature_count(const Drive *env) {
+    if (!(env->human_pose_reward > 0.0f)) {
+        return 0;
+    }
+    return env->human_pose_critic_inputs == HUMAN_POSE_CRITIC_INPUTS_POSE   ? HUMAN_POSE_CRITIC_POSE_FEATURES
+        : env->human_pose_critic_inputs == HUMAN_POSE_CRITIC_INPUTS_FLAG ? HUMAN_POSE_CRITIC_FLAG_FEATURES
+                                                                         : 0;
+}
+
+// The value head's own columns at the end of a row: CaRL mode's (write_carl_critic_obs), then the human's pose
+// (write_human_pose_critic_obs)
 static inline int critic_feature_count(const Drive *env) {
-    return env->reward_mode == REWARD_MODE_CARL ? CARL_CRITIC_FEATURES : 0;
+    return (env->reward_mode == REWARD_MODE_CARL ? CARL_CRITIC_FEATURES : 0) + human_pose_critic_feature_count(env);
 }
 
 static int compute_observation_size(Drive *env) {
@@ -4654,6 +4679,104 @@ static int write_carl_critic_obs(Drive *env, Agent *ego, float *obs, int obs_idx
     return obs_idx;
 }
 
+// ---- The human's pose in log replay (human_pose_reward; ours, not the reference's; user, 2026-12-09;
+// sim/README.md "The human's pose in log replay")
+// In replay mode an agent with a log is paid for being where its log is at the same step: human_pose_reward per second
+// at the logged pose, falling linearly to 0 at human_pose_reward_radius_m across the human's heading and
+// human_pose_reward_along_radius_m along it. The distance is the mean over the four corners of the agent's box of the
+// way from the corner at the agent's pose to the same corner at the logged pose, each way measured in radii: its
+// part along the human's heading divided by the one radius, its part across by the other. So a turned box counts
+// too, without an angle in the formula, and with equal headings and equal radii it is the centres' distance over the
+// radius. The actor's columns do not show the logged pose: the policy has to tell from the traffic where a human
+// would be. The value head gets its own columns for it (write_human_pose_critic_obs), because a self-play row has no
+// such reward and what a replay row still earns depends on the logged pose.
+typedef struct {
+    int valid;           // the agent has a logged pose at this step; everything below is 0 without one
+    float share;         // max(0, 1 - the corners' mean distance in radii): the share of human_pose_reward this step
+    float ahead_m;       // the human's centre in the agent's frame
+    float left_m;
+    float sin_heading;   // of the human's heading minus the agent's
+    float cos_heading;
+    float speed_gain_mps; // the human's logged speed minus the agent's signed speed
+} HumanPose;
+
+static void human_pose_relation(const Drive *env, const Agent *agent, HumanPose *out) {
+    *out = (HumanPose) {0};
+    const int t = env->timestep;
+    if (env->simulation_mode != SIMULATION_MODE_REPLAY || agent->log_trajectory_x == NULL || t < 0
+        || t >= agent->trajectory_size || agent->log_valid[t] == 0) {
+        return;
+    }
+    const float human_heading = agent->log_heading[t];
+    const float human_cos = cosf(human_heading);
+    const float human_sin = sinf(human_heading);
+    const float dx = agent->sim_x - agent->log_trajectory_x[t];
+    const float dy = agent->sim_y - agent->log_trajectory_y[t];
+    // the agent's centre in the human's frame, and the agent's heading minus the human's
+    const float centre_along = dx * human_cos + dy * human_sin;
+    const float centre_across = dy * human_cos - dx * human_sin;
+    const float turn_cos = agent->cos_heading * human_cos + agent->sin_heading * human_sin;
+    const float turn_sin = agent->sin_heading * human_cos - agent->cos_heading * human_sin;
+    const float half_length = 0.5f * agent->sim_length;
+    const float half_width = 0.5f * agent->sim_width;
+    float radii_sum = 0.0f;
+    for (int corner = 0; corner < 4; corner++) {
+        // a corner in the box's frame; turned by the headings' difference it is where the agent's box has it, seen
+        // from the human's box
+        const float box_x = (corner == 0 || corner == 1) ? half_length : -half_length;
+        const float box_y = (corner == 0 || corner == 3) ? half_width : -half_width;
+        const float along = centre_along + (turn_cos - 1.0f) * box_x - turn_sin * box_y;
+        const float across = centre_across + turn_sin * box_x + (turn_cos - 1.0f) * box_y;
+        const float along_radii = along / env->human_pose_reward_along_radius_m;
+        const float across_radii = across / env->human_pose_reward_radius_m;
+        radii_sum += sqrtf(along_radii * along_radii + across_radii * across_radii);
+    }
+    out->valid = 1;
+    out->share = fmaxf(1.0f - 0.25f * radii_sum, 0.0f);
+    out->ahead_m = -(dx * agent->cos_heading + dy * agent->sin_heading);
+    out->left_m = dx * agent->sin_heading - dy * agent->cos_heading;
+    out->sin_heading = -turn_sin;
+    out->cos_heading = turn_cos;
+    const float human_vx = agent->log_velocity_x[t];
+    const float human_vy = agent->log_velocity_y[t];
+    out->speed_gain_mps = sqrtf(human_vx * human_vx + human_vy * human_vy) - agent->sim_speed_signed;
+}
+
+// The value head's own columns for the human's pose (human_pose_critic_feature_count; constants.h says what they
+// hold), behind write_carl_critic_obs's. Zeros for an agent without a logged pose at this step: every self-play row.
+static int write_human_pose_critic_obs(const Drive *env, const Agent *ego, float *obs, int obs_idx) {
+    const int feature_count = human_pose_critic_feature_count(env);
+    if (feature_count == 0) {
+        return obs_idx;
+    }
+    HumanPose human;
+    human_pose_relation(env, ego, &human);
+    obs[obs_idx++] = human.valid ? 1.0f : 0.0f;
+    if (feature_count == HUMAN_POSE_CRITIC_FLAG_FEATURES) {
+        return obs_idx;
+    }
+    obs[obs_idx++] = human.share;
+    obs[obs_idx++] = human.ahead_m / (fabsf(human.ahead_m) + HUMAN_POSE_OFFSET_HALF_M);
+    obs[obs_idx++] = human.left_m / (fabsf(human.left_m) + HUMAN_POSE_OFFSET_HALF_M);
+    obs[obs_idx++] = human.sin_heading;
+    obs[obs_idx++] = human.cos_heading;
+    obs[obs_idx++] = human.speed_gain_mps / (fabsf(human.speed_gain_mps) + HUMAN_POSE_SPEED_HALF_MPS);
+    return obs_idx;
+}
+
+// human_pose_reward: per second, as GigaFlow's other shaping terms; nothing in self-play, where no agent has a log
+static void compute_reward_human_pose(Drive *env, int i, const Agent *agent, Log *agent_log) {
+    if (!(env->human_pose_reward > 0.0f)) {
+        return;
+    }
+    HumanPose human;
+    human_pose_relation(env, agent, &human);
+    const float reward = env->human_pose_reward * env->dt * human.share;
+    env->rewards[i] += reward;
+    agent_log->reward_human_pose += reward;
+    agent_log->human_pose_share += human.share;
+}
+
 static void compute_rewards(Drive *env, int i) {
     int agent_idx = env->active_agent_indices[i];
     Agent *agent = &env->agents[agent_idx];
@@ -4664,6 +4787,7 @@ static void compute_rewards(Drive *env, int i) {
     } else {
         compute_rewards_gigaflow(env, i, agent, agent_log);
     }
+    compute_reward_human_pose(env, i, agent, agent_log);
 
     agent_log->episode_return += env->rewards[i];
 
@@ -5150,6 +5274,7 @@ static void compute_observations(Drive *env) {
         obs[obs_idx++] = (float) partner_count;
         obs[obs_idx++] = (float) traffic_control_count;
         obs_idx = write_carl_critic_obs(env, ego, obs, obs_idx);
+        obs_idx = write_human_pose_critic_obs(env, ego, obs, obs_idx);
         assert(obs_idx == obs_per_agent);
     }
 }

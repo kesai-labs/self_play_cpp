@@ -41,7 +41,8 @@ extern "C" {
 /* One agent's observation row (drive.py num_obs, drive.h compute_observation_size), float32, column order:
  * ego, context (reward coefficients when reward_conditioning, then num_goals * goal features), partner slots,
  * lane slots, boundary slots, traffic-control slots, valid counts (lane, boundary, partner, traffic control), and
- * in reward_mode carl the value head's own columns (drive.h write_carl_critic_obs; not the reference's). */
+ * the value head's own columns (not the reference's): reward_mode carl's (drive.h write_carl_critic_obs), then
+ * human_pose_reward's (write_human_pose_critic_obs). */
 typedef struct SimObservationLayout {
     int ego_feature_count;                 /* EGO_FEATURES */
     int reward_coefficient_count;          /* NUM_REWARD_COEFS when reward_conditioning, else 0 */
@@ -59,8 +60,9 @@ typedef struct SimObservationLayout {
     int traffic_control_type_count;        /* NUM_TRAFFIC_CONTROL_TYPES */
     int traffic_control_state_count;       /* NUM_TRAFFIC_CONTROL_STATES */
     int valid_count_feature_count;         /* OBS_VALID_COUNT_FEATURES */
-    int critic_feature_count;              /* CARL_CRITIC_FEATURES in reward_mode carl, else 0: for the value head
-                                              only, never the actor's input */
+    int critic_feature_count;              /* CARL_CRITIC_FEATURES in reward_mode carl, plus with human_pose_reward
+                                              the columns human_pose_critic_inputs names (1 or 7); else 0: for the
+                                              value head only, never the actor's input */
     int row_float_count;                   /* sum of all the above blocks */
 } SimObservationLayout;
 
@@ -323,9 +325,12 @@ void sim_test_red_light_relation(const SimVecEnv *vec, int env_idx, int agent_id
  * compute_eval_metrics is set. Ours, not the reference's: in reward_mode carl the four keys carl/<penalty>_share
  * come last (the mean over agents of the share of an agent's distance spent in that state penalty, weighted by
  * severity: drive.h carl_state_severities), and the eval-only keys before them are NaN without compute_eval_metrics
- * (keys are positional; a NaN value is no metric: env/env_metrics.cpp). sim_log_key_count gives the reference's
- * counts; a carl-mode log has SIM_LOG_KEY_CAPACITY values. */
-#define SIM_LOG_KEY_CAPACITY 44
+ * (keys are positional; a NaN value is no metric: env/env_metrics.cpp). With human_pose_reward two more keys come
+ * behind those (the keys before them NaN where their option is off): reward_components/human_pose, the reward's sum
+ * over an episode, and human_pose_share, the mean over an agent's steps of the share of the reward's maximum it earned
+ * (1: always at the logged pose); both NaN outside replay mode, where no agent has a log. sim_log_key_count gives the
+ * reference's counts; a carl-mode log has 44 values, one with human_pose_reward SIM_LOG_KEY_CAPACITY. */
+#define SIM_LOG_KEY_CAPACITY 46
 int sim_log_key_count(int compute_eval_metrics);
 const char *sim_log_key_name(int key_idx);
 /* Values of one my_log dict, as the float32 values the binding hands to Python: values[k] belongs to key k. */

@@ -477,6 +477,28 @@ TEST_CASE(the_carl_reward_mode_equals_the_references) {
     CHECK_EQ(differing_steps_with_float16_transport(config, 10, 300), 0);
 }
 
+TEST_CASE(the_human_pose_columns_equal_the_references) {
+    // ours (sim/README.md "The human's pose in log replay"): with env.human_pose_reward on, every row ends in the
+    // value head's columns for the logged human's pose, alone (seven, or one for `flag`) and behind the CaRL reward
+    // mode's nine, in both transports. Self-play agents have no log: the columns are 0 and the reward pays nothing
+    // (tests/replay/test_replay_tape.cpp has the replay egos, whose columns and reward are not 0).
+    SimEnvConfig config = base_config();
+    config.human_pose_reward = 0.0025;
+    SimObservationLayout layout{}, plain_layout{};
+    SimEnvConfig plain = base_config();
+    sim_observation_layout(&config, &layout);
+    sim_observation_layout(&plain, &plain_layout);
+    CHECK_EQ(layout.row_float_count, plain_layout.row_float_count + 7);
+    check_identical(config, 12, 300, "human pose");
+    CHECK_EQ(differing_steps_with_float16_transport(config, 13, 300), 0);
+    config.human_pose_critic_inputs = SIM_HUMAN_POSE_CRITIC_INPUTS_FLAG;
+    check_identical(config, 14, 300, "human pose flag");
+    CHECK_EQ(differing_steps_with_float16_transport(config, 15, 300), 0);
+    config.human_pose_critic_inputs = SIM_HUMAN_POSE_CRITIC_INPUTS_POSE;
+    config.reward_mode = SIM_REWARD_MODE_CARL;
+    check_identical(config, 16, 300, "human pose behind the carl reward mode's columns");
+}
+
 TEST_CASE(more_partner_slots_than_the_one_pass_selection_holds_equal_the_references) {
     // 40 slots: the one-pass selection declines (its buffer has 32 lanes) and the vector selection with the
     // reference's swaps runs inside a simulation, not only on the synthetic lists above

@@ -96,6 +96,10 @@ env:
   carl_gigaflow_penalties: false
   carl_velocity_reward: 0.0
   carl_share_length_m: 0.0
+  human_pose_reward: 0.0
+  human_pose_reward_radius_m: 2.0
+  human_pose_reward_along_radius_m: 2.0
+  human_pose_critic_inputs: pose
   map_dir: maps/carla_128_affine_aug
   num_maps: 128
   allow_map_subset: false
