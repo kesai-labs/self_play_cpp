@@ -44,6 +44,9 @@ def tidy_route_run(route_dir, routes_dir, details_dir, keep):
                 continue
             freed_bytes += remove(path)
             deleted_count += 1
+    for path in sorted((route_dir / layout.OBS_HTML_DIR).glob(layout.REPLAY_PART_GLOB)):
+        freed_bytes += remove(path)  # a long route's further replay files: the pages embed them, as the first
+        deleted_count += 1
     for path in sorted(route_dir.glob(EVALUATOR_LOG_GLOB)):
         freed_bytes += append_log(path, details_dir / EVALUATORS_LOG, f"{route_dir.name} {path.name}")
     server_log_count, server_log_bytes = remove_all(sorted(route_dir.glob(SERVER_LOG_GLOB)))

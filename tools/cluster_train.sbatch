@@ -28,8 +28,9 @@
 # sequentially then they dont need to requeue"): with EVALUATE=1 in the submitting shell (sbatch hands its environment
 # to the job) the job runs the run's evaluations one after the other once the training has finished
 # (eval/scripts/kesai/run_evals_in_job.sh: nuPlan reactive and non-reactive, self-play, longest6 v2 and AlpaSim, about
-# 80 minutes on an 8-GPU node, each reporting to wandb at its end), so they need no node of their own:
-#   EVALUATE=1 sbatch --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=0 --time=<the training's + 3 h> --requeue \
+# 80 minutes on an 8-GPU node, then CARLA's Town13 validation, which takes as long as its slowest route, up to two
+# hours; each reporting to wandb at its end), so they need no node of their own:
+#   EVALUATE=1 sbatch --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=0 --time=<the training's + 5 h> --requeue \
 #          --open-mode=append tools/cluster_train.sbatch train.data_dir=experiments/<name> run_name=<name> ...
 # --mem=0: the evaluations ask for all of a node's memory (AlpaSim alone for 400 GB). One node, and the run directory
 # must be named. "Finished" is the trainer's mark training_finished.txt in the run directory (TRAINING_FINISHED_FILE_NAME,

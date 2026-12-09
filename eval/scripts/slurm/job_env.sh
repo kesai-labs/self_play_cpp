@@ -1,7 +1,7 @@
 # Environment of the scripts/slurm jobs, sourced after the #SBATCH block by a job submitted from the checkout root:
 #   source scripts/slurm/job_env.sh || exit 1
 # Sets PD (this checkout) and SLURM_CPUS_PER_TASK (the node's CPUs: the jobs take whole nodes), raises the open-file limit
-# and defines numa_pin_for_gpu and pick_port_base.
+# and defines numa_pin_for_gpu, pick_port_base and claim_port_base.
 # Every Python step of a job names its interpreter itself (the conda environments of CARLA and nuPlan, AlpaSim's own
 # .venv); the reference's VENV (its .venv, then on the cluster the reference checkout's) went on 2026-11-25.
 PD=${PD:-${SLURM_SUBMIT_DIR:-$PWD}}
@@ -43,6 +43,46 @@ pick_port_base() {
         done
         [ "$busy" = 0 ] && { echo "$base"; return 0; }
         echo "port base $base: port $busy is in use, trying the next range" >&2
+    done
+    return 1
+}
+
+# Claims a port range for a CARLA job that may share its node with another one (longest6 v2 asks for part of a node
+# since 2026-12-09), also when both start in the same second, before either's servers listen:
+#   claim_port_base <workers> <base>...   sets PORT_BASE to the first base that is free; returns 1 when none is
+# A node's ranges are slots of 32 workers (rpc and streaming ports base..base+1599, traffic manager base+6000..
+# base+7599): 12000, 14000, 22000 and 24000 interleave without touching. A job of up to 32 workers takes the slot of
+# its base, a larger one also the slot 2000 above (64 workers from 12000 or 22000 reach into it). A slot is taken with
+# a flock on $PORT_LOCK_DIR/spc_carla_ports_<node>_<base>.lock, which the calling shell and what it starts hold until
+# they have ended; the empty lock files stay. PORT_LOCK_DIR must be a folder that every job of the node sees: the
+# default /dev/shm is one only where jobs share it. On kesai Slurm gives every job a /dev/shm and /tmp of its own
+# (two jobs that started together both took 12000: jobs 14747 and 14748), so cluster_env.sh names a folder of the
+# project there. A base whose ports something listens on is passed over, as by pick_port_base. Not in the reference.
+PORT_LOCK_DIR=${PORT_LOCK_DIR:-/dev/shm}
+claim_port_base() {
+    local workers=$1 base slot fd file held tried=" " node
+    shift
+    node=$(hostname -s)
+    mkdir -p "$PORT_LOCK_DIR" 2>/dev/null
+    for base in "$@"; do
+        [[ "$tried" == *" $base "* ]] && continue
+        tried+="$base "
+        local slots=("$base") fds=()
+        [ "$workers" -gt 32 ] && slots+=("$((base + 2000))")
+        held=1
+        for slot in "${slots[@]}"; do
+            file=$PORT_LOCK_DIR/spc_carla_ports_${node}_$slot.lock
+            { exec {fd}>> "$file"; } 2>/dev/null \
+                || { echo "claim_port_base: cannot open $file (PORT_LOCK_DIR: a folder that every CARLA job of the node sees and can write to)" >&2; return 1; }
+            fds+=("$fd")
+            flock -n "$fd" || { held=0; break; }
+        done
+        if [ "$held" = 1 ]; then
+            pick_port_base "$workers" "$base" > /dev/null && { PORT_BASE=$base; return 0; }
+        else
+            echo "port base $base: another CARLA job of this node holds it, trying the next range" >&2
+        fi
+        for fd in "${fds[@]}"; do exec {fd}>&-; done
     done
     return 1
 }

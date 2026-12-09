@@ -89,6 +89,15 @@ logged pose, and with `pose` the human's pose relative to the ego. It needs `ext
 columns the shared network. The evaluations keep the option as they keep a run's other env keys: their agents have no
 log, so the columns are 0 and nothing is paid. `docs/history/human_pose_reward.md` ("A reward for being where the human is") has the local
 tests and the full run `k_0154_1000` (0.01 per second, training since 2026-12-09).
+How strong (measured 2026-12-09; the same file, the item on the strength): the rate is what a second on the pose pays, so
+a replay episode of 19.65 s earns at most 19.65 times it and, at the share of 0.26 that a run at 0.01 reaches, 5 times
+it. 0.01 is 12 % of the episode's goal reward (0.43) and 0.085 equals it. A probe of 300 epochs from a trained model:
+0.1 raises the share from 0.27 to 0.38 and leaves self-play alone, 0.3 reaches 0.43 and costs self-play 13 % of its
+return, 1.0 reaches no more than 0.3 does and costs 63 %, 10 stops self-play within five epochs. Self-play pays for a
+reward it never receives because the advantage filter's threshold is 1 % of the largest |advantage| of all rows and a
+minibatch's advantages are normalised together: the rows that earn more take the update (at 1.0 four of five kept rows
+are replay rows, which are a fifth of all rows). Full runs at 0.1, 0.3 and 1.0: `k_0156_1000`, `k_0157_1000` and
+`k_0158_1000` (section 12).
 
 `extensions.truncation_value_max=<value>` (ours; user, 2026-12-09; default null, off; `ExtensionConfig` in
 `src/config/trainer_config.hpp`) bounds what a truncated step pays: its reward gets `gamma x min(V, the bound)` in
@@ -106,7 +115,13 @@ filter's largest advantage about 18 (`k_0151_1000`'s final model): 30 almost nev
 through costs the filter little (single rows of 75 to 150 cost `k_0154_1000` a tenth of its kept fraction, rows of
 200 and more nine tenths). After a change to the size of the rewards, to the discount or to how often a goal comes
 (goal spacings, speeds), choose it anew from a healthy run's largest values: too low and it cuts values that are real,
-too high and it bounds nothing. A run prints the bound at its start, with a warning when `env.reward_goal`,
+too high and it bounds nothing. **A stronger `env.human_pose_reward` is no reason to raise it** (a probe, not yet a
+full run). It makes replay values above 30 real (an ego on the pose earns 300 times the rate at this gamma), but what
+the bound protects is the filter, whose scale the rest of the training sets: in the probe of 2026-12-09 a bound raised
+with the reward (330 at 1.0 per second) let the largest advantage climb to 53 and rising where 30 held it at 36,
+self-play's return fell to a quarter of the other arm's, and the share earned was the same. With 30 a replay value
+stays below 30 plus what the episode still pays, and the runs of the stronger reward keep it (`k_0156_1000` to
+`k_0158_1000`). A run prints the bound at its start, with a warning when `env.reward_goal`,
 `env.reward_mode`, `train.normalize_rewards` or `train.gamma` are not the ones 30 was chosen for
 (`config_truncation_value_max_text`); the goal spacings it does not check.
 

@@ -208,3 +208,155 @@ the order they had. Add to the log as the work goes on.
     0.2, no fall of return and speed after epoch 2,189; then the evaluations answer what `k_0154_1000` could not,
     whether the human-pose reward helps. A value pinned at 30 for many scenes would show as a kept fraction that
     falls slowly instead of suddenly.
+- **The final models of `k_0154_1000` and `k_0151_1000` on the same replay scenes: the reward brings the policy a
+  little closer to its human** (user, 2026-12-09: "make me another report like this where you show the policy at the
+  end of training in the log replay scenes with lr=0 (neurec and nuPlan) for the model k_0154_1000 I want to know
+  whether the human reward helped the policy to drive closer to the human log"; the report with 100 replays is the
+  artifact https://claude.ai/artifact/6JBK24Apg74dkRrx9uQUSx, the one it follows is `k_0151_1000`'s of
+  `highway_130.md`).
+  - *How.* The program that made `k_0151_1000`'s pages exists only on the dev PC, so it was written again as a scratch
+    program, `experiments/scratch/training_replays_0154/` (this computer and the cluster): `training_replays.cpp`
+    (tape workers of `src/env`, the CPU policy of `src/cosim`, the page writer of `src/eval`) and two read-only
+    functions appended to `sim/sim.c` (`sim_page_hooks.c.inc`), built in the scratch tree
+    `experiments/scratch/trees/training_replays_0154` (a copy of `k_0154_1000`'s tree `human_pose`). Both models play
+    the same list of scenarios and seeds, with the same random number for each sampled action (a hash of scenario,
+    seed and step), the first staggered episode of a row is not recorded, scenes whose start is not on the road are
+    left out. `play.sbatch` (CPU only, `low`, `rtx-01`, 100 CPUs, store staged to `/dev/shm`): trial job 14738 did not
+    build (a name used twice), 14739 (300 episodes) showed the tape's episode log has no metres driven (now the
+    recorded path's length), job 14741 is the run: 12,000 nuPlan scenarios drawn at random and the 1,739 NuRec scenes
+    three times, 2 min 38 s for both models and the pages. `analyse.py` pairs the episodes (differences with their
+    standard error over the scenes), `build_report.py` makes the artifact's files.
+  - *Checks.* The pages pass reproduces the statistics pass exactly (50 of 50 episodes per model); the sum of the
+    program's share equals the simulator's `human_pose_share_sum` in every episode (largest difference 0.007, the
+    printed digits); the share over the paid steps of a 90/10 mix is 0.257, the training logged 0.26;
+    `k_0151_1000`'s nuPlan return is 0.244 (0.225 in its own report of 3,000 episodes), its collisions 0.81 % (1.33 %).
+    At-fault collisions are not available: training runs without `compute_eval_metrics`.
+  - *Numbers* (mean over the scenes, with the reward against without, difference ± standard error):
+
+    | | nuPlan (11,837 episodes) | NuRec (5,178 episodes, 1,726 scenes) |
+    |---|---|---|
+    | share of the 2 m cone, start frame included | 0.281 / 0.244, +0.038 ± 0.001 | 0.144 / 0.120, +0.025 ± 0.002 |
+    | time within 2 m of the human | 38.6 % / 34.7 % | 21.8 % / 18.2 % |
+    | mean distance to the human | 19.6 / 21.4 m, −1.8 ± 0.1 | 27.2 / 29.7 m, −2.5 ± 0.4 |
+    | distance after 2 s, 6 s, 19.8 s | 1.44 / 1.67, 9.0 / 10.0, 47.4 / 50.0 m | 1.61 / 1.99, 12.1 / 14.3, 64.2 / 66.8 m |
+    | lead over the human | 14.5 / 16.0 m | 10.6 / 16.3 m |
+    | speed (the human's) | 6.36 / 6.49 m/s (4.32) | 11.53 / 12.04 m/s (10.50) |
+    | scenes in which it is the closer one | 58 % | 62 % |
+    | goals | 0.378 / 0.392 | 0.825 / 0.869 |
+    | return without the new reward | 0.214 / 0.244 | 0.791 / 0.852 |
+    | ends in a collision | 1.85 % / 0.81 % | 0.50 % / 0.12 % |
+    | ends at a red light | 0.40 % / 0.16 % | none |
+    | stuck (within 2 m for 5 s while the human drives 15 m) | 1.39 % / 1.58 % | 2.76 % / 1.33 % |
+
+  - *Reading.* The gain is real and small: it appears in the first 2 s, is mostly a smaller lead, and leaves both
+    policies far from their human (the policy drives 126 m where its nuPlan human drives 85 m; the reward pays only
+    within 2 m, and its mean share is 0.32 after 3 s and 0.16 at the log's end on nuPlan, 0.02 on NuRec). The model is
+    the one after the dip, so the fewer goals and the additional collisions cannot be told from the damage, and each
+    side is one training; `k_0155_1000` has to repeat the comparison (the same job with the run names changed). The
+    critic of `k_0154_1000` still gives NuRec scene `f128a0bb` (scenario 171353 of the store) a value of 616; the
+    largest of `k_0151_1000` is 29.
+  - *Left on the cluster*, to delete on the user's word: the tree `experiments/scratch/trees/training_replays_0154`
+    (335 MB and its build) and `experiments/scratch/training_replays_0154/job_14739` and `job_14741` (36 and 160 MB,
+    copies in the same folder of this computer under `jobs/`).
+- **The reward's strength: three full runs at 10, 30 and 100 times `k_0155_1000`'s 0.01 (`k_0156_1000`, `k_0157_1000`,
+  `k_0158_1000`), a probe before them, and the bound stays at 30** (user, 2026-12-09: "I would like to train a couple of
+  ablations where we systematically increase the strength of the human reward (to the point where its reasonable) to
+  study the effect. Can you queue three runs maybe at 10x, 100x and 1000x (if 1000x does not eceed the goal rewards too
+  much). Also make sure the clipping from 155 causes no problems. At what strenght would the human reward exceed the
+  goal rewards significanlty?").
+  - *How large the reward is beside the goals.* A replay episode of `k_0154_1000` before its dip (epochs 2,055 to 2,155;
+    65.5 steps, 19.65 s) earns 0.435 from goals, 0.051 from the human reward at a share of 0.26 (0.197 if the ego never
+    left the pose), 0.033 from the velocity term, and returns 0.358; a self-play episode (1,200 steps, 360 s) earns 6.08
+    from goals. An episode's human reward is so 5.1 times the rate per second at that share and 19.65 times at most:
+    it equals the episode's goal reward at 0.085 per second (0.022 for an ego that is always on the pose), and at
+    0.065 it pays per second, at that share, what self-play earns from goals per second (0.0169). With the policy as
+    it is that is 0.12 of the episode's goal reward at 0.01, 1.2 at 0.1, 3.5 at 0.3, 12 at 1.0 and 120 at 10 (at most
+    0.45, 4.5, 14, 45 and 450). The probe measured more, 2.1, 8.7, 32 and 336, because the policy then earns more of
+    the one and less of the other. Over all rows of a rollout, self-play's included (four self-play rows for each
+    replay row), the human reward is about half of all goal reward at 0.1, twice at 0.3 and ten times at 1.0. For
+    scale: a collision or leaving the road costs 1.5, a red light 1.0.
+  - *The probe* (job 14745, `experiments/scratch/human_pose_strength/probe.sbatch`; `rtx-01`, `low`, 7 GPUs, 36 min):
+    seven arms at once, one GPU and 32 CPUs each. Each continues `k_0155_1000`'s model of epoch 1,350 (copied while
+    the run trained, without its trainer state, so the optimizer starts fresh) for 300 epochs of one rank at a constant
+    learning rate of 1e-4, with the run's other settings and the tree's programs: the reward at 0.01 (the control),
+    0.1, 0.3, 1.0 and 10 with the bound at 30, and 0.3 and 1.0 with the bound raised by the reward's largest value
+    (300 times the rate at gamma 0.999: 120 and 330). Job 14743 before it failed at once: it named the checkpoint of
+    epoch 1,200, and a run keeps only its newest. Means over epochs 251 to 300 (`probe_table.py`; the kept share of
+    the self-play rows is computed from the three logged fractions):
+
+    | reward per second (bound) | 0.01 (30) | 0.1 (30) | 0.3 (30) | 0.3 (120) | 1.0 (30) | 1.0 (330) | 10 (30) |
+    |---|---|---|---|---|---|---|---|
+    | `log_replay/human_pose_share` | 0.265 | 0.375 | 0.432 | 0.434 | 0.439 | 0.431 | 0.443 |
+    | replay episode: human reward | 0.051 | 0.731 | 2.53 | 2.54 | 8.50 | 8.33 | 83.0 |
+    | replay episode: goals | 0.420 | 0.353 | 0.291 | 0.285 | 0.266 | 0.268 | 0.247 |
+    | replay speed, m/s | 6.99 | 5.98 | 5.14 | 5.07 | 4.86 | 4.90 | 4.80 |
+    | replay collision rate | 0.0167 | 0.0128 | 0.0138 | 0.0139 | 0.0226 | 0.0245 | 0.0585 |
+    | self-play return | 4.44 | 4.36 | 3.85 | 3.86 | 1.66 | 0.41 | -0.86 |
+    | self-play goals | 5.44 | 5.45 | 4.92 | 4.92 | 2.92 | 1.41 | 0.01 |
+    | self-play speed, m/s | 5.17 | 5.22 | 4.85 | 4.85 | 3.48 | 2.32 | 0.31 |
+    | self-play infractions per agent | 0.115 | 0.126 | 0.120 | 0.122 | 0.182 | 0.307 | 0.375 |
+    | `losses/ema_max` | 18.3 | 18.2 | 23.3 | 23.2 | 36.3 | 53.1 | 175 |
+    | self-play rows the filter keeps | 0.251 | 0.260 | 0.178 | 0.180 | 0.058 | 0.024 | 0.003 |
+    | replay rows among the kept (`log_replay/kept_share`) | 0.272 | 0.312 | 0.511 | 0.510 | 0.798 | 0.904 | 0.989 |
+    | entropy | 1.399 | 1.345 | 1.246 | 1.224 | 1.048 | 0.943 | 0.771 |
+    | explained variance | 0.981 | 0.983 | 0.989 | 0.989 | 0.989 | 0.990 | 0.982 |
+
+  - *Reading of the strengths.* 0.1 raises the share by 0.11 and is still rising at the probe's end (0.334, 0.353,
+    0.365, 0.375 over the spans 41-60, 91-110, 151-200, 251-300); the replay speed falls from 7.0 to 6.0 m/s (the
+    humans of a 90/10 mix drive 4.9), replay collisions fall, and neither self-play (return -2 %, goals equal) nor the
+    filter moves. 0.3 gains 0.17 of share and costs self-play 13 % of its return and 10 % of its goals; half of the
+    kept rows are replay rows. 1.0 has no more share than 0.3 at that point (0.439 against 0.432), and self-play's
+    return is 63 % lower and falling (2.10, 1.94, 1.66 over the last three spans). At 10 self-play stops within five
+    epochs (0.04 goals by epoch 8, 0.3 m/s), and replay itself collides 3.5 times as often. Why self-play pays for a
+    reward it never receives: the filter keeps the rows above 1 % of the running largest |advantage| of all rows, and a
+    minibatch's advantages are normalised together, so replay rows with larger advantages lift the threshold over
+    self-play's rows (0.18 at 0.01 and 0.1, then 0.23, 0.36 and 1.75) and shrink the rest. In these arms the kept
+    share of the self-play rows halves for every 10 that `losses/ema_max` rises. The probe is a jump of the reward
+    under a trained policy, not a training from scratch, and 300 epochs of 2,555.
+  - *What the bound does there.* It does not blunt the reward: it bounds what a log's end pays, not what the steps
+    pay, and the share with the bound at 30 is the one with the raised bound (0.432 and 0.434, 0.439 and 0.431).
+    Raised with the reward it lets the damage grow: at 1.0 the largest advantage is 53 and rising with 330 (40, 47,
+    50, 53 over the spans) and 36 with 30 (38, 39, 38, 36), the filter keeps 2.4 % of the self-play rows instead of
+    5.8 %, and self-play's return is 0.41 instead of 1.66. At 0.3 the two bounds do not differ within 300 epochs. So
+    the bound is not chosen anew for these runs, against the letter of section 4.2's warning: a stronger reward makes
+    replay values above 30 real (an ego on the pose earns 300 times the rate at gamma 0.999: 30 at 0.1, 90 at 0.3,
+    300 at 1.0), but what the bound protects is the filter, whose scale is the largest advantage of the rest of the
+    training (18), and real values of 100 starve it as the runaway of `k_0154_1000` did. With 30 a replay value stays
+    below 30 plus what the episode still pays (at most 19.65 times the rate: 2, 6 and 20). What that costs where the
+    values pass 30 (at 1.0 in the probe; without a bound the mean scene's value would settle near 17 at 0.1, 45 at 0.3
+    and 140 at 1.0, an episode's reward over the 6.3 % that 65 steps discount): every such log's end pays the same,
+    so a good and a bad state at the end no longer differ, and the capped value depends on the steps left, which the
+    critic does not see (explained variance is 0.98 to 0.99 in every arm). Not shown by 300 epochs: how far a full
+    run's `losses/ema_max` climbs towards 30 plus the episode's reward once its values have had time to rise, at 0.1
+    too. `k_0155_1000` itself, at 0.01 with the bound, had no dip where `k_0154_1000` had its own: at epoch 2,311
+    (21:42, 244 epochs before its end) `losses/ema_max` is 16.9 to 17.4 over the blocks of 50 epochs since 2,100 (no
+    block's largest above 18.6 since epoch 1,900), the kept fraction 0.25 to 0.27, the return 5.26 and rising.
+  - *The choice*, the agent's under the user's conditions: 0.1, 0.3 and 1.0. 10 is not run: 120 to 450 times a replay
+    episode's goal reward (336 measured), and the probe's self-play is gone after five epochs, so the condition "if
+    1000x does not eceed the goal rewards too much" fails. 0.3 takes its place, where the cost to self-play begins.
+    1.0 is past what is reasonable for self-play by the probe; it runs because the user named it and it closes the
+    study from above, as the last of the three, so that it can be cancelled (0.03 would be the third point then).
+    `extensions.truncation_value_max=30` in all three: the reward is the only change.
+  - *The runs* (`experiments/scratch/human_pose_strength/submit.sh <probe job> <run> <reward> <tag part>`, submitted
+    2026-12-09 21:05): `k_0155_1000`'s command from its tree `experiments/scratch/trees/truncation_bound` (unchanged
+    since check job 14733: `patched_files.sha256`), 300 B self-play samples, seed 1000, 7 ranks in `dev` on `rtx-01` or
+    `rtx-06` (the 8-GPU nodes excluded), wandb group `human_pose`; nuPlan reactive and non-reactive and self-play run in
+    the job, longest6 v2 and AlpaSim are jobs behind it from the same tree, as `k_0155_1000`'s (both wait for an 8-GPU
+    node).
+
+    | run | `env.human_pose_reward` | training job | longest6 v2, AlpaSim | tag |
+    |---|---|---|---|---|
+    | `k_0156_1000` | 0.1 | 14756 | 14757, 14758 | `nuplan90_nurec10_human_pose_0p1_truncation_max30_300b_7gpu` |
+    | `k_0157_1000` | 0.3 | 14759 | 14760, 14761 | `nuplan90_nurec10_human_pose_0p3_truncation_max30_300b_7gpu` |
+    | `k_0158_1000` | 1.0 | 14762 | 14763, 14764 | `nuplan90_nurec10_human_pose_1p0_truncation_max30_300b_7gpu` |
+
+    To read in each: `log_replay/human_pose_share` and the replay speed against self-play's return and goals;
+    `losses/ema_max`, `losses/kept_fraction` and `log_replay/kept_share` for the filter (17.5, 0.27 and 0.26 in
+    `k_0155_1000` at epoch 1,450); then the evaluations against `k_0155_1000` (0.01) and `k_0151_1000` (no reward),
+    and the distance to the human on the replay scenes with the program of the item above.
+    `k_0156_1000` started at 21:20 on `rtx-01` (its `spc_train` is `k_0155_1000`'s byte for byte, its config has the
+    reward at 0.1 and the bound at 30, epoch 14 after 189 s); the other two wait for `rtx-06` (`k_0155_1000` and its
+    evaluations until about 22:07) and for `rtx-01` again. Its epochs 151 to 197 against `k_0155_1000`'s 151 to 200:
+    share 0.458 against 0.307, self-play return 1.10 against 1.26, `losses/ema_max` 9.3 against 8.5.
+  - *Left on the cluster*, to delete on the user's word: `experiments/scratch/human_pose_strength/probe_14745` (the
+    seven arms with their models, 664 MB) and `start/` (the copied model, 16 MB).

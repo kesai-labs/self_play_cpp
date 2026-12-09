@@ -202,22 +202,27 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   training". `LOG_REPLAY_STAGE=no` reads it from where it is.
 - A full run evaluates itself, one evaluation after the other inside its training job, so they wait for no node of
   their own (user, 2026-12-06, section 11): `EVALUATE=1 sbatch --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=0
-  --time=<the training's + 3 h> ... tools/cluster_train.sbatch train.data_dir=experiments/<name> ...` (the script's
+  --time=<the training's + 5 h> ... tools/cluster_train.sbatch train.data_dir=experiments/<name> ...` (the script's
   head). Once the trainer has left `training_finished.txt`, the job runs `eval/scripts/kesai/run_evals_in_job.sh`:
   nuPlan reactive and non-reactive, self-play, longest6 v2 and AlpaSim (user, 2026-11-29: "when you run eval suites
-  include alpasim"; `eval/scripts/kesai/default_evaluations.sh`), about 80 minutes on an 8-GPU node, each reporting
+  include alpasim"; `eval/scripts/kesai/default_evaluations.sh`), about 80 minutes on an 8-GPU node, and CARLA's
+  Town13 validation last (user, 2026-12-09, section 11: as long as its slowest route, up to two hours;
+  `eval/README.md`, "CARLA Town13 validation"), each reporting
   its result to wandb at its end (`eval/README.md`, "On the cluster"). `--mem=0` because the evaluations ask for a
   node's whole memory. A run stopped before its last step is not evaluated. **A run on a 7-GPU node** (`rtx-01`,
-  `rtx-06`) cannot run all five in its job: the self-play evaluation starts 8 ranks unless it is told 7, and AlpaSim
-  has topologies for 8, 2 or 1 GPUs only. Submit it with `EVALUATE=1 GPUS_PER_NODE=7
+  `rtx-06`) cannot run all six in its job: the self-play evaluation starts 8 ranks unless it is told 7, AlpaSim
+  has topologies for 8, 2 or 1 GPUs only, and Town13 validation's 60 route runs take about 550 GB. Submit it with
+  `EVALUATE=1 GPUS_PER_NODE=7
   EVALUATIONS="3_eval_nuplan_reactive.sh 4_eval_nuplan_nonreactive.sh 2_eval_selfplay.sh"` and `--mem=480G`, and
-  longest6 v2 and AlpaSim as jobs of their own behind it: `RUN_DIR=<run> AFTER_JOB=<training job>
-  EVALUATIONS="6_eval_longest6_v2.sh 7_eval_alpasim.sh" bash eval/scripts/kesai/submit_run_evals.sh` (as `k_0151_1000`,
+  longest6 v2, AlpaSim and Town13 validation as jobs of their own behind it: `RUN_DIR=<run> AFTER_JOB=<training job>
+  EVALUATIONS="6_eval_longest6_v2.sh 7_eval_alpasim.sh 8_eval_town13_val.sh" bash
+  eval/scripts/kesai/submit_run_evals.sh` (as `k_0151_1000`, without Town13,
   jobs 14613 to 14615; `k_0153_1000`'s job 14642 was submitted without them, lost self-play and AlpaSim at once and
   got them as jobs afterwards). The evaluations of a run that has ended,
   side by side in `dev`: `RUN_DIR=<absolute run directory> [AFTER_JOB=<training job id>] bash
-  eval/scripts/kesai/submit_run_evals.sh`. longest6 v1 runs only when `EVALUATIONS` names it (user, 2026-11-26), and so does CARLA's Town13 validation
-  (`8_eval_town13_val.sh`, since 2026-12-09; `eval/README.md`, "CARLA Town13 validation"). One
+  eval/scripts/kesai/submit_run_evals.sh`. As a job of its own longest6 v2 asks for what it uses, 128 CPUs and 160 GB
+  without a GPU (user, 2026-12-09, section 11), and starts on any node with that much free; the others ask for a
+  whole 8-GPU node. longest6 v1 runs only when `EVALUATIONS` names it (user, 2026-11-26). One
   self-play evaluation by hand: `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
 
 ## 3. Repository map and conventions
@@ -295,6 +300,17 @@ Running:
   and 14737. Code: `experiments/scratch/trees/truncation_bound`. Read at its end: `losses/ema_max` near 18, kept
   fraction near 0.2, no dip after epoch 2,189; then whether the human-pose reward helps against `k_0151_1000`.
   `docs/history/human_pose_reward.md`, the item on the bound.
+- **The human-pose reward at 10, 30 and 100 times: `k_0156_1000` (0.1), `k_0157_1000` (0.3), `k_0158_1000` (1.0)**
+  (user, 2026-12-09), `k_0155_1000`'s command otherwise, the bound still 30. Job 14756 trains on `rtx-01` since
+  2026-12-09 21:20; 14759 and 14762 wait for `rtx-06` and `rtx-01` (3 h 43 min a run with its nuPlan and self-play);
+  longest6 v2 and AlpaSim behind them (14757/58, 14760/61, 14763/64). A probe saw 0.1 cost self-play nothing, 0.3 13 %
+  and 1.0 63 % of its return: read the share against self-play's return, `losses/ema_max` and the kept fraction.
+  `docs/history/human_pose_reward.md`, the item on the strength.
+- **A CARLA replay of the whole route, as one page per 20,000 ticks** (user, 2026-12-09: "Can we store the whole
+  run?"; until then a page ended after a route's first 20,000 ticks). Uncommitted, built and tested in the scratch
+  tree `experiments/scratch/trees/replay_parts` (job 14755). Job 14766 (`low`, 4 CPUs of `rtx-01`, since 21:23)
+  drives Town13's routes 0, 13 and 16 with it; delete the tree after it. `eval/README.md`, "CARLA Town13
+  validation"; `docs/history/town13_val.md`, its last section.
 
 Open, the newest first:
 
@@ -303,17 +319,19 @@ Open, the newest first:
   begins. The cars are there 0.3 s later. One step of 66 in NuRec's rows, 0.03 % of a training's. Nothing is changed:
   NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
   `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
-- **CARLA's Town13 validation is set up; its first numbers are low and three calls are the user's** (2026-12-09).
-  `8_eval_town13_val.sh` is not committed or in the cluster's clone (scratch tree `experiments/scratch/trees/town13_eval`).
-  One seed of `k_0151_1000` (job 14731): no finished route passed 35 % of its length. Open: the 8 parking starts
-  (`DROP_SCENARIOS=ParkingExit` or as they are), static actors the policy does not see, the 60 route runs on an
-  8-GPU node. `eval/README.md`, "CARLA Town13 validation"; `docs/history/town13_val.md`.
+- **CARLA's Town13 validation is the last of a run's evaluations; its 60 route runs have never run at once**
+  (user, 2026-12-09). Uncommitted, and not in the cluster's clone: that list, longest6 v2 as a job of 128 CPUs and
+  160 GB without a GPU, Town13 with the other vehicles' measured stopped time (not driven yet) and with open doors
+  as partners (jobs 14753, 14754: no door hit, the ego waits behind it until blocked). One seed of `k_0151_1000`
+  without ParkingExit (job 14731): DS 3.72, 2 of 20 routes driven to their end. Open: 8 parking starts, unseen static
+  actors, 2.5 m turn lanes, passing an open door. `eval/README.md`, "CARLA Town13 validation"; `docs/history/town13_val.md`.
 - **`k_0154_1000` (`env.human_pose_reward=0.01`) dips from epoch 2,189 on and does not answer whether the reward
   helps** (user, 2026-12-09). One replay scene's value ran away to 600 through the log's end, which pays the critic's
   own value; its advantages starve the filter (kept 0.20 to 0.02) and return, speed and nuPlan fall below
   `k_0151_1000`'s. Nine earlier log-replay runs show the same signature, smaller (`k_0148_1000`, `k_0124_1000`). Remedy in test: a
   bound on the value a truncation pays (`k_0155_1000`, above; off by default, 30 is in units of reward, section 4.2).
-  `docs/history/human_pose_reward.md`, the item on the dip.
+  On the training's replay scenes its final model is a little closer to the human than `k_0151_1000`'s (mean distance
+  19.6 against 21.4 m on nuPlan); `k_0155_1000` has to repeat that. `docs/history/human_pose_reward.md`, its last two items.
 - **130 km/h on highways without losing the other evaluations** (user, 2026-12-08) is not reached. The swerving on
   AlpaSim is solved, and the stop at a log's last goal is found as replay's main cause. `k_0151_1000` (the defaults)
   still falls from 129 to 87 km/h where the human averages 120 or more, and `k_0153_1000` failed, its options removed

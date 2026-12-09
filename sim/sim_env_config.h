@@ -214,7 +214,8 @@ typedef struct SimEnvConfig {
        human_pose_reward_radius_m across the human's heading and at human_pose_reward_along_radius_m along it, the
        distance being the mean over the four corners of the ego's box. Self-play has no such reward. The policy never
        sees the logged pose; with the reward on, the value head alone gets the columns human_pose_critic_inputs
-       names, in self-play rows as zeros. */
+       names, in self-play rows as zeros. A higher rate is no reason to raise extensions.truncation_value_max, unlike
+       the rewards above: docs/training.md section 4.2 has what a probe measured at 10 to 1000 times 0.01. */
     double human_pose_reward SIM_DEFAULT(0.0);
     double human_pose_reward_radius_m SIM_DEFAULT(2.0);
     double human_pose_reward_along_radius_m SIM_DEFAULT(2.0);

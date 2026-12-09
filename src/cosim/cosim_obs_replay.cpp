@@ -49,10 +49,30 @@ void cosim_obs_replay_capture(CosimObsReplay &replay, const SimVecEnv *vec, std:
     policy.frame_count += 1;
 }
 
+std::string cosim_obs_replay_file(const std::string &stem, int part) {
+    return part <= 1 ? stem + ".replay.zlib" : std::format("{}.replay.part{}.zlib", stem, part);
+}
+
+std::string cosim_obs_replay_page_file(const std::string &stem, int part) {
+    return part <= 1 ? stem + ".html" : std::format("{}_part{}.html", stem, part);
+}
+
+void cosim_obs_replay_restart(CosimObsReplay &replay) {
+    CosimObsReplay next;
+    next.env.scenario = std::move(replay.env.scenario);
+    next.env.agent_capacity = replay.env.agent_capacity;
+    next.env.traffic_capacity = replay.env.traffic_capacity;
+    next.env.goal_slots = replay.env.goal_slots;
+    next.env.active_agent_offset = replay.env.active_agent_offset;
+    next.max_steps = replay.max_steps;
+    replay = std::move(next);  // the frames' vectors are replaced, which frees them
+}
+
 std::expected<std::string, std::string> cosim_obs_replay_write(const CosimObsReplay &replay,
                                                                const SimEnvConfig &env_config, int obs_dim,
                                                                const std::string &stem, bool render_html,
-                                                               const std::vector<std::array<float, 5>> *ghost) {
+                                                               const std::vector<std::array<float, 5>> *ghost,
+                                                               int part) {
     EvalReplayPolicy policy = replay.policy;
     policy.agent_count = 1;
     policy.raw_action_width = 2;
@@ -99,14 +119,16 @@ std::expected<std::string, std::string> cosim_obs_replay_write(const CosimObsRep
     const std::vector<uint8_t> payload = eval_replay_compressed(cropped, policy, header_config);
     std::error_code error;
     std::filesystem::create_directories(std::filesystem::path(stem).parent_path(), error);
+    const std::string replay_file = cosim_obs_replay_file(stem, part);
     {
-        std::ofstream file(stem + ".replay.zlib", std::ios::binary | std::ios::trunc);
+        std::ofstream file(replay_file, std::ios::binary | std::ios::trunc);
         file.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
-        if (!file) return std::unexpected(std::format("{}.replay.zlib: write failed", stem));
+        if (!file) return std::unexpected(std::format("{}: write failed", replay_file));
     }
-    if (!render_html) return stem + ".replay.zlib";
-    if (auto page = eval_write_replay_page(stem + ".html", payload); !page) return std::unexpected(page.error());
-    return stem + ".html";
+    if (!render_html) return replay_file;
+    const std::string page_file = cosim_obs_replay_page_file(stem, part);
+    if (auto page = eval_write_replay_page(page_file, payload); !page) return std::unexpected(page.error());
+    return page_file;
 }
 
 }  // namespace spc

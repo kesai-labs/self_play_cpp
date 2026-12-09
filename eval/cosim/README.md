@@ -62,13 +62,19 @@ The 0.9.10 egg links `libtiff.so.5`, which newer distros no longer ship (Ubuntu 
 `conda install -n garage "libtiff<4.5"` and the env's `lib/` on `LD_LIBRARY_PATH`, or a link
 `libtiff.so.5 -> /usr/lib/x86_64-linux-gnu/libtiff.so.6` in a folder on it (`eval_longest6_v1.sh` does either).
 The agent's variables are in `carla_agent.py`'s docstring, the server's (`COSIM_*`: telemetry, world log, replay)
-in `src/cosim/README.md`.
+in `src/cosim/README.md`. Two of the agent's change what the policy is shown (`../README.md`, "CARLA Town13
+validation"): `COSIM_STATIC_PROPS=1` adds the static props on a driving lane (a construction site's warning sign and
+cones) to the partners it sends (default 0), and `COSIM_OPEN_DOORS=0` leaves out the open door of a vehicle, which on
+Leaderboard 2.0 is otherwise a partner of its own beside the vehicle (default 1; the scenario
+VehicleOpensDoorTwoWays, which CARLA's bounding boxes do not show).
 
 ### Outputs
 
 The leaderboard's `result.json`; with `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`, `COSIM_OBS_HTML` and
 `COSIM_DEBUG_CARLA_VIEW` (the job scripts set them per route folder) `telemetry/<route>.csv`,
-`world_log/<route>.npz`, `obs_html/<route>.replay.zlib` and `carla_view/<route>.mp4`. The job scripts render the
+`world_log/<route>.npz`, `obs_html/<route>.replay.zlib` and `carla_view/<route>.mp4`. A route longer than
+`COSIM_OBS_HTML_MAX_STEPS` ticks (20,000 in the job scripts) leaves one more replay file per further part,
+`obs_html/<route>.replay.part<k>.zlib` (`COSIM_OBS_HTML_MAX_PARTS`, `../README.md`, "CARLA Town13 validation"). The job scripts render the
 pages of the failed route runs (`spc_cosim_pages`) and flatten every route folder (`scripts/eval/tidy_carla_run.py`:
 `results.csv` at the top, `routes/route_<id>_s<seed>.result.json` per route run plus `.telemetry.csv` and
 `.world_log.npz` of the failed ones, `details/`); `TIDY=0` keeps the route folders.
@@ -101,6 +107,9 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   so its centre travels up to 13 degrees inside its heading in a tight turn. The policy is therefore given the
   direction of travel as its heading (body heading + the slip the commanded steering gives at
   `rear_axle_to_center_m` ahead of the rear axle); with the body heading it cut every corner (0.6 m at a 7 m radius).
+  The replay pages and the world log draw that heading, not CARLA's yaw: when the policy moves its steering at a
+  standstill the drawn box turns about its centre (up to 17 degrees/s and 19 degrees in Town13 route 13 of job 14731)
+  while the CARLA car stands still (position within 3 cm, yaw within 0.1 degrees once the steering term is taken out).
 - **Pedals** (`src/cosim/cosim_pedals.hpp`, the reference's `PedalMap`): constant gains per ego blueprint and gear,
   no feedback (the policy closes the loop), measured open loop on a straight road with each gear held; an unmeasured
   car is refused. For the gear CARLA reports, throttle = the throttle that holds the current speed + the target

@@ -15,13 +15,14 @@ that number:
 |---|---|---|---|
 | Self-play | `2_eval_selfplay.sh` | `spc_eval`, one MPI rank per GPU | about 12 min with 20,000 scenarios (estimated from job 12712: its loop took 36 min for 10,000 scenarios per GPU, the start, replay pages and wandb report 3.5 min); 40 to 49 min with the 80,000 before 2026-12-04 (the reference's Python job: 1 h 40 min to 2 h 13 min) |
 | nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | about 2 min each (reactive 2 min 3 s, non-reactive 1 min 31 s through the site scripts beside another user's job, jobs 13007 and 13008; 1 min 54 s and 1 min 26 s on a whole node, jobs 12991 and 12993; 13 and 11 min until 2026-12-04, jobs 12709 and 12710); 320 GB of the node's memory at the peak, 89 GB of it the copies |
-| CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 25 min |
+| CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 10 to 25 min. v2 as a job of its own asks for 128 CPUs and 160 GB, no GPU and not the whole node (user, 2026-12-09, section 11): 10 min 43 s so, 10 min 10 s on a whole 8-GPU node (jobs 14742 and 14614, `k_0151_1000`), about 12 min on a node that is otherwise full (jobs 14750 and 14751) |
 | AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
-| CARLA Town13 validation (Leaderboard 2.0's 20 validation routes; since 2026-12-09, not among a run's evaluations) | `8_eval_town13_val.sh` | as longest6 v2, one worker and CARLA server per route run, on the Town13 map of `experiments/carla_large_maps/` | not run on an 8-GPU node yet; one seed of the 20 routes on part of `rtx-01` took more than half an hour (job 14731), with 17 of the 20 routes ending early |
+| CARLA Town13 validation (Leaderboard 2.0's 20 validation routes; since 2026-12-09, the last of a run's evaluations) | `8_eval_town13_val.sh` | as longest6 v2, one worker and CARLA server per route run, on the Town13 map of `experiments/carla_large_maps/` | not run on an 8-GPU node yet; one seed of the 20 routes on 64 CPUs of `rtx-01` took 1 h 8 min (job 14731): as long as its slowest route, 13.5 km in 66 minutes of game time |
 
-`submit_run_evals.sh` submits self-play, both nuPlan evaluations, longest6 v2 and AlpaSim (since 2026-11-29: "when
-you run eval suites include alpasim"); longest6 v1 and Town13 validation only when asked for (since 2026-11-26,
-section 2.4, and 2026-12-09; Town13: `eval/README.md`, "CARLA Town13 validation"). Each job writes into `<run directory>/eval/` and reports its headline number to the
+`submit_run_evals.sh` submits self-play, both nuPlan evaluations, longest6 v2, AlpaSim (since 2026-11-29: "when
+you run eval suites include alpasim") and Town13 validation (since 2026-12-09: "Make town 13 eval one that is
+automatically queued at the end of training (or executed in parallel)"; `eval/README.md`, "CARLA Town13
+validation"); longest6 v1 only when asked for (since 2026-11-26, section 2.4). Each job writes into `<run directory>/eval/` and reports its headline number to the
 run's wandb page as `final_eval/...`. `eval/README.md` has the jobs' settings, the environments they use outside the
 project folder (conda environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes
 inside.
@@ -111,8 +112,13 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   implementations of one policy gave 45 and 33, and 71 and 58; three seeds of one recipe 57, 120 and 136. The
   reference's run 81 seeds had 44, 18 and 55.
 - **longest6:** one evaluation resolves about 5.5 DS (paired per route); the spread over the three traffic seeds
-  (the "+-" of section 1.2: the standard deviation of the three per-seed means) was 0.7 to 3.5, once 5.4. v2 repeats
-  exactly for one agent and server, v1 does not.
+  (the "+-" of section 1.2: the standard deviation of the three per-seed means) was 0.7 to 3.5, once 5.4. v1 does
+  not repeat. v2 repeats exactly on two thirds of its route runs: five evaluations of `k_0151_1000`'s model
+  (2026-12-08 and 09: jobs 14614, 14742, 14744, 14750 and 14751, on a whole node and on 128 or 256 CPUs without a
+  GPU) gave DS 65.89, 63.87, 66.35, 66.16 and 65.59 (mean 65.57, standard deviation 1.00); 68 of the 108 route runs
+  were equal to the last digit in all five, the others differ from one evaluation to the next (in the first three:
+  13 of Town03's 18 route runs, 12 of Town05's, 8 of Town04's, none of Town01's). So one evaluation gives a model's v2
+  score to about 1 DS, and two models' scores less than 3 DS apart are not told apart by one evaluation each.
 - **nuPlan:** deterministic for a model; the reference's ten runs span 0.013 in the reactive score.
 - **nuPlan's sequential worker scores differently from its parallel ones.** `Simulation.__reduce__` of nuplan-devkit
   hands on a history duration that already holds one step more, so a simulation that was pickled on its way into a

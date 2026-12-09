@@ -44,6 +44,11 @@
 #   CARLA_VIEW (0)             1 = chase-cam mp4 per route (needs LOGGING=1)
 #   OBS_HTML (1 = failures)    replay pages of the route runs with a flagged infraction or failed status; all; 0 = none
 #   REPORT (0)                 1 = scripts/eval/analyze_carla_cosim.py's HTML report in $OUT/report (needs LOGGING=1)
+#   COSIM_OBS_HTML_MAX_STEPS (20000), COSIM_OBS_HTML_MAX_PARTS (0 = the whole route)
+#                              a route's replay is kept in files of MAX_STEPS ticks each (a tick of a whole town is
+#                              71 KB in the policy server's memory and in the browser), at most MAX_PARTS of them:
+#                              a longer route gets one replay page per part. MAX_PARTS=1 keeps the route's first
+#                              MAX_STEPS ticks only, as the reference and every run until 2026-12-09 did
 #   TIDY (1)                   0 = keep every file
 #   WANDB_REPORT               refused: no report of its own since 2026-11-25 (the kesai scripts' REPORT_TO_WANDB=1)
 #   LIBTIFF5_COMPAT (1)        no libtiff.so.5 for the egg: the garage env's, else a link to the system .so.6; 0 = never link
@@ -227,6 +232,7 @@ OMP_THREADS=${OMP_NUM_THREADS:-$([ "$WORKERS" -ge 16 ] && echo 2 || echo 4)}
 export OMP_NUM_THREADS=$OMP_THREADS MKL_NUM_THREADS=$OMP_THREADS OPENBLAS_NUM_THREADS=$OMP_THREADS NUMEXPR_NUM_THREADS=$OMP_THREADS
 export COSIM_DEVICE=${COSIM_DEVICE:-cpu}
 export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-20000}
+export COSIM_OBS_HTML_MAX_PARTS=${COSIM_OBS_HTML_MAX_PARTS:-0}  # not in the reference: the whole route, in parts of MAX_STEPS ticks
 export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; the job renders all pages into $OUT/obs_html at its end
 
 export COSIM_SERVER_BINARY=$SPC_COSIM_SERVER

@@ -7,7 +7,8 @@
 # EVALUATIONS replaces the list (default_evaluations.sh, the one submit_run_evals.sh submits). Each site script runs
 # from eval/ with bash, as sbatch runs it in a job of its own, but in this job's allocation, so its #SBATCH lines do not
 # apply: the job must hold what the evaluations ask for, a whole 8-GPU node with all its memory (--mem=0; AlpaSim alone
-# asks for 400 GB). What the training job's environment would tell them otherwise is set as a job of their own has it:
+# asks for 400 GB, and the 60 route runs of Town13 validation take about 550 GB). What the training job's environment
+# would tell them otherwise is set as a job of their own has it:
 #   - PD names eval/ (job_env.sh would take the training's SLURM_SUBMIT_DIR, the repository's root);
 #   - one task with every CPU of the node (the training's eight ranks of 60 CPUs would be the default of every srun
 #     in them that names no task count, as SLURM_NTASKS and SLURM_CPUS_PER_TASK are srun's -n and -c).

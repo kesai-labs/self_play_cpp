@@ -4,7 +4,8 @@
 // as the golden's renders were (failures with the routes file, then all without it), and after each render every file
 // of obs_html/ must have the golden's size and CRC32, each page the golden's panel and marks, and the printed lines
 // must be the golden's. Then the pieces: page names, the failure rule, the world logs' meta, the replay inside a page,
-// and the refusals. In the golden update mode the test writes pages_expected.txt (see below).
+// the pages of a route run in several parts (not in the reference), and the refusals. In the golden update mode the
+// test writes pages_expected.txt (see below).
 #include "cosim/cosim_pages.hpp"
 #include "tests/env/crc32.hpp"
 #include "tests/harness/test_harness.hpp"
@@ -272,6 +273,100 @@ TEST_CASE(a_page_holds_the_replay_it_was_rendered_from) {
     const auto read = spc::read_replay_source(replay);
     REQUIRE(read.has_value());
     CHECK(std::string(read->begin(), read->end()) == bytes);
+}
+
+// Not in the reference, whose route runs have one replay file: a route run longer than the file's frames has one
+// more file per further part (cosim_obs_replay.hpp) and gets one page per part.
+TEST_CASE(a_long_route_run_gets_one_page_per_part) {
+    // route 0's second record (rep 1, the attempt of 10-00-00) as three parts of 120 frames each, with three
+    // different tracks: route 3's replay, its own and its third record's
+    const fs::path run = fresh_run("pages_parts");
+    const fs::path route_obs = run / "routes/route_00_s1/obs_html";
+    const fs::path golden_replay = kGolden / "pages_input/routes/route_00_s1/obs_html/2026-11-20_10-00-00.replay.zlib";
+    fs::rename(route_obs / "2026-11-20_10-00-00.replay.zlib", route_obs / "2026-11-20_10-00-00.replay.part2.zlib");
+    fs::copy_file(run / "routes/route_03/obs_html/2026-11-21_09-00-00.replay.zlib", route_obs / "2026-11-20_10-00-00.replay.zlib");
+    fs::copy_file(route_obs / "2026-11-20_11-00-00.replay.zlib", route_obs / "2026-11-20_10-00-00.replay.part3.zlib");
+    const std::vector<fs::path> sources = {route_obs / "2026-11-20_10-00-00.replay.zlib",
+                                           route_obs / "2026-11-20_10-00-00.replay.part2.zlib",
+                                           route_obs / "2026-11-20_10-00-00.replay.part3.zlib"};
+    std::vector<std::vector<uint8_t>> replays;
+    for (const fs::path &source : sources) {
+        const auto frames = spc::read_replay_chunk_f32(source, "agent_f32");
+        REQUIRE(frames.has_value() && frames->frames == 120);
+        replays.push_back(spc::read_replay_source(source).value());
+    }
+    spc::CosimPagesOptions options;
+    options.run_dir = run;
+    options.routes_xml = run / "routes.xml";
+    Printed printed;
+    options.log = printed.file;
+    const auto rendered = spc::cosim_render_pages(options);
+    if (!rendered) test::note(rendered.error());
+    REQUIRE(rendered.has_value());
+    CHECK_EQ(rendered->pages, 6);  // the golden's four pages of the failed route runs and the two further parts
+
+    // part 1 under the reference's page name, the others with _part<k>; each page holds its part's replay
+    const std::string stem = "ds027.4_COL_RED_BLOCK_Town01_route00_rep1_s1";
+    const std::vector<std::string> names = {stem + ".html", stem + "_part2.html", stem + "_part3.html"};
+    std::vector<std::string> panels;
+    const std::string gallery = read_file(run / "obs_html/index.html");
+    for (size_t part = 0; part < 3; ++part) {
+        REQUIRE(fs::is_regular_file(run / "obs_html" / names[part]));
+        const auto embedded = spc::read_replay_source(run / "obs_html" / names[part]);
+        REQUIRE(embedded.has_value());
+        CHECK(*embedded == replays[part]);
+        CHECK(gallery.contains("value=\"" + names[part] + "\""));
+        panels.push_back(panel_of(run / "obs_html" / names[part]));
+    }
+    CHECK(!fs::exists(run / "obs_html" / (stem + "_part4.html")));
+
+    // the panel: which part the page is, its ticks of the route's, links to the other parts
+    CHECK(panels[0].contains("Town01 route 0 rep 1 seed 1 part 1 of 3 &middot; Failed - Agent got blocked</summary>"));
+    CHECK(panels[0].contains("<div style=\"color:#7f8ba0\">part 1 of 3: ticks 0 to 119 of the route's 360 &middot; <a href=\""
+                             + names[1] + "\" style=\"color:inherit\">part 2</a> &middot; <a href=\"" + names[2]
+                             + "\" style=\"color:inherit\">part 3</a></div>"));
+    CHECK(panels[1].contains("part 2 of 3: ticks 120 to 239 of the route's 360 &middot; <a href=\"" + names[0]
+                             + "\" style=\"color:inherit\">part 1</a> &middot; <a href=\"" + names[2]
+                             + "\" style=\"color:inherit\">part 3</a></div>"));
+    CHECK(panels[2].contains("seed 1 part 3 of 3 &middot;") && panels[2].contains("part 3 of 3: ticks 240 to 359 of the route's 360"));
+    // the infractions are placed on the whole route: the red light on the telemetry's row 50 (part 1's step 50), the
+    // first collision and the block on part 2's track (the route's ticks 131 and 236: its steps 11 and 116), the
+    // second collision within 5 m of no part. A page links its own steps and names the other parts' with their page;
+    // the seconds are the route's
+    const std::string other = "\" style=\"color:inherit;text-decoration:underline dotted\">";
+    CHECK(panels[0].contains("onclick=\"step=50;play=false;updateBtn();draw(true);return false\">step 50 (2.5 s)</a>"));
+    CHECK(panels[1].contains("<a href=\"" + names[0] + other + "part 1, step 50 (2.5 s)</a>"));
+    CHECK(panels[2].contains("<a href=\"" + names[0] + other + "part 1, step 50 (2.5 s)</a>"));
+    CHECK(panels[1].contains("onclick=\"step=11;play=false;updateBtn();draw(true);return false\">step 11 (6.6 s)</a>"));
+    CHECK(panels[1].contains("onclick=\"step=116;play=false;updateBtn();draw(true);return false\">step 116 (11.8 s)</a>"));
+    CHECK(panels[0].contains("<a href=\"" + names[1] + other + "part 2, step 11 (6.6 s)</a>"));
+    CHECK(panels[2].contains("<a href=\"" + names[1] + other + "part 2, step 116 (11.8 s)</a>"));
+    for (const std::string &panel : panels) CHECK(panel.contains("id=212 at (x=364.0, y=183.5, z=0.032) &middot; beyond the replay"));
+    // the ego's marks in each page's own steps; the block's 40 frames from the route's tick 236 go on in part 3
+    CHECK(panels[0].ends_with("<script>window.REPLAY_AGENT_MARKS=[[0,50,90,\"LEADERBOARD RED LIGHT\"]];</script>"));
+    CHECK(panels[1].ends_with("<script>window.REPLAY_AGENT_MARKS=[[0,11,51,\"LEADERBOARD COLLISION\"],"
+                              "[0,116,156,\"LEADERBOARD BLOCKED\"]];</script>"));
+    CHECK(panels[2].ends_with("<script>window.REPLAY_AGENT_MARKS=[[0,0,36,\"LEADERBOARD BLOCKED\"]];</script>"));
+
+    // a tidied run keeps only the pages: rendered again from them, every file of obs_html/ is the same
+    const std::vector<std::string> files = obs_html_files(run);
+    for (const fs::path &source : sources) fs::remove(source);
+    fs::remove(route_obs / "2026-11-20_11-00-00.replay.zlib");
+    const auto from_pages = spc::cosim_render_pages(options);
+    if (!from_pages) test::note(from_pages.error());
+    REQUIRE(from_pages.has_value());
+    CHECK_EQ(from_pages->pages, 6);
+    CHECK_EQ(obs_html_files(run), files);
+
+    // the route run with one replay file again (driven again, or rendered with the first part only): its page is
+    // the golden's and the further parts' pages are gone
+    fs::copy_file(golden_replay, route_obs / "2026-11-20_10-00-00.replay.zlib");
+    const auto one_part = spc::cosim_render_pages(options);
+    if (!one_part) test::note(one_part.error());
+    REQUIRE(one_part.has_value());
+    CHECK_EQ(one_part->pages, 4);
+    CHECK(panel_of(run / "obs_html" / names[0]) == expected_renders().front().panels.at(names[0]));
+    CHECK(!fs::exists(run / "obs_html" / names[1]) && !fs::exists(run / "obs_html" / names[2]));
 }
 
 TEST_CASE(a_replay_page_needs_canonical_payload_chunks) {

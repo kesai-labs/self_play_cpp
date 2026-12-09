@@ -19,6 +19,9 @@ that number:
 - Partitions: `dev` allows this account 32 GPUs and 1,920 CPUs, shared with the user's own jobs; four 8-GPU jobs of
   480 CPUs fill it, and one more job of any size then waits (`QOSMaxCpuPerUserLimit`). `low` has no such limit and is
   preempted and requeued by any `dev` job.
+- A node gives jobs 480 of its 512 CPUs (`scontrol show node`: `CPUEfctv=480`). `sinfo` counts the other 32 as
+  idle on a node that is full: a job that asks for them waits (2026-12-09, jobs 14753 and 14754 behind 480
+  allocated CPUs on each of `rtx-01` and `rtx-06`).
 - The queue is first come, first served for every user (2026-12-01: each job's priority is one below that of the job
   submitted before it), so a job's place is fixed when it is submitted, also while it waits for a dependency. When
   the 8-GPU nodes are taken, submit early.
@@ -30,6 +33,10 @@ that number:
 - `experiments/carla_large_maps/` of the project folder holds the town maps that are too large for git: Town13's
   `opendrive__Town13.bin` (858 MB, uploaded 2026-12-09, with a `SOURCE.txt`; `maps/README.md`, "Town13"). The Town13
   validation evaluation reads it there; a scratch tree needs a link to the folder at the same place.
+- `experiments/scratch/carla_port_locks/` of the project folder holds the empty lock files by which the CARLA jobs of
+  a node take their port ranges (`spc_carla_ports_<node>_<base>.lock`, since 2026-12-09; section 9.3). Never delete
+  one while a CARLA job runs: the job's lock is on the file it opened, and the next job would make a new file and take
+  the same ports.
 
 ### 9.2 What the user has approved
 
@@ -66,6 +73,19 @@ approval of exactly this:
   changed. Its code is the scratch tree `experiments/scratch/trees/truncation_bound`: `k_0154_1000`'s tree with the option
   as one patch file (`experiments/scratch/truncation_bound/`, which also has the check job and `submit.sh`). The check job
   (build, whole suite, three epochs of the run's settings) comes first, and the run starts only if it succeeds;
+- (user, 2026-12-09: "ok so update the longest6 eval script for future runs so that it only requests the ressources
+  that it effectively uses", "*longest6 v2") the longest6 v2 evaluation of a run, as a job of its own, asks for 128
+  CPUs and 160 GB in `dev`, no GPU and not the whole node, so Slurm starts it on any node with that much free, beside
+  other jobs (`eval/scripts/kesai/6_eval_longest6_v2.sh`). The other evaluations keep their whole 8-GPU node;
+- (user, 2026-12-09: "I would like to train a couple of ablations where we systematically increase the strength of the
+  human reward (to the point where its reasonable) to study the effect. Can you queue three runs maybe at 10x, 100x and
+  1000x (if 1000x does not eceed the goal rewards too much). Also make sure the clipping from 155 causes no problems")
+  three full runs, `k_0156_1000`, `k_0157_1000` and `k_0158_1000`: `k_0155_1000`'s command from its tree (300 B
+  self-play samples, seed 1000, 7 ranks in `dev` on `rtx-01` or `rtx-06`, `extensions.truncation_value_max=30`, its five
+  evaluations) with `env.human_pose_reward` at 0.1, 0.3 and 1.0 and nothing else changed. 1000 times failed the user's
+  condition and is not among them. A probe on the idle GPUs of `rtx-01` in `low` came first
+  (`experiments/scratch/human_pose_strength/`, which also has `submit.sh`; `docs/history/human_pose_reward.md`, the
+  item on the strength);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -145,7 +165,12 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 - CPUs on the 7-GPU nodes: ask for 68 per rank so that the ranks on NUMA node 0 get about 60.
 - `#SBATCH --exclusive` in an evaluation script cannot be taken back by any option; for a try-out on part of a node
   use `sbatch <options> --wrap="bash scripts/kesai/<script>"`. The wrapped line runs under dash: no `source`.
-- Two CARLA jobs on one node need different `PORT_BASE` values.
+- Two CARLA jobs on one node take different port ranges by themselves since 2026-12-09 (longest6 v2 and Town13
+  validation: `claim_port_base` of `eval/scripts/slurm/job_env.sh`, a lock file per node and range in
+  `experiments/scratch/carla_port_locks/` of the project folder, up to four jobs of 32 workers); a longest6 v1 try-out
+  beside another CARLA job still needs its own `PORT_BASE`. **A lock that jobs of one node share cannot lie in
+  `/dev/shm` or `/tmp`:** Slurm gives every job its own (jobs 14747 and 14748 started in one second, each saw an
+  empty `/dev/shm`, both took 12000 and drove each other's servers until they were cancelled).
 - **A nuPlan evaluation can hang at its end** (once, 2026-12-08, `k_0142_1000`'s job 14138): all 1,118 scenarios had been played at
   08:39:45, the worker pool's processes and pipes were gone, and the main process slept in a futex, with no other thread but
   jemalloc's, until it was killed at 08:55. Cause unknown; it happened after the pool (`eval/cosim/nuplan_worker.py`), so in the
@@ -160,7 +185,8 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   that node cannot give; the jobs are exclusive, so they run one after the other and each holds the node's 7 GPUs,
   this project's whole allowance on the two 7-GPU nodes): 13 min 17 s and 11 min 26 s, as on `rtx-03` (13 min 20 s
   and 11 min 30 s). Not the others as they are: self-play evaluates 8 shards with one GPU each, AlpaSim's topology
-  pins its services to 8 GPUs; longest6 v2 would spread its 16 workers over 7 GPUs (not tried).
+  pins its services to 8 GPUs. longest6 v2 computes on no GPU and asks for none since 2026-12-09 (section 9.2), so it
+  waits for no 8-GPU node.
 - `submit_eval.sh` (so also `submit_run_evals.sh`) refuses a run directory that does not exist. To queue the
   evaluations of a training that has not started yet, make its run directory first, empty: the trainer starts afresh
   in it (it resumes only from a `trainer_state.safetensors`).

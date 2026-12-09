@@ -146,8 +146,10 @@ table and replay pages, and the headline number is the mean driving score over t
 
 - **Run it:** `RUN_DIR=<absolute run directory> bash scripts/kesai/submit_eval.sh 8_eval_town13_val.sh` asks for a
   whole 8-GPU node of `dev` for a day at most and runs 20 routes x 3 seeds = 60 route runs, each on a worker and a
-  CARLA server of its own from the start (`WORKERS` 64), because one route is as long as all of longest6. It is not
-  among a run's evaluations (`default_evaluations.sh`): name it in `EVALUATIONS` to have it there. A try-out on part
+  CARLA server of its own from the start (`WORKERS` 64), because one route is as long as all of longest6. It is the
+  last of a run's evaluations (`default_evaluations.sh`; user, 2026-12-09: "Make town 13 eval one that is
+  automatically queued at the end of training (or executed in parallel)"): a training job with `EVALUATE=1` runs it
+  after AlpaSim, and `submit_run_evals.sh` submits it with the others. A try-out on part
   of a node, from this folder of a cluster checkout (a job submitted by hand reports nothing to wandb):
   `RUN_DIR=<run> SEEDS=0 ROUTE_SUBSET="3 7" WORKERS=2 sbatch -w rtx-01 -p dev --ntasks=1 --cpus-per-task=32 --mem=96G
   --gres=gpu:1 --time=8:00:00 --output=experiments/logs/%x_%j.out --error=experiments/logs/%x_%j.err
@@ -173,16 +175,87 @@ table and replay pages, and the headline number is the mean driving score over t
   the routes without that scenario (`cosim/drop_route_scenarios.py`): the ego then starts on the route's first
   waypoint, in its lane, and the results folder is `carla_town13_val_..._noParkingExit_...`. The default is the
   routes file as it is; which of the two is this repository's Town13 number is the user's call.
-- **What the policy does not see:** the agent sends vehicles and pedestrians (`cosim/carla_agent.py`,
-  `_nearby_actors`). Leaderboard 2.0 also puts static actors on and beside the lane: parked cars along the route
+- **Turn lanes of 2.5 m.** Town13's rural junctions split an arm into two turn lanes around a triangle; such a lane
+  is 2.50 m wide at its mouth in CARLA's OpenDRIVE, without a shoulder, and the map has a road edge on each of its
+  borders and around the triangle: 2.51 m for an ego of 2.13 m. The shadow env then marks the ego off-road
+  (`pd_infr_offroad`, which costs no score) while the leaderboard's test allows the ego's centre 1.75 m from the
+  lane's centre line. Route 16 of job 14731 stood at two such mouths, 26 s and 325 s, and crossed the second
+  triangle; traffic passed on the road ahead all that time, so what made it stand is not known. 0.52 % of Town13's
+  lane length is narrower than 2.6 m; the reference's eight towns have no lane below 3.0 m. Nothing is changed:
+  wider edges in the map are the user's call (`docs/history/town13_val.md`, "The turn lanes of 2.5 m").
+- **What the policy does not see:** the agent sends vehicles, pedestrians and open doors (next point;
+  `cosim/carla_agent.py`, `_nearby_partner_rows`). Leaderboard 2.0 also puts static actors on and beside the lane: parked cars along the route
   (`static.prop.mesh`, on Town12 and Town13 only; they stand in parking lanes, outside the policy's road edges), the
-  cones and warning signs of ConstructionObstacle (74 scenarios in the 20 routes) and InvadingTurn, the warning sign
-  of Accident and ParkedObstacle (their cars are vehicles and are sent). CaRL's own observation draws every static
-  actor.
+  warning sign, dirt and cones of ConstructionObstacle (74 scenarios in the 20 routes) and InvadingTurn, the warning
+  sign of Accident and ParkedObstacle beside the road (their cars are vehicles and are sent). CaRL's own observation
+  draws every static actor but the dirt. A construction site stands in the ego's lane 50 to 100 m behind its trigger
+  point: a sign trailer across the lane (`static.prop.trafficwarning`), 7 m behind it a heap of dirt
+  (`static.prop.dirtdebris02`), cones along the lane's side and across it; the scenario lifts them into place when
+  the ego passes the trigger point and removes them once the ego is 50 m past them or after 240 s. The policy drives
+  into what it does not see and then stands in it until the 240 s are over (route 13 of job 14731: into the sign at
+  53 km/h, then 234 s with full throttle asked for and no movement; `docs/history/town13_val.md`).
+  **`COSIM_STATIC_PROPS=1`** (not in the reference; default 0) makes the agent send the static props that stand on a
+  driving lane as partners too: each `static.prop.*` actor but dirt (CaRL's rule; ControlLoss lays three patches of
+  it into the lane, which a car drives over) whose bounding box has its centre or a corner on a driving lane, as a
+  standing vehicle of the box's size and heading, among the nearest actors. That is the rule of the nuPlan
+  evaluation, which sends cones, barriers and signs where their box lies on a lane (`cosim/nuplan_planner.py`,
+  `partner_tracked_objects`). The policy server needs no change: it takes any partner row, the shadow env's own
+  collision test then counts the props, and the replay page and the world log show them. The results folder's name
+  gets `_staticprops`, `run_info.txt` the line `static_props 1`. Parked cars stay unseen: they stand in a parking
+  lane.
+- **Open doors** (user, 2026-12-09: "We should add these open doors into the observation of the policy"). The
+  scenario VehicleOpensDoorTwoWays (40 of the 20 routes' scenarios; no longest6 route has it) parks a car in the
+  lane to the right of the route's, close to the route's lane, and opens its front door on the ego's side when the
+  ego is 3 s or 10 m away; the door stays open until the ego is 50 m past the car or 240 s are over. CARLA's bounding
+  box of the car stays the closed car's and CARLA has no query for a door, so the policy saw a parked car with room
+  beside it: in job 14731 the ego came to six such cars and hit the door of every one (routes 1, 9 and 11, and 19
+  three times; booked as collisions with the vehicle, 6 of the run's 19), its body passing 0.1 to 0.8 m from the
+  car's side. CaRL's scenario_runner keeps which door a scenario opened (`CarlaDataProvider._vehicles_with_open_doors`,
+  in the `original_leaderboard` this job runs), and CaRL's observation draws a box for it
+  (`team_code/birds_eye_view/bev_observation.py`, `BoxType.DOOR`). The agent sends that box as a standing partner of
+  its own among the nearest actors (`cosim/carla_agent.py`, `open_door_row`): 0.4 m along the car and 2.0 m across
+  it, its centre 0.7 m before the centre of the car's bounding box (a rear door: behind it) and 1.8 m to the door's
+  side, with the car's heading, motion and ground, under the car's id, negative. The box is CaRL's guess ("where the
+  door should roughly be") and is not measured against CARLA's doors: it reaches 2.8 m from the car's centre line,
+  1.7 m beyond the side of a car 2.1 m wide, which with the car where the scenario puts it is about the middle of
+  the route's lane. Tried on four routes (jobs 14753 and 14754, 2026-12-09): at the two doors the ego reached it hit
+  none and went around none. It stopped 3 to 5 m before the box and stood for 180 s, the oncoming lane empty, until
+  the leaderboard ended the route as blocked; around CaRL's box it needs about 0.9 m of that lane
+  (`docs/history/town13_val.md`, "Open doors"). The policy server needs no change, and the replay page and the world log show the door. It is
+  on by default on Leaderboard 2.0; `COSIM_OPEN_DOORS=0` drives as before (the results folder's name gets `_nodoors`;
+  `run_info.txt` has the line `open_doors`). No longest6 number moves, since no door opens there, and Leaderboard 1.0
+  has no doors that open (CARLA 0.9.10.1). A scenario_runner without the record is refused at a route's start.
+- **Other vehicles' stopped time** is the measured one here (`COSIM_ZERO_PARTNER_STOPPED_TIME` 0; user, 2026-12-09:
+  "turn it off for town 13 please."). The server's default, which longest6 v1 and v2 keep, is 1: the policy reads 0 s
+  for every other car and two-wheeler, however long it has stood (the reference's setting; walkers keep their
+  counter). The generic job sets the 0 for `BENCHMARK=town13_val` when the caller sets none, so the standard results
+  folder has no tag for it; `run_info.txt` has the line `zero_partner_stopped_time 0`. A value the caller sets wins
+  and names the folder (`_zerostopped1`). No route has been driven with it yet: every Town13 number below is from
+  before, with the time zeroed.
 - **Limits a long route can reach:** the policy server ends a route after 100,000 ticks (5,000 s of game time; the
-  leaderboard's own timeout grows with the progress and can be later: `src/cosim/README.md`, "Town13"), and a replay
-  page holds a route's first 20,000 ticks (`COSIM_OBS_HTML_MAX_STEPS`). In job 14731 the longest route runs passed
-  29,000 ticks: far from the server's cap, and beyond what their replay pages show.
+  leaderboard's own timeout grows with the progress and can be later: `src/cosim/README.md`, "Town13"). In job 14731
+  the longest route run took 78,887 ticks (route 16, driven to its end in 66 minutes of game time, standing on 56 %
+  of them): 79 % of the server's cap.
+- **The replay pages hold the whole route, in parts of 20,000 ticks** (user, 2026-12-09: "Can we store the whole
+  run?"; not in the reference, which keeps a route's first `COSIM_OBS_HTML_MAX_STEPS` ticks, 20,000 in the job
+  scripts, and so did every run until then: of job 14731's 340,571 ticks its pages show 240,499, routes 3, 5, 13, 16
+  and 19 are cut after 20,000 of 24,890, 21,418, 37,624, 78,887 and 37,402). A tick of Town13 is 71 KB uncompressed
+  (150 agent slots and 3,521 traffic controls, every tick), in the policy server's memory until the file is written
+  and in the browser, which inflates a page into one buffer: 1.42 GB for 20,000 ticks, 5.6 GB for route 16. So one
+  file for the route is no way. The server writes a file every `COSIM_OBS_HTML_MAX_STEPS` ticks and starts the next
+  (`COSIM_OBS_HTML_MAX_PARTS`: 0 in the job scripts, no limit; the server's own default 1 is the reference's cut):
+  `<stem>.replay.zlib` as before, then `<stem>.replay.part2.zlib` and so on, and `spc_cosim_pages` renders a page
+  for each: part 1 under the page's name as before, the others with `_part<k>` (they follow it in the gallery).
+  The infractions are placed on the whole route: a page links its own steps and names the other parts' ("part 2,
+  step 11") with a link to their page, and its panel says which ticks of the route it shows. The server's memory and
+  a page's size stay what they were; the folder grows with what was cut (job 14731's 849 MB of pages by about 0.4).
+  `COSIM_OBS_HTML_MAX_PARTS=1` gives the cut back.
+- **First result** (job 14731, 2026-12-09: `k_0151_1000`, 65.89 DS on longest6 v2; seed 0; the routes without
+  ParkingExit; 20 workers on 64 CPUs, 220 GB and one GPU of `rtx-01`): mean DS 3.72, route completion 20.07 %, in
+  1 h 8 min, as long as the slowest route. Two routes were driven to their end (DS 0.01 and 0.26, with 17 and 7
+  collisions), 13 ended blocked and 5 off the route, none of those past 36 % of its length. 26 of the 30 layout
+  collisions were with a construction site's warning signs, cones and debris, which the policy does not see. The
+  results folder holds 984 MB, 849 MB of it the replay pages. Route by route: `docs/history/town13_val.md`.
 
 ## Build and test
 
@@ -236,26 +309,40 @@ training once it has finished.
   `RUN_DIR=<absolute run directory> bash scripts/kesai/submit_eval.sh <script> -w <node> [-p low]`. It calls
   `sbatch` in this folder (the scripts' `PD`), which the jobs' log paths are relative to. **All evaluations of a
   run that has ended:** `RUN_DIR=<run> [AFTER_JOB=<training job id>] bash scripts/kesai/submit_run_evals.sh` submits
-  nuPlan reactive and non-reactive, self-play, longest6 v2 and AlpaSim (since 2026-11-29, user: "when you run eval
-  suites include alpasim") at once, each behind the training job when one is named (it then starts only if the training
+  nuPlan reactive and non-reactive, self-play, longest6 v2, AlpaSim (since 2026-11-29, user: "when you run eval
+  suites include alpasim") and CARLA's Town13 validation (since 2026-12-09) at once, each behind the training job
+  when one is named (it then starts only if the training
   ended successfully). longest6 v1 runs only when it is named (user, 2026-11-26: "disable evals for longest6 v1 by
-  default"): `EVALUATIONS` replaces the list of site scripts, so give it the five and `5_eval_longest6_v1.sh`, or
-  submit that one alone with `submit_eval.sh`. They run side by side: each asks for a whole 8-GPU node of `dev` and
-  names none, four fit the partition's 32 GPUs per user, the fifth follows. What they share holds locks or is put in place by renaming (the builds of the programs, the city-bin
+  default"): `EVALUATIONS` replaces the list of site scripts, so give it the six and `5_eval_longest6_v1.sh`, or
+  submit that one alone with `submit_eval.sh`. They run side by side: each but longest6 v2 asks for a whole 8-GPU
+  node of `dev` and names none, four fit the partition's 32 GPUs per user, the others follow. longest6 v2 asks for
+  what it uses (user, 2026-12-09: "update the longest6 eval script for future runs so that it only requests the
+  ressources that it effectively uses"): 128 CPUs and 160 GB, no GPU, for two hours at most, so it starts on any node
+  with that much free (its 32 workers keep about 66 threads busy and hold 114 GiB at the peak; with `k_0151_1000`'s
+  model the job took 10 min 43 s so, 8 min 36 s on 256 CPUs and 10 min 10 s on a whole node: jobs 14742, 14744,
+  14614; two at once on a node with 480 of its 512 CPUs taken took 11 min 49 s and 12 min 34 s: jobs 14750, 14751). What they share holds locks or is put in place by renaming (the builds of the programs, the city-bin
   copy, the CARLA map cache of the job home). Results go to `$RUN_DIR/eval/`, job logs to `experiments/logs/`.
-  The site scripts ask for a whole 8-GPU node. For a try-out on part of a node give the matching settings
+  The other site scripts ask for a whole 8-GPU node. For a try-out on part of a node give the matching settings
   (`GPUS_PER_NODE=1 BENCHMARK=selfplay_fast`; nuPlan: `THREADS_PER_NODE`, which is 384 otherwise, and
   `LIMIT_TOTAL_SCENARIOS`, with which the databases are read where they are and the copies take 2 GB; CARLA:
   `WORKERS`, `SEEDS`, `ROUTE_SUBSET`) and the resources on the command line:
-  `2_` takes them as sbatch options (`--gres=gpu:1 --cpus-per-task=64 --mem=64G`). `3_` to `6_` carry
+  `2_` and `6_` take them as sbatch options (`--gres=gpu:1 --cpus-per-task=64 --mem=64G`). `3_` to `5_` and `8_` carry
   `#SBATCH --exclusive`, which this Slurm (25.11) lets no option take back (`--oversubscribe` is refused) and which
   takes every CPU and GPU of the node: start those as a plain script inside a job of the wanted size, from this
   folder, `sbatch <options> --output=experiments/logs/%x_%j.out --error=experiments/logs/%x_%j.err
   --wrap="bash scripts/kesai/<script>"` (`--wrap` does not read the script's `#SBATCH` lines, and the wrapped line
-  itself runs under `/bin/sh`, which is dash here: no `source`, no `[[`, so call `bash` in it). Never start two
-  CARLA evaluations on one node at the same time without giving the second one its own `PORT_BASE` (22000): each
-  looks for a free port range before its servers listen, so both take 12000, and the servers that come second
-  die with "bind: Address already in use" (seen in the first try-outs; the whole-node jobs cannot meet).
+  itself runs under `/bin/sh`, which is dash here: no `source`, no `[[`, so call `bash` in it). Two CARLA
+  evaluations of Leaderboard 2.0 (longest6 v2, Town13 validation) on one node take port ranges of their own, also
+  when they start in the same second (since 2026-12-09, when longest6 v2 stopped taking the whole node:
+  `claim_port_base` of `scripts/slurm/job_env.sh` holds a lock file per node and range in `PORT_LOCK_DIR`, which
+  `cluster_env.sh` sets to `experiments/scratch/carla_port_locks/` of the project folder, because a job's `/dev/shm`
+  and `/tmp` are its own here; four ranges of 32 workers, 12000, 14000, 22000 and 24000, and a job of more than 32
+  workers takes two). Before, each only looked for listening ports, so two that started together both took 12000:
+  the servers that came second said "bind: Address already in use", stayed alive, and their evaluators drove the
+  first job's servers (seen in the first try-outs, and again in jobs 14747 and 14748). A server whose log has that
+  line is no longer used. longest6 v1 still only looks for listening ports: give a v1 try-out beside
+  another CARLA job its own `PORT_BASE`. The Leaderboard 2.0 job needs no GPU (`NUM_GPUS=0`, also what a job without
+  one gets: the workers are then not pinned to a GPU's NUMA node); only `CARLA_VIEW=1` renders.
 - **What the jobs use and do not change** (`EXTERNAL_HOME`, the user's home): the conda environments `carl_nuplan`,
   `carl` (also the CARLA jobs' helper steps and HTML report), `garage`, the checkouts `nuplan-devkit`,
   `CaRL`, `carla_garage_1`, `CARLA_0.9.10`, `CARLA_0.9.15`, `alpasim` (AlpaSim's checkout and its `.venv`), the fuse

@@ -225,8 +225,14 @@ constexpr const char *kSetupTags[] = {"light_map",         "line_overrides", "st
                                       "route_goals",       "stop_line_centers", "partner_slots", "env"};
 
 // The route of lb1_stream.jsonl with the recorded policy outputs, in `folder` (telemetry, world log, replay).
-RouteRun run_golden_route(const Expected &expected, const std::vector<spc::JsonValue> &messages, const std::string &folder) {
-    const spc::CosimSettings settings = settings_in(folder);
+// replay_max_steps above 0: the replay in files of that many frames, replay_max_parts of them at most (0: no limit).
+RouteRun run_golden_route(const Expected &expected, const std::vector<spc::JsonValue> &messages, const std::string &folder,
+                          int replay_max_steps = 0, int replay_max_parts = 1) {
+    spc::CosimSettings settings = settings_in(folder);
+    if (replay_max_steps > 0) {
+        settings.obs_html_max_steps = replay_max_steps;
+        settings.obs_html_max_parts = replay_max_parts;
+    }
     auto recorded_policy = std::make_shared<RecordedPolicy>();
     recorded_policy->tensors = &expected.tensors;
     auto created = spc::ShadowEgo::create(kModel, "route_golden", settings,
@@ -344,6 +350,30 @@ RouteRun run_golden_route(const Expected &expected, const std::vector<spc::JsonV
     return run;
 }
 
+// A replay file: its frame count and the bytes of each chunk.
+struct ReplayFile {
+    int64_t frames = 0;
+    std::map<std::string, std::string> chunks;
+};
+
+ReplayFile replay_file(const std::string &path) {
+    const std::vector<uint8_t> raw = inflate_all(read_file(path));
+    uint32_t header_length = 0;
+    std::memcpy(&header_length, raw.data(), 4);
+    const size_t data_start = 4 + header_length + (4 - (4 + header_length) % 4) % 4;
+    auto header = spc::json_parse(std::string(reinterpret_cast<const char *>(raw.data()) + 4, header_length));
+    REQUIRE(header.has_value());
+    ReplayFile replay;
+    replay.frames = spc::json_find(*header, "frames")->integer_value;
+    for (const spc::JsonMember &chunk : spc::json_find(*header, "chunks")->object_members) {
+        const auto offset = static_cast<size_t>(spc::json_find(chunk.value, "offset")->integer_value);
+        const auto bytes = static_cast<size_t>(spc::json_find(chunk.value, "nbytes")->integer_value);
+        REQUIRE(data_start + offset + bytes <= raw.size());
+        replay.chunks[chunk.key] = std::string(reinterpret_cast<const char *>(raw.data()) + data_start + offset, bytes);
+    }
+    return replay;
+}
+
 // lb1_expected.txt from a run: the calibration, the transform, the set-up lines, the ticks, then controller_stats and
 // world_log_meta as the golden has them (recorded by the reference and not compared here), the world log's arrays.
 std::string expected_text(const RouteRun &run, const std::string &golden_text) {
@@ -418,6 +448,65 @@ TEST_CASE(the_shadow_ego_reproduces_the_reference_server_on_the_golden_route) {
     CHECK_EQ(run.world_log, expected.world_log);
     CHECK_EQ(run.telemetry_csv, read_file(kGolden + "/lb1_telemetry.csv"));
     CHECK_EQ(run.replay, read_file(kGolden + "/lb1_replay.txt"));
+}
+
+// Not in the reference, which keeps a route's first COSIM_OBS_HTML_MAX_STEPS ticks: with COSIM_OBS_HTML_MAX_PARTS the
+// rest follows in further files of as many frames each (cosim_obs_replay.hpp), which together hold what one file of
+// the whole route holds.
+TEST_CASE(a_long_route_is_kept_whole_in_replay_files_of_max_steps_frames_each) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    const Expected expected = load_expected();
+    const auto ticks = static_cast<int64_t>(messages.size()) - 2;
+    REQUIRE(ticks > 2 * 128 && ticks < 3 * 128);
+    const RouteRun whole_run = run_golden_route(expected, messages, kOutput + "/shadow_whole");
+    const ReplayFile whole = replay_file(kOutput + "/shadow_whole/obs_html/route_golden.replay.zlib");
+    REQUIRE(whole.frames == ticks);
+
+    // no limit: three files, the last with the rest; the route is driven as without parts
+    const std::string folder = kOutput + "/shadow_parts/obs_html/";
+    const RouteRun parts_run = run_golden_route(expected, messages, kOutput + "/shadow_parts", 128, 0);
+    CHECK(parts_run.ticks == whole_run.ticks);
+    CHECK_EQ(parts_run.telemetry_csv, whole_run.telemetry_csv);
+    CHECK_EQ(spc::cosim_obs_replay_file(folder + "route_golden", 1), folder + "route_golden.replay.zlib");
+    CHECK_EQ(spc::cosim_obs_replay_file(folder + "route_golden", 3), folder + "route_golden.replay.part3.zlib");
+    CHECK_EQ(spc::cosim_obs_replay_page_file(folder + "route_golden", 1), folder + "route_golden.html");
+    CHECK_EQ(spc::cosim_obs_replay_page_file(folder + "route_golden", 3), folder + "route_golden_part3.html");
+    std::vector<ReplayFile> parts;
+    for (int part = 1; part <= 3; ++part) {
+        REQUIRE(fs::is_regular_file(spc::cosim_obs_replay_file(folder + "route_golden", part)));
+        parts.push_back(replay_file(spc::cosim_obs_replay_file(folder + "route_golden", part)));
+    }
+    CHECK(!fs::exists(spc::cosim_obs_replay_file(folder + "route_golden", 4)));
+    CHECK_EQ(parts[0].frames, int64_t{128});
+    CHECK_EQ(parts[1].frames, int64_t{128});
+    CHECK_EQ(parts[2].frames, ticks - 2 * 128);
+    // every chunk with one row per frame: the parts' rows one after the other are the whole route's
+    for (const char *name : {"agent_f32", "agent_i32", "metrics_f32", "traffic_i16", "goals_f32", "rewards_f32",
+                             "coefs_f32", "raw_action", "clipped_action", "value", "entropy", "action_index",
+                             "policy_probs"}) {
+        REQUIRE(whole.chunks.contains(name));
+        std::string joined_parts;
+        for (const ReplayFile &part : parts) {
+            REQUIRE(part.chunks.contains(name));
+            joined_parts += part.chunks.at(name);
+        }
+        if (!CHECK(joined_parts == whole.chunks.at(name))) test::note(std::string("chunk ") + name);
+    }
+
+    // two parts allowed: the route's first 256 ticks; one (the default, the reference): its first 128
+    run_golden_route(expected, messages, kOutput + "/shadow_two_parts", 128, 2);
+    const std::string two = kOutput + "/shadow_two_parts/obs_html/route_golden";
+    CHECK_EQ(replay_file(spc::cosim_obs_replay_file(two, 1)).frames, int64_t{128});
+    const ReplayFile second = replay_file(spc::cosim_obs_replay_file(two, 2));
+    CHECK_EQ(second.frames, int64_t{128});
+    CHECK(second.chunks.at("agent_f32") == parts[1].chunks.at("agent_f32"));
+    CHECK(!fs::exists(spc::cosim_obs_replay_file(two, 3)));
+    run_golden_route(expected, messages, kOutput + "/shadow_one_part", 128, 1);
+    const std::string one = kOutput + "/shadow_one_part/obs_html/route_golden";
+    const ReplayFile first = replay_file(spc::cosim_obs_replay_file(one, 1));
+    CHECK_EQ(first.frames, int64_t{128});
+    CHECK(first.chunks.at("agent_f32") == parts[0].chunks.at("agent_f32"));
+    CHECK(!fs::exists(spc::cosim_obs_replay_file(one, 2)));
 }
 
 TEST_CASE(the_policy_server_answers_the_route_over_its_socket) {
@@ -525,7 +614,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
-                             "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
+                             "COSIM_OBS_HTML_MAX_PARTS", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
         ::unsetenv(name);
     }
     auto defaults = spc::cosim_settings_from_environment(towns);
@@ -535,6 +624,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK(defaults->zero_partner_stopped_time && defaults->pedal_yellow_margin && defaults->obs_html_render);
     CHECK_EQ(defaults->vru_size_pad_m, 0.8);
     CHECK_EQ(defaults->obs_html_max_steps, 12000);
+    CHECK_EQ(defaults->obs_html_max_parts, 1);  // the reference: a route's first obs_html_max_steps ticks
     CHECK(defaults->telemetry_dir.empty() && defaults->obs_html_dir.empty() && defaults->world_log_dir.empty());
     ::setenv("COSIM_MAX_SPEED_MPS", "", 1);
     ::setenv("COSIM_OBS_SLOTS_PARTNERS_N", "", 1);
@@ -553,6 +643,15 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     ::setenv("COSIM_DEVICE", "cuda", 1);
     CHECK(!spc::cosim_settings_from_environment(towns).has_value());
     ::unsetenv("COSIM_DEVICE");
+    ::setenv("COSIM_OBS_HTML_MAX_PARTS", "0", 1);  // the whole route
+    auto whole_route = spc::cosim_settings_from_environment(towns);
+    REQUIRE(whole_route.has_value());
+    CHECK_EQ(whole_route->obs_html_max_parts, 0);
+    for (const char *refused_parts : {"-1", "many"}) {
+        ::setenv("COSIM_OBS_HTML_MAX_PARTS", refused_parts, 1);
+        CHECK(!spc::cosim_settings_from_environment(towns).has_value());
+    }
+    ::unsetenv("COSIM_OBS_HTML_MAX_PARTS");
     CHECK(!spc::cosim_settings_from_environment(kOutput).has_value());  // a folder without town maps
     ::unsetenv("COSIM_MAX_SPEED_MPS");
 

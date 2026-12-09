@@ -15,8 +15,11 @@
 # documents the settings (SEEDS, WORKERS, the COSIM_* ablation settings, ...).
 #   RUN_DIR=<run directory inside the project folder> sbatch scripts/kesai/8_eval_town13_val.sh
 # Every route run gets a worker of its own (20 routes x the 3 seeds = 60 CARLA servers on the node), because one of
-# these routes takes about as long as all of longest6. Not among the evaluations of a run
-# (default_evaluations.sh): name it in EVALUATIONS, or submit it with submit_eval.sh.
+# these routes takes about as long as all of longest6. Among the evaluations of a run, the last of them
+# (default_evaluations.sh; user, 2026-12-09: "Make town 13 eval one that is automatically queued at the end of
+# training (or executed in parallel)").
+# The generic job does not zero the other vehicles' stopped time for this benchmark (COSIM_ZERO_PARTNER_STOPPED_TIME 0;
+# user, 2026-12-09: "turn it off for town 13 please."); longest6 keeps the server's 1.
 # DROP_SCENARIOS=ParkingExit drives the 8 routes that start in a parking lane from their lane instead (README.md of
 # eval/, "CARLA Town13 validation": the policy does not pull out).
 # Not in the reference. RUN_DIR must be given, and CARLA, CaRL and the conda environment are taken from EXTERNAL_HOME

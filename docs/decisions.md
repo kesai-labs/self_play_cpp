@@ -48,6 +48,29 @@ that number:
 - **longest6 v1 is not run by default** (2026-11-26): "I want to disable evals for longest6 v1 by default".
 - **AlpaSim belongs to every evaluation suite** (2026-11-29): "when you run eval suites include alpasim it seems to be
   missing in your analysis" (`submit_run_evals.sh` submits it by default since).
+- **CARLA's Town13 validation belongs to every evaluation suite** (2026-12-09, the day it was set up): "Make town 13
+  eval one that is automatically queued at the end of training (or executed in parallel)". It is the last of
+  `default_evaluations.sh`: a training job with `EVALUATE=1` runs it after AlpaSim, `submit_run_evals.sh` submits it
+  with the others (section 2). It drives the routes file as it is; whether its 8 parking starts are dropped
+  (`DROP_SCENARIOS=ParkingExit`) is open (`eval/README.md`, "CARLA Town13 validation").
+- **A CARLA replay holds the whole route** (2026-12-09, on job 14731's pages, which end after a route's first
+  20,000 ticks): "Can we store the whole run?" The CARLA jobs keep a long route as one replay page per 20,000 ticks
+  (`COSIM_OBS_HTML_MAX_PARTS=0`; `eval/README.md`, "CARLA Town13 validation").
+- **Town13 validation does not zero the other vehicles' stopped time** (2026-12-09): "turn it off for town 13
+  please." `eval_longest6_v2.sh` sets `COSIM_ZERO_PARTNER_STOPPED_TIME=0` for `BENCHMARK=town13_val`; longest6 v1
+  and v2 keep the server's default of 1, the reference's.
+- **The policy is shown the open doors of vehicles on CARLA** (2026-12-09, on a Town13 route where the ego hit the
+  open door of a parked car): "We should add these open doors into the observation of the policy. I have done
+  something similar here I think which you can use for inspiration" (CaRL). The Leaderboard 2.0 agent sends CaRL's
+  box of the door as a partner, on by default (`COSIM_OPEN_DOORS`; `eval/README.md`, "CARLA Town13 validation"). No
+  longest6 route opens a door, so only Town13's numbers differ from those without it. Static props stay off by
+  default (`COSIM_STATIC_PROPS`): the word was for the doors.
+- **The longest6 v2 job asks for what it uses** (2026-12-09, after the Town13 try-outs had shown 0 MiB on the GPUs
+  and the user had seen a pending longest6 v2 job wait for 8 of them: "I see that longest6 v2 eval still requests 8
+  GPUs why is that?"; to the measurement without a GPU: "ok so update the longest6 eval script for future runs so
+  that it only requests the ressources that it effectively uses", "*longest6 v2"). As a job of its own it asks for 128
+  CPUs and 160 GB, no GPU and not the whole node (section 8.1; `eval/README.md`, "On the cluster"). The other
+  evaluations' requests are as they were: the word was for longest6 v2.
 - **AlpaSim is the fork's branch `damiano/e2e-corridor-fix`** (2026-12-04, commit b04a6ad, in `~/alpasim` here and
   on the cluster): "I switched alpasim folders to damiano/e2e-corridor-fix here and on the cluster". Before it was
   commit b52dbf2 of `damiano/direct-actions`. The branch decides AlpaSim's corridor verdict otherwise (section 8.3)
@@ -199,6 +222,17 @@ that number:
   env section's rewards in `sim/sim_env_config.h`, and in the line a run prints). The agent read "turn it on" as on
   in the run and left the default null, as every option before its run's result; the run is `k_0155_1000` (section
   9.2). Making 30 the default is the user's word after that run.
+- **The strength of the human-pose reward is studied in three full runs** (2026-12-09): "I would like to train a couple
+  of ablations where we systematically increase the strength of the human reward (to the point where its reasonable)
+  to study the effect. Can you queue three runs maybe at 10x, 100x and 1000x (if 1000x does not eceed the goal rewards
+  too much). Also make sure the clipping from 155 causes no problems. At what strenght would the human reward exceed
+  the goal rewards significanlty?" The agent's answers, the user's to revise: the reward equals a replay episode's goal
+  reward at 8 times today's 0.01 and is 12 to 45 times it at 100 times, 120 to 450 times at 1000; a probe of 300
+  epochs found 10 times harmless, 30 times to cost self-play 13 % of its return, 100 times 63 %, and 1000 times to stop
+  self-play. So the runs are 0.1, 0.3 and 1.0 per second (`k_0156_1000`, `k_0157_1000`, `k_0158_1000`; section 9.2):
+  1000 times fails the condition, 30 times takes its place, and 100 times runs last although it is past what the
+  probe finds reasonable, because the user named it. The bound of `k_0155_1000` stays 30 in all three: raised with the
+  reward it did harm in the probe (section 4.2). `docs/history/human_pose_reward.md`, the item on the strength.
 - **wandb shows all samples** (2026-12-09, asked why a log-replay run of 300 B shows 300 B): "Clearly wandb should show
   all samples. Fix it", "and log replay samples should also be included in SPS". So a log line's `step` and `SPS` count
   the replay rows with self-play's (section 4.2). The agent first left `train.total_timesteps` counting self-play steps

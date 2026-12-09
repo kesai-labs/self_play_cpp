@@ -141,6 +141,12 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
     auto max_steps = python_int(environment("COSIM_OBS_HTML_MAX_STEPS").value_or("12000"));
     if (!max_steps) return std::unexpected(std::format("COSIM_OBS_HTML_MAX_STEPS: {}", max_steps.error()));
     settings.obs_html_max_steps = static_cast<int>(*max_steps);
+    auto max_parts = python_int(environment("COSIM_OBS_HTML_MAX_PARTS").value_or("1"));
+    if (!max_parts) return std::unexpected(std::format("COSIM_OBS_HTML_MAX_PARTS: {}", max_parts.error()));
+    if (*max_parts < 0) {
+        return std::unexpected(std::format("COSIM_OBS_HTML_MAX_PARTS must be >= 0 (0: the whole route), got {}", *max_parts));
+    }
+    settings.obs_html_max_parts = static_cast<int>(*max_parts);
     auto render = env_flag("COSIM_OBS_HTML_RENDER", "1");
     if (!render) return std::unexpected(render.error());
     settings.obs_html_render = *render;
@@ -610,7 +616,16 @@ std::expected<CosimStepResult, std::string> ShadowEgo::step(const CosimSnapshot 
     const bool capture = obs_replay_.has_value();
     last_policy_ = policy_(observation_row(), capture);
     if (!settings_.world_log_dir.empty()) record_world_state();
-    if (capture) cosim_obs_replay_capture(*obs_replay_, worker_->vec_env, observation_row(), last_policy_.action, last_policy_);
+    if (capture) {
+        // a full part with another one allowed: it goes to its file and this tick is the next part's frame 0
+        const bool part_full = obs_replay_->env.frame_count > 0 && obs_replay_->env.frame_count >= obs_replay_->max_steps;
+        if (part_full && (settings_.obs_html_max_parts == 0 || obs_replay_part_ < settings_.obs_html_max_parts)) {
+            if (auto written = write_obs_replay_part(); !written) return std::unexpected(written.error());
+            cosim_obs_replay_restart(*obs_replay_);
+            obs_replay_part_ += 1;
+        }
+        cosim_obs_replay_capture(*obs_replay_, worker_->vec_env, observation_row(), last_policy_.action, last_policy_);
+    }
     auto control = integrate(last_policy_.action);
     if (!control) return std::unexpected(control.error());
     CosimStepResult result{last_policy_.action, *control, std::nullopt};
@@ -704,6 +719,20 @@ std::vector<NpyArray> ShadowEgo::world_log_arrays() const {
     return arrays;
 }
 
+std::expected<void, std::string> ShadowEgo::write_obs_replay_part() {
+    auto written = cosim_obs_replay_write(*obs_replay_, env_setup_.env, row_float_count_,
+                                          std::format("{}/{}", settings_.obs_html_dir, route_tag_),
+                                          settings_.obs_html_render, nullptr, obs_replay_part_);
+    if (!written) return std::unexpected(written.error());
+    if (obs_replay_part_ == 1) {
+        std::println("[opengigaflow_agent] wrote obs replay ({} frames) -> {}", obs_replay_->env.frame_count, *written);
+    } else {
+        std::println("[opengigaflow_agent] wrote obs replay part {} ({} frames) -> {}", obs_replay_part_,
+                     obs_replay_->env.frame_count, *written);
+    }
+    return {};
+}
+
 std::expected<void, std::string> ShadowEgo::finish() {
     if (!initialized_) return {};
     std::println("[opengigaflow_agent] route done: goals {}/{}, tracking {}", goal_window_->current_index() + 1,
@@ -713,11 +742,7 @@ std::expected<void, std::string> ShadowEgo::finish() {
         telemetry_file_ = nullptr;
     }
     if (obs_replay_ && obs_replay_->env.frame_count > 0) {
-        auto written = cosim_obs_replay_write(*obs_replay_, env_setup_.env, row_float_count_,
-                                              std::format("{}/{}", settings_.obs_html_dir, route_tag_),
-                                              settings_.obs_html_render, nullptr);
-        if (!written) return std::unexpected(written.error());
-        std::println("[opengigaflow_agent] wrote obs replay ({} frames) -> {}", obs_replay_->env.frame_count, *written);
+        if (auto written = write_obs_replay_part(); !written) return std::unexpected(written.error());
     }
     if (!settings_.world_log_dir.empty() && !world_log_.ego.empty()) {
         fs::create_directories(settings_.world_log_dir);

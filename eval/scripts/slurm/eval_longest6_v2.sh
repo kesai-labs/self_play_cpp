@@ -24,7 +24,8 @@
 #               about 12 km each with scenarios); results in eval/carla_town13_val_<date>_<job>; the town map is
 #               experiments/carla_large_maps/opendrive__Town13.bin of the checkout (858 MB, so not in git;
 #               maps/README.md says how it is made); every route run gets a worker of its own, because one route
-#               takes about as long as the whole of longest6
+#               takes about as long as the whole of longest6; the other vehicles' stopped time is the measured one
+#               (COSIM_ZERO_PARTNER_STOPPED_TIME 0; user, 2026-12-09: "turn it off for town 13 please.")
 # Settings, from the environment or edited below (default):
 #   BENCHMARK (longest6)       longest6 or town13_val, see above
 #   RUN_DIR                    the training run of this repository's trainer (final_model.safetensors, config.yaml,
@@ -48,22 +49,44 @@
 #                              reference; cosim/drop_route_scenarios.py writes $OUT/routes_driven.xml, which every step
 #                              then reads; a type no route has is refused). The results folder's name gets _no<types>
 #   WORKERS (32; town13_val: 64, so one per route run), NUM_GPUS (the allocation's), STAGGER_S (1 s under -nullrhi,
-#                              5 s with CARLA_VIEW=1), MAX_ATTEMPTS (3); never more workers than route runs
+#                              5 s with CARLA_VIEW=1), MAX_ATTEMPTS (3); never more workers than route runs.
+#                              The job computes on no GPU (CARLA runs under -nullrhi, the policy server and the agent
+#                              on the CPU): a GPU only names the NUMA node its workers are pinned to and renders
+#                              CARLA_VIEW=1. NUM_GPUS=0, also what a job without a GPU gets: no worker is pinned
 #   STAGE_DIR                  node-local folder (kesai: /dev/shm) for staging spc_cosim_server + its non-system shared
 #                              libraries, the model + configs, and the town map bins; removed on exit
-#   PORT_BASE (12000)          worker w: rpc port PORT_BASE+50w, TM PORT_BASE+6000+50w; run_info.txt: the base used
+#   PORT_BASE (12000)          worker w: rpc port PORT_BASE+50w, TM PORT_BASE+6000+50w; run_info.txt: the base used.
+#                              The first free of PORT_BASE, 12000, 14000, 22000 and 24000 (more than 32 workers:
+#                              12000 and 22000), held until the job ends, so that CARLA jobs can share a node
+#                              (claim_port_base of job_env.sh; PORT_LOCK_DIR has the lock files and must be a
+#                              folder every job of the node sees: kesai's cluster_env.sh sets it)
 #   OMP_NUM_THREADS            threads of the job's Python processes (2 from 16 workers on, else 4; a job chained by a
 #                              training script inherits its 1); spc_cosim_server computes on one thread
 #   LOGGING (1)                telemetry, world log and obs replay per route; 0 = scores only
 #   CARLA_VIEW (0)             1 = chase-cam mp4 per route on a rendering server (needs LOGGING=1)
 #   OBS_HTML (1 = failures)    replay pages of the route runs with a flagged infraction or failed status; all; 0 = none
 #   REPORT (0)                 1 = scripts/eval/analyze_carla_cosim.py's HTML report in $OUT/report (needs LOGGING=1)
+#   COSIM_OBS_HTML_MAX_STEPS (20000), COSIM_OBS_HTML_MAX_PARTS (0 = the whole route)
+#                              a route's replay is kept in files of MAX_STEPS ticks each (a tick of a whole town is
+#                              71 KB in the policy server's memory and in the browser), at most MAX_PARTS of them:
+#                              a longer route gets one replay page per part. MAX_PARTS=1 keeps the route's first
+#                              MAX_STEPS ticks only, as the reference and every run until 2026-12-09 did
 #   TIDY (1)                   0 = keep every file
 #   WANDB_REPORT               refused: no report of its own since 2026-11-25 (the kesai scripts' REPORT_TO_WANDB=1)
 #   COSIM_MAX_SPEED_MPS, COSIM_ZERO_PARTNER_STOPPED_TIME, COSIM_VRU_SIZE_PAD_M, COSIM_PEDAL_YELLOW_MARGIN
 #                              the shadow env's eval settings (spc_cosim_server --print-settings, the reference's
 #                              COSIM_EVAL_DEFAULTS); set one only for an ablation
+#   COSIM_ZERO_PARTNER_STOPPED_TIME (longest6: the server's 1; town13_val: 0)
+#                              1 = the policy reads a stopped time of 0 s for every other vehicle (walkers keep
+#                              theirs), 0 = the time the server has measured. Set by the caller, whatever the value,
+#                              the results folder's name gets _zerostopped<value>
 #   COSIM_OBS_SLOTS_PARTNERS_N (empty)  partner slots in the policy's obs; empty = the checkpoint's training value
+#   COSIM_STATIC_PROPS (0)     1 = the agent also sends the static props on a driving lane (a construction site's
+#                              warning sign and cones) as standing partners (not in the reference; cosim/carla_agent.py)
+#   COSIM_OPEN_DOORS (1)       1 = the agent sends the open door of a vehicle (the scenario VehicleOpensDoorTwoWays;
+#                              no longest6 route has it, 40 of town13_val's scenarios are it) as a standing partner
+#                              beside the vehicle; 0 = the vehicle's box only, as in the reference and in every
+#                              result before 2026-12-09. The results folder's name gets _nodoors
 #   COSIM_TOWN_BIN_DIR         folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
 #                              trained on another map version than the repository's maps/carla (empty: that folder;
 #                              town13_val: experiments/carla_large_maps of the checkout)
@@ -90,8 +113,11 @@ BENCHMARK=${BENCHMARK:-longest6}
 SCENARIOS=${SCENARIOS:-1}
 # DEFAULT_TOWN_BIN_DIR: the benchmark's town maps when COSIM_TOWN_BIN_DIR names none (the results folder's name leaves
 # that folder out); DEFAULT_WORKERS: its workers when WORKERS names none; REQUIRED_TOWN_BIN: a town map the benchmark
-# cannot run without and git does not hold (checked below, before a CARLA server starts).
+# cannot run without and git does not hold (checked below, before a CARLA server starts);
+# DEFAULT_ZERO_PARTNER_STOPPED_TIME: its COSIM_ZERO_PARTNER_STOPPED_TIME when the caller sets none (empty: the
+# server's own default, 1).
 REQUIRED_TOWN_BIN=
+DEFAULT_ZERO_PARTNER_STOPPED_TIME=
 case "$BENCHMARK" in
     longest6)
         BENCHMARK_TAG=longest6_v2
@@ -108,6 +134,7 @@ case "$BENCHMARK" in
         DEFAULT_TOWN_BIN_DIR=$(dirname "$PD")/experiments/carla_large_maps
         REQUIRED_TOWN_BIN=opendrive__Town13.bin
         DEFAULT_WORKERS=64  # the most the job takes: one worker per route run (20 routes x 3 seeds)
+        DEFAULT_ZERO_PARTNER_STOPPED_TIME=0  # user, 2026-12-09: "turn it off for town 13 please."
         [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
         ROUTES=${ROUTES:-$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml}
         ;;
@@ -132,6 +159,10 @@ CARLA_VIEW=${CARLA_VIEW:-0}
 STAGGER_S=${STAGGER_S:-$([ "$CARLA_VIEW" = "1" ] && echo 5 || echo 1)}
 STAGE_DIR=${STAGE_DIR:-}
 [ "$CARLA_VIEW" = "1" ] && [ "$LOGGING" != "1" ] && { echo "CARLA_VIEW=1 needs LOGGING=1"; exit 1; }
+COSIM_STATIC_PROPS=${COSIM_STATIC_PROPS:-0}
+case "$COSIM_STATIC_PROPS" in 0|1) ;; *) echo "COSIM_STATIC_PROPS=\"$COSIM_STATIC_PROPS\" must be 0 or 1"; exit 1 ;; esac
+COSIM_OPEN_DOORS=${COSIM_OPEN_DOORS:-1}
+case "$COSIM_OPEN_DOORS" in 0|1) ;; *) echo "COSIM_OPEN_DOORS=\"$COSIM_OPEN_DOORS\" must be 0 or 1"; exit 1 ;; esac
 OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; all: every route run; 0: none
 case "$OBS_HTML" in 1) OBS_HTML=failures ;; 0|failures|all) ;; *) echo "OBS_HTML=\"$OBS_HTML\" must be 0, 1, failures or all"; exit 1 ;; esac
 REPORT=${REPORT:-0}
@@ -150,14 +181,19 @@ for path in "$PY" "$CARLA_ROOT/CarlaUE4.sh"; do
 done
 echo "Evaluating checkpoint: $CKPT"
 
-# GPUs of this allocation; the workers share them round-robin
+# GPUs of this allocation; the workers share them round-robin. None is fine: nothing here computes on one
 NUM_GPUS=${NUM_GPUS:-$(nvidia-smi -L 2>/dev/null | grep -c "^GPU")}
-if [ "$NUM_GPUS" -lt 1 ] || [ "$NUM_GPUS" -gt 8 ]; then echo "NUM_GPUS=$NUM_GPUS must be 1..8"; exit 1; fi
+[[ "$NUM_GPUS" =~ ^[0-8]$ ]] || { echo "NUM_GPUS=$NUM_GPUS must be 0..8"; exit 1; }
+if [ "$NUM_GPUS" -eq 0 ] && [ "$CARLA_VIEW" = "1" ]; then echo "CARLA_VIEW=1 renders on a GPU, and this job has none (NUM_GPUS=0)"; exit 1; fi
 if [ "$WORKERS" -lt 1 ] || [ "$WORKERS" -gt 64 ]; then echo "WORKERS=$WORKERS must be 1..64"; exit 1; fi
 command -v flock >/dev/null 2>&1 || { echo "flock (util-linux) is needed for the route queue"; exit 1; }
 
-# bases below the ephemeral range (32768+) and clear of node_exporter (9100) and dcgm-exporter (9400)
-PORT_BASE=$(pick_port_base "$WORKERS" "$PORT_BASE" 12000 22000) || { echo "no free port range for $WORKERS workers (ss -ltun)"; exit 1; }
+# bases below the ephemeral range (32768+) and clear of node_exporter (9100) and dcgm-exporter (9400). The job holds
+# its range until it ends (claim_port_base, job_env.sh): another CARLA job may run on this node and start with it
+PORT_BASES=(12000 14000 22000 24000)
+[ "$WORKERS" -gt 32 ] && PORT_BASES=(12000 22000)
+claim_port_base "$WORKERS" "$PORT_BASE" "${PORT_BASES[@]}" \
+    || { echo "no free port range for $WORKERS workers on this node (ss -ltun; held ranges: flock on $PORT_LOCK_DIR/spc_carla_ports_*.lock)"; exit 1; }
 echo "port base $PORT_BASE: rpc $PORT_BASE+50w, TM $((PORT_BASE + 6000))+50w"
 
 # PD first; drop inherited entries of other OpenGigaFlow checkouts
@@ -170,6 +206,7 @@ export OMP_NUM_THREADS=$OMP_THREADS MKL_NUM_THREADS=$OMP_THREADS OPENBLAS_NUM_TH
 export COSIM_DEVICE=${COSIM_DEVICE:-cpu}
 COSIM_OBS_SLOTS_PARTNERS_N=${COSIM_OBS_SLOTS_PARTNERS_N-}  # the longest6 v2 numbers so far use the checkpoint's slots, not the server's 40
 export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-20000}
+export COSIM_OBS_HTML_MAX_PARTS=${COSIM_OBS_HTML_MAX_PARTS:-0}  # not in the reference: the whole route, in parts of MAX_STEPS ticks
 export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; the job renders all pages into $OUT/obs_html at its end
 # the server's own default is maps/carla (longest6's), so another benchmark's default folder is named to it
 case "${COSIM_TOWN_BIN_DIR:-}" in
@@ -182,6 +219,12 @@ if [ -n "$REQUIRED_TOWN_BIN" ] && [ ! -f "$COSIM_TOWN_BIN_DIR/$REQUIRED_TOWN_BIN
          "for git (maps/README.md says how it is made and where it is kept)"
     exit 1
 fi
+# The benchmark's own stopped-time setting, when the caller set none. The results folder's name says what the caller
+# set (ZERO_STOPPED_TAG), not what the benchmark's default is: town13_val's standard folder stays carla_town13_val_*.
+ZERO_STOPPED_TAG=${COSIM_ZERO_PARTNER_STOPPED_TIME+_zerostopped$COSIM_ZERO_PARTNER_STOPPED_TIME}
+if [ -z "${COSIM_ZERO_PARTNER_STOPPED_TIME+set}" ] && [ -n "$DEFAULT_ZERO_PARTNER_STOPPED_TIME" ]; then
+    COSIM_ZERO_PARTNER_STOPPED_TIME=$DEFAULT_ZERO_PARTNER_STOPPED_TIME
+fi
 # a COSIM_* setting assigned above reaches the agent only when exported
 for setting_name in "${!COSIM_@}"; do export "$setting_name"; done
 
@@ -189,9 +232,11 @@ for setting_name in "${!COSIM_@}"; do export "$setting_name"; done
 TAG=$BENCHMARK_TAG$([ "$SCENARIOS" = "1" ] || echo "_noscen")$([ "$REPETITIONS" = "1" ] || echo "_rep$REPETITIONS")
 TAG=$TAG$([ "$SEEDS" = "0 1 2" ] || echo "_seeds$(echo "$SEEDS" | tr ' ' '-')")
 TAG=$TAG$([ "${#DROP_LIST[@]}" -eq 0 ] || (IFS=-; echo "_no${DROP_LIST[*]}"))
-TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}${COSIM_ZERO_PARTNER_STOPPED_TIME+_zerostopped$COSIM_ZERO_PARTNER_STOPPED_TIME}
+TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}$ZERO_STOPPED_TAG
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N:+_partners$COSIM_OBS_SLOTS_PARTNERS_N}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
+[ "$COSIM_STATIC_PROPS" = "1" ] && TAG=${TAG}_staticprops
+[ "$COSIM_OPEN_DOORS" = "0" ] && TAG=${TAG}_nodoors
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$DEFAULT_TOWN_BIN_DIR") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
@@ -209,6 +254,8 @@ fi
     echo "checkpoint $CKPT"; echo "benchmark $BENCHMARK"; echo "routes $FULL_ROUTES"; echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
     [ "${#DROP_LIST[@]}" -eq 0 ] || echo "dropped_scenarios ${DROP_LIST[*]}"
     echo "dynamics_source carla_pedals"
+    echo "static_props $COSIM_STATIC_PROPS"
+    echo "open_doors $COSIM_OPEN_DOORS"
     echo "policy_server cpp"
     echo "git $(git -C "$PD" rev-parse --short HEAD 2>/dev/null) $(git -C "$PD" diff --quiet 2>/dev/null || echo dirty)"
     echo "port_base $PORT_BASE"
@@ -331,6 +378,10 @@ WORKER_SERVER_PID=
 WORKER_SERVER_GPU=
 WORKER_SERVER_LOG=
 
+worker_pin() {  # $1 gpu -> the taskset prefix of that GPU's NUMA node; nothing in a job without GPUs
+    [ "$NUM_GPUS" -eq 0 ] || numa_pin_for_gpu "$1"
+}
+
 stop_worker_server() {
     if [ -n "$WORKER_SERVER_PID" ]; then
         # children first: killing the wrapper shell first reparents the UE4 binary and leaves it running
@@ -361,7 +412,7 @@ ensure_worker_server() {  # $1 worker, $2 gpu, $3 port, $4 server_log, $5 label
     stop_worker_server
     # only the chase camera needs the renderer; collision sensors and telemetry work under -nullrhi
     local pin render_args=(-RenderOffScreen -nullrhi)
-    pin=$(numa_pin_for_gpu "$gpu")
+    pin=$(worker_pin "$gpu")
     [ "$CARLA_VIEW" = "1" ] && render_args=(-RenderOffScreen -graphicsadapter="$gpu")
     $pin "$CARLA_ROOT/CarlaUE4.sh" "${render_args[@]}" -nosound \
         -carla-rpc-port="$port" -carla-streaming-port=$((port + 1)) > "$server_log" 2>&1 &
@@ -375,6 +426,12 @@ ensure_worker_server() {  # $1 worker, $2 gpu, $3 port, $4 server_log, $5 label
         carla_ready "$port" && up=0 && break
         sleep 0.5
     done
+    # A server that could not bind its port stays alive, and the port then answers from whatever holds it: another
+    # job's CARLA server, which two evaluators would drive at once. Never use it
+    if [ $up -eq 0 ] && grep -q "Address already in use" "$WORKER_SERVER_LOG" 2>/dev/null; then
+        echo "[$label] port $port belongs to another process (bind: Address already in use); this route run is not driven"
+        up=1
+    fi
     if [ $up -ne 0 ]; then
         echo "[$label] last lines of $WORKER_SERVER_LOG:"; tail -n 20 "$WORKER_SERVER_LOG"
         stop_worker_server
@@ -394,14 +451,15 @@ run_route() {  # $1 worker, $2 gpu, $3 route id, $4 attempt, $5 seed: warm CARLA
     mkdir -p "$route_dir"
     rm -f "$route_dir/result.json"
     ensure_worker_server "$w" "$gpu" "$port" "$server_log" "$label" || return 1
-    local pin log_env=()
-    pin=$(numa_pin_for_gpu "$gpu")
+    local pin log_env=() visible_gpu=$gpu
+    pin=$(worker_pin "$gpu")
+    [ "$NUM_GPUS" -gt 0 ] || visible_gpu=
     if [ "$LOGGING" = "1" ]; then
         log_env=(COSIM_TELEMETRY="$route_dir/telemetry" COSIM_WORLD_LOG="$route_dir/world_log")
         [ "$CARLA_VIEW" = "1" ] && log_env+=(COSIM_DEBUG_CARLA_VIEW="$route_dir/carla_view")
         [ "$OBS_HTML" != "0" ] && log_env+=(COSIM_OBS_HTML="$route_dir/obs_html")
     fi
-    $pin env CUDA_VISIBLE_DEVICES="$gpu" "${log_env[@]}" \
+    $pin env CUDA_VISIBLE_DEVICES="$visible_gpu" "${log_env[@]}" \
         "$PY" -u "$EVALUATOR" --routes "$ROUTES" --routes-subset "$route_id" --repetitions "$REPETITIONS" \
         --agent "$PD/cosim/carla_agent.py" --agent-config "$CKPT" \
         --checkpoint "$route_dir/result.json" --track MAP --port "$port" --traffic-manager-port "$tm_port" \
@@ -447,7 +505,7 @@ run_worker() {  # $1 worker: pulls route runs from the queue until empty, reusin
             if [ "$attempt" -eq 1 ] && [ -n "$WORKER_SERVER_PID" ]; then
                 gpu=$WORKER_SERVER_GPU
             else
-                gpu=$(( (w + attempt - 1) % NUM_GPUS ))
+                gpu=$(( NUM_GPUS > 0 ? (w + attempt - 1) % NUM_GPUS : 0 ))  # without GPUs the 0 is a label only
             fi
             echo "[w$w] route $route_id${seed:+ seed $seed} attempt $attempt gpu $gpu $(date +%H:%M:%S)"
             run_route "$w" "$gpu" "$route_id" "$attempt" "$seed" && break
