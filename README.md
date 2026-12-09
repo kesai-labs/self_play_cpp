@@ -298,6 +298,11 @@ Running:
 
 Open, the newest first:
 
+- **The first frame of every NuRec replay episode has almost no traffic** (user, 2026-12-09). NuRec's scene files mark
+  nearly every agent but the ego invalid in log frame 0: py123d's NuRec parser starts its frame grid before the recording
+  begins. The cars are there 0.3 s later. One step of 66 in NuRec's rows, 0.03 % of a training's. Nothing is changed:
+  NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
+  `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
 - **CARLA's Town13 validation is set up; its first numbers are low and three calls are the user's** (2026-12-09).
   `8_eval_town13_val.sh` is not committed or in the cluster's clone (scratch tree `experiments/scratch/trees/town13_eval`).
   One seed of `k_0151_1000` (job 14731): no finished route passed 35 % of its length. Open: the 8 parking starts

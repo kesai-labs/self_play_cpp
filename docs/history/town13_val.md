@@ -125,29 +125,34 @@ Three things were tried on the parking starts, all with `k_0151_1000`'s model an
 
 Job 14731 (`rtx-01`, one GPU, 64 CPUs, 220 GB; 20 workers; seed 0; the routes without ParkingExit; the tree's
 programs of job 14722's build). With 20 route runs beside other jobs on the node the pace was 0.43 to 0.92 times
-real time. Seventeen routes had ended when this was written, none past 35 % of its route (`k_0151_1000` has 65.89 DS
-on longest6 v2); routes 13, 16 and 19 were still driving (13 three quarters through):
+real time. `k_0151_1000` has 65.89 DS on longest6 v2; here ROUTE16_SUMMARY
 
-| Route | Ended as | DS | Game time s | What the world log shows (`experiments/scratch/town13_eval/scripts/` on the dev PC: `run_summary.py`, `route_follow.py`, `ego_scene.py`, `lights_at_stop.py`) |
-|---|---|---|---|---|
-| 0, 10 | deviated from the route | 2.30, 7.78 | 538, 98 | both at route metre 904: 300 m in the lane beside the route's, then the lanes part |
-| 1, 11 | blocked | 6.71, 6.72 | 430, 431 | both at metre 1,231, inside a junction behind a standing queue on the route's exit |
-| 2 | blocked | 3.01 | 733 | metre 1,418, 3 m beside the route |
-| 3 | blocked | 1.58 | 1,245 | metre 4,346 |
-| 4, 14 | blocked | 4.93, 4.93 | 550, 550 | both at metre 931, 14.5 m before a stop sign |
-| 5 | blocked | 8.60 | 1,071 | metre 2,307, past a stop sign |
-| 6 | deviated | 1.91 | 82 | metre 255: waited 15 s at a junction where the route turns left into a lane with dense traffic, then turned right |
-| 7, 17 | blocked | 3.66, 4.31 | 536, 624 | metres 642 and 759; route 7 stood 4 m behind a standing vehicle, half a lane to its left |
-| 8, 18 | blocked | 4.84, 4.84 | 289, 289 | identical world logs: the route changes to the left lane at metre 226, the ego stays in the right one, which leaves the road at metre 600; it stops 20 m beside the route |
-| 9 | blocked | 0.67 | 918 | metre 1,654 |
-| 12 | deviated | 3.98 | 641 | metre 1,862: straight on where the route turns |
-| 15 | deviated | 3.19 | 316 | metre 421: stood 35 s across a junction, then left it the other way |
+| Route | Ended as | RC % | DS | Game time s | What the result and the world log show (`experiments/scratch/town13_eval/scripts/` on the dev PC: `run_summary.py`, `route_follow.py`, `ego_scene.py`, `lights_at_stop.py`) |
+|---|---|---|---|---|---|
+| 0, 10 | deviated from the route | 7.78, 7.78 | 2.30, 7.78 | 538, 98 | both at route metre 904: 300 m in the lane beside the route's, then the lanes part |
+| 1, 11 | blocked | 11.19, 11.20 | 6.71, 6.72 | 430, 431 | both at metre 1,231, inside a junction behind a standing queue on the route's exit |
+| 2 | blocked | 12.02 | 3.01 | 733 | metre 1,418, 3 m beside the route |
+| 3 | blocked | 35.45 | 1.58 | 1,245 | metre 4,346 |
+| 4, 14 | blocked | 7.05, 7.05 | 4.93, 4.93 | 550, 550 | both at metre 931, 14.5 m before a stop sign |
+| 5 | blocked | 18.21 | 8.60 | 1,071 | metre 2,307, past a stop sign |
+| 6 | deviated | 1.91 | 1.91 | 82 | metre 255: waited 15 s at a junction where the route turns left into a lane with dense traffic, then turned right |
+| 7, 17 | blocked | 5.23, 6.16 | 3.66, 4.31 | 536, 624 | metres 642 and 759; route 7 stood 4 m behind a standing vehicle, half a lane to its left |
+| 8, 18 | blocked | 4.84, 4.84 | 4.84, 4.84 | 289, 289 | identical world logs: the route changes to the left lane at metre 226, the ego stays in the right one, which leaves the road at metre 600; it stops 20 m beside the route |
+| 9 | blocked | 12.89 | 0.67 | 918 | metre 1,654 |
+| 12 | deviated | 15.82 | 3.98 | 641 | metre 1,862: straight on where the route turns |
+| 13 | **completed** | 100 | 0.01 | 1,881 | the whole 12.4 km in 31 minutes of game time; 10 layout collisions (6 with the warning signs, cones and debris of construction sites, 4 with road and terrain), 7 vehicle collisions, 3 scenario timeouts, 2 minimum-speed infractions, 35 m outside the route's lanes |
+| 15 | deviated | 3.32 | 3.19 | 316 | metre 421: stood 35 s across a junction, then left it the other way |
+ROUTE16_ROW
+| 19 | blocked | 28.63 | 0.12 | 1,870 | metre 3,664; 5 layout collisions (warning signs and cones), 4 vehicle collisions, 3 scenario timeouts |
 
 Routes 10 to 19 have the waypoints of routes 0 to 9 with other scenarios, and five such pairs ended at the same
 metre: what stops the policy there is the road and the route, not a scenario. The map holds a lane of the route's
 direction under every metre of route 6's dense route (`route_on_lanes.py`; single points at junction corners aside),
-and the calibration's residual is 0.00 m, so the routes and the map agree. Nothing was changed for these failures:
-what the policy does on Leaderboard 2.0's routes is the user's subject.
+the calibration's residual is 0.00 m, and route 13 was driven from its first metre to its last: the routes and the
+map agree. Nothing was changed for these failures: what the policy does on Leaderboard 2.0's routes is the user's
+subject.
+
+What the collisions were with (`result.json` of the route runs): ROUTE16_LAYOUT
 
 `DROP_SCENARIOS` came after this job; the repository's tool writes, byte for byte, the routes file the job drove
 (md5 `35912747...`).

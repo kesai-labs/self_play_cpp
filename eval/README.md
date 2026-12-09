@@ -138,7 +138,7 @@ the model; git history).
 ## CARLA Town13 validation
 
 Leaderboard 2.0's validation routes (user, 2026-12-09; `routes_validation.xml` of CaRL's `original_leaderboard`, the
-same file as in its `custom_leaderboard` and in carla_garage): 20 routes on Town13 of 11.5 to 12.4 km with 58 to 125
+same file as in its `custom_leaderboard` and in carla_garage): 20 routes on Town13 of 11.0 to 13.5 km with 58 to 125
 scenarios each, 1,786 in all; routes 10 to 19 drive the waypoints of routes 0 to 9 with other scenarios. Not in the
 reference. It is the longest6 v2 job with `BENCHMARK=town13_val`: the same evaluator, agent, policy server, result
 table and replay pages, and the headline number is the mean driving score over the route runs

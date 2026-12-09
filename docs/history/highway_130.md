@@ -167,9 +167,56 @@ the order they had. Add to the log as the work goes on.
     0.01: the log's end pays the standing view's own value, so no standing step has an advantage. Not measured for
     `k_0151_1000`: what its critic gives for driving through, and whether it passes without the stop signs in its view as
     `k_0127_1000` did (the scripts are the dev PC's `experiments/scratch/boston_stop/` and `standing_ego/`).
+    *`nurec_1_random_05_scene-59a2e98b`* (user, 2026-12-09: "it is strange that the policy slows down on the highway which leads
+    to it missing the goal. Can you check if the fault is also the value function here?"; again from the pages' data, no model
+    run). The ego starts at 25 m/s, changes one lane to the left at steps 3 to 7, reaches 30 m/s and enters goal 1 at step 19
+    (the human at 22). From step 12 it brakes: first 21 m behind a car in the next lane on the right that drives 25 m/s, then
+    on, with that car pulling away to 53 m, down to 6.4 m/s at step 59 (85 % a step on holding -2.19 m/s2 at steps 36 to 51),
+    and accelerates again in the last six steps. It ends 41 m before goal 2, which the human (26.7 m/s) enters at step 53; from
+    step 36 a mean of 15.6 m/s would still have been enough. Nothing asks for it: limit 36 m/s in its row, no light or sign
+    within 100 m of its path, no car ahead in its lane; cars pass it on the right at 26 m/s from step 51 on.
+    The critic does not charge for it. Goal 1 pays 1 and the value falls from 14.04 to 13.03 (means of six steps; TD residual
+    of the step -0.21). After that the value goes against the speed (correlation -0.70, 0.018 per m/s): 13.04 at 21 m/s, 13.37
+    at 6 to 9 m/s, residuals of the braking steps 36 to 58 +0.22 in sum (step-to-step sd of the value 0.13). The log's end pays
+    12.94, so the pass is worth 13.09 with one goal; with both it would be 1.93 + 0.936 V(end), the same if the value falls by
+    1 again. In the 17 random NuRec pages the value changes by -0.97 at a collected goal (9 collections, -1.21 to -0.76), and
+    V(start) is the pass's rewards + 0.936 V(end) to within 1.2 (7.5 to 15.0, also where the pass earns nothing); this is the
+    only one of the 17 in which the ego collects fewer goals than its human inside the log. Not shown by a page: what makes it
+    brake (on record for replay's highways: "The stop at the last goal", `docs/history/log_replay.md`; goal 3, the last, is 380
+    m ahead at the end) and what the critic reads for a pass at the human's speed.
     Three counted collisions have boxes that never touch in the last step: two with the partner's logged heading flipping by
     about 180 degrees (known since 2026-12-07, "Collisions without contact"), one with a static object (agent 104 of
     `nuplan_3_collision-without-contact_02_las-vegas`, heading unchanged; not looked into).
+    *`nurec_1_random_12_scene-22ab49c5`* (user, 2026-12-09: "Sometimes many cars are missing during the very first frame is
+    that a bug?"; from the pages' data and the scene's file, no model run). It is NuRec's scene files, not the page, the packer
+    or the simulator. The page shows the ego and 1 car (74 m away) in frame 0 and the ego and 36 cars from frame 1: 35 appear at
+    once, 16 of them within 30 m, the nearest 3.0 m beside the ego, most of them parked. The policy's observation is the same:
+    1 partner slot filled in frame 0, all 20 from frame 1. In the scene's file (`experiments/log_replay_data/nurec/train_links`,
+    the colleague's `bins_2202_130kmh_ndshoulders_stopmark`) 2 of the 49 agents are valid in log frame 0, 32 in frame 1, 36 in
+    frame 2 and 37 in frame 3 (first valid frame: 1 for 30 agents, 2 for 4, 3 for 1; an invalid frame's position is 0, 0), and a
+    tape takes the log frames 0, 3, 6, ... as they are. It is every NuRec scene looked at: in the 25 NuRec pages (24 scenes)
+    frame 0 has 0.9 agents beside the ego and frame 1 has 44.4, 98 % of frame 1's agents are missing in frame 0, and in 12 pages
+    the ego is alone; in the 25 nuPlan pages it is 83.6 and 83.1, with 2 % new in frame 1 (tracks that begin). In the four NuRec
+    files of `tests/golden/alpasim` the ego alone is valid in log frame 0 and 1, 16, 8 and 9 others from frame 1. AlpaSim itself
+    hands its driver the actors at the first tick (3, 20, 8 and 9 in those scenes' `inputs.jsonl.gz`), so the cars were there:
+    the conversion starts the tracks one to three frames late. The cause (user, 2026-12-09, pointing to
+    `/home/jaeger/ordnung/kesai/py123d_flow` on `jaeger-home`) is one stage before that converter, which copies what py123d returns per frame
+    (`loader/extractor.py`, `_extract_objects`): py123d's NuRec parser (`py123d/parser/nurec/nurec_parser.py`,
+    `_uniform_grid_us`) starts its 10 Hz grid at the second rig timestamp minus 100 ms, extrapolates the ego to grid times
+    outside the recording and gives a track a box only inside the track's own samples. In this scene's archive
+    (`/cephfs/data/nurec/sample_set/26.04_release`) the first rig timestamp is 12 ms before the second, so grid frame 0 lies
+    88 ms before the recording begins; one of the 62 tracks has a sample by then, 34 more start 1 to 100 ms after it,
+    4 by 200 ms and 2 by 201 ms: 1, 35, 39 and 41 tracks alive in frames 0 to 3, which is the file's 2, 32, 36 and 37
+    with the ego and the parser's short-track filter. So frame 0 is a frame the recording does not have. Read in the checkouts
+    on `jaeger-home`, which may not be the version the files were made with; the numbers fit. The evaluations are not touched
+    (AlpaSim reads these files for the map). In training the
+    first observation of every NuRec episode shows a road with almost no traffic: 1 step of 66 in a tenth of the replay rows,
+    0.03 % of a training's rows; the ego starts on its human's pose, so nothing is hit at the reset. Not done: the count over
+    all 1,739 scenes of the store, and a remedy, which is the user's call: the packer could start NuRec's tapes at log frame 2
+    (the five logs read have 201 frames and a tape needs 199, so offsets 0 to 2 fit; here frame 2 has 36 of the 37), which needs a new store
+    and changes what the NuRec rows train, or py123d's grid starts at the second rig timestamp (one frame fewer, 200 here; the
+    same as a tape from log frame 1, here 32 of the 37) and the scenes are converted again. Scripts (the computer
+    `jaeger-home`): `experiments/scratch/nurec_first_frame/` (`first_frame_table.py <folder of pages>`, `bin_valid.py <file>`).
     The same 50 pages are the artifact "k_0151_1000 training replays" (https://claude.ai/artifact/7aZEugs3cEGiYQU9GmRiB4,
     private until the user shares it), published from `experiments/scratch/training_replays_0151/artifact/`: a copy whose
     files begin with `<!DOCTYPE html>` and whose index is titled with the run's name. `artifact_check.py` there showed that

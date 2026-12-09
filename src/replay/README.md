@@ -138,6 +138,14 @@ dataset for a trial.)
   171,465 scenarios on 1,743 maps, 67.50 GB, packed in 103 s on 64 threads and checked in 35 s. A NuRec tape has 189 KB
   on average, 35.5 partners per frame, at most 220; the NuRec map files are 1.57 GB. The dev PC's store (NuRec's 1,739
   and 200 nuPlan scenarios) has 2.0 GB.
+- **A NuRec tape's frame 0 has almost no partners** (2026-12-09; `docs/history/highway_130.md`, the item on
+  `nurec_1_random_12_scene-22ab49c5`). NuRec's scene files mark nearly every agent but the ego invalid in log frame 0
+  and valid from log frame 1, 2 or 3, and a tape takes the log's frames as they are: in 24 scenes of the store frame 0
+  holds 0.9 partners and frame 1 holds 44.4 (nuPlan: 83.6 and 83.1), and the four NuRec files of
+  `tests/golden/alpasim` are the same. So the first observation of a NuRec episode shows a road without its traffic.
+  The cause is py123d's NuRec parser: its 10 Hz grid starts 100 ms before the second rig timestamp, which is before the
+  recording begins (88 ms in the scene read), with the ego extrapolated there and no track sampled yet. Not counted
+  over the whole store, and nothing is changed: a later first log frame for NuRec's tapes is the user's call.
 - **No nuPlan scenario of the stores is from nuPlan's val or test split, so none is a Val14 scenario** (asked by the
   user, 2026-12-07; job 13833; scripts in `experiments/scratch/nuplan_split_check/` here and in the cluster project
   folder). A scenario's id is the hash of "split:log:timestamp". Each of the 169,726 ids (the same in both stores) is
