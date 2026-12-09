@@ -315,9 +315,10 @@ struct ExtensionConfig {
     bool log_replay_truncate_at_route_end = true;
     // The replay ego's top speed (C_vel times env.base_max_speed_mps, drawn per episode). false: as drawn, the reference's
     // replay: where the log is faster, the ego's first step cuts the log's speed to it, in 65 % of NuRec's highway episodes
-    // from 28 to 16 m/s on average, in front of recorded cars that do not brake. true: at least 1.1 times the fastest speed
-    // of the log (sim_api.h, SimTapeOptions; README.md section 12, "The slow car on the highway").
-    bool log_replay_top_speed_covers_log = false;
+    // from 28 to 16 m/s on average, in front of recorded cars that do not brake. true (the default since 2026-12-08, as run
+    // k_0151_1000 trained): at least 1.1 times the fastest speed of the log (sim_api.h, SimTapeOptions; README.md section 12,
+    // "The slow car on the highway").
+    bool log_replay_top_speed_covers_log = true;
     // With env.parking_goal_share: the share of the replay ego's goal sets whose last goal is a parking goal, in place of
     // self-play's. 0: every last goal counts at any speed, as recorded cars do not react to a car that stops in front of them.
     // Not read without env.parking_goal_share.
@@ -508,7 +509,9 @@ void config_set_reference_data(TrainerConfig &config);
 // Those keys are the design's and the training data's (config_set_reference_design, config_set_reference_data),
 // extensions.log_replay_retire_at_route_end (false before 2026-12-05, as k_0123_1000 trained),
 // extensions.log_replay_min_goal_spacing and _max_goal_spacing (null, env's, before 2026-12-06) and
-// extensions.log_replay_valid_starts_only (false before 2026-12-07). Every other missing
+// extensions.log_replay_valid_starts_only and _truncate_at_route_end (false before 2026-12-07) and
+// extensions.log_replay_top_speed_covers_log (false in the files without it: the key and the files that hold it are of
+// 2026-12-08, the day it became the default). Every other missing
 // key takes its default. Removed settings (trainer_config.cpp, REMOVED_SETTINGS) are read and dropped.
 struct RunSettings {
     TrainerConfig config;

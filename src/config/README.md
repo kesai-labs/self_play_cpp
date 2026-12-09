@@ -32,9 +32,9 @@ self-play agent step; the trainer turns it into whole replay workers per env bat
 `log_replay_dataset_weights` (`nuplan=0.9,nurec=0.1`; a store of nuPlan alone needs `nuplan=1`) is each dataset's share of the episodes; it must name
 exactly the store's datasets, which only the store can tell, so it is checked when the store is opened at the start of
 a run and not by `config_validate` (an empty text makes every scenario as likely as any other).
-`log_replay_top_speed_covers_log` (false, 2026-12-08) gives the replay ego a top speed of at
-least 1.1 times its log's fastest speed; as drawn, its first step may cut the log's speed (README.md section 12, "The slow car
-on the highway"). `log_replay_retire_at_route_end` (true, 2026-12-05) ends the ego's episode when it
+`log_replay_top_speed_covers_log` (true since 2026-12-08, as run `k_0151_1000` trained; false is the reference's replay) gives the
+replay ego a top speed of at least 1.1 times its log's fastest speed; as drawn, its first step may cut the log's speed (README.md
+section 12, "The slow car on the highway"). `log_replay_retire_at_route_end` (true, 2026-12-05) ends the ego's episode when it
 reaches the goal at its route's end; false is the reference's replay mode, which gives that goal again until less than
 `env.goal_radius` of the route is left (`sim/README.md`, "`retire_at_route_end`"; README.md section 12, run
 `k_0123_1000`). `log_replay_valid_starts_only` (true, 2026-12-07) makes a reset draw another scenario while the ego's
@@ -43,6 +43,9 @@ episode; false is the reference's replay mode, which plays every start (`sim/REA
 `log_replay_truncate_at_route_end` (true since 2026-12-07, run `k_0129_1000`'s) makes reaching the goal at the route's end a truncation with the
 goal unpaid and still in the last observation, in place of `log_replay_retire_at_route_end`'s terminal, whose policies
 avoid that goal; that key is then not read (`sim/README.md`, "`truncate_at_route_end`").
+`train.use_value_bootstrapping=false` (no truncation pays a value) needs `log_replay_truncate_at_route_end=false` in a
+training with replay (`config_validate`), because that truncation takes the goal's reward back for a value which is then
+never paid.
 `log_replay_parking_goal_share` (0, 2026-12-08) is the replay ego's share of parking goals with `env.parking_goal_share`, and not
 read without it (`sim/README.md`, "Parking goals").
 `log_replay_min_goal_spacing` and `log_replay_max_goal_spacing` (35 and 350 since 2026-12-07, null
@@ -59,12 +62,16 @@ a way that was red (`sim/README.md`, "Red lights by lane", also for the two earl
 
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
 name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`
-(`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon). `config_load_run_settings` is how the
+(`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon), thirteen settings on 2026-12-08 (root `README.md`
+section 11, "Options removed") and four on 2026-12-09, the work on what a replay log's end is worth, which run
+`k_0153_1000`'s file holds: `extensions.log_replay_end_value`, `extensions.log_replay_route_ends_with_log`,
+`env.critic_time_left` and `env.time_limit_terminal` (root `README.md` section 12, "What a log's end is worth").
+`config_load_run_settings` is how the
 evaluation programs read a finished run's settings (`config_full.yaml`, else `config.yaml`): a key the file lacks
 (written before the key existed, or the reference's own `config.yaml`) reads as the behaviour before it, for the keys
 whose default is another: the seven design keys, `log_replay`, `red_light_rule`, `log_replay_retire_at_route_end`,
-`log_replay_valid_starts_only` and the replay goals' spacing (`trainer_config.hpp`), so a file reads as what its run
-trained.
+`log_replay_valid_starts_only`, `log_replay_truncate_at_route_end`, `log_replay_top_speed_covers_log` and the replay goals'
+spacing (`trainer_config.hpp`), so a file reads as what its run trained.
 Both sections are left out of the `config.yaml` a run writes for the Python tooling and are in its
 `config_full.yaml`. A reference setting this trainer cannot honour gets a line in `collect_unsupported_settings`.
 

@@ -52,6 +52,16 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
 
 ## Models
 - Never run sub-agents on Sonnet or Haiku. Use Fable, or Opus 5.5 when the task allows.
+- A session on Fable hands the tasks it judges easy to a sub-agent on Opus 5.5 (Agent tool, `model: "opus"`) and keeps its
+  own context for the hard ones (user, 2026-12-08: "Fable should delegate tasks that it thinks are easy to Opus 5.5 model").
+  - Easy: the outcome can be checked mechanically. A change spelled out file by file (a default with its tests, goldens and
+    docs), regenerating goldens, running the suite and reading its failures, collecting numbers from finished runs or logs,
+    a small analysis script with given input and output, finding where something is in the code.
+  - Stays with Fable: naming a cause, deciding what a result means or what runs next, designing an option, kernels and
+    numerics, and whatever changes something on the cluster or on wandb.
+  - The sub-agent knows only what its prompt says: give it the goal, the files, the exact commands, the rules of this file
+    that apply and what done looks like. Check what comes back (read the diff, run the tests) before relying on it.
+  - Not for a handful of tool calls (the briefing costs more than the task); one sub-agent per task, no fan-outs.
 - The user will not buy usage credits: avoid broad research fan-outs and keep README.md current (section 12 for what is running or open), so work can resume after a usage-limit stop.
 
 ## Git

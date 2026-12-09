@@ -224,7 +224,7 @@ extensions:
   log_replay_retire_at_route_end: true
   log_replay_valid_starts_only: true
   log_replay_truncate_at_route_end: true
-  log_replay_top_speed_covers_log: false
+  log_replay_top_speed_covers_log: true
   log_replay_parking_goal_share: 0.0
   log_replay_min_goal_spacing: 35.0
   log_replay_max_goal_spacing: 350.0

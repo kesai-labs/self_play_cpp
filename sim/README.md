@@ -465,7 +465,7 @@ by `sim_vec_env_tape_next` is played as it is; 1,000 rejected draws in a row sto
 section 12, "Starts off the road".
 
 **`top_speed_covers_log`** (`SimTapeOptions`; off by default, and off is the reference; in a training
-`extensions.log_replay_top_speed_covers_log`, off by default). The ego's top speed, C_vel times `base_max_speed_mps`, is drawn
+`extensions.log_replay_top_speed_covers_log`, on by default since 2026-12-08). The ego's top speed, C_vel times `base_max_speed_mps`, is drawn
 like a self-play agent's, 10 to 40 m/s. The ego starts with its log's speed, and where that is higher, the first step's clip
 cuts it to the top speed, whatever the car could brake. With the option the top speed is at least 1.1 times the fastest speed
 of the log, at most the largest C_vel: a smaller draw goes linearly from [the smallest C_vel, that] to [that, the largest]

@@ -29,7 +29,11 @@ constexpr std::string_view COLLISION_RULE_NOTE =
 constexpr std::string_view COMFORT_BOUNDS_NOTE =
     "was removed on 2026-12-08: the comfort term's bounds are the reference's; run k_0147_1000 with 4.05 m/s^2 drove half as far per "
     "infraction as k_0132_1000 (README.md section 12)";
-constexpr std::array<RemovedSetting, 14> REMOVED_SETTINGS = {{
+constexpr std::string_view LOG_END_NOTE =
+    "was removed on 2026-12-09: an experiment on what the end of a replay log is worth that brought nothing; run k_0153_1000 "
+    "with finite episodes held the human's speed on highways and lost score in nuPlan and self-play (README.md section 12, "
+    "\"What a log's end is worth\")";
+constexpr std::array<RemovedSetting, 18> REMOVED_SETTINGS = {{
     {"extensions.optimizer",
      "was removed on 2026-12-01: every run steps the hidden layers' weight matrices with Muon and the other parameters "
      "with AdamW (extensions.muon_*, train.adam_*; README.md section 4.2)"},
@@ -50,6 +54,10 @@ constexpr std::array<RemovedSetting, 14> REMOVED_SETTINGS = {{
      "was no better than k_0130_1000 (README.md section 12, \"The filter on a quantile\")"},
     {"env.comfort_max_brake_mps2", COMFORT_BOUNDS_NOTE},
     {"env.comfort_max_lateral_mps2", COMFORT_BOUNDS_NOTE},
+    {"extensions.log_replay_end_value", LOG_END_NOTE},
+    {"extensions.log_replay_route_ends_with_log", LOG_END_NOTE},
+    {"env.critic_time_left", LOG_END_NOTE},
+    {"env.time_limit_terminal", LOG_END_NOTE},
 }};
 
 const RemovedSetting *removed_setting(std::string_view path) {
@@ -180,6 +188,13 @@ void collect_cross_field_violations(const TrainerConfig &config, std::vector<std
     }
     require(violations, !train.render_num_maps || *train.render_num_maps <= config.env.num_maps,
             "train.render_num_maps: must not exceed env.num_maps");
+    // The truncation at a replay route's end takes the goal's reward back because the critic's value of the last
+    // observation stands for it; with no value paid at a truncation the goal would be lost without a word.
+    require(violations, !config.extensions.log_replay || train.use_value_bootstrapping
+                            || !config.extensions.log_replay_truncate_at_route_end,
+            "train.use_value_bootstrapping: false needs extensions.log_replay_truncate_at_route_end=false in a training "
+            "with log replay (the goal at a route's end is then paid, with a terminal: "
+            "extensions.log_replay_retire_at_route_end)");
     // the replay goals' spacing, a null end being env's (as tape_worker.cpp's replay_source_open takes it)
     const double replay_min_spacing = config.extensions.log_replay_min_goal_spacing.value_or(config.env.min_goal_spacing);
     const double replay_max_spacing = config.extensions.log_replay_max_goal_spacing.value_or(config.env.max_goal_spacing);
@@ -349,6 +364,7 @@ std::expected<RunSettings, std::string> config_load_run_settings(const std::stri
     settings.config.extensions.log_replay_retire_at_route_end = false;
     settings.config.extensions.log_replay_valid_starts_only = false;
     settings.config.extensions.log_replay_truncate_at_route_end = false;
+    settings.config.extensions.log_replay_top_speed_covers_log = false;
     settings.config.extensions.log_replay_min_goal_spacing.reset();
     settings.config.extensions.log_replay_max_goal_spacing.reset();
     if (ConfigResult applied = apply_yaml_entries(settings.config, *entries, settings.path, true); !applied) {

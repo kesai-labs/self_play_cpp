@@ -258,7 +258,8 @@ TEST_CASE(replay_rows_train_beside_the_self_play_rows_and_do_not_count_as_steps)
 
 // The defaults are run k_0129_1000's settings since 2026-12-07 (README.md section 4.3): the best configuration's design
 // with log replay beside self-play, only starts on the road, the route's end as a truncation, the replay ego's goals 35 to
-// 350 m apart, and red lights counted by lane. They train reproducibly bit for bit; only the store and its datasets' weights are the test's.
+// 350 m apart, and red lights counted by lane; since 2026-12-08 with a replay ego whose top speed covers its log (run
+// k_0151_1000's). They train reproducibly bit for bit; only the store and its datasets' weights are the test's.
 TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly) {
     auto defaults = [](const std::string &dir) {
         TrainerConfig config;
@@ -284,8 +285,9 @@ TEST_CASE(the_defaults_train_with_log_replay_and_red_lights_by_lane_reproducibly
     const std::string full_yaml = file_text(first_dir + "/config_full.yaml");
     for (const char *line : {"  shared_network: true\n", "  fp8_kernels: native\n", "  log_replay: true\n",
                              "  log_replay_retire_at_route_end: true\n", "  log_replay_valid_starts_only: true\n",
-                             "  log_replay_truncate_at_route_end: true\n", "  log_replay_min_goal_spacing: 35.0\n",
-                             "  log_replay_max_goal_spacing: 350.0\n", "  red_light_rule: lanes\n"}) {
+                             "  log_replay_truncate_at_route_end: true\n", "  log_replay_top_speed_covers_log: true\n",
+                             "  log_replay_min_goal_spacing: 35.0\n", "  log_replay_max_goal_spacing: 350.0\n",
+                             "  red_light_rule: lanes\n"}) {
         if (full_yaml.find(line) == std::string::npos) test::note(std::format("config_full.yaml has no \"{}\"", line));
         CHECK(full_yaml.find(line) != std::string::npos);
     }
@@ -305,7 +307,7 @@ TEST_CASE(the_other_log_replay_settings_change_nothing_while_the_option_is_off) 
     odd.extensions.log_replay_store_dir = "/nonexistent/store";
     odd.extensions.log_replay_ratio = 3.0;
     odd.extensions.log_replay_dataset_weights = "no such dataset";
-    odd.extensions.log_replay_top_speed_covers_log = true;
+    odd.extensions.log_replay_top_speed_covers_log = false;
     REQUIRE(config_validate(odd).has_value());
     run(odd, 2);
     CHECK(file_text(plain_dir + "/final_model.safetensors") == file_text(odd_dir + "/final_model.safetensors"));
@@ -414,7 +416,8 @@ TEST_CASE(a_run_says_what_its_replay_workers_are_and_refuses_a_store_or_weights_
                                        "scenarios), synthetic 50.0 % (2 scenarios); 66 steps of 0.3 s; the goal at a "
                                        "route's end: ends the episode as the log's end "
                                        "does, unpaid; starts: on the road only; goals 35 to 350 m apart; red lights: by "
-                                       "lane; 2 tape workers, 1 per batch of 1 self-play workers\n",
+                                       "lane; the ego's top speed allows what its log drives; 2 tape workers, 1 per batch "
+                                       "of 1 self-play workers\n",
                                        training_store().store_path)));
     // what opening the store took
     CHECK(has(with_replay, "rank 0: log replay: the store's 0.0"));
