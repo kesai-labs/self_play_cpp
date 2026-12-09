@@ -256,7 +256,7 @@ side: `src/ppo/README.md`, "Log replay"; the data and its store: `src/replay/REA
   `generate_new_goals_from_route` draws each goal's distance beyond the one before from that range; the observation's
   scale of the goals' offsets stays self-play's. `replay_audit tape <store> <n> expert retire spacing=<min>,<max>`
   prints the goals reached per km driven; on the dev PC's 200-scenario sample, with the logged ego: 5.63 for 20 to 200
-  m, 3.25 for 30 to 300, 2.59 for 35 to 350, 2.05 for 40 to 400 (README.md section 12).
+  m, 3.25 for 30 to 300, 2.59 for 35 to 350, 2.05 for 40 to 400 (`docs/history/log_replay.md`).
 - **The red-light rule** (`ReplaySettings::red_light_rule` for the replay workers, `EnvPoolConfig::red_light_rule`
   and `drive_worker_create`'s last argument for the self-play workers; `extensions.red_light_rule` of a training):
   `sim_vec_env_set_red_light_rule` on every `SimVecEnv`, also the new ones a self-play worker's resample creates.

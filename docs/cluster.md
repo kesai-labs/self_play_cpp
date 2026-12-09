@@ -1,0 +1,272 @@
+# Cluster
+
+Part of the project's reference, split out of `README.md` on 2026-12-09 unchanged and under the section numbers it
+had there. "Section N" here and anywhere in the repository, also written "README.md section N", is the section with
+that number:
+1 `docs/results.md`; 2, 3, 12 and 13 `README.md`; 4 `docs/training.md`; 5 and 6 `docs/speed.md`; 7 `docs/numerics.md`;
+8 `docs/evaluation.md`; 9 `docs/cluster.md`; 10 `docs/toolchain.md`; 11 `docs/decisions.md`
+(the table at the top of `README.md`). Keep this file current as `CLAUDE.md` says.
+
+## 9. Cluster
+
+### 9.1 Layout and limits
+
+- Login node `kesai-00`; project folder `/cephfs/home/bjaeger/self_play_cpp`: a git clone of this repository since
+  2026-12-01 (the user clones and updates it) with `toolchain/`, `tests/golden_large/`, `.wandb_key` and
+  `experiments/`, which came from the folder before it (copied by jobs 12321 and 12322 and compared file by file, the
+  key moved by the user; most of `experiments/` was deleted afterwards, section 9.4). Nodes `rtx-00` to
+  `rtx-07`: `rtx-01` and `rtx-06` have 7 GPUs and are for development, the others have 8.
+- Partitions: `dev` allows this account 32 GPUs and 1,920 CPUs, shared with the user's own jobs; four 8-GPU jobs of
+  480 CPUs fill it, and one more job of any size then waits (`QOSMaxCpuPerUserLimit`). `low` has no such limit and is
+  preempted and requeued by any `dev` job.
+- The queue is first come, first served for every user (2026-12-01: each job's priority is one below that of the job
+  submitted before it), so a job's place is fixed when it is submitted, also while it waits for a dependency. When
+  the 8-GPU nodes are taken, submit early.
+- A tree that is not committed goes to the cluster as a copy under `experiments/scratch/trees/<name>` with a link to
+  the project folder's `toolchain`, and is deleted after its jobs. Unpack with `tar xzmf`: plain `tar xzf` restores
+  the dev PC's modification times, and a file that then looks older than its object file is silently not rebuilt.
+- Every job that builds does so under `build/.build_release.lock` (`tools/with_build_lock.sh`), because all jobs build
+  in one `build/release`.
+- `experiments/carla_large_maps/` of the project folder holds the town maps that are too large for git: Town13's
+  `opendrive__Town13.bin` (858 MB, uploaded 2026-12-09, with a `SOURCE.txt`; `maps/README.md`, "Town13"). The Town13
+  validation evaluation reads it there; a scratch tree needs a link to the folder at the same place.
+
+### 9.2 What the user has approved
+
+`CLAUDE.md` has the rules. A hook blocks every command that writes to a remote machine unless it begins with
+`APPROVED_NETWORK_WRITE=1`, and the prefix must be the very first thing in the command. It stands for the user's
+approval of exactly this:
+- writing inside the project folder, submitting Slurm jobs on `rtx-01` and `rtx-06` (debugging jobs: at most 7 GPUs in
+  total; an approved full run does not count towards them, user, 2026-12-07), and
+  cancelling jobs this project submitted (2026-11-20);
+- a full 8-GPU training in `dev` once the user has approved that run, and the evaluations of a finished one. Every
+  approval so far named one run and is used up; a full run to confirm an optimization needs the user's word again;
+- the log-replay data (user, 2026-12-04, "ok." to "Cluster jobs. I need your OK for conversion and packing as CPU
+  jobs on low. They would read your 123Drive, py123d and alpasim-training checkouts and write only under
+  experiments/ in the project folder."): CPU-only jobs in `low` that convert and pack the scenarios of log-replay training
+  (`docs/history/log_replay.md`). They read the user's checkouts `123Drive`, `py123d` and `alpasim-training` and the data folders
+  `/cephfs/data/nuplan` and `/cephfs/data/nurec`, and write only under `experiments/` in the project folder. The
+  conversions that write into `/cephfs/data/nuplan` are the user's own to run (`docs/history/log_replay.md`);
+- the single runs and studies approved from 2026-11-26 to 2026-12-08 (the on-policy and the Muon study, the runs of
+  the tuned kernels, the log-replay runs up to `k_0153_1000`): used up, they approve nothing any more. What each
+  covered and on which words: `docs/history/approvals.md`;
+- (user, 2026-12-08: "you can use idle gpus via the low partition") tests on idle GPUs of any node in `low`, where every `dev` job
+  takes precedence;
+- (user, 2026-12-09, while the local tests of `env.human_pose_reward` ran: "Once you are confident you found a decent config you
+  can copy the code onto the cluster and start a full training run already I will review later and we can revise if
+  necessary") the full run `k_0154_1000`: `k_0151_1000`'s command (the defaults, 300 B samples, seed 1000, 7 ranks in `dev` on
+  `rtx-01` or `rtx-06`, its five evaluations) with the reward at the human's pose in the configuration the local tests
+  gave (`docs/history/human_pose_reward.md`, "A reward for being where the human is", names it). The code goes to the cluster as the scratch tree
+  `experiments/scratch/trees/human_pose`: the clone's own commit 72801ee unpacked there, and the dev PC's uncommitted working
+  tree as one patch file (`experiments/scratch/human_pose_run/`). A job that builds that tree, runs its suite and trains the
+  run's settings for three epochs comes first, and the run starts only if it succeeds;
+- (user, 2026-12-09, after `k_0154_1000`'s dip: "add that as a configurable value and option. Turn it on and rerun 154 with
+  that option") the full run `k_0155_1000`: `k_0154_1000`'s command (300 B self-play samples, seed 1000, 7 ranks in `dev` on
+  `rtx-06`, `env.human_pose_reward=0.01`, its five evaluations) with `extensions.truncation_value_max=30` and nothing else
+  changed. Its code is the scratch tree `experiments/scratch/trees/truncation_bound`: `k_0154_1000`'s tree with the option
+  as one patch file (`experiments/scratch/truncation_bound/`, which also has the check job and `submit.sh`). The check job
+  (build, whole suite, three epochs of the run's settings) comes first, and the run starts only if it succeeds;
+- requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
+  `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
+
+Once, for one benchmark (2026-11-24): a CPU-only job on another node with free CPUs.
+
+### 9.3 Recipes and pitfalls
+
+- **`srun --mpi=pmix` always:** the cluster has no default MPI plugin, and a plain `srun` starts every task as its own
+  one-rank world. Open MPI's start-up can hang; `spc_train` exits with code 75 when `MPI_Init` does not return in
+  time, and the job script retries. If `MPI_Init` ever fails again with the PMIx `gds_shmem2` error or a two-node job
+  hangs, these worked around it: `PMIX_MCA_gds=hash`, `OMPI_MCA_pml=ob1`, `OMPI_MCA_btl=self,sm,tcp`,
+  `OMPI_MCA_btl_tcp_if_include=192.168.20.0/24`.
+- **Hundreds of processes that open files of CephFS at the same time spend the node's CPU time in the kernel**
+  (2026-12-04, the nuPlan evaluation, section 8.1): 74 % system against 7 % user time with 384 workers, 81 ms for an
+  SQLite query that opens its database against 1 ms from a local disk, two minutes of Python imports before the
+  first task. Reading in bulk is not the problem: 87 GB of databases copy to the job's memory disk at 14 to 18 GB/s
+  when the node has not read them (job 12990), in 3 s when it has. For a job with many workers: copy what they read
+  to `/dev/shm` first when the job's memory holds it (private to the job, counted in its memory, removed with it),
+  else to the job's `/tmp` (the node's 1 TB local SSD, an XFS image that every job sees as its own `/tmp`: 20 s for
+  the same 87 GB); fork the workers from one process that has imported everything in place of an interpreter each;
+  and read the system share of `/proc/stat`, not only the load.
+- **The nodes' Ceph daemons listen on ports from 6800 on, at the node's storage address only** (`rtx-01`,
+  2026-12-04, job 13025: 6800 to 6831 on `192.168.100.32`, with connections from the other nodes' `192.168.100.x`).
+  A program that calls a port free when a connect to localhost fails hands those out and then cannot bind them on all
+  interfaces: AlpaSim's wizard on the fork's branch `damiano/e2e-corridor-fix` (job 13016, "Address already in use"
+  for its process exporter on 6803). Test a port by binding it (`eval/scripts/eval/alpasim_port_window.py`), or look
+  with `ss -ltn`, which lists them.
+- **CephFS shows a compute node new files late.** A job submitted in the command that created its checkout read an
+  empty `CMakePresets.json`. Create the tree in one command and submit in a later one (`test -s CMakePresets.json`).
+- **Preemption looks like success.** At SIGTERM the trainer finishes the epoch, writes its state and exits 0; a
+  requeued job resumes with fresh simulator states. A check job therefore gets `--no-requeue` and one training per
+  job, and the epoch count is read before any conclusion. `low` jobs lived 1 to 9 minutes on a busy night.
+- **A node with a GPU fault takes every queued job in turn.** On 2026-12-01 23:57 `rtx-03` gave
+  `cudaGetDeviceCount` error 999; three queued 8-GPU trainings started there one after the other and each failed
+  within 2 seconds (jobs 12345 to 12347), as did another user's job. A failed job is not requeued. After a start,
+  look at `sacct` and the log, not only at the queue.
+- **A started run is not a running run.** Look for the first epochs in `metrics.jsonl` a few minutes after the start:
+  a training can hang without an error and hold its node until the time limit (section 6.12 has the signs and the
+  way to find where).
+- **A run whose job died resumes from its last checkpoint** (jobs 11078 and 11320, 2026-11-26): submit the same
+  command from the same tree, and the job takes the run directory's `programs/` and `trainer_state.safetensors` and
+  continues at the checkpoint's epoch with fresh simulator states (the score dips for about 10 epochs). First cut
+  `metrics.jsonl` to the checkpoint's epoch (`head -n <epoch>`; keep the cut lines): the trainer appends on a resume,
+  and the wandb server already has the lines past the checkpoint, so without the cut the folder's lines would no
+  longer be the server's by position. With it the uploader sends nothing until the folder passes the server's count,
+  and the server keeps the dead job's lines for the repeated epochs. A preempted or cancelled job needs no cut: it
+  writes its state at the end of its last epoch. Pending jobs that waited for the dead one:
+  `scontrol update JobId=<id> Dependency=afterok:<new job>`.
+- **The dev PC's suite does not cover a cluster node:** 2 cache domains against 15 per NUMA node, 32 against 95 GiB of
+  GPU memory, another GPU model for cuBLAS. Two tests that expected "other maps with pinned workers on more than one
+  cache domain" passed on the dev PC and failed on a node (corrected in commits 818d8ea and bb41014). After a change
+  to worker placement, memory sizing or a test whose expectation depends on the machine, run the whole suite in a
+  cluster job too (`tools/cluster_build_test.sbatch`). Last whole suite on a PRO 6000: job 12743 (2026-12-03,
+  `rtx-01`, commit 2de5c1b; 10 minutes with the build), 95 passed and 1 skipped (`eval_python_tests`). Before it,
+  jobs 12539 (2026-12-02, commit c8c1548), 12475 (commit 235d073), 12343 (2026-12-01, commit 249b514) and 12323
+  (commit 7b76c0b, the fresh clone with the copied toolchain) had the same, and job 11077 (commit 00d4832
+  with the chunk-sizing fix) 91 passed and 1 skipped. Their logs and those of the minibatch-size check (section 6.8) were deleted on 2026-12-01. The
+  suite writes its runs into `build/test_scratch/` (2.1 GB after a whole suite); every test empties its own folder
+  there before it writes, so the folder can be deleted at any time.
+- **The self-play evaluation writes a replay page of 430 to 770 MB for each failed episode it renders**
+  (`RENDER_FILTER=all_infractions`, the default of `eval/scripts/slurm/eval_selfplay_cpp.sh`). Since 2026-11-26
+  `spc_eval` renders at most the first 20 per shard (`eval.max_rendered_failures`, the job's `MAX_RENDERED_FAILURES`;
+  `null` for every one), so an evaluation writes at most 160 pages, about 100 to 125 GB. The full runs' evaluations
+  before had 18 to 127 failed episodes, at most 23 on a shard: under the cap 11 of those 12 evaluations would have
+  kept every page, job 10770's 124 of its 127. Before the cap the CaRL run's policy had 6,613, and its job wrote
+  1.31 TiB until the home directory's quota was full (2026-11-26 05:01). **A full quota ends every job of the
+  account that writes at that moment:** the 2 T training failed in the same second, without a line in its log,
+  because the log is on the same file system. The quota is 5.0 TiB for `/cephfs/home/bjaeger`
+  (`getfattr -n ceph.quota.max_bytes <folder>`; `ceph.dir.rbytes` gives a folder's size at once; 3.7 TiB were in
+  use after the pages were deleted). Trees from before the cap (commit 2811827) still render every failed episode:
+  give their jobs `RENDER_FILTER=` for a weak policy.
+- **A small job gets whatever CPUs are free.** Read every rank's "bound to N CPUs" and worker-plan lines before
+  trusting a timing; name an idle node with `-w` when the layout matters (`sinfo -N -n rtx-01,rtx-06 -o "%N %C %t"`).
+- **A pending small job may be waiting for memory,** not GPUs: another user's CPU-only array held 896 GB of a node's 1
+  TB. `sbatch --test-only` gives a start estimate without submitting; a request of 4 CPUs and 8 to 12 GB started the
+  same hour. Binaries built on the dev PC run on the cluster unchanged (same Ubuntu and glibc).
+- CPUs on the 7-GPU nodes: ask for 68 per rank so that the ranks on NUMA node 0 get about 60.
+- `#SBATCH --exclusive` in an evaluation script cannot be taken back by any option; for a try-out on part of a node
+  use `sbatch <options> --wrap="bash scripts/kesai/<script>"`. The wrapped line runs under dash: no `source`.
+- Two CARLA jobs on one node need different `PORT_BASE` values.
+- **A nuPlan evaluation can hang at its end** (once, 2026-12-08, `k_0142_1000`'s job 14138): all 1,118 scenarios had been played at
+  08:39:45, the worker pool's processes and pipes were gone, and the main process slept in a futex, with no other thread but
+  jemalloc's, until it was killed at 08:55. Cause unknown; it happened after the pool (`eval/cosim/nuplan_worker.py`), so in the
+  metrics' aggregation or the exit. `cuda-gdb` gave no trace in 100 s. To see it: the log's last line is minutes old and the node
+  idle. What helped: `srun --jobid=<job> --overlap ... kill <pid of run_simulation.py>` (the job goes on with its next evaluation and
+  ends with code 1, so set the dependent jobs to `Dependency=afterany:<job>` before), then the evaluation once more as a step of
+  the same job.
+- **When every 8-GPU node is taken, the nuPlan evaluations run on a 7-GPU node** (2026-12-03, `k_0117_3000`): they
+  are CPU-bound (384 workers, the network on the CPU) and deterministic for a model, and `rtx-01` has the 8-GPU
+  nodes' CPUs and memory. `EVALUATIONS="3_eval_nuplan_reactive.sh 4_eval_nuplan_nonreactive.sh" RUN_DIR=<run> bash
+  eval/scripts/kesai/submit_run_evals.sh -w rtx-01 --gres=gpu:7` (`--gres` replaces the scripts' `gpu:8`, which
+  that node cannot give; the jobs are exclusive, so they run one after the other and each holds the node's 7 GPUs,
+  this project's whole allowance on the two 7-GPU nodes): 13 min 17 s and 11 min 26 s, as on `rtx-03` (13 min 20 s
+  and 11 min 30 s). Not the others as they are: self-play evaluates 8 shards with one GPU each, AlpaSim's topology
+  pins its services to 8 GPUs; longest6 v2 would spread its 16 workers over 7 GPUs (not tried).
+- `submit_eval.sh` (so also `submit_run_evals.sh`) refuses a run directory that does not exist. To queue the
+  evaluations of a training that has not started yet, make its run directory first, empty: the trainer starts afresh
+  in it (it resumes only from a `trainer_state.safetensors`).
+- **A queued training builds the clone's code when it starts,** and its evaluations build theirs when they run. To
+  keep a queued run on the commit it was meant for while the clone moves on, copy `spc_train` and `spc_wandb` (and a
+  `built_from.txt`) into `<run directory>/programs/` before it starts, and give its evaluations their programs at
+  submission: `SPC_EVAL`, `SPC_NUPLAN_SERVER`, `SPC_COSIM_SERVER`, `SPC_COSIM_PAGES`, `SPC_ALPASIM`,
+  `SPC_WANDB_BINARY` (2026-12-01, the runs of `docs/history/tuned_kernels.md`).
+- **Replacing a running 8-GPU run without giving up its node** (2026-12-02, `docs/history/tuned_kernels.md`; every other 8-GPU node was
+  taken, and a job submitted now stands behind every job submitted before it). Submit the replacement behind the
+  build and suite of its commit (`afterok`) while the old job still runs, put its programs in place when the suite
+  has passed, and cancel the old job last: the node went to the replacement 10 seconds later, as the first eligible
+  job in submission order that fits it. Another user's pending job can take the node only if it may run there
+  (`scontrol show job <id>`: `ReqNodeList`, `ExcNodeList`, and whether its CPUs, memory and GPUs leave room). To let a
+  newer job of this project start before older ones that keep their place, give the older ones
+  `Dependency=after:<newer job>`: they become eligible when it starts. A fresh training cannot take over a wandb run
+  that has lines (the run id is `run_name`, `src/wandb/README.md`), so a replacement gets a new name.
+- **A `dev` job on a 7-GPU node ends another user's `low` job there** (2026-12-03, `rtx-01`). `sinfo` showed the
+  node idle, a `low` job of another user took its 7 GPUs two minutes later, and Slurm preempted that job after 6
+  minutes for the 1-GPU build job 12743, as it had its predecessor for job 12741 (`sacct -a`: PREEMPTED one
+  minute before each started; its owner submits it again). That is what `low` is for. Look at `squeue -w
+  rtx-01,rtx-06` right before submitting; with `-p low` a check queues behind such a job instead of ending it.
+- **Another session may be using `rtx-06` for short benchmark jobs** (`low`, one GPU, seconds each; 2026-12-02): a
+  7-GPU job there makes them wait. Look at `sacct -u bjaeger -S <an hour ago> -X` before taking the whole node.
+- Chain jobs with `--dependency`; never let two chained 4-GPU jobs become eligible at once (the 7-GPU limit).
+  `scontrol update JobId=<id> Dependency=... ReqNodeList=...` changes a pending job.
+- A clean end under `scancel` needs `trap ':' TERM INT` in the batch script, a step shell that hands SIGTERM to its
+  children and waits, and children that act within 30 s.
+- **Profiling tools must not write outside the project folder:** call `perf record` as
+  `perf --buildid-dir "$PWD/experiments/scratch/perf_buildid" record -N ...` and run `ncu --import` with `HOME` set
+  inside the project folder.
+- A queued job holds a copy of its batch script but reads the files it sources when it starts. Slurm's start estimates
+  come from time limits and were far too late several times.
+- `sacct -j <job> -o SubmitLine%2000` recovers a job's command. A waiter for a job must stop on `squeue`'s state
+  alone, never on a log line.
+- Ranks other than 0 reach the log only when the job ends.
+- wandb: the key in `.wandb_key` can write to `bern_jaeger-ke-sai` only, the login in `~/.netrc` to `emerge_` only, so
+  a wrong team cannot receive runs. The server limits posts per run (HTTP 429 at 15 posts in two seconds); never read
+  a run back with `scan_history` (it takes 32-bit steps). Protocol facts: `src/wandb/README.md`.
+
+### 9.4 Where the finished runs are
+
+On 2026-12-01 the user kept four models and the evaluations of three of them; the rest of `experiments/` in the
+project folder was deleted (job 12337; user: "I only need the best models 114, 109,
+cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000 and the original 0085 model, since the logs are in wandb").
+What is left under `experiments/` there:
+- `k_0114_3000`, `k_0109_3000` and `cpp_design2_bf16heads_shared_fp8native_sticky_0085_3000` (job 10770):
+  `final_model.safetensors`, `best_models/`, `config.yaml` and `config_full.yaml` (the evaluation tools read the
+  model's design from them), `trainer_state.safetensors`, and in `eval/` every evaluation of section 1.2 without the
+  replay pages (HTML) of its failed episodes.
+- `reference_runs/k_scaled_0085_1000`: the reference's run 0085, seed 1000 (`final_model.pt`, `config.yaml`).
+- `reference_runs/opengigaflow_v_1_0_0_seed_1000` (2026-12-04): the same model, released as opengigaflow v1.0.0,
+  set up for this repository's evaluations: `final_model.safetensors` converted from that `final_model.pt` (byte for
+  byte the same tensors), the release's `config.yaml` without the two keys this repository's settings refuse
+  (`env.eval_mode`, `env.max_scenarios_per_batch`), `SOURCE.txt` with the hashes and the converter (the removed
+  `tools/convert_checkpoint.py`, git history), and in `eval/` its AlpaSim evaluations (`docs/history/alpasim.md`).
+  `reference_runs/opengigaflow_v_1_0_0_seed_2000` and `..._seed_3000` (2026-12-04): the release's other two seeds
+  (the reference's `k_scaled_0085_2000` and `_3000`, the same `final_model.pt` files), set up the same way.
+- `alpasim_eval441/` (2026-12-04): the scenes of AlpaSim's protocol 441, `bins/` (real copies, 644 MB) and `usdz/`
+  (links into `/cephfs/data/nurec/sample_set`), with `SOURCE.txt` (`eval/README.md`, "AlpaSim's two protocols").
+- The runs of the tuned kernels (2026-12-02 and 03, sections 1.6 and 12), which came after that clean-up:
+  `k_0120_3000` and `k_0117_3000` (500 and 300 B; their evaluations in `eval/`), `k_0118_3000` and `k_0119_3000`
+  (200 and 100 B), each with `final_model.safetensors`, `best_models/`, `models/`, `metrics.jsonl`,
+  `trainer_state.safetensors`, the two configuration files and `programs/` (the programs of commit c8c1548 that
+  trained it); `k_0121_1000` (500 B, 2026-12-04, no evaluations) with the same files and the programs of commit
+  2de5c1b; `k_0116_3000`, the run of commit 235d073 that was cancelled after 696 epochs. Their Slurm logs are
+  `experiments/logs/train_<job>.log`, the checks' folders `experiments/scratch/half_scale_c8c1548`,
+  `hang_check_c8c1548` and `bin_7b76c0b` (the programs of commit 7b76c0b).
+- The log-replay runs (2026-12-05 to 07, `docs/history/log_replay.md`): `k_0123_1000`, `k_0124_1000`, `k_0124_3000`, `k_0125_1000`,
+  `k_0126_3000` and `k_0127_1000` (the defaults), each with its models, `metrics.jsonl`, `programs/` and evaluations
+  (`k_0123_3000` was cancelled before it started). `scratch/log_replay_trees_records/` (6 MB, 2026-12-07) has an archive
+  for each of their six scratch trees: the source files that differ from commit 0a2a1de (the red-light rule
+  `k_0126_3000` trained with is in no commit) and the trees' logs, metrics and job scripts. The clone has the code since
+  that day; the user deleted the seven trees (48 GB, `alpasim_route` included) and the replay pages of those runs'
+  self-play evaluations (`eval/selfplay_*/*/obs_html`; `k_0127_1000` keeps its own).
+
+Every other run directory of sections 1.1, 1.5 and 1.6, the studies' trees and job scripts in `scratch/`, the Slurm
+logs, `wandb_ref/`, `port_validation_run1/`, `exp_misc/` and `tests/golden_large/` are gone, so a path into the
+project folder that this file names elsewhere and that is not listed here names deleted data. The runs' metrics are
+in wandb (`bern_jaeger-ke-sai/self_play_cpp`), the evaluations' headline numbers there and in section 1.2. The
+reference's own runs and evaluations (all three seeds of run 0085, and run 86's model of section 1.2's AlpaSim score)
+stay in `/cephfs/home/bjaeger/PufferDrive/experiments/`, which is only read.
+
+On the dev PC the studies' records remain:
+- The on-policy study (sections 1.3 and 1.5): `experiments/scratch/onpolicy_study/scratchpad/` holds the scripts of
+  the session that ran it (the analysis scripts named in sections 1.3 and 1.5, the watchers, the job scripts and
+  queues in `carl_study/`), and in `trees/` each of its trees' `TREE_COMMIT.txt` with the new files its diff leaves
+  out, so commit, diff and those files rebuild the tree: `onpolicy` (commit 36ec38c with `plan_cache.patch` and
+  `value_logging.patch`), and `carl`, `carl_gf`, `carl_len` (commit d69a53f with the CaRL reward, then its GigaFlow
+  penalties, then its fixed length). Its Muon job lines name `extensions.optimizer=muon`, which the binaries refuse
+  since 2026-12-01: drop it, and pass `extensions.muon_momentum=0.95` to match those runs.
+- The Muon study (section 1.6): `experiments/scratch/muon_study/` holds its job scripts (`study.sbatch`, `queue.txt`,
+  `build_tree.sbatch`, `build_eval_programs.sbatch`), the tarballs and diffs of its trees (`muon`: commit 4911894;
+  `muon_wd`: commit 045707b with `muon_wd_045707b.diff`; `muon_fix`: that with `sampler_fix.diff`, the programs of
+  every run from `k_0094_3000` on), the analysis scripts (`compare.py` against the baselines in `baseline/`,
+  `run_row.py` for the rows of section 1.1, `longest6_spread.py`, `adam_update_rms.py`), each run's
+  `metrics.jsonl`, and in `scratchpad/` the other scripts of the session that ran it (the watchers, the KL,
+  Newton-Schulz and weight-norm analyses) with the 2 T run's `metrics.jsonl` (`run_2t_metrics.jsonl`). The local
+  checks before the study (20 epochs with AdamW, with Muon at steps 0.4 and 0.2, and a resume) are
+  `experiments/adamw_smoke`, `muon_smoke` and `muon_smoke_rms02`.
+- The runs of the tuned kernels (sections 1.6, 6.11 and 12): `experiments/scratch/muon_samples/` holds each run's
+  `metrics.jsonl` (`<run>_metrics.jsonl`), the analysis scripts (`marks.py` for the returns at sample marks,
+  `ceiling.py` for the simulator ceiling a run measures itself, `like_for_like.py`, `kept_bins.py` and
+  `compare_runs.py` for two runs over the same epochs or at equal kept fractions, `profile_keys.py`, `eval_row.py`
+  for a run's evaluation numbers, `l6_infractions.py` for a longest6 evaluation's infraction events by kind and
+  its red lights, `sp_metrics.py` for the self-play
+  metrics of several runs side by side; the last three read the cluster's run directories over SSH), the watchers
+  (`watch_run_end.sh`, `watch_job_end.sh`, `watch_jobs_end.sh`) and the job scripts of the two checks
+  (`half_scale_c8c1548.sbatch`, `hang_check.sbatch`).

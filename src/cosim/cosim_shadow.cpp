@@ -235,7 +235,7 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
 
     const auto offset = carla_town_offset(town);
     if (!offset) return std::unexpected(std::format("no TOWN_OFFSETS entry for '{}'", town));
-    transform_ = CarlaTransform{offset->first, offset->second, 0.0};
+    transform_ = *offset;
     auto town_map = town_map_read(town_bin);
     if (!town_map) return std::unexpected(town_map.error());
     auto calibration =

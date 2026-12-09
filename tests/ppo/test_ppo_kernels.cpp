@@ -214,6 +214,7 @@ StepProblem make_step(gpu::Device &device, int rows, const std::vector<float> &r
         .use_value_bootstrapping = 1,
         .normalize_rewards = 0,
         .gamma = 0.999f,
+        .truncation_value_max = 0.0f,
         .seed = 0x123456789abcdef0ull,
         .rollout_step = 77,
     };
@@ -294,8 +295,37 @@ TEST_CASE(rollout_step_samples_from_the_softmax_and_stores_the_step) {
         CHECK(equal_count < (size_t) rows * 6 / 10);  // independent draws agree on about a quarter of the rows here
     }
 
-    // without bootstrapping and with reward normalisation
+    // truncation_value_max (extensions.truncation_value_max): a truncated step that is not terminal pays at most
+    // that much of its value. Every other row has the reward of the step without a bound to the bit, and the stored
+    // value stays the critic's.
+    SpcRolloutStep bounded = problem.step;
+    bounded.truncation_value_max = 0.25f;
+    SPC_CUDA(spc_rollout_step(device.stream, &bounded));
+    std::vector<float> bounded_rewards = gpu::device_download(device, problem.rewards, rows);
+    std::vector<float> bounded_values = gpu::device_download(device, problem.values_out, rows);
+    bool bounded_ok = true;
+    int bound_rows = 0;
+    for (int row = 0; row < rows; ++row) {
+        bool pays = problem.raw_truncations[row] && !problem.raw_terminals[row];
+        bool bound = pays && problem.values[row] > 0.25f;
+        bound_rows += bound;
+        if (bound) {
+            bounded_ok &= std::abs(bounded_rewards[row] - (problem.raw_rewards[row] + 0.999f * 0.25f)) < 1e-6f;
+        } else {
+            bounded_ok &= bounded_rewards[row] == rewards[row];
+        }
+        bounded_ok &= bounded_values[row] == problem.values[row];
+    }
+    CHECK(bounded_ok);
+    CHECK(bound_rows > rows / 20);  // a quarter of the rows pay a value, and 40 % of the values are above the bound
+    // a bound that no value reaches changes no bit
+    bounded.truncation_value_max = 1.0e6f;
+    SPC_CUDA(spc_rollout_step(device.stream, &bounded));
+    CHECK(gpu::device_download(device, problem.rewards, rows) == rewards);
+
+    // without bootstrapping and with reward normalisation (a bound bounds nothing then)
     SpcRolloutStep variant = problem.step;
+    variant.truncation_value_max = 0.25f;
     variant.use_value_bootstrapping = 0;
     variant.normalize_rewards = 1;
     SPC_CUDA(spc_rollout_step(device.stream, &variant));

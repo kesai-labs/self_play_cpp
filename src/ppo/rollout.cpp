@@ -71,6 +71,7 @@ void queue_batch_step(gpu::Device &device, const Policy &policy, InferenceWorksp
         .use_value_bootstrapping = settings.use_value_bootstrapping ? 1 : 0,
         .normalize_rewards = settings.normalize_rewards ? 1 : 0,
         .gamma = settings.gamma,
+        .truncation_value_max = settings.truncation_value_max,
         .seed = settings.sampling_seed,
         .rollout_step = settings.first_rollout_step + (uint64_t) step,
     };

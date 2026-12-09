@@ -171,6 +171,9 @@ typedef struct SimEnvConfig {
     double max_goal_spacing SIM_DEFAULT(200.0);
     double goal_heading_max_deg SIM_DEFAULT(60.0); /* map goals: max lane heading change between waypoints, deg */
     /* --- Rewards --- */
+    /* The trainer's extensions.truncation_value_max (src/config/trainer_config.hpp) is a number in units of these
+       rewards, chosen for the defaults below: after a change to their size, to reward_mode or to how often a goal
+       comes, choose it anew. */
     bool reward_conditioning SIM_DEFAULT(true);  /* reward coefficients are part of the observation */
     bool reward_randomization SIM_DEFAULT(true); /* reward coefficients are sampled per agent and episode */
     double reward_goal SIM_DEFAULT(1.0);

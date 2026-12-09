@@ -95,8 +95,12 @@ __global__ void rollout_step_kernel(SpcRolloutStep step) {
     bool truncation = step.raw_truncations[row] != 0;
     float reward = step.raw_rewards[row];
     if (step.normalize_rewards) reward = copysignf(log1pf(fabsf(reward)), reward);
-    // a truncated episode exposes its pre-reset state here, so V(observation) is the bootstrap value
-    if (step.use_value_bootstrapping && truncation && !terminal) reward += step.gamma * value;
+    // a truncated episode exposes its pre-reset state here, so V(observation) is the bootstrap value; with
+    // truncation_value_max at most that much of it is paid (the stored value stays the critic's)
+    if (step.use_value_bootstrapping && truncation && !terminal) {
+        const float paid_value = step.truncation_value_max > 0.0f ? fminf(value, step.truncation_value_max) : value;
+        reward += step.gamma * paid_value;
+    }
 
     step.actions_out[row] = sampled;
     step.logprobs_out[row] = distribution.logits[sampled] - distribution.log_sum_exp;

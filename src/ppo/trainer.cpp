@@ -916,6 +916,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                          (double) trainer.sizes.replay_agents / (double) trainer.sizes.total_agents,
                          config.extensions.log_replay_ratio);
         }
+        if (const std::string bound_text = config_truncation_value_max_text(config); !bound_text.empty()) {
+            std::println("{}", bound_text);
+        }
         gpu::device_print_allocations(trainer.device);
         size_t free_bytes = 0, total_bytes = 0;
         SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -1065,6 +1068,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             .gamma = (float) train.gamma,
             .use_value_bootstrapping = train.use_value_bootstrapping,
             .normalize_rewards = train.normalize_rewards,
+            .truncation_value_max = (float) config.extensions.truncation_value_max.value_or(0.0),
             .sampling_seed = trainer.sampling_seed,
             .first_rollout_step = (uint64_t) trainer.counters.epoch * (uint64_t) trainer.sizes.horizon,
         };

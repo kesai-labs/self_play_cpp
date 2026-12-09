@@ -9,7 +9,7 @@
 Adding a parameter = adding one member with its default (and an annotation if it has a range). Parameters of the
 reference go into the section they have there, in the YAML's order (`opengigaflow/config/opengigaflow.yaml`), with the
 reference's default, except the design: since 2026-12-01 the defaults are this trainer's best configuration (root
-`README.md` section 4.3), and `config_set_reference_design` sets the seven settings that differ back to the reference's
+`docs/training.md` section 4.3), and `config_set_reference_design` sets the seven settings that differ back to the reference's
 values; the sample budget: `train.total_timesteps` is 375 B since 2026-12-09, every row counted (300 B self-play
 steps, run `k_0117_3000`'s budget and the default since 2026-12-04, and the 75 B replay rows of the default log
 replay), the reference's 1 T, which `config_set_reference_design` leaves alone; and the training data: since 2026-12-07 run `k_0129_1000`'s log
@@ -20,7 +20,7 @@ what is trained, `ExtensionConfig` (`extensions`) when they change the model (`e
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
 `extensions.fp8_gradient_format`, `extensions.fp8_kernels`, `extensions.fp8_scaling`, Muon's
 `extensions.muon_momentum`, `extensions.muon_update_rms` and `extensions.muon_weight_decay` (null:
-`train.adam_weight_decay`), valid with every design; root `README.md` section 4.2; and log replay, below). A setting that is removed goes into
+`train.adam_weight_decay`), valid with every design; `docs/training.md` section 4.2; and log replay, below). A setting that is removed goes into
 `REMOVED_SETTINGS` (`trainer_config.cpp`): for a training it is then an error that says so, and the runs whose
 `config_full.yaml` holds it still load.
 
@@ -34,10 +34,10 @@ self-play agent step; the trainer turns it into whole replay workers per env bat
 exactly the store's datasets, which only the store can tell, so it is checked when the store is opened at the start of
 a run and not by `config_validate` (an empty text makes every scenario as likely as any other).
 `log_replay_top_speed_covers_log` (true since 2026-12-08, as run `k_0151_1000` trained; false is the reference's replay) gives the
-replay ego a top speed of at least 1.1 times its log's fastest speed; as drawn, its first step may cut the log's speed (README.md
-section 12, "The slow car on the highway"). `log_replay_retire_at_route_end` (true, 2026-12-05) ends the ego's episode when it
+replay ego a top speed of at least 1.1 times its log's fastest speed; as drawn, its first step may cut the log's speed
+(`docs/history/log_replay.md`, "The slow car on the highway"). `log_replay_retire_at_route_end` (true, 2026-12-05) ends the ego's episode when it
 reaches the goal at its route's end; false is the reference's replay mode, which gives that goal again until less than
-`env.goal_radius` of the route is left (`sim/README.md`, "`retire_at_route_end`"; README.md section 12, run
+`env.goal_radius` of the route is left (`sim/README.md`, "`retire_at_route_end`"; `docs/history/log_replay.md`, run
 `k_0123_1000`). `log_replay_valid_starts_only` (true, 2026-12-07) makes a reset draw another scenario while the ego's
 logged start fails self-play's road-edge test of a spawn (off the road or next to its edge) or the reset itself ends the
 episode; false is the reference's replay mode, which plays every start (`sim/README.md`, "`valid_starts_only`").
@@ -52,7 +52,7 @@ read without it (`sim/README.md`, "Parking goals").
 `log_replay_min_goal_spacing` and `log_replay_max_goal_spacing` (35 and 350 since 2026-12-07, null
 before) space the replay ego's goals along its route instead of `env.min_goal_spacing` and `env.max_goal_spacing`,
 which stay self-play's; null is env's value (the reference's replay), and `config_validate` refuses a pair that is no
-range, a null end counting as env's (`src/env/README.md`, "The goals' spacing"; README.md section 12, run
+range, a null end counting as env's (`src/env/README.md`, "The goals' spacing"; `docs/history/log_replay.md`, run
 `k_0125_1000`). The YAML writer quotes a text of weights that holds a comma.
 
 `extensions.red_light_rule` (`lanes` since 2026-12-07, `lines` before) is which red lights count in training, in the
@@ -67,12 +67,20 @@ human's pose in log replay") needs `extensions.log_replay=true`: without replay 
 CaRL reward mode does: the value head's own columns exist for the shared network only; `none` and a reward of 0 ask
 for nothing.
 
+`extensions.truncation_value_max` (null, off; 2026-12-09, after run `k_0154_1000`) is the most of the critic's value that
+a truncated step pays (`gamma x min(V, the bound)`; `src/ppo/README.md`, "Rollout"). It must be above 0 and needs
+`train.use_value_bootstrapping=true` (`config_validate`). The number is in units of reward: 30, run `k_0155_1000`'s, was
+chosen for `env.reward_goal=1`, `env.reward_mode=gigaflow`, no `train.normalize_rewards` and `train.gamma=0.999`, and has
+to be chosen anew when the rewards' size, the discount or how often a goal comes change (`docs/training.md`, section 4.2).
+`config_truncation_value_max_text` is the line a run prints at its start: the bound, and a warning that names each of those
+four settings that differs (`TRUNCATION_VALUE_MAX_CHOSEN_FOR_*`).
+
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
 name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`
 (`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon), thirteen settings on 2026-12-08 (root `README.md`
 section 11, "Options removed") and four on 2026-12-09, the work on what a replay log's end is worth, which run
 `k_0153_1000`'s file holds: `extensions.log_replay_end_value`, `extensions.log_replay_route_ends_with_log`,
-`env.critic_time_left` and `env.time_limit_terminal` (root `README.md` section 12, "What a log's end is worth").
+`env.critic_time_left` and `env.time_limit_terminal` (`docs/history/highway_130.md`, "What a log's end is worth").
 `config_load_run_settings` is how the
 evaluation programs read a finished run's settings (`config_full.yaml`, else `config.yaml`): a key the file lacks
 (written before the key existed, or the reference's own `config.yaml`) reads as the behaviour before it, for the keys

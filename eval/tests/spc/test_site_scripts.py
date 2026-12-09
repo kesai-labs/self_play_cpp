@@ -26,7 +26,7 @@ ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # 
 REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
-    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS"
+    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS BENCHMARK"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -51,6 +51,7 @@ SITE_SCRIPTS_WITH_A_RUN = (
     "5_eval_longest6_v1.sh",
     "6_eval_longest6_v2.sh",
     "7_eval_alpasim.sh",
+    "8_eval_town13_val.sh",
 )
 # The evaluations of a run (scripts/kesai/default_evaluations.sh): no longest6 v1 (user, 2026-11-26), AlpaSim since
 # 2026-11-29 (user: "when you run eval suites include alpasim"), the short ones first (inside a training job they run
@@ -70,6 +71,7 @@ REPORT_KINDS = {
     "5_eval_longest6_v1.sh": "longest6_v1",
     "6_eval_longest6_v2.sh": "longest6_v2",
     "7_eval_alpasim.sh": "alpasim",
+    "8_eval_town13_val.sh": "town13_val",
 }
 
 
@@ -231,7 +233,12 @@ def test_longest6_v1_checks_every_place_it_is_told_to_write_to(site, setting):
 
 @pytest.mark.parametrize(
     "script, environment_name",
-    [("3_eval_nuplan_reactive.sh", "carl_nuplan"), ("4_eval_nuplan_nonreactive.sh", "carl_nuplan"), ("6_eval_longest6_v2.sh", "carl")],
+    [
+        ("3_eval_nuplan_reactive.sh", "carl_nuplan"),
+        ("4_eval_nuplan_nonreactive.sh", "carl_nuplan"),
+        ("6_eval_longest6_v2.sh", "carl"),
+        ("8_eval_town13_val.sh", "carl"),
+    ],
 )
 def test_the_python_of_the_submitting_shell_is_not_used(site, script, environment_name):
     settings = {"RUN_DIR": make_run(site["inside"]), "PY": "/somewhere/else/bin/python", **own_city_bins(site)}
@@ -262,13 +269,15 @@ def test_nuplan_reads_from_the_jobs_memory_on_the_cluster_unless_told_otherwise(
         "5_eval_longest6_v1.sh",
         "6_eval_longest6_v2.sh",
         "7_eval_alpasim.sh",
+        "8_eval_town13_val.sh",
     ):
         assert reported(run_site_script(site, script, **settings))["STAGE_DIR"] == expected_default
         assert reported(run_site_script(site, script, STAGE_DIR="", **settings))["STAGE_DIR"] == ""
         assert reported(run_site_script(site, script, STAGE_DIR="/tmp", **settings))["STAGE_DIR"] == "/tmp"
 
 
-def test_the_job_home_starts_with_the_carla_map_cache(site):
+@pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+def test_the_job_home_starts_with_the_carla_map_cache(site, script):
     """CARLA's clients write the cache's files in place: the workers of a first job must not fill it side by side."""
     run_dir = make_run(site["inside"])
     source = site["outside"] / "carlaCache"
@@ -277,7 +286,7 @@ def test_the_job_home_starts_with_the_carla_map_cache(site):
     source_time = 1_700_000_000_000_000_000
     os.utime(source / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town01.bin", ns=(source_time, source_time))
 
-    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
+    result = run_site_script(site, script, RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
     job_home = Path(reported(result)["HOME"])
     copied = job_home / "carlaCache" / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town01.bin"
     assert copied.read_bytes() == b"navigation mesh" and copied.stat().st_mtime_ns == source_time
@@ -287,15 +296,26 @@ def test_the_job_home_starts_with_the_carla_map_cache(site):
     # the job home's cache is the jobs' own from then on: a later job neither copies again nor overwrites it
     copied.write_bytes(b"written by a client")
     (source / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town02.bin").write_bytes(b"newer")
-    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
+    result = run_site_script(site, script, RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
     reported(result)
     assert "CARLA map cache copied" not in result.stdout
     assert copied.read_bytes() == b"written by a client" and not (copied.parent / "Town02.bin").exists()
 
 
-def test_a_job_home_without_a_carla_cache_to_copy_stays_as_it_is(site):
-    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=make_run(site["inside"]))
+@pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+def test_a_job_home_without_a_carla_cache_to_copy_stays_as_it_is(site, script):
+    result = run_site_script(site, script, RUN_DIR=make_run(site["inside"]))
     assert not (Path(reported(result)["HOME"]) / "carlaCache").exists()
+
+
+def test_town13_val_is_the_longest6_v2_job_with_the_town13_validation_benchmark(site):
+    """8_eval_town13_val.sh drives the generic job of longest6 v2 with BENCHMARK=town13_val; 6_eval_longest6_v2.sh
+    leaves BENCHMARK to the generic job's default (longest6)."""
+    run_dir = make_run(site["inside"])
+    town13_val = run_site_script(site, "8_eval_town13_val.sh", RUN_DIR=run_dir)
+    assert "REACHED eval_longest6_v2.sh" in town13_val.stdout, town13_val.stdout + town13_val.stderr
+    assert reported(town13_val)["BENCHMARK"] == "town13_val"
+    assert reported(run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir))["BENCHMARK"] == "<unset>"
 
 
 def test_alpasim_reads_alpasim_the_scenes_and_the_tools_where_they_are(site):

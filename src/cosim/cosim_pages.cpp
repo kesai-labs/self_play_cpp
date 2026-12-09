@@ -484,7 +484,7 @@ std::expected<std::pair<MessageFrames, int>, std::string> infraction_frames(cons
     }
     std::optional<std::array<double, 2>> offset = job.meta.offset;
     if (!offset) {
-        if (auto town_offset = carla_town_offset(job.town)) offset = std::array<double, 2>{town_offset->first, town_offset->second};
+        if (auto town_offset = carla_town_offset(job.town)) offset = std::array<double, 2>{town_offset->tx, town_offset->ty};
     }
     if (!offset) return std::pair{frames, frame_count};
     static const std::regex position(R"(x=([-\d.]+), y=([-\d.]+))");

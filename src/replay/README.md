@@ -10,7 +10,7 @@ State (2026-12-05): the store, its packer, the tape environment that plays the s
 `src/ppo/README.md`, "Log replay") and their tests are done. In the cluster project folder are the store of the nuPlan
 train split (`experiments/log_replay_store_nuplan`) and since 2026-12-07 one of both datasets
 (`experiments/log_replay_store_nuplan_nurec`, the default); the dev PC has a small one of both (`experiments/log_replay_store_local`,
-README.md section 2.3). README.md section 12 has the plan's state.
+README.md section 2.3). `docs/history/log_replay.md` has the plan's state.
 
 ## Files
 
@@ -86,7 +86,7 @@ build/release/src/app/spc_replay_pack check experiments/log_replay_store   # eve
 build/release/src/app/spc_replay_pack info experiments/log_replay_store    # header and tables as text
 ```
 
-(README.md section 12 has the conversion commands and their state. `--limit <n>` packs the first n files of each
+(`docs/history/log_replay.md` has the conversion commands and their state. `--limit <n>` packs the first n files of each
 dataset for a trial.)
 
 - **nuPlan.** The converter's scenario files are crops of a city around the ego's path, recentred, with the
@@ -156,7 +156,7 @@ dataset for a trial.)
   625 h, Singapore 140, Pittsburgh 103, Boston 75); the other 38 h are the logs' ends, shorter than a scenario. The
   conversion lost nothing: the 5,603 raw train databases on the dev PC (all cities but Las Vegas) hold the same 334 h.
   Val has 94 h and test 100 h, so the public files hold 1,174 h; the paper's 1,282 h are not broken down there.
-- Starts (2026-12-07, job 13850; README.md section 12, "Starts off the road"): of the 169,726 nuPlan scenarios 1,185
+- Starts (2026-12-07, job 13850; `docs/history/log_replay.md`, "Starts off the road"): of the 169,726 nuPlan scenarios 1,185
   start with the ego's box over a road edge, 35 with its route used up, none inside another agent; of NuRec's 1,739
   scenes 7, 2 and none. A training does not play them (`valid_starts_only`, `sim/README.md`).
 - Memory and loading time of the maps a rank keeps loaded: `sim/README.md`, "The maps' road lists". Per
@@ -172,7 +172,7 @@ dataset for a trial.)
   step 5.0 ms per 1,024 rows against 2.17 ms with random actions, 4.99 against 1.86 ms with zero actions, 2.3 to 2.7
   self-play rows (job 13144, the 200 scenarios). With the lean step 3.40 ms on 200 scenarios of the split and 4.31 ms
   on the whole split, against 2.17: 1.6 and 2.0 self-play rows (job 13172; `sim/README.md`, "What a replay row
-  costs", has the counters and where the rest goes). README.md section 12 has what a training with the option costs.
+  costs", has the counters and where the rest goes). `docs/history/log_replay.md` has what a training with the option costs.
 
 ## Tests (`tests/replay/`, label `cpu`)
 
@@ -195,5 +195,5 @@ repository holds no nuPlan scenario.
 
 - The store of a full run, nuPlan and NuRec together, once NuRec's train scenes are converted (README.md section
   12, step 3): the nuPlan split alone is packed (above).
-- Where a full run reads the store from: the job's `/dev/shm` or CephFS, and the NUMA node of its pages (README.md
-  section 12).
+- Where a full run reads the store from: the job's `/dev/shm` or CephFS, and the NUMA node of its pages
+  (`docs/history/log_replay.md`).

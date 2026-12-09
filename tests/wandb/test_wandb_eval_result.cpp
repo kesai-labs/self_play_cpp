@@ -91,6 +91,7 @@ CompleteResult complete_result(const std::string &run_dir, spc::WandbEvalType ty
     switch (type) {
         case spc::WandbEvalType::longest6_v1:
         case spc::WandbEvalType::longest6_v2:
+        case spc::WandbEvalType::town13_val:
             return {write_longest6_results(run_dir, {100.0, 60.0, 80.0, 90.0, 70.0, 80.0}, "80.00001"), route_count * seed_count, 80.00001};
         case spc::WandbEvalType::nuplan_reactive:
         case spc::WandbEvalType::nuplan_nonreactive:
@@ -125,6 +126,7 @@ TEST_CASE(headline_keys_are_one_per_eval_type) {
                          "nuplan_nonreactive final_eval/nuplan_nonreactive_CLS",
                          "nuplan_reactive final_eval/nuplan_reactive_CLS",
                          "selfplay final_eval/selfplay_km_per_infraction",
+                         "town13_val final_eval/town13_val_DS",
                      }));
     CHECK_EQ(spc::wandb_alpasim_at_fault_key, "final_eval/alpasim_km_per_at_fault_incident");
     CHECK(!spc::wandb_eval_type_of("longest6_v3").has_value());

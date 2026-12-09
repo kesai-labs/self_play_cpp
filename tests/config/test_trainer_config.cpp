@@ -1001,6 +1001,68 @@ TEST_CASE(muon_is_the_optimizer_with_three_settings_and_the_optimizer_setting_is
     CHECK_EQ(reloaded.extensions.muon_weight_decay.value_or(-1.0), 0.05);
 }
 
+// extensions.truncation_value_max (ours; user, 2026-12-09, after run k_0154_1000, where a replay scene's value ran
+// away through the value its log's end pays): the most of the critic's value that a truncated step pays. Off by
+// default, a key of this trainer's section, above 0, and of no use without train.use_value_bootstrapping. The number
+// is in units of reward: the line a run prints about it warns when the rewards' size, the reward mode or the discount
+// are not the ones 30 was chosen for (the user: "that number would need to be changed potentially as we change the
+// reward in the future so note down this warning").
+TEST_CASE(the_bound_on_the_value_paid_at_a_truncation_is_off_by_default_and_warns_when_the_rewards_change) {
+    TrainerConfig config = small_valid_config();
+    CHECK(!config.extensions.truncation_value_max.has_value());
+    CHECK(config_truncation_value_max_text(config).empty());
+    CHECK(config_to_yaml(config, true).find("  red_light_rule: lanes\n  truncation_value_max: null\nruntime:\n")
+          != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("truncation_value_max") == std::string::npos);
+
+    REQUIRE(config_apply_override(config, "extensions.truncation_value_max=30").has_value());
+    CHECK_EQ(config.extensions.truncation_value_max, std::optional<double>(30.0));
+    ConfigResult valid = config_validate(config);
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+    CHECK_EQ(config_truncation_value_max_text(config),
+             std::string("truncations: a truncated step pays at most a value of 30 (extensions.truncation_value_max, "
+                         "a number in units of reward)"));
+    const std::string full_yaml = config_to_yaml(config, true);
+    CHECK(full_yaml.find("  truncation_value_max: 30.0\n") != std::string::npos);
+    TrainerConfig reloaded;
+    REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
+    CHECK_EQ(reloaded.extensions.truncation_value_max, std::optional<double>(30.0));
+    REQUIRE(config_apply_override(reloaded, "extensions.truncation_value_max=null").has_value());
+    CHECK(!reloaded.extensions.truncation_value_max.has_value());
+
+    for (double bad_value : {0.0, -1.0}) {
+        TrainerConfig bad = config;
+        bad.extensions.truncation_value_max = bad_value;
+        CHECK(error_mentions(config_validate(bad), "extensions.truncation_value_max"));
+    }
+    TrainerConfig no_value_paid = config;
+    no_value_paid.train.use_value_bootstrapping = false;
+    CHECK(error_mentions(config_validate(no_value_paid),
+                         "extensions.truncation_value_max: needs train.use_value_bootstrapping=true"));
+
+    // the warning names every setting that is not the one the number was chosen for
+    auto text_with = [&](auto change) {
+        TrainerConfig changed = config;
+        change(changed);
+        return config_truncation_value_max_text(changed);
+    };
+    CHECK(config_truncation_value_max_text(config).find("WARNING") == std::string::npos);
+    const std::string goal = text_with([](TrainerConfig &changed) { changed.env.reward_goal = 3.0; });
+    CHECK(goal.find("; WARNING: 30 was chosen for env.reward_goal=1, env.reward_mode=gigaflow, "
+                    "train.normalize_rewards=false and train.gamma=0.999, and this run has env.reward_goal=3: check")
+          != std::string::npos);
+    CHECK(text_with([](TrainerConfig &changed) { changed.env.reward_mode = SIM_REWARD_MODE_CARL; })
+              .find("this run has env.reward_mode=carl:") != std::string::npos);
+    CHECK(text_with([](TrainerConfig &changed) { changed.train.normalize_rewards = true; })
+              .find("this run has train.normalize_rewards=true:") != std::string::npos);
+    const std::string two = text_with([](TrainerConfig &changed) {
+        changed.env.reward_goal = 0.5;
+        changed.train.gamma = 0.99;
+    });
+    CHECK(two.find("this run has env.reward_goal=0.5, train.gamma=0.99:") != std::string::npos);
+}
+
 // Thirteen settings were removed on 2026-12-08 (user: "Ok remove those then", "Ok do it"): seven of the high-speed work, three of
 // log replay, the comfort term's two bounds and the advantage filter's quantile. As a setting for training each is an error that
 // says so; from a run's file they are dropped, so that the runs that had them still load (k_0136_1000's, k_0146_1000's,

@@ -4,7 +4,8 @@
 # the reference's report, opengigaflow/ocean/evaluation_utils/eval_wandb_report.py, in C++; no Python and no wandb
 # library are needed).
 #   RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh [evaluation ...]
-# evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, selfplay, alpasim; none = all six.
+# evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, town13_val, selfplay, alpasim; none =
+# all seven.
 #
 # Who calls it: every evaluation job of a run, as its last step and for its own evaluation
 # (scripts/kesai/eval_then_report.sh, with REPORT_TO_WANDB=1, which submit_run_evals.sh sets). wandb work is never
@@ -67,6 +68,7 @@ fi
 
 VAL14_SCENARIO_COUNT=1118  # scripts/slurm/eval_nuplan.sh
 LONGEST6_ROUTE_COUNT=36    # routes of longest6; a complete evaluation has one run per route, seed and repetition
+TOWN13_VAL_ROUTE_COUNT=20  # routes of Leaderboard 2.0's routes_validation.xml (Town13), counted the same way
 
 # The result file of the newest folder that has one. $1: a pattern of result folders in $RUN_DIR/eval (their names
 # end with the time they were made, so the last in sorting order is the newest); $2...: where the result file can
@@ -84,18 +86,19 @@ newest_result() {
     return 0
 }
 
-# Route runs of a complete longest6 evaluation, from the run_info.txt of its result folder ($1: the result file).
-longest6_run_count() {
-    local folder=$1 seeds repetitions
+# Route runs of a complete CARLA evaluation, from the run_info.txt of its result folder ($1: the result file, $2: the
+# benchmark's routes).
+carla_run_count() {
+    local folder=$1 routes=$2 seeds repetitions
     while [ "$folder" != "/" ] && [ ! -f "$folder/run_info.txt" ]; do folder=$(dirname "$folder"); done
     seeds=$(sed -n 's/^seeds //p' "$folder/run_info.txt" 2>/dev/null | wc -w)
     repetitions=$(sed -n 's/^repetitions //p' "$folder/run_info.txt" 2>/dev/null)
     [ "$seeds" -gt 0 ] && [[ "$repetitions" =~ ^[0-9]+$ ]] || return 1
-    echo $((LONGEST6_ROUTE_COUNT * seeds * repetitions))
+    echo $((routes * seeds * repetitions))
 }
 
 # The evaluations to report: the arguments, or all of them.
-KINDS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 selfplay alpasim"
+KINDS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 town13_val selfplay alpasim"
 if [ $# -gt 0 ]; then
     for kind in "$@"; do
         case " $KINDS " in
@@ -180,16 +183,19 @@ report() {
 
 wanted nuplan_reactive && report nuplan_reactive "$(newest_result 'nuplan_val14_[0-9]*' overview.csv)" "$VAL14_SCENARIO_COUNT"
 wanted nuplan_nonreactive && report nuplan_nonreactive "$(newest_result 'nuplan_val14_nonreactive_*' overview.csv)" "$VAL14_SCENARIO_COUNT"
-for version in v2 v1; do
-    wanted "longest6_$version" || continue
-    result=$(newest_result "carla_longest6_${version}_*" results.csv aggregate/results.csv)
+# The CARLA evaluations: the newest result folder of each (carla_<kind>_*), with the benchmark's routes for the count
+# of a complete evaluation.
+for carla_kind in longest6_v2:$LONGEST6_ROUTE_COUNT longest6_v1:$LONGEST6_ROUTE_COUNT town13_val:$TOWN13_VAL_ROUTE_COUNT; do
+    kind=${carla_kind%%:*}
+    wanted "$kind" || continue
+    result=$(newest_result "carla_${kind}_*" results.csv aggregate/results.csv)
     count=""
-    if [ -n "$result" ] && ! count=$(longest6_run_count "$result"); then
-        echo "longest6_$version: $result has no usable run_info.txt (seeds, repetitions) next to it"
+    if [ -n "$result" ] && ! count=$(carla_run_count "$result" "${carla_kind##*:}"); then
+        echo "$kind: $result has no usable run_info.txt (seeds, repetitions) next to it"
         failures=$((failures + 1))
         continue
     fi
-    report "longest6_$version" "$result" "$count"
+    report "$kind" "$result" "$count"
 done
 wanted selfplay && report selfplay "$(newest_result 'selfplay_*/*' evaluation_summary.json)" ""
 # AlpaSim: the newest evaluation with the corrected steering and no other setting changed (alpasim_corrected_<date>_<job>;

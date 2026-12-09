@@ -71,7 +71,7 @@ const char *const usage_text =
     "  --status-fd N --ready-fd N   follow: the pipes of the trainer that started this program\n"
     "  --run-dir DIR     report: the folder of the training run; its config.yaml names the run (run_name)\n"
     "  --expected-episode-count N   report: route runs, scenarios or scenes of the complete benchmark (not selfplay)\n"
-    "evaluations: alpasim, longest6_v1, longest6_v2, nuplan_nonreactive, nuplan_reactive, selfplay\n"
+    "evaluations: alpasim, longest6_v1, longest6_v2, nuplan_nonreactive, nuplan_reactive, selfplay, town13_val\n"
     "The key is read from WANDB_API_KEY, the file WANDB_API_KEY_FILE, or the netrc file; it is never printed.\n";
 
 struct Arguments {

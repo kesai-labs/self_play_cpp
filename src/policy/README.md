@@ -11,7 +11,7 @@ Port of `opengigaflow/ocean/torch.py` (`Drive`, `DriveBackbone`) and `opengigafl
 ## Network designs
 `PolicyDesign` (in `PolicyShape`, from the config) selects between the reference's design and the parts of the
 second one, which exists because it is faster on the GPU (user's ablation of 2026-11-21). Since 2026-12-01 the
-config's defaults are all parts of the second design with native FP8 (root `README.md` section 4.3);
+config's defaults are all parts of the second design with native FP8 (`docs/training.md` section 4.3);
 `config_set_reference_design` gives the reference's:
 
 | Part | Config key | What changes | Update step on an RTX PRO 6000 (393,216 rows) |
@@ -26,7 +26,7 @@ config's defaults are all parts of the second design with native FP8 (root `READ
 - The matrix products and therefore the FLOP count of the MFU are the same in every design with two networks. A
   shared network computes and counts its backbone once (`policy_matmul_flops_per_transition`): its MFU is measured
   against the FLOPs it requires, so compare designs by SPS and step time, not by MFU alone.
-- Which FLOPs the MFU counts is stated above `PolicyFlops` (`policy.hpp`) and in root `README.md` section 5: the
+- Which FLOPs the MFU counts is stated above `PolicyFlops` (`policy.hpp`) and in `docs/speed.md` section 5: the
   products the model requires, which are an encoder's layers once per valid slot and, behind the max over the
   slots, both gradients of its second layer once per row. `policy_matmul_flops_per_transition(shape, fp8, stats)`
   takes the valid slots from `PolicySlotStats` (counted on the GPU in the rollout) and counts every slot without

@@ -77,6 +77,8 @@ struct RolloutSettings {
     float gamma = 0.999f;
     bool use_value_bootstrapping = true;
     bool normalize_rewards = false;
+    // extensions.truncation_value_max: the most of the critic's value that a truncated step pays; 0: all of it
+    float truncation_value_max = 0.0f;
     uint64_t sampling_seed = 0;      // Philox key of the action draws (the rank's torch seed in the reference)
     uint64_t first_rollout_step = 0; // global step counter of the first step: epoch * horizon
 };

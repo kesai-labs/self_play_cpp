@@ -80,7 +80,7 @@ a full run trains. Stage times in ms; they include about 1 ms of profiling waits
 
 - **"The multiplies alone"** is the time the products that a part's kernels execute would take at the tensor
   cores' measured peak rate (bf16 466.8, FP8 933.5 TFLOP/s), with every slot valid. It is not the MFU's count
-  (`policy_matmul_flops_per_transition`; root `README.md` section 5), which has the products the model requires
+  (`policy_matmul_flops_per_transition`; `docs/speed.md` section 5), which has the products the model requires
   and no others:
   - The backward kernels multiply the routed gradient of every slot, although behind the max over the slots only
     the winning slot's values are not zero (4.7 of the 5.3 ms), and compute the first layer again (0.3 ms). The
@@ -115,7 +115,7 @@ Since commit c8c1548 the benchmark's rows have the valid slots of real rows, and
 the rows of this section (`src/app/README.md`).
 
 The MFU values of this section are in the reference's FLOP count (every slot, and both gradients of an encoder's
-second layer once per slot; root `README.md` section 5), which the trainer and the benchmark printed until commit
+second layer once per slot; `docs/speed.md` section 5), which the trainer and the benchmark printed until commit
 249b514. On those half-empty rows today's count reads 0.50 times the update's MFU and 0.69 times the inference's.
 The times stand.
 

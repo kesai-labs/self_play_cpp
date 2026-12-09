@@ -1,0 +1,223 @@
+# Decisions of the user on record
+
+Part of the project's reference, split out of `README.md` on 2026-12-09 unchanged and under the section numbers it
+had there. "Section N" here and anywhere in the repository, also written "README.md section N", is the section with
+that number:
+1 `docs/results.md`; 2, 3, 12 and 13 `README.md`; 4 `docs/training.md`; 5 and 6 `docs/speed.md`; 7 `docs/numerics.md`;
+8 `docs/evaluation.md`; 9 `docs/cluster.md`; 10 `docs/toolchain.md`; 11 `docs/decisions.md`
+(the table at the top of `README.md`). Keep this file current as `CLAUDE.md` says.
+
+## 11. Decisions of the user on record
+
+`CLAUDE.md` holds the standing rules. These decisions shaped the code and are not to be re-argued without cause:
+
+- **No LibTorch** (2026-11-20). The expensive layers have hand-written kernels anyway; LibTorch has no
+  `torch.compile`; its builds for CUDA 13.0 ended and use GCC 13. The price is hand-written backward code, hence the
+  gradient tests.
+- **"Same model" means equal within seed noise;** bit-identical runs against Python are not required.
+- **Strict PPO order.** No collection during the update: "training phase should stay separate to not introduce policy
+  lag" (2026-11-20), "I do not want this for now, this introduces policy lag" (2026-11-24).
+- **The PRO 6000 is the target:** "5090 is not so important to be fast" (2026-11-23).
+- **Determinism is kept** in the FP8 kernels (it costs under 1 %). Bitwise reproducibility against the reference may
+  be given up "if the speedup is significant ... if the erros are small"; own kernels are preferred when they match
+  cuBLAS (2026-11-24).
+- **MFU counts FP8 products against the FP8 peak** (2026-11-23).
+- **MFU counts the FLOPs the model requires** (2026-12-04, when `k_0121_1000` read 30 % where the runs before read
+  43 %: "Clearly MFU has a correct definition"; then, to this file's finding that the count since commit 249b514 is
+  the published definition's and the reference's count is not: "Yes keep the new count"). Valid slots only, and
+  behind the max over the slots one winning slot per output channel in both gradients of an encoder's second layer;
+  section 5 has the rule and its source, section 1.1 every full run in this count.
+- **FP8 criterion:** "if it stays within variance also fine. We just don't want a significant drop like 10% lower
+  return" (2026-11-23).
+- **Second design:** worth building only above 1 % SPS, ablated with a full run (2026-11-21).
+- **Kernel redesigns** are kept "as a seperate file to compare" (2026-11-23).
+- **The simulator** may be changed for speed while every value stays the reference's; it is built with GCC 16 and may
+  use C++ features (2026-11-24). Dedicated maps: "Since it helped turn it on by default".
+- **New defaults** (2026-11-25): executors and sticky FP8 scales. `runtime.deterministic` exists for seed determinism
+  at a price in speed.
+- **The optimization session is closed** (2026-11-25): "this isn't worth it. Lets wrap up this optimization session.
+  We had quite good results training is now running at 40M SPS whereas previously it was at 10.5M SPS."
+- **Evaluation:** as much of the co-simulation code as possible in C++, "its ok if the speedup is not great"; the HTML
+  replay pages stay; results go to wandb (2026-11-23 and 2026-11-24).
+- **The repository is standalone** (2026-11-25): "Now that we have finished the port I think we don't need reference
+  files or checks comparing to the original anymore."
+- **Reports of runs:** "Run. SPS (whole run), MFU (whole run), final return", with the row names of section 1.1.
+- **Run names** (2026-11-26): "new model runs should have the same number scheme as they used to with the following
+  pattern. k_0085_1000 k_0086_1000 k_0087_1000 ...": `k_<number>_<seed>`, numbered on from the reference's last run
+  (section 2.4).
+- **longest6 v1 is not run by default** (2026-11-26): "I want to disable evals for longest6 v1 by default".
+- **AlpaSim belongs to every evaluation suite** (2026-11-29): "when you run eval suites include alpasim it seems to be
+  missing in your analysis" (`submit_run_evals.sh` submits it by default since).
+- **AlpaSim is the fork's branch `damiano/e2e-corridor-fix`** (2026-12-04, commit b04a6ad, in `~/alpasim` here and
+  on the cluster): "I switched alpasim folders to damiano/e2e-corridor-fix here and on the cluster". Before it was
+  commit b52dbf2 of `damiano/direct-actions`. The branch decides AlpaSim's corridor verdict otherwise (section 8.3)
+  and lacks b52dbf2's port test, which the AlpaSim job does itself since (`eval/README.md`). The older runs are not
+  evaluated again and wandb keeps their b52dbf2 scores (asked whether to re-score section 1.2's column and move
+  wandb's numbers: "Lets do neither.").
+- **The released weights are evaluated in AlpaSim the way their own evaluation was** (2026-12-04), to compare
+  numbers with it: "It's all the 441 evaluation scenes as defined in:
+  https://github.com/NVlabs/alpasim/tree/e2e_challenge/e2e_challenge/local_evaluation Damiano also changed the eval
+  scenes and I want to match him." and "I want to use the same eval settings as him for now also"; asked whether to
+  port that evaluation's teacher for it: "Yes". That is the AlpaSim job's `PROTOCOL=441` (`eval/README.md`,
+  "AlpaSim's two protocols"; section 8.3). This file's reading of "for now": the evaluation suite's AlpaSim job and
+  the wandb number stay protocol 405 (the default) until the user says otherwise; making 441 the default is one
+  word in `eval/scripts/slurm/eval_alpasim.sh` and `eval/scripts/kesai/7_eval_alpasim.sh` (`PROTOCOL`), and the
+  runs of section 1.2 would then need evaluating again to compare.
+- **CaRL's wrong-way and overspeed shares over a fixed 30 m** (2026-11-30), of two proposals (the other: GigaFlow's
+  additive overspeed and lane-alignment terms in their place): "Keep CaRL's multiplicative form but count wrong-way and
+  overspeed metres against a fixed 30 m instead of the ride's length ... Implement this." (`env.carl_share_length_m`,
+  sim/README.md "CaRL reward mode").
+- **The defaults are the best configuration** (2026-12-01; section 4.3). First "Yes make the best config you found the
+  default" (Muon's momentum 0.98), then "No we do not need to keep training a reference model. Our initial goal was
+  to reproduce opengigaflow but now that we have it we want to improve it. Make the best config the default. Also you
+  can remove the old option (AdamW I guess)." So the defaults are run `k_0109_3000`'s settings (the second design
+  with bf16 heads and one shared network, native FP8, Muon at step 0.4, momentum 0.98 and weight decay 0.01), the
+  setting `extensions.optimizer` is gone, and the reference's design is the seven settings of section 4.3.
+- **The defaults train 300 B samples** (2026-12-04, after the 300 B run's evaluations, section 1.6): "k_0117_3000
+  Make the config of this run the default (using 300 B samples)". The run's other settings were the defaults
+  already, so the change is `train.total_timesteps` from 1 T to 300 B (section 4.3). The default `train.seed` stays
+  42: a run names its own (section 2.4).
+- **nuPlan's copies go into the job's memory** (2026-12-04). Asked first whether they went to the node's scratch
+  ("for memory disk you are using the 1TB temporary storage in scratch?", "the nodes have: Scratch storage: 1 TB
+  local SSD per node as /tmp"), then, with both measured (section 8.1: 3 to 5 s against 20 s to copy, the same
+  simulation time, 89 GB of memory against none): "if ram is faster and fits use the ram as default". So the kesai
+  script's `STAGE_DIR` is `/dev/shm`, and `/tmp` is for a job with less memory.
+- **Self-play evaluates 20,000 scenarios** (2026-12-04): "80,000 scenarios reduce this to 20.000 scenarios. So a 4x
+  reduction in eval time." (`src/eval/benchmark.yaml`; what it costs in resolution: section 8.3).
+- **Log-replay training is an option** (2026-12-04; off by default until 2026-12-07, when run `k_0127_1000`'s settings
+  became the defaults, below; `docs/history/log_replay.md` has the plan and its state). Asked for: joint training on self-play and on
+  logged scenarios in which only the ego is the policy's and every other agent replays its log (nuPlan's train split,
+  and NuRec's train scenes that the AlpaSim evaluation does not use), "this should be an optional feature that I can
+  turn on with a config flag", without the reference's resampling of whole environments (`resample_frequency`) and with
+  an eye on the caches. Decided on the plan:
+  - 300 B self-play samples as before plus 75 B replay samples (an 80/20 mix): "Sounds good". A full run of 2 h
+    45 min to 3 h 10 min (an estimate) instead of 2 h 13 min "is acceptable".
+  - Maps stay loaded for the whole run ("ok for nuPLan"), and every reset takes a new scenario from the whole set:
+    "I want the maximum possible log replay data diversity."
+  - Inside the replay share 90 % nuPlan and 10 % NuRec; one step is 0.3 s, every third frame of the 10 Hz logs.
+  - A collision the ego did not cause: whether it ends the episode without a penalty is a setting, so both can be
+    trained ("Hm not obvious. We also want the agent to avoid collisions from unreactive agents that i could have
+    avoided. Can you make this a flag to ablate?").
+  - First comparison: one run with seed 3000 against `k_0117_3000`, a second seed only if the gain in nuPlan
+    non-reactive is small.
+  - nuPlan's converted scenarios live under `/cephfs/data/nuplan` ("I would rather have nuPlan logs in the
+    /cephfs/data/nuplan folder somewhere"); what this repository packs from them stays in the project folder.
+- **No watchdog for a run that stops logging** (2026-12-02, to the proposal of a watch in
+  `tools/cluster_train.sbatch` that ends a job when no epoch arrives, made after job 12344 had hung for 17 hours,
+  section 6.12): "no watchdog needed we want code that has no bugs". Nothing of the kind is built or proposed again.
+  This file's reading of it: a hang is answered by finding and removing its cause and by tests and checks that would
+  have caught it, not by a guard around the trainer.
+- **A full run evaluates itself in its training job** (2026-12-06): "also in the future can you start evals alls on
+  the same job as the train sequentially then they dont need to requeue". The evaluations of `submit_run_evals.sh`
+  run one after the other in the training's allocation once the run has finished (`EVALUATE=1` of
+  `tools/cluster_train.sbatch`, section 2), in place of jobs of their own that wait for 8-GPU nodes after the
+  training (those of `k_0124_1000` waited more than a day). The decision of 2026-11-23 (side by side in `dev`) stays
+  for a run that has ended without them.
+- **AlpaSim's corrected steering is off by default and on in our evaluations** (2026-12-08): "Off by default but on in our evals",
+  "The alpasim score in our evals should include it"; earlier that day "keep this an option. i want to investigste solutions
+  later that dont assume knowledge of the vehicle model". So the driver and the generic job keep `CORRECT_COMMANDS` 0, our site
+  script (`eval/scripts/kesai/7_eval_alpasim.sh`) sets 1 for protocol 405, and a run's AlpaSim number on wandb is the newest
+  `alpasim_corrected_*`. The runs before it have the number without the correction there, 0.016 and 0.019 lower in the two
+  runs that have both (`k_0129_1000`, `k_0146_1000`).
+- **Every collision of the replay ego counts** (2026-12-08): hits from behind are no longer excused, "Yes since it gave no benefit.
+  Couting all collisions seems intuitively better to me."
+- **Parking goals in place of the stop at every last goal** (2026-12-08): "Make an option where the policy gets some sort of flag
+  with the last goal. If the flag is true to policy needs to slow down to 0 m/s to get the goal (instead of the 3 we currently
+  use) and if not any speed collects the goal. We can then randomize that in maybe 10% of goals the car has to park? ... Tell me
+  if you disagree." Built as `env.parking_goal_share` (`sim/README.md`, "Parking goals"; off by default until a run has shown what
+  it does). In log replay, whose recorded cars do not react, the share is 0 (the agent's proposal; user: "0% is ok I
+  think"; `extensions.log_replay_parking_goal_share`).
+- **No cap on the critic's value at a log's end** (2026-12-08): "I don't think your cap is a good idea thats a hack that will bite us down
+  the line."
+- **What follows a replay episode** (2026-12-08): "Ok try your idea." (another scene follows: `extensions.log_replay_end_value`,
+  off by default), and, as a second idea to explore, finite episodes: "Couldn't we just generally terminate instead of truncate when
+  either the time limit is exceeded or the final goal is reached. As in the total amount of reward that could be obtained is always
+  limited regardless of discount factor?", for self-play as well ("Why can't we have finite episodes for both?"), with the remaining
+  time as an input of the critic alone ("as is done in CaRL"; built as `env.critic_time_left`, off by default). `docs/history/highway_130.md`, "What a
+  log's end is worth".
+- **Options removed** (2026-12-08): "Ok remove those then" (`extensions.light_traffic_maps`, `_max_agents` and `_penalty_scale`,
+  `overspeed_reward_scale`, `crashed_agent_seconds`, `goal_reward_spread`, `env.obs_merge_max_deviation_m`,
+  `log_replay_at_fault_collisions_only`), "Yes since it gave no benefit" (`log_replay_excuse_hits_from_behind`), "The experiment showed
+  this didn't help right? Then remove it" (`log_replay_next_scenario_at_route_end`), "Ok do it" (`adv_filter_quantile`,
+  `env.comfort_max_brake_mps2` and `_lateral_mps2`; their code is in commit 026f38b). The runs that name them still load
+  (`REMOVED_SETTINGS`, `src/config/trainer_config.cpp`). The code they trained with: the two patches against commit 63fe7ce in the
+  dev PC's `experiments/scratch/removed_options/`, and the cluster's `experiments/scratch/trees/rear_hits`.
+- **`k_0153_1000` is a failure, and the options of that work are removed** (2026-12-09): "so 153 was a failure. Explain to me
+  briefly again what it changed and then remove the code that is not needed anymore afterward I will commit". Removed, as the
+  agent read "not needed anymore" (built for the question what a replay log's end is worth, and no run was better for it):
+  `extensions.log_replay_end_value` (with the metric `log_replay/start_value` and the state's `replay_start_value`),
+  `env.critic_time_left`, `env.time_limit_terminal` and `extensions.log_replay_route_ends_with_log`. None of them was ever in
+  a commit. A training that names one is refused; `k_0153_1000`'s file, which holds all four, still loads (`REMOVED_SETTINGS`).
+  Kept: parking goals (`env.parking_goal_share`, off by default, in the commits since 2026-12-08; with them `k_0150_1000` held
+  121 km/h on NuRec's highways, and its critic ran away at the logs' ends; whether they go too is the user's to say), the
+  default `extensions.log_replay_top_speed_covers_log=true` (`k_0151_1000`'s), and the rule that
+  `train.use_value_bootstrapping=false` needs `extensions.log_replay_truncate_at_route_end=false` with log replay. The code
+  that went: the dev PC's `experiments/scratch/removed_options/working_tree_2026-12-09_against_dfd55f4.patch` (the whole
+  working tree before the removal as one patch against commit dfd55f4), the cluster's built tree
+  `experiments/scratch/trees/finite` with `experiments/scratch/finite_run/tree.patch`, and `k_0153_1000`'s own `programs/`.
+- **The full run with parking goals and a log's end that is a terminal is to be made** (2026-12-08, late evening, after the
+  analysis of `k_0151_1000`'s AlpaSim problems): "Since there are idle gpus just do the full run with both you mentioned", and
+  "also I can't commit right now so you need to copy the code onto the cluster yourself to do a run". So the hold of the next
+  decision is lifted for this one run, `k_0153_1000` (section 9.2 has its settings and how the code gets there; section 12
+  what is running).
+- **A fault of our own harness gets fixed; NuRec's data is out of scope, py123d and 123Drive are ours** (2026-12-08, late
+  evening): "If its a bug that is caused by our harness fix it", and on where a map error may be fixed: "if the problem is neurec
+  that is outside of scope. if it is py123d or 123drive that is something we can fix as that is our software and other approaches
+  evaluating alpasim do not depend on it." The case asked about, scene `0fd06bc3`'s lanes against the traffic, is NuRec's data
+  (`docs/history/highway_130.md`, "`0fd06bc3`: the scene's map, not the goal builder"), so nothing was changed.
+- **The next-scene end value is dropped, and the route-end ideas wait until their benefit can be measured** (2026-12-08, evening):
+  "yeah lets drop the next scene idea. [...] I think the whole thing came up because we tried to make the policy be able to drive
+  at high speeds. But since 151 seems to have high Alpasim score maybe it is already able to drive at high speeds. I think I first
+  need to be able to understand the remaining Alpasim problems of that model. [...] The stop at the last goal idea is still
+  interesting to me but it needs some care and I would prefer the finite episode idea if possible. But doing so would not lead to
+  a measureable performance improvement we can also put the idea on hold until we can measure its benefits later." So
+  `extensions.log_replay_end_value=next_scene` is not pursued and `k_0152_1000` is not run (section 9.2; the option's code
+  went on 2026-12-09, the decision "`k_0153_1000` is a failure" above). Parking goals and finite episodes are
+  on hold, finite episodes preferred. The analysis asked for is in `docs/history/highway_130.md` ("What is left of `k_0151_1000`'s AlpaSim
+  problems"); it answers the premise (the run does not hold 130 km/h, AlpaSim's score cannot show it) and names the measure with
+  which a benefit would show.
+- **A reward for being where the human is in log replay, as an ablation behind a config flag** (2026-12-09): "we will have a
+  new reward only in the log replay scenes where the policy gets rewarded for being close to the human position during log
+  replay. The policy of course is not told where the human is so it needs to figure this out from the traffic situation. The
+  reward should be relatively small for example like the velocity bonus [...] It is only meant to regularize such that
+  everything else equal the policy will prefer human like actions." A reward per second, within about 2 m, rising towards
+  the human's centre, perhaps over the four corner points for the orientation; for the value head alone a flag that the
+  episode is a replay episode, and perhaps the human's relative pose ("might help it predict the return but might also be a
+  shortcut for the value function to predict higher returns when closer to the human vehicle which is another pull for the
+  policy"). Built as `env.human_pose_reward` (section 4.2), off by default. "Do some local experiments to see what exact
+  implementation details you would recommend. Then report back and I will review your report. Afterwards I will give the go
+  ahead to start a full scale run". While the tests ran (the same day): "Once you are confident you found a decent config you
+  can copy the code onto the cluster and start a full training run already I will review later and we can revise if
+  necessary", so the run `k_0154_1000` was started with the agent's choice (`docs/history/human_pose_reward.md`, "A reward for being where the human
+  is"; section 9.2) and the choice is the user's to revise.
+- **A bound on the value a truncation pays, as an option, and `k_0154_1000` again with it** (2026-12-09, after that
+  run's dip, `docs/history/human_pose_reward.md`). Asked which bound the agent would choose (it had named a bound, a
+  filter threshold that one row cannot set and finite episodes as the remedies), the agent said 30, and the user: "ok
+  add that as a configurable value and option. Turn it on and rerun 154 with that option. We need to be careful as
+  that number would need to be changed potentially as we change the reward in the future so note down this warning".
+  Built as `extensions.truncation_value_max` (section 4.2, which has the warning; it is also at the setting, at the
+  env section's rewards in `sim/sim_env_config.h`, and in the line a run prints). The agent read "turn it on" as on
+  in the run and left the default null, as every option before its run's result; the run is `k_0155_1000` (section
+  9.2). Making 30 the default is the user's word after that run.
+- **wandb shows all samples** (2026-12-09, asked why a log-replay run of 300 B shows 300 B): "Clearly wandb should show
+  all samples. Fix it", "and log replay samples should also be included in SPS". So a log line's `step` and `SPS` count
+  the replay rows with self-play's (section 4.2). The agent first left `train.total_timesteps` counting self-play steps
+  (commit 9507a32: a default run ended at step 375 B of a budget of 300 B); the user, the same day: "Can't we rather put
+  total timesteps to 375B?", "so 375B => ~ 300B self-play and 75B replay, doesn't need to be exact but roughly", "so that
+  the config trains the roughly same model as 151". So the budget counts every row too and its default is 375 B (section
+  4.3, "The sample budget"): with the default log replay 300 B self-play and 75 B replay steps, the epochs and schedules
+  of `k_0151_1000`. Runs from before that day stay on the server as they are (their x axis ends at 300 B, their `SPS` is
+  self-play's): nothing there is rewritten.
+- **The defaults are run `k_0151_1000`'s settings** (2026-12-08, after that run's evaluations, section 1.2): "So the results seem
+  strong enough for k_0151_1000 to become the new default?" The agent answered yes and changed the one default that makes them
+  so, `extensions.log_replay_top_speed_covers_log=true` (section 4.3; a finished run's file without the key still reads as
+  false). Told with it: `k_0148_1000`, which also excused hits from behind, is 0.029 +- 0.012 better on AlpaSim and 0.016 to 0.020
+  worse on nuPlan; every collision stays counted (the decision above).
+- **The defaults were run `k_0129_1000`'s settings** (2026-12-07, after that run's evaluations, section 1.2): "k_0129_1000
+  seems superior to 128 so it can become the new default." So a training with the defaults replays 90 % nuPlan and 10 %
+  NuRec, skips starts off the road and truncates at the route's end. It replaces the next decision of the same day.
+- **The defaults were run `k_0127_1000`'s settings** (2026-12-07, after that run's evaluations, section 1.2): "ok make
+  k_0127_1000 the new default values." So a training with the defaults runs log replay of the nuPlan train split beside
+  self-play, with replay goals 35 to 350 m apart and red lights counted by lane (section 4.3, "The training data"; its
+  design and budget were the defaults already). The default `train.seed` stays 42, the GPU count is the job's, and the
+  evaluations keep the reference's red-light check.

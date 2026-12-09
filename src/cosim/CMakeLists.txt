@@ -22,6 +22,7 @@ spc_add_library(spc_cosim
         cosim_pages.cpp
         cosim_pedals.cpp
         cosim_policy.cpp
+        cosim_segment_grid.cpp
         cosim_server.cpp
         cosim_shadow.cpp
         cosim_town.cpp

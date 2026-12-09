@@ -14,6 +14,7 @@ folder holds it and nothing else:
 | `nuplan_config/` | the Hydra configs that plug the planner and the worker pool into nuPlan: `planner/opengigaflow_planner.yaml` (the planner's settings), `worker/forked_pool.yaml` and the challenges `simulation/closed_loop_{nonreactive,reactive}_agents_opengigaflow.yaml`; found through `hydra.searchpath=[file://<eval>/cosim/nuplan_config, ...]` with this folder on `PYTHONPATH` |
 | `nuplan_val14_split_logs.txt` | `scenarios 1118`, then the 328 logs of nuPlan's val split that hold the scenarios of CaRL's `val14_split`: the databases `eval_nuplan.sh` copies to the node (the log names of a Val14 run's `runner_report.parquet`, job 12709); a split's list is `nuplan_<split>_logs.txt` |
 | `longest6_no_scenarios.xml` | CaRL's longest6 routes without scenarios (`eval_longest6_v2.sh` with `SCENARIOS=0`) |
+| `drop_route_scenarios.py` | writes a routes file without the scenarios of given types (`eval_longest6_v2.sh` with `DROP_SCENARIOS`, for Town13's parking starts: `eval/README.md`, "CARLA Town13 validation"); the job's own Python, standard library; `tests/cosim/test_drop_route_scenarios.py` |
 | `alpasim_eval_405.txt` | the 405 held-out NuRec scenes of AlpaSim's protocol 405 (`eval_alpasim.sh`, the default): alpasim-training's `scene_splits/eval_405.txt` of commit `3b8a0b0`, byte-identical; one `clipgt-<uuid>` per line |
 | `alpasim_eval_441.txt` | the 441 scenes of AlpaSim's protocol 441 (`PROTOCOL=441`, the released weights' evaluation): the suite `nurec_curated_val` of the AlpaSim challenge (`data/scenes/sim_suites_curated.csv`, branch `e2e_challenge` of NVlabs/alpasim), the same lines in the same order as alpasim-training's `eval_441.txt` since `2469b83`; holds the 405 |
 
@@ -130,7 +131,7 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
 ### Running
 
 Val14 on a node: `scripts/slurm/eval_nuplan.sh` (site scripts `scripts/kesai/3_` reactive, `4_` non-reactive; all
-1118 scenarios in 2 minutes per challenge with 384 workers on a kesai node, README.md section 8.1). It builds
+1118 scenarios in 2 minutes per challenge with 384 workers on a kesai node, `docs/evaluation.md` section 8.1). It builds
 `spc_nuplan_server` (named by `NUPLAN_SERVER_BINARY`) and `spc_cosim_pages`, checks where the planner's modules come
 from, copies what the simulations read to the node (`STAGE_DIR`), runs nuPlan's `run_simulation.py` with this
 folder's configs and worker pool, renders the replay pages and tidies the run; its header lists the settings

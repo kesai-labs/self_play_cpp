@@ -17,7 +17,16 @@
 # per worker across healthy routes; results.csv from CaRL's tools/result_parser.py, the replay gallery in $OUT/obs_html,
 # then scripts/eval/tidy_carla_run.py flattens $OUT to results.csv, run_info.txt, obs_html/, routes/ and details/.
 # Submit from the checkout root, once experiments/logs exists: RUN_DIR=experiments/<run> sbatch scripts/slurm/eval_longest6_v2.sh
+# Not in the reference: BENCHMARK. The job is the Leaderboard 2.0 job whatever the routes are; BENCHMARK names the
+# benchmark, which sets the routes file, the results folder's name, the folder of the town maps and the workers:
+#   longest6    (default) CaRL's 36 longest6 routes on Town01 to Town06; results in eval/carla_longest6_v2_<date>_<job>
+#   town13_val  Leaderboard 2.0's 20 validation routes on Town13 (routes_validation.xml of CaRL's original_leaderboard,
+#               about 12 km each with scenarios); results in eval/carla_town13_val_<date>_<job>; the town map is
+#               experiments/carla_large_maps/opendrive__Town13.bin of the checkout (858 MB, so not in git;
+#               maps/README.md says how it is made); every route run gets a worker of its own, because one route
+#               takes about as long as the whole of longest6
 # Settings, from the environment or edited below (default):
+#   BENCHMARK (longest6)       longest6 or town13_val, see above
 #   RUN_DIR                    the training run of this repository's trainer (final_model.safetensors, config.yaml,
 #                              config_full.yaml)
 #   SPC_COSIM_SERVER           not in the reference: the policy server spc_cosim_server (src/cosim/README.md of the
@@ -29,12 +38,17 @@
 #   CARLA_ROOT, CARL_WORK_DIR  the CARLA 0.9.15 install and the CARLA folder of the CaRL checkout (<CaRL>/CARLA)
 #   PY                         python of CaRL's `carl` conda env (3.10); runs the evaluator, the job's helper steps and
 #                              the HTML report of REPORT=1
-#   ROUTES                     route xml: CaRL's longest6.xml (SCENARIOS=0: cosim/longest6_no_scenarios.xml)
-#   SCENARIOS (1)              0 = opengigaflow's scenario-free longest6
+#   ROUTES                     route xml: CaRL's longest6.xml (SCENARIOS=0: cosim/longest6_no_scenarios.xml);
+#                              town13_val: CaRL's original_leaderboard/leaderboard/data/routes_validation.xml
+#   SCENARIOS (1)              0 = opengigaflow's scenario-free longest6 (longest6 only)
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; "0" = one pass, the default seed
 #   REPETITIONS (1)            leaderboard repetitions within a pass
 #   ROUTE_SUBSET               "0 5 17": only these route ids
-#   WORKERS (32), NUM_GPUS (the allocation's), STAGGER_S (1 s under -nullrhi, 5 s with CARLA_VIEW=1), MAX_ATTEMPTS (3)
+#   DROP_SCENARIOS             "ParkingExit": the routes are driven without the scenarios of these types (not in the
+#                              reference; cosim/drop_route_scenarios.py writes $OUT/routes_driven.xml, which every step
+#                              then reads; a type no route has is refused). The results folder's name gets _no<types>
+#   WORKERS (32; town13_val: 64, so one per route run), NUM_GPUS (the allocation's), STAGGER_S (1 s under -nullrhi,
+#                              5 s with CARLA_VIEW=1), MAX_ATTEMPTS (3); never more workers than route runs
 #   STAGE_DIR                  node-local folder (kesai: /dev/shm) for staging spc_cosim_server + its non-system shared
 #                              libraries, the model + configs, and the town map bins; removed on exit
 #   PORT_BASE (12000)          worker w: rpc port PORT_BASE+50w, TM PORT_BASE+6000+50w; run_info.txt: the base used
@@ -51,7 +65,8 @@
 #                              COSIM_EVAL_DEFAULTS); set one only for an ablation
 #   COSIM_OBS_SLOTS_PARTNERS_N (empty)  partner slots in the policy's obs; empty = the checkpoint's training value
 #   COSIM_TOWN_BIN_DIR         folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
-#                              trained on another map version than the repository's maps/carla (empty: that folder)
+#                              trained on another map version than the repository's maps/carla (empty: that folder;
+#                              town13_val: experiments/carla_large_maps of the checkout)
 set -u
 source scripts/slurm/job_env.sh || exit 1
 
@@ -71,21 +86,47 @@ if [ -z "${SPC_COSIM_SERVER:-}" ]; then
     SPC_COSIM_SERVER=$(bash "$PD/scripts/slurm/build_spc_program.sh" spc_cosim_server | tail -n 1) || exit 1
 fi
 [ -x "$SPC_COSIM_SERVER" ] || { echo "no program at SPC_COSIM_SERVER=$SPC_COSIM_SERVER"; exit 1; }
+BENCHMARK=${BENCHMARK:-longest6}
 SCENARIOS=${SCENARIOS:-1}
-if [ "$SCENARIOS" = "1" ]; then
-    ROUTES=${ROUTES:-$CARL_WORK_DIR/custom_leaderboard/leaderboard/data/longest6.xml}
-else
-    ROUTES=${ROUTES:-$PD/cosim/longest6_no_scenarios.xml}
-fi
+# DEFAULT_TOWN_BIN_DIR: the benchmark's town maps when COSIM_TOWN_BIN_DIR names none (the results folder's name leaves
+# that folder out); DEFAULT_WORKERS: its workers when WORKERS names none; REQUIRED_TOWN_BIN: a town map the benchmark
+# cannot run without and git does not hold (checked below, before a CARLA server starts).
+REQUIRED_TOWN_BIN=
+case "$BENCHMARK" in
+    longest6)
+        BENCHMARK_TAG=longest6_v2
+        DEFAULT_TOWN_BIN_DIR=$(dirname "$PD")/maps/carla
+        DEFAULT_WORKERS=32
+        if [ "$SCENARIOS" = "1" ]; then
+            ROUTES=${ROUTES:-$CARL_WORK_DIR/custom_leaderboard/leaderboard/data/longest6.xml}
+        else
+            ROUTES=${ROUTES:-$PD/cosim/longest6_no_scenarios.xml}
+        fi
+        ;;
+    town13_val)
+        BENCHMARK_TAG=town13_val
+        DEFAULT_TOWN_BIN_DIR=$(dirname "$PD")/experiments/carla_large_maps
+        REQUIRED_TOWN_BIN=opendrive__Town13.bin
+        DEFAULT_WORKERS=64  # the most the job takes: one worker per route run (20 routes x 3 seeds)
+        [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
+        ROUTES=${ROUTES:-$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml}
+        ;;
+    *) echo "BENCHMARK=\"$BENCHMARK\" must be longest6 or town13_val"; exit 1 ;;
+esac
 REPETITIONS=${REPETITIONS:-1}
 SEEDS=${SEEDS:-0 1 2}   # traffic-manager seeds, one pass over the routes each (the CaRL / carla_garage protocol)
 for seed in $SEEDS; do [[ "$seed" =~ ^[0-9]+$ ]] || { echo "SEEDS=\"$SEEDS\" must be integers"; exit 1; }; done
 read -r -a SEED_LIST <<< "$SEEDS"
 [ "${#SEED_LIST[@]}" -gt 0 ] || { echo "SEEDS must name at least one seed"; exit 1; }
 ROUTE_SUBSET=${ROUTE_SUBSET:-}
+DROP_SCENARIOS=${DROP_SCENARIOS:-}
+read -r -a DROP_LIST <<< "$DROP_SCENARIOS"
+for scenario_type in "${DROP_LIST[@]}"; do
+    [[ "$scenario_type" =~ ^[A-Za-z0-9_]+$ ]] || { echo "DROP_SCENARIOS=\"$DROP_SCENARIOS\" must be scenario type names"; exit 1; }
+done
 PORT_BASE=${PORT_BASE:-12000}
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
-WORKERS=${WORKERS:-32}
+WORKERS=${WORKERS:-$DEFAULT_WORKERS}
 LOGGING=${LOGGING:-1}
 CARLA_VIEW=${CARLA_VIEW:-0}
 STAGGER_S=${STAGGER_S:-$([ "$CARLA_VIEW" = "1" ] && echo 5 || echo 1)}
@@ -130,23 +171,43 @@ export COSIM_DEVICE=${COSIM_DEVICE:-cpu}
 COSIM_OBS_SLOTS_PARTNERS_N=${COSIM_OBS_SLOTS_PARTNERS_N-}  # the longest6 v2 numbers so far use the checkpoint's slots, not the server's 40
 export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-20000}
 export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; the job renders all pages into $OUT/obs_html at its end
-case "${COSIM_TOWN_BIN_DIR:-}" in "") unset COSIM_TOWN_BIN_DIR ;; /*) ;; *) COSIM_TOWN_BIN_DIR=$PD/$COSIM_TOWN_BIN_DIR ;; esac
+# the server's own default is maps/carla (longest6's), so another benchmark's default folder is named to it
+case "${COSIM_TOWN_BIN_DIR:-}" in
+    "") if [ "$BENCHMARK" = longest6 ]; then unset COSIM_TOWN_BIN_DIR; else COSIM_TOWN_BIN_DIR=$DEFAULT_TOWN_BIN_DIR; fi ;;
+    /*) ;;
+    *) COSIM_TOWN_BIN_DIR=$PD/$COSIM_TOWN_BIN_DIR ;;
+esac
+if [ -n "$REQUIRED_TOWN_BIN" ] && [ ! -f "$COSIM_TOWN_BIN_DIR/$REQUIRED_TOWN_BIN" ]; then
+    echo "missing $COSIM_TOWN_BIN_DIR/$REQUIRED_TOWN_BIN: BENCHMARK=$BENCHMARK needs this town map, which is too large" \
+         "for git (maps/README.md says how it is made and where it is kept)"
+    exit 1
+fi
 # a COSIM_* setting assigned above reaches the agent only when exported
 for setting_name in "${!COSIM_@}"; do export "$setting_name"; done
 
-# The standard eval's folder is carla_longest6_v2_<date>_<job>; a setting that differs from its default, or a shadow-env setting set for the run, adds its tag.
-TAG=longest6_v2$([ "$SCENARIOS" = "1" ] || echo "_noscen")$([ "$REPETITIONS" = "1" ] || echo "_rep$REPETITIONS")
+# The standard eval's folder is carla_<longest6_v2|town13_val>_<date>_<job>; a setting that differs from its default, or a shadow-env setting set for the run, adds its tag.
+TAG=$BENCHMARK_TAG$([ "$SCENARIOS" = "1" ] || echo "_noscen")$([ "$REPETITIONS" = "1" ] || echo "_rep$REPETITIONS")
 TAG=$TAG$([ "$SEEDS" = "0 1 2" ] || echo "_seeds$(echo "$SEEDS" | tr ' ' '-')")
+TAG=$TAG$([ "${#DROP_LIST[@]}" -eq 0 ] || (IFS=-; echo "_no${DROP_LIST[*]}"))
 TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}${COSIM_ZERO_PARTNER_STOPPED_TIME+_zerostopped$COSIM_ZERO_PARTNER_STOPPED_TIME}
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N:+_partners$COSIM_OBS_SLOTS_PARTNERS_N}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
-case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
+case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$DEFAULT_TOWN_BIN_DIR") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 mkdir -p "$OUT/routes" "$OUT/aggregate"
+# DROP_SCENARIOS: from here on the job reads the routes without those scenarios (the queue, the evaluators, CaRL's
+# parser, the replay pages); run_info.txt names the full file and what was dropped
+FULL_ROUTES=$ROUTES
+if [ "${#DROP_LIST[@]}" -gt 0 ]; then
+    ROUTES=$OUT/routes_driven.xml
+    "$PY" "$PD/cosim/drop_route_scenarios.py" "$FULL_ROUTES" "$ROUTES" "${DROP_LIST[@]}" \
+        || { echo "DROP_SCENARIOS=\"$DROP_SCENARIOS\": could not write $ROUTES"; rmdir "$OUT/routes" "$OUT/aggregate" "$OUT"; exit 1; }
+fi
 : > "$OUT/server_pids"
 {
-    echo "checkpoint $CKPT"; echo "routes $ROUTES"; echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
+    echo "checkpoint $CKPT"; echo "benchmark $BENCHMARK"; echo "routes $FULL_ROUTES"; echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
+    [ "${#DROP_LIST[@]}" -eq 0 ] || echo "dropped_scenarios ${DROP_LIST[*]}"
     echo "dynamics_source carla_pedals"
     echo "policy_server cpp"
     echo "git $(git -C "$PD" rev-parse --short HEAD 2>/dev/null) $(git -C "$PD" diff --quiet 2>/dev/null || echo dirty)"
@@ -196,7 +257,7 @@ if [ -n "$STAGE_DIR" ]; then
     for run_settings in config_full.yaml config.yaml; do
         [ ! -f "$RUN_DIR/$run_settings" ] || cp -p "$RUN_DIR/$run_settings" "$STAGED/run/" || exit 1
     done
-    town_src=${COSIM_TOWN_BIN_DIR:-$(dirname "$PD")/maps/carla}
+    town_src=${COSIM_TOWN_BIN_DIR:-$DEFAULT_TOWN_BIN_DIR}
     if [ -d "$town_src" ] && ls "$town_src"/opendrive__*.bin >/dev/null 2>&1; then
         cp -p "$town_src"/opendrive__*.bin "$STAGED/town_bins/" || exit 1
         export COSIM_TOWN_BIN_DIR=$STAGED/town_bins
