@@ -116,7 +116,8 @@ Three things were tried on the parking starts, all with `k_0151_1000`'s model an
      parked cars. Routes 0, 2 and 9 then met the route timeout (DS 0.06, 0.09, 0.06), route 1 pulled out and was
      blocked later (DS 1.55, 823 s).
    So the map alone does not make the policy pull out: it finds no gap in the scenario's traffic.
-2. **The routes without the scenario** (kept as a setting): `DROP_SCENARIOS=ParkingExit` of the job
+2. **The routes without the scenario** (a setting until the user ruled it out the same day: "No dropped scenarios"
+   below): `DROP_SCENARIOS=ParkingExit` of the job
    (`eval/cosim/drop_route_scenarios.py`; 1,786 scenarios become 1,778, everything else of the 20 routes is equal).
    The ego then starts on the route's first waypoint. Job 14731 used the file made by the scratch version of the tool
    through `ROUTES=`, before the setting existed.
@@ -508,5 +509,50 @@ exits that I would have expected at the start of the route. Can we store the who
   scripts on `jaeger-home` (132 passed).
 - On the cluster: job 14765 (all 20 routes, seed 0, 64 CPUs) was cancelled before it started, because the full run
   `k_0156_1000` had taken `rtx-01` in the meantime and `rtx-06` had `k_0155_1000`. Job 14766 (`low`, the 4 CPUs
-  left on `rtx-01`, two workers) drives routes 0, 13 and 16 of seed 0 with the tree's defaults (the routes file as
-  it is, so route 0 with its parking exit; open doors; the measured stopped time), started 21:23.
+  left on `rtx-01`, two workers, 24 minutes) drove routes 0, 13 and 16 of seed 0 with the tree's defaults (the
+  routes file as it is, so route 0 with its parking exit; open doors; the measured stopped time). No route reached
+  20,000 ticks, so it shows the one-file path only: route 0 timed out in its parking lane after 6,027 ticks (DS
+  0.01), route 13 left the route after 14,438 (DS 8.63, RC 17.6 %; 37,624 ticks and the route's end in job 14731),
+  route 16 was blocked after 8,718 (DS 0.70, RC 1.0 %; 78,887 ticks and the route's end in job 14731). Each replay
+  holds as many frames as the telemetry has rows. The results are on `jaeger-home` under
+  `experiments/scratch/town13_eval/results/carla_town13_val_seeds0_20261209_212339_14766`.
+- Two jobs for a route in parts, each one route on 2 CPUs of `rtx-01` in `low`, started 21:50: job 14767, route 13
+  with the defaults and `COSIM_OBS_HTML_MAX_STEPS=5000`; job 14768, route 16 with job 14731's settings
+  (`COSIM_ZERO_PARTNER_STOPPED_TIME=1 COSIM_OPEN_DOORS=0`) and the 20,000 ticks. They were driving when this was
+  written.
+
+## No dropped scenarios
+
+User, 2026-12-09, to this session's report that the one-seed result (DS 3.72, job 14731) was from routes without
+their parking exits: "No we definetly don't drop scenarios or hack the benchmark in any other way. Fix this. If there
+is an issue with parking we work on the harness or policy".
+
+What was changed:
+
+- `DROP_SCENARIOS` is gone from `eval/scripts/slurm/eval_longest6_v2.sh` (the setting, the `_no<types>` tag of the
+  results folder, `routes_driven.xml`, the line `dropped_scenarios` of `run_info.txt`), and with it
+  `eval/cosim/drop_route_scenarios.py` and its tests.
+- The way job 14731 had driven its file before that setting existed is closed too: for `BENCHMARK=town13_val` the job
+  refuses a `ROUTES` that is not `routes_validation.xml` of CaRL's `original_leaderboard` (longest6 keeps `ROUTES`,
+  the reference's setting). The cluster's file has the md5 of "What the benchmark is" above
+  (`1e149f17046709687185fb5610a4aafa`, checked that evening).
+- The rule is in `CLAUDE.md` ("Evaluation") and `docs/decisions.md`.
+- Left as it was, the reference's and no part of a default: longest6's `SCENARIOS=0` (v2:
+  `eval/cosim/longest6_no_scenarios.xml`, results folder `_noscen`; v1: carla_garage's `no_scenarios.json`). Whether
+  that switch goes too is the user's call.
+
+Which numbers above are not the benchmark's:
+
+- Job 14731: routes 0, 1, 2, 9, 10, 11, 12 and 19 started in their lane (mean DS 3.91, route completion 13.4 %).
+  The other 12 routes are equal in both files and were driven as the benchmark has them: mean DS 3.59, route
+  completion 24.5 %. Its mean over the 20, DS 3.72, is no Town13 validation score.
+- The door try-outs (jobs 14749, 14753 and 14754): routes 1, 9, 11 and 19, all four with a parking start, driven
+  without it (`dropped_scenarios ParkingExit` in their `run_info.txt`, as in job 14769's, a route in parts). What
+  they show about doors stands; their scores are not the routes' scores.
+- Driven from the parking lane, on the map as it is: route 0 in job 14723 (DS 0.06) and in job 14766 (DS 0.007,
+  route completion 0.01 %, the route timeout after 301 s; that job's routes 13 and 16: DS 8.63 and 0.70).
+
+Job 14770 (`low`, 4 CPUs and 40 GB on `rtx-01` or `rtx-06`, which were full with the runs `k_0155_1000` and
+`k_0156_1000`; two workers) drives all 20 routes of seed 0 from the official file with the tree's defaults: the
+scripts and the agent of the working tree of 21:54 in `experiments/scratch/trees/town13_eval`, the programs of
+`experiments/scratch/trees/replay_parts` (job 14755's build), `k_0151_1000`'s model. Submitted at 21:54.

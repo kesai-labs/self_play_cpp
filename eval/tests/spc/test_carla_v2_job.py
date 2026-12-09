@@ -17,7 +17,7 @@ NOT_INHERITED = {
     "PD", "SLURM_SUBMIT_DIR", "SLURM_JOB_ID", "RUN_DIR", "PY", "CARLA_ROOT", "CARL_WORK_DIR", "SPC_COSIM_SERVER",
     "SPC_COSIM_PAGES", "ROUTES", "SCENARIOS", "SEEDS", "REPETITIONS", "ROUTE_SUBSET", "WORKERS", "NUM_GPUS",
     "STAGGER_S", "MAX_ATTEMPTS", "PORT_BASE", "LOGGING", "CARLA_VIEW", "OBS_HTML", "REPORT", "TIDY", "WANDB_REPORT",
-    "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "DROP_SCENARIOS", "COSIM_STATIC_PROPS",
+    "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
     "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS",
 }
 
@@ -95,7 +95,6 @@ def carla_v2_job(tmp_path):
     shutil.copytree(EVAL_ROOT / "scripts", root / "scripts")
     (root / "cosim").mkdir()
     (root / "cosim" / "carla_agent.py").write_text("def get_entry_point():\n    return 'CosimAgentLeaderboard2'\n")
-    shutil.copy(EVAL_ROOT / "cosim" / "drop_route_scenarios.py", root / "cosim")  # the real one: DROP_SCENARIOS runs it
     (checkout / "maps" / "carla").mkdir(parents=True)
     (checkout / "maps" / "carla" / "opendrive__Town12.bin").write_bytes(b"town12")
     (checkout / "experiments" / "carla_large_maps").mkdir(parents=True)
@@ -519,44 +518,6 @@ def test_town13_val_without_its_town_map_stops_before_a_carla_server_starts(carl
     assert not carla_v2_job["server_starts"].exists()
 
 
-def route_scenario_types(routes_xml: Path) -> dict:
-    """{route id: [its scenarios' types in order]} of a routes file."""
-    import xml.etree.ElementTree as ET
-
-    return {route.get("id"): [scenario.get("type") for scenario in route.iter("scenario")]
-            for route in ET.parse(routes_xml).getroot().iter("route")}
-
-
-@pytest.mark.parametrize(
-    "drop, tag, left",
-    [
-        ("ParkingExit", "_noParkingExit", {"0": ["ConstructionObstacle"], "1": [], "2": ["Accident"]}),
-        ("ParkingExit  Accident", "_noParkingExit-Accident", {"0": ["ConstructionObstacle"], "1": [], "2": []}),
-    ],
-)
-def test_drop_scenarios_drives_the_routes_without_those_scenarios(carla_v2_job, drop, tag, left):
-    """DROP_SCENARIOS writes the routes without the named scenario types into the results folder; the queue and every
-    evaluator read that file, the folder's name and run_info.txt say so, and the file is still there after the tidy."""
-    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", DROP_SCENARIOS=drop)
-    assert res.returncode == 0, res.stdout + res.stderr
-
-    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
-    assert len(out_dirs) == 1
-    assert f"_seeds0{tag}_" in out_dirs[0].name
-    driven = out_dirs[0] / "routes_driven.xml"
-    assert route_scenario_types(driven) == left
-    assert route_scenario_types(carla_v2_job["validation_routes"])["0"] == ["ParkingExit", "ConstructionObstacle"]  # untouched
-
-    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
-    assert sorted(c.split("|")[0] for c in calls) == ["0:0", "1:0", "2:0"]
-    for call in calls:
-        assert call_fields(call)["routes"] == str(driven), call
-
-    run_info = (out_dirs[0] / "run_info.txt").read_text().splitlines()
-    assert f"routes {carla_v2_job['validation_routes']}" in run_info
-    assert "dropped_scenarios " + " ".join(drop.split()) in run_info
-
-
 @pytest.mark.parametrize("setting, tagged", [(None, False), ("0", False), ("1", True)])
 def test_static_props_reach_the_agent_and_name_the_results_folder(carla_v2_job, setting, tagged):
     """COSIM_STATIC_PROPS (the agent's option: static props on a driving lane as partners) reaches every evaluator as
@@ -645,29 +606,38 @@ def test_a_static_props_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job)
     assert not carla_v2_job["server_starts"].exists()
 
 
-def test_without_drop_scenarios_the_evaluators_read_the_routes_file_itself(carla_v2_job):
-    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0")
+def test_town13_val_drives_its_routes_file_as_it_is(carla_v2_job):
+    """The evaluators read the benchmark's routes file itself, with every scenario: the job writes no routes file of
+    its own, and a scenario-dropping setting of an earlier state of this job (DROP_SCENARIOS) changes nothing."""
+    before = carla_v2_job["validation_routes"].read_bytes()
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", DROP_SCENARIOS="ParkingExit",
+                 ROUTES=carla_v2_job["validation_routes"])  # naming the benchmark's own file is no other file
     assert res.returncode == 0, res.stdout + res.stderr
     out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
     assert len(out_dirs) == 1
-    assert "_no" not in out_dirs[0].name
-    assert not (out_dirs[0] / "routes_driven.xml").exists()
-    assert not any(line.startswith("dropped_scenarios") for line in (out_dirs[0] / "run_info.txt").read_text().splitlines())
-    for call in carla_v2_job["evaluator_calls"].read_text().splitlines():
+    assert out_dirs[0].name.startswith("carla_town13_val_seeds0_2"), out_dirs[0].name  # no tag but the seed's
+    assert list(out_dirs[0].rglob("*.xml")) == []
+    assert f"routes {carla_v2_job['validation_routes']}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert sorted(c.split("|")[0] for c in calls) == ["0:0", "1:0", "2:0"]
+    for call in calls:
         assert call_fields(call)["routes"] == str(carla_v2_job["validation_routes"]), call
+    assert carla_v2_job["validation_routes"].read_bytes() == before
 
 
-@pytest.mark.parametrize(
-    "drop, message",
-    [
-        ("ParkingExit NoSuchScenario", "no scenario of type NoSuchScenario"),
-        ("Parking/Exit", "must be scenario type names"),
-    ],
-)
-def test_drop_scenarios_refuses_a_type_no_route_has_and_a_name_that_is_none(carla_v2_job, drop, message):
-    """A misspelt type must not pass for a run without that scenario: no results folder is left, no server starts."""
-    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", DROP_SCENARIOS=drop)
+def test_town13_val_refuses_another_routes_file(carla_v2_job, tmp_path):
+    """A result named town13_val never comes from a changed routes file (user, 2026-12-09: "we definetly don't drop
+    scenarios or hack the benchmark in any other way"): ROUTES with another file stops the job before a results
+    folder or a CARLA server exists. longest6 keeps its ROUTES (the reference's setting)."""
+    other = tmp_path / "routes_validation_without_parking_exit.xml"
+    other.write_text(VALIDATION_ROUTES_XML.replace('type="ParkingExit"', 'type="Nothing"'))
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", ROUTES=other)
     assert res.returncode != 0
-    assert message in res.stdout + res.stderr
+    assert f"ROUTES={other}: BENCHMARK=town13_val drives {carla_v2_job['validation_routes']} as it is" in res.stdout + res.stderr
     assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
     assert not carla_v2_job["server_starts"].exists()
+
+    res = run_v2(carla_v2_job, SEEDS="0", ROUTES=other)
+    assert res.returncode == 0, res.stdout + res.stderr
+    for call in carla_v2_job["evaluator_calls"].read_text().splitlines():
+        assert call_fields(call)["routes"] == str(other), call

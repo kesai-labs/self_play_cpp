@@ -51,8 +51,13 @@ that number:
 - **CARLA's Town13 validation belongs to every evaluation suite** (2026-12-09, the day it was set up): "Make town 13
   eval one that is automatically queued at the end of training (or executed in parallel)". It is the last of
   `default_evaluations.sh`: a training job with `EVALUATE=1` runs it after AlpaSim, `submit_run_evals.sh` submits it
-  with the others (section 2). It drives the routes file as it is; whether its 8 parking starts are dropped
-  (`DROP_SCENARIOS=ParkingExit`) is open (`eval/README.md`, "CARLA Town13 validation").
+  with the others (section 2).
+- **A benchmark is driven as it is** (2026-12-09, to a Town13 result from routes without their 8 ParkingExit
+  scenarios, which the policy does not get out of): "No we definetly don't drop scenarios or hack the benchmark in any other way. Fix this. If there is an issue with parking we work on
+  the harness or policy". So no scenario is dropped and no route, scenario or scoring rule of a benchmark is changed;
+  what a policy fails at is work on the harness (what the policy is shown, how its actions reach the simulator) or on
+  the policy. The setting that dropped scenarios (`DROP_SCENARIOS`) is removed, and the Town13 job refuses another
+  routes file (`eval/README.md`, "CARLA Town13 validation").
 - **A CARLA replay holds the whole route** (2026-12-09, on job 14731's pages, which end after a route's first
   20,000 ticks): "Can we store the whole run?" The CARLA jobs keep a long route as one replay page per 20,000 ticks
   (`COSIM_OBS_HTML_MAX_PARTS=0`; `eval/README.md`, "CARLA Town13 validation").

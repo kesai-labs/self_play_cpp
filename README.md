@@ -308,9 +308,10 @@ Running:
   `docs/history/human_pose_reward.md`, the item on the strength.
 - **A CARLA replay of the whole route, as one page per 20,000 ticks** (user, 2026-12-09: "Can we store the whole
   run?"; until then a page ended after a route's first 20,000 ticks). Uncommitted, built and tested in the scratch
-  tree `experiments/scratch/trees/replay_parts` (job 14755). Job 14766 (`low`, 4 CPUs of `rtx-01`, since 21:23)
-  drives Town13's routes 0, 13 and 16 with it; delete the tree after it. `eval/README.md`, "CARLA Town13
-  validation"; `docs/history/town13_val.md`, its last section.
+  tree `experiments/scratch/trees/replay_parts` (job 14755). No real route has been written in parts yet: jobs
+  14767 (route 13, 5,000-tick files) and 14768 (route 16 with job 14731's settings) drive for that on `rtx-01`
+  (`low`, 2 CPUs each, since 21:50); delete the tree after them. `eval/README.md`, "CARLA Town13 validation";
+  `docs/history/town13_val.md`, its last section.
 
 Open, the newest first:
 
@@ -319,12 +320,12 @@ Open, the newest first:
   begins. The cars are there 0.3 s later. One step of 66 in NuRec's rows, 0.03 % of a training's. Nothing is changed:
   NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
   `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
-- **CARLA's Town13 validation is the last of a run's evaluations; its 60 route runs have never run at once**
-  (user, 2026-12-09). Uncommitted, and not in the cluster's clone: that list, longest6 v2 as a job of 128 CPUs and
-  160 GB without a GPU, Town13 with the other vehicles' measured stopped time (not driven yet) and with open doors
-  as partners (jobs 14753, 14754: no door hit, the ego waits behind it until blocked). One seed of `k_0151_1000`
-  without ParkingExit (job 14731): DS 3.72, 2 of 20 routes driven to their end. Open: 8 parking starts, unseen static
-  actors, 2.5 m turn lanes, passing an open door. `eval/README.md`, "CARLA Town13 validation"; `docs/history/town13_val.md`.
+- **CARLA's Town13 validation is the last of a run's evaluations; it has no score of the whole benchmark yet**
+  (user, 2026-12-09). Uncommitted and not in the cluster's clone: that list, longest6 v2 on 128 CPUs and 160 GB
+  without a GPU, Town13 with the measured stopped time and open doors as partners. Job 14731's DS 3.72 dropped
+  ParkingExit and is no score: the routes are driven as they are (user); job 14770 drives one seed so. Open: the 60
+  route runs at once, 8 parking starts (harness or policy), unseen static actors, 2.5 m turn lanes, passing a door.
+  `eval/README.md`, "CARLA Town13 validation"; `docs/history/town13_val.md`.
 - **`k_0154_1000` (`env.human_pose_reward=0.01`) dips from epoch 2,189 on and does not answer whether the reward
   helps** (user, 2026-12-09). One replay scene's value ran away to 600 through the log's end, which pays the critic's
   own value; its advantages starve the filter (kept 0.20 to 0.02) and return, speed and nuPlan fall below

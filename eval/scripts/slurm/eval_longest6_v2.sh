@@ -39,15 +39,14 @@
 #   CARLA_ROOT, CARL_WORK_DIR  the CARLA 0.9.15 install and the CARLA folder of the CaRL checkout (<CaRL>/CARLA)
 #   PY                         python of CaRL's `carl` conda env (3.10); runs the evaluator, the job's helper steps and
 #                              the HTML report of REPORT=1
-#   ROUTES                     route xml: CaRL's longest6.xml (SCENARIOS=0: cosim/longest6_no_scenarios.xml);
-#                              town13_val: CaRL's original_leaderboard/leaderboard/data/routes_validation.xml
+#   ROUTES                     route xml: CaRL's longest6.xml (SCENARIOS=0: cosim/longest6_no_scenarios.xml).
+#                              town13_val is CaRL's original_leaderboard/leaderboard/data/routes_validation.xml as it
+#                              is: another file under ROUTES is refused, and no setting leaves a scenario out (user,
+#                              2026-12-09: "we definetly don't drop scenarios or hack the benchmark in any other way")
 #   SCENARIOS (1)              0 = opengigaflow's scenario-free longest6 (longest6 only)
 #   SEEDS ("0 1 2")            traffic-manager seeds, one pass over the routes each; "0" = one pass, the default seed
 #   REPETITIONS (1)            leaderboard repetitions within a pass
 #   ROUTE_SUBSET               "0 5 17": only these route ids
-#   DROP_SCENARIOS             "ParkingExit": the routes are driven without the scenarios of these types (not in the
-#                              reference; cosim/drop_route_scenarios.py writes $OUT/routes_driven.xml, which every step
-#                              then reads; a type no route has is refused). The results folder's name gets _no<types>
 #   WORKERS (32; town13_val: 64, so one per route run), NUM_GPUS (the allocation's), STAGGER_S (1 s under -nullrhi,
 #                              5 s with CARLA_VIEW=1), MAX_ATTEMPTS (3); never more workers than route runs.
 #                              The job computes on no GPU (CARLA runs under -nullrhi, the policy server and the agent
@@ -136,7 +135,11 @@ case "$BENCHMARK" in
         DEFAULT_WORKERS=64  # the most the job takes: one worker per route run (20 routes x 3 seeds)
         DEFAULT_ZERO_PARTNER_STOPPED_TIME=0  # user, 2026-12-09: "turn it off for town 13 please."
         [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
-        ROUTES=${ROUTES:-$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml}
+        # The benchmark is this file as it is (header, ROUTES): a result named town13_val never comes from another.
+        BENCHMARK_ROUTES=$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml
+        [ "${ROUTES:-$BENCHMARK_ROUTES}" = "$BENCHMARK_ROUTES" ] \
+            || { echo "ROUTES=$ROUTES: BENCHMARK=town13_val drives $BENCHMARK_ROUTES as it is, no other routes file"; exit 1; }
+        ROUTES=$BENCHMARK_ROUTES
         ;;
     *) echo "BENCHMARK=\"$BENCHMARK\" must be longest6 or town13_val"; exit 1 ;;
 esac
@@ -146,11 +149,6 @@ for seed in $SEEDS; do [[ "$seed" =~ ^[0-9]+$ ]] || { echo "SEEDS=\"$SEEDS\" mus
 read -r -a SEED_LIST <<< "$SEEDS"
 [ "${#SEED_LIST[@]}" -gt 0 ] || { echo "SEEDS must name at least one seed"; exit 1; }
 ROUTE_SUBSET=${ROUTE_SUBSET:-}
-DROP_SCENARIOS=${DROP_SCENARIOS:-}
-read -r -a DROP_LIST <<< "$DROP_SCENARIOS"
-for scenario_type in "${DROP_LIST[@]}"; do
-    [[ "$scenario_type" =~ ^[A-Za-z0-9_]+$ ]] || { echo "DROP_SCENARIOS=\"$DROP_SCENARIOS\" must be scenario type names"; exit 1; }
-done
 PORT_BASE=${PORT_BASE:-12000}
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
 WORKERS=${WORKERS:-$DEFAULT_WORKERS}
@@ -231,7 +229,6 @@ for setting_name in "${!COSIM_@}"; do export "$setting_name"; done
 # The standard eval's folder is carla_<longest6_v2|town13_val>_<date>_<job>; a setting that differs from its default, or a shadow-env setting set for the run, adds its tag.
 TAG=$BENCHMARK_TAG$([ "$SCENARIOS" = "1" ] || echo "_noscen")$([ "$REPETITIONS" = "1" ] || echo "_rep$REPETITIONS")
 TAG=$TAG$([ "$SEEDS" = "0 1 2" ] || echo "_seeds$(echo "$SEEDS" | tr ' ' '-')")
-TAG=$TAG$([ "${#DROP_LIST[@]}" -eq 0 ] || (IFS=-; echo "_no${DROP_LIST[*]}"))
 TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}$ZERO_STOPPED_TAG
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N:+_partners$COSIM_OBS_SLOTS_PARTNERS_N}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
@@ -241,18 +238,9 @@ case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$DEFAULT_TOWN_BIN_DIR") ;; *) TAG=${TAG}_b
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
 mkdir -p "$OUT/routes" "$OUT/aggregate"
-# DROP_SCENARIOS: from here on the job reads the routes without those scenarios (the queue, the evaluators, CaRL's
-# parser, the replay pages); run_info.txt names the full file and what was dropped
-FULL_ROUTES=$ROUTES
-if [ "${#DROP_LIST[@]}" -gt 0 ]; then
-    ROUTES=$OUT/routes_driven.xml
-    "$PY" "$PD/cosim/drop_route_scenarios.py" "$FULL_ROUTES" "$ROUTES" "${DROP_LIST[@]}" \
-        || { echo "DROP_SCENARIOS=\"$DROP_SCENARIOS\": could not write $ROUTES"; rmdir "$OUT/routes" "$OUT/aggregate" "$OUT"; exit 1; }
-fi
 : > "$OUT/server_pids"
 {
-    echo "checkpoint $CKPT"; echo "benchmark $BENCHMARK"; echo "routes $FULL_ROUTES"; echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
-    [ "${#DROP_LIST[@]}" -eq 0 ] || echo "dropped_scenarios ${DROP_LIST[*]}"
+    echo "checkpoint $CKPT"; echo "benchmark $BENCHMARK"; echo "routes $ROUTES"; echo "seeds $SEEDS"; echo "repetitions $REPETITIONS"; echo "gpus $NUM_GPUS"
     echo "dynamics_source carla_pedals"
     echo "static_props $COSIM_STATIC_PROPS"
     echo "open_doors $COSIM_OPEN_DOORS"

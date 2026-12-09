@@ -35,6 +35,10 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
   then they dont need to requeue"): submit it with `EVALUATE=1` and `--mem=0` (README.md section 2). The evaluations
   of a run that has already ended are submitted all at once and run in parallel in `dev` (user, 2026-11-23: "You can
   let them run in parallel on the dev partition"): `eval/scripts/kesai/submit_run_evals.sh`.
+- A benchmark is driven as it is (user, 2026-12-09: "we definetly don't drop scenarios or hack the benchmark in any other way", and "If there is an issue with parking we work on the
+  harness or policy"): no scenario is dropped and no route, scenario or scoring rule is changed, also not for a
+  try-out whose numbers are written down. What a policy fails at in a benchmark is work on the harness (what the
+  policy is shown, how its actions reach the simulator) or on the policy.
 
 ## wandb
 - Runs go to the server, team and project named in `tools/wandb_env.sh` (user, 2026-11-22): team `bern_jaeger-ke-sai`,
