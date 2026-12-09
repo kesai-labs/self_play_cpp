@@ -43,7 +43,9 @@ row names no other budget (the default is 300 B, 2,236 epochs, since 2026-12-04:
 left, with their models and evaluations (section 9.4).
 
 Definitions, which reports keep (user, 2026-11-23): **SPS (whole run)** is the transitions per epoch divided by the
-mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean reads about 0.1 M higher). **MFU
+mean epoch time (the harmonic mean of the logged per-epoch `SPS`; the plain mean reads about 0.1 M higher; with log
+replay the logged `SPS` and a line's `step` count the replay rows too since 2026-12-09 and self-play's alone in the
+runs before, section 4.2). **MFU
 (whole run)** is weighted by time the same way and counts the FLOPs as section 5 defines them; the brackets hold
 what the run logged, which is what wandb shows (the bullets below the table). **Final return** is the mean
 `environment/episode_return` of the last 100 epochs. Each row's configuration contains the rows above it, down to "new defaults"; the rows below that one are
@@ -1193,6 +1195,11 @@ without it, and the evaluations run it with bf16 or float32 products.
 `extensions.log_replay=true` (the default since 2026-12-07, section 4.3) trains the same policy on logged scenarios
 beside self-play, by default 90 % the nuPlan train split's and 10 % NuRec's: in a replay worker's sub-environments only the ego is the
 policy's, every other agent replays its log (`src/ppo/README.md`, "Log replay"). It changes the data, not the model.
+A log line's `step` (wandb's x axis) and `SPS` count every collected row, the replay rows with self-play's (since
+2026-12-09, section 11; `log_replay/agent_steps` and `log_replay/SPS` are the replay rows' part, and
+`self_play/agent_steps` the self-play steps). `train.total_timesteps` and the schedules count self-play's rows alone,
+so a run of the default 300 B ends at step 375 B, and a run from before that day, whose lines count self-play alone,
+at 300 B (`src/ppo/README.md`, "What counts as a step").
 At the default ratio of 0.25 it costs about a third of self-play's SPS (37 % on 2 GPUs, the rollout 55 % longer and the
 update 62 %; section 12). `extensions.log_replay_truncate_at_route_end=true` (the default since 2026-12-07) ends
 a replay episode at the ego's route's end as a truncation instead of a terminal, whose policies avoid that goal (section 12,
@@ -1287,7 +1294,8 @@ A run's saved settings always hold the budget it trained, so evaluations and res
 
 **The training data.** Since 2026-12-07 the defaults train run `k_0129_1000`'s data (user: "k_0129_1000 seems superior to
 128 so it can become the new default", section 11; earlier that day `k_0127_1000`'s): log replay of the nuPlan train split
-(90 %) and NuRec's train scenes (10 %) beside self-play (75 B replay steps beside the 300 B of self-play), and red lights
+(90 %) and NuRec's train scenes (10 %) beside self-play (75 B replay steps beside the 300 B of self-play, which
+`train.total_timesteps` counts: the last step on wandb is 375 B), and red lights
 counted by lane; since 2026-12-08 with a replay ego whose top speed covers its log, which makes them run `k_0151_1000`'s
 (section 11). `config_set_reference_data` sets the first and the last back, which
 makes it self-play as the reference trains it:
@@ -3059,6 +3067,13 @@ On the dev PC the studies' records remain:
   can copy the code onto the cluster and start a full training run already I will review later and we can revise if
   necessary", so the run `k_0154_1000` was started with the agent's choice (section 12, "A reward for being where the human
   is"; section 9.2) and the choice is the user's to revise.
+- **wandb shows all samples** (2026-12-09, asked why a log-replay run of 300 B shows 300 B): "Clearly wandb should show
+  all samples. Fix it", "and log replay samples should also be included in SPS". So a log line's `step` and `SPS` count
+  the replay rows with self-play's (section 4.2). The agent's choice with it, the user's to revise: `train.total_timesteps`
+  keeps counting self-play steps, so the default run trains what it trained (300 B self-play and 75 B replay steps, 2,236
+  epochs on 8 GPUs) and ends at step 375 B; counting the replay rows towards the budget would have cut a 300 B run to
+  240 B of self-play. Runs from before that day stay on the server as they are (their x axis ends at 300 B, their `SPS`
+  is self-play's): nothing there is rewritten.
 - **The defaults are run `k_0151_1000`'s settings** (2026-12-08, after that run's evaluations, section 1.2): "So the results seem
   strong enough for k_0151_1000 to become the new default?" The agent answered yes and changed the one default that makes them
   so, `extensions.log_replay_top_speed_covers_log=true` (section 4.3; a finished run's file without the key still reads as
@@ -3133,12 +3148,28 @@ item here when it is settled.
       columns does not do.
     - **The columns cost 4 % of the update on the dev PC:** `MFU_train` is 51.1 to 51.2 % in the four arms without them (the
       split's control included) and 48.6 to 49.3 % in the six with them (49.1 to 49.2 in the three that trained with nothing
-      else running). With value-head-only columns the two heads compute one after the other instead of side by side
-      (`src/policy/README.md`); how much of the 4 % that is and how much the columns themselves was not measured. The
-      rollout is unchanged there.
+      else running). The rollout is unchanged there, and so is the arm with the reward and no columns: the reward itself
+      (a few products per replay ego and step) costs nothing that shows.
       **On the cluster it is more: `k_0154_1000` runs 7 % slower than `k_0151_1000`** on the same node over the same epochs
       (20 to 62, the same kept fraction of 0.418): 20.8 M against 22.4 M SPS, the update 3.15 s against 2.89 s (+9 %), the
       rollout 2.46 s against 2.36 s (+4 %, its GPU time 1.75 s against 1.68 s).
+      **Where it goes** (user, 2026-12-09: "Why is it so much slower"; job 14698, one RTX PRO 6000, the run's command for 8
+      epochs with `none` and with `pose`, the GPU stages of epoch 4, `runtime.profile_interval_epochs`; `stages.py`): a
+      minibatch of 393,216 rows takes 57.4 ms instead of 53.3 ms (+7.7 %), in five stages. With value-head-only columns the
+      shared network's two heads compute one after the other instead of side by side (`shared_heads_side_by_side`,
+      `src/policy/README.md`), and most of the time is that, not the columns:
+
+      | Stage, ms per minibatch | `none` | `pose` | What it is |
+      |---|---|---|---|
+      | backward trunk output sum | 0 | 1.53 | the two heads' gradients of the trunk's output added in a pass of its own; only with separate heads |
+      | backward head input gemm | 1.47 | 2.68 | two products for those gradients instead of one kernel for both; the columns play no part |
+      | forward head | 1.16 | 2.00 | two first-layer products, each reading the trunk's output (805 MB), and the columns' product |
+      | backward head weight gemm | 1.18 | 1.75 | two weight-gradient products instead of one, and the columns' weight gradient |
+      | prepare encoder inputs | 1.30 | 1.58 | gathering the columns from the rows |
+
+      So 2.7 of the 4.1 ms are separate heads alone, 0.3 ms the columns alone, and 1.4 ms both. No trunk product ran twice
+      (3 calls per minibatch in both). A rollout's inference call takes 4.84 ms instead of 4.71 ms (+2.7 %: the heads
+      0.68 ms against 0.59 ms). The dev PC's table has the same five stages (17.05 ms against 16.09 ms at 98,304 rows).
     - **At ten times the bonus the reward is no longer small:** 0.144 per replay episode beside 0.39 to 0.42 for the goals
       and 0.033 for the velocity bonus; goals fall by 5 % and the speed by 0.4 m/s. At 0.01 it earns 0.048 per episode,
       the size of the velocity bonus, and goals (0.405 against 0.411 and 0.417) and speed are at the edge of what two
@@ -3159,7 +3190,9 @@ item here when it is settled.
   - *Open:* the run's result; everything above is one seed per arm on 200 scenarios. If the run shows nothing, 0.025 is the
     next rate (the effect there is plain, at the price above). The pose columns' 7 % of a run's speed: `none` came as
     close to the human in the local test without them; keeping them for good would mean two heads that run side by side
-    with the extra columns.
+    with the extra columns (the fused first-layer product without its ReLU, then one kernel that adds the columns'
+    product to the critic's half and applies the ReLU; the backward pass of the trunk's output does not see the columns
+    and can stay the fused one). Not built: the run's result decides first whether the option stays.
 - **Driving up to 130 km/h on highways without losing the other evaluations** (user, 2026-12-08; "as a side I think the policy
   should then not do these evasive manuevers for cars coming from behind anymore on alpasim"). Where it stands at 15:15 that
   day; the details are below from "Why it does not drive faster" on.
@@ -3311,6 +3344,11 @@ item here when it is settled.
     Three counted collisions have boxes that never touch in the last step: two with the partner's logged heading flipping by
     about 180 degrees (known since 2026-12-07, "Collisions without contact"), one with a static object (agent 104 of
     `nuplan_3_collision-without-contact_02_las-vegas`, heading unchanged; not looked into).
+    The same 50 pages are the artifact "k_0151_1000 training replays" (https://claude.ai/artifact/7aZEugs3cEGiYQU9GmRiB4,
+    private until the user shares it), published from `experiments/scratch/training_replays_0151/artifact/`: a copy whose
+    files begin with `<!DOCTYPE html>` and whose index is titled with the run's name. `artifact_check.py` there showed that
+    the copy decodes, plays and filters under an artifact-like content security policy and in a frame sandboxed to
+    `allow-scripts`.
   - *`k_0149_1000`, the replay car that can keep up alone, every collision counted* (training ended 16:23, against `k_0132_1000`): nuPlan 0.9352
     and 0.9288 (+0.004 +- 0.004, -0.002 +- 0.006), self-play 110 infractions, 38,337 km each (72, 58,698), return 4.48, Town06 96 km/h (92). NuRec's highways: 0.79 of the human's speed after 6 s
     (0.69), lane changes with a car close behind 0.33 an episode (0.47; `k_0146_1000` with both settings 0.05). The stand-in's 77 highway
@@ -3910,8 +3948,9 @@ item here when it is settled.
     brackets their defaults then; today's: section 4.3) `extensions.log_replay` (false), `log_replay_store_dir`, `log_replay_ratio` (0.25: 4 replay workers beside the
     16 self-play workers of an env batch), `log_replay_dataset_weights` (`nuplan=0.9,nurec=0.1`) and
     `log_replay_at_fault_collisions_only` (false; the user's ablation), the `log_replay/*` metrics, and the
-    advantage filter's counts per source. A line's `step`, `SPS`, the schedules and `environment/*` are self-play's
-    alone; the replay rows are trained on beside them.
+    advantage filter's counts per source. The schedules and `environment/*` are self-play's alone, and until
+    2026-12-09 a line's `step` and `SPS` were too (since then they count the replay rows, section 4.2); the replay rows
+    are trained on beside them.
   - Stage 3, speed (`sim/README.md`: "The lean step", "The store's pages", "What a replay row costs"):
     - The lean step: a replay step reads its replayed agents from the tape's frame block instead of copying each
       into an `Agent` struct, and what is the same for a whole scenario is done once, at its switch. The bits stay
@@ -3974,7 +4013,8 @@ item here when it is settled.
     measurement of a full run.
   - Chosen while implementing, not yet seen by the user: a ratio as the setting (not a worker count); the names of
     the metrics (also `log_replay/lean_step_fraction`); that a line's `step` and `SPS` count self-play alone, so
-    that a run with the option has the x axis and the schedules of the run without it; that the job script copies
+    that a run with the option has the x axis and the schedules of the run without it (the user saw it on 2026-12-09
+    and had both count every row; the schedules stayed, section 11); that the job script copies
     the store into the job's memory.
   - Answered (user, 2026-12-05: "yes do all three", to retiring the ego at its route's last goal; the fix above):
     with random reward coefficients a goal counts as reached within a drawn radius of 2 to 12 m, but the ego is

@@ -112,9 +112,10 @@ struct TrainConfig {
     // 2026-12-01; the reference's is false) and false with float32 heads.
     bool tf32 = true;
     RolloutDtype rollout_dtype = RolloutDtype::float16;
-    // Agent steps to train for, summed over all ranks. 300 B since 2026-12-04 (the user: "Make the config of this run
-    // the default (using 300 B samples)", run k_0117_3000: the training return of AdamW's 1 T runs in 2 h 13 min on
-    // 8 GPUs; README.md section 1.6); the reference's is 1 T (1000000000000).
+    // Self-play agent steps to train for, summed over all ranks (the rows of extensions.log_replay's workers come on
+    // top and do not count here; the logged step counts them). 300 B since 2026-12-04 (the user: "Make the config of
+    // this run the default (using 300 B samples)", run k_0117_3000: the training return of AdamW's 1 T runs in
+    // 2 h 13 min on 8 GPUs; README.md section 1.6); the reference's is 1 T (1000000000000).
     [[=cfg::positive]] int64_t total_timesteps = 300000000000;
     [[=cfg::nonnegative]] double learning_rate = 0.0005;
     [[=cfg::probability]] double gamma = 0.999;
@@ -269,9 +270,10 @@ struct ExtensionConfig {
     // env.num_agents sub-environments of one agent each: the ego of a logged scenario, which the policy drives,
     // among the scenario's other agents, which replay their logs and do not react (sim/replay_tape.h); every
     // episode is another scenario of the scenario store. The replay rows train together with the self-play rows,
-    // under one advantage filter. train.total_timesteps, the logged step, SPS and the schedules keep counting
-    // self-play steps, so a run with the option is the run without it plus the replay steps; environment/* stays
-    // self-play's and log_replay/* is the replay workers' (src/ppo/README.md). The replay sub-environments take
+    // under one advantage filter. train.total_timesteps and the schedules keep counting self-play steps, so a run
+    // with the option is the run without it plus the replay steps; the logged step and SPS count every row, the
+    // replay rows too (since 2026-12-09; src/ppo/README.md, "What counts as a step"); environment/* stays
+    // self-play's and log_replay/* is the replay workers'. The replay sub-environments take
     // the env settings that both kinds share (rewards, observations, dt, noise, what an infraction does) and their
     // own for the rest (env/tape_worker.hpp, tape_env_config).
     bool log_replay = true;

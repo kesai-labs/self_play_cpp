@@ -124,6 +124,7 @@ std::expected<void, std::string> checkpoint_save_trainer_state(const std::string
         {"run_name", run_name},
         {"epoch", std::to_string(counters.epoch)},
         {"global_step", std::to_string(counters.global_step)},
+        {"replay_step", std::to_string(counters.replay_step)},
         {"optimizer_step_count", std::to_string(counters.optimizer_step_count)},
         {"permutation_counter", std::to_string(counters.permutation_counter)},
         {"ema_max", format_double(counters.ema_max)},
@@ -181,6 +182,14 @@ std::expected<LoadedTrainerState, std::string> checkpoint_load_trainer_state(con
                   parse_double(metadata_value(*file, "ema_max"), counters.ema_max) &&
                   parse_double(metadata_value(*file, "best_score"), counters.best_score);
     if (!parsed) return std::unexpected(std::format("{}: a counter is missing or malformed in the metadata", path));
+    // the replay rows beside the self-play steps: states written before 2026-12-09 do not have the key
+    const std::string replay_step_text = metadata_value(*file, "replay_step");
+    state.replay_step_recorded = !replay_step_text.empty();
+    const bool replay_step_parsed = parse_number(replay_step_text, counters.replay_step) && counters.replay_step >= 0;
+    if (state.replay_step_recorded && !replay_step_parsed) {
+        return std::unexpected(std::format("{}: the counter replay_step is malformed in the metadata (\"{}\")", path,
+                                           replay_step_text));
+    }
     return state;
 }
 

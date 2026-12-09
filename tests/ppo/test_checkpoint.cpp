@@ -50,8 +50,8 @@ TEST_CASE(trainer_state_round_trips_tensors_and_counters) {
     std::string dir = scratch_dir("checkpoint_state");
     TrainerStateTensors tensors{ramp(layout.total_count, 0.001f), ramp(layout.total_count, 0.002f),
                                 ramp(layout.total_count, 0.003f)};
-    TrainerCounters counters{.epoch = 150, .global_step = 314572800, .optimizer_step_count = 4321,
-                             .permutation_counter = 450, .ema_max = 3.1052068017306738,
+    TrainerCounters counters{.epoch = 150, .global_step = 314572800, .replay_step = 78643200,
+                             .optimizer_step_count = 4321, .permutation_counter = 450, .ema_max = 3.1052068017306738,
                              .best_score = -std::numeric_limits<double>::infinity()};
     REQUIRE(checkpoint_save_trainer_state(dir, layout, tensors, counters, "my_run").has_value());
     auto loaded = checkpoint_load_trainer_state(dir + "/" + TRAINER_STATE_FILE_NAME, layout);
@@ -62,6 +62,8 @@ TEST_CASE(trainer_state_round_trips_tensors_and_counters) {
     CHECK_ARRAY_EQ(loaded->tensors.second_moment, tensors.second_moment);
     CHECK_EQ(loaded->counters.epoch, counters.epoch);
     CHECK_EQ(loaded->counters.global_step, counters.global_step);
+    CHECK_EQ(loaded->counters.replay_step, counters.replay_step);
+    CHECK(loaded->replay_step_recorded);
     CHECK_EQ(loaded->counters.optimizer_step_count, counters.optimizer_step_count);
     CHECK_EQ(loaded->counters.permutation_counter, counters.permutation_counter);
     CHECK_EQ(loaded->counters.ema_max, counters.ema_max);  // exact: the text form round-trips doubles
@@ -213,6 +215,18 @@ TEST_CASE(files_of_another_network_design_are_refused) {
     REQUIRE(old_state.has_value());
     CHECK_EQ(old_state->counters.epoch, (int64_t) 7);
     CHECK_ARRAY_EQ(old_state->tensors.second_moment, params);
+    // a state from before 2026-12-09 has no count of the replay rows, and says so; one that is not a count is refused
+    CHECK(!old_state->replay_step_recorded);
+    CHECK_EQ(old_state->counters.replay_step, (int64_t) 0);
+    for (const char *malformed : {"many", "-4", "12.5"}) {
+        std::vector<std::pair<std::string, std::string>> with_count = state_metadata;
+        with_count.emplace_back("replay_step", malformed);
+        REQUIRE(safetensors_write(state_path, state_entries, with_count).has_value());
+        auto refused = checkpoint_load_trainer_state(state_path, reference);
+        CHECK(!refused.has_value());
+        if (!refused) CHECK(refused.error().find("replay_step") != std::string::npos);
+    }
+    REQUIRE(safetensors_write(state_path, state_entries, state_metadata).has_value());
     CHECK(checkpoint_load_trainer_state(state_path, relu).has_value());  // the same tensors: cannot be told apart
     auto state_into_rms = checkpoint_load_trainer_state(state_path, rms);
     CHECK(!state_into_rms.has_value());

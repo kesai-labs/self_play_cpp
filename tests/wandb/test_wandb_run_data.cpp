@@ -211,6 +211,28 @@ TEST_CASE(a_metrics_line_gives_step_time_and_the_values_that_exist) {
     CHECK_EQ(spc::json_write(bare->metrics), "{}");
 }
 
+// train.total_timesteps counts self-play steps. A line's step counts every row, and a line with log-replay rows
+// names its self-play steps; without that member the step is self-play's alone.
+TEST_CASE(the_self_play_steps_of_a_line_are_its_own_member_or_its_step) {
+    auto self_play_steps_of = [](std::string_view line) {
+        std::expected<spc::MetricsRow, std::string> row = spc::wandb_parse_metrics_line(line);
+        REQUIRE(row.has_value());
+        return spc::wandb_self_play_steps(*row);
+    };
+    CHECK_EQ(spc::METRICS_SELF_PLAY_STEPS_KEY, std::string_view("self_play/agent_steps"));
+    CHECK_EQ(self_play_steps_of("{\"step\":2500,\"wall_time\":1.0,\"SPS\":10.0}"), 2500.0);
+    // as the trainer writes it (a double), and as a whole number
+    const spc::JsonlMetric metrics[] = {{"SPS", 10.0}, {spc::METRICS_SELF_PLAY_STEPS_KEY, 2000.0}, {"log_replay/agent_steps", 500.0}};
+    std::string written = spc::jsonl_format_line(2500, 1.0, metrics);
+    written.pop_back();  // the line break
+    CHECK_EQ(self_play_steps_of(written), 2000.0);
+    CHECK_EQ(self_play_steps_of("{\"step\":2500,\"wall_time\":1.0,\"self_play/agent_steps\":2000}"), 2000.0);
+    // a line from before 2026-12-09 has the replay rows next to a step of self-play steps
+    CHECK_EQ(self_play_steps_of("{\"step\":2500,\"wall_time\":1.0,\"log_replay/agent_steps\":625.0}"), 2500.0);
+    // a value the trainer could not write (null for NaN) is no member: the step stands in
+    CHECK_EQ(self_play_steps_of("{\"step\":2500,\"wall_time\":1.0,\"self_play/agent_steps\":null}"), 2500.0);
+}
+
 TEST_CASE(unusable_metrics_lines_say_why) {
     auto error_of = [](std::string_view line) {
         std::expected<spc::MetricsRow, std::string> row = spc::wandb_parse_metrics_line(line);

@@ -66,7 +66,8 @@ JsonValue wandb_own_settings_entry();
 
 // ---- metrics
 
-// One line of metrics.jsonl: {"step":<agent steps>,"wall_time":<seconds since 1970>,"<name>":<value>,...}.
+// One line of metrics.jsonl: {"step":<agent steps>,"wall_time":<seconds since 1970>,"<name>":<value>,...}. The step
+// is every row collected so far, the log-replay workers' included (io/jsonl_writer.hpp).
 struct MetricsRow {
     int64_t step = 0;
     double wall_time = 0.0;
@@ -76,6 +77,11 @@ struct MetricsRow {
 // Reads one line (without its line break). Values that are null are left out: the trainer writes null for NaN and
 // infinity, and a metric without a value in an epoch is simply not logged in that epoch.
 [[nodiscard]] std::expected<MetricsRow, std::string> wandb_parse_metrics_line(std::string_view line);
+
+// The self-play steps behind a line, which are what train.total_timesteps counts: the line's member
+// METRICS_SELF_PLAY_STEPS_KEY (io/jsonl_writer.hpp), which a line has when its step holds log-replay rows, else its
+// step (a training without log replay, and every line written before 2026-12-09, whose step was self-play's alone).
+[[nodiscard]] double wandb_self_play_steps(const MetricsRow &row);
 
 // How long the run has been running, as wandb counts it: time passes while the trainer runs and stands still
 // between two jobs of the same run (a preempted job that is requeued, a restart by hand).

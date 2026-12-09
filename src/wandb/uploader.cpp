@@ -54,6 +54,7 @@ struct Session {
     int64_t file_offset = 0;            // bytes of the file read so far
     std::string unfinished_line;        // what was read behind the last line break
     int64_t last_step = std::numeric_limits<int64_t>::min();  // step of the last usable line
+    double last_self_play_steps = 0.0;  // its self-play steps (wandb_self_play_steps): what total_timesteps counts
     WandbRuntimeClock clock;
     JsonValue summary = json_object();  // the run's summary after the last usable line
     std::optional<double> total_timesteps;  // train.total_timesteps of the run's settings
@@ -171,6 +172,7 @@ bool take_line(Session &session, std::string_view line) {
         return false;
     }
     session.last_step = row->step;
+    session.last_self_play_steps = wandb_self_play_steps(*row);
     double runtime_seconds = wandb_runtime_advance(session.clock, *row);
     wandb_summary_update(session.summary, *row, runtime_seconds);
     int64_t index = session.report.usable_lines++;
@@ -271,8 +273,11 @@ std::expected<void, WandbError> post_end(Session &session, WandbRunEnd end, int 
     return wandb_stream_post(session.server, session.target.address, post);
 }
 
+// The budget is in self-play steps. A line's step also counts the log-replay rows, which would reach the budget's
+// number before the run's end.
 bool run_is_complete(const Session &session) {
-    return session.total_timesteps && session.report.usable_lines > 0 && (double) session.last_step >= *session.total_timesteps;
+    return session.total_timesteps && session.report.usable_lines > 0 &&
+           session.last_self_play_steps >= *session.total_timesteps;
 }
 
 // Writes the line the trainer waits for and closes the pipe.

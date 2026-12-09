@@ -232,6 +232,40 @@ TEST_CASE(a_run_that_stopped_early_is_reported_as_stopped) {
     CHECK(contains(outcome.log.back(), "12 lines on the server, run reported as stopped"));
 }
 
+// train.total_timesteps counts self-play steps, and a line's step counts the log-replay rows too: with a quarter as
+// many replay rows the step passes the budget's number (2,500) at epoch 20 of 25. The run is not finished there.
+TEST_CASE(a_run_with_log_replay_is_finished_by_its_self_play_steps) {
+    wandb_test::FakeWandb fake;
+    std::string folder = wandb_test::new_run_folder("replay_stopped");
+    wandb_test::write_replay_epochs(folder, 1, 24);  // step 3,000, self-play steps 2,400
+    Outcome stopped = upload(fake, folder);
+    REQUIRE(stopped.result.has_value());
+    CHECK(stopped.result->reported_end == spc::WandbRunEnd::stopped);
+    CHECK_EQ(fake.run("team/proj/run_a").state, "preempting");
+    CHECK_EQ(fake.run("team/proj/run_a").history.size(), 24u);
+    CHECK(contains(fake.run("team/proj/run_a").history.back(), "\"_step\":3000"));
+
+    wandb_test::write_replay_epochs(folder, 25, 25);  // step 3,125, self-play steps 2,500
+    Outcome finished = upload(fake, folder);
+    REQUIRE(finished.result.has_value());
+    CHECK(finished.result->reported_end == spc::WandbRunEnd::finished);
+    CHECK_EQ(fake.run("team/proj/run_a").state, "finished");
+    CHECK(contains(fake.run("team/proj/run_a").history.back(), "\"_step\":3125"));
+
+    // a follower without a trainer waits for the same line
+    wandb_test::FakeWandb followed;
+    std::string followed_folder = wandb_test::new_run_folder("replay_followed");
+    wandb_test::write_replay_epochs(followed_folder, 1, 24);
+    Follower follower(followed, followed_folder, false);
+    REQUIRE(wait_until([&] { return followed.run("team/proj/run_a").history.size() == 24u; }));
+    CHECK_EQ(followed.run("team/proj/run_a").state, "running");
+    wandb_test::write_replay_epochs(followed_folder, 25, 25);
+    follower.join();
+    REQUIRE(follower.outcome.result.has_value());
+    CHECK(follower.outcome.result->reported_end == spc::WandbRunEnd::finished);
+    CHECK_EQ(followed.run("team/proj/run_a").state, "finished");
+}
+
 TEST_CASE(the_reported_state_can_be_given) {
     for (auto [mark, state, exit_code] : {std::tuple{spc::WandbRunEnd::failed, "failed", 1},
                                            std::tuple{spc::WandbRunEnd::finished, "finished", 0},

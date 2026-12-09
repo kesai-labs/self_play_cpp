@@ -89,8 +89,9 @@ std::vector<LossEntry> loss_entries(const EpochLosses &losses, bool separate_gra
 // the FLOP windows summed).
 constexpr int MAX_LOSS_ENTRIES = 16;
 struct RankLogPayload {
-    double sps = 0.0;
-    double agent_steps = 0.0;
+    double sps = 0.0;                 // rows per second of the window, the replay workers' included
+    double agent_steps = 0.0;         // rows collected so far, the replay workers' included: the line's step
+    double replay_agent_steps = 0.0;  // the replay workers' rows among them (0 without extensions.log_replay)
     double flops[6] = {};  // MFU: model, peak; MFU_rollout: model, peak; MFU_train: model, peak
     double loss_sum[MAX_LOSS_ENTRIES] = {};
     double loss_count[MAX_LOSS_ENTRIES] = {};
@@ -147,12 +148,12 @@ struct Trainer {
 
     double *param_checksum = nullptr;  // device f64 [1], scratch of check_ranks_in_sync
     uint64_t sampling_seed = 0;        // the rank's torch seed in the reference
-    TrainerCounters counters;          // epoch, global_step, ... (optimizer_step_count lives in `update`)
+    TrainerCounters counters;          // epoch, global_step, replay_step, ... (optimizer_step_count lives in `update`)
     TensorCorePeaks peaks;  // 0 unless runtime.measure_tensor_core_peak
     PolicyFlops flops;
 
     // the window since the last log line
-    int64_t last_log_step = 0;
+    int64_t last_log_step = 0;  // counters.global_step then: self-play steps, as window_replay_rows are the others
     Clock::time_point last_log_time;
     double window_rollout_seconds = 0.0, window_update_seconds = 0.0;
     // this rank's rollouts after the first of this process, for its line at the end of the run
@@ -327,6 +328,14 @@ void save_checkpoint(Trainer &trainer) {
     }
 }
 
+// The replay rows behind a trainer state that does not record them (LoadedTrainerState::replay_step_recorded: written
+// before 2026-12-09): what the present settings collect beside the state's self-play steps, which is the count of a
+// run that trained with these settings from its start, and what log_replay/agent_steps showed of such a state before.
+int64_t replay_step_of_an_older_state(const ResolvedSizes &sizes, int64_t global_step) {
+    return global_step / sizes.total_agents * sizes.replay_agents +
+           global_step % sizes.total_agents * sizes.replay_agents / sizes.total_agents;
+}
+
 // Loads parameters and counters as train() does: an explicit or found trainer state resumes the run; a model path
 // starts from its weights (and from the optimiser state next to it, when there is one); otherwise a new policy.
 void initialise_parameters(Trainer &trainer, int64_t train_seed) {
@@ -356,6 +365,9 @@ void initialise_parameters(Trainer &trainer, int64_t train_seed) {
         policy_upload_params(trainer.device, trainer.policy, state.tensors.params);
         restore_optimizer(state);
         trainer.counters = state.counters;
+        if (!state.replay_step_recorded) {
+            trainer.counters.replay_step = replay_step_of_an_older_state(trainer.sizes, trainer.counters.global_step);
+        }
         if (comm_is_root(*trainer.comm)) {
             std::println("Resumed training from {}: epoch={}, global_step={}", *resume_path, trainer.counters.epoch,
                          trainer.counters.global_step);
@@ -374,6 +386,9 @@ void initialise_parameters(Trainer &trainer, int64_t train_seed) {
                 expect(trainer, checkpoint_load_trainer_state(state_path, layout, optimizer), "loading the optimiser state");
             restore_optimizer(state);
             trainer.counters.global_step = state.counters.global_step;
+            trainer.counters.replay_step =
+                state.replay_step_recorded ? state.counters.replay_step
+                                           : replay_step_of_an_older_state(trainer.sizes, state.counters.global_step);
             trainer.counters.epoch = state.counters.epoch;
             trainer.counters.ema_max = state.counters.ema_max;
             trainer.counters.permutation_counter = state.counters.permutation_counter;
@@ -394,11 +409,15 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     Comm &comm = *trainer.comm;
     const Clock::time_point now = Clock::now();
     const double window_seconds = seconds_between(trainer.last_log_time, now);
+    // A step is a collected row, whichever worker it came from: the line's step and SPS count the replay workers'
+    // rows with self-play's (user, 2026-12-09). window_steps are self-play's alone, as train.total_timesteps is.
     const int64_t window_steps = trainer.counters.global_step - trainer.last_log_step;
+    const int64_t window_rows = window_steps + trainer.window_replay_rows;
 
     RankLogPayload payload;
-    payload.sps = window_steps > 0 && window_seconds > 0.0 ? (double) window_steps / window_seconds : 0.0;
-    payload.agent_steps = (double) trainer.counters.global_step;
+    payload.sps = window_rows > 0 && window_seconds > 0.0 ? (double) window_rows / window_seconds : 0.0;
+    payload.agent_steps = (double) (trainer.counters.global_step + trainer.counters.replay_step);
+    payload.replay_agent_steps = (double) trainer.counters.replay_step;
     const PolicyFlops window_flops =
         trainer.window_rollout_timings.slot_stats.row_count > 0
             ? policy_matmul_flops_per_transition(trainer.policy.shape, trainer.policy.fp8,
@@ -406,7 +425,7 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
             : trainer.flops;
     // the rollouts' forward passes ran on every row, the replay workers' included (0 without log replay)
     const FlopWindow flop_window =
-        trainer_flop_window(window_steps + trainer.window_replay_rows, trainer.window_trained_transitions, window_flops,
+        trainer_flop_window(window_rows, trainer.window_trained_transitions, window_flops,
                             trainer.peaks, window_seconds, trainer.window_rollout_seconds,
                             trainer.window_update_seconds);
     payload.flops[0] = flop_window.model;
@@ -552,12 +571,17 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
     metrics.push_back({"profile/host_memory_gib", payload.profile[4] / (double) (int64_t{1} << 30)});
 
     const int64_t agent_steps = (int64_t) payload.agent_steps;
+    const int64_t replay_agent_steps = (int64_t) payload.replay_agent_steps;
+    // A line whose step holds replay rows also says how many of its steps are self-play's: those are what
+    // train.total_timesteps counts, and by them spc_wandb tells a finished run from a stopped one (wandb/uploader.hpp).
+    if (replay_agent_steps > 0) {
+        metrics.push_back({std::string(METRICS_SELF_PLAY_STEPS_KEY), (double) (agent_steps - replay_agent_steps)});
+    }
     if (log_replay) {
-        // The replay workers, pooled over the ranks (src/ppo/README.md, "Log replay"). The step of a line, SPS and
-        // environment/* above are self-play's; the losses are over all rows.
+        // The replay workers, pooled over the ranks (src/ppo/README.md, "Log replay"). The step of a line and SPS
+        // above count their rows too, environment/* is self-play's alone, and the losses are over all rows.
         auto ratio = [](double part, double whole) { return whole > 0.0 ? part / whole : 0.0; };
-        metrics.push_back({"log_replay/agent_steps", (double) agent_steps * (double) trainer.sizes.replay_agents /
-                                                         (double) trainer.sizes.total_agents});
+        metrics.push_back({"log_replay/agent_steps", (double) replay_agent_steps});
         metrics.push_back({"log_replay/SPS", payload.replay[0]});
         // what the update saw of them: rows with mask 0, the share of the others that the advantage filter kept
         // (losses/kept_fraction is the same over all rows), and their share of all kept rows
@@ -1062,9 +1086,12 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
         } catch (const EnvError &error) {
             fail(trainer, std::format("stepping the environments: {}", error.what()));
         }
-        // log replay: the replay workers' rows are collected and trained on, and the step counter stays self-play's
+        // log replay: the replay workers' rows are collected and trained on beside self-play's. global_step, which
+        // train.total_timesteps and the schedules go by, stays self-play's; replay_step counts the others, and a log
+        // line's step is both.
         const int64_t replay_rows = trainer.sizes.replay_agents * trainer.sizes.horizon;
         trainer.counters.global_step += collected_rows - replay_rows;
+        trainer.counters.replay_step += replay_rows;
         trainer.window_replay_rows += replay_rows;
         trainer.window_rollout_seconds += timings.total;
         if (trainer.first_rollout_done) {

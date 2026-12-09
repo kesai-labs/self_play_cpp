@@ -32,6 +32,24 @@ inline std::string epoch_line(int epoch, int64_t steps_per_epoch = 100, double w
     return spc::jsonl_format_line(epoch * steps_per_epoch, 1.7e9 + 10.0 * epoch + wall_time_offset, metrics);
 }
 
+// The line of a training with log replay: each epoch collects steps_per_epoch self-play steps and replay_per_epoch
+// replay rows, the step counts both, and the line names the self-play steps (io/jsonl_writer.hpp).
+inline std::string replay_epoch_line(int epoch, int64_t steps_per_epoch = 100, int64_t replay_per_epoch = 25) {
+    const spc::JsonlMetric metrics[] = {
+        {"SPS", 1000.0 + epoch},
+        {"environment/score", epoch / 100.0},
+        {spc::METRICS_SELF_PLAY_STEPS_KEY, (double) (epoch * steps_per_epoch)},
+        {"log_replay/agent_steps", (double) (epoch * replay_per_epoch)},
+    };
+    return spc::jsonl_format_line(epoch * (steps_per_epoch + replay_per_epoch), 1.7e9 + 10.0 * epoch, metrics);
+}
+
+inline void write_replay_epochs(const std::string &folder, int first, int last) {
+    std::string lines;
+    for (int epoch = first; epoch <= last; ++epoch) lines += replay_epoch_line(epoch);
+    append_file(folder + "/metrics.jsonl", lines);
+}
+
 // Appends the lines of epochs first..last to the folder's metrics.jsonl, as the trainer does.
 inline void write_epochs(const std::string &folder, int first, int last, int64_t steps_per_epoch = 100,
                          double wall_time_offset = 0.0) {

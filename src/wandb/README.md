@@ -39,7 +39,7 @@ spc_wandb report <evaluation> <result file> --run-dir experiments/<name> [--expe
 - The run is the `run_name` of the run folder's `config.yaml`, in the project `--project`, else `WANDB_PROJECT`, else the config's `wandb_project`; the entity, server and key as for `upload`.
 - Exit codes: 0 reported and seen on the server, 1 refused or failed, 2 wrong arguments. A refusal of the result (an incomplete or stale evaluation) comes before the key is looked for or the server is asked.
 
-- `upload` reports the run as finished when its last step reached `train.total_timesteps`, else as stopped; `--mark finished|stopped|failed|open` overrides that.
+- `upload` reports the run as finished when its last line's self-play steps reached `train.total_timesteps` (the line's `self_play/agent_steps`, which a line has when its `step` also counts log-replay rows, else its `step`: `wandb_self_play_steps`), else as stopped; `--mark finished|stopped|failed|open` overrides that.
 - `follow` without a trainer ends when the run is complete. A trainer that writes nothing for 15 minutes (`--idle-seconds`) shows as stopped until lines come again. A server that does not answer at its start is asked again until it answers or the follower is stopped (SIGTERM, Ctrl-C; then 60 s more); `upload` gives it 60 s.
 - **None of this is ever a Slurm job of its own** (user, 2026-11-23: a small extra job takes a few CPUs of a node and keeps whole-node jobs off it). A training uploads itself (`wandb=true`); an evaluation job brings its run up to date (`upload`) and reports its result as its last step (`eval/scripts/kesai/eval_then_report.sh`, `eval/README.md`). Anything by hand (an upload of an old run, a look at what the server holds) runs at the end of, or as a step inside (`srun --jobid=<job> --overlap ...`), a job that runs anyway.
 - Exit codes: 0 done, 1 error, 2 wrong arguments, 3 the server could not be reached (at the end, or by a follower at all while its run went on) and part of the run or all of it is not on it (upload the folder again).
@@ -55,7 +55,7 @@ What the reference trainer uploads (`opengigaflow/rl.py`, class `WandbLogger`), 
 | On the server | From | Notes |
 |---|---|---|
 | settings (config) | `config_full.yaml`, else `config.yaml` | nested under their sections; typed as Python's YAML reader types them, see `run_data.hpp` |
-| one history line per epoch | one line of `metrics.jsonl` | `_step` = the line's `step` (agent steps), `_timestamp` = its `wall_time`, `_runtime` = training time without the waits between two jobs of a run |
+| one history line per epoch | one line of `metrics.jsonl` | `_step` = the line's `step` (every collected row, the log-replay workers' included; self-play alone in lines from before 2026-12-09: `src/ppo/README.md`, "What counts as a step"), `_timestamp` = its `wall_time`, `_runtime` = training time without the waits between two jobs of a run |
 | summary | the last line's values | values other writers put there stay (the evaluations' results) |
 | name, group, tags, host | `run_name`, `wandb_group`, `tag`, the node | |
 | how the run ended | the trainer's word, or the folder | finished, failed (with the exit code), or stopped and able to go on |
