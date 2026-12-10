@@ -108,6 +108,27 @@ a stronger reward collects more (at epoch 1,220: 0.89 without, 0.94 at 0.01, 1.5
 the runs' logs with episode counts of valid rows over episode length), which is why the optimiser gives up self-play
 for it. `avg_distance_per_infraction` at epoch 1,700: in replay 7,346 m without, 7,781 m at 0.01 and 11,132 m at 0.1; in
 self-play 18,671, 18,383 and 18,533 m, so 0.1 is as safe per metre in self-play and drives 7 % less far per episode.
+**In the evaluations the reward helps nowhere and costs from 0.05 on** (2026-12-10; the runs at 0.01, 0.05, 0.1, 0.15
+and 0.3 in section 1.2; the same file, its last item): 0.01 is the baseline within what runs differ by; 0.05 leaves
+self-play and CARLA alone and costs nuPlan 1.9 points; from 0.1 on self-play and CARLA fall too (the update, above).
+nuPlan loses progress and nothing else: the ego drives 0.92 and 0.87 of its expert's metres at 0.1 and 0.15 (1.04
+without) and newly stands in about 25 of the 1,118 scenarios, mostly turns that start at a junction. The cause is
+what the reward is, not a fault in it. More than half of it is paid for standing while the human stands (the humans
+of the nuPlan scenes stand in 34 % of their steps; an ego that never moves earns a share of 0.276), so by its weight
+it is a reward for the human's timing. In the scenes a training plays (each nuPlan log about 6,000 times, always with
+the same human) the policy learns that timing, though it does not see the human: at 0.15 it drives 1.00 of its
+human's metres and starts within 0.9 s of it. In scenes it has not seen the timing is gone and its average is left,
+a slower ego that waits longer: in Val14 the ego's progress agrees with its expert's no better than without the
+reward (correlation 0.95 for both). What does carry over is where the human drives (AlpaSim's held-out scenes:
+distance to the recorded path 28.8 m without, 13.0 m at 0.1 and 9.1 m at 0.15; out of the corridor in 19.5 %, 8.8 %
+and 5.8 % of the scenes), which no score in use counts.
+**Decided (user, 2026-12-10, section 11): the option stays in the code, off, and the defaults stay `k_0151_1000`'s.**
+The strength to come back to, once there is more replay data and a benchmark that can score closeness to the
+human, is 0.05 with the bound, `k_0159_1000`'s configuration: `env.human_pose_reward=0.05
+extensions.truncation_value_max=30`. It is the one strength that makes the driving more human-like without a cost
+to self-play and CARLA (AlpaSim's held-out scenes: distance to the recorded path 15.2 m against 28.8 m, out of the
+corridor in 9.8 % against 19.5 %; share 0.41 in training's scenes); its price today is the 1.9 points in nuPlan.
+Not built: a reward for the human's path alone, without its timing.
 
 `extensions.truncation_value_max=<value>` (ours; user, 2026-12-09; default null, off; `ExtensionConfig` in
 `src/config/trainer_config.hpp`) bounds what a truncated step pays: its reward gets `gamma x min(V, the bound)` in

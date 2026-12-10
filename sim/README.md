@@ -169,6 +169,10 @@ whose agents slow down at every last goal there.
 during log replay ... It is only meant to regularize such that everything else equal the policy will prefer human like
 actions"). Default 0, off: no reward, no column, the same bits as before. `docs/history/human_pose_reward.md` ("A reward for being
 where the human is") has what the local tests showed.
+Kept in the code and off (user, 2026-12-10, `docs/decisions.md`): in full runs it helped in no evaluation and cost
+nuPlan progress from 0.05 per second on, because more than half of it is paid for standing while the human stands
+and that timing is learned per log (`docs/training.md` section 4.2). The strength to come back to with more data and
+a benchmark that scores closeness to the human is 0.05 with `extensions.truncation_value_max=30` (`k_0159_1000`).
 - **Reward.** In replay mode an agent with a log earns `human_pose_reward x dt x share` per step, on top of either
   reward mode's own terms (`compute_reward_human_pose`, called by `compute_rewards`): a reward per second, as
   GigaFlow's shaping terms are. The actor's columns do not show the logged pose, so the policy has to tell from the

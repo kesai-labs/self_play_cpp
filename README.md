@@ -293,23 +293,6 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **`k_0154_1000`'s last two evaluations** (longest6 v2 and AlpaSim, jobs 14695 and 14696, waiting for a node on
-  2026-12-09 17:40). The run itself ended that day at 17:14; nuPlan and self-play are done (item below).
-- **`k_0155_1000`: `k_0154_1000` again with `extensions.truncation_value_max=30`** (user, 2026-12-09), job 14735 on
-  `rtx-06` since 2026-12-09 18:24 (`k_0154_1000` trained 3 h 22 min); nuPlan and self-play in the job, longest6 v2 and AlpaSim are jobs 14736
-  and 14737. Code: `experiments/scratch/trees/truncation_bound`. Read at its end: `losses/ema_max` near 18, kept
-  fraction near 0.2, no dip after epoch 2,189; then whether the human-pose reward helps against `k_0151_1000`.
-  `docs/history/human_pose_reward.md`, the item on the bound.
-- **The human-pose reward at 10 and 30 times: `k_0156_1000` (0.1) and `k_0157_1000` (0.3)** (user, 2026-12-09), jobs
-  14756 (`rtx-01`, since 21:20) and 14759 (`rtx-06`, since 22:22), longest6 v2 and AlpaSim behind them (14757/58,
-  14760/61). 0.3 does not learn self-play (0.8 goals at epoch 900 against 4.9), 0.1 is 12 % behind in self-play
-  return at epoch 1,500: the replay rows take the update. `k_0158_1000` (1.0) is cancelled on the user's word; runs
-  below 0.1 are the user's call. `docs/history/human_pose_reward.md`, its last two items.
-- **The human-pose reward at 5 and 15 times: `k_0159_1000` (0.05) and `k_0160_1000` (0.15)** (user, 2026-12-10),
-  jobs 14790 and 14793, queued in `dev` behind `k_0156_1000` and `k_0157_1000` on `rtx-01`/`rtx-06`, longest6 v2 and
-  AlpaSim behind them (14791/92, 14794/95). Same tree and command as `k_0156_1000`
-  (`experiments/scratch/human_pose_strength/submit.sh`). Job 14786 (`low`) tests `total/episode_return` in the tree
-  `experiments/scratch/trees/total_return` when a GPU is free. `docs/history/human_pose_reward.md`, its last items.
 - **A CARLA replay of the whole route, as one page per 20,000 ticks** (user, 2026-12-09: "Can we store the whole
   run?"; until then a page ended after a route's first 20,000 ticks). Uncommitted, built and tested in the scratch
   tree `experiments/scratch/trees/replay_parts` (job 14755). No real route has been written in parts yet: jobs
@@ -329,13 +312,10 @@ Open, the newest first:
   ego stands in a junction of stop signs until blocked. The policy asks to reverse where it stands; the CARLA path
   has no reverse. Since 2026-12-10 the map's lights are on the leaderboard's lines and the agent sends no stop
   waypoint that is never scored: the rerun is job 14799 (2026-12-10 00:58, `rtx-00`). `eval/README.md`, "CARLA Town13".
-- **`k_0154_1000` (`env.human_pose_reward=0.01`) dips from epoch 2,189 on and does not answer whether the reward
-  helps** (user, 2026-12-09). One replay scene's value ran away to 600 through the log's end, which pays the critic's
-  own value; its advantages starve the filter (kept 0.20 to 0.02) and return, speed and nuPlan fall below
-  `k_0151_1000`'s. Nine earlier log-replay runs show the same signature, smaller (`k_0148_1000`, `k_0124_1000`). Remedy in test: a
-  bound on the value a truncation pays (`k_0155_1000`, above; off by default, 30 is in units of reward, section 4.2).
-  On the training's replay scenes its final model is a little closer to the human than `k_0151_1000`'s (mean distance
-  19.6 against 21.4 m on nuPlan); `k_0155_1000` has to repeat that. `docs/history/human_pose_reward.md`, its last two items.
+- **The human-pose reward waits, off, for more data and a benchmark that scores closeness to the human** (user,
+  2026-12-10, section 11). It helped in no evaluation and cost nuPlan progress from 0.05 on (sections 1.2 and 4.2).
+  To come back to: `env.human_pose_reward=0.05 extensions.truncation_value_max=30` (`k_0159_1000`). Not looked into:
+  `k_0154_1000`'s failed AlpaSim job 14696. `docs/history/human_pose_reward.md`, its last item.
 - **130 km/h on highways without losing the other evaluations** (user, 2026-12-08) is not reached. The swerving on
   AlpaSim is solved, and the stop at a log's last goal is found as replay's main cause. `k_0151_1000` (the defaults)
   still falls from 129 to 87 km/h where the human averages 120 or more, and `k_0153_1000` failed, its options removed

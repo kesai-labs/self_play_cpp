@@ -444,3 +444,122 @@ the order they had. Add to the log as the work goes on.
   14790, longest6 v2 and AlpaSim 14791/14792) and `k_0160_1000` (0.15, job 14793, 14794/14795), submitted 00:05 with
   `submit.sh 14745 <run> <reward> <tag part>`: `k_0156_1000`'s tree and command, so without `total/episode_return`.
   The name `k_0158_1000` stays the cancelled run at 1.0.
+
+- **Why the human-pose reward failed in the evaluations: it is mostly a reward for the human's timing, the timing is
+  learned per log, and no benchmark pays for it (2026-12-10)**. User: "The runs that had a human reward from 155-160
+  all seemed to be less robust or worse than the baseline 151. This is suprising particular on nuPlan where I though
+  the human reward might help. Can you look into why the idea failed. Is it fundamental or was there an
+  implementation detail wrong?" Scripts, copies of the result files and the plays:
+  `experiments/scratch/human_pose_failure/` on the dev PC (`nuplan_progress.py`, `where_reward.py`, `play.sbatch`;
+  its `README.md`).
+  - *The evaluations* (all six runs ended with their five evaluations; `k_0154_1000`'s AlpaSim job 14696 failed after
+    5 minutes and was not looked into):
+
+    | run | reward per second | nuPlan reactive | non-reactive | longest6 v2 DS | self-play infractions (km per infraction) | AlpaSim |
+    |---|---|---|---|---|---|---|
+    | `k_0151_1000` | none | 0.9382 | 0.9309 | 65.89 | 42 (104,181) | 0.9338 |
+    | `k_0155_1000` | 0.01 | 0.9360 | 0.9234 | 66.15 | 42 (103,260) | 0.9570 |
+    | `k_0159_1000` | 0.05 | 0.9195 | 0.9102 | 65.36 | 49 (88,789) | 0.9246 |
+    | `k_0156_1000` | 0.1 | 0.9031 | 0.9056 | 55.63 | 88 (47,593) | 0.9087 |
+    | `k_0160_1000` | 0.15 | 0.9012 | 0.9009 | 45.75 | 175 (21,606) | 0.9171 |
+    | `k_0157_1000` | 0.3 | 0.8411 | 0.8528 | 32.14 | 3,997 (602) | 0.8846 |
+
+    For scale: the nine log-replay runs of section 1.2 from `k_0139_1000` to `k_0151_1000` (without the failed
+    `k_0153_1000`) lie between 0.922 and 0.938 in nuPlan reactive, and the six of them with an AlpaSim score between
+    0.909 and 0.963. So 0.01 is the baseline within what runs differ by, 0.05 is just below that range in nuPlan,
+    and from 0.1 on every evaluation but AlpaSim is plainly lower.
+  - *No fault was found in the implementation.* The reward compares the ego after a step with the log's frame of the
+    same step, the frame the other logged agents are moved to (`c_step`: `timestep++`, `move_expert`, then
+    `compute_rewards`; `tests/replay/test_replay_tape.cpp`: an ego that follows its log earns the whole rate). The
+    actor cannot see the logged pose (`tests/policy/test_critic_inputs.cpp`: its logits keep their bits whatever the
+    columns hold; and what the plays show, a share that decays from 0.89 after 1.5 s to 0.33 after 19.5 s, is a driver
+    that does not see its target). The policies collect the reward as it is defined (below).
+  - *What nuPlan loses is progress, nothing else* (`nuplan_progress.py`; per scenario, the runs' `scenarios.csv` and
+    `ego_progress_along_expert_route.parquet`). Reactive, against `k_0151_1000`, in points of the score and net of the
+    scenarios that got better:
+
+    | run | total | at-fault collision | not making progress | drivable area, direction | progress along the expert's route | time to collision | speed limit, comfort |
+    |---|---|---|---|---|---|---|---|
+    | `k_0159_1000` (0.05) | -1.87 | -0.04 | -1.45 | -0.16 | -0.71 | +0.20 | +0.30 |
+    | `k_0156_1000` (0.1) | -3.51 | -0.60 | -1.73 | -0.16 | -1.47 | +0.20 | +0.24 |
+    | `k_0160_1000` (0.15) | -3.70 | -0.41 | -1.54 | +0.19 | -2.13 | -0.06 | +0.24 |
+
+    The ego's metres over the expert's, summed over the 1,118 scenarios: 1.04 without the reward, 1.04, 0.99, 0.92,
+    0.87 and 0.74 with it (non-reactive 1.07, 1.05, 1.01, 0.97, 0.92, 0.85). The scenarios in which the ego makes less
+    than a fifth of the expert's progress go from 10 to 33, 36 and 31: of the 25 new ones of `k_0159_1000`, 12 are
+    `starting_left_turn` (9 of 27 and 6 of 24 in the next two, with 4 and 7 `starting_right_turn`), an ego that
+    drives 5 to 15 m and then waits where the expert makes 55 to 65 m. Collisions, time to collision and comfort
+    do not gain: `k_0151_1000` is at 0.989, 0.961 and 0.953 there.
+  - *Where the reward is, in the training's scenes* (`where_reward.py`; `play.sbatch`, job 14886, `rtx-01`, `low`,
+    100 CPUs, 4 min: the program and the 12,000 nuPlan and 5,217 NuRec episodes of job 14741 with the final models of
+    the five runs, `k_0151_1000`'s from that job; 11,837 and 5,178 episodes played by all). The humans of the nuPlan
+    scenes stand (below 0.3 m/s) in 34 % of their steps, and in 20 % of the episodes they move less than 2 m in 20 s.
+    **An ego that never moves would earn a share of 0.276**, more than `k_0151_1000`'s policy collects by chance
+    (0.242) and what the run at 0.01 reaches (0.278). 67 % of what `k_0151_1000`'s policy would earn comes from steps
+    in which the human stands, and 54 to 60 % of what the runs from 0.05 on earn. Per model, nuPlan:
+
+    | | none | 0.01 | 0.05 | 0.1 | 0.15 | 0.3 |
+    |---|---|---|---|---|---|---|
+    | share | 0.242 | 0.278 | 0.414 | 0.484 | 0.498 | 0.523 |
+    | ego speed, m/s (the humans' 4.32) | 6.50 | 6.47 | 5.21 | 4.37 | 4.32 | 4.18 |
+    | the human stands: the ego stands too | 0.647 | 0.686 | 0.843 | 0.905 | 0.916 | 0.935 |
+    | the human never moves 2 m: the ego's path, m | 28.6 | 26.9 | 7.7 | 1.4 | 1.0 | 0.4 |
+    | correlation of the ego's path with its human's | 0.822 | 0.814 | 0.874 | 0.954 | 0.977 | 0.984 |
+    | mean difference of the two paths, m | 47.7 | 47.0 | 24.3 | 10.2 | 7.5 | 6.2 |
+    | human starts from a stand: the ego's start against it, mean absolute, s | 2.74 | 2.47 | 1.34 | 0.92 | 0.89 | 0.76 |
+    | mean distance to the human at the same step, m (NuRec) | 21.4 (29.7) | 20.5 (29.0) | 10.0 (18.0) | 4.6 (10.8) | 3.5 (7.0) | 2.6 (3.4) |
+    | mean distance across the human's heading, m | 4.45 | 4.41 | 2.18 | 1.32 | 0.79 | 0.36 |
+    | goals per episode | 0.392 | 0.383 | 0.298 | 0.227 | 0.227 | 0.218 |
+    | ends in a collision | 0.81 % | 0.96 % | 0.63 % | 0.44 % | 0.50 % | 0.90 % |
+
+    So in the scenes it trains on the reward does what it was built for, half of it at 0.05 and all of it from 0.1
+    on: the ego drives its human's metres (1.01 and 1.00 of them at 0.1 and 0.15), stands where it stands, starts
+    within a second of it and stays 3 to 5 m from a target it cannot see.
+  - *That timing does not carry over to scenes the training has not seen.* In nuPlan's Val14 with logged traffic
+    (non-reactive, as in training) the agreement of the ego's progress with its expert's is no better with the
+    reward: correlation 0.953 without, 0.942 at 0.1 and 0.951 at 0.15, mean difference 10.7, 10.3 and 10.5 m. The
+    ego is only slower: it makes less than 0.8 of the expert's progress in 10 %, 17 % and 26 % of the scenarios
+    with a moving expert (reactive 18 %, 34 % and 39 %), where in the training's scenes that is 3 to 6 % for every
+    model. In AlpaSim's 400 held-out NuRec scenes the distance to the recorded position at the same time
+    (`dist_to_gt_location`) falls from 42.6 m to 33.8 m at 0.1, 27.7 m at 0.15 and 26.3 m at 0.3, where in NuRec's
+    training scenes it falls from 29.7 m to 10.8, 7.0 and 3.4 m. A training plays each of its 169,726 nuPlan
+    scenarios about 6,000 times and each NuRec scene about 65,000 times (442,000 replay episodes an epoch, 2,555
+    epochs), always with the same human: when that human goes can be learned scene by scene, and that is where the
+    closeness of the table above comes from. **What does carry over is the path:** in AlpaSim's scenes the distance
+    to the recorded path (`dist_to_gt_trajectory`) falls from 28.8 m to 13.0 m and 9.1 m, the distance across it
+    from 4.9 m to 2.8 m and 1.9 m, leaving the corridor from 19.5 % of the scenes to 8.8 % and 5.8 %. And of the
+    timing its average: a slower ego that waits more (AlpaSim's distance driven 230 m without, 204 m and 203 m,
+    where the humans drive 212 m; `progress_rel` 0.86, 0.81 and 0.80).
+    The two comparisons are across simulators (the nuPlan simulator and AlpaSim against the training's own), and
+    in Val14 `k_0151_1000` already follows its expert's pace far closer than in the training's scenes (1.07 of its
+    metres against 1.50). Held-out logs packed as a store and played with `training_replays` would be the same
+    measurement on both sides; not done.
+  - *The second cause, from 0.1 on, is the one found on 2026-12-09:* the replay rows take the update. Self-play's
+    return over the last 100 epochs is 5.28 without the reward, 5.33 at 0.01, 5.36 at 0.05, then 4.65, 3.63 and
+    1.10; `losses/ema_max` 17.5, 17.3, 18.7, 21.6, 25.1, 27.9; the replay rows among the kept 0.27, 0.24, 0.21,
+    0.39, 0.52, 0.71. That is what longest6 and the self-play evaluation lose (longest6's collisions with vehicles
+    0.18 a km without and at 0.05, 0.51 at 0.1). **At 0.05 self-play is untouched** (return, longest6 65.4, 49
+    infractions) **and nuPlan is 1.9 points lower already**: the loss there is the reward's own doing, not the
+    update's.
+  - *So: not an implementation detail, and not all of the idea.* "The place of the human at the same time, within
+    2 m" is by its weight a reward for the human's timing: over half of it is paid for standing while the human
+    stands, and away from a standing human an ego that is 10 % off its pace at 10 m/s has left the 2 m after 2 s
+    and cannot know where to return to. The timing of a human the actor does not see is learned per log, and what
+    is left of it in a new scene is to drive slower and to wait longer. The benchmarks measure against that:
+    nuPlan's only comparison with the human is one-sided (progress below the expert's costs, a pose near it earns
+    nothing), and `k_0151_1000` is already at the ceiling of the terms that human behaviour could have improved.
+    The part that is knowledge about roads and not about logs, where a human drives, transfers, and no score in
+    use counts it.
+  - *Not done, the user's call:* (1) a reward for the human's path alone (the distance to the logged path, whatever
+    the time, nothing for standing), which would keep the part that transfers and leave the pace to the goals;
+    (2) held-out logs as a store, to measure the transfer in one simulator; (3) the filter's threshold and the
+    advantage normalisation for replay and self-play rows apart (proposed on 2026-12-09), which removes the second
+    cause and not the first; (4) whether `env.human_pose_reward` stays in the code (section 11's rule for options
+    that did not help).
+  - *Left on the cluster*, to delete on the user's word: `experiments/scratch/human_pose_failure/job_14886` (306 MB,
+    the plays; copies in `experiments/scratch/human_pose_failure/plays/` on the dev PC).
+  - *Decided* (user, the same day, asked which strength drives best and told `k_0155_1000` by the scores and
+    `k_0159_1000` for a more human-like driver that is not broken: "Lets keep 0.05 and revisit this later when we
+    have more data and benchmarks that can measure the improvements. (so keep the feature but turn it off. 151
+    should remain the default)"). Nothing in the code changes: the reward's default is 0 and the bound's null, as
+    before. That settles (4) and, for now, (1) and (3); (2) waits with them. `docs/decisions.md`; section 4.2.

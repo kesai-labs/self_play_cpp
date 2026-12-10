@@ -248,6 +248,16 @@ that number:
   - **Two more at 5 and 15 times** (user, 2026-12-10: "ok now submit 2 more runs to tune around the 10x model which seems to
     learn fine and then we finish and wait for results tomorrow. Maybe 5x and 15x?"): `k_0159_1000` (0.05, job 14790) and
     `k_0160_1000` (0.15, job 14793), bound 30, tree `truncation_bound`, evaluations as for `k_0156_1000`.
+- **The human-pose reward stays in the code, off; 0.05 is the strength to come back to** (2026-12-10, to the report
+  that it helps in no evaluation and costs from 0.05 on, and that `k_0159_1000` at 0.05 is the one strength that
+  makes the driving more human-like without losing self-play and CARLA): "Lets keep 0.05 and revisit this later when
+  we have more data and benchmarks that can measure the improvements. (so keep the feature but turn it off. 151
+  should remain the default)". So `env.human_pose_reward` keeps its default 0 and is not removed, although its runs
+  showed no benefit (unlike the options of "Options removed" above); the defaults stay `k_0151_1000`'s
+  configuration. The agent's reading: `extensions.truncation_value_max` stays null by default as well, and the
+  configuration to come back to is `k_0159_1000`'s, `env.human_pose_reward=0.05
+  extensions.truncation_value_max=30` (section 4.2). Do not propose further strengths or variants of the reward
+  before there is more replay data or a benchmark that scores closeness to the human.
 - **One return over self-play and replay is logged** (user, 2026-12-09: "We need one plot with the total return, even
   though we can have each one seperate as well"): `total/episode_return`, the mean over the episodes of both kinds;
   `environment/episode_return` and `log_replay/episode_return` stay (`src/ppo/README.md`, "Log replay", its metrics).
