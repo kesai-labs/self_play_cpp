@@ -179,7 +179,10 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
     step and `SPS` counted self-play alone (run `k_0151_1000` and every run with log replay before that day: on
     wandb they end at 300 B and their `SPS` reads a fifth lower). A run of that time called 100 B or 300 B with
     log replay is `125000000000` or `375000000000` now; without log replay nothing changed, and a self-play run
-    with the default budget trains 375 B of self-play.
+    with the default budget trains 375 B of self-play. Measured: four epochs with the defaults on the dev PC's
+    store give the same final model byte for byte, the same learning rates and every metric but `step`, `SPS` and
+    the timings equal, with that morning's trainer (300 B of self-play steps) and with the new one (375 B of all
+    rows): `experiments/scratch/step_count_ab`, `old` and `new_375b`, steps 8.4 M and 10.5 M.
   - The trainer state counts the two kinds apart (`TrainerCounters::global_step` self-play's rows,
     `replay_step` the replay workers'; `trainer_collected_steps` is their sum).
 - **The update** treats a replay row as any other: advantages per row, mask 0 out, one advantage filter over all
