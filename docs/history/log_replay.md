@@ -1,9 +1,9 @@
 # Log-replay training
 
-A log, moved out of `README.md` section 12 on 2026-12-09 as it stood: what was tried and found, in the order it was
-written, with job numbers and the user's words. Nobody reads it by default. What holds now is in `README.md` (results
+A log, moved out of `AGENTS.md` section 12 on 2026-12-09 as it stood: what was tried and found, in the order it was
+written, with job numbers and the user's words. Nobody reads it by default. What holds now is in `AGENTS.md` (results
 in section 1, options and defaults in section 4, decisions in section 11, what is open in section 12); where the two
-differ, `README.md` is right. "Section N" in the text is a section by the number it had in `README.md`: the table at the top of `README.md`
+differ, `AGENTS.md` is right. "Section N" in the text is a section by the number it had in `AGENTS.md`: the table at the top of `AGENTS.md`
 says which file holds it. "Section 12", "this section",
 "above" and "below" that point beyond an item mean the other files of this folder, which its `README.md` lists in
 the order they had. Add to the log as the work goes on.

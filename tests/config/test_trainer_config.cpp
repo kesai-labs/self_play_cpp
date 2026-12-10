@@ -116,7 +116,7 @@ TEST_CASE(default_config_is_valid_and_resolves_the_reference_sizes) {
 }
 
 // The defaults are this trainer's best configuration since 2026-12-01 (the user: "Make the best config the default"):
-// run k_0109_3000's, the Muon study's best (README.md section 1.3), with run k_0117_3000's 300 B self-play samples
+// run k_0109_3000's, the Muon study's best (AGENTS.md section 1.3), with run k_0117_3000's 300 B self-play samples
 // since 2026-12-04, which with the replay rows of the default log replay are 375 B. config_set_reference_design gives the reference's design, which differs in exactly seven keys and is
 // valid too.
 TEST_CASE(the_defaults_are_the_best_configuration_and_the_reference_design_is_seven_keys_away) {

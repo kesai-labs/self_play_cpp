@@ -1,12 +1,12 @@
 # Approvals of single runs that are used up
 
-Moved out of `README.md` section 9.2 on 2026-12-09 as it stood. Nobody reads it by default: that section keeps the
+Moved out of `AGENTS.md` section 9.2 on 2026-12-09 as it stood. Nobody reads it by default: that section keeps the
 verdict, this file the detail behind it (settings, runs, jobs, numbers, the user's words). Where the two differ,
-the section is right. "Section N" in the text is a section by the number it had in `README.md`: the table at the top of `README.md`
+the section is right. "Section N" in the text is a section by the number it had in `AGENTS.md`: the table at the top of `AGENTS.md`
 says which file holds it.
 
 Each entry is the user's word for one run or one study and what it covered. All of them are used up: they approve
-nothing any more, and a new run needs the user's word again (`CLAUDE.md`, `README.md` section 9.2). They stay as the
+nothing any more, and a new run needs the user's word again (`CLAUDE.md`, `AGENTS.md` section 9.2). They stay as the
 record of what ran on whose word, and of how each word was read.
 
 - the on-policy study (user, 2026-11-26, section 1.5): any number of 8-GPU trainings in `dev`, at most two jobs at a

@@ -20,7 +20,7 @@ Every test with the CTest label `golden` has a golden update mode (`SPC_UPDATE_G
 format and keeping the inputs they hold, then compares as usual. The script runs those tests in that mode, then the
 suite normally, and lists the changed files. Review the diff like code: it is the change in behaviour. A regenerated
 golden pins this repository's earlier results, no longer the reference's; for the simulator traces that is a
-departure from the reference, which needs the user's decision (README.md section 3, the simulator's rule).
+departure from the reference, which needs the user's decision (AGENTS.md section 3, the simulator's rule).
 
 On unchanged code an update run rewrites every file byte for byte (checked 2026-11-26 family by family), except:
 - comment lines and provenance keys that named the exporter now name the writing test;
@@ -93,4 +93,4 @@ forward outputs, and `policy_small`'s gradient is then the minibatch's). In the 
 against the files as they are when it runs; the normal run after it checks everything against the final files.
 
 Production-size goldens of the policy tests lived in `tests/golden_large/` (outside git) until 2026-11-25; nothing
-reads them any more (README.md section 2.2).
+reads them any more (AGENTS.md section 2.2).

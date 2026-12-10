@@ -31,14 +31,14 @@
 #   THREADS_PER_NODE    simulation workers (default: the worker's, one per CPU); each needs about 1 GB with its server
 #   WORKER (forked_pool)  nuPlan's worker: forked_pool (this repository's, cosim/nuplan_worker.py: workers forked
 #                       from the simulation's process), ray_distributed (nuPlan's own default; the same scores) or
-#                       sequential (one process; its scores differ slightly from the others', README.md section 8.3)
+#                       sequential (one process; its scores differ slightly from the others', AGENTS.md section 8.3)
 #   STAGE_DIR           a folder on storage of this node (the kesai script: /dev/shm, the job's memory). What the
 #                       simulations read is copied into a new folder there and read from it: the split's scenario
 #                       databases (when cosim/nuplan_<SPLIT>_logs.txt names its logs: 87 GB for val14_split), the
 #                       maps, the city bins, the model with its settings, and the planner's server with the libraries
 #                       it loads from outside the system's folders. The folder is removed at the end.
 #                       Empty: everything is read where it is, which on a shared file system and with hundreds of
-#                       workers is several times slower (README.md section 8.1)
+#                       workers is several times slower (AGENTS.md section 8.1)
 #   LIMIT_TOTAL_SCENARIOS, SCENARIO_TOKENS  scenario_filter.limit_total_scenarios / .scenario_tokens
 #   COSIM_OBS_HTML (infractions)  replay pages of what the policy saw: all | failures | infractions | 0
 #   COSIM_OBS_HTML_MAX_SCORE (0.9)  failures: the scenarios scoring below this
@@ -111,7 +111,7 @@ case "$WORKER" in
     *) echo "WORKER must be forked_pool, ray_distributed or sequential, got '$WORKER'"; exit 1 ;;
 esac
 
-# Not in the reference: copies on this node of what the simulations read (STAGE_DIR; README.md section 8.1). nuPlan
+# Not in the reference: copies on this node of what the simulations read (STAGE_DIR; AGENTS.md section 8.1). nuPlan
 # opens the scenario's database anew for every query, about 1,500 times a scenario, and every worker loads maps, a
 # city bin and the model: with hundreds of workers on a shared file system that time goes to the kernel (74 % of a
 # kesai node's CPU time, 81 ms a query against 1 ms from a local disk).

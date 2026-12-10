@@ -45,7 +45,7 @@
 # A long run must keep its binary although this script builds in the checkout it is submitted from: the first
 # start copies the programs into the run directory and a requeued job takes them from there (see below). So
 # several runs can be submitted from the one checkout, and the checkout can be updated while they train.
-# The settings above train the defaults, which since 2026-12-01 are the best configuration (README.md section 4.3:
+# The settings above train the defaults, which since 2026-12-01 are the best configuration (AGENTS.md section 4.3:
 # the second network design with bf16 heads and one shared backbone, native FP8, Muon). The reference's design is
 # the same command with
 #          policy.backbone_activation=gelu extensions.encoder_norm=layer_norm policy.fp32_heads=true train.tf32=false
@@ -126,7 +126,7 @@ fi
 # 190 s each for the 67 GB store of the nuPlan train split, from a copy in /dev/shm 2 s (jobs 13172 and 13174). So
 # the job copies the store into its /dev/shm (Slurm gives every job a private one on each of its nodes and removes it
 # with the job; tools/stage_log_replay_store.sh) and hands the trainer the copy in a last setting, which wins. The
-# copy's pages count against the job's memory: --mem must hold the store on top of the ranks (README.md section 12).
+# copy's pages count against the job's memory: --mem must hold the store on top of the ranks (AGENTS.md section 12).
 # LOG_REPLAY_STAGE=no reads the store where it is. Tried on one node (job 13176); the copy on each of two nodes is not.
 stage_settings=()
 staged=""

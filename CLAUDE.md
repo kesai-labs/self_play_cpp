@@ -2,7 +2,9 @@
 
 C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training time.
 
-**Read README.md before doing anything**: always its introduction, section 3 (the repository map) and section 12 (what is running or open), and section 2 before you build, run or submit anything. The reference is in `docs/`, one file per topic, under the section numbers it had in README.md (the table at the top of README.md maps them, so "README.md section 9.2" is section 9.2 of `docs/cluster.md`). Read the file you work on: `docs/training.md` before you change what is trained, `docs/cluster.md` before anything on the cluster, `docs/decisions.md` before you change a default or ask the user something they may have decided, `docs/results.md` before you judge a run. Together they hold the results, how to build, run and evaluate, what development found out about speed, exactness, evaluation and the cluster, the user's decisions and what is open. Keep them current as you work: put what you measure and what is decided into the file of its topic, or into the module's `README.md`. They are a reference, not a diary: what a piece of work tried in which order, with its job numbers and the user's words, goes into `docs/history/<topic>.md`, which nobody reads by default (`docs/history/README.md`). Section 12 holds at most five lines for each open or running item and a pointer to its log; remove an entry when it is settled. The test `test_readme_status_size` fails when section 12 grows beyond 15,000 bytes or README.md beyond 50,000 (user, 2026-12-09, to moving the logs out: "ok do it", and to the 2,600 lines left: "seems a lot"; the README had grown to 538 KB, 235 KB of it section 12).
+**Read AGENTS.md before doing anything**: always its introduction, section 3 (the repository map) and section 12 (what is running or open), and section 2 before you build, run or submit anything. The reference is in `docs/`, one file per topic, under the section numbers it had in AGENTS.md (the table at the top of AGENTS.md maps them, so "AGENTS.md section 9.2" is section 9.2 of `docs/cluster.md`). Read the file you work on: `docs/training.md` before you change what is trained, `docs/cluster.md` before anything on the cluster, `docs/decisions.md` before you change a default or ask the user something they may have decided, `docs/results.md` before you judge a run. Together they hold the results, how to build, run and evaluate, what development found out about speed, exactness, evaluation and the cluster, the user's decisions and what is open. Keep them current as you work: put what you measure and what is decided into the file of its topic, or into the module's `README.md`. They are a reference, not a diary: what a piece of work tried in which order, with its job numbers and the user's words, goes into `docs/history/<topic>.md`, which nobody reads by default (`docs/history/README.md`). Section 12 holds at most five lines for each open or running item and a pointer to its log; remove an entry when it is settled. The test `test_agents_md_size` fails when section 12 grows beyond 15,000 bytes or AGENTS.md beyond 50,000 (user, 2026-12-09, to moving the logs out: "ok do it", and to the 2,600 lines left: "seems a lot"; the file, `README.md` until 2026-12-10, had grown to 538 KB, 235 KB of it section 12).
+
+`README.md` is the introduction for human readers (user, 2026-12-10: "a small file written for humans giving a brief introudction what this repo does and achieved"): one page, nothing an agent needs. Its numbers are those of `docs/results.md`: when one of them changes there, change it in `README.md` too.
 
 ## Hard rules
 - No sudo, not even as a probe. Hand the user the exact command if root is needed.
@@ -32,7 +34,7 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
   folder; the environments and checkouts they use outside of it are only read.
 - A full run evaluates itself: its training job runs the evaluations one after the other once the training has
   finished (user, 2026-12-06: "also in the future can you start evals alls on the same job as the train sequentially
-  then they dont need to requeue"): submit it with `EVALUATE=1` and `--mem=0` (README.md section 2). The evaluations
+  then they dont need to requeue"): submit it with `EVALUATE=1` and `--mem=0` (AGENTS.md section 2). The evaluations
   of a run that has already ended are submitted all at once and run in parallel in `dev` (user, 2026-11-23: "You can
   let them run in parallel on the dev partition"): `eval/scripts/kesai/submit_run_evals.sh`.
 - A benchmark is driven as it is (user, 2026-12-09: "we definetly don't drop scenarios or hack the benchmark in any other way", and "If there is an issue with parking we work on the
@@ -66,7 +68,7 @@ C, C++ and CUDA port of the OpenGigaFlow PPO trainer, with no Python at training
   - The sub-agent knows only what its prompt says: give it the goal, the files, the exact commands, the rules of this file
     that apply and what done looks like. Check what comes back (read the diff, run the tests) before relying on it.
   - Not for a handful of tool calls (the briefing costs more than the task); one sub-agent per task, no fan-outs.
-- The user will not buy usage credits: avoid broad research fan-outs and keep README.md current (section 12 for what is running or open), so work can resume after a usage-limit stop.
+- The user will not buy usage credits: avoid broad research fan-outs and keep AGENTS.md current (section 12 for what is running or open), so work can resume after a usage-limit stop.
 
 ## Git
 - Development happens on `main`.

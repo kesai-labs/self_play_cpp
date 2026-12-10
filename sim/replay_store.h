@@ -196,7 +196,7 @@ SimReplayStore *sim_replay_store_open(const char *path, char *error, size_t erro
 /* Why at once and not as the steps read the tapes: a page of a file mapping is mapped by the first read that finds
  * it missing, in a page fault. Most file systems map the 16 pages around it in the same fault; CephFS maps one, and
  * the faults of all processes on the file wait for each other. On the store of the nuPlan train split (67 GB, 16.4
- * million pages; README.md section 12, jobs 13166 and 13169) one thread took 3.2 million faults in its first 3,000
+ * million pages; AGENTS.md section 12, jobs 13166 and 13169) one thread took 3.2 million faults in its first 3,000
  * steps of 1,024 rows and a step 5.3 ms instead of 4.3, and with the 120 simulator threads of two ranks faulting
  * the first epoch took five times as long as the seventh. Here one thread per process maps them before any step:
  * 7 s for that store from CephFS, 190 s each for eight processes at once (job 13172; sim/README.md). */

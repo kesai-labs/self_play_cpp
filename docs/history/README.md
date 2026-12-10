@@ -1,13 +1,13 @@
 # docs/history
 
 The logs of pieces of work (what was tried and found, in the order it happened, with run and job numbers and the
-user's words) and the detail of studies that have ended. Nobody reads these by default. `README.md` in the repository's root holds what is true now, and its
+user's words) and the detail of studies that have ended. Nobody reads these by default. `AGENTS.md` in the repository's root holds what is true now, and its
 section 12 has at most five lines for each open or running item, with a pointer to a file here.
 
 Read a file when you need the detail behind a result, a default or a comment in the code that cites it. A citation
 names the file and a title in quotes: search the file for the title. To find a run: `grep -rn k_0127_1000 docs/history`.
 
-Write here, not into `README.md`, what a piece of work tried in which order: one file per topic, a new file for a
+Write here, not into `AGENTS.md`, what a piece of work tried in which order: one file per topic, a new file for a
 new topic, a line for it in the table below.
 
 | File | What it logs | Written |
@@ -25,6 +25,6 @@ new topic, a line for it in the table below.
 | `muon_study.md` | Muon against AdamW, point by point, with "Fewer than 500 B samples" and the evaluations (section 1.6 keeps the verdict) | 2026-11-26 to 12-03 |
 | `carl_reward.md` | The CaRL-style reward's four runs and the lane-centre rate under it (section 1.3 keeps the verdict) | 2026-11-28 to 12-01 |
 
-The first seven files were section 12 of `README.md` until 2026-12-09 and came here unchanged, in this order. The
+The first seven files were section 12 of `AGENTS.md` until 2026-12-09 and came here unchanged, in this order. The
 last four came out of its sections 9.2, 1.5, 1.6 and 1.3 the same day, also unchanged. The development log of the port
-itself (2026-11-20 to 25) is `PLAN.md` in git history: `README.md` section 13.
+itself (2026-11-20 to 25) is `PLAN.md` in git history: `AGENTS.md` section 13.

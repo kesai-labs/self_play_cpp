@@ -22,22 +22,22 @@ struct RemovedSetting {
     std::string_view note;
 };
 constexpr std::string_view HIGH_SPEED_NOTE =
-    "was removed on 2026-12-08: an experiment of the high-speed work that brought nothing (README.md section 12, \"The Town06 "
+    "was removed on 2026-12-08: an experiment of the high-speed work that brought nothing (AGENTS.md section 12, \"The Town06 "
     "test\")";
 constexpr std::string_view COLLISION_RULE_NOTE =
     "was removed on 2026-12-08: every collision of the replay ego counts; policies trained without some of them drove less "
-    "safely (README.md section 12, \"The stop at the last goal\")";
+    "safely (AGENTS.md section 12, \"The stop at the last goal\")";
 constexpr std::string_view COMFORT_BOUNDS_NOTE =
     "was removed on 2026-12-08: the comfort term's bounds are the reference's; run k_0147_1000 with 4.05 m/s^2 drove half as far per "
-    "infraction as k_0132_1000 (README.md section 12)";
+    "infraction as k_0132_1000 (AGENTS.md section 12)";
 constexpr std::string_view LOG_END_NOTE =
     "was removed on 2026-12-09: an experiment on what the end of a replay log is worth that brought nothing; run k_0153_1000 "
-    "with finite episodes held the human's speed on highways and lost score in nuPlan and self-play (README.md section 12, "
+    "with finite episodes held the human's speed on highways and lost score in nuPlan and self-play (AGENTS.md section 12, "
     "\"What a log's end is worth\")";
 constexpr std::array<RemovedSetting, 18> REMOVED_SETTINGS = {{
     {"extensions.optimizer",
      "was removed on 2026-12-01: every run steps the hidden layers' weight matrices with Muon and the other parameters "
-     "with AdamW (extensions.muon_*, train.adam_*; README.md section 4.2)"},
+     "with AdamW (extensions.muon_*, train.adam_*; AGENTS.md section 4.2)"},
     {"extensions.overspeed_reward_scale", HIGH_SPEED_NOTE},
     {"extensions.crashed_agent_seconds", HIGH_SPEED_NOTE},
     {"extensions.light_traffic_maps", HIGH_SPEED_NOTE},
@@ -49,10 +49,10 @@ constexpr std::array<RemovedSetting, 18> REMOVED_SETTINGS = {{
     {"extensions.log_replay_excuse_hits_from_behind", COLLISION_RULE_NOTE},
     {"extensions.log_replay_next_scenario_at_route_end",
      "was removed on 2026-12-08: run k_0130_1000 with it was worse than k_0129_1000 with "
-     "extensions.log_replay_truncate_at_route_end (README.md section 12)"},
+     "extensions.log_replay_truncate_at_route_end (AGENTS.md section 12)"},
     {"extensions.adv_filter_quantile",
      "was removed on 2026-12-08: the advantage filter's threshold follows the largest |advantage|; run k_0131_1000 with a quantile "
-     "was no better than k_0130_1000 (README.md section 12, \"The filter on a quantile\")"},
+     "was no better than k_0130_1000 (AGENTS.md section 12, \"The filter on a quantile\")"},
     {"env.comfort_max_brake_mps2", COMFORT_BOUNDS_NOTE},
     {"env.comfort_max_lateral_mps2", COMFORT_BOUNDS_NOTE},
     {"extensions.log_replay_end_value", LOG_END_NOTE},
@@ -414,7 +414,7 @@ std::string config_truncation_value_max_text(const TrainerConfig &config) {
     if (!changed.empty()) {
         text += std::format("; WARNING: 30 was chosen for env.reward_goal={}, env.reward_mode=gigaflow, "
                             "train.normalize_rewards=false and train.gamma={}, and this run has {}: check that the "
-                            "bound is still above the values a healthy run pays (README.md section 4.2)",
+                            "bound is still above the values a healthy run pays (AGENTS.md section 4.2)",
                             TRUNCATION_VALUE_MAX_CHOSEN_FOR_REWARD_GOAL, TRUNCATION_VALUE_MAX_CHOSEN_FOR_GAMMA, changed);
     }
     return text;

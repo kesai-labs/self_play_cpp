@@ -10,10 +10,10 @@ set_tests_properties(test_cluster_train_evaluations PROPERTIES LABELS "cpu" TIME
 add_test(NAME test_regenerate_goldens
          COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_regenerate_goldens.sh" "${CMAKE_SOURCE_DIR}")
 set_tests_properties(test_regenerate_goldens PROPERTIES LABELS "cpu" TIMEOUT 30)
-# README.md stays the short entry file (at most 50,000 bytes, its section 12 at most 15,000), and the docs/ files it names exist.
-add_test(NAME test_readme_status_size
-         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_readme_status_size.sh" "${CMAKE_SOURCE_DIR}")
-set_tests_properties(test_readme_status_size PROPERTIES LABELS "cpu" TIMEOUT 30)
+# AGENTS.md stays the short entry file (at most 50,000 bytes, its section 12 at most 15,000), and the docs/ files it names exist.
+add_test(NAME test_agents_md_size
+         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_agents_md_size.sh" "${CMAKE_SOURCE_DIR}")
+set_tests_properties(test_agents_md_size PROPERTIES LABELS "cpu" TIMEOUT 30)
 
 if(NOT SPC_ENABLE_CUDA)
     return()

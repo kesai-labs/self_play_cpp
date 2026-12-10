@@ -3,7 +3,7 @@
 // section in sim/sim_env_config.h, which the simulator shares). Names and order equal the reference YAML
 // (PufferDrive/opengigaflow/config/opengigaflow.yaml), and so do the defaults except the design's, the sample
 // budget and the training data: since 2026-12-01 (the user: "Make the best config the default") they give this
-// trainer's best configuration, the one of run k_0109_3000 (README.md section 4.3): ReLU trunk, RMSNorm encoders, bf16
+// trainer's best configuration, the one of run k_0109_3000 (AGENTS.md section 4.3): ReLU trunk, RMSNorm encoders, bf16
 // heads, one shared network, native FP8 and Muon; since 2026-12-04 with 300 B samples instead of 1 T, run
 // k_0117_3000's; since 2026-12-07 with log replay on the nuPlan train split and red lights counted by lane, run
 // k_0127_1000's (the user: "make k_0127_1000 the new default values"). config_set_reference_design() gives the
@@ -117,7 +117,7 @@ struct TrainConfig {
     // self-play's alone). It is the last step a run logs. 375 B: with the default log replay 300 B self-play steps
     // and 75 B replay steps, the training of the 300 B before that day (300 B since 2026-12-04, the user: "Make the
     // config of this run the default (using 300 B samples)", run k_0117_3000: the training return of AdamW's 1 T
-    // runs in 2 h 13 min on 8 GPUs; README.md section 1.6). Without log replay all 375 B are self-play's: that
+    // runs in 2 h 13 min on 8 GPUs; AGENTS.md section 1.6). Without log replay all 375 B are self-play's: that
     // run's budget is train.total_timesteps=300000000000. The reference's is 1 T (1000000000000).
     [[=cfg::positive]] int64_t total_timesteps = 375000000000;
     [[=cfg::nonnegative]] double learning_rate = 0.0005;
@@ -240,7 +240,7 @@ struct ExtensionConfig {
     //           shared_network=true, and policy.backbone_hidden_size and the sum of the six encoder widths
     //           (policy.*_input_size) as multiples of 128.
     Fp8ScalingKind fp8_scaling = Fp8ScalingKind::tensor_sticky;
-    // The optimizer (README.md section 4.2) is Muon for the weight matrices of the hidden layers (policy/policy.hpp,
+    // The optimizer (AGENTS.md section 4.2) is Muon for the weight matrices of the hidden layers (policy/policy.hpp,
     // policy_hidden_matrices: the encoders' second layers, the trunk, the heads' first layers) and AdamW (the
     // train.adam_* settings) for the rest (the encoders' first layers, which read the observations, the heads' output
     // layers, biases and norm weights), the split of frontier LLM trainings (Moonshot's Moonlight and Kimi K2,
@@ -248,27 +248,27 @@ struct ExtensionConfig {
     // decoupled weight decay) with PufferLib 5.0's coefficient schedule (gpu/muon.hpp), at train.learning_rate and its
     // schedule, with muon_weight_decay, from the gradient clipped as for AdamW. It came as the user's ablation of
     // 2026-11-26, as the value muon of the setting extensions.optimizer, whose other value adamw stepped every parameter
-    // with AdamW as the reference does; Muon ended 10 % higher in return (README.md section 1.3), and the setting was
+    // with AdamW as the reference does; Muon ended 10 % higher in return (AGENTS.md section 1.3), and the setting was
     // removed on 2026-12-01 (the user: "you can remove the old option"). Trainer states record the optimizer, and one
     // of AdamW is refused (ppo/checkpoint.hpp).
     // Muon's momentum coefficient. 0.98 by the user's decision of 2026-12-01, the best of the Muon study on job 10770's
-    // configuration (README.md section 1.3; final return over the last 100 epochs): 0.98 6.263 on two seeds, 0.95
+    // configuration (AGENTS.md section 1.3; final return over the last 100 epochs): 0.98 6.263 on two seeds, 0.95
     // (torch.optim.Muon's and PufferLib 5.0's default) 6.217 on three, 0.9 6.074, 0.99 6.235.
     [[=cfg::probability]] double muon_momentum = 0.98;
     // The RMS of a Muon step per element, in units of the learning rate: the orthogonalised update of a [rows][cols]
     // matrix is multiplied by muon_update_rms * sqrt(max(rows, cols)) (Moonshot's rule, arXiv 2502.16982, which lets
     // Muon take AdamW's learning rate and weight decay). Moonshot's 0.2 was the RMS of AdamW's steps in their LLM
     // trainings; this trainer's AdamW steps on the same matrices have an RMS of 0.33 to 0.48, 0.73 on the critic head's
-    // first layer and 0.39 weighted by size (job 10770's final trainer state, README.md section 4.2), so 0.4 keeps the
+    // first layer and 0.39 weighted by size (job 10770's final trainer state, AGENTS.md section 4.2), so 0.4 keeps the
     // step size of the baseline. The Muon study kept it: 0.2 6.044, 0.4 6.217, 0.6 6.224, 0.8 6.203.
     [[=cfg::positive]] double muon_update_rms = 0.4;
     // Muon's decoupled weight decay: each step multiplies its matrices by 1 - learning rate * muon_weight_decay.
     // null = train.adam_weight_decay. The AdamW parameters keep train.adam_weight_decay either way. The Muon study
     // kept null (0.01): 0 ended at 6.150, 0.1 at 6.205.
     [[=cfg::nonnegative]] std::optional<double> muon_weight_decay;
-    // Log-replay training (user, 2026-12-04; README.md section 12; not in the reference). false: the self-play
+    // Log-replay training (user, 2026-12-04; AGENTS.md section 12; not in the reference). false: the self-play
     // training, bit for bit as without the option. true, the default since 2026-12-07 (run k_0127_1000's settings,
-    // README.md section 4.3): every env batch gets log-replay workers beside its self-play workers
+    // AGENTS.md section 4.3): every env batch gets log-replay workers beside its self-play workers
     // (env/env_pool.hpp, EnvPoolConfig::replay_workers_per_batch). A replay worker has
     // env.num_agents sub-environments of one agent each: the ego of a logged scenario, which the policy drives,
     // among the scenario's other agents, which replay their logs and do not react (sim/replay_tape.h); every
@@ -284,7 +284,7 @@ struct ExtensionConfig {
     // (src/replay/README.md). A relative path is resolved as env.map_dir is (runtime.resource_root, else the
     // repository's root). The default is the store of the nuPlan train split and NuRec's train scenes in the cluster's
     // project folder (67.5 GB; run k_0129_1000's, until 2026-12-07 nuPlan's alone); where there is none, as on the dev PC,
-    // a training needs extensions.log_replay=false or another store (the dev PC's: README.md section 2.3).
+    // a training needs extensions.log_replay=false or another store (the dev PC's: AGENTS.md section 2.3).
     [[=cfg::nonempty]] std::string log_replay_store_dir = "experiments/log_replay_store_nuplan_nurec";
     // Replay agent steps per self-play agent step (user, 2026-12-04: 75 B replay steps beside the 300 B of
     // self-play). An env batch gets round(log_replay_ratio * its self-play workers) replay workers, at least one:
@@ -314,14 +314,14 @@ struct ExtensionConfig {
     // there ends the episode as the log's end does, a truncation: the goal is still in the last observation, its
     // env.reward_goal is not paid, and the critic's value of that observation stands for both and what would follow;
     // log_replay_retire_at_route_end is then not read. false: that setting decides. With its terminal a policy learns to
-    // avoid the goal at its route's end (README.md section 12, "The ego that avoids its last goal"; sim/README.md,
+    // avoid the goal at its route's end (AGENTS.md section 12, "The ego that avoids its last goal"; sim/README.md,
     // "truncate_at_route_end"). On by default since 2026-12-07 (user: "k_0129_1000 seems superior to 128 so it can become the
     // new default").
     bool log_replay_truncate_at_route_end = true;
     // The replay ego's top speed (C_vel times env.base_max_speed_mps, drawn per episode). false: as drawn, the reference's
     // replay: where the log is faster, the ego's first step cuts the log's speed to it, in 65 % of NuRec's highway episodes
     // from 28 to 16 m/s on average, in front of recorded cars that do not brake. true (the default since 2026-12-08, as run
-    // k_0151_1000 trained): at least 1.1 times the fastest speed of the log (sim_api.h, SimTapeOptions; README.md section 12,
+    // k_0151_1000 trained): at least 1.1 times the fastest speed of the log (sim_api.h, SimTapeOptions; AGENTS.md section 12,
     // "The slow car on the highway").
     bool log_replay_top_speed_covers_log = true;
     // With env.parking_goal_share: the share of the replay ego's goal sets whose last goal is a parking goal, in place of
@@ -329,7 +329,7 @@ struct ExtensionConfig {
     // Not read without env.parking_goal_share.
     [[=cfg::probability]] double log_replay_parking_goal_share = 0.0;
     // The spacing of the replay ego's goals along its route, in m (user, 2026-12-06: "implement the change with the
-    // goals"; README.md section 12). Each goal lies a distance drawn uniformly from [min, max] along the route beyond
+    // goals"; AGENTS.md section 12). Each goal lies a distance drawn uniformly from [min, max] along the route beyond
     // the one before, the first beyond the ego, as env.min_goal_spacing and env.max_goal_spacing space them, which stay
     // self-play's. null: env's, the reference's replay (20 to 200 m); 35 to 350 m are the default since 2026-12-07
     // (run k_0125_1000's, then k_0127_1000's). With the same spacing replay pays more than twice
@@ -340,7 +340,7 @@ struct ExtensionConfig {
     [[=cfg::nonnegative]] std::optional<double> log_replay_min_goal_spacing = 35.0;
     [[=cfg::positive]] std::optional<double> log_replay_max_goal_spacing = 350.0;
     // Which red lights count in training, in self-play and in log replay (user, 2026-12-06: "the challenge is to have
-    // a red light infraction test that cant be cheated and has (almost) no false positive"; README.md section 12,
+    // a red light infraction test that cant be cheated and has (almost) no false positive"; AGENTS.md section 12,
     // "Red lights in the logged scenes"). lines: the reference's, every red light whose stop line, extended by 15 m
     // beyond either end, lies within the agent's footprint; on maps with a light per lane or movement (nuPlan's) it
     // counts the lights of the neighbouring lanes and the other movements of the agent's own line. lanes: the same
@@ -348,11 +348,11 @@ struct ExtensionConfig {
     // (CARLA's maps: the reference's verdicts), else by the movement lane the agent takes past the line
     // (sim/fast_step.h, "Red lights by lane"); an agent on no lane is held to the reference's check. lanes is the
     // default since 2026-12-07 (run k_0127_1000's); until that day lanes counted an entry into a red light's movement
-    // lane past its line instead (k_0126_3000; README.md section 12). The evaluations keep the reference's.
+    // lane past its line instead (k_0126_3000; AGENTS.md section 12). The evaluations keep the reference's.
     RedLightRule red_light_rule = RedLightRule::lanes;
     // The most of the critic's value that a truncated step pays: its reward gets gamma * min(V(last observation),
     // this) instead of gamma * V (train.use_value_bootstrapping, which it needs). null (the default): all of it, as
-    // in the reference. Ours, after run k_0154_1000 (user, 2026-12-09; README.md section 4.2): a log-replay episode
+    // in the reference. Ours, after run k_0154_1000 (user, 2026-12-09; AGENTS.md section 4.2): a log-replay episode
     // ends by truncation after about 66 steps, so 94 % of its first value is the value paid at its end, the critic's
     // own. In a scene whose passes earn next to nothing that value has no other source; there it ran away to 600, and
     // its advantages starved the advantage filter of every rank. A bound stops that. It does not make the scene's

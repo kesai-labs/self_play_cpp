@@ -329,7 +329,7 @@ TEST_CASE(the_budget_counts_the_replay_rows) {
     CHECK_EQ(lines_of(file_text(dir + "/metrics.jsonl")).size(), 3u);
 }
 
-// The defaults are run k_0129_1000's settings since 2026-12-07 (README.md section 4.3): the best configuration's design
+// The defaults are run k_0129_1000's settings since 2026-12-07 (AGENTS.md section 4.3): the best configuration's design
 // with log replay beside self-play, only starts on the road, the route's end as a truncation, the replay ego's goals 35 to
 // 350 m apart, and red lights counted by lane; since 2026-12-08 with a replay ego whose top speed covers its log (run
 // k_0151_1000's). They train reproducibly bit for bit; only the store and its datasets' weights are the test's.

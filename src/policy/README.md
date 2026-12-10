@@ -261,7 +261,7 @@ the FP8 instruction's at the same instruction rate, 1,968 against 972 TFLOP/s on
   code's earlier results instead of PyTorch's. `small` is a random 64-wide policy of the reference design;
   `small_relu`, `small_design2`, `small_design2_bf16_heads` and `small_relu_bf16_heads(_unequal)` are the other
   designs, `small_relu_bf16_heads_shared` and `small_design2_bf16_heads_shared` the shared ones (in git, 0.9 to 1.9
-  MB each). Gone: the production-size files (`full_*`, README.md section 2.2), and on 2026-11-26 `small_dense` and
+  MB each). Gone: the production-size files (`full_*`, AGENTS.md section 2.2), and on 2026-11-26 `small_dense` and
   `small_rms`, which only measured the fused encoders against PyTorch's module encoders and `torch.nn.RMSNorm`
   (measured distances: `test_policy_parity.cpp`'s comment on the second design).
 - The shared network is tested twice in `test_policy_parity.cpp` (`tests/policy/shared_network_twin.hpp`). Against

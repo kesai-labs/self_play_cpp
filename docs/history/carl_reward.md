@@ -1,8 +1,8 @@
 # A CaRL-style reward (`env.reward_mode=carl`)
 
-Moved out of `README.md` section 1.3 on 2026-12-09 as it stood. Nobody reads it by default: that section keeps the
+Moved out of `AGENTS.md` section 1.3 on 2026-12-09 as it stood. Nobody reads it by default: that section keeps the
 verdict, this file the detail behind it (settings, runs, jobs, numbers, the user's words). Where the two differ,
-the section is right. "Section N" in the text is a section by the number it had in `README.md`: the table at the top of `README.md`
+the section is right. "Section N" in the text is a section by the number it had in `AGENTS.md`: the table at the top of `AGENTS.md`
 says which file holds it.
 
 - **A CaRL-style reward** (`k_0101_3000` against job 10770, same command and seed with `env.reward_mode=carl`,

@@ -48,7 +48,7 @@
 namespace spc::gpu {
 
 // The cuBLASLt plans a device keeps: one per product, shape and row count. A training with a fixed minibatch needs a
-// few dozen. One whose minibatch is all kept rows of a rollout (one optimizer step per rollout, README.md section
+// few dozen. One whose minibatch is all kept rows of a rollout (one optimizer step per rollout, AGENTS.md section
 // 12) meets new row counts every epoch: a full cache is emptied and plans are made again when they are needed, one
 // heuristic query each. A plan made again for the same shape picks the same algorithm, so results keep their bits.
 constexpr size_t LINEAR_MAX_PLANS = 256;

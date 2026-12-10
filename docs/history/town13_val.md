@@ -227,7 +227,7 @@ list (one file apart, `docs/history/highway_130.md` of another session): zero wa
 skips `eval_python_tests` on the cluster; on the dev PC 218 of the job and cosim tests pass and 1 fails, as before
 this work (`test_nuplan_job`, the shell's `LD_LIBRARY_PATH`).
 
-Left behind, none of it deleted (deleting scratch trees is not approved, README.md section 12):
+Left behind, none of it deleted (deleting scratch trees is not approved, AGENTS.md section 12):
 
 - cluster, `experiments/scratch/trees/town13_eval` (6.0 GB): the tree with its build. Not needed once the clone has
   the commit.

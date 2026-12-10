@@ -2,7 +2,7 @@
 """Where is a process that hangs? Prints the code addresses on its main thread's stack.
 
 For a rank of a training that makes no progress on a node without a debugger for host code (the cluster's nodes have
-no gdb, and `perf record` on a process of another job step was refused there; README.md section 6.12). Reads the stack of the process's main thread from
+no gdb, and `perf record` on a process of another job step was refused there; AGENTS.md section 6.12). Reads the stack of the process's main thread from
 /proc/<pid>/mem: no ptrace attach, the process keeps running. That needs the same user and
 /proc/sys/kernel/yama/ptrace_scope 0.
 
@@ -22,7 +22,7 @@ The trainer is not position independent, so a value in `spc_train` is the addres
 
 (`srun` hands its standard input to the step: in a script, give every other `srun` `< /dev/null`.)
 A rank that waits for the GPU shows a CUDA call at the end of its chain (cudaStreamSynchronize, cudaLaunchKernel,
-cublasLtMatmul). Which kernel its GPU runs is a question for cuda-gdb (README.md section 6.12).
+cublasLtMatmul). Which kernel its GPU runs is a question for cuda-gdb (AGENTS.md section 6.12).
 """
 import struct
 import sys

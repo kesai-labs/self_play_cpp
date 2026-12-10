@@ -478,7 +478,7 @@ at every step, each time with `reward_goal`, until the episode ends (up to 66 st
 where a goal is worth 1). With the option, reaching that goal ends the ego's episode: the step has the goal's
 reward, and the ego is removed as at the route's end (mask 0 and a terminal; the reference's
 `generate_new_goals_from_route`, which c_step calls to regenerate the goals, is replaced in `fast_step.h` and falls
-back to the reference's for everything else). The first full run with log replay (`k_0123_1000`, README.md section
+back to the reference's for everything else). The first full run with log replay (`k_0123_1000`, AGENTS.md section
 12) had it off.
 
 **`truncate_at_route_end`** (`SimTapeOptions`; off by default, on in a training since 2026-12-07,

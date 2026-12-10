@@ -1,8 +1,8 @@
 # The Muon study: Muon against AdamW
 
-Moved out of `README.md` section 1.6 on 2026-12-09 as it stood. Nobody reads it by default: that section keeps the
+Moved out of `AGENTS.md` section 1.6 on 2026-12-09 as it stood. Nobody reads it by default: that section keeps the
 verdict, this file the detail behind it (settings, runs, jobs, numbers, the user's words). Where the two differ,
-the section is right. "Section N" in the text is a section by the number it had in `README.md`: the table at the top of `README.md`
+the section is right. "Section N" in the text is a section by the number it had in `AGENTS.md`: the table at the top of `AGENTS.md`
 says which file holds it.
 
 # 1.6 Muon against AdamW

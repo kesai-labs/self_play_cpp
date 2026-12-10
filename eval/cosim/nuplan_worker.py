@@ -6,7 +6,7 @@ simulations, one call of map() each. Every map() forks its own workers from this
 ends them when its tasks are done. A worker therefore starts with every module this process has imported and with the
 maps of the scenarios, which map() loads once before it forks, and reads neither from the file system again.
 
-Why not Ray, nuPlan's default (README.md section 8.1): each Ray worker is a new Python process that imports nuPlan and
+Why not Ray, nuPlan's default (AGENTS.md section 8.1): each Ray worker is a new Python process that imports nuPlan and
 loads the maps it meets by itself, hundreds at once from the shared file system. On the cluster that took two
 minutes before the first scenario and a part of every first scenario of a worker.
 

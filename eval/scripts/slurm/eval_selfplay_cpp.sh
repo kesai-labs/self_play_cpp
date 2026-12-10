@@ -33,7 +33,7 @@
 #                                job; RENDER_FILTER= for none
 #   MAX_RENDERED_FAILURES        pages per shard at most, the first failed episodes (default: spc_eval's, 10; not in
 #                                the Python job, which rendered every one); null for every one. A weak policy's pages
-#                                once filled the cluster's home quota (README.md section 9.3)
+#                                once filled the cluster's home quota (AGENTS.md section 9.3)
 #   SPC_EVAL                     the program; default: this repository's build, made or brought up to date here by
 #                                scripts/slurm/build_spc_program.sh (under the build folder's lock: the run's other
 #                                evaluations build in the same checkout at once), which needs <repository>/toolchain

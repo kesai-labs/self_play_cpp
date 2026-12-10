@@ -217,7 +217,7 @@ What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `ev
 ## AlpaSim
 
 AlpaSim (NVIDIA's closed-loop simulator on NuRec scenes; the fork in `~/alpasim` with the actor states and the direct
-control in its protocol, its branch `damiano/e2e-corridor-fix` since 2026-12-04: README.md sections 8.3 and 11) calls
+control in its protocol, its branch `damiano/e2e-corridor-fix` since 2026-12-04: AGENTS.md sections 8.3 and 11) calls
 its driver over gRPC, so nothing of AlpaSim imports this repository's code. The
 reference's evaluation used alpasim-training's host and its teacher, a Python driver over the reference's package;
 since 2026-11-24 `spc_alpasim` replaces both (`src/app/alpasim_main.cpp`; the protocol: `third_party/alpasim_grpc`,

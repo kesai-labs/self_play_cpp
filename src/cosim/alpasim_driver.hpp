@@ -121,7 +121,7 @@ AlpasimAppliedCommand alpasim_applied_at_handover(double forward_speed, double y
 // The command for which AlpaSim's car drives `wanted`, the policy's car's steering angle and acceleration, at the end of
 // the next 0.1 s. AlpaSim moves the ego with a dynamic bicycle model (controller/vehicle_model.py at b04a6ad: tyre slip
 // above 5 m/s, steering and acceleration behind lags of 0.1 s), the policy was trained with a kinematic one: with the
-// same steering angle AlpaSim's car turns 11 % less at 10 m/s and half as much at 30 (README.md section 12, "AlpaSim's car is
+// same steering angle AlpaSim's car turns 11 % less at 10 m/s and half as much at 30 (AGENTS.md section 12, "AlpaSim's car is
 // not the training's"). The steering is raised by the model's understeer, and both are sent so far beyond the wanted
 // value that the lags reach it in one step, within +-0.78 rad and -8 to 6 m/s^2. applied: the lags' states, moved on by
 // this command.

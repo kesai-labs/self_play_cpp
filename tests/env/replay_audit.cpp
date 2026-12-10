@@ -1,4 +1,4 @@
-// The scenes of log-replay training measured, not a test (README.md section 12): what the scenes of a scenario store
+// The scenes of log-replay training measured, not a test (AGENTS.md section 12): what the scenes of a scenario store
 // give an ego under the env config of a training's replay workers, and where the goals lie in log replay and in
 // self-play.
 //

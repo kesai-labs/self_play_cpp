@@ -1,4 +1,4 @@
-/* Tape environments of log-replay training (not in the reference; README.md section 12, src/replay/README.md;
+/* Tape environments of log-replay training (not in the reference; AGENTS.md section 12, src/replay/README.md;
  * sim_api.h sim_tape_maps_* and sim_vec_env_*tape*).
  *
  * A tape environment is a sub-environment with one policy-controlled vehicle, the ego, in which every other agent

@@ -1,11 +1,11 @@
 # What is trained
 
-Part of the project's reference, split out of `README.md` on 2026-12-09 unchanged and under the section numbers it
-had there. "Section N" here and anywhere in the repository, also written "README.md section N", is the section with
+Part of the project's reference, split out of `AGENTS.md` on 2026-12-09 unchanged and under the section numbers it
+had there. "Section N" here and anywhere in the repository, also written "AGENTS.md section N", is the section with
 that number:
-1 `docs/results.md`; 2, 3, 12 and 13 `README.md`; 4 `docs/training.md`; 5 and 6 `docs/speed.md`; 7 `docs/numerics.md`;
+1 `docs/results.md`; 2, 3, 12 and 13 `AGENTS.md`; 4 `docs/training.md`; 5 and 6 `docs/speed.md`; 7 `docs/numerics.md`;
 8 `docs/evaluation.md`; 9 `docs/cluster.md`; 10 `docs/toolchain.md`; 11 `docs/decisions.md`
-(the table at the top of `README.md`). Keep this file current as `CLAUDE.md` says.
+(the table at the top of `AGENTS.md`). Keep this file current as `CLAUDE.md` says.
 
 ## 4. What is trained
 
@@ -218,7 +218,7 @@ timesteps to 375B?", section 11): 300 B self-play steps and, at the default rati
 self-play workers, 75 B replay steps. It is the last step a run logs. Until that day the budget counted self-play
 steps alone and was 300 B, which with log replay was the same training: the same 2,236 epochs on 8 GPUs and the same
 schedules, so the defaults still train run `k_0151_1000`'s configuration. What follows from the count:
-- A run with log replay from before that day that this README calls 100 B or 300 B (sections 1 and 12) named
+- A run with log replay from before that day that sections 1 and 12 call 100 B or 300 B named
   self-play steps; the same run is `train.total_timesteps=125000000000` or `375000000000` now.
 - Without log replay every row is self-play's: `extensions.log_replay=false` with the default budget trains 375 B of
   self-play, and run `k_0117_3000`'s training is `train.total_timesteps=300000000000` with it.

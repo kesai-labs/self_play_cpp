@@ -340,7 +340,7 @@ TEST_CASE(a_shared_network_has_one_backbone) {
 // Until commit 249b514 the rule was the reference's (test_policy_flops_count_every_slot_and_skip_observation_gradients
 // in its tests/unit_tests/test_model_flop_utilization.py), which counts those two gradients once per slot as well:
 // an MFU of the reference, or of a run before that commit, compares with this count's after the conversion of
-// README.md, section 1.1.
+// AGENTS.md, section 1.1.
 TEST_CASE(flop_count_follows_the_rule_of_required_products) {
     struct ExpectedFlops {
         double forward, forward_and_backward;

@@ -22,7 +22,7 @@
   34.8 of 35, boundaries 30.0 of 30, partners 17.1 of 20, traffic controls 3.5 of 4) or `half` (every count
   uniform from none to all, the benchmark's rows before that commit; older numbers in the READMEs are on those).
   MFU counts as the trainer does: the products the model requires, with the valid slots of the benchmark's own
-  rows (the line "true model FLOPs" prints them; `PolicyFlops` in `policy/policy.hpp`, root `README.md` section
+  rows (the line "true model FLOPs" prints them; `PolicyFlops` in `policy/policy.hpp`, root `AGENTS.md` section
   5), native products against the FP8 peak. The stage
   table runs the stages one by one; the `inference of ... rows` line below it is the real, overlapped inference
   pass. `spc_bench peak [seconds]` repeats the bf16 and FP8 peak measurements; `spc_bench fp8 [rows] [repeats]`
@@ -70,4 +70,4 @@ Example (dev PC, 32 GB GPU):
         extensions.log_replay=false train.data_dir=experiments/example run_name=example tb=true
 
 (`extensions.log_replay=false`: the defaults train with log replay since 2026-12-07, whose store is on the cluster
-only, README.md section 2.3)
+only, AGENTS.md section 2.3)

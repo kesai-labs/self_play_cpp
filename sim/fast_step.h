@@ -426,7 +426,7 @@ static bool check_red_light_violation_lines(Drive *env, int agent_idx) {
  * light stands for one movement (nuPlan as the converter writes it: a light per lane connector, its line at the
  * connector's start, several on one line), the extension and the shared lines count the lights of the neighbouring
  * lanes and those of the agent's own lane's other movements: of the logged drivers' 27 violations in 200 scenes of the
- * nuPlan train split, 26 were such or the agent standing at its line (README.md section 12, "Red lights in the logged
+ * nuPlan train split, 26 were such or the agent standing at its line (AGENTS.md section 12, "Red lights in the logged
  * scenes").
  *
  * By lane, the footprint test is the reference's, but every red light it finds is kept, and what counts is driving on
@@ -463,7 +463,7 @@ static bool check_red_light_violation_lines(Drive *env, int agent_idx) {
  * light without a free entry would go uncounted. Once a light counts, red_light_latched_idx holds it as the reference's
  * latch does: nothing else counts until the footprint has left its line (a counted agent stops).
  *
- * Earlier versions (README.md section 12). The first (k_0126_3000) counted an agent's entry into a red light's movement
+ * Earlier versions (AGENTS.md section 12). The first (k_0126_3000) counted an agent's entry into a red light's movement
  * lane by the lane association, which in CARLA's junctions names crossing movements' lanes. The second (k_0127_1000,
  * k_0128_1000) judged only the first light in the list whose line came under the footprint, once, at the line; its
  * policy drove over its own red line behind a neighbouring lane's light, around the lines' ends and between the
@@ -1811,7 +1811,7 @@ static bool generate_new_goals_from_route(Drive *env, Agent *agent) {
  * reward and the goals after it, as the critic knows them from every other last goal. Paying the goal as well would
  * count it twice, and with the observation before it nearly the same, the value would grow by a goal at every update.
  * Without this option the ego's episode ends there with a terminal, reward_goal and nothing after it; policies trained
- * so avoid that goal and wait for the log's end, which pays the critic's value (README.md section 12, "The ego that
+ * so avoid that goal and wait for the log's end, which pays the critic's value (AGENTS.md section 12, "The ego that
  * avoids its last goal"). An infraction in the same step comes first: compute_metrics returns before the goal check. */
 static void compute_rewards(Drive *env, int i) {
     SimFastEnv *context = t_sim_fast_env;

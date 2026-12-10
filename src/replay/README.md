@@ -1,6 +1,6 @@
 # src/replay: the data of log-replay training
 
-Host C++ (library `spc_replay`, program `spc_replay_pack` in `src/app`). Log-replay training (README.md sections 11
+Host C++ (library `spc_replay`, program `spc_replay_pack` in `src/app`). Log-replay training (AGENTS.md sections 11
 and 12) adds sub-environments in which one vehicle, the ego, is the policy's and every other agent replays a logged
 scenario. This module turns converted nuPlan and NuRec scenarios into the one file those sub-environments read, the
 **scenario store**. The simulator's side (reading the store, the tape environment) is in `sim/`.
@@ -10,7 +10,7 @@ State (2026-12-05): the store, its packer, the tape environment that plays the s
 `src/ppo/README.md`, "Log replay") and their tests are done. In the cluster project folder are the store of the nuPlan
 train split (`experiments/log_replay_store_nuplan`) and since 2026-12-07 one of both datasets
 (`experiments/log_replay_store_nuplan_nurec`, the default); the dev PC has a small one of both (`experiments/log_replay_store_local`,
-README.md section 2.3). `docs/history/log_replay.md` has the plan's state.
+AGENTS.md section 2.3). `docs/history/log_replay.md` has the plan's state.
 
 ## Files
 
@@ -201,7 +201,7 @@ repository holds no nuPlan scenario.
 
 ## Open
 
-- The store of a full run, nuPlan and NuRec together, once NuRec's train scenes are converted (README.md section
+- The store of a full run, nuPlan and NuRec together, once NuRec's train scenes are converted (AGENTS.md section
   12, step 3): the nuPlan split alone is packed (above).
 - Where a full run reads the store from: the job's `/dev/shm` or CephFS, and the NUMA node of its pages
   (`docs/history/log_replay.md`).

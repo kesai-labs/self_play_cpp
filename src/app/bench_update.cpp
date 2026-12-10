@@ -55,7 +55,7 @@ Element *upload(gpu::Device &device, const std::vector<Element> &host, const cha
 }
 
 // Observation rows with plausible content: values in [-1, 1], valid traffic-control indices, and valid-slot counts.
-// When realistic_occupancy is true (default), valid-slot counts match real training rows (README section 4.1:
+// When realistic_occupancy is true (default), valid-slot counts match real training rows (AGENTS.md section 4.1:
 // lanes ~34.8/35, boundaries ~30.0/30, partners ~17.1/20, traffic controls ~3.5/4) rather than half-empty rows.
 std::vector<uint16_t> synthetic_observations(const PolicyShape &shape, int64_t rows, uint32_t seed,
                                              bool realistic_occupancy = true) {

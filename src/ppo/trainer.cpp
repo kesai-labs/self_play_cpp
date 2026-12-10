@@ -230,7 +230,7 @@ int choose_workers_per_batch(const TrainerConfig &config, bool pin_workers) {
 // device memory, and then into the fewest equal chunks that fit.
 // The free memory is read after everything else of the trainer is allocated and after policy_prime_training, so
 // what is still to come is the update's workspace and what the reserve below is for. Measured on an RTX PRO 6000
-// (94.97 GiB) with the production network and native FP8 (2026-11-25, README.md section 6.8): 50.7 kB per row; a
+// (94.97 GiB) with the production network and native FP8 (2026-11-25, AGENTS.md section 6.8): 50.7 kB per row; a
 // rank holds 52.5 GiB with chunks of 393,216 rows and 83.5 GiB with 1,048,576, of which 7.0 GiB are not in its
 // allocation table (the collectors' buffers 2.1, the driver's memory for the FP8 weight gradient 4.0, CUDA's context
 // and libraries 0.9); 1,179,648 rows in one chunk run (89.7 GiB).
@@ -592,7 +592,7 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
         // step"): 1 in a training; below it the replay rows cost about twice the simulator time
         metrics.push_back({"log_replay/lean_step_fraction", ratio(payload.replay[9], payload.replay[7])});
         // episodes that ended at the ego's route's end, per episode begun in the window: whether the policy drives to its
-        // last goal (README.md section 12, "The ego that avoids its last goal")
+        // last goal (AGENTS.md section 12, "The ego that avoids its last goal")
         metrics.push_back({"log_replay/route_end_rate", ratio(payload.replay[10], payload.replay[6])});
         EnvMetricSums replay_merged;
         for (int key = 0; key < SIM_LOG_KEY_CAPACITY; ++key) {

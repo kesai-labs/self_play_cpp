@@ -77,7 +77,7 @@ four settings that differs (`TRUNCATION_VALUE_MAX_CHOSEN_FOR_*`).
 
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
 name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`
-(`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon), thirteen settings on 2026-12-08 (root `README.md`
+(`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon), thirteen settings on 2026-12-08 (root `AGENTS.md`
 section 11, "Options removed") and four on 2026-12-09, the work on what a replay log's end is worth, which run
 `k_0153_1000`'s file holds: `extensions.log_replay_end_value`, `extensions.log_replay_route_ends_with_log`,
 `env.critic_time_left` and `env.time_limit_terminal` (`docs/history/highway_130.md`, "What a log's end is worth").

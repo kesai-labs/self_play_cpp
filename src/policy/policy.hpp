@@ -274,7 +274,7 @@ const char *shared_network_name(bool shared_network);  // "true" / "false"
 // numerator (trainer_flop_window, ppo/trainer.hpp): the products the model's architecture requires, 2 FLOPs per
 // multiply-add, which is how MFU is defined (Chowdhery et al. 2022, arXiv 2204.02311, section 4.1: the theoretical
 // maximum "only accounts for the required operations to compute the forward+backward passes"). The user confirmed
-// this count on 2026-12-04 (README.md, section 11). The reference counts every slot, and both gradients behind the
+// this count on 2026-12-04 (AGENTS.md, section 11). The reference counts every slot, and both gradients behind the
 // max over the slots as dense products (opengigaflow/ocean/torch.py, matmul_flops_per_transition): 57.66 M FLOPs per
 // trained transition of the full runs' network where this count has 35.97 M. The rule:
 //   - A dense layer counts its product forward, and backward a weight gradient and an input gradient of the same
@@ -401,7 +401,7 @@ void policy_set_fp8(gpu::Device &device, Policy &policy, const Fp8Options &optio
 // memory that the process then keeps. Today that is one kernel: the native trunk's weight gradient
 // (spc_fp8_weight_gradient, the only kernel that reads its tiles through a tensor map). Its first launch takes
 // 4.03 GiB on an RTX PRO 6000, whatever the row count; the forward and input-gradient kernels, the tensor-core peak
-// measurement and eager module loading take nothing like it (measured 2026-11-25, README.md section 6.8). Does
+// measurement and eager module loading take nothing like it (measured 2026-11-25, AGENTS.md section 6.8). Does
 // nothing without a native FP8 trunk. The trainer calls it before it sizes its update chunks from the free device
 // memory (trainer.cpp, choose_chunk_rows): that memory is then gone from what it measures, and the first update
 // takes none. Before, a chunk that had just fit ran out of memory in the first update.

@@ -310,7 +310,7 @@ outputs are the Python reference's, recorded by `tools/export_sim_goldens.py` un
 Regenerating them from this repository's code: `tools/regenerate_goldens.sh test_env_trace_parity` (both executables;
 `tests/golden/README.md`). In the golden update mode the drive-worker run writes the recv and metric lines and keeps
 the inputs; the `EnvPool` run then compares with them. Regenerated traces pin this code's earlier results, no longer
-the reference's: a change of what the simulator computes is a departure from the reference (README.md section 3,
+the reference's: a change of what the simulator computes is a departure from the reference (AGENTS.md section 3,
 the simulator's rule). `tests/env/env_throughput.cpp` measures agent steps per second of this pool (its counterpart
 for the reference, `tools/measure_reference_env_throughput.py`, went on 2026-11-25; git history). Its `tape` mode
 steps one tape worker on a packed store on one thread, as `single` steps one `DriveWorker`: the two times per row
