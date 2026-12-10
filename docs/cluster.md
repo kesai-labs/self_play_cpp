@@ -170,10 +170,11 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
   there before it writes, so the folder can be deleted at any time.
 - **The self-play evaluation writes a replay page of 430 to 770 MB for each failed episode it renders**
   (`RENDER_FILTER=all_infractions`, the default of `eval/scripts/slurm/eval_selfplay_cpp.sh`). Since 2026-11-26
-  `spc_eval` renders at most the first 20 per shard (`eval.max_rendered_failures`, the job's `MAX_RENDERED_FAILURES`;
-  `null` for every one), so an evaluation writes at most 160 pages, about 100 to 125 GB. The full runs' evaluations
-  before had 18 to 127 failed episodes, at most 23 on a shard: under the cap 11 of those 12 evaluations would have
-  kept every page, job 10770's 124 of its 127. Before the cap the CaRL run's policy had 6,613, and its job wrote
+  `spc_eval` renders at most the first failed episodes of each shard (`eval.max_rendered_failures`, the job's
+  `MAX_RENDERED_FAILURES`; `null` for every one): 10 since 2026-12-10 (the user had the number halved), so an
+  evaluation writes at most 80 pages, about 50 to 62 GB; 20 before, at most 160 pages. The full runs' evaluations
+  before the cap had 18 to 127 failed episodes, at most 23 on a shard: under the cap of 20, 11 of those 12
+  evaluations would have kept every page, job 10770's 124 of its 127 (not counted for 10). Before the cap the CaRL run's policy had 6,613, and its job wrote
   1.31 TiB until the home directory's quota was full (2026-11-26 05:01). **A full quota ends every job of the
   account that writes at that moment:** the 2 T training failed in the same second, without a line in its log,
   because the log is on the same file system. The quota is 5.0 TiB for `/cephfs/home/bjaeger`

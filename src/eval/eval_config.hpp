@@ -71,8 +71,9 @@ struct EvalConfig {
     // Pages per shard at most: the first episodes the filter selects, in episode order; null renders every one (the
     // reference's default). A page takes 430 to 770 MB with observations. The evaluations of the full runs up to
     // 2026-11-26 selected at most 23 episodes on a shard, but a weak policy selected 6,613 in all and its pages
-    // filled the cluster's 5 TiB home quota (README.md section 9.3); with 20, 8 shards write at most 160 pages.
-    [[=cfg::positive]] std::optional<int> max_rendered_failures = 20;
+    // filled the cluster's 5 TiB home quota (README.md section 9.3). With 10, 8 shards write at most 80 pages
+    // (20 until 2026-12-10, halved on the user's word).
+    [[=cfg::positive]] std::optional<int> max_rendered_failures = 10;
     std::optional<std::string> failure_replay_csv;       // pages from an earlier evaluation's CSV: not in spc_eval
     bool capture_observations = false;
     [[=cfg::nonempty]] std::string capture_observations_agents = "all";

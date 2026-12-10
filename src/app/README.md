@@ -34,7 +34,7 @@
   directory (the benchmark file `src/eval/benchmark.yaml` and its maps resolve against the repository, or
   `runtime.resource_root`). One MPI rank per GPU (`srun --mpi=pmix`), each a shard of the benchmark as the
   reference's `parallel_eval.py` plans it; with `eval.render_filter` each rank then writes the replay pages of its
-  shard's failed episodes (the first 20, `eval.max_rendered_failures`); rank 0 writes the results into the run.
+  shard's failed episodes (the first 10, `eval.max_rendered_failures`); rank 0 writes the results into the run.
   `src/eval/README.md`.
 - `spc_wandb` (`wandb_main.cpp`): uploads a run folder to a Weights & Biases server: `spc_wandb check`,
   `spc_wandb upload <run folder>`, `spc_wandb follow <run folder>`, `spc_wandb config <run folder>`. The trainer

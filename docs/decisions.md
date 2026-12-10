@@ -38,7 +38,9 @@ that number:
 - **The optimization session is closed** (2026-11-25): "this isn't worth it. Lets wrap up this optimization session.
   We had quite good results training is now running at 40M SPS whereas previously it was at 10.5M SPS."
 - **Evaluation:** as much of the co-simulation code as possible in C++, "its ok if the speedup is not great"; the HTML
-  replay pages stay; results go to wandb (2026-11-23 and 2026-11-24).
+  replay pages stay; results go to wandb (2026-11-23 and 2026-11-24). The self-play evaluation renders at most 10
+  failed episodes per shard, 80 in all (2026-12-10: "there is a number of max selplay infraction examples that are
+  rendered. Can you cut it in half"; 20 before, `eval.max_rendered_failures`).
 - **The repository is standalone** (2026-11-25): "Now that we have finished the port I think we don't need reference
   files or checks comparing to the original anymore."
 - **Reports of runs:** "Run. SPS (whole run), MFU (whole run), final return", with the row names of section 1.1.

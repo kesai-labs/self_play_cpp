@@ -12,7 +12,7 @@
 #SBATCH --partition dev
 # Self-play eval of one trained run on our cluster: our values for scripts/slurm/eval_selfplay_cpp.sh (this
 # repository's C++ evaluation, spc_eval), which documents the settings. It evaluates the reference's scenarios,
-# renders the replay pages of the failed episodes (RENDER_FILTER, CAPTURE_OBSERVATIONS; at most 20 per shard,
+# renders the replay pages of the failed episodes (RENDER_FILTER, CAPTURE_OBSERVATIONS; at most 10 per shard,
 # MAX_RENDERED_FAILURES) and writes the reference's results layout, which the wandb report reads. The reference's
 # Python job (scripts/slurm/eval_selfplay.sh with parallel_eval.py) was removed after the C++ one matched it on two
 # full runs (PLAN.md, 2026-11-23); it is in the git history (commit a898fc9) and in the reference. Submit from the

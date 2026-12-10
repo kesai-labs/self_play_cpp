@@ -41,9 +41,9 @@ encoders).
 The failure pass (`eval.render_filter`, the reference's job passes `all_infractions`): each rank selects the episodes
 of its shard with a filter column above zero (the first `eval.max_rendered_failures`, in episode order), plays them
 again by map and episode seed and writes a page for each; rank 0 writes the tables and the gallery.
-`eval.max_rendered_failures` is 20 here and `null` (every episode) in the reference, since a weak policy's pages
-filled the cluster's home quota on 2026-11-26 (6,613 failed episodes, 1.31 TiB; the full runs before had at most 23
-on a shard). `null` restores the reference's behaviour. The two failure tables list the rendered episodes only;
+`eval.max_rendered_failures` is 10 here (20 until 2026-12-10) and `null` (every episode) in the reference, since a
+weak policy's pages filled the cluster's home quota on 2026-11-26 (6,613 failed episodes, 1.31 TiB; the full runs
+before had at most 23 on a shard). `null` restores the reference's behaviour. The two failure tables list the rendered episodes only;
 `episode_metrics.csv` and `evaluation_summary.json` count every episode, and each rank prints how many the filter
 selected and how many it played again. With `eval.capture_observations`
 (the job's default) a page also holds every agent's observations and the pool winners (about 600 MB a page for 9,000

@@ -16,7 +16,7 @@
 # tidied output, which the wandb report reads: $RUN_DIR/eval/<benchmark>_<run name>/<stamp>/
 # evaluation_summary.json, details/ (episode_metrics.csv, resolved_benchmark.yaml, and with the render filter
 # selected_failures.csv and failure_episodes.csv) and obs_html/ (the replay pages of the failed episodes, about
-# 600 MB each with the observations, at most 20 per shard, and their index.html). No Python, no .pt conversion.
+# 600 MB each with the observations, at most 10 per shard, and their index.html). No Python, no .pt conversion.
 # Submit from the checkout root (eval/), once experiments/logs exists:
 #   RUN_DIR=experiments/<run> sbatch scripts/slurm/eval_selfplay_cpp.sh
 # Settings, from the environment or edited here:
@@ -31,7 +31,7 @@
 #   EVAL_OUTPUT_DIR_NAME         results folder inside the run instead of eval
 #   RENDER_FILTER (all_infractions), CAPTURE_OBSERVATIONS (true)  replay pages of the failed episodes, as the Python
 #                                job; RENDER_FILTER= for none
-#   MAX_RENDERED_FAILURES        pages per shard at most, the first failed episodes (default: spc_eval's, 20; not in
+#   MAX_RENDERED_FAILURES        pages per shard at most, the first failed episodes (default: spc_eval's, 10; not in
 #                                the Python job, which rendered every one); null for every one. A weak policy's pages
 #                                once filled the cluster's home quota (README.md section 9.3)
 #   SPC_EVAL                     the program; default: this repository's build, made or brought up to date here by

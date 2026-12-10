@@ -250,9 +250,9 @@ TEST_CASE(replay_settings_resolve_and_select_the_failures) {
     CHECK(!plain.replay.capture_observations);
     CHECK_EQ(plain.replay.wave_size, 16);
     CHECK_EQ(plain.replay.writer_count, 4);
-    // at most 20 pages per shard unless the command line says otherwise (the reference: null, every one)
-    CHECK(plain.replay.max_rendered_failures == std::optional<int>(20));
-    CHECK(eval_setup_to_yaml(plain).find("max_rendered_failures: 20\n") != std::string::npos);
+    // at most 10 pages per shard unless the command line says otherwise (the reference: null, every one)
+    CHECK(plain.replay.max_rendered_failures == std::optional<int>(10));
+    CHECK(eval_setup_to_yaml(plain).find("max_rendered_failures: 10\n") != std::string::npos);
     const EvalSetup uncapped = setup_with({"eval.max_rendered_failures=null"});
     CHECK(!uncapped.replay.max_rendered_failures.has_value());
     CHECK(eval_setup_to_yaml(uncapped).find("max_rendered_failures: null\n") != std::string::npos);
@@ -290,7 +290,7 @@ TEST_CASE(replay_settings_resolve_and_select_the_failures) {
     CHECK_EQ(eval_select_failures(setup_with({"eval.render_filter=collision_rate"}).replay, rows).size(), 3u);
     CHECK(eval_select_failures(plain.replay, rows).empty());
 
-    // a shard whose 25 episodes all failed: the default keeps the first 20 in episode order, null every one
+    // a shard whose 25 episodes all failed: the default keeps the first 10 in episode order, null every one
     std::vector<EvalReportRow> failed(25);
     for (size_t row = 0; row < failed.size(); ++row) {
         failed[row].values.count = sim_log_key_count(1);
@@ -299,7 +299,7 @@ TEST_CASE(replay_settings_resolve_and_select_the_failures) {
     }
     const std::vector<EvalReportRow> capped =
         eval_select_failures(setup_with({"eval.render_filter=all_infractions"}).replay, failed);
-    REQUIRE(capped.size() == 20);
+    REQUIRE(capped.size() == 10);
     for (size_t row = 0; row < capped.size(); ++row) CHECK_EQ(capped[row].seed, row + 1);
     CHECK_EQ(eval_select_failures(
                  setup_with({"eval.render_filter=all_infractions", "eval.max_rendered_failures=null"}).replay, failed)
