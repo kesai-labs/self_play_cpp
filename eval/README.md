@@ -234,7 +234,8 @@ table and replay pages, and the headline number is the mean driving score over t
   intended acceleration is negative (`ShadowEgo::plant_state`, `src/cosim/cosim_shadow.cpp`: "the ego never
   reverses"), the pedal controller has forward gears only and the agent never sets `reverse` in its control. The
   reference's pedal reverse was removed before this port (`eval_longest6_v1.sh` still refuses to complete a run
-  driven with it); nuPlan has the speed floor `BICYCLE_MIN_SPEED_MPS` (0 to -2 m/s), CARLA has no setting.
+  driven with it); nuPlan has the speed floor `BICYCLE_MIN_SPEED_MPS` (0 to -2 m/s), CARLA has no setting
+  (user, 2026-12-10, to building one: "we will do at a later time").
 - **Open doors** (user, 2026-12-09: "We should add these open doors into the observation of the policy"). The
   scenario VehicleOpensDoorTwoWays (40 of the 20 routes' scenarios; no longest6 route has it) parks a car in the
   lane to the right of the route's, close to the route's lane, and opens its front door on the ego's side when the

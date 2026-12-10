@@ -920,3 +920,19 @@ takes the upstream one). The other 21 lie 28 to 993 m from every stop line of th
   `replaced_20261210_lights_off_the_scored_lines/`, the stop points, the two patches and the dump tool are in
   `stop_lines_source/`, and a new `SOURCE.txt` has the recipe. A job that starts from an older tree reads the new
   map with the old agent, which is no worse than before (the far stop waypoints act as they did).
+
+## The rerun on the map with the leaderboard's stop lines (job 14799)
+
+User, 2026-12-10, to "Rerun the whole Town13 validation of k_0151_1000 on the new map with the fixed agent?": "yes
+queue it", and "I pulled this repos changes onto the cluster."; to building a reverse for the CARLA path: "we will do
+at a later time".
+
+- The cluster's clone is at `3f3341e` and clean, with the fixed agent (`eval/cosim/carla_agent.py`, the same bytes as
+  on the dev PC) and the map of 2026-12-10 00:51 in `experiments/carla_large_maps/`. The job's defaults as for job
+  14772: the measured stopped time (the user's Town13 setting; which of the two was not said), open doors sent,
+  static props and parked cars not, no report to wandb.
+- Where: no node had job 14772's 536 GB (`rtx-00` 265 GB unallocated beside another user's jobs, `rtx-03` to
+  `rtx-05` 37 GB, the others full), so it is `NUM_GPUS=0 WORKERS=24 sbatch -p dev --ntasks=1 --nodes=1
+  --cpus-per-task=96 --mem=260G --time=3:00:00 --wrap="bash scripts/kesai/8_eval_town13_val.sh"` from the clone's
+  `eval/`: 24 route runs at a time at the 9.5 GB a route run took at most, 4 CPUs each. Started at once on `rtx-00`
+  (00:58:18); the job brings `spc_cosim_server` and `spc_cosim_pages` up to date itself.

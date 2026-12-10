@@ -328,7 +328,7 @@ Open, the newest first:
   completion 9.51 %). All 24 parking starts stand the 240 s of ParkingExit, and with the measured stopped time the
   ego stands in a junction of stop signs until blocked. The policy asks to reverse where it stands; the CARLA path
   has no reverse. Since 2026-12-10 the map's lights are on the leaderboard's lines and the agent sends no stop
-  waypoint that is never scored: not rerun yet (the user's word). `eval/README.md`, "CARLA Town13 validation".
+  waypoint that is never scored: the rerun is job 14799 (2026-12-10 00:58, `rtx-00`). `eval/README.md`, "CARLA Town13".
 - **`k_0154_1000` (`env.human_pose_reward=0.01`) dips from epoch 2,189 on and does not answer whether the reward
   helps** (user, 2026-12-09). One replay scene's value ran away to 600 through the log's end, which pays the critic's
   own value; its advantages starve the filter (kept 0.20 to 0.02) and return, speed and nuPlan fall below

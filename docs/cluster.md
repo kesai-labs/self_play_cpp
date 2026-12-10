@@ -104,7 +104,11 @@ approval of exactly this:
   Town13 map converted with that branch in `experiments/carla_large_maps/` (the second one moved into
   `replaced_20261210_lights_off_the_scored_lines/` there, nothing deleted). It names no evaluation: what was run
   for it are debugging jobs on `rtx-06` in `low` (14777 and 14796: CARLA dumps on 4 CPUs; 14797 and 14798:
-  try-outs of two routes on 4 CPUs). A whole Town13 validation on the new map waits for the user's word;
+  try-outs of two routes on 4 CPUs);
+- (user, 2026-12-10, to "Rerun the whole Town13 validation of k_0151_1000 on the new map with the fixed agent?":
+  "yes queue it", and "I pulled this repos changes onto the cluster.") one Town13 validation of `k_0151_1000` from
+  the clone at `3f3341e`: job 14799, in `dev` with 96 CPUs and 260 GB, no GPU, 24 route runs at a time (what
+  `rtx-00` had free; no node had the 536 GB of job 14772), 3 hours at most. Used up by that job;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
