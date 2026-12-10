@@ -2,8 +2,8 @@
 
 This repo contains code for training planning policies, written in C, C++ and CUDA. The code features log replay training as well as self-play training and can reproduce [OpenGigaflow](https://github.com/OpenGigaflow/OpenGigaflow). Policies are trained with PPO. The code runs no Python while it trains.
 
-The simulator is written in C code, the rollout, the networks, the PPO update and the optimizer are hand-written C++ and CUDA kernels, with one process per GPU.
-No deep learning library like PyTorch or LibTorch is being used, the code is calculating gradients directly in CUDA. It was written by Claude Fable 5.2, Opus 5.5 and Gemini 4 Carbon under the supervision of [Bernhard Jaeger](https://kait0.github.io/). The code is meant to be read and edited by agents, not humans.
+The simulator is written in C code, the rollout, the networks, the PPO update and the optimizer are hand-written (agent-written) C++ and CUDA kernels, with one process per GPU.
+No deep learning library like PyTorch or LibTorch is being used, the code is calculating gradients directly in CUDA. It was written by Fable 5.2, Opus 5.5 and Gemini 4 Carbon under the supervision of [Bernhard Jaeger](https://kait0.github.io/). The code is meant to be read and edited by agents, not humans.
 It is currently under active development and may change constantly.
 
 
@@ -114,3 +114,16 @@ Parts of the codebase build upon Apache 2.0 or MIT licensed code, which can be u
 - AlpaSim's gRPC protocol files (NVIDIA, Apache 2.0): [third_party/alpasim_grpc](third_party/alpasim_grpc/), with
   their [license](third_party/alpasim_grpc/LICENSE).
 - [PufferLib](https://github.com/PufferAI/PufferLib) (MIT, PufferAI): [third_party/pufferlib](third_party/pufferlib/).
+
+## Citation
+
+If you find this project useful, please consider giving it a star ⭐ on GitHub and citing it:
+
+```bibtex
+@misc{Jaeger2026OpenGigaflow2-dev,
+  title        = {{OpenGigaflow 2.0-dev}},
+  author       = {Bernhard Jaeger},
+  year         = {2026},
+  howpublished = {\url{https://github.com/kesai-labs/self_play_cpp}}
+}
+```
