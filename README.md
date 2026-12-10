@@ -99,7 +99,7 @@ It is an open license with two restrictions on use. In short:
 - **Civil clause:** it may not be used in or built into weapons, and may not be sold to or used by entities legally
   authorized to initiate force against persons.
 - **Notice of commercial use:** if you offer a paid product or service that builds on it, you tell KE:SAI by email
-  within 90 days. Research, evaluation, teaching, personal and other non-commercial use needs no notice. KE:SAI is a non-profit organization. We use this information to document for our donors the impact of their donations.
+  within 90 days. Research, evaluation, teaching, personal and other non-commercial use needs no notice. [KE:SAI](https://kesai.eu/) is a non-profit organization. We use this information to document for our donors the impact of their donations.
 - Licenses of derivative works need to keep both restrictions in place.
 - There is no warranty.
 
