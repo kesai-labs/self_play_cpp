@@ -19,18 +19,20 @@ This code is optimized for servers using 2 EPYC 9755 CPUs and 8 RTX PRO 6000 Bla
 
 **Speed**
 
-| Trainer | Speed | Time for 1 T samples |
+| Trainer | Speed | Train time |
 |---|---|---|
-| OpenGigaflow (Python) | 10.5 M | about 25.5 h |
+| OpenGigaflow (Python) | 10.5 M | 25 h 30 min |
 | OpenGigaflow (C++/CUDA, no change) | 14.4 M | 19 h 20 min |
 | OpenGigaflow (C++/CUDA, optimized architecture) | **41.3 M** | 6 h 47 min |
+| OpenGigaflow (C++/CUDA, optimized architecture, Muon) | 38.0 M | **2 h 13 min** |
 
 The fastest design shares one backbone between actor and critic and computes its matrix products on **FP8** tensor cores. We use ReLU instead of GELU and RMSNorm instead of LayerNorm.
 In total our training code is **4x faster** than OpenGigaflow.
 Additionally, our training is **3.3x more sample efficient**, requiring only 300 B samples for the same performance, due to a better **Muon**-based optimizer.
-Together this codebase can reproduce a model with the same/similar performance as OpenGigaflow **13x faster**.
+Together this codebase can reproduce a model with the same/similar performance as OpenGigaflow **12x faster**.
 Training the model with the hardware above takes 2 hours.
 Additionally, we also were able to reproduce an OpenGigaflow model on a **desktop computer** with an RTX 5090 + Ryzen 9 9950X CPU in under 24 hours using this codebase.
+Compared to the original [GIGAFLOW](https://arxiv.org/abs/2502.03349) report our training is ~100x faster.
 
 Besides reproducing OpenGigaflow, this codebase supports training the policy on log replay data in addition to self-play data. This significantly improves the model on nuPlan and AlpaSim at the cost of ~35% lower SPS (around 26 M SPS).
 
