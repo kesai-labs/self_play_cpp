@@ -10,6 +10,10 @@ OBS_HTML_DIR = "obs_html"
 RAW_RESULT_NAME = "result.json"
 RESULT_SUFFIX = ".result.json"
 REPLAY_SUFFIX = ".replay.zlib"
+# Not in the reference: a route longer than one replay file's frames (COSIM_OBS_HTML_MAX_STEPS) leaves one more file
+# per further part next to its <stem>.replay.zlib, <stem>.replay.part<k>.zlib with k from 2 (src/cosim/
+# cosim_obs_replay.hpp). They do not end in REPLAY_SUFFIX, so raw_attempt_stems sees one replay per attempt.
+REPLAY_PART_GLOB = "*.replay.part*.zlib"
 RECORD_FILE_KINDS = (("telemetry", ".csv"), ("world_log", ".npz"), ("obs_html", REPLAY_SUFFIX), ("carla_view", ".mp4"))
 ROUTE_ID_PATTERN = re.compile(r"RouteScenario_(\d+)(?:_rep(\d+))?")
 SEED_SUFFIX_PATTERN = re.compile(r"_s(\d+)$")  # route_08_s1: seed 1 of route 8

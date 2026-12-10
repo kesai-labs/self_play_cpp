@@ -32,7 +32,7 @@ spc_wandb config experiments/<name>                                 # prints the
 
 ```bash
 spc_wandb report <evaluation> <result file> --run-dir experiments/<name> [--expected-episode-count N] [--project NAME]
-#   evaluation: longest6_v1, longest6_v2 (results.csv), nuplan_reactive, nuplan_nonreactive (overview.csv),
+#   evaluation: longest6_v1, longest6_v2, town13_val (results.csv), nuplan_reactive, nuplan_nonreactive (overview.csv),
 #               selfplay (evaluation_summary.json), alpasim (results.txt)
 ```
 
@@ -135,7 +135,7 @@ If wandb changes these requests, the uploads fail with the server's answer in th
 
 The evaluations (`eval/`) write their headline numbers into a run's page as `final_eval/...` with `spc_wandb report`, each evaluation job at its own end: `eval/scripts/kesai/eval_then_report.sh` calls `report_run_evals.sh` for the job's evaluation (see `eval/README.md`, "On the cluster"). The report needs the run to be on the server and no longer running; the step runs `spc_wandb upload <run folder>` first, which makes sure of both and sends nothing for a run whose training uploaded itself. It looks for the program in the checkout the run was trained in (`<checkout>/build/release/src/app/spc_wandb`), which `tools/cluster_train.sbatch` builds with the trainer, then in the evaluation checkout's repository; a program built before `report` existed (the checkouts of the runs trained until 2026-11-23) is passed over, and without a program that can report nothing is reported.
 
-`spc_wandb report` is the reference's `opengigaflow/ocean/evaluation_utils/eval_wandb_report.py` (wandb's library: `wandb.init(resume="must")`, `log(metrics)`, `summary.update(sources)`, `finish()`) in C++, with the same evaluation types, files, checks, refusals and messages (`eval_result.hpp`), the same lock (`<run folder>/.eval_wandb_report.lock`) and the same read-back (12 reads, 0, 3, ... 33 s apart, until the summary is the one before plus the new values, names with `_` aside and numbers within a relative 1e-9, and the history index's `lastStep` has passed the one before with the metrics' names). What it sends, after `RunReportStatus` has shown the run (refused when it is running):
+`spc_wandb report` is the reference's `opengigaflow/ocean/evaluation_utils/eval_wandb_report.py` (wandb's library: `wandb.init(resume="must")`, `log(metrics)`, `summary.update(sources)`, `finish()`) in C++, with the same evaluation types, files, checks, refusals and messages (`eval_result.hpp`; `town13_val`, CARLA's Town13 validation routes with the key `final_eval/town13_val_DS`, is this project's own and is read as `longest6_v2` is), the same lock (`<run folder>/.eval_wandb_report.lock`) and the same read-back (12 reads, 0, 3, ... 33 s apart, until the summary is the one before plus the new values, names with `_` aside and numbers within a relative 1e-9, and the history index's `lastStep` has passed the one before with the metrics' names). What it sends, after `RunReportStatus` has shown the run (refused when it is running):
 
 | Post to `file_stream` | Content | Why this is what the library leaves |
 |---|---|---|

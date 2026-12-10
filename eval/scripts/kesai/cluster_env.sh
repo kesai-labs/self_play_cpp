@@ -1,7 +1,8 @@
 # Our clusters on top of scripts/slurm/job_env.sh, sourced after the #SBATCH block by a job submitted from the checkout root:
 #   source scripts/kesai/cluster_env.sh || exit 1
 # Sets CLUSTER (kesai | scaleway | local), HOME_BASE (other users' homes: $HOME_BASE/<user>) and SHARED_DATA (nuplan,
-# nurec, ...), then everything job_env.sh sets (PD, SLURM_CPUS_PER_TASK, numa_pin_for_gpu, pick_port_base).
+# nurec, ...), then everything job_env.sh sets (PD, SLURM_CPUS_PER_TASK, numa_pin_for_gpu, pick_port_base,
+# claim_port_base).
 # Not in the reference (this repository's rules for its evaluation jobs, eval/README.md "On the cluster"):
 #   EXTERNAL_HOME   the user's real home, from the user database (never from $HOME, which this file replaces, nor
 #                   from the environment): it holds what the evaluations use and never change, the conda
@@ -67,6 +68,10 @@ require_inside_project() {  # $1 a path, $2 what it is; always true where no PRO
     return 1
 }
 require_inside_project "$PD" "this checkout" || return 1 2>/dev/null || exit 1
+# The CARLA jobs of a node hold their port ranges by lock files (claim_port_base, job_env.sh). Those must lie where
+# every job of the node sees them, whatever checkout it runs from: not in /dev/shm or /tmp, which are the job's own
+# here (below), but in one folder of the project (the files carry the node's name)
+[ -z "$PROJECT_ROOT" ] || export PORT_LOCK_DIR=$PROJECT_ROOT/experiments/scratch/carla_port_locks
 # git looks for a repository in every folder above the one it is called for (the launchers record git -C "$PD"):
 # never above the project's own folders, and never with a write to a repository's index as a side effect
 export GIT_CEILING_DIRECTORIES=$EXTERNAL_HOME GIT_OPTIONAL_LOCKS=0

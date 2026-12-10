@@ -196,6 +196,10 @@ void collect_cross_field_violations(const TrainerConfig &config, std::vector<std
             "train.use_value_bootstrapping: false needs extensions.log_replay_truncate_at_route_end=false in a training "
             "with log replay (the goal at a route's end is then paid, with a terminal: "
             "extensions.log_replay_retire_at_route_end)");
+    // the bound is on the value a truncation pays: with no value paid it would bound nothing
+    require(violations, !config.extensions.truncation_value_max || train.use_value_bootstrapping,
+            "extensions.truncation_value_max: needs train.use_value_bootstrapping=true (without it no truncation pays "
+            "a value)");
     // only a log-replay ego has a logged pose: without replay workers the reward pays nobody
     require(violations, config.extensions.log_replay || !(config.env.human_pose_reward > 0.0),
             "env.human_pose_reward: above 0 needs extensions.log_replay=true (self-play has no logged pose to pay "
@@ -391,6 +395,29 @@ ConfigResult config_validate(const TrainerConfig &config) {
     collect_unsupported_settings(config, violations);
     if (violations.empty()) return {};
     return std::unexpected("invalid configuration:\n  " + join_lines(violations, "\n  "));
+}
+
+std::string config_truncation_value_max_text(const TrainerConfig &config) {
+    if (!config.extensions.truncation_value_max) return {};
+    std::string text = std::format("truncations: a truncated step pays at most a value of {} "
+                                   "(extensions.truncation_value_max, a number in units of reward)",
+                                   *config.extensions.truncation_value_max);
+    std::string changed;
+    auto note = [&](bool differs, const std::string &setting) {
+        if (differs) changed += (changed.empty() ? "" : ", ") + setting;
+    };
+    note(config.env.reward_goal != TRUNCATION_VALUE_MAX_CHOSEN_FOR_REWARD_GOAL,
+         std::format("env.reward_goal={}", config.env.reward_goal));
+    note(config.env.reward_mode != SIM_REWARD_MODE_GIGAFLOW, "env.reward_mode=carl");
+    note(config.train.normalize_rewards, "train.normalize_rewards=true");
+    note(config.train.gamma != TRUNCATION_VALUE_MAX_CHOSEN_FOR_GAMMA, std::format("train.gamma={}", config.train.gamma));
+    if (!changed.empty()) {
+        text += std::format("; WARNING: 30 was chosen for env.reward_goal={}, env.reward_mode=gigaflow, "
+                            "train.normalize_rewards=false and train.gamma={}, and this run has {}: check that the "
+                            "bound is still above the values a healthy run pays (README.md section 4.2)",
+                            TRUNCATION_VALUE_MAX_CHOSEN_FOR_REWARD_GOAL, TRUNCATION_VALUE_MAX_CHOSEN_FOR_GAMMA, changed);
+    }
+    return text;
 }
 
 std::string config_to_yaml(const TrainerConfig &config, bool include_own_sections) {

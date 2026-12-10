@@ -81,7 +81,7 @@ for the self-play evaluation (`src/eval/README.md`), and the failure re-runs of 
 
 The road observation has a fixed number of rows (`obs_slots_lane_n` 70, `obs_slots_boundary_n` 50): the nearest pieces of
 every lane and edge around the car, so on a road with many lanes they end long before `obs_range_road_front_m` (numbers:
-README.md section 12, "It drives in fog, but that is not why it is slow"). Up to `obs_lane_stride` or `obs_boundary_stride` map segments make one piece, a
+`docs/history/log_replay.md`, "It drives in fog, but that is not why it is slow"). Up to `obs_lane_stride` or `obs_boundary_stride` map segments make one piece, a
 straight chord (`merge_strided_observation_segments`, `drive/map_data.h`; a chord ends where the heading has turned by 15
 degrees). Longer strides see further with the same rows, but a chord cuts the bends: its middle is up to 0.0086 times the
 radius beside the lane.
@@ -90,7 +90,7 @@ radius beside the lane.
 
 GigaFlow's rule: the last goal of a set counts only at `goal_speed` (3 m/s) or less, so a policy brakes for every last goal it
 sees, also on an empty highway. In log replay that was what held the highway speed down: with the last goal out of reach the
-same models drive 100 to 113 km/h where the human drives 112 to 144, with the goals as trained 74 to 82 (README.md section 12,
+same models drive 100 to 113 km/h where the human drives 112 to 144, with the goals as trained 74 to 82 (`docs/history/log_replay.md`,
 "The stop at the last goal").
 `env.parking_goal_share` (ours, 2026-12-08; null, the default, is the reference's rule) replaces it. User: "the policy gets some sort
 of flag with the last goal. If the flag is true to policy needs to slow down to 0 m/s to get the goal ... and if not any speed
@@ -108,7 +108,7 @@ whose agents slow down at every last goal there.
 ## CaRL reward mode
 
 `env.reward_mode: carl` (ours, 2026-11-27; the user's design after CaRL, arXiv 2504.17838, for the on-policy study of
-README.md section 1.5; its runs: section 1.3). The default, `gigaflow`, is the reference's reward:
+`docs/results.md` section 1.5; its runs: section 1.3). The default, `gigaflow`, is the reference's reward:
 `compute_rewards_gigaflow` is the old body of `compute_rewards`, moved, and that mode writes the same bits as before.
 - **Reward.** Only a reached goal pays: `reward_goal` times the factor of the ride to it (from the last goal or the
   episode's start), the product over the soft penalties of 1 - strength x share. It never falls below the product of
@@ -124,7 +124,7 @@ README.md section 1.5; its runs: section 1.3). The default, `gigaflow`, is the r
   - Hard infractions end the agent's episode (the infraction behaviours) and subtract `carl_terminal_penalty` at a
     collision or a red-light violation (CaRL's choice). Default 0, the user's decision: early in training a random
     driver earns about 0.002 per episode before it crashes, so a larger penalty makes standing still the better
-    choice again (README.md section 1.5, "Standing still").
+    choice again (`docs/results.md` section 1.5, "Standing still").
   - `carl_gigaflow_penalties` (default false; user, 2026-11-29: "draw from the same uniform distribution as
     gigaflow"): also GigaFlow's own penalties, as `compute_rewards_gigaflow` charges them, at all four hard
     infractions: collision the collision coefficient + 0.1 per m/s of speed, off-road the off-road coefficient, red
@@ -167,7 +167,7 @@ README.md section 1.5; its runs: section 1.3). The default, `gigaflow`, is the r
 
 `env.human_pose_reward` (ours; user, 2026-12-09: "the policy gets rewarded for being close to the human position
 during log replay ... It is only meant to regularize such that everything else equal the policy will prefer human like
-actions"). Default 0, off: no reward, no column, the same bits as before. README.md section 12 ("A reward for being
+actions"). Default 0, off: no reward, no column, the same bits as before. `docs/history/human_pose_reward.md` ("A reward for being
 where the human is") has what the local tests showed.
 - **Reward.** In replay mode an agent with a log earns `human_pose_reward x dt x share` per step, on top of either
   reward mode's own terms (`compute_reward_human_pose`, called by `compute_rewards`): a reward per second, as
@@ -184,7 +184,7 @@ where the human is") has what the local tests showed.
   - The corners make the heading count without an angle in the formula (the user's "distance between the 4 corner
     points"): a box turned by an angle a about its centre moves each corner by 2 sin(a / 2) times the half diagonal
     (4.5 cm per degree for a 4.6 m x 1.9 m car).
-  - Two radii because a policy's ego leaves its log along the road far sooner than across it (README.md section 12,
+  - Two radii because a policy's ego leaves its log along the road far sooner than across it (`docs/history/human_pose_reward.md`,
     as above).
 - **Who earns nothing:** a self-play agent (no log), a step behind the log's end, a frame the log marks invalid, and
   an ego the reset stopped (its rewards are not computed). The step that removes an ego at its route's end pays, as
@@ -357,7 +357,7 @@ comment gives the argument and the assumptions about `drive/` that must be re-ch
 
 ## Tape environments
 
-Not in the reference (log-replay training, README.md section 12). A tape environment is a sub-environment with one
+Not in the reference (log-replay training, `docs/history/log_replay.md`). A tape environment is a sub-environment with one
 policy-controlled vehicle, the ego, in which every other agent replays a logged scenario: the reference's replay mode
 (`simulation_mode: replay`, `control_mode: control_sdc_only`) without its loader. The scenario is a tape of the
 scenario store (`src/replay/README.md`), the store's maps stay loaded for the whole run, and a reset points the
@@ -461,7 +461,7 @@ in the file comment of `replay_tape.h`: re-check it when `drive/` changes.
 stands or slows down where the logged vehicle did not. Two options that excused some of them were removed on 2026-12-08
 (`at_fault_collisions_only`, `excuse_hits_from_behind`): policies trained with the first crashed 2.5 times as often in
 self-play, with the second they were hit from behind in 21 % of the highway episodes (0.1 %) and in some scenes braked until
-they were, because the excused hit pays the critic's own value (README.md section 12, "The stop at the last goal").
+they were, because the excused hit pays the critic's own value (`docs/history/log_replay.md`, "The stop at the last goal").
 
 **`retire_at_route_end`** (`SimTapeOptions`; off by default, and off is the reference; on in a training,
 `extensions.log_replay_retire_at_route_end`). In replay mode the goals lie along the ego's logged route, and when
@@ -483,7 +483,7 @@ does, whatever `retire_at_route_end` says: a truncation and no terminal, with th
 without its reward. The critic's value of that observation stands for the goal's reward and for what would follow it, as
 it stands for everything ahead of an ego whose log ends. Why: with `retire_at_route_end`'s terminal the step into that
 goal has an advantage of 1 minus the critic's value, which is above 1 because the last goal of a set looks the same in
-self-play, where new goals follow it, and policies trained so avoid the goal (README.md section 12, "The ego that avoids
+self-play, where new goals follow it, and policies trained so avoid the goal (`docs/history/log_replay.md`, "The ego that avoids
 its last goal"). One-step advantage of that step on the drives of `k_0122_3000`, `k_0123_1000` and `k_0127_1000` in three
 nuPlan scenes (168 to 182 episodes, `k_0127_1000` 7 and 8): -2.89, -21.47 and -1.41 with the terminal, -0.01, -0.02 and
 +0.04 with the truncation. Paying the goal as well would count it twice, and the value would feed on itself.
@@ -506,8 +506,8 @@ used up) or fails `spawn_agent`'s road-edge test, the box 10 % larger: for nuPla
 the ends (`replay_tape.h` `sim_tape_start_is_valid`). Not asked for are its other two tests, 1.5 m to every other agent
 and no red or yellow stop line under the box: logged cars queue closer than that, and stand at the line. The draws and
 their order are those without the option; `SimTapeStats.rejected_starts` counts what was not played; a scenario named
-by `sim_vec_env_tape_next` is played as it is; 1,000 rejected draws in a row stop the program. Measured: README.md
-section 12, "Starts off the road".
+by `sim_vec_env_tape_next` is played as it is; 1,000 rejected draws in a row stop the program. Measured:
+`docs/history/log_replay.md`, "Starts off the road".
 
 **`top_speed_covers_log`** (`SimTapeOptions`; off by default, and off is the reference; in a training
 `extensions.log_replay_top_speed_covers_log`, on by default since 2026-12-08). The ego's top speed, C_vel times `base_max_speed_mps`, is drawn
@@ -550,7 +550,7 @@ movement lane by the lane association, which names a crossing movement's lane wh
 its own (`find_lane_and_offroad`), and no front over a line. The second (2026-12-07, `k_0127_1000`, `k_0128_1000`) judged
 only the first red light it found, once, at the line, and its policy learned to get past red lights: behind a
 neighbouring lane's light that stands earlier in the list, beside the lines' ends, between the connectors, and from a
-start with the front on the line (README.md section 12, "The rule by lane, third version", has the numbers).
+start with the front on the line (`docs/history/log_replay.md`, "The rule by lane, third version", has the numbers).
 Tests: `test_tape_worker` (35 drives through an intersection, by line, by lane, and by lane with the reference's
 functions), `test_drive_worker` (CARLA's maps: by lane counts what the line counts), `test_fast_observations` (with the
 step's lists and without). The measurements: `tests/env/replay_audit.cpp` (`redlights` on logged drivers,
@@ -559,13 +559,13 @@ step's lists and without). The measurements: `tests/env/replay_audit.cpp` (`redl
 **The store's pages** (`sim_replay_store_populate`). A tape is read through the store's mapping, the file's pages in
 the page cache, and the first read of a page in a process is a page fault. On CephFS that is a fault per 4 KB page
 (no fault-around), and the faults of the processes that read the file wait for each other. Left to the steps, on
-the store of the nuPlan train split (67.17 GB, 16.4 million pages; README.md section 12, jobs 13166 and 13169): one
+the store of the nuPlan train split (67.17 GB, 16.4 million pages; `docs/history/log_replay.md`, jobs 13166 and 13169): one
 thread took 3.2 million faults in its first 3,000 steps of 1,024 rows, a step 5.3 ms instead of 4.3, and in a
 2-rank training the first epoch ran at a fifth of the later epochs' speed and only the sixth came close to it.
 `replay_source_open` (`src/env`) therefore maps every page when it opens the store: one process takes 6.5 to 7.0 s
 for that store, after which a step takes no page fault for a tape. Eight processes at once took 190 s each (job
 13172): a training of eight ranks pays that at its start unless the store is copied to the job's `/dev/shm` first
-(README.md section 12).
+(`docs/history/log_replay.md`).
 
 **What a replay row costs** (job 13172 on `rtx-01`, one thread on one core, random actions, the store's pages mapped,
 means of two rounds; `env_throughput single` and `tape`; per 1,024 rows; the counters per row from a run of 5,000

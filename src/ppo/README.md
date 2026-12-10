@@ -25,7 +25,7 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   `train.minibatch_size` and `train.max_minibatch_size` raised, or it is accumulated from pieces of the smaller.
 - GPU memory of a rank, measured on an RTX PRO 6000 (94.97 GiB for CUDA) with the production rollout (16,777,216
   transitions) and network (second design, bf16 heads, shared backbone, native FP8) on 2026-11-25 (the root
-  `README.md`, section 6.8): the update's workspace takes 50.7 kB per row (67.7 kB in bf16; the reference design 80.3 kB),
+  `docs/speed.md`, section 6.8): the update's workspace takes 50.7 kB per row (67.7 kB in bf16; the reference design 80.3 kB),
   everything else 33.9 GiB: the rollout's observations 25.75 GiB, the other buffers of the allocation table 1.1,
   the collectors' buffers 2.1, CUDA's context and libraries 0.9, and 4.03 GiB that the driver takes at the first
   launch of the native FP8 weight-gradient kernel. The last three are not in the table the trainer prints; the
@@ -44,7 +44,7 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   One chunk of 1,048,576 or 1,179,648 rows gives the gradient of small chunks (`tests/ppo/test_chunking.cpp`). The
   update is 2 to 3 % faster per row above 393,216 rows in `spc_bench` (52.3 ms for 393,216 rows, 135.7 ms for
   1,048,576) and equally fast in a training (MFU of the update 54.9 against 54.7 % in the reference's FLOP count,
-  which the trainer logged until commit 249b514; root `README.md` section 5).
+  which the trainer logged until commit 249b514; `docs/speed.md` section 5).
 - Multi-rank: the hooks are the `comm_*` calls in `ppo_update.cpp`, `ppo_epoch.cpp` and `trainer.cpp`; every rank
   runs the same sequence of calls. The all-reduce of the gradients that are final before an optimizer step's last
   backward pass has ended starts there and runs while the rest of the pass computes
@@ -70,6 +70,12 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   starts as soon as the batch is received; when the next batch is ready while the current one's forward pass still
   runs, it is received one batch ahead (`env_pool_next_batch_ready`), so its copy overlaps with that forward pass.
   This changes timing only. A profiled epoch does not receive ahead, so its stage times add up.
+- What a truncation pays (`spc_rollout_step`, `gpu/kernels/ppo.cu`): a step that is truncated and not terminal shows
+  the episode's last observation, and its reward gets `gamma x V` of it (`train.use_value_bootstrapping`). With
+  `extensions.truncation_value_max` (`RolloutSettings::truncation_value_max`, 0 without) it gets
+  `gamma x min(V, the bound)`; the stored value stays the critic's (the row is a terminal for the advantages and has
+  mask 0). The bound is a number in units of reward (`src/config/README.md`; `docs/training.md`, section 4.2: the
+  warning on changing the rewards).
 - Collection modes (`runtime.collection`; the collected data is byte-identical in both for the same
   `vec.batch_size`, `test_trainer`):
   - `collectors` (default, `rollout_collect_concurrent`): one collector per env batch with a thread, CUDA streams
@@ -90,7 +96,7 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   every rollout as a share of it (`profile/rollout_simulator_utilization`); `profile/rollout_gpu_busy_fraction` is
   the GPU's side. `profile/rollout_cpu_utilization` (busy hardware threads) is not a measure of capacity: 70 %
   busy threads were 94 % of the ceiling.
-- Muon (the user's ablation of 2026-11-26, root `README.md` section 4.2; the trainer's only optimizer since
+- Muon (the user's ablation of 2026-11-26, `docs/training.md` section 4.2; the trainer's only optimizer since
   2026-12-01, when the setting `extensions.optimizer` went: the trainer always sets `PpoSettings::muon`, whose false,
   AdamW for every parameter, remains for the tests against PyTorch and `spc_bench ... adamw`): the update
   workspace is made with it (`update_workspace_create(..., muon)`): the hidden matrices
@@ -110,8 +116,8 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   waits for the GPU (`runtime.reserve_driver_core`). `vec.batch_size: auto` is a quarter of the workers when such
   a batch has at least 16,384 agents or the rank has fewer cores than half of the workers, else half as in the
   reference (`choose_workers_per_batch`).
-- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*` and
-  `log_replay/*` ("Log replay" below) are ours. `profile/*`: seconds per log window and rank for the rollout (mean
+- Metric names equal the reference's (`SPS`, `MFU*`, `learning_rate`, `environment/*`, `losses/*`); `profile/*`,
+  `log_replay/*` and `total/episode_return` ("Log replay" below, its metrics) are ours. `profile/*`: seconds per log window and rank for the rollout (mean
   over the ranks, the slowest and the fastest rank's, and the slowest rank's index, `profile/rollout_slowest_rank`:
   every rank waits for the slowest), the update, the wait for the simulator and the GPU part of the rollout;
   `profile/rollout_received_ahead_fraction`; the utilisation metrics of the point above; and
@@ -149,7 +155,7 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   of its own" instead (`a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_uses`).
 
 ## Log replay
-`extensions.log_replay` (not in the reference; on by default since 2026-12-07, README.md section 4.3; off is the
+`extensions.log_replay` (not in the reference; on by default since 2026-12-07, `docs/training.md` section 4.3; off is the
 self-play training bit for bit: `test_trainer_log_replay`) trains the same policy on logged scenarios beside self-play.
 In a logged scenario only the ego is the policy's; every other agent replays its log (`sim/sim_api.h`, "Tape
 environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src/replay/README.md`).
@@ -173,7 +179,8 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
     the entropy annealing and the mark of a finished run go by the same count.
   - The `step` of a log line (wandb's x axis, TensorBoard's, the console line's "steps") is the ranks' rows of both
     kinds, and `SPS` is all rows per second. `log_replay/agent_steps` and `log_replay/SPS` are the replay rows'
-    part; `environment/*` is self-play's alone (the replay workers': `log_replay/*`).
+    part; `environment/*` is self-play's alone (the replay workers': `log_replay/*`), and `total/episode_return` is
+    the return over the episodes of both kinds.
   - The default 375 B with the default ratio of 0.25 are 300 B self-play steps and 75 B replay steps in 2,236 epochs
     on 8 GPUs. That is the training of `train.total_timesteps=300000000000` before 2026-12-09, when the budget, the
     step and `SPS` counted self-play alone (run `k_0151_1000` and every run with log replay before that day: on
@@ -205,8 +212,9 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
   | `log_replay/kept_share` | Replay rows among all kept rows: the replay data's share of what the update trained on. |
   | `log_replay/replayed_agents` | Replayed agents in the scene per simulated step. |
   | `log_replay/lean_step_fraction` | Share of the simulated replay steps that read their replayed agents from the store instead of copying each into an `Agent` struct (`sim/README.md`, "The lean step"). 1 in a training; below 1 the replay rows cost about twice as much. |
-  | `log_replay/route_end_rate` | Episodes that ended at the ego's route's end (`SimTapeStats.route_ends`: removed there, or truncated with `extensions.log_replay_truncate_at_route_end`), per episode begun in the window. Whether the policy drives to its last goal (README.md section 12, "The ego that avoids its last goal"). |
+  | `log_replay/route_end_rate` | Episodes that ended at the ego's route's end (`SimTapeStats.route_ends`: removed there, or truncated with `extensions.log_replay_truncate_at_route_end`), per episode begun in the window. Whether the policy drives to its last goal (`docs/history/log_replay.md`, "The ego that avoids its last goal"). |
   | `log_replay/<name>` | The replay workers' own `environment/<name>`: `score`, `collision_rate`, `offroad_rate`, `episode_length`, `episode_return`, `num_goals_reached` and the rest. |
+  | `total/episode_return` | One return over everything the run trains on (user, 2026-12-09: "We need one plot with the total return, even though we can have each one seperate as well"): the mean return of all episodes that ended in the window, self-play's and the replay workers' together, so `environment/episode_return` and `log_replay/episode_return` weighted by their episode counts (the two kinds' sums merged like two ranks', `env_metric_sums_merge`). Logged without the option too, where it equals `environment/episode_return`. A replay episode lasts about 66 steps and a self-play episode 1,200, so about five of six episodes are replay's although a fifth of the rows are: it follows `log_replay/episode_return` closely and says how much reward the run collects in all, not how well it drives in self-play. |
 
   The counts behind the three filter metrics come from `spc_count_batch_tail_rows` over the valid and the kept
   transitions (`EpochResult::replay_valid_count`, `replay_kept_count`); the two after them from the tape workers'
@@ -233,7 +241,8 @@ environments"; `src/env/README.md`, "Tape workers"; the data and its store: `src
   name a quarter more, and expect its step to jump from the self-play steps to all rows at the relaunch.
 
 ## Tests
-`tests/ppo/`: `test_ppo_kernels` (GAE against the reference op, sampling, selection), `test_ppo_update` (loss
+`tests/ppo/`: `test_ppo_kernels` (GAE against the reference op, sampling, selection, the bound on the value a
+truncation pays), `test_ppo_update` (loss
 gradients, minibatch gradient, AdamW steps against PyTorch; for a shared network the minibatch gradient and the
 norms of the two clipping groups against PyTorch, and the whole update against two networks with one backbone; the
 hidden matrices of both designs; a step with Muon: AdamW's bits outside the hidden matrices, `gpu::muon_step`'s bits
@@ -244,7 +253,8 @@ its advantages, `tests/golden/README.md`),
 `test_ppo_epoch` (filter and minibatch rules),
 `test_chunking` (the minibatch gradient does not depend on the chunk size, including one chunk with more than
 2^31 stored activations), `test_checkpoint` (also: a trainer state records its optimizer and is refused for the
-other one), `test_trainer` (also a run with Muon: reproducible, recorded, continued, refused by AdamW; end to end with
+other one), `test_trainer` (also a run with Muon: reproducible, recorded, continued, refused by AdamW; the bound on the value a
+truncation pays reaches the rollout and the run says it; end to end with
 the real simulator on the eight
 evaluation maps), `test_trainer_log_replay` (the trainer with `extensions.log_replay` on a store packed from the
 fixtures of `tests/replay`: replay rows are trained on and count in a line's step, `SPS` and the budget (the

@@ -2,11 +2,12 @@
 // Files only, no network: the report that sends the number is eval_report.hpp.
 //
 // This is the reading half of the reference's report, opengigaflow/ocean/evaluation_utils/eval_wandb_report.py
-// (PufferDrive; this repository's copy went with eval/opengigaflow on 2026-11-25), with the same evaluation types, files, checks and refusals:
+// (PufferDrive; this repository's copy went with eval/opengigaflow on 2026-11-25), with the same evaluation types, files, checks and refusals
+// (town13_val, CARLA's Town13 validation routes, is this project's own: read as longest6_v2 is):
 //
 //   type                 result file                headline metric (on the run's page)          refused when
-//   longest6_v1, _v2     results.csv                final_eval/longest6_<v>_DS                   not exactly one
-//                        ("Avg. driving score")                                                  "Avg. driving score" row;
+//   longest6_v1, _v2,    results.csv                final_eval/longest6_<v>_DS,                  not exactly one
+//   town13_val           ("Avg. driving score")     final_eval/town13_val_DS                     "Avg. driving score" row;
 //                                                                                                route records next to it
 //                                                                                                != expected route runs;
 //                                                                                                the score is not their
@@ -45,7 +46,7 @@ namespace spc {
 
 // ---- evaluation types
 
-enum class WandbEvalType { longest6_v1, longest6_v2, nuplan_reactive, nuplan_nonreactive, selfplay, alpasim };
+enum class WandbEvalType { longest6_v1, longest6_v2, nuplan_reactive, nuplan_nonreactive, selfplay, alpasim, town13_val };
 
 struct WandbEvalTypeInfo {
     WandbEvalType type;
@@ -53,7 +54,7 @@ struct WandbEvalTypeInfo {
     std::string_view headline_key;  // the metric on the run's page, for example "final_eval/longest6_v2_DS"
 };
 
-// All six, sorted by name (the order of the Python report's choices).
+// All seven, sorted by name (the order of the Python report's choices).
 std::span<const WandbEvalTypeInfo> wandb_eval_types();
 std::optional<WandbEvalType> wandb_eval_type_of(std::string_view name);
 const WandbEvalTypeInfo &wandb_eval_type_info(WandbEvalType type);
@@ -75,8 +76,8 @@ struct WandbEvalResult {
 };
 
 // The metrics of one result file, or why it cannot be reported (an incomplete or stale evaluation, a file that is
-// not there or cannot be read). expected_episode_count: route runs (longest6), scenarios (nuPlan) or scenes
-// (AlpaSim) of the complete benchmark; selfplay reads it from its summary and ignores this.
+// not there or cannot be read). expected_episode_count: route runs (longest6, Town13 validation), scenarios (nuPlan)
+// or scenes (AlpaSim) of the complete benchmark; selfplay reads it from its summary and ignores this.
 [[nodiscard]] std::expected<WandbEvalResult, std::string> wandb_read_eval_result(WandbEvalType type,
                                                                                const std::string &result_path,
                                                                                std::optional<int64_t> expected_episode_count);

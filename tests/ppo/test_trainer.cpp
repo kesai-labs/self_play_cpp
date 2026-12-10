@@ -1124,6 +1124,63 @@ TEST_CASE(a_run_says_whether_executors_run_its_workers_and_which_fp8_scales_it_u
 }
 #endif
 
+// extensions.truncation_value_max reaches the rollout: a bound that no value reaches trains the model of a run
+// without one to the bit, and a bound below the values that the truncations pay trains another one. The bound is an
+// upper one, and the tiny configuration's values are below 0 (an untrained policy's penalties): these runs keep only
+// the goal's reward and a large velocity bonus, without the drawn coefficients, so that their values are above 0.
+// Episodes of 40 steps end by truncation in every rollout of 16 steps.
+TEST_CASE(a_bound_on_the_value_paid_at_a_truncation_reaches_the_rollout) {
+    auto trained = [](const char *name, std::optional<double> bound) {
+        TrainerConfig config = tiny_config(fresh_dir(name));
+        for (const char *override_text :
+             {"env.reward_randomization=false", "env.reward_collision=0", "env.reward_offroad=0", "env.reward_stop_line=0",
+              "env.reward_comfort=0", "env.reward_lane_align=0", "env.reward_lane_center=0", "env.reward_reverse=0",
+              "env.reward_timestep=0", "env.reward_overspeed=0", "env.reward_velocity=1"}) {
+            REQUIRE(config_apply_override(config, override_text).has_value());
+        }
+        config.extensions.truncation_value_max = bound;
+        ConfigResult valid = config_validate(config);
+        if (!valid) test::note(valid.error());
+        REQUIRE(valid.has_value());
+        run(config, 6);
+        return config.train.data_dir;
+    };
+    const std::string free_dir = trained("trainer_truncation_free", std::nullopt);
+    const std::string free_model = read_file(free_dir + "/final_model.safetensors");
+    CHECK(free_model.size() > 100000);
+    // the precondition: the critic's mean value of the last rollout is above 0, so truncations pay values above 0
+    const std::string metrics = read_file(free_dir + "/metrics.jsonl");
+    const char *value_key = "\"losses/value_mean\":";
+    const size_t value_at = metrics.rfind(value_key);
+    REQUIRE(value_at != std::string::npos);
+    const double value_mean = std::stod(metrics.substr(value_at + std::strlen(value_key)));
+    if (!(value_mean > 0.0)) test::note(std::format("the last rollout's mean value is {}", value_mean));
+    CHECK(value_mean > 0.0);
+    CHECK(read_file(trained("trainer_truncation_wide", 1.0e6) + "/final_model.safetensors") == free_model);
+    CHECK(read_file(trained("trainer_truncation_tight", 1.0e-6) + "/final_model.safetensors") != free_model);
+}
+
+#ifdef SPC_TRAIN_BINARY
+// A run with the bound says so at its start, with the warning when the rewards are not the ones 30 was chosen for.
+TEST_CASE(a_run_says_its_bound_on_the_value_paid_at_a_truncation) {
+    const char *bound_text = "truncations: a truncated step pays at most a value of 30 (extensions.truncation_value_max, "
+                             "a number in units of reward)";
+    const BinaryRun plain = run_trainer_binary(fresh_dir("trainer_says_no_bound"), "");
+    REQUIRE(plain.exit_code == 0);
+    CHECK(plain.output.find("truncations:") == std::string::npos);
+    const BinaryRun bounded = run_trainer_binary(fresh_dir("trainer_says_bound"), "extensions.truncation_value_max=30");
+    if (bounded.exit_code != 0) test::note(bounded.output);
+    REQUIRE(bounded.exit_code == 0);
+    CHECK(bounded.output.find(std::string(bound_text) + "\n") != std::string::npos);
+    const BinaryRun scaled = run_trainer_binary(fresh_dir("trainer_says_bound_warning"),
+                                                "extensions.truncation_value_max=30 env.reward_goal=3");
+    if (scaled.exit_code != 0) test::note(scaled.output);
+    REQUIRE(scaled.exit_code == 0);
+    CHECK(scaled.output.find(std::string(bound_text) + "; WARNING: 30 was chosen for env.reward_goal=1,") != std::string::npos);
+    CHECK(scaled.output.find("and this run has env.reward_goal=3: check") != std::string::npos);
+}
+#endif
+
 TEST_CASE(a_model_file_starts_a_new_run_from_its_weights) {
     std::string source_dir = fresh_dir("trainer_source");
     run(tiny_config(source_dir), 1);

@@ -39,6 +39,11 @@ constexpr std::string_view kObsHtmlDir = "obs_html";
 constexpr std::string_view kRawResultName = "result.json";
 constexpr std::string_view kResultSuffix = ".result.json";
 constexpr std::string_view kReplaySuffix = ".replay.zlib";
+// Not in the reference: a route longer than one replay file's frames (COSIM_OBS_HTML_MAX_STEPS) has one more file
+// per further part, <stem>.replay.part<k>.zlib with k from 2 (cosim_obs_replay.hpp), and one page per part: part
+// 1's is the reference's page name, part k's ends in _part<k>.
+std::string replay_part_suffix(size_t part) { return std::format(".replay.part{}.zlib", part); }
+std::string page_part_suffix(size_t part) { return part <= 1 ? std::string() : std::format("_part{}", part); }
 constexpr std::pair<std::string_view, std::string_view> kRecordFileKinds[] = {
     {"telemetry", ".csv"}, {"world_log", ".npz"}, {"obs_html", kReplaySuffix}, {"carla_view", ".mp4"}};
 constexpr std::string_view kCompletedStatuses[] = {"Completed", "Perfect"};
@@ -456,21 +461,39 @@ std::optional<int> frame_of(const MessageFrames &frames, const std::string &mess
 
 struct Job {
     Record record;
-    fs::path source;  // a .replay.zlib, or the page rendered before (a tidied run keeps only the page)
+    // one per part of the route, in order (the reference: one): a .replay.zlib and the later parts' files, or the
+    // pages rendered before (a tidied run keeps only the pages)
+    std::vector<fs::path> sources;
     std::string town;
     WorldLogMeta meta;
     std::optional<std::string> seed;
     std::optional<fs::path> telemetry;
     std::pair<int, int> route;
-    fs::path page;
+    std::vector<fs::path> pages;  // one per source
+};
+
+// Where the infractions of a route run happened: the route's frame of each message, the frames of all its parts
+// together, and each part's first frame followed by frame_count (part p holds [part_starts[p], part_starts[p + 1])).
+struct InfractionFrames {
+    MessageFrames frames;
+    int frame_count = 0;
+    std::vector<int> part_starts;
 };
 
 // infraction_frames: red lights at the telemetry's flags (when there are as many flags as red-light messages), the
 // others at the ego's nearest frame to the message's position (frame_count, after the replay, when never within 5 m)
-std::expected<std::pair<MessageFrames, int>, std::string> infraction_frames(const Job &job) {
-    auto track = ego_track(job.source);
-    if (!track) return std::unexpected(track.error());
-    const int frame_count = static_cast<int>(track->x.size());
+std::expected<InfractionFrames, std::string> infraction_frames(const Job &job) {
+    EgoTrack track;  // the parts' tracks one after the other: a frame's index is the route's tick
+    std::vector<int> part_starts;
+    for (const fs::path &source : job.sources) {
+        auto part = ego_track(source);
+        if (!part) return std::unexpected(part.error());
+        part_starts.push_back(static_cast<int>(track.x.size()));
+        track.x.insert(track.x.end(), part->x.begin(), part->x.end());
+        track.y.insert(track.y.end(), part->y.begin(), part->y.end());
+    }
+    const int frame_count = static_cast<int>(track.x.size());
+    part_starts.push_back(frame_count);
     MessageFrames frames;
     const std::vector<std::string> &red_messages = messages_of(job.record, "red_light");
     std::vector<int> flagged;
@@ -484,9 +507,9 @@ std::expected<std::pair<MessageFrames, int>, std::string> infraction_frames(cons
     }
     std::optional<std::array<double, 2>> offset = job.meta.offset;
     if (!offset) {
-        if (auto town_offset = carla_town_offset(job.town)) offset = std::array<double, 2>{town_offset->first, town_offset->second};
+        if (auto town_offset = carla_town_offset(job.town)) offset = std::array<double, 2>{town_offset->tx, town_offset->ty};
     }
-    if (!offset) return std::pair{frames, frame_count};
+    if (!offset) return InfractionFrames{std::move(frames), frame_count, std::move(part_starts)};
     static const std::regex position(R"(x=([-\d.]+), y=([-\d.]+))");
     for (const auto &[key, label] : kPanelInfractions) {
         if (key == "red_light") continue;
@@ -496,15 +519,15 @@ std::expected<std::pair<MessageFrames, int>, std::string> infraction_frames(cons
             const std::optional<double> x = python_float(match[1].str());
             const std::optional<double> y = python_float(match[2].str());
             if (!x || !y) return std::unexpected(std::format("no position in the infraction message '{}'", message));
-            if (frame_count == 0) return std::unexpected(std::format("{}: a replay without frames", job.source.string()));
+            if (frame_count == 0) return std::unexpected(std::format("{}: a replay without frames", job.sources.front().string()));
             // NumPy 2: the float32 track minus a Python float stays float32, and so does np.hypot
             const auto bin_x = static_cast<float>(*x + (*offset)[0]);
             const auto bin_y = static_cast<float>(-*y + (*offset)[1]);
             int nearest = 0;  // np.argmin: the first minimum, or the first NaN
-            float nearest_m = std::hypot(track->x[0] - bin_x, track->y[0] - bin_y);
+            float nearest_m = std::hypot(track.x[0] - bin_x, track.y[0] - bin_y);
             for (int frame = 1; frame < frame_count && !std::isnan(nearest_m); ++frame) {
                 const float distance =
-                    std::hypot(track->x[static_cast<size_t>(frame)] - bin_x, track->y[static_cast<size_t>(frame)] - bin_y);
+                    std::hypot(track.x[static_cast<size_t>(frame)] - bin_x, track.y[static_cast<size_t>(frame)] - bin_y);
                 if (distance < nearest_m || std::isnan(distance)) {
                     nearest = frame;
                     nearest_m = distance;
@@ -513,17 +536,39 @@ std::expected<std::pair<MessageFrames, int>, std::string> infraction_frames(cons
             set_frame(frames, message, nearest_m <= kNearestStepMaxM ? nearest : frame_count);
         }
     }
-    return std::pair{frames, frame_count};
+    return InfractionFrames{std::move(frames), frame_count, std::move(part_starts)};
 }
 
-// score_panel(record, town, step_links(frames, frame_count, tick_dt), seed)
-std::expected<std::string, std::string> score_panel(const Job &job, const MessageFrames &frames, int frame_count) {
+// The link of a panel to a step of another part's page of the same route run ("part <n>, step <k> (<seconds> s)";
+// not in the reference). The page opens at its first step: the viewer takes no step from its address.
+std::string other_part_step_link(const fs::path &page, size_t part, int step, std::optional<double> seconds) {
+    return std::format("<a href=\"{}\" style=\"color:inherit;text-decoration:underline dotted\">part {}, step {}{}</a>",
+                       html_escape(page.filename().string()), part + 1, step,
+                       seconds ? " (" + python_format_fixed(*seconds, 1) + " s)" : "");
+}
+
+// score_panel(record, town, step_links(frames, frame_count, tick_dt), seed) of the page of the route run's part
+// `part` (0-based; the reference: the one part). A step is the page's own, counted from the part's first frame, the
+// seconds are the route's.
+std::expected<std::string, std::string> score_panel(const Job &job, const InfractionFrames &placed, size_t part) {
     const JsonValue &json = job.record.json;
+    const MessageFrames &frames = placed.frames;
+    const int frame_count = placed.frame_count;
+    const size_t part_count = job.sources.size();
+    const int part_start = placed.part_starts[part], part_end = placed.part_starts[part + 1];
     std::map<std::string, std::string, std::less<>> steps;
     for (const auto &[message, frame] : frames) {
         std::optional<double> seconds;
         if (job.meta.tick_dt) seconds = static_cast<double>(frame) * *job.meta.tick_dt;
-        steps[message] = frame < frame_count ? replay_step_link(frame, seconds) : "beyond the replay";
+        if (frame >= frame_count) {
+            steps[message] = "beyond the replay";
+        } else if (frame >= part_start && frame < part_end) {
+            steps[message] = replay_step_link(frame - part_start, seconds);
+        } else {
+            size_t other = 0;
+            while (other + 1 < part_count && frame >= placed.part_starts[other + 1]) ++other;
+            steps[message] = other_part_step_link(job.pages[other], other, frame - placed.part_starts[other], seconds);
+        }
     }
     std::string lines;
     for (const auto &[key, label] : kPanelInfractions) {
@@ -554,9 +599,20 @@ std::expected<std::string, std::string> score_panel(const Job &job, const Messag
                                  python_format_fixed(*duration_system, 0));
         }
     }
+    if (part_count > 1) {  // not in the reference: where this page lies in the route run, and its neighbours
+        std::string neighbours;
+        for (size_t other = 0; other < part_count; ++other) {
+            if (other == part) continue;
+            neighbours += std::format(" &middot; <a href=\"{}\" style=\"color:inherit\">part {}</a>",
+                                      html_escape(job.pages[other].filename().string()), other + 1);
+        }
+        lines += std::format("<div style=\"color:#7f8ba0\">part {} of {}: ticks {} to {} of the route's {}{}</div>",
+                             part + 1, part_count, part_start, part_end - 1, frame_count, neighbours);
+    }
     const std::string title = (job.town.empty() ? "" : job.town + " ") + std::format("route {}", job.route.first)
                               + (job.route.second ? std::format(" rep {}", job.route.second) : "")
-                              + (job.seed ? std::format(" seed {}", *job.seed) : "");
+                              + (job.seed ? std::format(" seed {}", *job.seed) : "")
+                              + (part_count > 1 ? std::format(" part {} of {}", part + 1, part_count) : "");
     auto composed = record_number(json, "scores", "score_composed", std::nullopt);
     auto route_completion = record_number(json, "scores", "score_route", std::nullopt);
     auto penalty = record_number(json, "scores", "score_penalty", std::nullopt);
@@ -573,14 +629,18 @@ std::expected<std::string, std::string> score_panel(const Job &job, const Messag
         html_escape(job.record.status), lines);
 }
 
-// viz.replay_agent_marks(ego_marks(...)): the ego counts as infringing for kMarkFrames from each placed infraction on
-std::string ego_marks_script(const Record &record, const MessageFrames &frames, int frame_count) {
+// viz.replay_agent_marks(ego_marks(...)): the ego counts as infringing for kMarkFrames from each placed infraction on.
+// Of the route run's part `part` (0-based): the marks that lie in its frames, in the page's own steps (a mark that
+// began in the part before goes on from step 0).
+std::string ego_marks_script(const Record &record, const InfractionFrames &placed, size_t part) {
+    const int part_start = placed.part_starts[part], part_end = placed.part_starts[part + 1];
     std::string rows;
     for (const auto &[key, name] : kMarkNames) {
         for (const std::string &message : messages_of(record, key)) {
-            const int first = frame_of(frames, message).value_or(frame_count);
-            if (first >= frame_count) continue;
-            rows += std::format("{}[{},{},{},\"{}\"]", rows.empty() ? "" : ",", kEgoAgentIdx, first, first + kMarkFrames, name);
+            const int first = frame_of(placed.frames, message).value_or(placed.frame_count);
+            if (first >= part_end || first + kMarkFrames <= part_start) continue;  // one part: first >= frame_count
+            rows += std::format("{}[{},{},{},\"{}\"]", rows.empty() ? "" : ",", kEgoAgentIdx,
+                                std::max(first, part_start) - part_start, first + kMarkFrames - part_start, name);
         }
     }
     return "<script>window.REPLAY_AGENT_MARKS=[" + rows + "];</script>";
@@ -668,9 +728,10 @@ std::expected<std::map<int, std::string>, std::string> route_towns(const fs::pat
     return towns;
 }
 
-// rendered_pages: page key -> the route run's page in obs_html (of several pages of one key the last by name)
+// rendered_pages: page key -> the route run's page in obs_html (of several pages of one key the last by name). The
+// page of a route run's part k from 2 on has the key with page_part_suffix(k).
 std::map<std::string, fs::path> rendered_pages(const fs::path &obs_dir) {
-    static const std::regex key_pattern(R"(route\d+(?:_rep\d+)?(?:_s\d+)?$)");
+    static const std::regex key_pattern(R"(route\d+(?:_rep\d+)?(?:_s\d+)?(?:_part\d+)?$)");
     std::vector<fs::path> pages;
     std::error_code error;
     for (const fs::directory_entry &entry : fs::directory_iterator(obs_dir, error)) {
@@ -950,11 +1011,22 @@ std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPage
             if (!options.all && !route_failed(*record)) continue;
             auto route = route_index_rep(*record);
             if (!route) return std::unexpected(std::format("{}: {}", result_path.string(), route.error()));
-            std::optional<fs::path> source = record_file(result_path, kObsHtmlDir, kReplaySuffix, stems[k]);
-            if (!source) {
-                if (auto page = pages_before.find(page_key(*route, seed)); page != pages_before.end()) source = page->second;
+            // the replay of each part, or else the page of each part rendered before
+            std::vector<fs::path> sources;
+            if (auto replay = record_file(result_path, kObsHtmlDir, kReplaySuffix, stems[k])) {
+                sources.push_back(*replay);
+                while (auto next = record_file(result_path, kObsHtmlDir, replay_part_suffix(sources.size() + 1), stems[k])) {
+                    sources.push_back(*next);
+                }
+            } else if (auto page = pages_before.find(page_key(*route, seed)); page != pages_before.end()) {
+                sources.push_back(page->second);
+                for (auto next = pages_before.find(page_key(*route, seed) + page_part_suffix(sources.size() + 1));
+                     next != pages_before.end();
+                     next = pages_before.find(page_key(*route, seed) + page_part_suffix(sources.size() + 1))) {
+                    sources.push_back(next->second);
+                }
             }
-            if (!source) {
+            if (sources.empty()) {
                 std::println(options.log, "[{}] no replay for {}, skipped", route_run, record->route_id);
                 continue;
             }
@@ -962,7 +1034,7 @@ std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPage
             if (!meta) return std::unexpected(meta.error());
             Job job;
             job.record = std::move(*record);
-            job.source = *source;
+            job.sources = std::move(sources);
             job.meta = std::move(*meta);
             auto town = towns.find(route->first);
             job.town = town != towns.end() && !town->second.empty() ? town->second : job.meta.town;
@@ -979,10 +1051,15 @@ std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPage
     std::error_code error;
     fs::create_directory(obs_dir, error);
     if (!fs::is_directory(obs_dir)) return std::unexpected(std::format("{}: cannot be created", obs_dir.string()));
+    size_t page_count = 0;
     for (Job &job : jobs) {
         auto name = page_name(job.record, job.town, job.seed);
         if (!name) return std::unexpected(name.error());
-        job.page = obs_dir / *name;
+        const std::string stem = name->substr(0, name->size() - std::string_view(".html").size());
+        for (size_t part = 1; part <= job.sources.size(); ++part) {
+            job.pages.push_back(obs_dir / (stem + page_part_suffix(part) + ".html"));
+        }
+        page_count += job.pages.size();
     }
 
     // render: up to `workers` threads; the error of the first failed job (in job order) is the one reported
@@ -994,20 +1071,24 @@ std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPage
             auto rendered = [&]() -> std::expected<void, std::string> {
                 auto frames = infraction_frames(job);
                 if (!frames) return std::unexpected(frames.error());
-                auto panel = score_panel(job, frames->first, frames->second);
-                if (!panel) return std::unexpected(panel.error());
-                auto payload = read_replay_source(job.source);
-                if (!payload) return std::unexpected(payload.error());
-                const std::string prefix = *panel + ego_marks_script(job.record, frames->first, frames->second);
-                if (auto written = eval_write_replay_page(job.page.string(), *payload, prefix); !written) {
-                    return std::unexpected(written.error());
+                for (size_t part = 0; part < job.sources.size(); ++part) {
+                    auto panel = score_panel(job, *frames, part);
+                    if (!panel) return std::unexpected(panel.error());
+                    auto payload = read_replay_source(job.sources[part]);
+                    if (!payload) return std::unexpected(payload.error());
+                    const std::string prefix = *panel + ego_marks_script(job.record, *frames, part);
+                    if (auto written = eval_write_replay_page(job.pages[part].string(), *payload, prefix); !written) {
+                        return std::unexpected(written.error());
+                    }
                 }
-                // the route run was driven again: its old page would stay in the gallery
-                if (auto stale = pages_before.find(page_key(job.route, job.seed));
-                    stale != pages_before.end() && stale->second != job.page) {
+                // the route run was driven again: its old pages (of every part) would stay in the gallery
+                const std::string key = page_key(job.route, job.seed);
+                for (const auto &[before_key, before_page] : pages_before) {
+                    if (before_key != key && !before_key.starts_with(key + "_part")) continue;
+                    if (std::ranges::find(job.pages, before_page) != job.pages.end()) continue;
                     std::error_code removed;
-                    if (!fs::remove(stale->second, removed)) {
-                        return std::unexpected(std::format("{}: cannot be removed", stale->second.string()));
+                    if (!fs::remove(before_page, removed)) {
+                        return std::unexpected(std::format("{}: cannot be removed", before_page.string()));
                     }
                 }
                 return {};
@@ -1026,7 +1107,9 @@ std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPage
 
     // build_gallery_index over every page in obs_html, with the infraction filters of the pages rendered now
     std::map<std::string, std::vector<std::pair<std::string, double>>> metrics;
-    for (const Job &job : jobs) metrics[job.page.filename().string()] = gallery_metrics(job.record);
+    for (const Job &job : jobs) {
+        for (const fs::path &page : job.pages) metrics[page.filename().string()] = gallery_metrics(job.record);
+    }
     std::vector<EvalGalleryPage> gallery;
     for (const fs::directory_entry &entry : fs::directory_iterator(obs_dir, error)) {
         const std::string name = entry.path().filename().string();
@@ -1042,10 +1125,10 @@ std::expected<CosimPagesSummary, std::string> cosim_render_pages(const CosimPage
         return std::unexpected(written.error());
     }
     const fs::path index = obs_dir / kGalleryIndex;
-    std::println(options.log, "[render_carla_obs_html] {} route pages rendered ({}) -> {}", jobs.size(),
+    std::println(options.log, "[render_carla_obs_html] {} route pages rendered ({}) -> {}", page_count,
                  options.all ? "all" : "failures",
                  index.string());
-    return CosimPagesSummary{static_cast<int>(jobs.size()), index};
+    return CosimPagesSummary{static_cast<int>(page_count), index};
 }
 
 }  // namespace spc

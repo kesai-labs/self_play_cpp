@@ -171,6 +171,9 @@ typedef struct SimEnvConfig {
     double max_goal_spacing SIM_DEFAULT(200.0);
     double goal_heading_max_deg SIM_DEFAULT(60.0); /* map goals: max lane heading change between waypoints, deg */
     /* --- Rewards --- */
+    /* The trainer's extensions.truncation_value_max (src/config/trainer_config.hpp) is a number in units of these
+       rewards, chosen for the defaults below: after a change to their size, to reward_mode or to how often a goal
+       comes, choose it anew. */
     bool reward_conditioning SIM_DEFAULT(true);  /* reward coefficients are part of the observation */
     bool reward_randomization SIM_DEFAULT(true); /* reward coefficients are sampled per agent and episode */
     double reward_goal SIM_DEFAULT(1.0);
@@ -211,7 +214,8 @@ typedef struct SimEnvConfig {
        human_pose_reward_radius_m across the human's heading and at human_pose_reward_along_radius_m along it, the
        distance being the mean over the four corners of the ego's box. Self-play has no such reward. The policy never
        sees the logged pose; with the reward on, the value head alone gets the columns human_pose_critic_inputs
-       names, in self-play rows as zeros. */
+       names, in self-play rows as zeros. A higher rate is no reason to raise extensions.truncation_value_max, unlike
+       the rewards above: docs/training.md section 4.2 has what a probe measured at 10 to 1000 times 0.01. */
     double human_pose_reward SIM_DEFAULT(0.0);
     double human_pose_reward_radius_m SIM_DEFAULT(2.0);
     double human_pose_reward_along_radius_m SIM_DEFAULT(2.0);

@@ -50,7 +50,11 @@ struct CosimSettings {
     std::string telemetry_dir;                       // COSIM_TELEMETRY; empty: none
     std::string obs_html_dir;                        // COSIM_OBS_HTML; empty: no replay
     bool obs_html_render = true;                     // COSIM_OBS_HTML_RENDER: the page too, not only .replay.zlib
-    int obs_html_max_steps = 12000;                  // COSIM_OBS_HTML_MAX_STEPS
+    int obs_html_max_steps = 12000;                  // COSIM_OBS_HTML_MAX_STEPS: the frames of one replay file
+    // COSIM_OBS_HTML_MAX_PARTS (not in the reference): the replay files of obs_html_max_steps frames each that a
+    // route may fill (cosim_obs_replay.hpp, parts). 1: the route's first obs_html_max_steps ticks, as the reference
+    // keeps them; 0: no limit, the whole route.
+    int obs_html_max_parts = 1;
     std::string world_log_dir;                       // COSIM_WORLD_LOG; empty: none
 };
 
@@ -141,6 +145,8 @@ class ShadowEgo {
   private:
     ShadowEgo() = default;
     std::expected<void, std::string> sync(const CosimSnapshot &snapshot);
+    // writes the frames held as the route's part obs_replay_part_ (its replay file, and its page with obs_html_render)
+    std::expected<void, std::string> write_obs_replay_part();
     std::expected<std::array<double, 3>, std::string> integrate(const std::array<float, 2> &action);
     void record_world_state();
     double ego_speed() const;  // the shadow ego's speed: obs[0] * obs_norm_speed_mps
@@ -208,6 +214,7 @@ class ShadowEgo {
         std::vector<std::vector<float>> light_yellow_s;
     } world_log_;
     std::optional<CosimObsReplay> obs_replay_;
+    int obs_replay_part_ = 1;  // the part (1-based) that obs_replay_ holds the frames of
 };
 
 }  // namespace spc

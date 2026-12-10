@@ -1,0 +1,56 @@
+# AlpaSim: model 148 as a PyTorch teacher, and the released weights
+
+A log, moved out of `README.md` section 12 on 2026-12-09 as it stood: what was tried and found, in the order it was
+written, with job numbers and the user's words. Nobody reads it by default. What holds now is in `README.md` (results
+in section 1, options and defaults in section 4, decisions in section 11, what is open in section 12); where the two
+differ, `README.md` is right. "Section N" in the text is a section by the number it had in `README.md`: the table at the top of `README.md`
+says which file holds it. "Section 12", "this section",
+"above" and "below" that point beyond an item mean the other files of this folder, which its `README.md` lists in
+the order they had. Add to the log as the work goes on.
+
+- **Model 148 as a PyTorch teacher** (user, 2026-12-08: a writeup for the agents of the colleague who distills it in alpasim-training;
+  https://claude.ai/artifact/NaXna1QLapYtNaH7ftJjdC, private until the user shares it). It has the network, the filter for our extra
+  `env` settings and the corrected steering, for their teacher and their student. *Checked* (`experiments/scratch/pytorch_teacher_148/`,
+  with the patch for their `main` at 5538ae0): on the 727 drives of `tests/golden/alpasim_route` their teacher with `k_0148_1000` sends our
+  driver's corrected commands within 8.1e-6 rad and 3.0e-5 m/s^2 (logits within 1.2e-4). *Their goals* (`alpasim_route`) in the stand-in,
+  400 scenes, three starts, the route rebuilt from the recorded drive; v1.0.0 is seed 2000:
+  | goals | v1.0.0 | corrected | `k_0148_1000` | corrected |
+  |---|---|---|---|---|
+  | `alpasim_route` | 0.828 | 0.833 | 0.925 | 0.949 |
+  | `gt_time:5` | 0.828 | 0.839 | 0.933 | 0.954 |
+
+  So their goals cost `k_0148_1000` nothing measurable (-0.005 +- 0.009), and the correction gains 0.024 +- 0.008 with them. Not run:
+  AlpaSim itself with these goals (`PROTOCOL=441 CORRECT_COMMANDS=1`, one GPU, about 2 h 15 min), the user's call.
+
+- **AlpaSim of the released weights (opengigaflow v1.0.0: the reference's run 0085, seeds 1000, 2000 and 3000), to
+  compare with the numbers of their own evaluation** (user, 2026-12-04: "Is is possible for you to eval the
+  opengigaflow_v_1_0_0_seed_1000 weights or also called _0085_1000 run. Want to make sure my numbers match his.";
+  "his": the author of the AlpaSim branch and of that evaluation, this file's reading; the scenes and settings to
+  use: section 11). Nothing of it is reported to wandb.
+  *The code is committed, and in the cluster's clone since 2026-12-07*: the route teacher (`src/cosim`,
+  `--goal-mode alpasim_route`), `PROTOCOL=441` in the AlpaSim job, their tests and goldens
+  (`tests/golden/alpasim_route/`), the docs. On the cluster it ran from the scratch tree
+  `experiments/scratch/trees/alpasim_route`: the clone's commit 8376477 plus the 48 changed and new files of
+  `eval/`, `src/app`, `src/cosim`, `tests/cosim` and `tests/golden/alpasim_route`, each sent on its own and compared
+  by hash. Job 13087 built it there (zero warnings) and passed the five AlpaSim tests, the two Python tests of the
+  job scripts and the recorded rollouts with the seed 2000 weights (the dev PC's numbers). That tree can go
+  with the others (section 9.4); the job logs of the runs below are in its `eval/experiments/logs/`.
+  *The data* (section 9.4): `experiments/alpasim_eval441/` (the 441 scenes' bins and scene links) and
+  `experiments/reference_runs/opengigaflow_v_1_0_0_seed_{1000,2000,3000}/` (the converted weights; a folder each
+  because the release's `final_model.pt` needed converting and its `config.yaml` holds two keys this repository's
+  settings refuse, `SOURCE.txt` there).
+  *Protocol 405, seed 1000* (job 13072, started before the user named the scenes and settings; AlpaSim b04a6ad, the
+  2-GPU topology on `rtx-01`, `k_0117_3000`'s programs, 1 h 53 min): official score 0.8898 on the 400 scenes, 8.80 km
+  per rollout with an off-road or at-fault collision (8 of 400), relative progress 0.876. The one run of ours with
+  this checkout's corridor verdict is `k_0117_3000`, 0.8138 (job 13030; sections 1.2 and 8.3).
+  *Protocol 441, the smoke test* (job 13100, seed 2000, ten scenes on one GPU: the four whose logged rollouts are
+  the route goldens, four of the 36 scenes protocol 405 never ran, two that fail a conversion check): every scored
+  infraction flag is that evaluation's in every scene, the score on the ten is 82.21 against its 82.22; the rollouts
+  themselves, compared drive by drive with its logs, stay within 0.05 mm, 0.6 mm, 4.6 cm and 13.8 cm of its egos
+  over the 20 s (the same routes from AlpaSim, the same drive times).
+  *Protocol 441, all 441 scenes:* jobs 13102 (seed 2000), 13103 (seed 1000) and 13104 (seed 3000), one GPU each on
+  `rtx-01`, started 2026-12-04 19:42, about 2 h 15 min each; results in each run's `eval/alpasim_p441_<date>_<job>/`.
+  To compare with (that evaluation's re-scored runs under `/cephfs/home/ddacol/repro65/rescore_views/`, its
+  `eval_report.py`'s formulas, which `experiments/scratch/alpasim_p441/p441_report.py` in the project folder
+  reproduces to the digit and applies scene by scene): seed 2000 score 84.06, 10.65 km per infraction (7 rollouts);
+  seed 3000 82.32, 6.18 km (12 rollouts). It has no run of seed 1000 there.

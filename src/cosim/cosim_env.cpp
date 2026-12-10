@@ -79,6 +79,13 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
     for (const auto &[key, value] : kCosimEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }
+    // Not in the reference: no neighbour cache, as in nuPlan's shadow env below. The cache holds 16-bit indices of
+    // the map's grid entities (road segments), so the simulator refuses to build it for more than 65,535 of them
+    // (map_data.h cache_neighbor_offsets), and Town13 has 251,000. Without it the reference's own function writes
+    // the same road rows from the same cells in the same order (tests/sim/c_tests/test_drive_map_cache.c; the
+    // goldens of tests/cosim/test_cosim_shadow.cpp were recorded with the cache), for one ego at no cost that shows
+    // next to a CARLA tick.
+    if (auto applied = apply(config, "use_neighbor_cache", "false"); !applied) return std::unexpected(applied.error());
 
     // cosim_max_speed_mps: inside the trained C_vel range of the run
     if (settings.max_speed_mps) {

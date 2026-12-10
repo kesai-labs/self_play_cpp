@@ -26,7 +26,8 @@ ON_KESAI = Path("/cephfs/data").is_dir() or REAL_HOME.startswith("/cephfs/")  # 
 REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
-    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS"
+    "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS BENCHMARK "
+    "PORT_LOCK_DIR"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -51,16 +52,20 @@ SITE_SCRIPTS_WITH_A_RUN = (
     "5_eval_longest6_v1.sh",
     "6_eval_longest6_v2.sh",
     "7_eval_alpasim.sh",
+    "8_eval_town13_val.sh",
 )
 # The evaluations of a run (scripts/kesai/default_evaluations.sh): no longest6 v1 (user, 2026-11-26), AlpaSim since
 # 2026-11-29 (user: "when you run eval suites include alpasim"), the short ones first (inside a training job they run
-# one after the other), nuPlan before every other (it copies the job's logs that exist when it ends).
+# one after the other), nuPlan before every other (it copies the job's logs that exist when it ends), and CARLA's
+# Town13 validation, the longest, last (user, 2026-12-09: "Make town 13 eval one that is automatically queued at the
+# end of training (or executed in parallel)").
 DEFAULT_EVALUATIONS = (
     "3_eval_nuplan_reactive.sh",
     "4_eval_nuplan_nonreactive.sh",
     "2_eval_selfplay.sh",
     "6_eval_longest6_v2.sh",
     "7_eval_alpasim.sh",
+    "8_eval_town13_val.sh",
 )
 # the name under which each site script's evaluation is reported to wandb (scripts/kesai/report_run_evals.sh)
 REPORT_KINDS = {
@@ -70,6 +75,7 @@ REPORT_KINDS = {
     "5_eval_longest6_v1.sh": "longest6_v1",
     "6_eval_longest6_v2.sh": "longest6_v2",
     "7_eval_alpasim.sh": "alpasim",
+    "8_eval_town13_val.sh": "town13_val",
 }
 
 
@@ -231,7 +237,12 @@ def test_longest6_v1_checks_every_place_it_is_told_to_write_to(site, setting):
 
 @pytest.mark.parametrize(
     "script, environment_name",
-    [("3_eval_nuplan_reactive.sh", "carl_nuplan"), ("4_eval_nuplan_nonreactive.sh", "carl_nuplan"), ("6_eval_longest6_v2.sh", "carl")],
+    [
+        ("3_eval_nuplan_reactive.sh", "carl_nuplan"),
+        ("4_eval_nuplan_nonreactive.sh", "carl_nuplan"),
+        ("6_eval_longest6_v2.sh", "carl"),
+        ("8_eval_town13_val.sh", "carl"),
+    ],
 )
 def test_the_python_of_the_submitting_shell_is_not_used(site, script, environment_name):
     settings = {"RUN_DIR": make_run(site["inside"]), "PY": "/somewhere/else/bin/python", **own_city_bins(site)}
@@ -262,13 +273,15 @@ def test_nuplan_reads_from_the_jobs_memory_on_the_cluster_unless_told_otherwise(
         "5_eval_longest6_v1.sh",
         "6_eval_longest6_v2.sh",
         "7_eval_alpasim.sh",
+        "8_eval_town13_val.sh",
     ):
         assert reported(run_site_script(site, script, **settings))["STAGE_DIR"] == expected_default
         assert reported(run_site_script(site, script, STAGE_DIR="", **settings))["STAGE_DIR"] == ""
         assert reported(run_site_script(site, script, STAGE_DIR="/tmp", **settings))["STAGE_DIR"] == "/tmp"
 
 
-def test_the_job_home_starts_with_the_carla_map_cache(site):
+@pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+def test_the_job_home_starts_with_the_carla_map_cache(site, script):
     """CARLA's clients write the cache's files in place: the workers of a first job must not fill it side by side."""
     run_dir = make_run(site["inside"])
     source = site["outside"] / "carlaCache"
@@ -277,7 +290,7 @@ def test_the_job_home_starts_with_the_carla_map_cache(site):
     source_time = 1_700_000_000_000_000_000
     os.utime(source / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town01.bin", ns=(source_time, source_time))
 
-    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
+    result = run_site_script(site, script, RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
     job_home = Path(reported(result)["HOME"])
     copied = job_home / "carlaCache" / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town01.bin"
     assert copied.read_bytes() == b"navigation mesh" and copied.stat().st_mtime_ns == source_time
@@ -287,15 +300,60 @@ def test_the_job_home_starts_with_the_carla_map_cache(site):
     # the job home's cache is the jobs' own from then on: a later job neither copies again nor overwrites it
     copied.write_bytes(b"written by a client")
     (source / "0.9.15" / "Carla" / "Maps" / "Nav" / "Town02.bin").write_bytes(b"newer")
-    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
+    result = run_site_script(site, script, RUN_DIR=run_dir, CARLA_CACHE_SOURCE=source)
     reported(result)
     assert "CARLA map cache copied" not in result.stdout
     assert copied.read_bytes() == b"written by a client" and not (copied.parent / "Town02.bin").exists()
 
 
-def test_a_job_home_without_a_carla_cache_to_copy_stays_as_it_is(site):
-    result = run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=make_run(site["inside"]))
+@pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+def test_a_job_home_without_a_carla_cache_to_copy_stays_as_it_is(site, script):
+    result = run_site_script(site, script, RUN_DIR=make_run(site["inside"]))
     assert not (Path(reported(result)["HOME"]) / "carlaCache").exists()
+
+
+def sbatch_request(script):
+    """The #SBATCH lines of a site script as {option: value} ("--mem=0" and "--mem 0" alike; a flag has value "")."""
+    request = {}
+    for line in (EVAL_ROOT / "scripts" / "kesai" / script).read_text().splitlines():
+        if line.startswith("#SBATCH "):
+            option, _, value = line[len("#SBATCH "):].split("#")[0].strip().replace("=", " ", 1).partition(" ")
+            request[option] = value.strip()
+    return request
+
+
+def test_longest6_v2_asks_for_the_cpus_and_memory_it_uses_and_no_gpu():
+    """As a job of its own longest6 v2 asks for what it uses (user, 2026-12-09: "update the longest6 eval script for
+    future runs so that it only requests the ressources that it effectively uses", "*longest6 v2"): no GPU and not the
+    whole node, 128 CPUs and 160 GB for its 32 workers (about 66 busy threads and 114 GiB at the peak, jobs 14742 and
+    14744), and a time limit that lets Slurm fit it in before a larger job. The CARLA jobs it was changed beside keep
+    their whole 8-GPU node."""
+    request = sbatch_request("6_eval_longest6_v2.sh")
+    assert "--gres" not in request and "--exclusive" not in request
+    assert request["--cpus-per-task"] == "128" and request["--mem"] == "160G" and request["--time"] == "2:00:00"
+    assert request["--partition"] == "dev" and request["--nodes"] == "1" and request["--ntasks"] == "1"
+    for whole_node in ("5_eval_longest6_v1.sh", "8_eval_town13_val.sh"):
+        request = sbatch_request(whole_node)
+        assert request["--gres"] == "gpu:8" and request["--exclusive"] == "" and request["--mem"] == "0", whole_node
+
+
+@pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+def test_the_port_locks_of_the_carla_jobs_lie_in_one_folder_of_the_project(site, script):
+    """The CARLA jobs of a node hold their port ranges by lock files (claim_port_base). On kesai every job has a
+    /dev/shm and /tmp of its own, where two jobs would not see each other's lock (jobs 14747 and 14748 both took
+    12000), so the site scripts name one folder of the project, whatever the environment says."""
+    settings = reported(run_site_script(site, script, RUN_DIR=make_run(site["inside"]), PORT_LOCK_DIR="/dev/shm"))
+    assert settings["PORT_LOCK_DIR"] == f"{settings['PROJECT_ROOT']}/experiments/scratch/carla_port_locks"
+
+
+def test_town13_val_is_the_longest6_v2_job_with_the_town13_validation_benchmark(site):
+    """8_eval_town13_val.sh drives the generic job of longest6 v2 with BENCHMARK=town13_val; 6_eval_longest6_v2.sh
+    leaves BENCHMARK to the generic job's default (longest6)."""
+    run_dir = make_run(site["inside"])
+    town13_val = run_site_script(site, "8_eval_town13_val.sh", RUN_DIR=run_dir)
+    assert "REACHED eval_longest6_v2.sh" in town13_val.stdout, town13_val.stdout + town13_val.stderr
+    assert reported(town13_val)["BENCHMARK"] == "town13_val"
+    assert reported(run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir))["BENCHMARK"] == "<unset>"
 
 
 def test_alpasim_reads_alpasim_the_scenes_and_the_tools_where_they_are(site):
@@ -547,7 +605,7 @@ def run_submit_run_evals(site, arguments, failing_call=0, **settings):
 def test_the_evaluations_of_a_run_are_submitted_all_at_once(site):
     """In parallel (user, 2026-11-23): each waits for the training alone, none for another evaluation, and no node
     is named, so they spread over the free nodes. longest6 v1 only when it is named (user, 2026-11-26); AlpaSim
-    since 2026-11-29 (user: "when you run eval suites include alpasim")."""
+    since 2026-11-29 (user: "when you run eval suites include alpasim"), Town13 validation since 2026-12-09."""
     run_dir = make_run(site["inside"])
     result, calls, report_settings = run_submit_run_evals(site, [], RUN_DIR=run_dir, AFTER_JOB="77")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -556,7 +614,7 @@ def test_the_evaluations_of_a_run_are_submitted_all_at_once(site):
         f"{script}: job {101 + index}, starts afterok:77" for index, script in enumerate(DEFAULT_EVALUATIONS)
     ]
     # every job reports its own result to wandb at its end: there is no report job
-    assert report_settings == ["1"] * 5
+    assert report_settings == ["1"] * len(DEFAULT_EVALUATIONS)
 
 
 def test_the_evaluations_of_a_finished_run_start_at_once(site):

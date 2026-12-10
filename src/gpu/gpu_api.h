@@ -452,7 +452,8 @@ typedef struct SpcRolloutStep {
     const float *action_table;       // f32 [action_count][2]: the continuous action of each class
     int32_t *actions_out;            // [rows] sampled class
     float *logprobs_out;             // [rows] log-probability of the sampled class
-    float *rewards_out;              // [rows] reward (+ gamma * value where the step was truncated, not terminated)
+    float *rewards_out;              // [rows] reward (+ gamma * value where the step was truncated, not terminated;
+                                     // the value at most truncation_value_max)
     float *values_out;               // [rows]
     uint8_t *terminals_out;          // [rows] terminal | truncation
     uint8_t *masks_out;              // [rows]
@@ -463,6 +464,7 @@ typedef struct SpcRolloutStep {
     int32_t use_value_bootstrapping;
     int32_t normalize_rewards;       // reward = sign(r) * log1p(|r|) before the bootstrap term
     float gamma;
+    float truncation_value_max;      // > 0: a truncated step pays gamma * min(value, this); 0: gamma * value
     uint64_t seed;
     uint64_t rollout_step;           // global step counter of the rank: unique per (epoch, step)
 } SpcRolloutStep;

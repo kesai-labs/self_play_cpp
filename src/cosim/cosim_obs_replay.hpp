@@ -6,6 +6,11 @@
 //
 // Used by the CARLA shadow ego (cosim_shadow.hpp, no ghost) and the nuPlan planner (nuplan_planner.hpp, the logged
 // ego as the ghost).
+//
+// Not in the reference: parts. A frame of a whole-city scenario is 71 KB in memory and in the browser (Town13: 150
+// agent slots, 3,521 traffic controls), so a capture holds max_steps frames at most. The shadow ego keeps a longer
+// route as consecutive files of max_steps frames each (cosim_obs_replay_restart, the `part` of cosim_obs_replay_write):
+// part 1 is the reference's file with the reference's name, part k from 2 on is <stem>.replay.part<k>.zlib.
 #pragma once
 
 #include "cosim/cosim_policy.hpp"
@@ -33,12 +38,23 @@ CosimObsReplay cosim_obs_replay_begin(const SimVecEnv *vec, int num_goals, int m
 void cosim_obs_replay_capture(CosimObsReplay &replay, const SimVecEnv *vec, std::span<const float> observation_row,
                               const std::array<float, 2> &action, const CosimPolicyStep &step);
 
-// write: <stem>.replay.zlib, and <stem>.html with render_html; returns the last path written. obs_dim: the
+// The files of a route's part (1-based): <stem>.replay.zlib and <stem>.html for part 1, <stem>.replay.part<k>.zlib
+// and <stem>_part<k>.html for part k from 2 on. The later parts' replays do not end in ".replay.zlib", so that what
+// lists a route folder's attempts by that suffix (carla_run_layout.py raw_attempt_stems) sees one file per attempt.
+std::string cosim_obs_replay_file(const std::string &stem, int part);
+std::string cosim_obs_replay_page_file(const std::string &stem, int part);
+
+// write: the part's replay file, and its page with render_html; returns the last path written. obs_dim: the
 // observation row's float count. ghost: the logged trajectory, row k = frame k's [x, y, heading, length, width] in
 // the bin frame (frames past its end stay zero); nullptr: no explicit ghost.
 std::expected<std::string, std::string> cosim_obs_replay_write(const CosimObsReplay &replay,
                                                                const SimEnvConfig &env_config, int obs_dim,
                                                                const std::string &stem, bool render_html,
-                                                               const std::vector<std::array<float, 5>> *ghost);
+                                                               const std::vector<std::array<float, 5>> *ghost,
+                                                               int part = 1);
+
+// The next part of a long route: drops the frames (and frees their memory) and keeps the scenario, the capacities
+// and max_steps, so that the next capture is the next part's frame 0.
+void cosim_obs_replay_restart(CosimObsReplay &replay);
 
 }  // namespace spc

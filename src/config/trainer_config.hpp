@@ -350,6 +350,21 @@ struct ExtensionConfig {
     // default since 2026-12-07 (run k_0127_1000's); until that day lanes counted an entry into a red light's movement
     // lane past its line instead (k_0126_3000; README.md section 12). The evaluations keep the reference's.
     RedLightRule red_light_rule = RedLightRule::lanes;
+    // The most of the critic's value that a truncated step pays: its reward gets gamma * min(V(last observation),
+    // this) instead of gamma * V (train.use_value_bootstrapping, which it needs). null (the default): all of it, as
+    // in the reference. Ours, after run k_0154_1000 (user, 2026-12-09; README.md section 4.2): a log-replay episode
+    // ends by truncation after about 66 steps, so 94 % of its first value is the value paid at its end, the critic's
+    // own. In a scene whose passes earn next to nothing that value has no other source; there it ran away to 600, and
+    // its advantages starved the advantage filter of every rank. A bound stops that. It does not make the scene's
+    // value right: it then sits at the bound.
+    // WARNING: the number is in units of reward. 30, run k_0155_1000's, was chosen for the default rewards
+    // (env.reward_goal 1, env.reward_mode gigaflow, no train.normalize_rewards) and train.gamma 0.999, with the default
+    // goal spacings: there a healthy run's largest value is 16 to 19 in self-play and 28 to 30 in log replay
+    // (k_0151_1000). Whoever changes the size of the rewards, the discount or how often a goal comes has to choose
+    // it anew: too low and it cuts values that are real, too high and it bounds nothing.
+    // config_truncation_value_max_text() is the line a run prints about it at its start, with a warning when those
+    // settings are not the ones the number was chosen for.
+    [[=cfg::positive]] std::optional<double> truncation_value_max;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the
@@ -527,6 +542,14 @@ std::expected<RunSettings, std::string> config_load_run_settings(const std::stri
 // Checks every annotated constraint, the cross-field rules of the reference (config_schema.py) and the limits of
 // this trainer. The error text lists every violation, one per line.
 ConfigResult config_validate(const TrainerConfig &config);
+
+// What a run says at its start about extensions.truncation_value_max; empty without the setting. The bound is a
+// number in units of reward (ExtensionConfig::truncation_value_max): the text ends with a warning that names every
+// setting among env.reward_goal, env.reward_mode, train.normalize_rewards and train.gamma that is not the one the
+// value 30 was chosen for (TRUNCATION_VALUE_MAX_CHOSEN_FOR_*).
+inline constexpr double TRUNCATION_VALUE_MAX_CHOSEN_FOR_REWARD_GOAL = 1.0;
+inline constexpr double TRUNCATION_VALUE_MAX_CHOSEN_FOR_GAMMA = 0.999;
+std::string config_truncation_value_max_text(const TrainerConfig &config);
 
 // The whole configuration as YAML that config_load_yaml_text reads back. With include_own_sections false the
 // sections `extensions` and `runtime` are left out: the output then has only keys the reference knows, so the Python

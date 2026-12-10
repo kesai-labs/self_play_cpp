@@ -55,8 +55,10 @@ def _record(route_run):
     }
 
 
-def _write_attempt(route_dir, stamp, with_replay=True):
-    """The files one evaluator attempt leaves: telemetry, world log, replay (unless it crashed first) and logs."""
+def _write_attempt(route_dir, stamp, with_replay=True, replay_parts=1):
+    """The files one evaluator attempt leaves: telemetry, world log, replay (unless it crashed first) and logs.
+
+    replay_parts: a route longer than one replay file's frames leaves one more file per further part."""
     for sub in ("telemetry", "world_log", "obs_html"):
         (route_dir / sub).mkdir(exist_ok=True)
     (route_dir / "telemetry" / f"route_{stamp}.csv").write_text(TELEMETRY_HEADER + "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n")
@@ -66,6 +68,8 @@ def _write_attempt(route_dir, stamp, with_replay=True):
     )
     if with_replay:
         (route_dir / "obs_html" / f"route_{stamp}.replay.zlib").write_bytes(b"replay the route recorded")  # never read
+        for part in range(2, replay_parts + 1):
+            (route_dir / "obs_html" / f"route_{stamp}.replay.part{part}.zlib").write_bytes(b"the route's next part")
 
 
 def _write_run(root):
@@ -74,7 +78,7 @@ def _write_run(root):
     for route_run in ROUTE_RUNS:
         route_dir = run / "routes" / route_run
         route_dir.mkdir(parents=True)
-        _write_attempt(route_dir, "20261109_120100_000001")
+        _write_attempt(route_dir, "20261109_120100_000001", replay_parts=3 if route_run == "route_07_s1" else 1)
         (route_dir / "evaluator_attempt1.log").write_text(f"[opengigaflow_agent] route done {route_run}\n")
         (route_dir / "carla_server_attempt1.log").write_text("4.24.3 UE4\n")
         (route_dir / "result.json").write_text(json.dumps({"_checkpoint": {"records": [_record(route_run)]}}))
@@ -135,6 +139,11 @@ def test_layout_pairs_the_newest_attempt_files_with_the_records(tmp_path):
     assert layout.record_stems(retried, 1) == ["route_20261109_120100_000001"]
     assert layout.record_file(retried, "obs_html", ".replay.zlib", "route_20261109_120100_000001").is_file()
     assert layout.record_stems(retried, 3) == [None, "route_20261109_120000_000000", "route_20261109_120100_000001"]
+    # the long route's further replay files are no attempts of their own
+    assert sorted(path.name for path in (retried.parent / "obs_html").glob(layout.REPLAY_PART_GLOB)) == [
+        "route_20261109_120100_000001.replay.part2.zlib",
+        "route_20261109_120100_000001.replay.part3.zlib",
+    ]
 
 
 def test_tidy_flattens_the_run_and_keeps_the_failed_routes_logs(tmp_path, monkeypatch):

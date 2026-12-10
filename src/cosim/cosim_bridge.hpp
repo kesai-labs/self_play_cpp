@@ -4,7 +4,8 @@
 // precision: Python and numpy float64 where it uses them, float32 where it stores into float32 arrays.
 //
 // The bin frame is CARLA's with y mirrored and translated per town: bin_x = carla_x + tx, bin_y = -carla_y + ty,
-// bin_z = carla_z + tz. TOWN_OFFSETS gives tx, ty; calibrate_town_offset refines them against CARLA's lanes.
+// bin_z = carla_z + tz. TOWN_OFFSETS gives tx, ty (and for Town13, which is not in the reference, tz);
+// calibrate_town_offset refines them against CARLA's lanes.
 #pragma once
 
 #include "cosim/cosim_town.hpp"
@@ -19,8 +20,6 @@
 
 namespace spc {
 
-// carla_bridge.py TOWN_OFFSETS (a town without an entry has no transform: the reference raises KeyError)
-std::optional<std::pair<double, double>> carla_town_offset(const std::string &town);
 // bin_path_for_town: <folder>/opendrive__<town>.bin
 std::string carla_town_bin_path(const std::string &town, const std::string &town_bin_dir);
 
@@ -41,6 +40,11 @@ struct CarlaTransform {
                                double box_extent_z) const;
 };
 
+// carla_bridge.py TOWN_OFFSETS: the town's transform before the calibration (a town without an entry has none: the
+// reference raises KeyError). The reference's towns (Town01 to Town06, Town10HD) have tz 0; Town13's entry is this
+// port's and carries the height of its bin's origin.
+std::optional<CarlaTransform> carla_town_offset(const std::string &town);
+
 // One of CARLA's non-junction driving waypoints (driving_waypoint_samples): x, y, z and the right vector (x, y).
 struct CarlaDrivingWaypoint {
     double x, y, z, right_x, right_y;
@@ -55,9 +59,11 @@ struct CarlaCalibration {
 
 // calibrate_town_offset: two least-squares passes of the translation over the lane-normal residuals of the
 // waypoints against the bin's lanes (residuals above 2 m ignored), the z offset as the median height difference.
-// Refuses a bin whose lanes do not match (residual above 1 m) or whose height is more than 5 m off, with the
-// reference's messages. The least squares are solved through the 2 x 2 normal equations in long double; numpy's
-// lstsq (LAPACK, SVD) can differ from that in the last bits of the offset, far below a float32 coordinate's step.
+// Refuses a bin whose lanes do not match (residual above 1 m) or whose height is more than 5 m off transform.tz
+// (the reference: off 0, which is its towns' tz), with the reference's messages. The least squares are solved
+// through the 2 x 2 normal equations in long double; numpy's lstsq (LAPACK, SVD) can differ from that in the last
+// bits of the offset, far below a float32 coordinate's step. A waypoint's nearest lane segment is found through a
+// grid, which finds the reference's (cosim_segment_grid.hpp).
 std::expected<CarlaCalibration, std::string> carla_calibrate_town_offset(
     const std::vector<CarlaDrivingWaypoint> &waypoints, const CarlaTransform &transform, const TownMap &town,
     const std::string &town_bin_name);

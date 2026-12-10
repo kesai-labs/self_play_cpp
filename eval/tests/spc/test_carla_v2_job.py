@@ -1,8 +1,10 @@
 """scripts/slurm/eval_longest6_v2.sh: dynamic route queue, warm CARLA server reuse per worker, crash restart, and STAGE_DIR."""
 
+import fcntl
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -15,7 +17,8 @@ NOT_INHERITED = {
     "PD", "SLURM_SUBMIT_DIR", "SLURM_JOB_ID", "RUN_DIR", "PY", "CARLA_ROOT", "CARL_WORK_DIR", "SPC_COSIM_SERVER",
     "SPC_COSIM_PAGES", "ROUTES", "SCENARIOS", "SEEDS", "REPETITIONS", "ROUTE_SUBSET", "WORKERS", "NUM_GPUS",
     "STAGGER_S", "MAX_ATTEMPTS", "PORT_BASE", "LOGGING", "CARLA_VIEW", "OBS_HTML", "REPORT", "TIDY", "WANDB_REPORT",
-    "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR",
+    "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
+    "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
 }
 
 ROUTES_XML = """<routes>
@@ -30,6 +33,50 @@ ROUTES_XML = """<routes>
       <position x="0.0" y="0.0" z="0.0"/>
       <position x="500.0" y="0.0" z="0.0"/>
     </waypoints>
+  </route>
+</routes>
+"""
+
+# Leaderboard 2.0's validation routes (BENCHMARK=town13_val), three here, of different lengths so that the
+# longest-first order is unambiguous: route 1 (500 m), route 2 (300 m), route 0 (100 m). Routes 0 and 1 start with
+# ParkingExit, as 8 of the 20 real ones do.
+VALIDATION_ROUTES_XML = """<routes>
+  <route id="0" town="Town13">
+    <waypoints>
+      <position x="0.0" y="0.0" z="0.0"/>
+      <position x="100.0" y="0.0" z="0.0"/>
+    </waypoints>
+    <scenarios>
+      <scenario name="ParkingExit_1" type="ParkingExit">
+        <trigger_point x="0.0" y="0.0" z="0.0" yaw="0.0"/>
+        <direction value="right"/>
+      </scenario>
+      <scenario name="ConstructionObstacle_1" type="ConstructionObstacle">
+        <trigger_point x="50.0" y="0.0" z="0.0" yaw="0.0"/>
+      </scenario>
+    </scenarios>
+  </route>
+  <route id="1" town="Town13">
+    <waypoints>
+      <position x="0.0" y="0.0" z="0.0"/>
+      <position x="500.0" y="0.0" z="0.0"/>
+    </waypoints>
+    <scenarios>
+      <scenario name="ParkingExit_1" type="ParkingExit">
+        <trigger_point x="0.0" y="0.0" z="0.0" yaw="0.0"/>
+      </scenario>
+    </scenarios>
+  </route>
+  <route id="2" town="Town13">
+    <waypoints>
+      <position x="0.0" y="0.0" z="0.0"/>
+      <position x="300.0" y="0.0" z="0.0"/>
+    </waypoints>
+    <scenarios>
+      <scenario name="Accident_1" type="Accident">
+        <trigger_point x="100.0" y="0.0" z="0.0" yaw="0.0"/>
+      </scenario>
+    </scenarios>
   </route>
 </routes>
 """
@@ -50,6 +97,8 @@ def carla_v2_job(tmp_path):
     (root / "cosim" / "carla_agent.py").write_text("def get_entry_point():\n    return 'CosimAgentLeaderboard2'\n")
     (checkout / "maps" / "carla").mkdir(parents=True)
     (checkout / "maps" / "carla" / "opendrive__Town12.bin").write_bytes(b"town12")
+    (checkout / "experiments" / "carla_large_maps").mkdir(parents=True)
+    (checkout / "experiments" / "carla_large_maps" / "opendrive__Town13.bin").write_bytes(b"town13")
 
     records = tmp_path / "records"
     records.mkdir()
@@ -78,6 +127,8 @@ def carla_v2_job(tmp_path):
         "port=\n"
         'for arg in "$@"; do case "$arg" in -carla-rpc-port=*) port=${arg#-carla-rpc-port=} ;; esac; done\n'
         f'echo "START pid=$$ port=$port args=$*" >> "{server_starts}"\n'
+        # as CARLA when another process has its port: it says so, stays alive, and the port answers (from the other)
+        '[ "${BIND_FAILS:-0}" = 1 ] && echo "Exception thrown: bind: Address already in use"\n'
         f'trap \'rm -f "{records}/port_$port.up"; exit 0\' TERM INT\n'
         f'echo $$ > "{records}/port_$port.up"\n'
         "sleep 300\n",
@@ -87,6 +138,9 @@ def carla_v2_job(tmp_path):
     routes_path = carl_work / "custom_leaderboard" / "leaderboard" / "data" / "longest6.xml"
     routes_path.parent.mkdir(parents=True)
     routes_path.write_text(ROUTES_XML)
+    validation_routes_path = carl_work / "original_leaderboard" / "leaderboard" / "data" / "routes_validation.xml"
+    validation_routes_path.parent.mkdir(parents=True)
+    validation_routes_path.write_text(VALIDATION_ROUTES_XML)
 
     evaluator = carl_work / "original_leaderboard" / "leaderboard" / "leaderboard" / "leaderboard_evaluator.py"
     evaluator.parent.mkdir(parents=True)
@@ -108,10 +162,17 @@ def carla_v2_job(tmp_path):
         f"calls_file = Path({str(evaluator_calls)!r})\n"
         f"ready_file = Path({str(records)!r}) / f'port_{{args.port}}.up'\n"
         "server_pid = ready_file.read_text().strip() if ready_file.exists() else 'missing'\n"
+        "town_dir = os.environ.get('COSIM_TOWN_BIN_DIR', '')\n"
+        "town_files = ','.join(sorted(os.listdir(town_dir))) if town_dir and os.path.isdir(town_dir) else ''\n"
         "with open(calls_file, 'a') as f:\n"
         "    f.write(f\"{args.routes_subset}:{args.traffic_manager_seed}|port={args.port}|srv={server_pid}|\"\n"
         "            f\"ckpt={args.agent_config}|bin={os.environ.get('COSIM_SERVER_BINARY')}|\"\n"
-        "            f\"towns={os.environ.get('COSIM_TOWN_BIN_DIR', '')}\\n\")\n"
+        "            f\"towns={town_dir}|routes={args.routes}|town_files={town_files}|\"\n"
+        "            f\"cuda={os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>')}|\"\n"
+        "            f\"props={os.environ.get('COSIM_STATIC_PROPS', '<unset>')}|\"\n"
+        "            f\"parked={os.environ.get('COSIM_PARKED_CARS', '<unset>')}|\"\n"
+        "            f\"doors={os.environ.get('COSIM_OPEN_DOORS', '<unset>')}|\"\n"
+        "            f\"zero_stopped={os.environ.get('COSIM_ZERO_PARTNER_STOPPED_TIME', '<unset>')}\\n\")\n"
         f"fail_once = Path({str(records)!r}) / 'fail_once'\n"
         "status = 'Completed'\n"
         "if os.environ.get('CRASH_FIRST_ROUTE_1') == '1' and args.routes_subset == '1' and not fail_once.exists():\n"
@@ -134,16 +195,24 @@ def carla_v2_job(tmp_path):
     bin_dir = tmp_path / "bin"
     make_executable(bin_dir / "nvidia-smi", "#!/bin/bash\necho 'GPU 0: stand-in'\necho 'GPU 1: stand-in'\n")
     server_bin = tmp_path / "spc_cosim_server"
-    make_executable(server_bin, "#!/bin/bash\necho 'max_speed_mps 0'\n")
+    # --print-settings of the real server: a setting's value from the environment, else the server's default
+    make_executable(
+        server_bin,
+        "#!/bin/bash\necho 'max_speed_mps 0'\n"
+        'echo "zero_partner_stopped_time ${COSIM_ZERO_PARTNER_STOPPED_TIME-1}"\n',
+    )
 
+    port_locks = tmp_path / "port_locks"  # never the node's /dev/shm, where real jobs hold their port ranges
+    port_locks.mkdir()
     run_dir = tmp_path / "runs" / "run1"
     run_dir.mkdir(parents=True)
     (run_dir / "final_model.safetensors").write_bytes(b"weights")
     (run_dir / "config.yaml").write_text("env: {}\n")
 
     return {
-        "root": root, "carla_root": carla_root, "carl_work": carl_work, "bin": bin_dir, "server_bin": server_bin,
+        "root": root, "checkout": checkout, "carla_root": carla_root, "carl_work": carl_work, "bin": bin_dir, "server_bin": server_bin,
         "run_dir": run_dir, "server_starts": server_starts, "evaluator_calls": evaluator_calls,
+        "validation_routes": validation_routes_path, "port_locks": port_locks,
     }
 
 
@@ -157,6 +226,7 @@ def run_v2(job, **overrides):
         CARLA_ROOT=str(job["carla_root"]),
         CARL_WORK_DIR=str(job["carl_work"]),
         SPC_COSIM_SERVER=str(job["server_bin"]),
+        PORT_LOCK_DIR=str(job["port_locks"]),
         SEEDS="0 1",
         OBS_HTML="0",
         STAGGER_S="0",
@@ -207,3 +277,398 @@ def test_crashed_route_restarts_warm_server_for_retry(carla_v2_job):
     srv_attempt1, srv_attempt2, srv_route0 = [c.split("|")[2] for c in calls]
     assert srv_attempt1 != srv_attempt2
     assert srv_attempt2 == srv_route0  # healthy retry server stayed warm for route 0!
+
+
+def call_fields(call: str) -> dict:
+    """The key=value fields of one evaluator call line (after the leading "<route>:<seed>")."""
+    return dict(field.split("=", 1) for field in call.split("|")[1:])
+
+
+def hold_port_slots(job, *bases):
+    """Holds the port ranges of `bases` as another CARLA job of the node does, until the returned files are closed."""
+    held = []
+    for base in bases:
+        handle = open(job["port_locks"] / f"spc_carla_ports_{socket.gethostname().split('.')[0]}_{base}.lock", "w")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held.append(handle)
+    return held
+
+
+def evaluator_ports(job):
+    return sorted({int(call_fields(c)["port"]) for c in job["evaluator_calls"].read_text().splitlines()})
+
+
+def test_a_job_takes_the_first_port_range_no_other_job_of_the_node_holds(carla_v2_job):
+    """longest6 v2 asks for part of a node (user, 2026-12-09), so another CARLA job may run beside it and start in
+    the same second, before either's servers listen: the job takes a range by its lock file and passes over a held
+    one. Up to 32 workers fit a slot: 12000, then 14000."""
+    alone = run_v2(carla_v2_job, WORKERS="2")
+    assert alone.returncode == 0, alone.stdout + alone.stderr
+    assert evaluator_ports(carla_v2_job) == [12000, 12050]
+    carla_v2_job["evaluator_calls"].unlink()
+    held = hold_port_slots(carla_v2_job, 12000)
+    beside = run_v2(carla_v2_job, WORKERS="2")
+    for handle in held:
+        handle.close()
+    assert beside.returncode == 0, beside.stdout + beside.stderr
+    assert "port base 12000: another CARLA job of this node holds it" in beside.stderr
+    assert evaluator_ports(carla_v2_job) == [14000, 14050]
+    assert "port base 14000: rpc 14000+50w" in beside.stdout
+    # the first job's locks went with it: the next one gets 12000 again
+    carla_v2_job["evaluator_calls"].unlink()
+    again = run_v2(carla_v2_job, WORKERS="2")
+    assert again.returncode == 0 and evaluator_ports(carla_v2_job) == [12000, 12050]
+
+
+def test_a_job_of_more_than_32_workers_needs_two_slots_side_by_side(carla_v2_job):
+    """64 workers from 12000 reach into the slot of 14000, so a job of more than 32 workers (town13_val: 64) takes
+    both, and with one of them held it takes 22000 with 24000."""
+    held = hold_port_slots(carla_v2_job, 14000)
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert evaluator_ports(carla_v2_job) == [22000, 22050, 22100]
+    # while a job of up to 32 workers still fits 12000 beside the held 14000
+    carla_v2_job["evaluator_calls"].unlink()
+    small = run_v2(carla_v2_job, WORKERS="2")
+    assert small.returncode == 0 and evaluator_ports(carla_v2_job) == [12000, 12050]
+    for handle in held:
+        handle.close()
+
+
+def test_a_node_whose_port_ranges_are_all_held_stops_the_job_before_a_carla_server_starts(carla_v2_job):
+    held = hold_port_slots(carla_v2_job, 12000, 14000, 22000, 24000)
+    res = run_v2(carla_v2_job, WORKERS="2")
+    for handle in held:
+        handle.close()
+    assert res.returncode != 0 and "no free port range for 2 workers on this node" in res.stdout + res.stderr
+    assert not carla_v2_job["server_starts"].exists()
+
+
+def test_a_carla_server_that_could_not_bind_its_port_is_never_driven(carla_v2_job):
+    """A CARLA server whose port another process holds stays alive, and the port answers, from the other process: two
+    jobs that took one port range drove each other's servers (jobs 14747 and 14748). Such a server is not used: no
+    evaluator starts, every attempt says why, and the job's table shows the route runs that are missing."""
+    res = run_v2(carla_v2_job, WORKERS="1", SEEDS="0", MAX_ATTEMPTS="2", BIND_FAILS="1")
+    assert not carla_v2_job["evaluator_calls"].exists()
+    assert res.stdout.count("belongs to another process (bind: Address already in use)") == 4  # 2 routes x 2 attempts
+    assert "0 route records of 2 route runs" in res.stdout
+
+
+@pytest.mark.parametrize("how", ["the job has no GPU", "NUM_GPUS=0 is given"])
+def test_a_job_without_a_gpu_drives_every_route_run_and_shows_the_evaluator_none(carla_v2_job, how):
+    """The job computes on no GPU (CARLA under -nullrhi, the policy server and the agent on the CPU), so it runs in an
+    allocation without one, or with NUM_GPUS=0 in one that has some: every route run is driven, and the evaluator's
+    CUDA_VISIBLE_DEVICES is empty."""
+    settings = {"NUM_GPUS": "0"}
+    if how == "the job has no GPU":
+        make_executable(carla_v2_job["bin"] / "nvidia-smi", "#!/bin/bash\necho 'No devices were found'\nexit 6\n")
+        settings = {}
+    res = run_v2(carla_v2_job, WORKERS="2", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "4 route runs over 2 workers on 0 GPUs" in res.stdout
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert sorted(c.split("|")[0] for c in calls) == ["0:0", "0:1", "1:0", "1:1"]
+    assert {call_fields(c)["cuda"] for c in calls} == {""}
+    assert all("-nullrhi" in start for start in carla_v2_job["server_starts"].read_text().splitlines())
+    (out_dir,) = (carla_v2_job["run_dir"] / "eval").glob("carla_longest6_v2_*_8888")
+    assert "gpus 0\n" in (out_dir / "run_info.txt").read_text()
+
+
+def test_with_gpus_each_evaluator_is_shown_the_gpu_of_its_worker(carla_v2_job):
+    """With GPUs (two here) the workers share them round-robin and each evaluator sees its worker's alone."""
+    res = run_v2(carla_v2_job, WORKERS="2")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "4 route runs over 2 workers on 2 GPUs" in res.stdout
+    shown = {call_fields(c)["cuda"] for c in carla_v2_job["evaluator_calls"].read_text().splitlines()}
+    assert shown and shown <= {"0", "1"}
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        ({"NUM_GPUS": "9"}, "NUM_GPUS=9 must be 0..8"),
+        ({"NUM_GPUS": "two"}, "NUM_GPUS=two must be 0..8"),
+        ({"NUM_GPUS": "0", "CARLA_VIEW": "1"}, "CARLA_VIEW=1 renders on a GPU, and this job has none"),
+    ],
+)
+def test_an_impossible_gpu_count_and_a_rendering_job_without_a_gpu_are_refused(carla_v2_job, settings, message):
+    """NUM_GPUS is 0 to 8, and the chase camera of CARLA_VIEW=1 is the one thing that needs a GPU: both stop the job
+    before a CARLA server starts."""
+    res = run_v2(carla_v2_job, **settings)
+    assert res.returncode != 0 and message in res.stdout + res.stderr, res.stdout + res.stderr
+    assert not carla_v2_job["server_starts"].exists()
+
+
+def test_town13_val_runs_the_validation_routes_with_a_worker_per_route_run_and_the_large_town_maps(carla_v2_job, tmp_path):
+    """BENCHMARK=town13_val takes Leaderboard 2.0's routes_validation.xml, gives each route run a worker of its own
+    (3 routes x 2 seeds = 6 CARLA servers, WORKERS unset), stages experiments/carla_large_maps, and writes
+    carla_town13_val_*."""
+    stage_dir = tmp_path / "shm"
+    stage_dir.mkdir()
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", STAGE_DIR=stage_dir, SEEDS="0 1")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    eval_dir = carla_v2_job["run_dir"] / "eval"
+    out_dirs = list(eval_dir.glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1, list(eval_dir.iterdir())
+    assert list(eval_dir.glob("carla_longest6_v2_*")) == []
+
+    starts = carla_v2_job["server_starts"].read_text().splitlines()
+    assert len(starts) == 6, starts  # one worker, so one CARLA server, per route run
+
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert sorted(c.split("|")[0] for c in calls) == ["0:0", "0:1", "1:0", "1:1", "2:0", "2:1"]
+    for call in calls:
+        fields = call_fields(call)
+        assert fields["routes"].endswith("original_leaderboard/leaderboard/data/routes_validation.xml"), call
+        assert fields["towns"].startswith(str(stage_dir)), call
+        assert fields["town_files"] == "opendrive__Town13.bin", call  # the staged copy of experiments/carla_large_maps only
+    assert list(stage_dir.iterdir()) == []  # STAGE_DIR cleaned up
+
+    run_info = (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    assert "benchmark town13_val" in run_info
+    assert f"routes {carla_v2_job['validation_routes']}" in run_info
+
+
+def test_town13_val_without_stage_dir_names_the_large_town_maps_to_the_server(carla_v2_job):
+    """Without STAGE_DIR and COSIM_TOWN_BIN_DIR, town13_val hands the server <checkout>/experiments/carla_large_maps
+    (the server's own default is maps/carla), and the results folder's name has no _bins tag for that default."""
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert len(calls) == 3, calls
+    for call in calls:
+        assert call_fields(call)["towns"] == str(carla_v2_job["checkout"] / "experiments" / "carla_large_maps"), call
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    assert "_bins" not in out_dirs[0].name
+
+
+def test_default_benchmark_is_longest6_with_the_server_choosing_its_town_maps(carla_v2_job):
+    """Without BENCHMARK the job is longest6 as before: carla_longest6_v2_*, "benchmark longest6" in run_info.txt, and
+    without STAGE_DIR and COSIM_TOWN_BIN_DIR the variable stays unset (the server's default maps/carla)."""
+    res = run_v2(carla_v2_job, SEEDS="0")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    eval_dir = carla_v2_job["run_dir"] / "eval"
+    out_dirs = list(eval_dir.glob("carla_longest6_v2_*_8888"))
+    assert len(out_dirs) == 1, list(eval_dir.iterdir())
+    assert list(eval_dir.glob("carla_town13_val_*")) == []
+    assert "benchmark longest6" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert len(calls) == 2, calls
+    for call in calls:
+        fields = call_fields(call)
+        assert fields["towns"] == "", call
+        assert fields["routes"].endswith("custom_leaderboard/leaderboard/data/longest6.xml"), call
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"BENCHMARK": "town12"}, "must be longest6 or town13_val"),
+        ({"BENCHMARK": "town13_val", "SCENARIOS": "0"}, "has no routes without scenarios"),
+    ],
+)
+def test_unknown_benchmark_and_town13_val_without_scenarios_are_refused(carla_v2_job, settings, message):
+    """An unknown BENCHMARK, and town13_val with SCENARIOS=0 (it has no scenario-free routes), stop the job before
+    it makes a results folder or starts a CARLA server."""
+    res = run_v2(carla_v2_job, **settings)
+    assert res.returncode != 0
+    assert message in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+def test_town13_val_with_other_town_maps_tags_the_results_folder(carla_v2_job, tmp_path):
+    """A COSIM_TOWN_BIN_DIR other than town13_val's default (experiments/carla_large_maps) adds _bins<folder name>
+    to the results folder's name, and the server gets that folder."""
+    other_bins = tmp_path / "other_bins"
+    other_bins.mkdir()
+    (other_bins / "opendrive__Town13.bin").write_bytes(b"town13 other")
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_TOWN_BIN_DIR=other_bins)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    assert "_binsother_bins" in out_dirs[0].name
+    for call in carla_v2_job["evaluator_calls"].read_text().splitlines():
+        assert call_fields(call)["towns"] == str(other_bins), call
+
+
+@pytest.mark.parametrize("town_maps", ["default", "given"])
+def test_town13_val_without_its_town_map_stops_before_a_carla_server_starts(carla_v2_job, tmp_path, town_maps):
+    """The Town13 map is too large for git, so a checkout can lack it: the job says which file is missing and where
+    its recipe is, and makes no results folder and starts no CARLA server."""
+    settings = {}
+    if town_maps == "default":
+        (carla_v2_job["checkout"] / "experiments" / "carla_large_maps" / "opendrive__Town13.bin").unlink()
+        folder = carla_v2_job["checkout"] / "experiments" / "carla_large_maps"
+    else:
+        folder = tmp_path / "small_towns"
+        folder.mkdir()
+        (folder / "opendrive__Town01.bin").write_bytes(b"town01")
+        settings["COSIM_TOWN_BIN_DIR"] = folder
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    assert res.returncode != 0
+    assert f"missing {folder}/opendrive__Town13.bin" in res.stdout + res.stderr
+    assert "maps/README.md" in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+@pytest.mark.parametrize("setting, tagged", [(None, False), ("0", False), ("1", True)])
+def test_static_props_reach_the_agent_and_name_the_results_folder(carla_v2_job, setting, tagged):
+    """COSIM_STATIC_PROPS (the agent's option: static props on a driving lane as partners) reaches every evaluator as
+    0 or 1; run_info.txt has it, and a results folder of a run with the props says so in its name."""
+    settings = {} if setting is None else {"COSIM_STATIC_PROPS": setting}
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    assert ("_staticprops_" in out_dirs[0].name) == tagged
+    expected = "1" if tagged else "0"
+    assert f"static_props {expected}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert len(calls) == 3
+    for call in calls:
+        assert call_fields(call)["props"] == expected, call
+
+
+@pytest.mark.parametrize(
+    "benchmark, setting, reaches_agent, in_run_info, tag",
+    [
+        ("town13_val", None, "0", "0", None),  # the benchmark's own default: the measured stopped time
+        ("town13_val", "1", "1", "1", "_zerostopped1_"),
+        ("town13_val", "0", "0", "0", "_zerostopped0_"),
+        ("longest6", None, "<unset>", "1", None),  # the server's default, as before
+        ("longest6", "0", "0", "0", "_zerostopped0_"),
+    ],
+)
+def test_town13_val_reads_the_measured_stopped_time_of_other_vehicles_and_longest6_zeroes_it(
+    carla_v2_job, benchmark, setting, reaches_agent, in_run_info, tag
+):
+    """COSIM_ZERO_PARTNER_STOPPED_TIME: town13_val hands the agent 0 when the caller set none (user, 2026-12-09:
+    "turn it off for town 13 please."), longest6 leaves it to the server (1). A caller's value wins on both.
+    run_info.txt has the value the server reads, and only a value the caller set names the results folder."""
+    settings = {} if setting is None else {"COSIM_ZERO_PARTNER_STOPPED_TIME": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    folder = "carla_town13_val" if benchmark == "town13_val" else "carla_longest6_v2"
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "_zerostopped" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    assert f"zero_partner_stopped_time {in_run_info}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert len(calls) == (3 if benchmark == "town13_val" else 2)
+    for call in calls:
+        assert call_fields(call)["zero_stopped"] == reaches_agent, call
+
+
+@pytest.mark.parametrize("benchmark, folder", [("town13_val", "carla_town13_val"), ("longest6", "carla_longest6_v2")])
+@pytest.mark.parametrize("setting, tagged", [(None, False), ("1", False), ("0", True)])
+def test_open_doors_reach_the_agent_and_a_run_without_them_names_its_results_folder(
+    carla_v2_job, benchmark, folder, setting, tagged
+):
+    """COSIM_OPEN_DOORS (the agent's option: a vehicle's open door as a partner; on by default) reaches every
+    evaluator as 1 or 0; run_info.txt has it, and a results folder of a run without the doors says so in its name."""
+    settings = {} if setting is None else {"COSIM_OPEN_DOORS": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    assert ("_nodoors_" in out_dirs[0].name) == tagged
+    expected = "0" if tagged else "1"
+    assert f"open_doors {expected}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["doors"] == expected, call
+
+
+def test_an_open_doors_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_OPEN_DOORS="yes")
+    assert res.returncode != 0
+    assert 'COSIM_OPEN_DOORS="yes" must be 0 or 1' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+@pytest.mark.parametrize("setting, tagged", [(None, False), ("0", False), ("1", True)])
+def test_parked_cars_reach_the_agent_and_name_the_results_folder(carla_v2_job, setting, tagged):
+    """COSIM_PARKED_CARS (the agent's option: static props on a parking lane as partners) reaches every evaluator as
+    0 or 1; run_info.txt has it, and a results folder of a run with the parked cars says so in its name."""
+    settings = {} if setting is None else {"COSIM_PARKED_CARS": setting}
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    assert ("_parkedcars_" in out_dirs[0].name) == tagged
+    assert "_staticprops_" not in out_dirs[0].name
+    expected = "1" if tagged else "0"
+    run_info = (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    assert f"parked_cars {expected}" in run_info
+    assert "static_props 0" in run_info
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert len(calls) == 3
+    for call in calls:
+        assert call_fields(call)["parked"] == expected, call
+        assert call_fields(call)["props"] == "0", call
+
+
+def test_a_parked_cars_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_PARKED_CARS="yes")
+    assert res.returncode != 0
+    assert 'COSIM_PARKED_CARS="yes" must be 0 or 1' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+def test_a_static_props_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_STATIC_PROPS="yes")
+    assert res.returncode != 0
+    assert 'COSIM_STATIC_PROPS="yes" must be 0 or 1' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+def test_town13_val_drives_its_routes_file_as_it_is(carla_v2_job):
+    """The evaluators read the benchmark's routes file itself, with every scenario: the job writes no routes file of
+    its own, and a scenario-dropping setting of an earlier state of this job (DROP_SCENARIOS) changes nothing."""
+    before = carla_v2_job["validation_routes"].read_bytes()
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", DROP_SCENARIOS="ParkingExit",
+                 ROUTES=carla_v2_job["validation_routes"])  # naming the benchmark's own file is no other file
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    assert out_dirs[0].name.startswith("carla_town13_val_seeds0_2"), out_dirs[0].name  # no tag but the seed's
+    assert list(out_dirs[0].rglob("*.xml")) == []
+    assert f"routes {carla_v2_job['validation_routes']}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert sorted(c.split("|")[0] for c in calls) == ["0:0", "1:0", "2:0"]
+    for call in calls:
+        assert call_fields(call)["routes"] == str(carla_v2_job["validation_routes"]), call
+    assert carla_v2_job["validation_routes"].read_bytes() == before
+
+
+def test_town13_val_refuses_another_routes_file(carla_v2_job, tmp_path):
+    """A result named town13_val never comes from a changed routes file (user, 2026-12-09: "we definetly don't drop
+    scenarios or hack the benchmark in any other way"): ROUTES with another file stops the job before a results
+    folder or a CARLA server exists. longest6 keeps its ROUTES (the reference's setting)."""
+    other = tmp_path / "routes_validation_without_parking_exit.xml"
+    other.write_text(VALIDATION_ROUTES_XML.replace('type="ParkingExit"', 'type="Nothing"'))
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", ROUTES=other)
+    assert res.returncode != 0
+    assert f"ROUTES={other}: BENCHMARK=town13_val drives {carla_v2_job['validation_routes']} as it is" in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+    res = run_v2(carla_v2_job, SEEDS="0", ROUTES=other)
+    assert res.returncode == 0, res.stdout + res.stderr
+    for call in carla_v2_job["evaluator_calls"].read_text().splitlines():
+        assert call_fields(call)["routes"] == str(other), call

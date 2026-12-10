@@ -7,11 +7,14 @@ The world: a straight road along x (road 7, the junction road 8 from x = 100 to 
 y = 1.75 and lane -1 driving -x at y = -1.75, a parking lane beside lane 1 from x = 90 to 100, a shoulder; three
 traffic lights (one trigger volume across both lanes before the junction, one inside it, one far away), two stop
 signs (one on the road, one off it), the ego driving lane 1 through the junction, seven vehicles and walkers (one
-parked underground, as scenario_runner parks pending actors) and a static prop. Every tick moves the actors and
-steps the lights. drive() runs an agent module the way its leaderboard does (Leaderboard 1.0: the constructor calls
-setup, then the route's plan; 2.0: the plan before setup) for the first step and `ticks` more, then destroys it, and
-returns a JSON-able record: the link's arguments, every request with its reply, what each step returned, and what the
-agent did to the world (settings, spawned sensors, CaRL detectors, the video).
+parked underground, as scenario_runner parks pending actors) and six static props (a cone on lane 1; a warning sign
+whose box is turned and set off from its origin, reaching into lane -1; dirt on lane 1; a parked car's mesh in the
+parking lane; a cone underground; a prop with an empty box). Every tick moves the actors and steps the lights.
+Leaderboard 2.0's CarlaDataProvider has CaRL's record of the vehicles with an open door, empty unless drive() is
+given doors; Leaderboard 1.0's has none. drive() runs an agent module the way its leaderboard does (Leaderboard 1.0:
+the constructor calls setup, then the route's plan; 2.0: the plan before setup) for the first step and `ticks` more,
+then destroys it, and returns a JSON-able record: the link's arguments, every request with its reply, what each step
+returned, and what the agent did to the world (settings, spawned sensors, CaRL detectors, the video).
 """
 
 import contextlib
@@ -72,13 +75,16 @@ class Transform:
         self.rotation = rotation if rotation is not None else Rotation()
 
     def transform(self, local):
+        """As CARLA's: the point given is changed in place (a bounding box's location with it, which is a reference
+        into the box) and a copy of it returned."""
         yaw = math.radians(self.rotation.yaw)
         cos, sin = math.cos(yaw), math.sin(yaw)
-        return Location(
+        local.x, local.y, local.z = (
             self.location.x + cos * local.x - sin * local.y,
             self.location.y + sin * local.x + cos * local.y,
             self.location.z + local.z,
         )
+        return Location(local.x, local.y, local.z)
 
     def get_forward_vector(self):
         yaw = math.radians(self.rotation.yaw)
@@ -107,6 +113,14 @@ class TrafficLightState(Enum):
     Red = 0
     Yellow = 1
     Green = 2
+
+
+class VehicleDoor(Enum):  # CARLA 0.9.13 and later
+    FL = 0
+    FR = 1
+    RL = 2
+    RR = 3
+    All = 6
 
 
 class VehicleControl:
@@ -153,8 +167,17 @@ class Map:
         if abs(location.y) > 40.0:  # nothing near: CARLA 0.9.10 answers None
             return None
         if str(lane_type) == "Parking":
-            return Waypoint(x, 2, LaneType.Parking) if PARKING_X[0] <= x <= PARKING_X[1] else None
-        return Waypoint(x, 1 if location.y >= 0.0 else -1)
+            if not PARKING_X[0] <= x <= PARKING_X[1]:
+                return None
+            if not project_to_road and abs(location.y - LANE_Y[2]) > 0.5 * LANE_WIDTH[2]:
+                return None  # only a point on the parking lane itself has a waypoint
+            return Waypoint(x, 2, LaneType.Parking)
+        lane_id = 1 if location.y >= 0.0 else -1
+        if not project_to_road:  # only a point on the lane itself has a waypoint
+            on_road = 0.0 <= location.x <= ROAD_END_X
+            if not on_road or abs(location.y - LANE_Y[lane_id]) > 0.5 * LANE_WIDTH[lane_id]:
+                return None
+        return Waypoint(x, lane_id)
 
 
 class Settings:
@@ -169,19 +192,46 @@ class ActorList(list):
 
 
 class BoundingBox:
-    def __init__(self, extent, z):
+    def __init__(self, extent, z, x=0.0, y=0.0, yaw=0.0):
         self.extent = Vector3D(*extent)
-        self.location = Location(0.0, 0.0, z)
+        self.location = Location(x, y, z)
+        self.rotation = Rotation(yaw=yaw)
+
+    def copy(self):
+        extent, location = self.extent, self.location
+        return BoundingBox((extent.x, extent.y, extent.z), location.z, location.x, location.y, self.rotation.yaw)
+
+
+class TriggerVolume:
+    def __init__(self, location, extent):
+        self.location = Location(*location)
+        self.extent = Vector3D(*extent)
+
+    def copy(self):
+        location, extent = self.location, self.extent
+        return TriggerVolume((location.x, location.y, location.z), (extent.x, extent.y, extent.z))
 
 
 class Actor:
     """An actor whose state is a function of the world's tick: x = x0 + speed * tick along its heading."""
 
-    def __init__(self, world, actor_id, type_id, x0, y, z=0.0, yaw=0.0, speed=0.0, wheels=None, extent=(2.4, 1.0, 0.8)):
+    def __init__(
+        self, world, actor_id, type_id, x0, y, z=0.0, yaw=0.0, speed=0.0, wheels=None, extent=(2.4, 1.0, 0.8),
+        box_offset=(0.0, 0.0), box_yaw=0.0,
+    ):
         self.world, self.id, self.type_id = world, actor_id, type_id
         self.x0, self.y, self.z, self.yaw, self.speed = x0, y, z, yaw, speed
         self.attributes = {} if wheels is None else {"number_of_wheels": str(wheels)}
-        self.bounding_box = BoundingBox(extent, extent[2])
+        self._bounding_box = BoundingBox(extent, extent[2], box_offset[0], box_offset[1], box_yaw)
+
+    @property
+    def bounding_box(self):
+        """As CARLA's: every reading is a box of its own, so what Transform.transform does to one stays in it."""
+        return self._bounding_box.copy()
+
+    @bounding_box.setter
+    def bounding_box(self, box):
+        self._bounding_box = box
 
     def _x(self):
         return self.x0 + self.speed * math.cos(math.radians(self.yaw)) * self.world.tick_count
@@ -215,8 +265,12 @@ class Actor:
 class TrafficLight(Actor):
     def __init__(self, world, actor_id, x, y, yaw, trigger_location, trigger_extent, phase):
         super().__init__(world, actor_id, "traffic.traffic_light", x, y, yaw=yaw)
-        self.trigger_volume = types.SimpleNamespace(location=Location(*trigger_location), extent=Vector3D(*trigger_extent))
+        self._trigger_volume = TriggerVolume(trigger_location, trigger_extent)
         self.phase = phase
+
+    @property
+    def trigger_volume(self):
+        return self._trigger_volume.copy()  # as CARLA's: every reading is a volume of its own
 
     def get_transform(self):
         return Transform(Location(self.x0, self.y, 0.0), Rotation(yaw=self.yaw))
@@ -239,7 +293,11 @@ class TrafficLight(Actor):
 class StopSign(Actor):
     def __init__(self, world, actor_id, x, y):
         super().__init__(world, actor_id, "traffic.stop", x, y, yaw=90.0)
-        self.trigger_volume = types.SimpleNamespace(location=Location(1.0, 0.5, 0.0), extent=Vector3D(1.5, 2.0, 1.0))
+        self._trigger_volume = TriggerVolume((1.0, 0.5, 0.0), (1.5, 2.0, 1.0))
+
+    @property
+    def trigger_volume(self):
+        return self._trigger_volume.copy()  # as CARLA's: every reading is a volume of its own
 
     def get_transform(self):
         return Transform(Location(self.x0, self.y, 0.0), Rotation(yaw=self.yaw))
@@ -278,6 +336,12 @@ class World:
             Actor(self, 106, "vehicle.ford.mustang", 300.0, 1.75, speed=10.0, wheels=4),
             Actor(self, 107, "walker.pedestrian.0002", 60.0, -6.0, speed=1.0, extent=(0.3, 0.3, 0.9)),
             Actor(self, 150, "static.prop.trafficcone01", 96.0, 3.0),
+            Actor(self, 151, "static.prop.trafficwarning", 99.0, -4.0, yaw=60.0, extent=(1.2, 0.5, 1.1),
+                  box_offset=(0.4, -0.2), box_yaw=15.0),
+            Actor(self, 152, "static.prop.dirtdebris02", 97.0, 1.75, extent=(1.0, 1.0, 0.1)),
+            Actor(self, 153, "static.prop.mesh", 98.0, 5.0),  # in the parking lane
+            Actor(self, 154, "static.prop.constructioncone", 93.0, 1.75, z=-200.0, extent=(0.2, 0.2, 0.3)),
+            Actor(self, 155, "static.prop.warningconstruction", 95.0, 1.75, extent=(0.0, 0.0, 0.0)),
         ]
         self.lights = [
             TrafficLight(self, 2001, 95.0, 5.0, 90.0, (-4.5, 5.0, 0.0), (4.0, 1.0, 1.0), phase=0),  # red at ticks 4, 5
@@ -462,14 +526,21 @@ class VideoWriter:
         SESSION.world.log.append(["video release", dict(self.record)])
 
 
-def stub_modules(world, leaderboard):
-    """The modules an agent imports, as stand-ins."""
+def stub_modules(world, leaderboard, open_doors=None, door_record=True):
+    """The modules an agent imports, as stand-ins. open_doors: {vehicle id: door name} for the record of open doors
+    that CaRL's Leaderboard 2.0 CarlaDataProvider keeps; door_record=False: a provider without that record."""
     provider = types.SimpleNamespace(get_hero_actor=lambda: world.ego, get_map=lambda: world.map)
+    if leaderboard == 2 and door_record:
+        provider._vehicles_with_open_doors = {
+            vehicle_id: VehicleDoor[name] for vehicle_id, name in (open_doors or {}).items()
+        }
     base = AutonomousAgent1 if leaderboard == 1 else AutonomousAgent2
     track = Track if leaderboard == 1 else Track2
     carla = types.ModuleType("carla")
     for name in ("Location", "Vector3D", "Rotation", "Transform", "LaneType", "TrafficLightState", "VehicleControl"):
         setattr(carla, name, globals()[name])
+    if leaderboard == 2:
+        carla.VehicleDoor = VehicleDoor
     modules = {
         "carla": carla,
         "leaderboard": types.ModuleType("leaderboard"),
@@ -512,7 +583,10 @@ def patched(modules, environment):
     saved_environment = dict(os.environ)
     saved_path = list(sys.path)
     sys.modules.update(modules)
-    for name in ("COSIM_TELEMETRY", "COSIM_DEBUG_CARLA_VIEW", "CARL_WORK_DIR", "COSIM_LEADERBOARD"):
+    for name in (
+        "COSIM_TELEMETRY", "COSIM_DEBUG_CARLA_VIEW", "CARL_WORK_DIR", "COSIM_LEADERBOARD", "COSIM_STATIC_PROPS",
+        "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
+    ):
         os.environ.pop(name, None)
     os.environ.update(environment)
     try:
@@ -533,10 +607,16 @@ def dense_route():
     return [(Transform(Location(float(x), 1.75, 0.0), Rotation(yaw=0.0)), "LANEFOLLOW") for x in range(92, 251)]
 
 
-def drive(agent_path, leaderboard, telemetry=False, camera_dir=None, ticks=7, environment=None):
-    """Runs the agent file at agent_path as its leaderboard would (see the module's docstring); returns the record."""
+def drive(
+    agent_path, leaderboard, telemetry=False, camera_dir=None, ticks=7, environment=None, open_doors=None,
+    door_record=True, prepare_world=None,
+):
+    """Runs the agent file at agent_path as its leaderboard would (see the module's docstring); returns the record.
+    open_doors and door_record: stub_modules; prepare_world(world) changes the world before the agent sees it."""
     global SESSION
     world = World()
+    if prepare_world is not None:
+        prepare_world(world)
     SESSION = Session(world)
     env = {"SCENARIO_RUNNER_ROOT": "/scenario_runner"}
     if telemetry:
@@ -546,7 +626,7 @@ def drive(agent_path, leaderboard, telemetry=False, camera_dir=None, ticks=7, en
         env["COSIM_DEBUG_CARLA_VIEW"] = str(camera_dir)
     env.update(environment or {})
     controls = []
-    with patched(stub_modules(world, leaderboard), env):
+    with patched(stub_modules(world, leaderboard, open_doors, door_record), env):
         spec = importlib.util.spec_from_file_location("carla_agent_under_test", str(agent_path))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)

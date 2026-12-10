@@ -574,6 +574,7 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
 
     const int64_t agent_steps = (int64_t) payload.agent_steps;
     const int64_t replay_agent_steps = (int64_t) payload.replay_agent_steps;
+    EnvMetricSums all_episodes = merged;  // self-play's episodes; the replay workers' are added below
     if (log_replay) {
         // The replay workers, pooled over the ranks (src/ppo/README.md, "Log replay"). The step of a line and SPS
         // above count their rows too, environment/* is self-play's alone, and the losses are over all rows.
@@ -602,6 +603,15 @@ void log_window(Trainer &trainer, const EpochLosses &losses, double learning_rat
         for (const EnvMetric &metric : finalize_env_metrics(replay_merged)) {
             if (!is_uncharted_env_metric(metric.name)) metrics.push_back({"log_replay/" + metric.name, metric.value});
         }
+        env_metric_sums_merge(all_episodes, replay_merged);
+    }
+    // total/episode_return, one return over everything the run trains on (user, 2026-12-09: "We need one plot with the
+    // total return, even though we can have each one seperate as well"): the mean return of all episodes that ended in
+    // the window, self-play's and the replay workers' together, so environment/episode_return and
+    // log_replay/episode_return weighted by their episode counts. Without log replay it is environment/episode_return.
+    // A replay episode is short, so most episodes are replay's (src/ppo/README.md, "Log replay", Metrics).
+    for (const EnvMetric &metric : finalize_env_metrics(all_episodes)) {
+        if (metric.name == "episode_return") metrics.push_back({"total/episode_return", metric.value});
     }
     const double wall_time = unix_wall_time_seconds();
     if (trainer.jsonl) {
@@ -916,6 +926,9 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
                          (double) trainer.sizes.replay_agents / (double) trainer.sizes.total_agents,
                          config.extensions.log_replay_ratio);
         }
+        if (const std::string bound_text = config_truncation_value_max_text(config); !bound_text.empty()) {
+            std::println("{}", bound_text);
+        }
         gpu::device_print_allocations(trainer.device);
         size_t free_bytes = 0, total_bytes = 0;
         SPC_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -1065,6 +1078,7 @@ int trainer_run(const TrainerConfig &config, Comm &comm) {
             .gamma = (float) train.gamma,
             .use_value_bootstrapping = train.use_value_bootstrapping,
             .normalize_rewards = train.normalize_rewards,
+            .truncation_value_max = (float) config.extensions.truncation_value_max.value_or(0.0),
             .sampling_seed = trainer.sampling_seed,
             .first_rollout_step = (uint64_t) trainer.counters.epoch * (uint64_t) trainer.sizes.horizon,
         };

@@ -17,5 +17,71 @@ Check the training set after copying it somewhere: `cd maps/carla_128_affine_aug
 `carla_128_affine_aug_v21` and `carla_v21` in the reference checkout there are identical copies of
 `carla_128_affine_aug` and `carla` (same hashes, PLAN.md 2026-11-20).
 
+## Town13 (not in git)
+
+`opendrive__Town13.bin` is the map of CARLA's Town13 for the Town13 validation evaluation (`eval/README.md`,
+`BENCHMARK=town13_val`). It is 857 MB (857,188,284 bytes, md5 `b9cf1a7ef2c8c48a4384c83a6c3bbe72`), nearly all of it
+the table of route distances between its 14,574 lanes, so it is not in git. It is kept where the evaluation looks for
+it: `experiments/carla_large_maps/` of the checkout (on the cluster the project folder's, with a `SOURCE.txt`; a
+scratch tree gets a link to that folder). The reference has no Town13 map; this one was made on 2026-12-09 from
+CARLA 0.9.15's OpenDRIVE file with the tools the training maps come from, py123d and 123Drive's `bin_factory` (the
+user's repositories; py123d_flow is 123Drive under its new name and lacks the stop-line stage of 123Drive's branch
+`0_bernhard_dev`: user, 2026-12-09, "Ah I see we forgot to merge 0_bernhard_dev. Use that branch then to convert the
+maps."):
+
+```bash
+S=<an empty folder>
+# 1. OpenDRIVE -> py123d Arrow map (py123d v0.8.0, `main` at 0ce1fa35, bundles Town13.xodr.gz; 4 minutes, 447 MB)
+PY123D_DATA_ROOT=$S/py123d <py123d>/.venv/bin/py123d-conversion dataset=opendrive execution=sequential_executor \
+    'dataset.parser.xodr_paths=[Town13.xodr.gz]'
+# 2. Arrow map -> bin (the bin_factory of 123Drive's branch `0_bernhard_dev`, 74696f2, as a `git archive` tree, with
+#    the two additions below; run with py123d's Python: the branch pins py123d below 0.8 and works with 0.8.0; that
+#    Python lacks joblib, which another environment's copy on PYTHONPATH gave; 5.5 minutes, 5 GB of memory)
+PYTHONPATH=<the branch's tree>/src <py123d>/.venv/bin/python -m bin_factory.main --preset opendrive \
+    --py123d_path $S/py123d --output $S/bins
+```
+
+The two additions to the branch's tree, both in `experiments/carla_large_maps/stop_lines_source/` of the cluster
+project folder (and what the user's repository needs when the branch is merged):
+- `src/bin_factory/data/carla_light_stop_points.json`, the stage's data, which the branch never had: the stop points
+  CARLA 0.9.15's leaderboard scores at the lights of Town13, Town01, Town03 and Town10HD, written by the branch's
+  `tools/dump_carla_light_stop_points.py` from a running CARLA (job 14777, 1 min 38 s on 4 CPUs).
+- `carla_light_stop_lines_town13.patch` on the stage (`src/bin_factory/transforms/carla_light_stop_lines.py`), with
+  `test_carla_light_stop_lines_town13.patch` on its test: a light without a scored stop point keeps the line the
+  conversion gave it and is named in a warning, where the branch's stage stops with a `ValueError`. Town13's
+  OpenDRIVE file has three such lights (1508, 1509 and 1510, one junction), for which CARLA has no actor.
+
+**py123d must be v0.8.0 or newer.** Its CARLA conversion makes parking lanes part of the road
+(`drivable_parking_lanes: true`, since `279c1d3a` of 2026-11-17), as the training maps have them. The first Town13
+map (2026-12-09, in place until that evening; md5 `252d29661bca9079d98c7c7bd5f9f796`, 13,081 road edges) came from a
+py123d checkout of 2026-10-14 and held every parking lane as a hole of the road with a closed line of road edges
+around it, so the 8 routes that start in a parking lane started outside the road (user, 2026-12-09: "there is a bug
+in the map here"; `docs/history/town13_val.md`, "The map from an old py123d"). The check that a pipeline is the
+training maps': Town03 and Town10HD through the two commands are byte for byte the files of `maps/carla`, and Town01
+but for one lane heading written as its 2 pi equivalent.
+
+**The lights' stop lines are where CARLA's leaderboard scores them**, as in the training maps: the stage
+`carla_light_stop_lines` moves a light's line onto the stop point of its lanes that `RunningRedLightTest` scores (no
+closer than 0.25 m to the junction lanes), adds the lanes that lead to the line to the light's controlled lanes and
+aligns its heading with them. In this map the scored point nearest to a light's line is 0.06 m away at the median
+and 0.25 m at most, for the 1,138 lights CARLA has an actor for; a light controls 3 to 6 lanes (one light 2). The
+second Town13 map (in place from 2026-12-09 22:47 to 2026-12-10 00:51; md5 `01e0b3b820a0422e560aa8d2ededd8e2`, the
+first score of the whole benchmark was driven on it) came from py123d_flow's `main` (`aae6d5e`), which has no such
+stage: its lines lie at the entries of the junction lanes, 0.24 to 0.98 m past the scored points, with the junction
+lanes alone as controlled lanes; lanes, lines and road edges are the same in both. Without the stage, Town01, Town03
+and Town10HD differ from `maps/carla` in their lights too (stop lines by up to 0.7, 8.5 and 0.8 m).
+
+What it holds: 29,983 road elements (14,574 lanes with 127,700 segments and 898 km, 10,288 road edges, the rest
+lines), 2,457 traffic controls (1,141 lights, 1,301 stop signs), x from -7,112 to 5,963 m, y from -3,892 to 6,054 m,
+lane heights from -21 to 28 m. The pipeline centres a map on the mean of its lane centre-line points, here
+(1100.98, -2642.11, 164.79) in OpenDRIVE's frame, so the town lies 165 m lower in the bin than in CARLA: the policy
+server's town offset for Town13 carries that height (`src/cosim/cosim_bridge.cpp`, `carla_town_offset`). Checked
+against the benchmark: every waypoint of the 20 validation routes lies within 0.13 m of a lane of the bin and within
+0.12 m of its height.
+
+The simulator loads it with two limits in sight (`sim/drive/map_data.h`): its road grid has 251,000 entries, more than
+the 65,535 the neighbour cache's 16-bit indices can name, so an env on this map needs `use_neighbor_cache: false` (the
+CARLA policy server sets it, `src/cosim/README.md`); and a grid cell holds at most 64 entries, of which Town13 uses 14.
+
 The benchmarks `womd_multi` and `womd_single` name `maps/wod-motion_val`, and `nuplan_multi` and `nuplan_single` name
 `maps/nuplan`; neither is in the repository: point `env.map_dir` at a converted copy to run them.

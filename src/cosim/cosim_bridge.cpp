@@ -1,6 +1,7 @@
 #include "cosim/cosim_bridge.hpp"
 
 #include "cosim/cosim_numeric.hpp"
+#include "cosim/cosim_segment_grid.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -30,30 +31,17 @@ constexpr double kCarlaLightTimerFrozenS = 1.0e6;
 
 bool is_lane(const TownRoad &road) { return 0 <= road.type && road.type <= 9; }
 
-// One bin lane segment, in float64 (the bin's float32 values, as numpy holds read_bin's Python floats).
-struct LaneSegment {
-    double sx, sy, ex, ey;
-    double dx, dy, length_sq;
-};
-
-LaneSegment lane_segment(double sx, double sy, double ex, double ey) {
-    LaneSegment segment{sx, sy, ex, ey, ex - sx, ey - sy, 0.0};
-    segment.length_sq = std::max(segment.dx * segment.dx + segment.dy * segment.dy, 1e-9);
-    return segment;
-}
-
-// The nearest foot point of (px, py) on the segment: clip(((px - sx) dx + (py - sy) dy) / length_sq, 0, 1).
-double segment_parameter(const LaneSegment &s, double px, double py) {
-    return py::clip(((px - s.sx) * s.dx + (py - s.sy) * s.dy) / s.length_sq, 0.0, 1.0);
-}
-
 }  // namespace
 
-std::optional<std::pair<double, double>> carla_town_offset(const std::string &town) {
-    static const std::map<std::string, std::pair<double, double>> kTownOffsets = {
-        {"Town01", {-204.34, 148.75}}, {"Town02", {-93.70, 213.06}}, {"Town03", {-43.56, -4.60}},
-        {"Town04", {-13.73, -10.49}},  {"Town05", {49.04, 0.95}},    {"Town06", {-150.93, 111.40}},
-        {"Town10HD", {8.13, 32.98}},
+std::optional<CarlaTransform> carla_town_offset(const std::string &town) {
+    // Town01 to Town10HD: carla_bridge.py TOWN_OFFSETS (tx, ty; their bins' heights are CARLA's, tz 0).
+    // Town13 (not in the reference; maps/README.md, "Town13"): the bin's origin is the mean of the town's lane
+    // centre-line points, which the conversion printed as (1100.98, -2642.11, 164.79) in OpenDRIVE's frame (CARLA's
+    // with y mirrored), so the town lies 165 m up in CARLA and around 0 in the bin.
+    static const std::map<std::string, CarlaTransform> kTownOffsets = {
+        {"Town01", {-204.34, 148.75, 0.0}}, {"Town02", {-93.70, 213.06, 0.0}}, {"Town03", {-43.56, -4.60, 0.0}},
+        {"Town04", {-13.73, -10.49, 0.0}},  {"Town05", {49.04, 0.95, 0.0}},    {"Town06", {-150.93, 111.40, 0.0}},
+        {"Town10HD", {8.13, 32.98, 0.0}},   {"Town13", {-1100.98, 2642.11, -164.79}},
     };
     auto found = kTownOffsets.find(town);
     if (found == kTownOffsets.end()) return std::nullopt;
@@ -91,6 +79,7 @@ std::expected<CarlaCalibration, std::string> carla_calibrate_town_offset(
         }
     }
     if (segments.empty()) return std::unexpected(std::format("{}: the bin has no lanes", town_bin_name));
+    const SegmentGrid grid = segment_grid_build(segments);  // the reference's search of all segments, found faster
     const size_t n = waypoints.size();
     std::vector<double> px(n), py_(n), n0(n), n1(n), waypoint_z(n);
     for (size_t i = 0; i < n; ++i) {
@@ -107,23 +96,10 @@ std::expected<CarlaCalibration, std::string> carla_calibrate_town_offset(
     auto normal_residuals = [&](double shift_x, double shift_y) {
         for (size_t i = 0; i < n; ++i) {
             const double cx = px[i] - shift_x, cy = py_[i] - shift_y;
-            size_t nearest = 0;
-            double nearest_dist = 0.0, nearest_t = 0.0, nearest_fx = 0.0, nearest_fy = 0.0;
-            for (size_t s = 0; s < segments.size(); ++s) {
-                const LaneSegment &seg = segments[s];
-                const double t = segment_parameter(seg, cx, cy);
-                const double fx = seg.sx + t * seg.dx, fy = seg.sy + t * seg.dy;
-                const double dist = std::hypot(cx - fx, cy - fy);
-                if (s == 0 || dist < nearest_dist) {  // np.argmin: the first minimum
-                    nearest = s;
-                    nearest_dist = dist;
-                    nearest_t = t;
-                    nearest_fx = fx;
-                    nearest_fy = fy;
-                }
-            }
-            residuals[i] = (nearest_fx - cx) * n0[i] + (nearest_fy - cy) * n1[i];
-            foot_z[i] = z_start[nearest] + nearest_t * (z_end[nearest] - z_start[nearest]);
+            const NearestSegment nearest = nearest_segment(segments, grid, cx, cy);  // np.argmin: the first minimum
+            const SegmentFoot &foot = nearest.foot;
+            residuals[i] = (foot.x - cx) * n0[i] + (foot.y - cy) * n1[i];
+            foot_z[i] = z_start[nearest.index] + foot.t * (z_end[nearest.index] - z_start[nearest.index]);
         }
     };
     auto median_abs_residual = [&] {
@@ -164,9 +140,13 @@ std::expected<CarlaCalibration, std::string> carla_calibrate_town_offset(
         if (std::fabs(residuals[i]) <= kCalibrationMatchMaxM) height_differences.push_back(foot_z[i] - waypoint_z[i]);
     }
     const double z_offset = py::median(std::move(height_differences));
-    if (!std::isfinite(z_offset) || std::fabs(z_offset) > kCalibrationMaxZOffsetM) {
+    // The reference tests z_offset itself: its towns' bins have CARLA's heights. Here it is tested against the
+    // town's tz (0 for those towns, where z_offset - 0.0 is z_offset), so a bin with another height origin (Town13)
+    // is still refused when its lanes lie more than 5 m from where the table puts them.
+    const double z_error = z_offset - transform.tz;
+    if (!std::isfinite(z_offset) || std::fabs(z_error) > kCalibrationMaxZOffsetM) {
         return std::unexpected(std::format("{}: bin lane height is {:.2f} m off this CARLA map (limit {} m)",
-                                           town_bin_name, z_offset, kCalibrationMaxZOffsetM));
+                                           town_bin_name, z_error, kCalibrationMaxZOffsetM));
     }
     return CarlaCalibration{transform.tx + shift_x, transform.ty + shift_y, z_offset, residual_before,
                             residual_after};
@@ -296,15 +276,18 @@ std::vector<std::vector<int>> carla_map_lights_to_bin(const std::vector<CarlaLig
         dir_x[s] = segments[s].dx / norm;
         dir_y[s] = segments[s].dy / norm;
     }
+    // The reference tests every segment of the town; `near` holds, in the same order, all that can pass its
+    // distance test (cosim_segment_grid.hpp).
+    const SegmentGrid grid = segment_grid_build(segments);
+    std::vector<uint32_t> near;
     auto controlling_elements_near = [&](double px, double py, double max_dist_m,
                                          std::optional<double> heading) -> std::vector<int> {
         const double cos_heading = heading ? std::cos(*heading) : 0.0;
         const double sin_heading = heading ? std::sin(*heading) : 0.0;
         std::vector<std::pair<int, double>> lane_best;  // insertion order, as the reference's dict
-        for (size_t s = 0; s < segments.size(); ++s) {
-            const LaneSegment &seg = segments[s];
-            const double t = segment_parameter(seg, px, py);
-            const double dist = std::hypot(px - (seg.sx + t * seg.dx), py - (seg.sy + t * seg.dy));
+        segments_near(grid, segments.size(), px, py, max_dist_m, near);
+        for (const uint32_t s : near) {
+            const double dist = segment_foot(segments[s], px, py).dist;
             bool candidate = dist <= max_dist_m;
             if (heading) candidate = candidate && dir_x[s] * cos_heading + dir_y[s] * sin_heading >= kLightLaneAlignCosMin;
             if (!candidate) continue;

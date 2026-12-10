@@ -24,7 +24,8 @@ shadow env once (the jerk integrator) and turns its acceleration and steering in
 | `cosim_policy.{hpp,cpp}` | `ocean/torch.py` `Drive.forward_eval` on the CPU, `pytorch.py` `sample_logits` (mean action), `pool_slot_counts` | the run's network from its model file (the trainer's `ParamLayout`), float32 on the CPU as the reference's co-sims run it: logits, value, probabilities, entropy, mean action, class, pool winners |
 | `cosim_env.{hpp,cpp}` | `arch.py` `shadow_env_kwargs`, `CLEAN_EVAL_OVERRIDES`, `COSIM_EVAL_OVERRIDES`; `ShadowEgo._load_policy_and_env` | the shadow env's settings from the run's: clean-eval profile, co-sim keys (`sim_api.h` `SimCosimSettings`), speed cap and partner slots checked against the run |
 | `cosim_town.{hpp,cpp}` | `data_utils/mirror_map_bin.py` `read_bin` (roads, traffic controls) | a town's map file as the bridge reads it |
-| `cosim_bridge.{hpp,cpp}` | `carla_bridge.py` (its numeric part) | CARLA frame <-> bin frame, the offset calibration against CARLA's lanes, lights mapped onto bin elements (junction outliers dropped), light stop lines moved onto the leaderboard's, CARLA's stop-sign trigger volumes as stop lines, light states and timers |
+| `cosim_segment_grid.{hpp,cpp}` | not in the reference (numpy scans every lane segment of the town) | a grid over a town's lane segments for the bridge's two lane searches, which finds exactly what the scans find ("Town13" below) |
+| `cosim_bridge.{hpp,cpp}` | `carla_bridge.py` (its numeric part) | CARLA frame <-> bin frame (a town's offset, with a height for Town13), the offset calibration against CARLA's lanes, lights mapped onto bin elements (junction outliers dropped), light stop lines moved onto the leaderboard's, CARLA's stop-sign trigger volumes as stop lines, light states and timers |
 | `cosim_goals.{hpp,cpp}` | `goals.py`, `light_timing.py` | route goals from the leaderboard's target points, the sliding goal window, the yellow countdown |
 | `cosim_pedals.{hpp,cpp}` | `carla/controller.py` | `PedalMap`: acceleration and curvature -> throttle, brake, steer per blueprint and gear |
 | `cosim_ground_truth.{hpp,cpp}` | `carla/lb1/ground_truth.py` | the Leaderboard 1.0 criteria for the telemetry's carla_* columns |
@@ -32,10 +33,10 @@ shadow env once (the jerk integrator) and turns its acceleration and steering in
 | `cosim_shadow.{hpp,cpp}` | `carla/shadow_ego.py` `ShadowEgo`, `obs_replay.py` | the route's set-up, one tick, telemetry, world log, replay (through `src/eval/eval_replay.hpp`) |
 | `cosim_server.{hpp,cpp}` | `carla/lb1/policy_server.py` `serve`, `lb1_protocol.py` | the protocol and the message loop |
 | `../app/cosim_server_main.cpp` | `policy_server.py` `main` | `spc_cosim_server --checkpoint <model> --socket-fd <fd> --route-tag <tag>`; `--print-settings` |
-| `cosim_pages.{hpp,cpp}` | the reference's `scripts/eval/render_carla_obs_html.py`; `eval/scripts/eval/carla_run_layout.py`, `viz.py` `read_replay_source`, `read_replay_zlib` | after the routes: the replay page of each failed (or every) route run with its leaderboard panel (scores, infractions, a link to the frame of each) and the ego's infraction marks, and `obs_html/index.html`; reads route folders and tidied runs, takes the replay from a page rendered before when only that is left, removes a route run's older page |
+| `cosim_pages.{hpp,cpp}` | the reference's `scripts/eval/render_carla_obs_html.py`; `eval/scripts/eval/carla_run_layout.py`, `viz.py` `read_replay_source`, `read_replay_zlib` | after the routes: the replay page of each failed (or every) route run with its leaderboard panel (scores, infractions, a link to the frame of each) and the ego's infraction marks, and `obs_html/index.html`; reads route folders and tidied runs, takes the replay from a page rendered before when only that is left, removes a route run's older page. Not in the reference: a route run in several replay files (parts) gets a page for each, with the infractions placed on the whole route |
 | `nuplan_pages.{hpp,cpp}` | the reference's `scripts/eval/render_obs_html.py` but its parquet reading; `viz.py` `read_replay_zlib` | after a nuPlan run: the replay page of each selected scenario (a score below `--max-score`, a `--metric` below 1, `--tokens`) with its score panel (the score, every scored metric with a link to the step it was first violated at, the shadow env's collision step, nuPlan's comfort failures), `obs_html/index.html`, `--prune`; from `obs_html/page_data.json`, which `eval/scripts/eval/nuplan_page_data.py` (pandas, the nuPlan environment) writes first |
 | `../app/cosim_pages_main.cpp` | `render_carla_obs_html.py` `main`, `render_obs_html.py` `main` | `spc_cosim_pages <run dir> [--routes <xml>] [--select failures\|all] [--workers <n>]`; `spc_cosim_pages --nuplan <group dir> [--max-score <x>] [--metric <column>]... [--tokens <token>...] [--prune] [--workers <n>]` |
-| `cosim_obs_replay.{hpp,cpp}` | `obs_replay.py` `ObsReplayCapture` | the replay of a shadow env's policy agent (frames, clipped observation rows, policy outputs), written with the road elements near the ego's path; an explicit ghost (nuPlan's logged ego). Shared by `cosim_shadow` and `nuplan_planner` |
+| `cosim_obs_replay.{hpp,cpp}` | `obs_replay.py` `ObsReplayCapture` | the replay of a shadow env's policy agent (frames, clipped observation rows, policy outputs), written with the road elements near the ego's path; an explicit ghost (nuPlan's logged ego). Shared by `cosim_shadow` and `nuplan_planner`. Not in the reference: the parts of a long route (a file per `max_steps` frames; `cosim_shadow` only) |
 | `cosim_json.hpp` | the reference's reads of the clients' dicts | members and numbers of the clients' JSON messages (both servers) |
 | `nuplan_bicycle.{hpp,cpp}` | `nuplan_bicycle.py` | the commands for nuPlan's kinematic bicycle model (low-pass gains, speed floor, stop snap, centre-acceleration cap) and its response (the tracking guard) |
 | `nuplan_bridge.{hpp,cpp}` | `nuplan_bridge.py` (its numeric half) | nuPlan frame <-> city-bin frame, the bin's traffic elements and lane points, the origin's cache (`<bin>.origin.json`) and registration (stop-line vote, translation ICP), light connectors onto stop lines, partner rows (VRU pad, nearest slots), light states |
@@ -55,10 +56,12 @@ The agents start it; the job scripts build it and name it: `eval/scripts/slurm/e
 on this machine `carla/lb1/run_leaderboard.sh` and the two `run_evaluator.py` of `eval/`. The agents' `--agent-config`
 is the run's `final_model.safetensors`, next to its `config.yaml` / `config_full.yaml` (or one level up for
 `models/*`; read through `config_load_run_settings`, `src/config/README.md`); no `.pt` file is needed. The options are the reference's environment variables (`CosimSettings` in `cosim_shadow.hpp`):
-`COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1), `COSIM_VRU_SIZE_PAD_M` (0.8),
+`COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1; the Town13 validation job sets 0, `eval/README.md`), `COSIM_VRU_SIZE_PAD_M` (0.8),
 `COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_TOWN_BIN_DIR`
 (`maps/carla` of the repository, `resolve_resource_path`), the outputs `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`,
-`COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`); `COSIM_DEVICE` must be `cpu` or unset. On Leaderboard
+`COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`, and `COSIM_OBS_HTML_MAX_PARTS`, which is
+not the reference's: 1, a route's first `COSIM_OBS_HTML_MAX_STEPS` ticks as in the reference; 0, the whole route
+in files of that many ticks, `cosim_obs_replay.hpp`); `COSIM_DEVICE` must be `cpu` or unset. On Leaderboard
 2.0 the agent sends its CaRL-criteria flags with each tick (`"carla_flags"`), on Leaderboard 1.0 its observations, from
 which the server computes them (`cosim_server.hpp`).
 
@@ -105,7 +108,8 @@ gets hit), with two small runs (the reference design; the second design with bf1
   drives an agent, it sends the route and tick messages, returns the controls and changes the world exactly as the
   two agents it replaced did (`tests/golden/cosim/carla_agent_messages.json`; its exporter
   `tools/export_carla_agent_goldens.py` went on 2026-11-25, git history; the test rewrites it in the golden update
-  mode).
+  mode). One difference since 2026-12-10, written into the golden by that mode: the route message names no stop
+  waypoint the leaderboard cannot score (`eval/cosim/README.md`; 3 of the stand-in world's 5 are such).
 - The protocol over a socket, the settings and their refusals, numpy's .npz, Python's and numpy's arithmetic.
 - **The replay pages are the reference's files:** a synthetic run folder (`tests/golden/cosim/pages_input/`: route
   folders and tidied flat files, a crashed attempt, a route whose replay survives only in its page, an older page, a
@@ -120,6 +124,41 @@ gets hit), with two small runs (the reference design; the second design with bf1
   (`tools/replay_cosim_messages.py`) agree within 1e-4 apart from short bursts that re-converge; where a C++ run got
   stuck, the reference's server brakes the same way on every tick. Leaderboard 1.0 runs differ from run to run even with
   one server; Leaderboard 2.0 runs mostly repeat.
+
+## Town13
+
+Not in the reference, whose CARLA co-sim knows Town01 to Town06 and Town10HD: Town13 is CARLA's large map of
+Leaderboard 2.0's validation routes (`eval/README.md`, "CARLA Town13 validation"). Four things carry it, each with the
+other towns' results unchanged:
+
+- **The map** is `opendrive__Town13.bin`, 857 MB and not in git (`maps/README.md`, "Town13"); the job names its
+  folder to the server (`COSIM_TOWN_BIN_DIR`).
+- **The town's offset has a height** (`carla_town_offset`: tx, ty, tz = -1100.98, 2642.11, -164.79). The map pipeline
+  centres a bin on the mean of its lane points, and Town13 lies 165 m up in CARLA, so its bin is 165 m lower than
+  CARLA; the reference's towns have tz 0. The calibration's height test, the reference's "more than 5 m off", is
+  taken against the town's tz (`carla_calibrate_town_offset`; for tz 0 the same test and message).
+- **The lane searches of the route start go through a grid** (`cosim_segment_grid.hpp`). The reference computes the
+  distance from every driving waypoint of the town to every lane segment four times (the calibration) and from every
+  light's probe points to every segment (the light map). Town13 has 127,700 lane segments and CARLA gives about as many
+  waypoints: 0.7 ms for one waypoint's scan, six minutes for the calibration, at every route start. The grid (20 m
+  cells, each listing the segments that touch it) answers both searches with exactly the scan's result: the same
+  segment, the same float64 bits, the first of equal distances, and the scan itself wherever its argument does not hold
+  (a non-finite or far coordinate). Town13's four passes take 0.33 s. `tests/cosim/test_cosim_segment_grid.cpp`
+  compares grid and scan on the eight towns of `maps/carla` and on made-up segments with exact ties, points on cell
+  borders and far outside, and five cell sizes; Town13 itself was compared at 3,831 points (2026-12-09, the dev PC).
+- **The CARLA shadow env has no neighbour cache** (`cosim_carla_env_setup`, since 2026-12-09; nuPlan's has none since
+  2026-12-04, below). The simulator's cache names a map's grid entities with 16 bits and refuses a map with more than
+  65,535 (`map_data.h` `cache_neighbor_offsets`); Town13 has 251,000. Without the cache the reference's own function
+  writes the same road rows, so the setting is the same for every town; `test_cosim_shadow`'s goldens, recorded with
+  the cache, hold.
+
+What a route on Town13 costs a server besides: the simulator keeps the 850 MB table of lane distances and a light
+state per step and light (1,141 lights x 100,003 steps x 4 bytes = 456 MB), and the agent sends every light's state
+each tick (1.85 GB of resident memory per server, measured). A route may take `kCosimMaxPolicySteps` = 100,000
+ticks (5,000 s of game time at 20 Hz), the reference's cap, after which the server answers with an error.
+Leaderboard 2.0 itself ends a route when it has run for 300 s plus the time its progress would take at a tenth of the
+speed limit (`RouteTimeoutBehavior`), so a slow run of a 12 km route can pass the cap; what the 20 routes took is in
+`eval/README.md`.
 
 ## nuPlan
 
@@ -149,8 +188,8 @@ instead of 0.21 s, and the server peaks at 319 instead of 650 MB. The observatio
 function reads the same cells in the same order (`tests/sim/c_tests/test_drive_map_cache.c`), the goldens of
 `test_nuplan_planner` (recorded with the cache) hold bit for bit, a second case of that test runs every golden
 scenario both ways, and Val14 gives byte-identical `scenarios.csv` and `overview.csv` (job 12981 against job 12709).
-`use_neighbor_cache: true` among the planner's `env_overrides` brings the cache back. CARLA's and AlpaSim's shadow
-envs keep it: their maps are a town or a scene, and a server runs for a whole route.
+`use_neighbor_cache: true` among the planner's `env_overrides` brings the cache back. CARLA's shadow env has none
+either since 2026-12-09 ("Town13" above); AlpaSim's keeps it: its map is a scene.
 
 What holds (`tests/cosim/test_nuplan_*.cpp`, `test_cosim_goals.cpp`; Python: `eval/tests/cosim/test_nuplan_planner.py`):
 - **Bit for bit with the reference's planner on real scenarios:** `tools/export_nuplan_goldens.py` (removed 2026-11-25;
@@ -211,7 +250,7 @@ code path.
   reference's own AlpaSim evaluation drove with (job 10994 of `spc_alpasim` reproduced job 6823's score and every
   scene's discrete metrics, `eval/README.md`). The goals come from the scene's bin: `gt_time:5`, the evaluation's,
   puts one every 5 s of the logged drive. The jerk integrator starts from zero at the handover. This is the evaluation
-  job's protocol 405, whose scores README.md section 1.2 lists.
+  job's protocol 405, whose scores `docs/results.md` section 1.2 lists.
 - **`alpasim_route`: that `main` at `2469b83`** (merged 2026-11-27), ported on 2026-12-04 because the released
   opengigaflow v1.0.0 weights were evaluated with it (the job's protocol 441, `eval/README.md`). Every tick the
   teacher takes three goals from the route AlpaSim sends with the drive request (`AlpasimRouteGoals`, the reference's
@@ -299,7 +338,7 @@ what it computed; the C++ tests replay the same traces.
 - **In AlpaSim itself** (job 13100, 2026-12-04; `eval/README.md`, "Checked"): ten scenes with the seed 2000
   weights give that evaluation's infraction flags in every scene and its score (82.21 against 82.22), and the four
   rollouts above, run again closed loop, stay within 0.05 mm, 0.6 mm, 4.6 cm and 13.8 cm of its egos over their
-  20 s. The 441 scenes of the three released seeds: README.md section 12.
+  20 s. The 441 scenes of the three released seeds: `docs/history/alpasim.md`.
 
 ## Not ported
 
