@@ -251,6 +251,8 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
 | `maps/` | The 128 training maps and the 8 CARLA towns | `maps/README.md` |
 | `tools/` | Toolchain setup, cluster batch scripts, the build lock, a stack reader for hung runs, the makers of the golden files that come from Python (`make_*_golden*.py`; `alpasim_asl_trace.py` turns an AlpaSim rollout log into a driver trace) | the scripts' headers |
 | `third_party/alpasim_grpc/` | AlpaSim's `.proto` files (verbatim, Apache-2.0) | |
+| `third_party/opengigaflow/` | The reference's public license (OpenGigaflow, Apache-2.0) and the list of what this repository takes from it; no code | its `README.md` |
+| `third_party/pufferlib/` | PufferLib's license (MIT) and the list of what goes back to it (the advantage estimate, Muon's Newton-Schulz coefficients); no code | its `README.md` |
 | `docs/` | The reference by topic, under the section numbers this file had: results, what is trained, speed, numerics, evaluation, cluster, toolchain, the user's decisions | the table at the top |
 | `docs/history/` | The logs of pieces of work: what was tried in which order, with job numbers and the user's words. Read for detail only | `docs/history/README.md` |
 | `experiments/` | Everything a run or a job writes; its contents are gitignored | `CLAUDE.md` |

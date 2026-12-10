@@ -15,7 +15,7 @@ submits the scenes; the driver reproduces alpasim-training's teacher bit for bit
 tests/cosim/test_alpasim_driver.cpp; alpasim-training is no longer used) and its replay pages (`spc_cosim_pages
 --alpasim`, from what `scripts/eval/alpasim_page_data.py` reads of AlpaSim's parquet metrics with AlpaSim's own pandas).
 Otherwise this folder holds the evaluation parts of
-the reference repository (PufferDrive, MIT licence in `LICENSE`) that the jobs still need: the job scripts, the result
+the reference repository (PufferDrive, published as OpenGigaflow under the Apache License 2.0: `third_party/opengigaflow/`) that the jobs still need: the job scripts, the result
 tools, the map helpers `data_utils/` and the co-simulation agents, copied at the reference's commit `c36636c5` and
 changed where this trainer's models needed it (user's decision of 2026-11-21: "move the necessary eval code into
 our directory", "keeping the envs or docker for the eval part of the code is fine"). The reference's Python package
