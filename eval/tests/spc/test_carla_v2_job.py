@@ -20,7 +20,7 @@ NOT_INHERITED = {
     "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
     "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
     "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
-    "COSIM_BRAKE_LIMIT_MPS2",
+    "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2",
 }
 
 ROUTES_XML = """<routes>
@@ -175,6 +175,7 @@ def carla_v2_job(tmp_path):
         "            f\"parked={os.environ.get('COSIM_PARKED_CARS', '<unset>')}|\"\n"
         "            f\"doors={os.environ.get('COSIM_OPEN_DOORS', '<unset>')}|\"\n"
         "            f\"reverse={os.environ.get('COSIM_PEDAL_REVERSE', '<unset>')}|\"\n"
+        "            f\"slip={os.environ.get('COSIM_SLIP_FORWARD_ONLY', '<unset>')}|\"\n"
         "            f\"brake={os.environ.get('COSIM_BRAKE_LIMIT_MPS2', '<unset>')}|\"\n"
         "            f\"replay={os.environ.get('COSIM_OBS_HTML_COMPACT', '<unset>')},\"\n"
         "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_STEPS', '<unset>')},\"\n"
@@ -208,6 +209,7 @@ def carla_v2_job(tmp_path):
         "#!/bin/bash\necho 'max_speed_mps 0'\n"
         'echo "zero_partner_stopped_time ${COSIM_ZERO_PARTNER_STOPPED_TIME-1}"\n'
         'echo "pedal_reverse ${COSIM_PEDAL_REVERSE-0}"\n'
+        'echo "slip_forward_only ${COSIM_SLIP_FORWARD_ONLY-0}"\n'
         'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n',
     )
 
@@ -757,6 +759,48 @@ def test_the_reverse_gear_is_on_for_town13_val_and_off_for_longest6(carla_v2_job
     assert calls
     for call in calls:
         assert call_fields(call)["reverse"] == expected, call
+
+
+@pytest.mark.parametrize(
+    "benchmark, folder, setting, expected, tag",
+    [
+        ("town13_val", "carla_town13_val", None, "1", None),  # the benchmark's own default: no slip backwards
+        ("town13_val", "carla_town13_val", "1", "1", None),
+        ("town13_val", "carla_town13_val", "0", "0", "_slipalways_"),
+        ("longest6", "carla_longest6_v2", None, "0", None),  # as every longest6 result so far
+        ("longest6", "carla_longest6_v2", "0", "0", None),
+        ("longest6", "carla_longest6_v2", "1", "1", "_slipforward_"),
+    ],
+)
+def test_the_slip_is_forward_only_on_town13_val_and_at_every_speed_on_longest6(
+    carla_v2_job, benchmark, folder, setting, expected, tag
+):
+    """COSIM_SLIP_FORWARD_ONLY (the policy server's option: the ego is told CARLA's yaw while it stands or backs up,
+    the travel heading's slip only forwards; user, 2026-12-11, on the heading that turned against the steer while
+    the ego backed up: "Can you fix it?") reaches every evaluator as 0 or 1, run_info.txt has the value the server
+    reads, and a results folder of a run that differs from its benchmark's default says so in its name."""
+    settings = {} if setting is None else {"COSIM_SLIP_FORWARD_ONLY": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "slip" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    assert f"slip_forward_only {expected}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["slip"] == expected, call
+
+
+def test_a_slip_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_SLIP_FORWARD_ONLY="yes")
+    assert res.returncode != 0
+    assert 'COSIM_SLIP_FORWARD_ONLY="yes" must be 0 or 1' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
 
 
 def test_a_reverse_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):

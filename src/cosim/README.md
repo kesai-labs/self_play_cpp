@@ -59,7 +59,10 @@ is the run's `final_model.safetensors`, next to its `config.yaml` / `config_full
 `models/*`; read through `config_load_run_settings`, `src/config/README.md`); no `.pt` file is needed. The options are the reference's environment variables (`CosimSettings` in `cosim_shadow.hpp`):
 `COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1; the Town13 validation job sets 0, `eval/README.md`), `COSIM_VRU_SIZE_PAD_M` (0.8),
 `COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_PEDAL_REVERSE` (0; not the reference's at the
-port's commit; the Town13 validation job sets 1: the reverse gear, `eval/cosim/README.md`), `COSIM_BRAKE_LIMIT_MPS2`
+port's commit; the Town13 validation job sets 1: the reverse gear, `eval/cosim/README.md`), `COSIM_SLIP_FORWARD_ONLY`
+(0; not the reference's; the Town13 validation job sets 1: the ego is told CARLA's yaw while it stands or backs up and
+the travel heading's slip only forwards, faded in up to 0.5 m/s, because backwards the slip turns the heading against
+the steer; `CosimSettings::slip_forward_only`, `eval/cosim/README.md` "The reverse gear"), `COSIM_BRAKE_LIMIT_MPS2`
 (not the reference's; unset or empty: its 5 m/s^2; the ego's strongest braking that the policy is told and the shadow
 env allows, `SimCosimSettings.brake_limit_mps2`, only for a run trained with `env.brake_limit_random_max_mps2` and
 within [5, that value], else the server refuses to start, `sim/README.md` "The braking limit per agent"), `COSIM_TOWN_BIN_DIR`
@@ -102,7 +105,10 @@ gets hit), with two small runs (the reference design; the second design with bf1
   cases on plain numbers (`test_cosim_pedals`). The whole shadow ego with a scripted policy and a stand-in car that
   answers the pedals exactly as the gains say backs up to -2.000 m/s, stays there, brakes in reverse, stands and
   drives off forwards; without the setting the same requests leave it on the brake, and the telemetry file is the
-  reference's (`test_cosim_shadow`, its last two cases). What CARLA's car does: `eval/cosim/README.md`, "The reverse
+  reference's (`test_cosim_shadow`, its last three cases). With `COSIM_SLIP_FORWARD_ONLY=1` the same back-up, which
+  steers, tells the shadow env CARLA's yaw itself on every tick the car stands or backs up, the travel heading from
+  0.5 m/s forwards and the slip in proportion to the speed below; without it the told heading turns against the car
+  on some of the steering ticks backwards, with it on none. What CARLA's car does: `eval/cosim/README.md`, "The reverse
   gear".
 - **The network is the reference's up to float32 rounding:** against PyTorch's CPU outputs, logits within 1.6e-6, the
   action, value, entropy and probabilities within 2e-5 relative, pool winners equal (`test_cosim_policy`). With the

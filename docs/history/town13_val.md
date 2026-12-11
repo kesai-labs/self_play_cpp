@@ -404,6 +404,10 @@ logs; distances along the parked car's axis):
 | 14754 | 1 | 4.55 x 2.10 m | 3,889 | 27.6 m at 9.3 m/s | 1.8 m/s2 | 5.1 m | 1.14 m | 180 s | 172 s |
 | 14754 | 11 | 4.89 x 1.84 m | 3,989 | 28.7 m at 9.6 m/s | 2.9 m/s2 | 5.1 m | 1.11 m | 180 s | 176 s |
 
+(Correction of 2026-12-11: the column "Box across the ego's 2.13 m" took carla_garage's width of CARLA 0.9.10's car.
+The ego, CARLA 0.9.15's Lincoln, is 4.89 by 1.84 m, like the parked Lincoln of the last row; the column was not
+computed again.)
+
 The ego's centre line runs 2.5 to 2.75 m from the parked car's and the oncoming cars drove 5.5 m from it, so the
 lanes are about 3 m wide and CaRL's box, which ends 2.8 m out, reaches past the ego's centre line. To pass it
 without touching, the ego's left side has to be 4.93 m out, about 0.9 m inside the oncoming lane. Whether the policy
@@ -451,6 +455,9 @@ What the map has there (dev PC: `experiments/scratch/town13_eval/scripts/route_c
   18656) is one driving lane of 2.50 m at its mouth, 3.5 m 22 m further on, with no shoulder and no other lane beside
   it. The bin has the same widths (2.50 to 2.55 m), a road edge on each border of the lane and the triangle as a
   closed line of road edges: 2.51 m between the edges at the narrowest place of both lanes.
+- (Correction of 2026-12-11: CARLA 0.9.15's box of the leaderboard's Lincoln is 4.89 by 1.84 m, the replay pages'
+  ego slot; 2.13 m is carla_garage's width of CARLA 0.9.10's car. In 2.51 m that leaves 0.33 m on each side, which
+  about 8 degrees of heading take; the point below is as written then.)
 - The ego is 4.9 by 2.13 m (the leaderboard's Lincoln). In 2.51 m it has 0.19 m on each side when it stands straight
   in the middle; 4.5 degrees of heading against the lane take that. So the bin is CARLA's OpenDRIVE, exactly, and
   the mark is what its edges give. What is tighter than CARLA is the edge as a limit: the leaderboard's own test
@@ -1010,6 +1017,22 @@ policy fails at a scenario. Can you figure out what went wrong. Was it a model f
   envs) and `spc_eval` on its model with two replay pages (`experiments/scratch/brake_limit_check`). The whole suite on the dev PC: 110 tests, all passed after the page goldens (`eval_python_tests` skipped
   without `toolchain/python`; its job-script and wandb tests run by hand). Not measured:
   the simulator's speed with the key off (one comparison more per agent step, and `Agent` is 4 bytes longer).
+- The full run `k_0161_1000` (user, 2026-12-11, after the commit 0b528ac: "I pulled on the cluster you can queue the
+  training"; the plan told with the change table: 7 ranks as `k_0151_1000`, the two CARLA benchmarks told 7 m/s² and
+  one Town13 run without the setting as the control). Submitted at 15:44 from the clone: check job 14985
+  (`tools/cluster_build_test.sbatch` on `rtx-06`), then job 14986 with `--dependency=afterok`: `EVALUATE=1
+  GPUS_PER_NODE=7 EVALUATIONS="3_eval_nuplan_reactive.sh 4_eval_nuplan_nonreactive.sh 2_eval_selfplay.sh"`, `-p dev`
+  without the 8-GPU nodes, `--ntasks=7 --gres=gpu:7 --cpus-per-task=68 --mem=480G --time=8:00:00 --requeue`,
+  `train.seed=1000`, `env.brake_limit_random_max_mps2=11`, no sample budget named (the default 375 B rows are
+  `k_0151_1000`'s 300 B self-play steps), wandb group `brake_limit`, tag
+  `nuplan90_nurec10_brake_limit_5_11_300b_7gpu`. `submit_run_evals.sh` refuses a run folder that does not exist yet,
+  so the other evaluations are submitted when the training has started: `COSIM_BRAKE_LIMIT_MPS2=7
+  EVALUATIONS="6_eval_longest6_v2.sh 8_eval_town13_val.sh"`, `EVALUATIONS="7_eval_alpasim.sh"`, and
+  `EVALUATIONS="8_eval_town13_val.sh"` without the setting, each with `AFTER_JOB=14986`. The check passed (12 min 46 s,
+  the suite's exit code 0); the run waited for the user's Town13 validation of `k_0151_1000` on the same node (job 14998,
+  50 min) and started at 16:47 on `rtx-06` (`config_full.yaml`: the key at 11, 375 B rows, seed 1000). The evaluations
+  behind it, all `afterok:14986`: longest6 v2 15009 and Town13 15010 with `COSIM_BRAKE_LIMIT_MPS2=7` (their results
+  folders get `_brake7`), AlpaSim 15011, and Town13 15012 without the setting.
 - Why the policy does this: no car in training brakes harder than -5 m/s² (the phantom brakers of `k_0151_1000`,
   `phantom_braking_prob` 0.1, brake at that limit; IDM and PDM agents at 3 and 5), so a gap the ego can close at its
   own -5 is safe there; the policy is stateless and sees the car's gap and speed, not its deceleration; and the
@@ -1312,4 +1335,364 @@ conversion differently for backwards driving, play around a bit with this after 
   `tests/golden/cosim/carla_agent_messages.json` was written again: its replies gained `"reverse"` and its
   controls that flag as their fourth entry, nothing else moved. `eval_longest6_v1.sh` has no job-level test
   (`bash -n` only).
-- **Not driven on the cluster yet**: the clone gets the change with the user's commit and pull.
+- **Not driven on the cluster yet**: the clone gets the change with the user's commit and pull. Driven since in
+  job 14998 (next section).
+
+## The validation at commit 0b528ac, and why the ego leaves the route (job 14998, 2026-12-11)
+
+User, 2026-12-11, after committing 0b528ac and pulling it on the cluster: "requeue a new Town 13 eval of 151 with all
+the improvements we made. Afterward look into the other problems you found".
+
+- **The job.** The first submission (job 14987, `dev`, whole node) landed on rtx-06 ahead of the 7-GPU training
+  14986 of `k_0161_1000`, which may run only on rtx-01 and rtx-06, and was cancelled after 8 minutes (its partial
+  folder `carla_town13_val_20261211_154553_14987`, without `results.csv`, stays on the cluster). Without rtx-01 and
+  rtx-06 (job 14995) Slurm planned it for 2026-12-13: no other node had the memory. Job 14998 then ran on rtx-06
+  with `WORKERS=40 --cpus-per-task=160 --mem=480G`, no GPU, in 50 min 13 s, and the training started after it.
+- **The result**, against job 14799 (2026-12-10, without the harness changes of 0b528ac: props and parked cars as
+  their own boxes, the reverse gear):
+
+  | | Job 14799 | Job 14998 |
+  |---|---|---|
+  | Driving score | 3.18 | 7.00 |
+  | Route completion | 8.58 % | 11.19 % |
+  | Infraction penalty | 0.583 | 0.797 |
+  | Per km: collisions with vehicles, layout | 0.41, 0.62 | 0.25, 0.036 |
+  | Per km: red lights, stop signs | 0.032, 0.11 | 0, 0.12 |
+  | Per km: off-road (outside the route's lanes) | 0.85 | 1.19 |
+  | Per km: route deviations, route timeouts, blocked | 0.29, 0.16, 0.49 | 0.62, 0, 0.096 |
+  | Per km: scenario timeouts | 0.83 | 0.37 |
+  | Runs ending deviated, blocked, timed out, completed | 18, 31, 10, 1 | 52, 8, 0, 0 |
+
+  The 8 blocked runs: the six of routes 5 and 15 at the junction of stop signs at metre 226 (RC 1.79, as before),
+  route 6 seed 0 and route 16 seed 1 (RC 8.6). The three layout collisions: the guardrail (`static.terrain`,
+  routes 3 and 13 seed 0, at (1490.7, 1113.0), 60 m before job 14799's place on the same road) and a fence (route
+  17 seed 0); no prop. Best routes 3 and 13 (DS 11.45 to 17.62); route 16 seed 0 reaches RC 45.76. The ParkingExit
+  wait of 232 s is gone with the reverse gear (route 2 reaches the junction of BlockedIntersection_1 at tick
+  3,500 instead of 8,200).
+- **How the leaderboard decides that the ego left the route** (`InRouteTest` of scenario_runner's
+  `atomic_criteria.py`, `offroad_max=30` in leaderboard 2.0's `route_scenario.py`): it measures the distance to the
+  6 points of the 1 m route that start at the farthest point reached so far, and that point never moves back; 30 m
+  or more ends the route. Backing up 30 m along the route therefore counts as leaving it. Replayed on the world logs
+  (`experiments/scratch/town13_junction/inroute.py`; the world log's `dense_route` is the leaderboard's route), the
+  rule fails on the last logged tick of all 52 runs.
+- **12 runs backed up 30 m along the route** (`inroute.py`, `ends.py`): routes 8 and 18, all six (job 14799: blocked
+  at the same place), drive 3.5 m right of the route, in the lane beside the route's, for 600 m; where the route's
+  lane forks to the left they go straight on, stop 22 m off the route and back up 31 to 34 m at 2 m/s. Routes 6 and
+  16 seed 2 (RC 20.3; job 14799: 1.7): in a left turn with InvadingTurn's cones on the other side and an oncoming car
+  coming into the ego's lane at 0.2 to 2 m/s the ego backs up 34 m in its last minute (108 m in the run). Routes 7
+  and 17 seed 2 (RC 5.3; 1.1), at InvadingTurn's cones too: an oncoming car stands in the ego's lane 3 to 5 m ahead,
+  and the ego rocks forwards and backwards for 70 s, 2 to 5 m at a time, and drifts 30 m back. Routes 9 and 19 seed 0
+  (RC 1.3; 1.4): at their first left turn after the parking start the ego stands 12 s for a crossing pedestrian
+  (VehicleTurningRoutePedestrian), then backs up while steering and turns round. Backing up is cheap in training: α_reverse ~ U(2.5e-4, 7.5e-3) per second
+  (`REWARD_BOUNDS` in `sim/drive/drive.h`; the evaluation tells the policy 0.005), a goal is worth 1, so 30 m back
+  to a missed goal costs about 0.075.
+- **40 runs drove off the route, all where it turns** (`turn_kind.py`: the route's heading change around the
+  farthest point reached, and the ego's offset beside the route before it):
+  - *27 at right turns.* In 18 the ego came 3.1 to 3.5 m left of the route, in the lane beside the route's, for the
+    last 60 m and more (routes 0 and 10, 3 and 13, all seeds; 9 and 19 seeds 1 and 2; 4 and 14 seed 1); in 9 on the
+    route's lane (4 and 14 seeds 0 and 2, 7 and 17 seeds 0 and 1, 2 seed 2). In 22 of the 27 a standing vehicle
+    stood 9.4 to 18 m ahead along the route, in the street the route turns into, when the ego left it, and a
+    BlockedIntersection scenario starts 31 to 61 m before (`classify.py`). Route 0: the ego slows and starts the
+    turn (heading -14°, 5.2 m/s), the turn's exit goal is consumed 9.9 m away, and it straightens and drives on at up
+    to 13.8 m/s. Routes 7 and 17 seeds 0 and 1 (RC 31.45) reach their turn at 9.5 to 13.6 m/s, stop 4 m off the
+    route inside the junction for 4 s and go straight on. Routes 3, 4, 13 and 14 left at the same places in job
+    14799.
+  - *13 at left turns*, all from the route's lane: routes 1 and 11 at two junctions (route 1 seed 0: the junction's
+    entry goal is consumed 9.8 m before it, an oncoming car crosses, the ego slows to 1.9 m/s and goes straight on),
+    routes 2 and 12 at the T-junction of NonSignalizedJunctionLeftTurn_1 (four runs, next points) and route 12 seed 0
+    earlier, route 6 seed 1, route 16 seed 0.
+- **The junction of BlockedIntersection_1 (routes 2 and 12).** The ego ends its right turn at bin (1957.0, 246.5)
+  behind the scenario's car; straight ahead lies the stop line of the oncoming lane 391 (elements 375 and 376, 5.2 m
+  away, 141° from the ego's heading), red 50 s of every 60. Without the reverse gear (jobs 14977 and 14983) the policy
+  asked to drive backwards for 180 s and the run ended blocked; the runs that went on stood 0.5 to 0.9 m further
+  along or more turned, or went when that line turned green. With the reverse gear the ego backs away from the
+  blocker within seconds, drives a loop through the junction 21 to 27 m off the route and comes back when the
+  blocker is gone; a loop wider than 30 m ends the run "deviated" at CARLA (3080, 2375), RC 5.25 %. Try-outs on
+  routes 2 and 12, seeds 0 to 2, scratch trees of 0b528ac, rtx-06 `low` (`experiments/scratch/town13_junction/`,
+  results in `experiments/scratch/town13_tryout/k_0151_1000/eval/` on the cluster):
+
+  | Job | Change | Deviated at that junction | Mean DS | Mean RC | Vehicle collisions |
+  |---|---|---|---|---|---|
+  | 15001 | none (control) | 3 of 6 | 4.53 | 10.54 % | 5 |
+  | 15002 | `COSIM_STANDING_BODY_HEADING=1`: a standing ego is told its body's heading, not the travel heading | 1 of 6 | 6.12 | 14.06 % | 6 |
+  | 15005 | `COSIM_SLIP_FADE=1`: the travel heading's slip fades out below 0.5 m/s | 3 of 6 | 8.29 | 10.53 % | 0 |
+  | 15007 | the goal radius 2 m instead of 10 (cancelled after 28 min to free rtx-06; five runs) | 0 of 5 | 7.44 | 15.82 % | 4 |
+
+  Job 14998 had 1 of these 6 runs deviate there. The heading a standing ego is told is not the cause (4 of 12
+  against 3 of 6), and neither switch is proposed. With the goal radius at 2 m the ego creeps 2.5 m further, to the
+  exit goal, stands 6 to 7 s until the blocker is gone and turns; all five runs then end at the T-junction.
+- **The T-junction (NonSignalizedJunctionLeftTurn_1, RC 15.82 %, the ego ends at CARLA (2636, 3324)).** The route turns
+  left across oncoming traffic at 13 m/s with gaps of 1.5 to 2 s. The ego stops at the stop sign, then drives
+  straight on at 7 to 8 m/s. In the lane graph the goal lane is 14.4 m away through the left connector 10253 and
+  925 m straight on (lane 2382). Unchanged with the goal radius at 2 m (five of five), so not the radius: the policy.
+- **The construction site (ConstructionObstacleTwoWays_1, bin (1851.7, 122.1)).** The line between the two lanes is
+  road type 16 (solid single yellow), no road edge. Without reverse the ego waited 8.8 m behind the sign trailer for
+  about 220 s; with it the ego backs into the oncoming lane and goes around, and in 4 of the 6 runs of job 15001
+  it collides with an oncoming car at CARLA (2955.7, 2518.1); one run ends standing among the cones. The policy's
+  doing, not the harness's.
+- **The goal radius.** Training draws an agent's goal radius from U(2, 12) m (`REWARD_BOUNDS`) and shows it to the
+  policy (`reward_conditioning`); the evaluation tells it 10 m (`kCleanEvalOverrides` in `src/cosim/cosim_env.cpp`,
+  the reference's value), and the server also moves on from a goal the ego has passed within 8 m sideways
+  (`RouteGoalWindow::next_window_start`). With 10 m a goal on the route's lane is reached from the lane beside it,
+  which is where the ego drives on routes 0, 3, 8, 9 and their twins. Job 15014 (2026-12-11, rtx-01 `low`, 3
+  workers, 12 CPUs, 36 GB: the 37 GB rtx-01 had free beside another user's job; rtx-06 gives jobs 480 of its 512
+  CPUs, 4 of them free beside the training, so job 15013 there was planned for after midnight and cancelled) drives
+  routes 0, 1, 3, 4, 8 and 9, seeds 0 and 1, from the scratch tree `goal_radius2` with 2 m.
+- On the way: a fourth CARLA job on a node stops at once with "no free port range for 6 workers on this node" (job
+  15004; four ranges per node); a scratch tree needs the link `toolchain` to the project's (jobs 14999 and 15000
+  stopped at once without it); an `srun` inside `ssh kesai-00 'bash -s' <<EOF` reads the rest of the script as its
+  input unless given `< /dev/null`.
+
+## Oncoming cars that invade the ego's lane (InvadingTurn; job 14998, route 7 seed 0)
+
+User, 2026-12-11, on the replay page of route 7 seed 0 of job 14998: "at 3388 the models gets blocked by cars
+blocking the road and it looks like there is not enough space for the model to pass by. Why is that? Potentially
+this scenario requires the model to drive slightly offroad?" Read from the world logs of jobs 14998 and 14799, CARLA
+0.9.15's `Town13.xodr` (a `carla.Map` built without a server) and the code of the scenario (CaRL's
+`original_leaderboard`) and of its cars (CARLA 0.9.15's `agents`); nothing driven. Scripts and their output:
+`experiments/scratch/town13_invading_turn/`.
+
+- **The scenario.** The ego stands in InvadingTurn_1 of route 7 (trigger at route metre 540, `distance` 115,
+  `offset` 0.5; route 17 has the same eight InvadingTurns). `srunner/scenarios/invading_turn.py` sets cones every
+  5 m over half the `distance` on the far side of the oncoming lane (route metres 615 to 670 here) and sends a flow
+  of cars (`InvadingActorFlow`: one every 40 m, from `distance` + 30 m ahead, each a `BasicAgent` at the ego's speed
+  limit) shifted towards the ego by `offset` + lane width / 2 - 0.7 m. So a flow car's near side stands `offset` +
+  half its width - 0.7 m inside the ego's lane, whatever the lane's width. A flow car stops for any vehicle whose
+  box meets a polygon along its own shifted path, 10 m plus 2 s of its speed long (`_vehicle_obstacle_detected`
+  with boxes), and waits as long as the box is there. The scenario ends when the ego is past the point `distance` +
+  30 m beyond the trigger, else after 240 s with a scenario timeout, and then removes cars and cones.
+- **The room where route 7 seed 0 stands** (bin (-5436.6, -1418.3), CARLA (-4335.6, 4060.4)). CARLA's map has two
+  driving lanes of 2.75 m with a shoulder of 0.50 m on each side and nothing beyond; the policy's map has the road
+  edge at the shoulder's outer border, 1.87 m right of the lane's centre. The three cars in front of the ego (5.57 m
+  by 2.15, 4.55 by 2.10, 4.18 by 1.99) stood 1.58 to 1.61 m left of the ego lane's centre, their near sides 0.50,
+  0.54 and 0.61 m left of it: the first 0.87 m inside the ego's lane. Beside it 1.88 m of the lane are free and
+  2.37 m with the shoulder. The ego is 4.89 m by 1.84 m (CARLA 0.9.15's box of `vehicle.lincoln.mkz_2020`, the
+  replay page's ego slot; this section first took carla_garage's 2.13 m, which is CARLA 0.9.10's `mkz2017`): it
+  fits beside the first car in its own lane with 0.04 m to spare and has 0.53 m with the shoulder (0.57 and 0.64 m
+  beside the other two), its centre 0.42 to 0.96 m right of its lane's centre. The policy is told a box of 5.29 m
+  by 2.24 m (`eval_perceived_size_margin_m`, 0.2 m on each side in the co-sims, none in training: "The last right
+  turn of route 7 seed 0 and the ego's size margin" below): to it 0.13 m are to spare with the shoulder (0.17 and
+  0.24 m). **No test calls the pass off-road:** Leaderboard 2.0's `OutsideRouteLanesTest` allows the ego's centre
+  half the lane plus 0.5 m (1.875 m) from the lane's centre, and the shadow env's off-road is the true box touching
+  a road edge. Nothing stands on the shoulder there: in job 14799 the ego's box reached 0.10 m beyond its outer
+  edge, and route 17 seed 1 of job 14998 drove past with its centre 0.5 to 0.6 m right of the lane's, without a
+  layout collision.
+- **Route 7 seed 0, the user's step 3,388.** The ego passed the trigger at tick 2,477 and came to the cars at about
+  tick 2,700 near its lane's centre; the first car stopped for it. Until tick 7,277, 240 s after the trigger, the ego
+  went no further right than 0.37 m of its lane's centre (while backing up) and stood between 0.23 m right and
+  1.00 m left of it (0.02 m left in the stand of the user's step, ticks 3,138 to 3,879, 8.75 m from the first car's
+  centre, 3.5 m between the bumpers). It backed up ten times, 3 to 9 m each, and drove forward again; the first car
+  crept after it, 11 m in all, so no gap opened. At tick 7,277 cars and cones went and the ego drove on: one of the
+  run's four scenario timeouts. In the stand of the user's step the policy asked for nothing (longitudinal action
+  0.00 at the median, 0.15 at the 90th percentile), so the standstill deadband (`eval_standstill_jerk_deadband_mps3`
+  1.5, which zeroes a forward request below 0.375 at standstill: "Routes 5 and 15 blocked at BlockedIntersection_1"
+  below) did not hold it there (4 ticks passed it, up to 0.42, and moved the car to 0.09 m/s at most); in the 12 s
+  stand of ticks 4,699 to 4,941 it asked for 0.19 on average, steering slightly left, which the deadband zeroed but
+  for 6 ticks of up to 0.465 that moved the car less than 0.05 m/s.
+- **Every InvadingTurn of jobs 14998 and 14799** (`invading_turns.py`, `invading_both.txt`; the free width is from
+  the nearest invading car's near side to the shoulder's outer edge; spare is that minus the ego's 1.84 m, "told"
+  that minus the 2.24 m the policy is told):
+
+  | `offset`, lanes | Encounters | Free width | Spare (told) | Past without the timeout | The others |
+  |---|---|---|---|---|---|
+  | 0.3, 2.75 m (routes 5, 6, 15, 16) | 10 | 2.66 to 2.73 m | 0.82 to 0.90 m (0.42 to 0.50 m) | 7, in 22 to 25 s without stopping, the centre 0.39 to 0.44 m right of the lane's | 1 stood to the timeout (route 16 s0, InvadingTurn_2); 2 backed up 30 m and ended "deviated" (routes 6 and 16 s2, "The validation at commit 0b528ac" above) |
+  | 0.4, 3.0 m (route 16) | 2 | 2.74 and 2.87 m | 0.90 and 1.04 m (0.50 and 0.64 m) | 2, in 15 and 22 s | |
+  | 0.4 to 0.6, 2.75 m (routes 7, 17) | 18 | 2.26 to 2.59 m | 0.42 to 0.75 m (0.02 to 0.35 m) | 1: route 17 s1, InvadingTurn_1 (cars of 1.89 m; 0.66 m, told 0.26 m), after 66 s, creeping past with its centre 0.5 to 0.6 m right | 11 stood to the timeout (job 14998), 4 to "blocked" after 180 s (job 14799, no reverse gear), 2 backed up 30 m and ended "deviated" (routes 7 and 17 s2) |
+
+  Job 14799's four blocked runs (routes 7 and 17, seeds 0 and 1, at route metres 611 to 669: the stands "at metre
+  641 to 644" of jobs 14731 and 14772 in "The first score of the whole benchmark") ended with the ego's centre 0.38
+  to 0.54 m right of its lane's, its body turned 10 to 16° against the road and its box 0.22 to 0.64 m into the
+  lateral range of the first car's path, 0.04 to 2.4 m from the car along the road: it had steered right to go
+  around and stood there, without a reverse gear.
+- **All 90 InvadingTurns of the 20 routes** (`all_invading_turns.py`: CARLA's lane and shoulder where the cones
+  stand, and the scenario's own shift): 44 lie on lanes of 2.75 m (shoulder 0.50 or 0.63 m), 24 on lanes of 3.0 m
+  (0.50 m) and 22 on lanes of 3.5 m (1.50 m). With its true size every one leaves the ego 0.44 m or more to spare
+  beside a flow car 2.15 m wide; as the policy is told its size, 22 of them leave less than 0.4 m beside a car of
+  2.0 m and 48 beside one of 2.15 m (none less than 0).
+- **Open, nothing changed.** The ego got past where it is told 0.42 m or more to spare and in 1 of the 18 encounters
+  where it is told 0.02 to 0.35 m; with its true size those 18 leave 0.42 to 0.75 m, as much as the ones it passes
+  are told. So the size margin of the co-sims may be what keeps it standing; that is not shown in closed loop. Job
+  15015 drives seed 0 of all 20 routes with the margin at 0.05 m per side ("The last right turn of route 7 seed 0
+  and the ego's size margin" below), where the 18 would be told 0.32 to 0.65 m; its routes 7 and 17 will show it.
+  The scenario is driven as it is (user, 2026-12-09).
+
+## Backing up: the heading the policy is shown turns against its steer (job 14998, route 7 seed 0)
+
+User, 2026-12-11, on the page `ds000.5_COL_STOP_OFF_DEV_TIMEOUT_Town13_route07_s0`: "The backwards driving behavior
+I observer in this scenario seems wrong. We newly implemented this. Perhaps the value mapping is not tuned well or
+something", then: "Could it be that if the model is driving backwards the steering is somehow inverted?". Read from
+the run's telemetry, world log and page (`experiments/scratch/reverse_steering/`, scripts and README); nothing
+changed.
+
+- **The run backs up 70 times** (3,246 ticks, 162 s of 1,800), most in two places where standing cars fill its lane:
+  12 back-ups of 1.5 to 9 m at InvadingTurn (goal 6, ticks 2,233 to 6,633; the section above) and 11 behind a row of
+  standing cars with cones (goal 19, ticks 16,240 to 17,903), forwards and back in turn, never past. Backing up is
+  the policy's choice: each starts with a longitudinal action below -0.1 at standstill (the standstill deadband is
+  1.5 m/s^3, 0.1 of the action).
+- **The steering is not inverted between the policy's car model and CARLA's car.** On the reverse ticks faster than
+  0.5 m/s CARLA's yaw rate has the sign of the commanded one (speed times the commanded curvature) on 2,197 of 2,198
+  ticks, gain 1.07 (forwards at 0.5 to 3 m/s: 1,909 of 1,929, gain 1.07; the summary line's
+  `yaw_rate_gain_reverse` 1.075), and each back-up turns the car as the model commands (-63.1° against -59.4°,
+  +18.7° against +17.8°). The policy steers the way that works backwards: its lateral action pushes the curvature
+  to the side that turns the car towards its lane on 84 to 86 % of the reverse ticks (forwards it pushes the
+  forward way on 57 to 65 %).
+- **The heading the policy is shown is.** The shadow env tells the ego CARLA's yaw plus atan(1.25 m × curvature)
+  (`ShadowEgo::plant_state`, the reference's travel heading: the jerk model moves its box centre along its heading,
+  CARLA's centre swings about the rear axle). The term follows the commanded steer at once, up to 14.6° at full
+  steer. Forwards it points the way the steer turns the car; backwards the other way, so whenever the policy winds
+  its steer up while backing up, its heading first moves against the turn its own model predicts. The shown heading
+  moves against the commanded direction on 43.7 % of the reverse ticks (62.2 % below 1 m/s, 36.2 % faster), CARLA's
+  yaw on 0.1 %; forwards above 3 m/s 3.3 %, at 0.1 to 3 m/s 28.8 % (when the steer unwinds). Example, the junction
+  at goal 6, ticks 2,242 to 2,258: the policy winds its steer from 0.04 to 0.52 rad, the car turns -5.0° as
+  commanded, the policy is shown +8.5°. Training has no such term: its heading turns only by distance times
+  curvature. The page draws the ego at this heading, so its box turns the wrong way there too. The try-outs above
+  (`COSIM_STANDING_BODY_HEADING`, `COSIM_SLIP_FADE`: below 0.5 m/s) leave it in place on back-ups faster than 0.5
+  m/s. Whether it makes the policy over-steer backwards (that back-up turned the car 64° and ended in the route's
+  first collision, with a Mustang passing at 11 m/s) is not shown: that needs closed-loop runs with the term left
+  out backwards.
+- **The pedals backwards.** Asked to speed up backwards the car gets 1.01 for 1.32 m/s^2 and 0.52 for 0.62; asked to
+  slow down it stops at once: 2.26 for 0.57 m/s^2, 4.73 for 1.67, 6.05 for 1.78 on the ticks with brake (CARLA's
+  low-speed lock, `eval/cosim/README.md`). Forwards the same below 6 m/s: 8.9 to 12.3 m/s^2 for 2.4 to 2.8 asked on
+  the brake ticks. 41 of the 70 back-ups start one tick after a forward creep of 0.31 to 1.1 m/s was stopped within
+  one tick, mostly by a brake of 0.001 to 0.008, and the policy's next action was -0.12 to -0.32. The 3.4 and 2.9
+  m/s backwards (ticks 15,008 and 16,350) are impacts: an oncoming car passing at 8 m/s hit the ego's front while
+  its back-up had turned it 20° off the lane; the floor holds otherwise.
+- **The page's brake lights** are lit when the acceleration along the car's axis is below -0.3 m/s^2
+  (`drawAgentBody`), so backwards they light up while the car speeds up and stay dark while it brakes. Not changed:
+  the replay stores the unsigned speed (`sim.c`, `agent_f32[6]`), so the page cannot tell a back-up; a fix stores the
+  signed one and writes the page goldens again.
+- **The fix** (user, to the above: "Can you fix it?"): `COSIM_SLIP_FORWARD_ONLY` (`CosimSettings::slip_forward_only`,
+  `ShadowEgo::plant_state`; the server's default 0, the travel heading at every speed; `eval_longest6_v2.sh` sets 1 for
+  Town13 validation and keeps 0 on longest6, `eval_longest6_v1.sh` 0). The slip is added only forwards, in proportion
+  to the speed up to 0.5 m/s and whole from there; standing and backing up the ego is told CARLA's yaw. Fading it in
+  forwards rather than out backwards was chosen by the jumps against the turn it leaves (job 14998's route 7 seed 0):
+  at the 83 forward stops the slip is median 0.8° (12 above 5°), at the 68 stops after a back-up median 7.6° (48 above
+  5°). The other session's try-outs (`COSIM_STANDING_BODY_HEADING`, `COSIM_SLIP_FADE` on |speed|) left the slip on
+  back-ups faster than 0.5 m/s. Tests: `test_cosim_shadow` (the setting from the environment; the scripted back-up,
+  which steers, with and without: CARLA's yaw itself on every standing and backwards tick, the travel heading from
+  0.5 m/s forwards, the slip in proportion below; the told heading turns against the car on some backwards ticks
+  without, on none with), `eval/tests/spc/test_carla_v2_job.py` (the defaults per benchmark, the folder tags
+  `_slipalways` and `_slipforward`, `slip_forward_only` in `run_info.txt`, a bad value refused). All 18 co-simulation
+  tests and the 82 job tests passed; with the setting at 0 the golden route is driven bit for bit as before.
+- **Closed loop on this PC** (2026-12-11, CARLA 0.9.15, route 7 seed 0 through the job script, the first 4,100 ticks,
+  the tree's build with the setting at 1 and at 0; `experiments/scratch/reverse_steering/routes/`, `compare_runs.py`):
+
+  | | Setting 0 | Setting 1 |
+  |---|---|---|
+  | Moving reverse ticks with a commanded turn; the told heading against it | 372; 43.5 % | 131; 0.8 % |
+  | Of those slower than 1 m/s, faster | 69.8 %, 35.7 % | 1.3 %, 0.0 % |
+  | Back-ups of 1 s or more; metres backwards in all | 7; 28.8 m | 7; 26.0 m |
+  | Heading change per back-up: median, largest | 20.3°, 29.3° | 2.6°, 3.5° |
+  | CARLA's steer while backing up at InvadingTurn | -0.55 to +0.56 | -0.03 to +0.16 |
+  | Forwards above 3 m/s, the told heading against the command | 4.3 % | 4.1 % |
+  | Collisions; DS, RC when cut off | none; 5.27, 5.27 % | none; 5.27, 5.27 % |
+
+  Both runs back up at the same places, 6 times at InvadingTurn_1 (goal 6), where the ego (1.84 m) is told it is
+  2.24 m wide for a gap of 2.37 m and stands whatever its heading. With the heading that turns the wrong way the policy steers to
+  full lock both ways and turns the car 10 to 29° per back-up; told CARLA's yaw it backs up nearly straight. One run
+  each, traffic not equal; the whole benchmark with the setting is not driven yet (it needs the user's commit and the
+  cluster's pull).
+
+## The last right turn of route 7 seed 0 and the ego's size margin (job 14998; job 15015)
+
+User, 2026-12-11, on the page of route 7 seed 0 of job 14998 at step 35,873: "At the end of this scenario the model
+uncharacteristically misses a turn. Does it think its car does not fit through the tight road (maybe due to the
+increase in car size that we virtually give it)?", then "how much padding would still work?" and "queue the whole
+eval again with a smaller margin that you think will work", "but you can do only 1 seed for now", "so 20 routes".
+Read from the run's telemetry, world log and replay page with the policy in numpy (`experiments/scratch/size_margin/`
+and its README; the numpy policy gives the page's probabilities within 0.0015 and its values within 0.008). The
+what-ifs below change rows that were recorded: open loop only.
+
+- **The size the policy is shown.** The ego's own row carries its box plus `eval_perceived_size_margin_m` on each
+  side (`write_ego_obs`, `sim/drive/drive.h`; in evaluations and with `cosim_eval_semantics`): 0.2 m in the CARLA
+  path (the reference's `COSIM_EVAL_OVERRIDES`, here `kCosimEvalOverrides` in `src/cosim/cosim_env.cpp`), 0.1 in the
+  self-play evaluation (the run's config), none in training. Route 7's ego, CARLA's box of 4.89 by 1.84 m, is shown
+  as 5.29 by 2.24 m. Nothing else uses the margin: collisions and off-road take the true box. The InvadingTurn passes
+  of routes 7 and 17 (section above) leave the ego 0.02 to 0.35 m to spare as it is told, 0.42 to 0.75 m in truth;
+  with 0.05 m it would be told 0.32 to 0.65 m, so job 15015 tests them too
+  (`experiments/scratch/town13_invading_turn/invading_turns.py` and `encounter.py` read a run's world logs).
+- **The turn.** The route turns right into the east arm of a junction with triangular splitter islands in its arms
+  (`analysis/turn.png`). The goal lane runs between the island and the corner curb: 2.9 m wide where the island
+  starts, 2.45 m at its tip (bin (-4783.0, -1516.0), 2.8 m before goal 44). A box centred in that channel at each
+  point of the lane centre, turned along it (`clearance.py`), has 0.0 to +0.08 m per side at the narrowest place at
+  its true size and -0.15 to -0.27 m when padded (the box's centre or its rear axle on the lane centre).
+- **What the policy did.** From 10.7 m/s it braked and began the turn (steps 35,820 to 35,836, right lateral jerk,
+  heading error to -8.7°), then put 0.89 on the left lateral jerk (35,836 and 35,840), straightened, slowed to
+  0.4 m/s with its front beside the island's tip and drove straight on, to "deviated" at step 36,011. No car stood
+  in the turn or the goal lane.
+- **One input changed on the recorded rows** (`whatif.py`, `combo.py`), the probability of a right lateral jerk at
+  steps 35,812, 35,816, 35,820, 35,824 and 35,828:
+
+  | Rows | P(right) |
+  |---|---|
+  | as recorded (5.29 by 2.24 m) | 0.31, 0.11, 0.16, 0.77, 0.01 |
+  | the true size, 4.89 by 1.84 m | 0.55, 0.38, 0.82, 0.98, 0.36 |
+  | 0.4 m larger than recorded | 0.02, 0.00, 0.00, 0.02, 0.00 |
+  | no road edges | 0.67, 0.33, 0.11, 0.20, 0.05; 0.86 to 1.0 from step 35,836 on |
+  | no partners | 0.21, 0.04, 0.17, 0.06, 0.00 |
+  | no stop signs | 0.82, 0.96, 0.98, 0.99, 0.23 |
+  | the true size and no stop signs | 0.98, 0.99, 0.99, 0.99, 0.96 |
+
+  From step 35,832 on every variant but the one without road edges steers left: the ego was then about 3 m left of
+  the turn's lane, the island's tip ahead. The stop sign is the oncoming lane's of the east arm (its line 3.5 m past
+  the turn's end), placed right.
+- **The margin swept** (`sweep.py`, per side), P(right) at step 35,820: 0.82 at 0, 0.78 at 0.025, 0.71 at 0.05, 0.62
+  at 0.075, 0.52 at 0.1, 0.41 at 0.125, 0.31 at 0.15, 0.15 at 0.2; no threshold. 0.05 m is the largest margin that
+  keeps the shown box inside the map's edges at the narrowest place (with the box's centre on the lane centre; with
+  the rear axle there, none does).
+- **Job 15015** (2026-12-11 17:23, `dev`, rtx-02, `WORKERS=3`, 12 CPUs, 36 GB, no GPU, 4 h at most; approval in
+  `docs/cluster.md` section 9.2): the Town13 validation of `k_0151_1000`, seed 0 (20 route runs), from the scratch
+  tree `experiments/scratch/trees/size_margin` (the clone's 0b528ac with `experiments/scratch/size_margin/size_margin_005.patch`:
+  the margin at 0.05 m, and the server's start-up line in `evaluators.log` prints the margin in effect), the model
+  copy `experiments/scratch/town13_tryout/k_0151_1000`, no wandb report. Three workers because no node had more than
+  37 GB free for Slurm (job 14998's seed-0 runs would take 1.1 h so). Its control: job 14998's seed-0 runs. Result:
+  pending.
+
+## Routes 5 and 15 blocked at BlockedIntersection_1, and where the page dates "blocked" (job 14998)
+
+User, 2026-12-11, on `ds001.8_BLOCK_Town13_route05_s0`: "at 1228 there is a weird block infractions that I am not
+sure why it is there in the replay". Read from job 14998's telemetry, world logs and page (its observation rows and
+probabilities decoded) and from job 14775's route 5 seed 0; nothing changed. Frames are the page's (frame f is the
+world log's row f and the telemetry's step f + 1), seconds are game time.
+
+- **The mark is the route's end, dated to the start of the stand.** The leaderboard's `ActorBlockedTest`
+  (`min_speed=0.1`, `max_time=180.0` in `route_scenario.py`) ended the route at 243.1 s and wrote the ego's position
+  then. `spc_cosim_pages` places a message with a position at the first frame nearest to it (`infraction_frames`,
+  the reference's `np.argmin`), and the ego stood on that spot from frame 1208 (60.4 s) to the end: the panel links
+  "step 1208 (60.4 s)", the 2 s mark covers frames 1208 to 1248. Not changed: dating a blocked message at the last
+  frame, where the test fired, departs from the reference's page.
+- **The junction is BlockedIntersection_1's** (trigger 47 m before the stand, `blocked_intersection.py`): it parks a
+  car with its hand brake 5 m past the junction's exit on the route, has the background traffic clear the junction
+  and hold the cars at its other entries (`HandleJunctionScenario` with `stop_entries=True`: their speed set to 0),
+  and removes the parked car 10 s after the ego came within 13 m of it. The standing vehicles on the other approaches
+  in "The first score of the whole benchmark" are those held cars.
+- **After the removal the policy asks to start, under the standstill deadband.** Route 5 seed 0: within 13 m at
+  53.0 s, standing 8.2 m (centre to centre) behind the parked car from 60.2 s, the car gone in frame 1261 (63.1 s).
+  The mean longitudinal action goes from 0.00 to 0.23, 0.26, 0.31 and 0.30 in frames 1261 to 1264 (that share on
+  the accelerating classes, the rest on zero jerk): a jerk of 0.9 to 1.26 m/s³. The CARLA path zeroes a longitudinal
+  jerk under 1.5 m/s³ at standstill (`eval_standstill_jerk_deadband_mps3`, `src/cosim/cosim_env.cpp`, the reference's
+  `arch.py` value), so a forward start needs a mean action of 0.375 (a backward one 0.1). The shadow ego's
+  acceleration stays 0.000 and CARLA's brake at 1.0. The request fades (0.15 at frame 1325, 0.01 from frame 1575)
+  while the held cars stand, and the ego stands 182.8 s.
+- **All six runs alike:**
+
+  | Run | Stands from | Parked car removed | Largest mean action after | Stood |
+  |---|---|---|---|---|
+  | route 5 seed 0 | 60.2 s | 63.1 s | 0.31 | 182.8 s |
+  | route 5 seed 1 | 62.2 s | 68.5 s | 0.23 | 186.3 s |
+  | route 5 seed 2 | 62.1 s | 66.2 s | 0.32 | 184.2 s |
+  | route 15 seed 0 | 55.4 s | 62.9 s | 0.08 | 187.5 s |
+  | route 15 seed 1 | 61.0 s | 68.5 s | 0.05 | 187.5 s |
+  | route 15 seed 2 | 63.0 s | 67.0 s | 0.16 | 184.0 s |
+
+  No tick reached 0.375; on route 15 seeds 0 and 1 the policy hardly asks.
+- **With the other cars' stopped time zeroed** (job 14775, route 5 seed 0, commit 7e92244, without props and parked
+  cars) the ego stood 6.6 m behind the same parked car, and its mean action was 0.995 in the frame the car was gone;
+  it drove through. With the measured time the held cars' growing stopped time leaves a weak request, and the
+  deadband turns a weak request into none. The reference's nuPlan notes call the deadband "an anti-reverse-creep
+  hack and froze five run-426 stalls whose start intent was below it" (its `ocean/cosim/nuplan/README.md`); nuPlan
+  has `STANDSTILL_JERK_DEADBAND`, the CARLA path no setting. The self-play evaluation showed the same
+  (`selfplay_loss.md`: it makes waits permanent, it does not start them).
+- Not done, the user's call: a closed-loop try-out of routes 5 and 15 with a lower deadband for forward starts on the
+  CARLA path (a server setting or a scratch tree; with the reverse gear on, the backward side keeps its reason), and
+  the page's date of a blocked message.

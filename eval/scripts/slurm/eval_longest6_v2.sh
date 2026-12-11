@@ -91,6 +91,13 @@
 #                              the reference at the port's commit); 0 = it stays on the brake. A value that is not
 #                              the benchmark's default names the results folder: _reverse (longest6 with 1),
 #                              _noreverse (town13_val with 0). run_info.txt: pedal_reverse
+#   COSIM_SLIP_FORWARD_ONLY (longest6: 0; town13_val: 1)
+#                              1 = the policy is told CARLA's yaw as its heading while the ego stands or backs up, and
+#                              the travel heading's slip (the commanded steer's, about the rear axle) only forwards,
+#                              faded in up to 0.5 m/s (src/cosim/cosim_shadow.hpp; not in the reference); 0 = the
+#                              travel heading at every speed, which turns against the steer while the ego backs up. A
+#                              value that is not the benchmark's default names the results folder: _slipforward
+#                              (longest6 with 1), _slipalways (town13_val with 0). run_info.txt: slip_forward_only
 #   COSIM_BRAKE_LIMIT_MPS2 (unset)
 #                              the ego's strongest braking in m/s^2 that the policy is told and the shadow env allows
 #                              (not in the reference, whose cars all brake at 5 m/s^2 and are not told;
@@ -141,13 +148,15 @@ SCENARIOS=${SCENARIOS:-1}
 # that folder out); DEFAULT_WORKERS: its workers when WORKERS names none; REQUIRED_TOWN_BIN: a town map the benchmark
 # cannot run without and git does not hold (checked below, before a CARLA server starts);
 # DEFAULT_ZERO_PARTNER_STOPPED_TIME: its COSIM_ZERO_PARTNER_STOPPED_TIME when the caller sets none (empty: the
-# server's own default, 1). DEFAULT_STATIC_PROPS, DEFAULT_PARKED_CARS, DEFAULT_PEDAL_REVERSE: its COSIM_STATIC_PROPS,
-# COSIM_PARKED_CARS and COSIM_PEDAL_REVERSE when the caller sets none.
+# server's own default, 1). DEFAULT_STATIC_PROPS, DEFAULT_PARKED_CARS, DEFAULT_PEDAL_REVERSE,
+# DEFAULT_SLIP_FORWARD_ONLY: its COSIM_STATIC_PROPS, COSIM_PARKED_CARS, COSIM_PEDAL_REVERSE and COSIM_SLIP_FORWARD_ONLY
+# when the caller sets none.
 REQUIRED_TOWN_BIN=
 DEFAULT_ZERO_PARTNER_STOPPED_TIME=
 DEFAULT_STATIC_PROPS=0
 DEFAULT_PARKED_CARS=0
 DEFAULT_PEDAL_REVERSE=0
+DEFAULT_SLIP_FORWARD_ONLY=0
 case "$BENCHMARK" in
     longest6)
         BENCHMARK_TAG=longest6_v2
@@ -173,6 +182,9 @@ case "$BENCHMARK" in
         # user, 2026-12-11, on the parking starts where the policy asks to back up and the harness held it on the
         # brake: "ok implement it and make it optional. turn it on by default for the Town 13 eval."
         DEFAULT_PEDAL_REVERSE=1
+        # user, 2026-12-11, on the heading the policy is shown while it backs up, which turned against its steer:
+        # "Can you fix it?"
+        DEFAULT_SLIP_FORWARD_ONLY=1
         [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
         # The benchmark is this file as it is (header, ROUTES): a result named town13_val never comes from another.
         BENCHMARK_ROUTES=$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml
@@ -204,6 +216,8 @@ COSIM_OPEN_DOORS=${COSIM_OPEN_DOORS:-1}
 case "$COSIM_OPEN_DOORS" in 0|1) ;; *) echo "COSIM_OPEN_DOORS=\"$COSIM_OPEN_DOORS\" must be 0 or 1"; exit 1 ;; esac
 COSIM_PEDAL_REVERSE=${COSIM_PEDAL_REVERSE:-$DEFAULT_PEDAL_REVERSE}
 case "$COSIM_PEDAL_REVERSE" in 0|1) ;; *) echo "COSIM_PEDAL_REVERSE=\"$COSIM_PEDAL_REVERSE\" must be 0 or 1"; exit 1 ;; esac
+COSIM_SLIP_FORWARD_ONLY=${COSIM_SLIP_FORWARD_ONLY:-$DEFAULT_SLIP_FORWARD_ONLY}
+case "$COSIM_SLIP_FORWARD_ONLY" in 0|1) ;; *) echo "COSIM_SLIP_FORWARD_ONLY=\"$COSIM_SLIP_FORWARD_ONLY\" must be 0 or 1"; exit 1 ;; esac
 # no default: unset or empty is the reference's 5 m/s^2; the server checks a set value against the run's trained range
 if [ -n "${COSIM_BRAKE_LIMIT_MPS2:-}" ] && { ! [[ "$COSIM_BRAKE_LIMIT_MPS2" =~ ^[0-9]+([.][0-9]+)?$ ]] \
         || [[ "$COSIM_BRAKE_LIMIT_MPS2" =~ ^0+([.]0+)?$ ]]; }; then
@@ -286,6 +300,8 @@ TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}$ZERO_STO
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N:+_partners$COSIM_OBS_SLOTS_PARTNERS_N}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
 [ "$COSIM_PEDAL_REVERSE" = "$DEFAULT_PEDAL_REVERSE" ] || TAG=${TAG}_$([ "$COSIM_PEDAL_REVERSE" = "1" ] || echo no)reverse
+[ "$COSIM_SLIP_FORWARD_ONLY" = "$DEFAULT_SLIP_FORWARD_ONLY" ] \
+    || TAG=${TAG}_slip$([ "$COSIM_SLIP_FORWARD_ONLY" = "1" ] && echo forward || echo always)
 TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}
 [ "$COSIM_STATIC_PROPS" = "$DEFAULT_STATIC_PROPS" ] || TAG=${TAG}_$([ "$COSIM_STATIC_PROPS" = "1" ] || echo no)staticprops
 [ "$COSIM_PARKED_CARS" = "$DEFAULT_PARKED_CARS" ] || TAG=${TAG}_$([ "$COSIM_PARKED_CARS" = "1" ] || echo no)parkedcars

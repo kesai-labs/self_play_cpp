@@ -97,6 +97,13 @@ that number:
   of the reference's (`eval/cosim/README.md`, "The reverse gear"). longest6 keeps 0: its numbers so far were driven
   without, and the reference's reversing lost 2.4 driving score there. This ends "we will do at a later time"
   (2026-12-10).
+- **Backing up, the ego is told its car's yaw, not the travel heading, on Town13** (2026-12-11, after the finding
+  that the heading shown while backing up turned against the steer, to its question "Could it be that if the model
+  is driving backwards the steering is somehow inverted?": "Can you fix it?"). `COSIM_SLIP_FORWARD_ONLY` (the server's
+  default 0; `eval_longest6_v2.sh` sets 1 for `BENCHMARK=town13_val`): the slip of the commanded steer is added to
+  CARLA's yaw only forwards, faded in up to 0.5 m/s (`eval/cosim/README.md`, "The reverse gear"). longest6 keeps 0:
+  its ego never backs up, and the setting would change only its heading at walking speed and at standstill. The fade
+  forwards is this file's reading of the fix: without it the heading would jump where the car changes direction.
 - **The braking limit is drawn per agent and shown to the policy, as an option, and one thing is changed per run**
   (2026-12-11, after route 13 of job 14799 hit the car ahead at six of Town13's hard stops: "Maybe we should set it to
   random between -5 to -11 and tell the policy about it as an input? then we can configure it at inference time to

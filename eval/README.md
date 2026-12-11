@@ -189,7 +189,8 @@ table and replay pages, and the headline number is the mean driving score over t
   that leaves a scenario out. A setting that did (`DROP_SCENARIOS`, a few hours old) was removed on those words.
 - **Turn lanes of 2.5 m.** Town13's rural junctions split an arm into two turn lanes around a triangle; such a lane
   is 2.50 m wide at its mouth in CARLA's OpenDRIVE, without a shoulder, and the map has a road edge on each of its
-  borders and around the triangle: 2.51 m for an ego of 2.13 m. The shadow env then marks the ego off-road
+  borders and around the triangle: 2.51 m for an ego of 1.84 m (CARLA 0.9.15's Lincoln; until 2026-12-11 this
+  point said 2.13 m, carla_garage's width of CARLA 0.9.10's car). The shadow env then marks the ego off-road
   (`pd_infr_offroad`, which costs no score) while the leaderboard's test allows the ego's centre 1.75 m from the
   lane's centre line. Route 16 of job 14731 stood at two such mouths, 26 s and 325 s, and crossed the second
   triangle; traffic passed on the road ahead all that time, so what made it stand is not known. 0.52 % of Town13's
@@ -242,7 +243,10 @@ table and replay pages, and the headline number is the mean driving score over t
   training's 2 m/s, and starts forwards again from standstill (`cosim/README.md`, "The reverse gear", with what was
   measured in CARLA; the reverse gears' gains are measured there, not the reference's). `run_info.txt` has the line
   `pedal_reverse 1`; the results folder's name gets `_noreverse` here for 0 and `_reverse` on longest6 for 1.
-  **Not driven on the cluster yet.** Driven on this PC (2026-12-11: CARLA 0.9.15, route 0 seed 0 through the job
+  In the whole benchmark (job 14998, below) the 232 s wait at the parking starts is gone, and backing up costs runs:
+  the leaderboard ends a route when the ego is 30 m from the stretch of route ahead of the farthest point it has
+  reached, so backing up 30 m along the route counts as leaving it (12 of the 60 runs; "The score with the harness
+  of 2026-12-11" below). Driven on this PC (2026-12-11: CARLA 0.9.15, route 0 seed 0 through the job
   script with the defaults, the first 192 s, three times; `experiments/scratch/reverse_gear/`): the ego backs up 2 to
   4 m at up to 2.1 m/s, pulls out between the scenario's passing cars and has left the parking lane after 17 to 30 s,
   where it stood through the 240 s of ParkingExit before. It gets no further than 70 m. Between the two rows of
@@ -250,6 +254,14 @@ table and replay pages, and the headline number is the mean driving score over t
   cars stop in front of it or hit it (one and two vehicle collisions in two of the runs, each an oncoming car at
   8 m/s against the standing or creeping ego). The reverse gear is not the cause (the ego stands there in first gear
   with its policy asking for nothing), and why the policy keeps that far from the parked row is open.
+- **Backing up, the ego is told CARLA's yaw: `COSIM_SLIP_FORWARD_ONLY`, on by default on Town13** (user,
+  2026-12-11, on the heading that turned against the steer while the ego backed up: "Can you fix it?"; 0 on longest6
+  and in the server). The server tells the policy the direction the car's centre moves in, CARLA's yaw plus the slip
+  of the commanded steer about the rear axle; backwards that slip points against the turn the steer starts, and in
+  job 14998's route 7 seed 0 the heading the policy was shown moved against the commanded turn on 44 % of the reverse
+  ticks (the car itself on 0.1 %). With the setting the slip is added only forwards, faded in up to 0.5 m/s
+  (`cosim/README.md`, "The reverse gear"). `run_info.txt` has the line `slip_forward_only 1`; the results folder's
+  name gets `_slipalways` here for 0 and `_slipforward` on longest6 for 1.
 - **The car's braking limit** (`COSIM_BRAKE_LIMIT_MPS2`, not in the reference; unset: 5 m/s^2, on both benchmarks)
   tells the policy how hard its car can brake and lets the shadow env brake that hard (the policy server's setting,
   `src/cosim/README.md`), for a run trained with `env.brake_limit_random_max_mps2` and within [5, that value]: for
@@ -267,9 +279,10 @@ table and replay pages, and the headline number is the mean driving score over t
   `BENCHMARK=town13_val`. longest6 keeps 0: no static prop was hit in the nine longest6 v2 evaluations on the dev
   PC (108 route runs each), and its numbers stay comparable. Still not sent: dirt (CaRL's rule, the
   point above), so the heap behind a construction site's sign is seen only through the sign and cones around it.
-  Driven on routes 0, 2, 12 and 13 with three seeds each (try-out jobs 14956 to 14983 of 2026-12-11 from scratch
-  trees; no run of the whole benchmark yet; `docs/history/town13_val.md`, "Two collisions with what the policy was
-  not shown"):
+  In the whole benchmark (job 14998, below) 3 layout collisions in 60 runs (job 14799: 39), none with a prop: the
+  guardrail of the next point twice and a fence once. Driven on routes 0, 2, 12 and 13 with three seeds each
+  (try-out jobs 14956 to 14983 of 2026-12-11 from scratch trees; `docs/history/town13_val.md`, "Two collisions
+  with what the policy was not shown"):
   - No collision with a static prop in any of them with both settings on (job 14799: 11 in the 9 runs of routes
     0, 2 and 12); one with the guardrail of the next point (route 13 seed 2 of job 14956).
   - **Before a construction site the ego stops and waits.** With the sign trailer shown it stands 218 to 228 s
@@ -287,11 +300,15 @@ table and replay pages, and the headline number is the mean driving score over t
     all six runs (job 14983: DS 3.53 on average; job 14970 without the parked cars: 4.09). The try-outs of the
     parked cars before that day (jobs 14773 and 14774, "no way out either", and the three local drives of the
     reverse gear, next to this point) had the wrong boxes too.
-  - **Open: the ego stands in the junction of BlockedIntersection_1 on routes 2 and 12** (at (3058, 2396), from
+  - **The ego stood in the junction of BlockedIntersection_1 on routes 2 and 12** (at (3058, 2396), from
     tick 8,300 to "blocked" 180 s later, the scenario's car gone and the cross traffic passing in front of it):
     in no run of job 14799, in two of six with the signs shown (job 14970), in five of six with signs and parked
-    cars (jobs 14977 and 14983). Not looked into. Zeroing the other vehicles' stopped time does not help with the parked cars
-    shown: all six runs then stand at the route's start to the route timeout (job 14971, DS 0.15).
+    cars (jobs 14977 and 14983), asking to drive backwards all the while. With the reverse gear it no longer stands:
+    it backs away from the scenario's car and loops through the junction, which ends the run as "deviated" when
+    the loop is wider than 30 m (3 of 6 in try-out job 15001; with a goal radius of 2 m none of 5, job 15007;
+    `docs/history/town13_val.md`, "The validation at commit 0b528ac"). Zeroing the other vehicles' stopped time
+    does not help with the parked cars shown: all six runs then stand at the route's start to the route timeout
+    (job 14971, DS 0.15).
 - **A guardrail stands inside the policy's road** (user, 2026-12-11, route 13 seed 0 of job 14799, step 12758: "a
   collision with an object that is invisible in the policy input"). The leaderboard's message names
   `static.terrain` with id 0 at (1550.8, 1110.7): a mesh of the level that is no actor, which CARLA names by its
@@ -307,7 +324,8 @@ table and replay pages, and the headline number is the mean driving score over t
   the other three. Nothing is changed: a rail is neither an actor the agent can send nor in the map, and where the
   map puts a road edge is the conversion's rule and the user's call (the edge at the driving lane's border where a
   shoulder follows, or a stage that puts edges at the rails found in CARLA, as the stop lines' stage does). How
-  many of Town13's roads have a rail on the lane line is not measured. longest6 v2 has such messages too
+  many of Town13's roads have a rail on the lane line is not measured. Job 14998 hit the same road's rail 60 m
+  earlier, at (1490.7, 1113.0), on routes 3 and 13 seed 0. longest6 v2 has such messages too
   (`static.guardrail`, id 0: 17 in nine evaluations of 108 route runs), not looked at.
   `docs/history/town13_val.md`, "Two collisions with what the policy was not shown".
 - **Open doors** (user, 2026-12-09: "We should add these open doors into the observation of the policy"). The
@@ -345,6 +363,11 @@ table and replay pages, and the headline number is the mean driving score over t
   it, not the map: with the time zeroed the ego drives through that junction on the corrected map (job 14775) as it
   did on the first one (job 14731, routes 5 and 15), and with the measured time it stands there on the first map
   too (job 14776). How much of the whole benchmark that costs is not measured: one seed of route 5 was compared.
+  The junction is BlockedIntersection_1's: the scenario holds the cars at the other entries and removes the car it
+  parked in the ego's exit 10 s after the ego came within 13 m. The policy then asks to start with a mean action of
+  0.05 to 0.32 (all six runs of job 14998; 0.995 with the time zeroed, job 14775), under the 0.375 that the CARLA
+  path's standstill deadband lets through (a jerk of 1.5 m/s³, `src/cosim/cosim_env.cpp`), and the ego never moves
+  (`docs/history/town13_val.md`, "Routes 5 and 15 blocked at BlockedIntersection_1").
 - **Limits a long route can reach:** the policy server ends a route after 100,000 ticks (5,000 s of game time; the
   leaderboard's own timeout grows with the progress and can be later: `src/cosim/README.md`, "Town13"). In job 14731
   the longest route run took 78,887 ticks (route 16, driven to its end in 66 minutes of game time, standing on 56 %
@@ -377,8 +400,30 @@ table and replay pages, and the headline number is the mean driving score over t
   the reference's cut): `<stem>.replay.zlib`, then `<stem>.replay.part2.zlib` and so on, and `spc_cosim_pages`
   renders a page for each (the others with `_part<k>`), places the infractions on the whole route, links the other
   parts' steps to their page, and says in the panel which ticks a page shows. A step of a page is the route's tick
-  minus one; the mark of an infraction is put on the frame where the ego is nearest to the message's position and
-  stays for 40 frames.
+  minus one; the mark of an infraction is put on the first frame where the ego is nearest to the message's position
+  and stays for 40 frames. So a "blocked" mark sits where the ego began to stand, about 180 s before the leaderboard
+  ended the route (job 14998, route 5 seed 0: frame 1208 against 4,860).
+- **The score with the harness of 2026-12-11: DS 7.00** (job 14998, commit 0b528ac, `k_0151_1000`, the 20 routes
+  with seeds 0 to 2: props and parked cars sent as their own boxes, the reverse gear). Route completion 11.19 %,
+  infraction penalty 0.797; per km 0.25 collisions with vehicles, 0.036 with layout, 0.12 stop signs run, no red
+  light, 0.37 scenario timeouts (job 14799, the day before without these changes: DS 3.18, route completion 8.58 %,
+  0.41, 0.62, 0.11, 0.032, 0.83). 52 runs end "deviated from the route", 8 blocked (routes 5 and 15 at the
+  junction of stop signs at metre 226, all six: "Other vehicles' stopped time" above), none completed. How the
+  leaderboard decides it (`InRouteTest`, `offroad_max=30`): the distance to the 6 points of the 1 m route from the farthest point reached, which never
+  moves back, reaches 30 m. Replayed on the world logs (`experiments/scratch/town13_junction/inroute.py`), the rule
+  ends all 52 runs on their last tick. Of the 52:
+  - *12 backed up 30 m along the route*: routes 8 and 18 (all seeds), which drive in the lane beside the route's for
+    600 m, go straight on where the route's lane forks off and back up to it; routes 6, 7, 16 and 17 seed 2 in a
+    stand-off with an oncoming car in their lane beside InvadingTurn's cones; routes 9 and 19 seed 0 turn round in
+    a junction. Training makes backing up cheap: the reverse penalty α_reverse is drawn from U(2.5e-4, 7.5e-3) per
+    second (the evaluation tells 0.005), a goal is worth 1.
+  - *27 left at right turns*, 18 of them from the lane left of the route's (3.1 to 3.5 m beside it for the last 60
+    m and more); in 22 a vehicle stood in the street the route turns into (BlockedIntersection). The turn's goals
+    are consumed from the lane beside them: the evaluation's goal radius is 10 m (training draws it from U(2, 12)
+    and shows it to the policy). Open: try-out job 15014 drives routes 0, 1, 3, 4, 8 and 9 with 2 m.
+  - *13 left at left turns*, all from the route's lane: the policy does not take the turn across oncoming traffic
+    (the T-junction of routes 2 and 12, NonSignalizedJunctionLeftTurn_1: unchanged with a goal radius of 2 m).
+  Route by route in `docs/history/town13_val.md`, "The validation at commit 0b528ac".
 - **The first score of the whole benchmark: DS 2.92** (job 14772, 2026-12-09: `k_0151_1000`, which has 65.89 DS on
   longest6 v2; the 20 routes with seeds 0, 1 and 2 on the corrected map with the job's defaults of that day: open
   doors sent, static props and parked cars not, the measured stopped time). Mean over the 60 route runs: driving score 2.92,
@@ -435,6 +480,24 @@ table and replay pages, and the headline number is the mean driving score over t
   it would have avoided one of the six hits. A fix is training against cars that brake harder than the ego, or a
   stronger braking floor: the user's call. `docs/history/town13_val.md`, "Cars ahead that brake
   hard".
+- **Oncoming cars in the ego's lane: the ego does not pass where it is told the room is tight** (user, 2026-12-11,
+  on route 7 seed 0 of job 14998, step 3388: "it looks like there is not enough space for the model to pass by").
+  InvadingTurn (90 of the 1,786 scenarios, in 14 of the 20 routes) sends a flow of oncoming cars shifted into the
+  ego's lane: a car's near side stands `offset` (0.2 to 0.6) + half its width - 0.7 m inside it, whatever the lane's
+  width, and the car stops and waits while the ego's box is in its path. The scenario ends when the ego is past them,
+  or after 240 s with a scenario timeout that takes them away. 44 of the 90 are on lanes of 2.75 m with a shoulder
+  of 0.50 or 0.63 m: on route 7 (`offset` 0.5) 1.88 m of the lane stay free beside a car 2.15 m wide, 2.37 m with
+  the shoulder. The ego is 1.84 m wide (CARLA 0.9.15's Lincoln) and fits even in its lane, but the policy is told
+  2.24 m (`eval_perceived_size_margin_m`, 0.2 m on each side in the co-sims, none in training): to it 0.13 m remain
+  with the shoulder. Passing is no off-road for the leaderboard (`OutsideRouteLanesTest` allows the ego's centre
+  half the lane plus 0.5 m from the lane's centre) nor for the policy (its map has the road edge at the shoulder's
+  outer border). In jobs 14998 and 14799 the ego got past without the timeout in 9 of the 12 encounters where it is
+  told 0.42 m or more to spare, moving about 0.4 m right without stopping, and in 1 of the 18 where it is told 0.02
+  to 0.35 m (0.42 to 0.75 m with its true size); in the others it stood in front of the cars, which stood for it,
+  until the 240 s ran out (12, route 7 seed 0 among them), until "blocked" after 180 s (4, job 14799, without the
+  reverse gear: the stands of routes 7 and 17 near route metre 640), or it backed up 30 m and the route ended
+  "deviated" (4). The margin may be what keeps it standing; not shown in closed loop: job 15015 drives seed 0 with
+  0.05 m. `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
 - **The first map's numbers do not stand.** The one run of all 20 routes on it (job 14731, 2026-12-09: seed 0, the
   stopped time zeroed, a routes file without the 8 ParkingExit scenarios) had a mean DS of 3.72 and a route
   completion of 20.07 %, which is no Town13 validation score: the benchmark is driven as it is (user, 2026-12-09,

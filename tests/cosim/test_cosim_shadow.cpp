@@ -796,7 +796,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     const std::string towns = std::string(SPC_REPO_ROOT) + "/maps/carla";
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_PEDAL_REVERSE",
-                             "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TOWN_BIN_DIR",
+                             "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
                              "COSIM_OBS_HTML_MAX_PARTS", "COSIM_OBS_HTML_COMPACT", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
         ::unsetenv(name);
@@ -811,6 +811,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK_EQ(defaults->obs_html_max_parts, 1);  // the reference: a route's first obs_html_max_steps ticks
     CHECK_EQ(defaults->obs_html_compact, 0);    // the reference: every agent slot and traffic control in a frame
     CHECK(!defaults->pedal_reverse);            // the reference: a standing ego never backs up
+    CHECK(!defaults->slip_forward_only);        // the reference: the travel heading at every speed
     CHECK(!defaults->brake_limit_mps2);         // the reference: every agent brakes at 5 m/s^2 and is not told
     CHECK(defaults->telemetry_dir.empty() && defaults->obs_html_dir.empty() && defaults->world_log_dir.empty());
     ::setenv("COSIM_MAX_SPEED_MPS", "", 1);
@@ -855,6 +856,13 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     ::setenv("COSIM_PEDAL_REVERSE", "true", 1);
     CHECK(!spc::cosim_settings_from_environment(towns).has_value());
     ::unsetenv("COSIM_PEDAL_REVERSE");
+    ::setenv("COSIM_SLIP_FORWARD_ONLY", "1", 1);
+    auto slip_forward_only = spc::cosim_settings_from_environment(towns);
+    REQUIRE(slip_forward_only.has_value());
+    CHECK(slip_forward_only->slip_forward_only);
+    ::setenv("COSIM_SLIP_FORWARD_ONLY", "yes", 1);
+    CHECK(!spc::cosim_settings_from_environment(towns).has_value());
+    ::unsetenv("COSIM_SLIP_FORWARD_ONLY");
     ::setenv("COSIM_BRAKE_LIMIT_MPS2", "7.5", 1);
     auto with_brake = spc::cosim_settings_from_environment(towns);
     REQUIRE(with_brake.has_value());
@@ -1079,18 +1087,20 @@ std::array<float, 2> scripted_action(int tick) {
 
 struct ReverseDrive {
     std::vector<double> car_speed_mps, plant_speed_mps, target_speed_mps;  // per tick, before and after the step
+    std::vector<double> told_heading_rad, car_heading_rad;  // per tick: the heading the shadow env was told, CARLA's
     std::vector<std::array<double, 3>> control;
     std::vector<bool> reverse;
     std::string stats, telemetry_csv;
     double floor_mps = 0.0;
 };
 
-ReverseDrive drive_the_script(bool pedal_reverse, const std::string &folder) {
+ReverseDrive drive_the_script(bool pedal_reverse, const std::string &folder, bool slip_forward_only = false) {
     const std::vector<spc::JsonValue> messages = stream_messages();
     spc::CosimSettings settings = settings_in(folder);
     settings.obs_html_dir.clear();
     settings.world_log_dir.clear();
     settings.pedal_reverse = pedal_reverse;
+    settings.slip_forward_only = slip_forward_only;
     auto tick_index = std::make_shared<int>(0);
     auto created = spc::ShadowEgo::create(kModel, "route_reverse", settings, [tick_index](std::span<const float>, bool) {
         spc::CosimPolicyStep step;
@@ -1125,6 +1135,8 @@ ReverseDrive drive_the_script(bool pedal_reverse, const std::string &folder) {
         drive.car_speed_mps.push_back(car.speed_mps);
         drive.plant_speed_mps.push_back(shadow.plant_speed_mps());
         drive.target_speed_mps.push_back(shadow.target_speed_mps());
+        drive.told_heading_rad.push_back(shadow.told_heading_rad());
+        drive.car_heading_rad.push_back(spc::CarlaTransform::yaw_to_bin(car.yaw_deg));
         drive.control.push_back(result->control);
         drive.reverse.push_back(result->reverse);
         car.apply(result->control, result->reverse, route->tick_dt);
@@ -1197,6 +1209,47 @@ TEST_CASE(with_pedal_reverse_the_ego_backs_up_to_the_floor_stops_and_drives_off)
         if (rows[row].ends_with(",1")) ++reverse_rows;
     }
     CHECK_EQ(reverse_rows, static_cast<int>(std::ranges::count(drive.reverse, true)));
+}
+
+TEST_CASE(with_slip_forward_only_the_heading_told_turns_with_the_car_while_it_backs_up) {
+    // COSIM_SLIP_FORWARD_ONLY (ours): the script steers while the car backs up. The travel heading adds the slip of the
+    // commanded steer at once, and backwards that slip points against the turn the steer starts (job 14998, route 7
+    // seed 0: on 44 % of the reverse ticks). With the setting the ego is told CARLA's yaw while it stands or backs up,
+    // and the slip only forwards, whole from kSlipWholeForwardSpeedMps.
+    const ReverseDrive always = drive_the_script(true, kOutput + "/slip_always");
+    const ReverseDrive forward_only = drive_the_script(true, kOutput + "/slip_forward_only", true);
+    // the scripted policy does not read its observation, so both drives move the car alike
+    REQUIRE(always.car_heading_rad == forward_only.car_heading_rad);
+    REQUIRE(always.plant_speed_mps == forward_only.plant_speed_mps);
+    int backwards_turns = 0, against_always = 0, against_forward_only = 0, forward_whole = 0, forward_faded = 0;
+    for (size_t tick = 0; tick < always.told_heading_rad.size(); ++tick) {
+        const double speed_mps = forward_only.plant_speed_mps[tick];
+        if (speed_mps <= 0.0) {
+            CHECK_EQ(forward_only.told_heading_rad[tick], forward_only.car_heading_rad[tick]);  // CARLA's yaw itself
+        } else if (speed_mps >= spc::kSlipWholeForwardSpeedMps) {
+            CHECK_EQ(forward_only.told_heading_rad[tick], always.told_heading_rad[tick]);  // the reference's heading
+            ++forward_whole;
+        } else {
+            // in between, part of the slip: between CARLA's yaw and the travel heading
+            const double slip = always.told_heading_rad[tick] - always.car_heading_rad[tick];
+            const double told_slip = forward_only.told_heading_rad[tick] - forward_only.car_heading_rad[tick];
+            CHECK_NEAR(told_slip, slip * speed_mps / spc::kSlipWholeForwardSpeedMps, 1e-12);
+            ++forward_faded;
+        }
+        if (tick == 0 || speed_mps >= 0.0) continue;
+        const double car_turn = forward_only.car_heading_rad[tick] - forward_only.car_heading_rad[tick - 1];
+        if (std::fabs(car_turn) < 1e-9) continue;
+        ++backwards_turns;
+        if ((always.told_heading_rad[tick] - always.told_heading_rad[tick - 1]) * car_turn < 0.0) ++against_always;
+        if ((forward_only.told_heading_rad[tick] - forward_only.told_heading_rad[tick - 1]) * car_turn < 0.0) {
+            ++against_forward_only;
+        }
+    }
+    CHECK(backwards_turns > 10);
+    CHECK(against_always > 0);  // the travel heading turned against the car while the steer wound up
+    CHECK_EQ(against_forward_only, 0);
+    CHECK(forward_whole > 0);
+    CHECK(forward_faded > 0);
 }
 
 TEST_CASE(without_pedal_reverse_the_same_requests_leave_the_ego_on_the_brake) {

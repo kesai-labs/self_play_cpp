@@ -40,6 +40,9 @@
 
 namespace spc {
 
+// CosimSettings::slip_forward_only: the forward speed from which the ego's heading holds the whole slip (m/s)
+inline constexpr double kSlipWholeForwardSpeedMps = 0.5;
+
 // The options of shadow_ego.py's environment variables (COSIM_EVAL_DEFAULTS are the defaults).
 struct CosimSettings {
     std::optional<double> max_speed_mps = 30.0;      // COSIM_MAX_SPEED_MPS; empty text: the run's own cap
@@ -52,6 +55,14 @@ struct CosimSettings {
     // the jerk model's floor of 2 m/s, and the telemetry gets the columns of the pedals. false: it stays on the
     // brake, the reference's driving bit for bit.
     bool pedal_reverse = false;
+    // COSIM_SLIP_FORWARD_ONLY (ours, not in the reference; on for Town13 validation): the ego is told CARLA's yaw plus
+    // the travel heading's slip (ShadowEgo::plant_state) only while the car moves forwards, the slip growing with the
+    // speed and whole from kSlipWholeForwardSpeedMps; standing and backing up it is told CARLA's yaw. Backwards the
+    // slip, which follows the commanded steer at once, points against the turn that steer starts: the heading the
+    // policy was shown moved against the commanded turn on 44 % of the reverse ticks of job 14998's route 7 seed 0,
+    // CARLA's car on 0.1 % (eval/cosim/README.md, "The reverse gear"), and training's heading never does. Faded in
+    // forwards, the heading does not jump where the car starts or stops. false: the travel heading at every speed.
+    bool slip_forward_only = false;
     // COSIM_BRAKE_LIMIT_MPS2 (ours; sim/README.md "The braking limit per agent"): the ego's strongest braking that the
     // policy is told and the shadow env allows, m/s^2; unset or empty: the reference's 5. Needs a run trained with
     // env.brake_limit_random_max_mps2, within its range.
@@ -153,6 +164,8 @@ class ShadowEgo {
     double intent_steering_rad() const { return intent_steering_rad_; }
     bool held() const { return hold_.held; }
     double plant_speed_mps() const { return plant_speed_mps_; }  // CARLA's speed along the car's forward axis
+    // the heading the shadow env was told for this tick's car (bin frame, rad): CARLA's yaw plus the slip
+    double told_heading_rad() const { return told_heading_rad_; }
     const PedalMap &controller() const { return *controller_; }
     const std::vector<int32_t> &light_states() const { return last_light_states_; }
     const std::vector<float> &yellow_remaining_s() const { return last_yellow_remaining_s_; }
@@ -213,6 +226,7 @@ class ShadowEgo {
     double target_speed_mps_ = 0.0, ego_speed_carla_ = 0.0;
     double intent_accel_mps2_ = 0.0, intent_steering_rad_ = 0.0;
     double plant_speed_mps_ = 0.0;
+    double told_heading_rad_ = 0.0;
     int plant_gear_ = 0;
     PlantHold hold_;  // standing, held on the brake, the direction of the last motion (cosim_plant_hold.hpp)
     std::vector<std::pair<int64_t, double>> partner_stopped_s_;  // CARLA actor id -> seconds at standstill

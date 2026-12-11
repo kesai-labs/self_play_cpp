@@ -117,6 +117,9 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
     auto reverse = env_flag("COSIM_PEDAL_REVERSE", "0");
     if (!reverse) return std::unexpected(reverse.error());
     settings.pedal_reverse = *reverse;
+    auto slip_forward_only = env_flag("COSIM_SLIP_FORWARD_ONLY", "0");
+    if (!slip_forward_only) return std::unexpected(slip_forward_only.error());
+    settings.slip_forward_only = *slip_forward_only;
     // not in the reference: unset or empty is its 5 m/s^2 (cosim_carla_env_setup checks the run's trained range)
     if (const std::string brake = environment("COSIM_BRAKE_LIMIT_MPS2").value_or(""); !brake.empty()) {
         auto value = python_float(brake);
@@ -404,6 +407,11 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                      "down to {} m/s",
                      python_float_repr(constants_.max_backward_speed));
     }
+    if (settings_.slip_forward_only) {
+        std::println("[opengigaflow_agent] slip_forward_only=1: the ego's heading is CARLA's yaw while it stands or "
+                     "backs up, the steering's slip is added only forwards (whole from {} m/s)",
+                     python_float_repr(kSlipWholeForwardSpeedMps));
+    }
     if (settings_.brake_limit_mps2) {
         std::println("[opengigaflow_agent] brake_limit_mps2={}: the ego's strongest braking, told to the policy "
                      "(the run trained with up to {} m/s^2)",
@@ -428,12 +436,19 @@ std::array<double, 8> ShadowEgo::plant_state(const CarlaBinState &state) {
         vx = 0.0;
         vy = 0.0;
     }
-    // the jerk model moves the box centre along its heading; CARLA's centre swings about the rear axle instead
+    // the jerk model moves the box centre along its heading; CARLA's centre swings about the rear axle instead, so the
+    // heading told is the direction the centre moves in: CARLA's yaw plus the slip of the commanded steer
     const double wheelbase_m = kDriveWheelbasePerLength * 2.0 * ego_extent_[0];
     const double curvature_per_m = std::tan(intent_steering_rad_) / wheelbase_m;
-    const double travel_heading =
-        state.heading + std::atan(controller_->gains().rear_axle_to_center_m * curvature_per_m);
-    return {state.x, state.y, state.z, travel_heading, vx, vy, state.yaw_rate, intent_accel_mps2_};
+    double slip_rad = std::atan(controller_->gains().rear_axle_to_center_m * curvature_per_m);
+    if (settings_.slip_forward_only) {
+        // backwards the slip points against the turn the steer starts (CosimSettings::slip_forward_only); faded in
+        // with the forward speed, so that the heading does not jump where the car starts or stops
+        const double forward_speed_mps = reading.reads_stopped ? 0.0 : plant_speed_mps_;
+        slip_rad *= std::clamp(forward_speed_mps / kSlipWholeForwardSpeedMps, 0.0, 1.0);
+    }
+    told_heading_rad_ = state.heading + slip_rad;
+    return {state.x, state.y, state.z, told_heading_rad_, vx, vy, state.yaw_rate, intent_accel_mps2_};
 }
 
 std::expected<void, std::string> ShadowEgo::sync(const CosimSnapshot &snapshot) {

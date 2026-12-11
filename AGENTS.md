@@ -303,19 +303,34 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **The whole Town13 validation of `k_0151_1000` with the harness changes of 2026-12-11 is to be started** once
-  the user has committed and pulled on the cluster (user: "you start a new Town13 val run with the update code"):
-  static props and parked cars sent by default, as their own boxes (CARLA 0.9.15 reports a turned prop's box
-  wrongly), the reverse gear, one replay page per route. Try-outs on routes 0, 2, 12 and 13 (jobs 14956 to 14983,
-  scratch trees) are in `eval/README.md`, "Static props and parked cars are sent by default", and `docs/history/town13_val.md`.
+- **Try-out job 15014: Town13 with a goal radius of 2 m instead of 10** (2026-12-11, rtx-01 `low`, 3 workers, scratch
+  tree `experiments/scratch/trees/goal_radius2`): routes 0, 1, 3, 4, 8 and 9, seeds 0 and 1, where job 14998 left the
+  route at turns, mostly from the lane beside the route's. Its control is job 14998. Results under
+  `experiments/scratch/town13_tryout/k_0151_1000/eval/` on the cluster; `docs/history/town13_val.md`, "The validation
+  at commit 0b528ac".
+- **Job 15015: the Town13 validation of `k_0151_1000`, seed 0, with the ego's size margin at 0.05 m** (user,
+  2026-12-11; `dev`, rtx-02, 3 workers, 12 CPUs, 36 GB; scratch tree `size_margin`, the reference's 0.2 m in
+  `kCosimEvalOverrides`): route 7 seed 0 gives up a right turn that its padded box does not fit. Results in the
+  same folder as job 15014's; compare with job 14998's seed 0. `docs/history/town13_val.md`, "The last right turn of
+  route 7 seed 0 and the ego's size margin".
 
 Open, the newest first:
 
-- **The braking limit per agent: implemented, its full run is the next step** (user, 2026-12-11).
-  `env.brake_limit_random_max_mps2=11` (off by default; `sim/README.md`, "The braking limit per agent") against
-  `k_0151_1000`, nothing else changed, then Town13 with `COSIM_BRAKE_LIMIT_MPS2=7` and its HardBreakRoute table
-  (`experiments/scratch/town13_hard_brake/hbr_lead.py`: 6 hits in 7 hard stops now). Uncommitted; the run waits for
-  the user's commit, the cluster's pull and the go. `docs/history/town13_val.md`, "Cars ahead that brake hard".
+- **Backing up on CARLA: the heading shown turned against the steer; fixed on 2026-12-11** (user: "Can you fix
+  it?"). `COSIM_SLIP_FORWARD_ONLY=1`, Town13's default: CARLA's yaw while standing or backing up, the slip only
+  forwards. On the dev PC (route 7 s0, 4,100 ticks) the shown heading turned against the steer on 0.8 % of reverse
+  ticks (43.5 % without) and back-ups turned 2.6° (median) instead of 20.3°. Next: the whole Town13 benchmark with it,
+  after the user's commit and pull. `docs/history/town13_val.md`, "Backing up: the heading the policy is shown ...".
+- **Town13's InvadingTurn: the ego stands where it is told the room beside oncoming cars is tight** (user,
+  2026-12-11, route 7 s0 of job 14998). On 2.75 m lanes with `offset` 0.4 to 0.6 the cars leave the 1.84 m ego 0.42 to
+  0.75 m to the shoulder's edge (no off-road), but 0.02 to 0.35 m to the 2.24 m it is told (the size margin); it
+  passed 1 of those 18 encounters, and 9 of 12 where it is told 0.42 m or more. Job 15015 (margin 0.05) shows
+  whether the margin is why. `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
+- **The braking limit per agent: its full run `k_0161_1000` trains** (user, 2026-12-11: "I pulled on the cluster
+  you can queue the training"). Job 14986 on `rtx-06` since 16:47 (check job 14985 passed): `k_0151_1000`'s command at
+  0b528ac with `env.brake_limit_random_max_mps2=11`, nuPlan and self-play in the job; behind it longest6 v2 15009 and
+  Town13 15010 with `COSIM_BRAKE_LIMIT_MPS2=7`, AlpaSim 15011, Town13 15012 unset (the control). Then the HardBreakRoute
+  table (`hbr_lead.py`). `docs/history/town13_val.md`, "Cars ahead that brake hard".
 - **To tune later, one at a time** (user, 2026-12-11: "lets not confound too many things at once"): the positive
   acceleration of the CARLA evaluations, C_acc 1 (2.5 m/s²) where the car gives 6 below 15 m/s (an evaluation-only
   try at C_acc 1.5 needs a server setting; `cosim_env.cpp` holds 1.0); a cap by power on the positive acceleration
@@ -327,11 +342,11 @@ Open, the newest first:
   begins. The cars are there 0.3 s later. One step of 66 in NuRec's rows, 0.03 % of a training's. Nothing is changed:
   NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
   `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
-- **CARLA's Town13 validation: the first score of the whole benchmark is DS 2.92** (job 14772, `k_0151_1000`; route
-  completion 9.51 %; the rerun on the leaderboard's stop lines is job 14799, 2026-12-10). With the measured stopped
-  time the ego stands in a junction of stop signs until blocked. All 24 parking starts stood asking to reverse:
-  since 2026-12-11 the ego can back up (`COSIM_PEDAL_REVERSE`, on for Town13), not driven on the cluster yet (it
-  needs the commit and a pull); locally route 0 leaves its spot and stands after 70 m. `eval/README.md`, "CARLA Town13".
+- **CARLA's Town13 validation: DS 7.00 with the harness of commit 0b528ac** (job 14998, `k_0151_1000`; job 14799
+  before: 3.18). 52 of 60 runs end "deviated from the route": 27 at right turns (18 from the lane beside the route's;
+  the goal radius of 10 m, job 15014 above), 13 at left turns across traffic (the policy), 12 backed up 30 m along
+  the route, which the leaderboard counts as leaving it. Open, the user's: how far the ego may back up, the guardrail
+  inside the road edge, the standstill deadband (routes 5, 15). `eval/README.md`, "The score with the harness of 2026-12-11".
 - **The human-pose reward waits, off, for more data and a benchmark that scores closeness to the human** (user,
   2026-12-10, section 11). It helped in no evaluation and cost nuPlan progress from 0.05 on (sections 1.2 and 4.2).
   To come back to: `env.human_pose_reward=0.05 extensions.truncation_value_max=30` (`k_0159_1000`). Not looked into:

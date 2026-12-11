@@ -109,6 +109,14 @@ approval of exactly this:
   "yes queue it", and "I pulled this repos changes onto the cluster.") one Town13 validation of `k_0151_1000` from
   the clone at `3f3341e`: job 14799, in `dev` with 96 CPUs and 260 GB, no GPU, 24 route runs at a time (what
   `rtx-00` had free; no node had the 536 GB of job 14772), 3 hours at most. Used up by that job;
+- (user, 2026-12-11, to the finding that route 7 seed 0 of job 14998 gives up its last right turn, a channel of 2.45
+  to 2.9 m that the ego's box padded by the reference's `eval_perceived_size_margin_m` of 0.2 m per side does not
+  fit: "queue the whole eval again with a smaller margin that you think will work", "but you can do only 1 seed for
+  now", "so 20 routes") one Town13 validation of `k_0151_1000`, seed 0 (20 route runs), with the margin at 0.05 m:
+  the scratch tree `experiments/scratch/trees/size_margin` (the clone's `0b528ac` with
+  `experiments/scratch/size_margin/size_margin_005.patch`), the model copy `experiments/scratch/town13_tryout/k_0151_1000`,
+  in `dev` with 12 CPUs and 36 GB, no GPU, 3 route runs at a time (no node had more memory free), 4 hours at most,
+  no wandb report. Used up by that job;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

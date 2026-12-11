@@ -64,7 +64,11 @@
 #                              gear and down to the 2 m/s that training allows (src/cosim/cosim_plant_hold.hpp); the
 #                              results folder's name gets _reverse. 0 = it stays on the brake, as in every result so
 #                              far (the reference's own reverse scored 88.9 against 91.3 driving score here)
-#   COSIM_TOWN_BIN_DIR         folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
+#   COSIM_SLIP_FORWARD_ONLY (0) 1 = the policy is told CARLA's yaw as its heading while the ego stands or backs up, and
+#                              the travel heading's slip only forwards, faded in up to 0.5 m/s
+#                              (src/cosim/cosim_shadow.hpp); the results folder's name gets _slipforward. 0 = the
+#                              travel heading at every speed, as in every result so far
+#   COSIM_TOWN_BIN_DIR        folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
 #                              trained on another map version than the repository's maps/carla (empty: that folder)
 #   COMPLETE_RUN               an existing $OUT: reruns in place its route runs without a valid record with the settings
 #                              of its run_info.txt (CKPT must match); a requeued job completes its own folder this way
@@ -116,7 +120,7 @@ if [ -n "$COMPLETE_RUN" ]; then
     # the run's own shadow-env settings unless set here; one the run did not record keeps the server's default
     # (pedal_reverse: a run of the reference's own reverse, removed there before this port, was driven by its Python
     # server and is refused above)
-    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse brake_limit_mps2 town_bin_dir; do
+    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse slip_forward_only brake_limit_mps2 town_bin_dir; do
         setting_name=COSIM_${setting^^}
         [ -z "${!setting_name+x}" ] && grep -Eq "^$setting( |\$)" "$COMPLETE_RUN/run_info.txt" && export "$setting_name=$(run_info_value "$setting")"
     done
@@ -187,6 +191,7 @@ TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}${COSIM_Z
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N+_partners${COSIM_OBS_SLOTS_PARTNERS_N:-trained}}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
 [ "${COSIM_PEDAL_REVERSE:-}" = "1" ] && TAG=${TAG}_reverse
+[ "${COSIM_SLIP_FORWARD_ONLY:-}" = "1" ] && TAG=${TAG}_slipforward
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=${COMPLETE_RUN:-$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}

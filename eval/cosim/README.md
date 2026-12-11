@@ -195,6 +195,30 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
     neither pedal. With the measured gains it went 0.47 m (0.5 s) further, and asked to go faster backwards it got
     0.69 for 0.63 m/s^2 (before: 0.48 for 0.67). `yaw_rate_gain_reverse` was 0.92, 1.05 and 1.07 in three runs (the
     forward gain 1.02 to 1.04). The policy uses the gear: 9 to 31 back-ups in 192 s.
+  - *The heading the policy is shown turned against its steer backwards* (job 14998, route 7 seed 0, measured
+    2026-12-11). The car itself turns as commanded (2,197 of 2,198 reverse ticks with the commanded sign, gain 1.07),
+    and the policy steers the way that works backwards (84 to 86 % of its lateral actions). But the shadow env told
+    the ego its travel heading, CARLA's yaw + atan(`rear_axle_to_center_m` × curvature): the term follows the steer at
+    once (up to 14.6°) and backwards points against the turn the steer starts. The shown heading moved against the
+    commanded direction on 44 % of the reverse ticks (62 % below 1 m/s; forwards above 3 m/s 3 %), e.g. -5.0° turned
+    and +8.5° shown while the steer wound up over 0.8 s. Training's heading has no such term. **The fix,
+    `COSIM_SLIP_FORWARD_ONLY=1`** (user, 2026-12-11: "Can you fix it?"; the server's default 0, the reference's; on by
+    default on Town13 validation, where the ego can back up; longest6 keeps 0): the ego is told CARLA's yaw while it
+    stands or backs up, and the slip only forwards, in proportion to the speed up to 0.5 m/s and whole from there, so
+    that the heading does not jump where the car starts or stops. Fading it in forwards rather than out backwards puts
+    the remaining jumps against the turn at the forward stops, where the steer is small (in that run median 0.8°, 12
+    of 83 stops above 5°), not at the ends of the back-ups (median 7.6°, 48 of 68 above 5°). Driven on the dev PC
+    (route 7 seed 0, the first 4,100 ticks, once with and once without; `experiments/scratch/reverse_steering/`): the
+    told heading turned against the commanded turn on 0.8 % of the reverse ticks (43.5 % without), and the policy
+    backed up nearly straight, 2.6° per back-up in the median and 3.5° at most with its steer within -0.03 to +0.16,
+    where without it steered to full lock both ways and turned the car 10 to 29° per back-up. `run_info.txt`:
+    `slip_forward_only`; a results folder whose value is not its benchmark's default gets `_slipalways` (Town13) or
+    `_slipforward` (longest6). `docs/history/town13_val.md`, "Backing up: the heading the policy is shown turns
+    against its steer".
+  - *Slowing down backwards stops the car at once* (the same run): asked for 0.57, 1.67 and 1.78 m/s^2 (the last on
+    the ticks with brake) it got 2.26, 4.73 and 6.05; speeding up backwards it got 1.01 for 1.32. 41 of the run's 70
+    back-ups start one tick after a forward creep of 0.3 to 1.1 m/s was stopped within one tick by a brake of
+    mostly 0.001 to 0.008.
 - **Forwards at walking speed the car creeps on when it is asked to slow down gently** (found with the above on
   2026-12-11, not changed). First gear's assumed engine braking is the holding throttle's worth, 1.3 to 2.0 m/s^2;
   with the throttle released the 2.0 car brakes 0.87 m/s^2 per m/s of speed (the 1.0 car 0.66). Slower than about

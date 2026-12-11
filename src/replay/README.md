@@ -167,6 +167,18 @@ dataset for a trial.)
 - Starts (2026-12-07, job 13850; `docs/history/log_replay.md`, "Starts off the road"): of the 169,726 nuPlan scenarios 1,185
   start with the ego's box over a road edge, 35 with its route used up, none inside another agent; of NuRec's 1,739
   scenes 7, 2 and none. A training does not play them (`valid_starts_only`, `sim/README.md`).
+- **Static obstacles in a tape** (asked by the user, 2026-12-11; `experiments/scratch/static_obstacles/`): only
+  nuPlan's generic objects (poles, bollards, debris; type 0 in the simulator). The converter writes nuPlan's cones,
+  barriers and construction signs into the file's object section, which the simulator skips (`load_map_sections`)
+  and the packer leaves out, so no tape has them; NuRec's labels have none. In the 200 converted nuPlan scenarios:
+  89.5 standing type-0 agents per scenario, 0.39 m across at the median (0.18 m the shortest), 2.7 % of them within
+  1.75 m of a drivable lane's centreline and 87 % 1.75 to 5 m from it, beside the road; they are 36 % of the 20
+  nearest partners of the logged ego. Not in the tapes: 14.4 cones per scenario (942 of 2,875 within 1.75 m of a
+  lane's centreline, 157 within 3 m of the logged ego's path) and 5.1 barriers. Nothing from the converter to the
+  simulator removes an agent for standing off the road; the converter's `invalid_agent_overlap` (nuPlan preset: a
+  track without route that touches a routed one at any frame loses every frame) zeroed 8 of the 18,118 type-0 tracks.
+  NuRec's 1,744 scenes: 0.2 standing type-0 agents per scene, 2.3 m at the median. The evaluations send static
+  objects only where their box overlaps a lane (nuPlan's `partner_tracked_objects`, CARLA's `COSIM_STATIC_PROPS`).
 - Memory and loading time of the maps a rank keeps loaded: `sim/README.md`, "The maps' road lists". Per
   sub-environment a worker holds 2.4 KB of its own.
 - A row on the dev PC, one worker with the lists of the visited cells built (`env_throughput tape`, ms per 1,024 rows,
