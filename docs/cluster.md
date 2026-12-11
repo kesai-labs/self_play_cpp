@@ -140,6 +140,13 @@ approval of exactly this:
   `experiments/scratch/bike_pad/bike_pad.patch`, checked by `bike_pad.sha256`), the model copy, `dev` with 12 CPUs
   and 36 GB, no GPU, 3 route runs at a time, 4 hours at most, no wandb report: job 15018 (rtx-02). Used up by that
   job;
+- (user, 2026-12-11: "can you tune the eval parameters such that the model can use the full range of the vehicle
+  physics both in breaking and acceleration", "afterward you can queue a third eval of that model") one Town13
+  validation of `k_0161_1000` beside its jobs 15024 and 15025, all three seeds, with `COSIM_BRAKE_LIMIT_MPS2=7` and
+  `COSIM_ACCEL_LIMIT_MPS2=3.75`: the scratch tree `experiments/scratch/trees/accel_cap` (the clone's `4c2efd3` with
+  `experiments/scratch/accel_cap/accel_cap.patch`, checked by `accel_cap.files.sha256`), the model copy
+  `experiments/scratch/town13_tryout/k_0161_1000`, the site script's 160 CPUs and 480 GB in `dev`, no GPU, no wandb
+  report: job 15027, behind the tree's build and suite on `rtx-06` (job 15026). Used up by that job;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

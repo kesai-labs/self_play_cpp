@@ -128,7 +128,7 @@ if [ -n "$COMPLETE_RUN" ]; then
     # the run's own shadow-env settings unless set here; one the run did not record keeps the server's default
     # (pedal_reverse: a run of the reference's own reverse, removed there before this port, was driven by its Python
     # server and is refused above)
-    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m two_wheeler_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse slip_forward_only brake_limit_mps2 town_bin_dir; do
+    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m two_wheeler_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse slip_forward_only brake_limit_mps2 accel_limit_mps2 town_bin_dir; do
         setting_name=COSIM_${setting^^}
         [ -z "${!setting_name+x}" ] && grep -Eq "^$setting( |\$)" "$COMPLETE_RUN/run_info.txt" && export "$setting_name=$(run_info_value "$setting")"
     done

@@ -1825,6 +1825,14 @@ for future training runs to only request the ressources they need".
   job's memory (`SLURM_MEM_PER_NODE`), at most 64: 40 so, all 60 on a whole node inside a training job. Tests:
   `eval/tests/spc/test_site_scripts.py` (the request; the workers for 480, 36 and 959 GB, 8 GB, none and a given
   `WORKERS`). Jobs 15010 and 15012 keep the request they were submitted with (Slurm keeps the script of a pending job).
+- **Requeued** (user, 2026-12-11: "ah so the problem is that the queued eval requests gpus. Requeue it with the new
+  ressourcce config"). At 21:26 15010 and 15012 were cancelled, still pending, and submitted again from the clone at
+  4c2efd3 with `submit_run_evals.sh` (`EVALUATIONS=8_eval_town13_val.sh`, the report to wandb at the end): 15024 with
+  `COSIM_BRAKE_LIMIT_MPS2=7` (folder `carla_town13_val_brake7_*`; started at once on `rtx-06`, 40 workers) and 15025
+  without it. They drive the Town13 harness of 4c2efd3, which the old jobs would also have driven, since the generic
+  job is read when it starts. Both report `final_eval/town13_val_DS`. `report_run_evals.sh` takes the folder whose
+  name sorts last, and `_brake7` sorts after a date, so the 7 m/s² result is the one wandb ends with, as for longest6
+  v2 (15009).
 - Not known: the job's peak memory (`sacct` records no `MaxRSS` here) and its CPU time (`TotalCPU` gives 9 h for job
   14998, which does not count the CARLA servers); 12 GB a route run is the ratio jobs 14772, 14799 and 14998 ran with.
 
@@ -1894,3 +1902,46 @@ a one seed Town 13 eval run with this change + all the other fixes we did today"
   `eval_longest6_v2.sh` lost its Town13-only default and sets 0 unless the caller sets a value, which names the
   results folder unless it is 0. The tests that compare with the reference's recorded outputs (`test_cosim_shadow`'s
   `settings_in`) set the reference's 0.8: its golden stream has 300 two-wheeler rows (one of 1.8 x 0.7 m).
+
+## The acceleration cap in the CARLA evaluations (job 15027, 2026-12-11)
+
+User, 2026-12-11, while `k_0161_1000`'s Town13 evaluations ran: "can you tune the eval parameters such that the model
+can use the full range of the vehicle physics both in breaking and acceleration. iirc than the fastest acceleration the
+model does by default does not translate to 1.0 throttle. Can you tune it and propose what value we should use?
+afterward you can queue a third eval of that model."
+
+- **What limits the policy.** The jerk model caps the positive acceleration at 2.5 m/s² × C_acc, the conditioning
+  coefficient that every run draws per agent from [0.666, 1.5] (`sample_mixed_uniform`, half of the draws in [1, 1.5])
+  and shows the policy; the CARLA server fixed it at 1.0 (`cosim_env.cpp`, the reference's `shadow_ego.py`). The pedal
+  map turns 2.5 m/s² into throttle 0.87 at rest, 0.64 to 0.73 in gears 1 to 3 (2.6 to 17 m/s), 0.78 to 0.81 in gear 4
+  and 0.95 to 1.0 above (its gains for the Leaderboard 2.0 ego, a script in the session's scratchpad), while the car's
+  full throttle gives 5 to 7 m/s² in gears 1 to 3. Job 14998's 60 route runs (`k_0151_1000`) never gave full throttle:
+  at most 0.85 below 2 m/s and 0.70 to 0.79 from 2 to 20 m/s (an `awk` pass over the routes' telemetry). Braking:
+  with `COSIM_BRAKE_LIMIT_MPS2=7` the strongest request gives brake 1.0 in every gear (from -6.55 m/s² on; at the
+  training's 5 only 0.66 to 0.81), and the car brakes 7 m/s² and more at full pedal at every speed, so the full brake
+  range is used. A larger limit would tell the policy more braking than the car has above 15 m/s.
+- **The proposal: brake 7, acceleration 3.75 (C_acc 1.5).** 1.5 is the most any run is trained with: the simulator
+  refuses a larger C_acc (`sim_vec_env_create_cosim`, the reference's check) and the observation clamps the
+  coefficient at the top of its range. At 3.75 the strongest request gives throttle 1.0 at rest, 0.73 to 0.86 in gears
+  1 to 3 and 0.94 to 1.0 from gear 4 on, and the car delivers 3.75 m/s² up to about 22 m/s (3.4 at 20 to 25 m/s, 2.7
+  at 25 to 30 m/s, where the cap was out of reach already at C_acc 1). The rest of the car's range below 17 m/s (5 to
+  7 m/s²) needs a training whose C_acc range reaches it, or the cap by power, which the user named an ablation of its
+  own. Not changed: the jerk scale C_throttle (0.8 to 1.25 in training, 1.0 here; the user: no jerk scaling for now)
+  and the pedal map's gains (the reference's, every longest6 number was driven with them).
+- **The change** (uncommitted): the policy server's `COSIM_ACCEL_LIMIT_MPS2` (`CosimSettings::accel_limit_mps2`,
+  `CosimCarlaSettings`; unset: C_acc 1) sets `SimCosimSettings.conditioning_accel_scale` to the value / 2.5 and refuses
+  a value outside [1.665, 3.75] before a CARLA server starts (`SimCosimConstants` exports the C_acc range for it); it
+  prints a start-up line when set and `--print-settings` writes `accel_limit_mps2` into `run_info.txt`.
+  `eval_longest6_v2.sh` checks the text and names the results folder `_accel<value>` after `_brake<value>`;
+  `eval_longest6_v1.sh` keeps it when it completes a run. Tests: `test_cosim_shadow` (the settings, the range of the
+  setup, the C_acc column of the policy's observation unset and at 3.75), `test_sim_api` (the exported range),
+  `eval/tests/spc/test_carla_v2_job.py` (the value reaches every evaluator, the folder names, refused texts); the job
+  scripts' tests pass on the dev PC (`test_nuplan_job.py`'s server-start test fails there only with the shell's
+  `LD_LIBRARY_PATH` set, as without the change).
+- **Job 15027** (queued 21:41, `dev`, the site script's 160 CPUs and 480 GB, no GPU, 4 h; approval in
+  `docs/cluster.md` section 9.2): all three seeds with `COSIM_BRAKE_LIMIT_MPS2=7 COSIM_ACCEL_LIMIT_MPS2=3.75`, from the
+  scratch tree `experiments/scratch/trees/accel_cap` (the clone's 4c2efd3 with
+  `experiments/scratch/accel_cap/accel_cap.patch`, the 17 changed files checked by `accel_cap.files.sha256`), the model
+  copy `experiments/scratch/town13_tryout/k_0161_1000`, so that the run's wandb page keeps 15024's result; no wandb
+  report. It waits for job 15026 (`tools/cluster_build_test.sbatch` in the tree on `rtx-06`, 90 minutes at most: the
+  build and the whole suite). Its control is job 15024 (brake 7, C_acc 1, the same harness of 4c2efd3).

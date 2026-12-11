@@ -143,6 +143,25 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
                 cfg::format_scalar(brake), low, high, cfg::format_scalar(high)));
         }
     }
+    // COSIM_ACCEL_LIMIT_MPS2 (ours): C_acc = the cap / 2.5 m/s^2 inside the trained C_acc range, which every run
+    // draws (sim_vec_env_create_cosim refuses the rest too, after a CARLA server has started)
+    double accel_scale = 1.0;  // shadow_ego.py leaves conditioning_accel_scale at drive.py's 1.0
+    if (settings.accel_limit_mps2) {
+        SimCosimConstants constants{};
+        sim_cosim_constants(&constants);
+        const double cap = *settings.accel_limit_mps2;
+        accel_scale = cap / constants.accel_long_max;
+        if (!(constants.accel_scale_min <= accel_scale && accel_scale <= constants.accel_scale_max)) {
+            // the bounds are the simulator's floats: printed as floats, 0.666 and not 0.6660000085830688
+            const auto as_float = [](double value) { return static_cast<float>(value); };
+            return std::unexpected(std::format(
+                "COSIM_ACCEL_LIMIT_MPS2={} is outside the trained acceleration range [{}, {}] m/s^2 (C_acc [{}, {}] "
+                "times {} m/s^2)",
+                cfg::format_scalar(cap), as_float(constants.accel_scale_min * constants.accel_long_max),
+                as_float(constants.accel_scale_max * constants.accel_long_max), as_float(constants.accel_scale_min),
+                as_float(constants.accel_scale_max), as_float(constants.accel_long_max)));
+        }
+    }
 
     // ShadowEgo._load_policy_and_env's structural keys
     const int agent_slots = run.env.max_agents_per_env;  // ShadowEgo.num_agents
@@ -177,10 +196,9 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
     }
     CosimEnvSetup setup;
     setup.env = config.env;
-    // shadow_ego.py leaves conditioning_accel_scale at drive.py's 1.0 (nuPlan's planner does not)
     setup.cosim = SimCosimSettings{.partner_slots = agent_slots - 1,
                                    .eval_semantics = 1,
-                                   .conditioning_accel_scale = 1.0,
+                                   .conditioning_accel_scale = accel_scale,
                                    .brake_limit_mps2 = settings.brake_limit_mps2.value_or(0.0)};
     setup.agent_slots = agent_slots;
     char error[SIM_ERROR_CAPACITY] = {};

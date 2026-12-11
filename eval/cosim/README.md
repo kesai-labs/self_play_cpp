@@ -69,7 +69,10 @@ Leaderboard 2.0 is otherwise a partner of its own beside the vehicle (default 1;
 VehicleOpensDoorTwoWays, which CARLA's bounding boxes do not show). One of the server's does too:
 `COSIM_BRAKE_LIMIT_MPS2` (not in the reference; unset: its 5 m/s^2) tells a run trained with
 `env.brake_limit_random_max_mps2` what its car can brake and lets the shadow env brake that hard (`src/cosim/README.md`;
-CARLA's cars brake at about 7 m/s^2 at full pedal, "What CARLA 0.9.15's vehicles brake at full pedal" below).
+CARLA's cars brake at about 7 m/s^2 at full pedal, "What CARLA 0.9.15's vehicles brake at full pedal" below), and
+`COSIM_ACCEL_LIMIT_MPS2` (not in the reference; unset: its 2.5 m/s^2, C_acc 1) tells any run what its car can
+accelerate at, as the C_acc every run is trained with, within [1.665, 3.75] ("What throttle the policy's strongest
+request gives" below).
 
 **Static props: the box a prop is sent with is not CARLA's.** CARLA 0.9.15 reports the bounding box of a static
 prop wrongly once the prop is turned: `actor.bounding_box.extent` is the prop's own half sizes (L, W) turned as a
@@ -254,6 +257,18 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   Tesla Model 3 and the Cybertruck hold 5 to 7 m/s² up to 40 m/s (190 W/kg), the vans reach 3.6 and fall to 1.2 at
   25 to 30 m/s (0 to 100 km/h in 10.4 to 12.8 s), the three big trucks 1.0 to 1.7 above 5 m/s and 0.4 to 0.8 above
   25 m/s. From rest the ego does nothing for 0.5 s (the gearbox engages), then starts at 9 m/s².
+- **What throttle the policy's strongest request gives** (2026-12-11; the user: "iirc than the fastest acceleration
+  the model does by default does not translate to 1.0 throttle"). The pedal map's gains for the Leaderboard 2.0 ego
+  (`cosim_pedals.cpp`, throttle = holding throttle + acceleration / gain) give for the cap of 2.5 m/s² (C_acc 1)
+  throttle 0.87 at rest, 0.64 to 0.73 in gears 1 to 3 (2.6 to 17 m/s), 0.78 to 0.81 in gear 4, 0.95 to 0.96 in gear
+  5 and 1.0 in gear 6 (above 24.5 m/s); the linear map reaches throttle 1.0 at 5 to 7 m/s² in gears 1 to 3. Driven,
+  job 14998 (`k_0151_1000`, all 60 Town13 route runs, the telemetry's forward ticks) never gave full throttle: at
+  most 0.85 slower than 2 m/s and 0.70 to 0.79 from 2 to 20 m/s, 99 % of the ticks at most 0.70 to 0.80. With
+  `COSIM_ACCEL_LIMIT_MPS2=3.75` (C_acc 1.5, the most any run is trained with) the strongest request gives 1.0 at
+  rest, 0.73 to 0.86 in gears 1 to 3 and 0.94 to 1.0 from gear 4 on; between 2.6 and 17 m/s the car keeps 2 to 3
+  m/s² the policy cannot ask for without a C_acc above its trained range, which the simulator refuses. Braking needs
+  no such setting: with `COSIM_BRAKE_LIMIT_MPS2=7` the strongest request gives brake 1.0 in every gear (from
+  -6.55 m/s² on), and the car brakes 7 m/s² and more at full pedal at every speed (above).
 - **Bin frame calibration.** The town bins sit a fraction of a metre off the CARLA frame (Town01 0.28 m, Town02
   0.62 m, Town06 1.2 m along x), so every actor would drive that far off CARLA's lane centre. The server fits the
   translation against CARLA's driving waypoints (`driving_waypoints` of the agent's route message) at init (median

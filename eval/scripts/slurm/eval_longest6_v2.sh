@@ -125,6 +125,13 @@
 #                              within [5, that value]: the policy server refuses the rest before a CARLA server
 #                              starts. Set, the results folder's name gets _brake<value>. run_info.txt:
 #                              brake_limit_mps2 (empty: unset)
+#   COSIM_ACCEL_LIMIT_MPS2 (unset)
+#                              the ego's positive acceleration cap in m/s^2 that the shadow env allows and the policy
+#                              is told, as the conditioning coefficient C_acc = value / 2.5 that every run is trained
+#                              with (drawn from [0.666, 1.5]); unset: C_acc 1, the reference's 2.5 m/s^2 (not in the
+#                              reference; src/cosim/README.md). Within [1.665, 3.75]: the policy server refuses the
+#                              rest before a CARLA server starts. Set, the results folder's name gets _accel<value>.
+#                              run_info.txt: accel_limit_mps2 (empty: unset)
 #   COSIM_STATIC_PROPS (longest6: 0; town13_val: 1)
 #                              1 = the agent also sends the static props on a driving lane (a construction site's
 #                              warning sign and cones) as standing partners (not in the reference; cosim/carla_agent.py).
@@ -273,6 +280,12 @@ if [ -n "${COSIM_BRAKE_LIMIT_MPS2:-}" ] && { ! [[ "$COSIM_BRAKE_LIMIT_MPS2" =~ ^
     echo "COSIM_BRAKE_LIMIT_MPS2=\"$COSIM_BRAKE_LIMIT_MPS2\" must be a positive number of m/s^2 (unset: the reference's 5)"
     exit 1
 fi
+# no default: unset or empty is the reference's C_acc 1; the server checks a set value against the trained C_acc range
+if [ -n "${COSIM_ACCEL_LIMIT_MPS2:-}" ] && { ! [[ "$COSIM_ACCEL_LIMIT_MPS2" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+        || [[ "$COSIM_ACCEL_LIMIT_MPS2" =~ ^0+([.]0+)?$ ]]; }; then
+    echo "COSIM_ACCEL_LIMIT_MPS2=\"$COSIM_ACCEL_LIMIT_MPS2\" must be a positive number of m/s^2 (unset: the reference's 2.5)"
+    exit 1
+fi
 OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; all: every route run; 0: none
 case "$OBS_HTML" in 1) OBS_HTML=failures ;; 0|failures|all) ;; *) echo "OBS_HTML=\"$OBS_HTML\" must be 0, 1, failures or all"; exit 1 ;; esac
 REPORT=${REPORT:-0}
@@ -356,7 +369,7 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
     || TAG=${TAG}_sizemargin${COSIM_PERCEIVED_SIZE_MARGIN_M:-}
 [ "${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:-}" = "$DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3" ] \
     || TAG=${TAG}_deadband${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:-}
-TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}
+TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}${COSIM_ACCEL_LIMIT_MPS2:+_accel$COSIM_ACCEL_LIMIT_MPS2}
 [ "$COSIM_STATIC_PROPS" = "$DEFAULT_STATIC_PROPS" ] || TAG=${TAG}_$([ "$COSIM_STATIC_PROPS" = "1" ] || echo no)staticprops
 [ "$COSIM_PARKED_CARS" = "$DEFAULT_PARKED_CARS" ] || TAG=${TAG}_$([ "$COSIM_PARKED_CARS" = "1" ] || echo no)parkedcars
 [ "$COSIM_OPEN_DOORS" = "0" ] && TAG=${TAG}_nodoors

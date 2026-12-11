@@ -70,6 +70,10 @@ the steer; `CosimSettings::slip_forward_only`, `eval/cosim/README.md` "The rever
 (not the reference's; unset or empty: its 5 m/s^2; the ego's strongest braking that the policy is told and the shadow
 env allows, `SimCosimSettings.brake_limit_mps2`, only for a run trained with `env.brake_limit_random_max_mps2` and
 within [5, that value], else the server refuses to start, `sim/README.md` "The braking limit per agent"),
+`COSIM_ACCEL_LIMIT_MPS2` (not the reference's; unset or empty: its C_acc 1, 2.5 m/s^2; the ego's positive acceleration
+cap that the shadow env allows and the policy is told, as `SimCosimSettings.conditioning_accel_scale` = the value / 2.5,
+the conditioning coefficient every run draws from [0.666, 1.5] and is shown; within [1.665, 3.75], else the server
+refuses to start; `eval/cosim/README.md`, "What CARLA 0.9.15's vehicles accelerate at full throttle"),
 `COSIM_PERCEIVED_SIZE_MARGIN_M` and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3` (not the reference's as settings; unset or
 empty: its `COSIM_EVAL_OVERRIDES`, 0.2 m and 1.5 m/s^3, `kCosimPerceivedSizeMarginM` and
 `kCosimStandstillJerkDeadbandMps3` in `cosim_env.hpp`, which nuPlan and AlpaSim keep: the metres added on each side to

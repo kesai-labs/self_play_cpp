@@ -143,6 +143,16 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
         }
         settings.brake_limit_mps2 = *value;
     }
+    // not in the reference: unset or empty is its C_acc 1 (cosim_carla_env_setup checks the trained C_acc range)
+    if (const std::string accel = environment("COSIM_ACCEL_LIMIT_MPS2").value_or(""); !accel.empty()) {
+        auto value = python_float(accel);
+        if (!value) return std::unexpected(std::format("COSIM_ACCEL_LIMIT_MPS2: {}", value.error()));
+        if (!(std::isfinite(*value) && *value > 0.0)) {
+            return std::unexpected(
+                std::format("COSIM_ACCEL_LIMIT_MPS2 must be a positive number of m/s^2, got '{}'", accel));
+        }
+        settings.accel_limit_mps2 = *value;
+    }
     auto pad = python_float(environment("COSIM_VRU_SIZE_PAD_M").value_or("0.8"));
     if (!pad) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M: {}", pad.error()));
     if (!(*pad >= 0.0)) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M must be >= 0, got {}", *pad));
@@ -240,6 +250,7 @@ std::expected<std::unique_ptr<ShadowEgo>, std::string> ShadowEgo::create(const s
     CosimCarlaSettings check{.town_bin = "unused.bin", .tick_dt = 0.05, .max_speed_mps = settings.max_speed_mps,
                              .obs_slots_partners_n = settings.obs_slots_partners_n,
                              .brake_limit_mps2 = settings.brake_limit_mps2,
+                             .accel_limit_mps2 = settings.accel_limit_mps2,
                              .perceived_size_margin_m = settings.perceived_size_margin_m,
                              .standstill_jerk_deadband_mps3 = settings.standstill_jerk_deadband_mps3};
     if (auto checked = cosim_carla_env_setup(shadow->run_config_, check); !checked) {
@@ -275,6 +286,7 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                                                                        .obs_slots_partners_n =
                                                                            settings_.obs_slots_partners_n,
                                                                        .brake_limit_mps2 = settings_.brake_limit_mps2,
+                                                                       .accel_limit_mps2 = settings_.accel_limit_mps2,
                                                                        .perceived_size_margin_m =
                                                                            settings_.perceived_size_margin_m,
                                                                        .standstill_jerk_deadband_mps3 =
@@ -466,6 +478,12 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                      "(the run trained with up to {} m/s^2)",
                      python_float_repr(*settings_.brake_limit_mps2),
                      python_float_repr(env.brake_limit_random_max_mps2.value));
+    }
+    if (settings_.accel_limit_mps2) {
+        std::println("[opengigaflow_agent] accel_limit_mps2={}: the ego's positive acceleration cap, told to the "
+                     "policy as C_acc {}",
+                     python_float_repr(*settings_.accel_limit_mps2),
+                     python_float_repr(env_setup_.cosim.conditioning_accel_scale));
     }
     std::fflush(stdout);
     initialized_ = true;

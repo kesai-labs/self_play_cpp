@@ -75,6 +75,13 @@ struct CosimSettings {
     // policy is told and the shadow env allows, m/s^2; unset or empty: the reference's 5. Needs a run trained with
     // env.brake_limit_random_max_mps2, within its range.
     std::optional<double> brake_limit_mps2;
+    // COSIM_ACCEL_LIMIT_MPS2 (ours, not in the reference): the ego's positive acceleration cap that the shadow env
+    // allows and the policy is told, m/s^2, as the conditioning coefficient C_acc = it / 2.5 that every run's agents
+    // draw from [0.666, 1.5] and are shown; unset or empty: C_acc 1, the reference's 2.5 m/s^2. Within [1.665, 3.75].
+    // At 2.5 the strongest request reaches throttle 0.64 to 0.73 between 2.6 and 17 m/s on the Leaderboard 2.0 ego,
+    // whose full throttle gives 5 to 7 m/s^2 there (eval/cosim/README.md, "What CARLA 0.9.15's vehicles accelerate at
+    // full throttle").
+    std::optional<double> accel_limit_mps2;
     // COSIM_PERCEIVED_SIZE_MARGIN_M (ours, not in the reference): metres added on each side to the length and the
     // width of the ego's own box in its observation (eval_perceived_size_margin_m); unset or empty: the reference's
     // kCosimPerceivedSizeMarginM, 0.2. Training shows the true box. 0 on Town13 validation (user, 2026-12-11).

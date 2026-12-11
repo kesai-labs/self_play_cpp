@@ -301,6 +301,15 @@ table and replay pages, and the headline number is the mean driving score over t
   above 15 m/s (`cosim/README.md`, "What CARLA 0.9.15's vehicles brake at full pedal"), and the pedal map sends
   brake 1.0 from -6.55 m/s^2 on. The results folder's name gets `_brake<value>`, `run_info.txt` the line
   `brake_limit_mps2` (empty when unset).
+- **The car's acceleration cap** (`COSIM_ACCEL_LIMIT_MPS2`, not in the reference; unset: 2.5 m/s^2, C_acc 1, on both
+  benchmarks) tells the policy how hard its car can accelerate and lets the shadow env accelerate that hard, as the
+  conditioning coefficient C_acc = value / 2.5 that every run draws from [0.666, 1.5] and is shown (the policy
+  server's setting, `src/cosim/README.md`); a value outside [1.665, 3.75] stops the job before a CARLA server starts.
+  At 2.5 the strongest request gives the Leaderboard 2.0 ego throttle 0.64 to 0.73 between 2.6 and 17 m/s, where its
+  full throttle gives 5 to 7 m/s^2; at 3.75, the top of the trained range, 0.73 to 0.86 there, full throttle from a
+  standstill and 0.94 to 1.0 from gear 4 on (13 to 18 m/s and faster, as the gearbox shifts; `cosim/README.md`,
+  "What throttle the policy's strongest request gives"). The results folder's name gets `_accel<value>`, `run_info.txt` the line
+  `accel_limit_mps2` (empty when unset).
 - **Static props and parked cars are sent by default on Town13** (user, 2026-12-11, on two collisions of route 13
   seed 0 of job 14799 with what the policy was not shown: "I thought we had fixed this kind of issues already but
   they are still all there."). Both settings existed and were off: job 14799 (60 route runs, `static_props 0`,

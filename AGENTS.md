@@ -329,13 +329,13 @@ Open, the newest first:
 - **The braking limit per agent: its full run `k_0161_1000` trains** (user, 2026-12-11: "I pulled on the cluster
   you can queue the training"). Job 14986 on `rtx-06` since 16:47 (check job 14985 passed): `k_0151_1000`'s command at
   0b528ac with `env.brake_limit_random_max_mps2=11`, nuPlan and self-play in the job; behind it longest6 v2 15009 and
-  Town13 15010 with `COSIM_BRAKE_LIMIT_MPS2=7`, AlpaSim 15011, Town13 15012 unset (the control). Then the HardBreakRoute
-  table (`hbr_lead.py`). `docs/history/town13_val.md`, "Cars ahead that brake hard".
-- **To tune later, one at a time** (user, 2026-12-11: "lets not confound too many things at once"): the positive
-  acceleration of the CARLA evaluations, C_acc 1 (2.5 m/s²) where the car gives 6 below 15 m/s (an evaluation-only
-  try at C_acc 1.5 needs a server setting; `cosim_env.cpp` holds 1.0); a cap by power on the positive acceleration
-  (min(cap, 75 W/kg / v) fits CARLA's ego), an ablation of its own; a braking jerk that grows with the limit, if the
-  run above shows it is needed. Numbers: `eval/cosim/README.md`, "What CARLA 0.9.15's vehicles ...".
+  Town13 with `COSIM_BRAKE_LIMIT_MPS2=7` (15024, CPU only, from 4c2efd3), AlpaSim 15011, Town13 15025 unset (the
+  control). Then the HardBreakRoute table (`hbr_lead.py`). `docs/history/town13_val.md`, "Cars ahead that brake hard".
+- **The positive acceleration of the CARLA evaluations: C_acc 1.5 is tried on Town13** (user, 2026-12-11). C_acc 1
+  never gives full throttle (at most 0.64 to 0.73 between 2.6 and 17 m/s); the server's new `COSIM_ACCEL_LIMIT_MPS2`
+  (uncommitted) sets C_acc. Job 15027, `k_0161_1000` at 3.75 and brake 7, behind check 15026 (tree `accel_cap`),
+  against 15024. Still to tune, one at a time: a cap by power (an ablation), a braking jerk that grows with the limit.
+  `docs/history/town13_val.md`, "The acceleration cap in the CARLA evaluations".
 
 - **The first frame of every NuRec replay episode has almost no traffic** (user, 2026-12-09). NuRec's scene files mark
   nearly every agent but the ego invalid in log frame 0: py123d's NuRec parser starts its frame grid before the recording

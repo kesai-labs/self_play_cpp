@@ -20,7 +20,8 @@ NOT_INHERITED = {
     "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
     "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
     "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
-    "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_VRU_SIZE_PAD_M",
+    "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M",
+    "COSIM_VRU_SIZE_PAD_M",
     "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
 }
 
@@ -178,6 +179,7 @@ def carla_v2_job(tmp_path):
         "            f\"reverse={os.environ.get('COSIM_PEDAL_REVERSE', '<unset>')}|\"\n"
         "            f\"slip={os.environ.get('COSIM_SLIP_FORWARD_ONLY', '<unset>')}|\"\n"
         "            f\"brake={os.environ.get('COSIM_BRAKE_LIMIT_MPS2', '<unset>')}|\"\n"
+        "            f\"accel={os.environ.get('COSIM_ACCEL_LIMIT_MPS2', '<unset>')}|\"\n"
         "            f\"two_wheeler_pad={os.environ.get('COSIM_TWO_WHEELER_SIZE_PAD_M', '<unset>')}|\"\n"
         "            f\"size_margin={os.environ.get('COSIM_PERCEIVED_SIZE_MARGIN_M', '<unset>')}|\"\n"
         "            f\"deadband={os.environ.get('COSIM_STANDSTILL_JERK_DEADBAND_MPS3', '<unset>')}|\"\n"
@@ -215,6 +217,7 @@ def carla_v2_job(tmp_path):
         'echo "pedal_reverse ${COSIM_PEDAL_REVERSE-0}"\n'
         'echo "slip_forward_only ${COSIM_SLIP_FORWARD_ONLY-0}"\n'
         'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n'
+        'echo "accel_limit_mps2 ${COSIM_ACCEL_LIMIT_MPS2-}"\n'
         'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-0}"\n'
         'echo "perceived_size_margin_m ${COSIM_PERCEIVED_SIZE_MARGIN_M-0.2}"\n'
         'echo "standstill_jerk_deadband_mps3 ${COSIM_STANDSTILL_JERK_DEADBAND_MPS3-1.5}"\n',
@@ -955,5 +958,58 @@ def test_a_braking_limit_that_is_not_a_positive_number_is_refused(carla_v2_job, 
     res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_BRAKE_LIMIT_MPS2=value)
     assert res.returncode != 0
     assert f'COSIM_BRAKE_LIMIT_MPS2="{value}" must be a positive number of m/s^2' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+@pytest.mark.parametrize("benchmark, folder", [("town13_val", "carla_town13_val"), ("longest6", "carla_longest6_v2")])
+@pytest.mark.parametrize(
+    "setting, reaches_server, tag",
+    [
+        (None, "<unset>", None),  # no default: the reference's C_acc 1 (2.5 m/s^2), as every result so far
+        ("", "", None),  # empty text is unset
+        ("3.75", "3.75", "_accel3.75_"),
+    ],
+)
+def test_an_acceleration_cap_reaches_the_server_and_names_the_results_folder(
+    carla_v2_job, benchmark, folder, setting, reaches_server, tag
+):
+    """COSIM_ACCEL_LIMIT_MPS2 (the policy server's option, not in the reference: the ego's positive acceleration cap
+    that the policy is told as C_acc) reaches every evaluator, and with it the server the agent starts, as the caller
+    set it; unset stays unset. run_info.txt has the value the server reads (empty: C_acc 1), and a results folder of
+    a run with a cap says so in its name, after the braking limit's tag."""
+    settings = {} if setting is None else {"COSIM_ACCEL_LIMIT_MPS2": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "_accel" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    in_run_info = setting or ""
+    assert f"accel_limit_mps2 {in_run_info}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["accel"] == reaches_server, call
+
+
+def test_the_braking_limit_and_the_acceleration_cap_name_the_results_folder_together(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_BRAKE_LIMIT_MPS2="7",
+                 COSIM_ACCEL_LIMIT_MPS2="3.75")
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    assert out_dirs[0].name.startswith("carla_town13_val_seeds0_brake7_accel3.75_")
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "0.0", "-1", "3,75", "1e1"])
+def test_an_acceleration_cap_that_is_not_a_positive_number_is_refused(carla_v2_job, value):
+    """A value that is not a positive decimal number stops the job before a results folder or a CARLA server exists
+    (the policy server refuses a positive one outside the trained C_acc range itself, through --print-settings)."""
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_ACCEL_LIMIT_MPS2=value)
+    assert res.returncode != 0
+    assert f'COSIM_ACCEL_LIMIT_MPS2="{value}" must be a positive number of m/s^2' in res.stdout + res.stderr
     assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
     assert not carla_v2_job["server_starts"].exists()

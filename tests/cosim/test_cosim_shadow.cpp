@@ -799,9 +799,9 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     const std::string towns = std::string(SPC_REPO_ROOT) + "/maps/carla";
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_PEDAL_REVERSE",
-                             "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M",
-                             "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
-                             "COSIM_TOWN_BIN_DIR",
+                             "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2",
+                             "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_PERCEIVED_SIZE_MARGIN_M",
+                             "COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
                              "COSIM_OBS_HTML_MAX_PARTS", "COSIM_OBS_HTML_COMPACT", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
         ::unsetenv(name);
@@ -819,6 +819,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK(!defaults->pedal_reverse);            // the reference: a standing ego never backs up
     CHECK(!defaults->slip_forward_only);        // the reference: the travel heading at every speed
     CHECK(!defaults->brake_limit_mps2);         // the reference: every agent brakes at 5 m/s^2 and is not told
+    CHECK(!defaults->accel_limit_mps2);         // the reference: C_acc 1, a positive cap of 2.5 m/s^2
     CHECK_EQ(defaults->perceived_size_margin_m, 0.2);         // the reference's COSIM_EVAL_OVERRIDES
     CHECK_EQ(defaults->standstill_jerk_deadband_mps3, 1.5);
     CHECK(defaults->telemetry_dir.empty() && defaults->obs_html_dir.empty() && defaults->world_log_dir.empty());
@@ -908,6 +909,22 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
         CHECK(refused_settings.error().starts_with("COSIM_BRAKE_LIMIT_MPS2"));
     }
     ::unsetenv("COSIM_BRAKE_LIMIT_MPS2");
+    ::setenv("COSIM_ACCEL_LIMIT_MPS2", "3.75", 1);
+    auto with_accel = spc::cosim_settings_from_environment(towns);
+    REQUIRE(with_accel.has_value());
+    REQUIRE(with_accel->accel_limit_mps2.has_value());
+    CHECK_EQ(*with_accel->accel_limit_mps2, 3.75);
+    ::setenv("COSIM_ACCEL_LIMIT_MPS2", "", 1);  // empty text: the reference's C_acc 1, as unset
+    auto empty_accel = spc::cosim_settings_from_environment(towns);
+    REQUIRE(empty_accel.has_value());
+    CHECK(!empty_accel->accel_limit_mps2);
+    for (const char *refused_accel : {"abc", "0", "-1", "inf", "nan"}) {
+        ::setenv("COSIM_ACCEL_LIMIT_MPS2", refused_accel, 1);
+        auto refused_settings = spc::cosim_settings_from_environment(towns);
+        REQUIRE(!refused_settings.has_value());
+        CHECK(refused_settings.error().starts_with("COSIM_ACCEL_LIMIT_MPS2"));
+    }
+    ::unsetenv("COSIM_ACCEL_LIMIT_MPS2");
     ::setenv("COSIM_PERCEIVED_SIZE_MARGIN_M", "0", 1);  // Town13 validation's (user, 2026-12-11)
     ::setenv("COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "0", 1);
     auto true_size = spc::cosim_settings_from_environment(towns);
@@ -1041,6 +1058,67 @@ TEST_CASE(the_policy_is_told_the_braking_limit_of_the_carla_car) {
     REQUIRE(rows->front().size() == static_cast<size_t>(layout.row_float_count));
     const size_t column = static_cast<size_t>(layout.ego_feature_count + 18);
     CHECK_NEAR(rows->front()[column], 2.0 * (7.0 - 5.0) / (11.0 - 5.0) - 1.0, 1e-6);
+}
+
+TEST_CASE(an_acceleration_cap_reaches_the_shadow_env_as_c_acc_only_within_the_trained_range) {
+    // COSIM_ACCEL_LIMIT_MPS2 (ours): SimCosimSettings.conditioning_accel_scale = the cap / 2.5 m/s^2, 1.0 (the
+    // reference's) when unset; every run draws C_acc from [0.666, 1.5]
+    auto run = spc::config_load_run_settings(kGolden + "/run_reference");
+    REQUIRE(run.has_value());
+    spc::CosimCarlaSettings settings;
+    settings.town_bin = "unused.bin";
+    auto plain = spc::cosim_carla_env_setup(run->config, settings);
+    REQUIRE(plain.has_value());
+    CHECK_EQ(plain->cosim.conditioning_accel_scale, 1.0);
+    for (const auto &[cap, accel_scale] : {std::pair{3.75, 1.5}, std::pair{2.0, 0.8}, std::pair{1.7, 0.68}}) {
+        settings.accel_limit_mps2 = cap;
+        auto inside = spc::cosim_carla_env_setup(run->config, settings);
+        REQUIRE(inside.has_value());
+        CHECK_NEAR(inside->cosim.conditioning_accel_scale, accel_scale, 1e-15);
+    }
+    for (double outside : {3.8, 1.6}) {
+        settings.accel_limit_mps2 = outside;
+        auto refused = spc::cosim_carla_env_setup(run->config, settings);
+        REQUIRE(!refused.has_value());
+        CHECK(refused.error().find("is outside the trained acceleration range [1.665, 3.75] m/s^2 (C_acc [0.666, 1.5] "
+                                   "times 2.5 m/s^2)") != std::string::npos);
+    }
+}
+
+TEST_CASE(the_policy_is_told_the_acceleration_cap_of_the_carla_car_as_c_acc) {
+    // The whole shadow ego on the golden route's first tick (a scripted policy in place of the network): the
+    // observation's C_acc column, reward coefficient 16 after the ego features, normalized over the trained range
+    // [0.666, 1.5] to [-1, 1] (fast_observations.h)
+    const auto told_accel_scale = [](std::optional<double> accel_limit_mps2, const std::string &tag) {
+        const std::vector<spc::JsonValue> messages = stream_messages();
+        spc::CosimSettings settings = settings_in(kOutput + "/" + tag);
+        settings.obs_html_dir.clear();
+        settings.world_log_dir.clear();
+        settings.accel_limit_mps2 = accel_limit_mps2;
+        auto rows = std::make_shared<std::vector<std::vector<float>>>();
+        auto created = spc::ShadowEgo::create(kModel, tag, settings, [rows](std::span<const float> row, bool) {
+            rows->emplace_back(row.begin(), row.end());
+            spc::CosimPolicyStep step;
+            step.action = {0.0f, 0.0f};
+            step.action_index = 0;
+            return step;
+        });
+        REQUIRE(created.has_value());
+        spc::ShadowEgo &shadow = **created;
+        auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+        REQUIRE(route.has_value());
+        REQUIRE(shadow.init_route(*route).has_value());
+        auto snapshot = spc::cosim_snapshot_from_json(*spc::json_find(messages[1], "snapshot"));
+        REQUIRE(snapshot.has_value());
+        REQUIRE(shadow.step(*snapshot).has_value());
+        REQUIRE(rows->size() == 1);
+        const spc::ObservationLayout layout = spc::observation_layout(shadow.env_config());
+        REQUIRE(rows->front().size() == static_cast<size_t>(layout.row_float_count));
+        return static_cast<double>(rows->front()[static_cast<size_t>(layout.ego_feature_count + 16)]);
+    };
+    const double low = static_cast<double>(0.666f), high = 1.5;
+    CHECK_NEAR(told_accel_scale(std::nullopt, "accel_unset"), 2.0 * (1.0 - low) / (high - low) - 1.0, 1e-6);
+    CHECK_NEAR(told_accel_scale(3.75, "accel_top"), 1.0, 1e-6);  // C_acc 1.5, the top of the trained range
 }
 
 namespace {

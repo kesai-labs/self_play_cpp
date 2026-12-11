@@ -2303,4 +2303,6 @@ void sim_cosim_constants(SimCosimConstants *constants) {
     constants->accel_long_max = ACCEL_LONG_LIMIT[1];
     constants->max_backward_speed = MAX_BACKWARD_SPEED;
     constants->accel_lat_norm = ACCEL_LAT_LIMIT[1];
+    constants->accel_scale_min = REWARD_BOUNDS[REWARD_COEF_ACC].min_val;
+    constants->accel_scale_max = REWARD_BOUNDS[REWARD_COEF_ACC].max_val;
 }

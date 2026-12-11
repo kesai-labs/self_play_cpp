@@ -38,6 +38,9 @@ struct CosimCarlaSettings {
     std::optional<double> max_speed_mps;        // COSIM_MAX_SPEED_MPS; nullopt: the run's own cap
     std::optional<int> obs_slots_partners_n;    // COSIM_OBS_SLOTS_PARTNERS_N; nullopt: the run's
     std::optional<double> brake_limit_mps2 = std::nullopt;  // COSIM_BRAKE_LIMIT_MPS2 (ours); nullopt: the 5 m/s^2
+    // COSIM_ACCEL_LIMIT_MPS2 (ours): the ego's positive acceleration cap, m/s^2, as C_acc = it / ACCEL_LONG_LIMIT[1];
+    // nullopt: C_acc 1, the reference's 2.5 m/s^2
+    std::optional<double> accel_limit_mps2 = std::nullopt;
     // COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (ours): the reference's unless set
     double perceived_size_margin_m = kCosimPerceivedSizeMarginM;
     double standstill_jerk_deadband_mps3 = kCosimStandstillJerkDeadbandMps3;
@@ -52,8 +55,9 @@ struct CosimEnvSetup {
 // run: the run's settings (TrainerConfig loaded from its config_full.yaml or config.yaml). Refuses a speed cap
 // outside the run's trained C_vel range [base / scale, base * scale] (cosim_max_speed_mps) and a partner slot count
 // below 1, with the reference's messages, and (ours) a braking limit outside the run's trained range
-// [5, env.brake_limit_random_max_mps2], or any for a run trained without that key, and a size margin or a standstill
-// deadband below 0 or not finite.
+// [5, env.brake_limit_random_max_mps2], or any for a run trained without that key, an acceleration cap outside the
+// trained C_acc range times 2.5 m/s^2 ([1.665, 3.75]), and a size margin or a standstill deadband below 0 or not
+// finite.
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
                                                                 const CosimCarlaSettings &settings);
 
