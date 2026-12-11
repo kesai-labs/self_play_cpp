@@ -1685,7 +1685,25 @@ what-ifs below change rows that were recorded: open loop only.
   and 17 ended "blocked" at InvadingTurn_1 after 324.5 and 315.5 s of game time (DS 4.82 each), so they never came to
   the turn: told 0.46 m to spare, the ego asked to creep forward for 150 s with a longitudinal action of 0.29 to 0.36,
   below the standstill deadband's 0.375 (1.5 m/s^3), which zeroed it (section "Oncoming cars that invade the ego's
-  lane", its last point). The other 18 runs: pending.
+  lane", its last point). The job ended after 1 h 0 min 38 s; its folder is copied to
+  `experiments/scratch/size_margin/results_15015/` (`summary.py` beside it prints the comparison):
+
+  | Seed 0, 20 route runs | Job 14998 (0.2 m) | Job 15015 (0.05 m) |
+  |---|---|---|
+  | Driving score, route completion, penalty | 5.42, 12.18 %, 0.710 | 7.70, 9.44 %, 0.904 |
+  | Km driven | 30.35 | 23.19 |
+  | Per km: collisions with vehicles, layout, pedestrians | 0.461, 0.099, 0 | 0.043, 0.086, 0.043 |
+  | Per km: outside the route's lanes, deviations, blocked | 0.264, 0.560, 0.099 | 0.561, 0.690, 0.172 |
+  | Per km: stop signs, scenario timeouts | 0.165, 0.527 | 0.043, 0 |
+  | Runs ending deviated, blocked | 17, 3 | 16, 4 |
+
+  The higher score comes from fewer infractions in shorter runs, not from getting further. Further: routes 5 and 15
+  past the junction of stop signs (RC 1.79 to 8.04 and 8.03), 9 and 19 (1.31 to 13.51 and 13.53), 12 past
+  BlockedIntersection_1 and the T-junction (3.49 to 25.49). Shorter: 7 and 17 (31.45 to 4.97, above), 16 blocked at
+  an InvadingTurn too (45.76 to 8.61), 4 and 14 (7.11 to 1.45: at their first junction, 35 s in, the ego turns left
+  off the route, heading -90° to -29°, not looked into), 2 (15.82 to 3.49: a loop at BlockedIntersection_1, where
+  job 14998 had 1 of 6 and job 15001 3 of 6 runs deviate). The last right turn of route 7 was not reached. One seed,
+  and twin routes may part ways (2 and 12): no conclusion on the margin alone.
 - **Job 15017** (2026-12-11 18:09, `dev`, rtx-01, `WORKERS=3`, 12 CPUs, 36 GB, no GPU, 4 h at most; user: "Try to
   lower the deadband to 0 plus the padding to 0 and queue an ablation on Town 13 val with 1 seed."): seed 0 from the
   scratch tree `experiments/scratch/trees/deadband0_margin0`, the clone's fb52d34 (with `COSIM_SLIP_FORWARD_ONLY`, on
@@ -1782,3 +1800,42 @@ for future training runs to only request the ressources they need".
   `WORKERS`). Jobs 15010 and 15012 keep the request they were submitted with (Slurm keeps the script of a pending job).
 - Not known: the job's peak memory (`sacct` records no `MaxRSS` here) and its CPU time (`TotalCPU` gives 9 h for job
   14998, which does not count the CARLA servers); 12 GB a route run is the ratio jobs 14772, 14799 and 14998 ran with.
+
+## Bicycles shown at their true size (job 15018, 2026-12-11)
+
+User, 2026-12-11: "I saw some scenarios on the Town13 eval where the model failed to overtake bicycles in the bicycle
+scenario. I want to know whether we increase the size of bicycles in eval on Town 13", then "since we now train in log
+replay the policy should have experienced smaller bicycles in its data also pedestrians. So do you think we can turn
+this setting of now?", and to the answer (yes for bicycles, no for walkers, one setting for both): "So you suggest
+splitting the setting for bicycles and pedestrians and turning it off for bicycles on Town 13? If yes do it and queue
+a one seed Town 13 eval run with this change + all the other fixes we did today".
+
+- **What was measured** (`eval/cosim/README.md`, "Eval adjustments", has the numbers): the CARLA path padded every
+  walker's and two-wheeler's box by `COSIM_VRU_SIZE_PAD_M`'s 0.8 m in length and width (the reference's, because
+  self-play spawns nothing smaller than 0.8 x 0.8 m). Log replay (a fifth of the training rows) shows nuPlan's and
+  NuRec's cyclists at their logged boxes (`experiments/log_replay_store_local`, a sample: 1.2-2.5 x 0.7-1.1 m) and
+  its pedestrians at 0.5-0.9 m; the observation has no type column. CARLA 0.9.15's boxes, read from spawned actors on
+  the dev PC (`CARLA_0.9.15`, `-nullrhi`): HazardAtSideLane's bicycles crossbike 1.51 x 0.87, century 1.66 x 0.58,
+  omafiets 1.84 x 0.66 (padded 2.31-2.64 x 1.38-1.67), walkers 0.38 x 0.38 (5 of 51: 0.50). The scenario rides its
+  bicycles 0.55 x half the lane width right of the centre: padded, their inner edge is 0.13-0.27 m from the lane's
+  centre, unpadded 0.52-0.67 m. Self-play's scripted pedestrians are 1.0-1.5 m ("CARLA walker box plus the 0.8 m eval
+  VRU pad", `sim/drive/constants.h`), so unpadded CARLA walkers would be smaller than any pedestrian in training.
+  Scripts: the session's scratchpad only (a store reader of `sim/replay_store_format.h` and a CARLA probe).
+- **The change** (uncommitted on the dev PC): the server's `COSIM_TWO_WHEELER_SIZE_PAD_M`
+  (`CosimSettings::two_wheeler_size_pad_m`; unset or empty: the walkers' pad, the reference's), printed by
+  `--print-settings` into `run_info.txt` and in the start-up line when set; `eval_longest6_v2.sh` sets 0 for
+  `BENCHMARK=town13_val` (`DEFAULT_TWO_WHEELER_SIZE_PAD_M`; another value names the folder `_twowheelerpad<value>`);
+  `eval_longest6_v1.sh` passes it on and tags it. Tests: `test_cosim_shadow`
+  (`walkers_and_two_wheelers_are_shown_padded_and_two_wheelers_can_have_a_pad_of_their_own`: a car, a walker and
+  the century ahead of the ego, the boxes read back from the policy's observation row; the settings case),
+  `eval/tests/spc/test_carla_v2_job.py` (the defaults per benchmark, the folder names, refused values).
+- **Job 15018** (18:45, `dev`, rtx-02, `WORKERS=3`, 12 CPUs, 36 GB, no GPU, 4 h at most; approval in
+  `docs/cluster.md` section 9.2): seed 0 (20 route runs) from the scratch tree `experiments/scratch/trees/bike_pad`
+  (the clone's c4025be, with every Town13 default of the day: static props, parked cars, reverse gear, the heading
+  while backing up, and `experiments/scratch/bike_pad/bike_pad.patch`, the 11 changed files checked by
+  `bike_pad.sha256`), the model copy `experiments/scratch/town13_tryout/k_0151_1000`, no wandb report. Not
+  included: the size margin and the standstill deadband of jobs 15015 and 15017 (ablations). Its control is job
+  14998's seed 0, which ran at 0b528ac, without the heading fix of 5992bc7: a difference is not the pad's alone.
+  After the upload two slips were fixed on the dev PC only, neither of which changes what runs: a space the edit had
+  dropped in `eval_longest6_v2.sh` (`||{` before the town13_val routes check, which bash reads the same) and the
+  wording of a comment in `cosim_shadow.hpp`. Result: pending.

@@ -132,6 +132,14 @@ approval of exactly this:
   `experiments/scratch/size_margin/deadband0_margin0.patch`), the model copy, `dev` on `rtx-01` with 12 CPUs and 36 GB,
   no GPU, 3 route runs at a time (37 GB was the most any node had free), 4 hours at most, no wandb report. Used up by
   that job;
+- (user, 2026-12-11, after the finding that log replay trains on cyclists at their logged size, in whose range CARLA's
+  bicycles lie unpadded: "So you suggest splitting the setting for bicycles and pedestrians and turning it off for
+  bicycles on Town 13? If yes do it and queue a one seed Town 13 eval run with this change + all the other fixes we
+  did today") one Town13 validation of `k_0151_1000`, seed 0 (20 route runs), with `COSIM_TWO_WHEELER_SIZE_PAD_M` at
+  Town13's new default 0: the scratch tree `experiments/scratch/trees/bike_pad` (the clone's `c4025be` with
+  `experiments/scratch/bike_pad/bike_pad.patch`, checked by `bike_pad.sha256`), the model copy, `dev` with 12 CPUs
+  and 36 GB, no GPU, 3 route runs at a time, 4 hours at most, no wandb report: job 15018 (rtx-02). Used up by that
+  job;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

@@ -306,7 +306,21 @@ processes: 384 workers with their servers take 207 GB (job 12991, beside 89 GB o
   `startup_jerk_cap_seconds` = 1.5 s): nuPlan's `ego_lon_jerk` extrapolates at the trajectory edges, so the policy's
   full +4 m/s^3 ramp reads 5.0 m/s^3 (bound 4.13) when it starts at t = 0.
 - **Eval adjustments:** `vru_size_pad_m` (0.8 m added to pedestrian and bicycle boxes in the policy's observation:
-  training spawns nothing below 0.8 x 0.8 m; nuPlan scores the true boxes), `obs_lane_width_clip_min_m` /
+  self-play spawns nothing below 0.8 x 0.8 m and its scripted pedestrians at 1.0 to 1.5 m; nuPlan scores the true
+  boxes; the CARLA evaluations pad the same, `COSIM_VRU_SIZE_PAD_M`). Since log replay (2026-12-07) training also
+  shows VRUs at their logged sizes, unpadded (the observation has no type column, size and motion are the cues).
+  Measured 2026-12-11 on `experiments/log_replay_store_local` (200 nuPlan tapes, 1,739 NuRec ones), per track,
+  length x width p5-p95: nuPlan cyclists 1.20-2.54 x 0.71-1.09 m (median 1.89 x 0.86), pedestrians 0.66-0.94 x
+  0.69-0.84; NuRec cyclists 1.64-2.11 x 0.67-0.91 (1.85 x 0.75), pedestrians 0.50-0.76 x 0.61-0.77. A cyclist within
+  30 m of the logged ego in 6 % of replay frames, ahead in its path (|lateral| < 2.5 m) in 0.4 % (nuPlan) and 0.75 %
+  (NuRec). CARLA 0.9.15's boxes (spawned on the dev PC): crossbike 1.51 x 0.87, century 1.66 x 0.58, omafiets 1.84 x
+  0.66 (the three of HazardAtSideLane), motorbikes 1.82-2.35 x 0.77-0.87, walkers 0.38 x 0.38 (five of 51: 0.50).
+  So CARLA's two-wheelers lie in the cyclists' range unpadded and beyond it padded (2.31-2.64 x 1.38-1.67 m), while
+  its walkers are smaller than any pedestrian in training unpadded. HazardAtSideLane rides its bicycles
+  0.55 x half the lane width right of the centre (0.96 m on 3.5 m): their inner edge is 0.52-0.67 m from the centre,
+  padded 0.13-0.27 m. Hence the CARLA path's `COSIM_TWO_WHEELER_SIZE_PAD_M` (`src/cosim/README.md`; unset: the walkers'
+  pad), 0 on Town13 validation (user, 2026-12-11; `eval/README.md`); nuPlan and AlpaSim keep one pad for both.
+  `obs_lane_width_clip_min_m` /
   `_max_m` (2.85-4.4 m, the CARLA training maps' range; nuPlan's connectors reach 50 m), `stop_signs_enabled: false`
   (the city bins export TURN_STOP zones as stop signs).
 - **City bins** (`nuplan__<map>.bin` in `city_bin_dir`) carry lane graphs (123Drive's bin_factory: directed Dijkstra

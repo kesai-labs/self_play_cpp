@@ -94,6 +94,7 @@ int main(int argc, char **argv) {
             {"COSIM_PEDAL_YELLOW_MARGIN", "1"},  {"COSIM_PEDAL_REVERSE", "0"},
             {"COSIM_SLIP_FORWARD_ONLY", "0"},    // ours; 0: the reference's travel heading at every speed
             {"COSIM_BRAKE_LIMIT_MPS2", ""},      // ours; empty: the reference's 5 m/s^2
+            {"COSIM_TWO_WHEELER_SIZE_PAD_M", ""},  // ours; empty: COSIM_VRU_SIZE_PAD_M's, the reference's
             {"COSIM_TOWN_BIN_DIR", default_town_bin_dir()},
         };
         for (const auto &[name, fallback] : defaults) {

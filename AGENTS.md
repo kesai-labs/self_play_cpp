@@ -303,15 +303,15 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **Job 15015: the Town13 validation of `k_0151_1000`, seed 0, with the ego's size margin at 0.05 m** (user,
-  2026-12-11; `dev`, rtx-02, 3 workers, 12 CPUs, 36 GB; scratch tree `size_margin`, the reference's 0.2 m in
-  `kCosimEvalOverrides`): route 7 seed 0 gives up a right turn that its padded box does not fit. Results in the
-  same folder as job 15014's; compare with job 14998's seed 0. `docs/history/town13_val.md`, "The last right turn of
-  route 7 seed 0 and the ego's size margin".
-- **Job 15017: the same with the standstill deadband and the size margin both at 0** (user, 2026-12-11; `dev`,
-  rtx-01, 3 workers, 12 CPUs, 36 GB; scratch tree `deadband0_margin0`: commit fb52d34, with the backward-driving fix,
-  and the reference's 1.5 m/s^3 and 0.2 m set to 0): job 15015's routes 7 and 17 stood at InvadingTurn_1 asking to
-  creep forward below the deadband. Same results folder and section.
+- **Job 15017: Town13 seed 0 of `k_0151_1000` with the standstill deadband and the ego's size margin at 0** (user,
+  2026-12-11; `dev`, rtx-01, 3 workers; scratch tree `deadband0_margin0`: fb52d34 with the reference's 1.5 m/s^3 and
+  0.2 m set to 0). Job 15015 (margin 0.05 alone, at 0b528ac) is done: DS 7.70 against 14998's 5.42, RC 9.44 against
+  12.18 %, routes 7 and 17 blocked at InvadingTurn_1 below the deadband. `docs/history/town13_val.md`, "The last right
+  turn of route 7 seed 0 and the ego's size margin".
+- **Job 15018: Town13 seed 0 of `k_0151_1000` with bicycles shown unpadded** (user, 2026-12-11; `dev`, rtx-02, 3
+  workers; scratch tree `bike_pad`: c4025be, all the day's Town13 defaults, plus `COSIM_TWO_WHEELER_SIZE_PAD_M`, 0 on
+  Town13, walkers keep 0.8). Uncommitted on the dev PC (the server, both CARLA jobs, tests, docs); compare with job
+  14998's seed 0. `docs/history/town13_val.md`, "Bicycles shown at their true size (job 15018)".
 
 Open, the newest first:
 

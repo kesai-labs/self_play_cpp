@@ -796,7 +796,8 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     const std::string towns = std::string(SPC_REPO_ROOT) + "/maps/carla";
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_PEDAL_REVERSE",
-                             "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TOWN_BIN_DIR",
+                             "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M",
+                             "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
                              "COSIM_OBS_HTML_MAX_PARTS", "COSIM_OBS_HTML_COMPACT", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
         ::unsetenv(name);
@@ -807,6 +808,8 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK_EQ(*defaults->obs_slots_partners_n, 40);
     CHECK(defaults->zero_partner_stopped_time && defaults->pedal_yellow_margin && defaults->obs_html_render);
     CHECK_EQ(defaults->vru_size_pad_m, 0.8);
+    CHECK(!defaults->two_wheeler_size_pad_m);                     // the reference: a two-wheeler padded as a walker
+    CHECK_EQ(spc::cosim_two_wheeler_pad_m(*defaults), 0.8);
     CHECK_EQ(defaults->obs_html_max_steps, 12000);
     CHECK_EQ(defaults->obs_html_max_parts, 1);  // the reference: a route's first obs_html_max_steps ticks
     CHECK_EQ(defaults->obs_html_compact, 0);    // the reference: every agent slot and traffic control in a frame
@@ -824,6 +827,28 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     ::unsetenv("COSIM_ZERO_PARTNER_STOPPED_TIME");
     ::setenv("COSIM_VRU_SIZE_PAD_M", "-1", 1);
     CHECK(!spc::cosim_settings_from_environment(towns).has_value());
+    ::setenv("COSIM_VRU_SIZE_PAD_M", "0.5", 1);
+    auto walker_pad = spc::cosim_settings_from_environment(towns);
+    REQUIRE(walker_pad.has_value());
+    CHECK_EQ(spc::cosim_two_wheeler_pad_m(*walker_pad), 0.5);  // unset: the two-wheelers follow the walkers' pad
+    ::setenv("COSIM_TWO_WHEELER_SIZE_PAD_M", "0", 1);
+    auto two_wheeler_pad = spc::cosim_settings_from_environment(towns);
+    REQUIRE(two_wheeler_pad.has_value());
+    CHECK_EQ(two_wheeler_pad->vru_size_pad_m, 0.5);
+    REQUIRE(two_wheeler_pad->two_wheeler_size_pad_m.has_value());
+    CHECK_EQ(*two_wheeler_pad->two_wheeler_size_pad_m, 0.0);
+    CHECK_EQ(spc::cosim_two_wheeler_pad_m(*two_wheeler_pad), 0.0);
+    ::setenv("COSIM_TWO_WHEELER_SIZE_PAD_M", "", 1);  // empty text: unset
+    auto empty_two_wheeler_pad = spc::cosim_settings_from_environment(towns);
+    REQUIRE(empty_two_wheeler_pad.has_value());
+    CHECK(!empty_two_wheeler_pad->two_wheeler_size_pad_m);
+    for (const char *refused_pad : {"-0.1", "abc", "inf", "nan"}) {
+        ::setenv("COSIM_TWO_WHEELER_SIZE_PAD_M", refused_pad, 1);
+        auto refused_settings = spc::cosim_settings_from_environment(towns);
+        REQUIRE(!refused_settings.has_value());
+        CHECK(refused_settings.error().starts_with("COSIM_TWO_WHEELER_SIZE_PAD_M"));
+    }
+    ::unsetenv("COSIM_TWO_WHEELER_SIZE_PAD_M");
     ::unsetenv("COSIM_VRU_SIZE_PAD_M");
     ::setenv("COSIM_OBS_SLOTS_PARTNERS_N", "0", 1);
     CHECK(!spc::cosim_settings_from_environment(towns).has_value());
@@ -991,6 +1016,94 @@ TEST_CASE(the_policy_is_told_the_braking_limit_of_the_carla_car) {
     REQUIRE(rows->front().size() == static_cast<size_t>(layout.row_float_count));
     const size_t column = static_cast<size_t>(layout.ego_feature_count + 18);
     CHECK_NEAR(rows->front()[column], 2.0 * (7.0 - 5.0) / (11.0 - 5.0) - 1.0, 1e-6);
+}
+
+namespace {
+
+// The boxes (length, width in m, sorted) of the partner rows in the policy's observation on the golden route's first
+// tick, with three partners 8, 14 and 20 m ahead of the ego in place of the stream's: a car of 4.0 x 1.8 m, a walker
+// of CARLA's most common box (0.38 x 0.38 m) and the bicycle vehicle.diamondback.century (1.66 x 0.58 m), as the
+// agent sends them (cosim/carla_agent.py: extents, then is walker, is two-wheeler, actor id).
+std::vector<std::pair<double, double>> told_partner_boxes(const spc::CosimSettings &settings, const std::string &tag) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    auto rows = std::make_shared<std::vector<std::vector<float>>>();
+    auto created = spc::ShadowEgo::create(kModel, tag, settings, [rows](std::span<const float> row, bool) {
+        rows->emplace_back(row.begin(), row.end());
+        spc::CosimPolicyStep step;
+        step.action = {0.0f, 0.0f};
+        step.action_index = 0;
+        return step;
+    });
+    REQUIRE(created.has_value());
+    spc::ShadowEgo &shadow = **created;
+    auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+    REQUIRE(route.has_value());
+    REQUIRE(shadow.init_route(*route).has_value());
+    auto snapshot = spc::cosim_snapshot_from_json(*spc::json_find(messages[1], "snapshot"));
+    REQUIRE(snapshot.has_value());
+    const spc::CarlaActorState &ego = snapshot->ego;
+    const double yaw_rad = ego[3] * std::numbers::pi / 180.0;
+    struct Partner {
+        double extent_x, extent_y, is_walker, is_two_wheeler, ahead_m;
+    };
+    const Partner partners[] = {{2.0, 0.9, 0.0, 0.0, 8.0}, {0.19, 0.19, 1.0, 0.0, 14.0}, {0.83, 0.29, 0.0, 1.0, 20.0}};
+    snapshot->partners.clear();
+    double actor_id = 9001.0;
+    for (const Partner &partner : partners) {
+        spc::CarlaPartnerRow row{};  // standing, heading as the ego, on its ground
+        row[0] = ego[0] + partner.ahead_m * std::cos(yaw_rad);
+        row[1] = ego[1] + partner.ahead_m * std::sin(yaw_rad);
+        row[2] = ego[2];
+        row[3] = ego[3];
+        row[10] = route->ego.box_z;
+        row[11] = partner.extent_x;
+        row[12] = partner.extent_y;
+        row[13] = route->ego.extent[2];
+        row[14] = partner.is_walker;
+        row[15] = partner.is_two_wheeler;
+        row[16] = actor_id++;
+        snapshot->partners.push_back(row);
+    }
+    REQUIRE(shadow.step(*snapshot).has_value());
+    REQUIRE(rows->size() == 1);
+    const spc::ObservationLayout layout = spc::observation_layout(shadow.env_config());
+    const SimEnvConfig &env = shadow.env_config();
+    std::vector<std::pair<double, double>> boxes;
+    for (int slot = 0; slot < layout.partner_slot_count; ++slot) {
+        const auto at = static_cast<size_t>(layout.ego_feature_count + layout.context_feature_count
+                                            + slot * layout.partner_feature_count);
+        const double length = rows->front()[at + 3] * env.obs_norm_veh_length_m;
+        const double width = rows->front()[at + 4] * env.obs_norm_veh_width_m;
+        if (length != 0.0 || width != 0.0) boxes.emplace_back(length, width);
+    }
+    REQUIRE(shadow.finish().has_value());
+    std::ranges::sort(boxes);
+    return boxes;
+}
+
+void check_boxes(const std::vector<std::pair<double, double>> &told, std::vector<std::pair<double, double>> expected) {
+    std::ranges::sort(expected);
+    REQUIRE(told.size() == expected.size());
+    for (size_t k = 0; k < told.size(); ++k) {
+        CHECK_NEAR(told[k].first, expected[k].first, 1e-5);
+        CHECK_NEAR(told[k].second, expected[k].second, 1e-5);
+    }
+}
+
+}  // namespace
+
+TEST_CASE(walkers_and_two_wheelers_are_shown_padded_and_two_wheelers_can_have_a_pad_of_their_own) {
+    // COSIM_VRU_SIZE_PAD_M pads a walker's and a two-wheeler's box alike, a car's never (the reference);
+    // COSIM_TWO_WHEELER_SIZE_PAD_M (ours; 0 on Town13 validation, user 2026-12-11) gives the two-wheelers their own
+    spc::CosimSettings settings = settings_in(kOutput + "/vru_pad");
+    settings.obs_html_dir.clear();
+    settings.world_log_dir.clear();
+    check_boxes(told_partner_boxes(settings, "route_vru_pad"), {{4.0, 1.8}, {1.18, 1.18}, {2.46, 1.38}});
+    settings.two_wheeler_size_pad_m = 0.0;
+    check_boxes(told_partner_boxes(settings, "route_two_wheeler_pad_0"), {{4.0, 1.8}, {1.18, 1.18}, {1.66, 0.58}});
+    settings.two_wheeler_size_pad_m = 0.3;
+    settings.vru_size_pad_m = 0.0;
+    check_boxes(told_partner_boxes(settings, "route_walker_pad_0"), {{4.0, 1.8}, {0.38, 0.38}, {1.96, 0.88}});
 }
 
 TEST_CASE(the_network_drives_the_golden_route_like_the_reference) {

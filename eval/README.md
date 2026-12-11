@@ -266,6 +266,16 @@ table and replay pages, and the headline number is the mean driving score over t
   ticks (the car itself on 0.1 %). With the setting the slip is added only forwards, faded in up to 0.5 m/s
   (`cosim/README.md`, "The reverse gear"). `run_info.txt` has the line `slip_forward_only 1`; the results folder's
   name gets `_slipalways` here for 0 and `_slipforward` on longest6 for 1.
+- **Bicycles are shown their true box: `COSIM_TWO_WHEELER_SIZE_PAD_M`, 0 by default on Town13** (user, 2026-12-11,
+  on bicycles of HazardAtSideLane the policy failed to overtake: "So you suggest splitting the setting for bicycles
+  and pedestrians and turning it off for bicycles on Town 13? If yes do it"; unset on longest6 and in the server,
+  where a two-wheeler is padded as a walker, by `COSIM_VRU_SIZE_PAD_M`'s 0.8 m). The scenario's bicycles are 1.51 to
+  1.84 m long and 0.58 to 0.87 m wide, which the pad made 2.31 to 2.64 by 1.38 to 1.67 m: wider than 95 % of the
+  logged cyclists that log replay trains on (nuPlan and NuRec: 1.2 to 2.5 by 0.7 to 1.1 m), and its inner edge
+  0.13 to 0.27 m from the lane's centre where the bicycle's is 0.52 to 0.67 m (`cosim/README.md`, "Eval
+  adjustments"). Walkers keep the pad: CARLA's 0.38 m walkers are smaller than any pedestrian in training.
+  `run_info.txt` has the line `two_wheeler_size_pad_m 0`; another value names the results folder
+  (`_twowheelerpad<value>`, on longest6 any).
 - **The car's braking limit** (`COSIM_BRAKE_LIMIT_MPS2`, not in the reference; unset: 5 m/s^2, on both benchmarks)
   tells the policy how hard its car can brake and lets the shadow env brake that hard (the policy server's setting,
   `src/cosim/README.md`), for a run trained with `env.brake_limit_random_max_mps2` and within [5, that value]: for

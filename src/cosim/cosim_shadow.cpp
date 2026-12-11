@@ -134,6 +134,18 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
     if (!pad) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M: {}", pad.error()));
     if (!(*pad >= 0.0)) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M must be >= 0, got {}", *pad));
     settings.vru_size_pad_m = *pad;
+    // not in the reference: unset or empty pads a two-wheeler as a walker (COSIM_VRU_SIZE_PAD_M)
+    if (const std::string two_wheeler_pad = environment("COSIM_TWO_WHEELER_SIZE_PAD_M").value_or("");
+        !two_wheeler_pad.empty()) {
+        auto value = python_float(two_wheeler_pad);
+        if (!value) return std::unexpected(std::format("COSIM_TWO_WHEELER_SIZE_PAD_M: {}", value.error()));
+        if (!(std::isfinite(*value) && *value >= 0.0)) {
+            return std::unexpected(std::format(
+                "COSIM_TWO_WHEELER_SIZE_PAD_M must be a number of metres >= 0 (unset: COSIM_VRU_SIZE_PAD_M's), got '{}'",
+                two_wheeler_pad));
+        }
+        settings.two_wheeler_size_pad_m = *value;
+    }
     const std::string slots = environment("COSIM_OBS_SLOTS_PARTNERS_N").value_or("40");
     if (slots.empty()) {
         settings.obs_slots_partners_n.reset();
@@ -402,6 +414,11 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                  town, python_float_repr(tick_dt_), python_float_repr(dt_), route_goals_.size(), max_speed_mps,
                  max_speed_mps / env.base_max_speed_mps, settings_.zero_partner_stopped_time ? 1 : 0,
                  settings_.vru_size_pad_m);
+    if (settings_.two_wheeler_size_pad_m) {  // ours: the reference pads a two-wheeler as a walker
+        std::println("[opengigaflow_agent] two_wheeler_size_pad_m={:g}: a two-wheeler's box is padded by this, a "
+                     "walker's by vru_size_pad_m",
+                     *settings_.two_wheeler_size_pad_m);
+    }
     if (settings_.pedal_reverse) {
         std::println("[opengigaflow_agent] pedal_reverse=1: a standing ego backs up when the policy asks for it, "
                      "down to {} m/s",
@@ -524,8 +541,9 @@ std::expected<void, std::string> ShadowEgo::sync(const CosimSnapshot &snapshot) 
             // walkers keep their counter: held at 0, a walker that stays standing reads as about to cross forever
             stopped_s[j] = static_cast<float>(settings_.zero_partner_stopped_time && !(row[kIsWalker] > 0.0) ? 0.0
                                                                                                              : seconds);
-            const bool is_vru = row[kIsWalker] > 0.0 || row[kIsTwoWheeler] > 0.0;
-            const double pad = is_vru ? settings_.vru_size_pad_m : 0.0;
+            const double pad = row[kIsWalker] > 0.0      ? settings_.vru_size_pad_m
+                               : row[kIsTwoWheeler] > 0.0 ? cosim_two_wheeler_pad_m(settings_)
+                                                          : 0.0;
             length[j] = static_cast<float>(std::max(2.0 * row[kExtentX], kMinPartnerSizeM) + pad);
             width[j] = static_cast<float>(std::max(2.0 * row[kExtentY], kMinPartnerSizeM) + pad);
             is_walker[j] = row[kIsWalker] > 0.0 ? 1.0f : 0.0f;

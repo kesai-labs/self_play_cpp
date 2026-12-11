@@ -47,7 +47,15 @@ inline constexpr double kSlipWholeForwardSpeedMps = 0.5;
 struct CosimSettings {
     std::optional<double> max_speed_mps = 30.0;      // COSIM_MAX_SPEED_MPS; empty text: the run's own cap
     bool zero_partner_stopped_time = true;           // COSIM_ZERO_PARTNER_STOPPED_TIME
-    double vru_size_pad_m = 0.8;                     // COSIM_VRU_SIZE_PAD_M
+    // COSIM_VRU_SIZE_PAD_M: added to the length and the width of a walker's box, and of a two-wheeler's unless
+    // two_wheeler_size_pad_m is set, in the policy's observation (the reference's eval hack: self-play spawns nothing
+    // below 0.8 x 0.8 m). CARLA scores the true boxes.
+    double vru_size_pad_m = 0.8;
+    // COSIM_TWO_WHEELER_SIZE_PAD_M (ours, not in the reference): the same for a two-wheeler (a bicycle or a motorbike:
+    // an actor of two wheels); unset or empty: vru_size_pad_m, the reference's. Log replay trains on nuPlan's and
+    // NuRec's cyclists at their logged boxes, in whose range CARLA's bicycles lie unpadded, not padded
+    // (eval/cosim/README.md, "Eval adjustments"); 0 on Town13 validation (user, 2026-12-11).
+    std::optional<double> two_wheeler_size_pad_m;
     std::optional<int> obs_slots_partners_n = 40;    // COSIM_OBS_SLOTS_PARTNERS_N; empty text: the run's
     bool pedal_yellow_margin = true;                 // COSIM_PEDAL_YELLOW_MARGIN
     // COSIM_PEDAL_REVERSE (not in the reference at the port's commit; its own setting of that name until its commit
@@ -85,6 +93,10 @@ struct CosimSettings {
     std::string world_log_dir;                       // COSIM_WORLD_LOG; empty: none
 };
 
+// What a two-wheeler's box is padded by in the policy's observation: two_wheeler_size_pad_m, else vru_size_pad_m.
+inline double cosim_two_wheeler_pad_m(const CosimSettings &settings) {
+    return settings.two_wheeler_size_pad_m.value_or(settings.vru_size_pad_m);
+}
 // The settings from the process environment, with the reference's checks and messages. default_town_bin_dir: the
 // folder COSIM_TOWN_BIN_DIR stands for when it is unset or empty (spc_cosim_server: maps/carla of this repository).
 std::expected<CosimSettings, std::string> cosim_settings_from_environment(const std::string &default_town_bin_dir);

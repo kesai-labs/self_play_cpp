@@ -20,7 +20,7 @@ NOT_INHERITED = {
     "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
     "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
     "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
-    "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2",
+    "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_VRU_SIZE_PAD_M",
 }
 
 ROUTES_XML = """<routes>
@@ -177,6 +177,7 @@ def carla_v2_job(tmp_path):
         "            f\"reverse={os.environ.get('COSIM_PEDAL_REVERSE', '<unset>')}|\"\n"
         "            f\"slip={os.environ.get('COSIM_SLIP_FORWARD_ONLY', '<unset>')}|\"\n"
         "            f\"brake={os.environ.get('COSIM_BRAKE_LIMIT_MPS2', '<unset>')}|\"\n"
+        "            f\"two_wheeler_pad={os.environ.get('COSIM_TWO_WHEELER_SIZE_PAD_M', '<unset>')}|\"\n"
         "            f\"replay={os.environ.get('COSIM_OBS_HTML_COMPACT', '<unset>')},\"\n"
         "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_STEPS', '<unset>')},\"\n"
         "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_PARTS', '<unset>')}|\"\n"
@@ -210,7 +211,8 @@ def carla_v2_job(tmp_path):
         'echo "zero_partner_stopped_time ${COSIM_ZERO_PARTNER_STOPPED_TIME-1}"\n'
         'echo "pedal_reverse ${COSIM_PEDAL_REVERSE-0}"\n'
         'echo "slip_forward_only ${COSIM_SLIP_FORWARD_ONLY-0}"\n'
-        'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n',
+        'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n'
+        'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-}"\n',
     )
 
     port_locks = tmp_path / "port_locks"  # never the node's /dev/shm, where real jobs hold their port ranges
@@ -793,6 +795,49 @@ def test_the_slip_is_forward_only_on_town13_val_and_at_every_speed_on_longest6(
     assert calls
     for call in calls:
         assert call_fields(call)["slip"] == expected, call
+
+
+@pytest.mark.parametrize(
+    "benchmark, folder, setting, expected, tag",
+    [
+        ("town13_val", "carla_town13_val", None, "0", None),  # the benchmark's own default: the true box
+        ("town13_val", "carla_town13_val", "", "0", None),  # empty text is unset
+        ("town13_val", "carla_town13_val", "0", "0", None),
+        ("town13_val", "carla_town13_val", "0.8", "0.8", "_twowheelerpad0.8_"),  # the reference's pad
+        ("longest6", "carla_longest6_v2", None, "", None),  # the walkers' pad, as every longest6 result so far
+        ("longest6", "carla_longest6_v2", "0", "0", "_twowheelerpad0_"),
+    ],
+)
+def test_a_two_wheeler_is_shown_its_true_box_on_town13_val_and_padded_as_a_walker_on_longest6(
+    carla_v2_job, benchmark, folder, setting, expected, tag
+):
+    """COSIM_TWO_WHEELER_SIZE_PAD_M (the policy server's option: a two-wheeler's box padded by its own value instead
+    of the walkers' COSIM_VRU_SIZE_PAD_M; user, 2026-12-11: "turning it off for bicycles on Town 13") reaches every
+    evaluator, and with it the server the agent starts. run_info.txt has the value the server reads (empty: the
+    walkers' pad), and a results folder of a run that differs from its benchmark's default says so in its name."""
+    settings = {} if setting is None else {"COSIM_TWO_WHEELER_SIZE_PAD_M": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "twowheelerpad" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    assert f"two_wheeler_size_pad_m {expected}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["two_wheeler_pad"] == expected, call
+
+
+@pytest.mark.parametrize("value", ["abc", "-1", "0,5", "1e1", "inf"])
+def test_a_two_wheeler_pad_that_is_not_a_number_of_metres_is_refused(carla_v2_job, value):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_TWO_WHEELER_SIZE_PAD_M=value)
+    assert res.returncode != 0
+    assert f'COSIM_TWO_WHEELER_SIZE_PAD_M="{value}" must be a number of metres >= 0' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
 
 
 def test_a_slip_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
