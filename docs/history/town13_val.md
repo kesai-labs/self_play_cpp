@@ -1681,8 +1681,18 @@ what-ifs below change rows that were recorded: open loop only.
   tree `experiments/scratch/trees/size_margin` (the clone's 0b528ac with `experiments/scratch/size_margin/size_margin_005.patch`:
   the margin at 0.05 m, and the server's start-up line in `evaluators.log` prints the margin in effect), the model
   copy `experiments/scratch/town13_tryout/k_0151_1000`, no wandb report. Three workers because no node had more than
-  37 GB free for Slurm (job 14998's seed-0 runs would take 1.1 h so). Its control: job 14998's seed-0 runs. Result:
-  pending.
+  37 GB free for Slurm (job 14998's seed-0 runs would take 1.1 h so). Its control: job 14998's seed-0 runs. Routes 7
+  and 17 ended "blocked" at InvadingTurn_1 after 324.5 and 315.5 s of game time (DS 4.82 each), so they never came to
+  the turn: told 0.46 m to spare, the ego asked to creep forward for 150 s with a longitudinal action of 0.29 to 0.36,
+  below the standstill deadband's 0.375 (1.5 m/s^3), which zeroed it (section "Oncoming cars that invade the ego's
+  lane", its last point). The other 18 runs: pending.
+- **Job 15017** (2026-12-11 18:09, `dev`, rtx-01, `WORKERS=3`, 12 CPUs, 36 GB, no GPU, 4 h at most; user: "Try to
+  lower the deadband to 0 plus the padding to 0 and queue an ablation on Town 13 val with 1 seed."): seed 0 from the
+  scratch tree `experiments/scratch/trees/deadband0_margin0`, the clone's fb52d34 (with `COSIM_SLIP_FORWARD_ONLY`, on
+  for Town13) and `experiments/scratch/size_margin/deadband0_margin0.patch`: `eval_standstill_jerk_deadband_mps3` and
+  `eval_perceived_size_margin_m` at 0 in `kCosimEvalOverrides` (the reference's 1.5 and 0.2; a deadband of 0 zeroes
+  nothing, `drive.h`), both printed in the server's start-up line. Model copy and results folder as job 15015's. Not
+  a clean ablation of the two settings: its commit also holds the heading fix for backing up. Result: pending.
 
 ## Routes 5 and 15 blocked at BlockedIntersection_1, and where the page dates "blocked" (job 14998)
 

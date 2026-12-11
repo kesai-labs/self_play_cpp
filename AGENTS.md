@@ -308,6 +308,10 @@ Running:
   `kCosimEvalOverrides`): route 7 seed 0 gives up a right turn that its padded box does not fit. Results in the
   same folder as job 15014's; compare with job 14998's seed 0. `docs/history/town13_val.md`, "The last right turn of
   route 7 seed 0 and the ego's size margin".
+- **Job 15017: the same with the standstill deadband and the size margin both at 0** (user, 2026-12-11; `dev`,
+  rtx-01, 3 workers, 12 CPUs, 36 GB; scratch tree `deadband0_margin0`: commit fb52d34, with the backward-driving fix,
+  and the reference's 1.5 m/s^3 and 0.2 m set to 0): job 15015's routes 7 and 17 stood at InvadingTurn_1 asking to
+  creep forward below the deadband. Same results folder and section.
 
 Open, the newest first:
 
