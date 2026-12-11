@@ -310,7 +310,7 @@ Running:
   turn of route 7 seed 0 and the ego's size margin".
 - **Job 15018: Town13 seed 0 of `k_0151_1000` with bicycles shown unpadded** (user, 2026-12-11; `dev`, rtx-02, 3
   workers; scratch tree `bike_pad`: c4025be, all the day's Town13 defaults, plus `COSIM_TWO_WHEELER_SIZE_PAD_M`, 0 on
-  Town13, walkers keep 0.8). Uncommitted on the dev PC (the server, both CARLA jobs, tests, docs); compare with job
+  Town13, walkers keep 0.8), which runs commit 49ce421's code (it differs by a space and a comment); compare with job
   14998's seed 0. `docs/history/town13_val.md`, "Bicycles shown at their true size (job 15018)".
 
 Open, the newest first:

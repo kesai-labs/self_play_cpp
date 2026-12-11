@@ -1821,7 +1821,7 @@ a one seed Town 13 eval run with this change + all the other fixes we did today"
   centre, unpadded 0.52-0.67 m. Self-play's scripted pedestrians are 1.0-1.5 m ("CARLA walker box plus the 0.8 m eval
   VRU pad", `sim/drive/constants.h`), so unpadded CARLA walkers would be smaller than any pedestrian in training.
   Scripts: the session's scratchpad only (a store reader of `sim/replay_store_format.h` and a CARLA probe).
-- **The change** (uncommitted on the dev PC): the server's `COSIM_TWO_WHEELER_SIZE_PAD_M`
+- **The change** (commit 49ce421): the server's `COSIM_TWO_WHEELER_SIZE_PAD_M`
   (`CosimSettings::two_wheeler_size_pad_m`; unset or empty: the walkers' pad, the reference's), printed by
   `--print-settings` into `run_info.txt` and in the start-up line when set; `eval_longest6_v2.sh` sets 0 for
   `BENCHMARK=town13_val` (`DEFAULT_TWO_WHEELER_SIZE_PAD_M`; another value names the folder `_twowheelerpad<value>`);
@@ -1838,4 +1838,7 @@ a one seed Town 13 eval run with this change + all the other fixes we did today"
   14998's seed 0, which ran at 0b528ac, without the heading fix of 5992bc7: a difference is not the pad's alone.
   After the upload two slips were fixed on the dev PC only, neither of which changes what runs: a space the edit had
   dropped in `eval_longest6_v2.sh` (`||{` before the town13_val routes check, which bash reads the same) and the
-  wording of a comment in `cosim_shadow.hpp`. Result: pending.
+  wording of a comment in `cosim_shadow.hpp`. The user committed the change as 49ce421 and pulled it on the cluster
+  at 18:57, after the job had started; the tree's files differ from the clone's only by those two (`diff`, 19:01),
+  so the job runs the commit's code. The tree is needed until the job ends; then it can go (the user's call).
+  Result: pending.
