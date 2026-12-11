@@ -932,6 +932,9 @@ SIM_AVX512 static SIM_FORCE_INLINE int write_reward_target_obs_avx512(
             _mm512_mask_storeu_ps(obs + obs_idx + c, mask, out);
         }
         obs_idx += NUM_REWARD_COEFS;
+        if (env->brake_limit_random_max_mps2 > 0.0f) {
+            obs[obs_idx++] = brake_limit_obs(env, ego); /* drive.h write_reward_target_obs's column, the same call */
+        }
     }
     for (int goal_idx = 0; goal_idx < env->num_goals; goal_idx++) {
         if (goal_idx < ego->current_goal_idx || goal_idx >= ego->goal_count) {
@@ -1059,7 +1062,7 @@ SIM_AVX512 static void compute_observations_avx512(Drive *env, const SimFastMap 
         int traffic_control_count = 0;
         int obs_idx = write_ego_obs(env, ego, obs, 0);
         if (half_rows != NULL && goal_floats > 0) {
-            int goal_start = obs_idx + (env->reward_conditioning ? NUM_REWARD_COEFS : 0);
+            int goal_start = obs_idx + coefficient_obs_count(env);
             memset(obs + goal_start, 0, (size_t) goal_floats * sizeof(float));
         }
         obs_idx = write_reward_target_obs_avx512(env, ego, coef_lo, coef_denom, obs, obs_idx);

@@ -79,6 +79,15 @@ step that reaches an episode's time limit is a terminal) and `extensions.log_rep
 route ends where the human's log does). A training that names one of them is refused with a note, and `k_0153_1000`'s
 settings still load (`REMOVED_SETTINGS`, `src/config/README.md`).
 
+`env.brake_limit_random_max_mps2=<m/s²>` (ours; user, 2026-12-11; default null, the reference's fixed 5 m/s² for every
+agent; `sim/README.md`, "The braking limit per agent") draws each agent's strongest braking per episode from U(5, the value)
+and shows the policy its own in one more input (825 floats per row, a context encoder of 28 inputs, so another model: its
+files load in the evaluations, which read the key from the run's `config_full.yaml`, and no earlier model continues with
+it). Jerk, comfort thresholds and the positive cap are unchanged. In the evaluations every agent's limit is 5 unless a
+co-simulation names its car's: the CARLA server's `COSIM_BRAKE_LIMIT_MPS2` (`eval/README.md`, "CARLA Town13 validation"),
+7 for CARLA 0.9.15's cars (`eval/cosim/README.md`, "What CARLA 0.9.15's vehicles brake at full pedal"). Why: the cars of
+Town13's HardBreakRoute stop harder than any car of the training (section 12). No full run yet.
+
 `env.human_pose_reward=<per second>` (ours; user, 2026-12-09; default 0, off; `sim/README.md`, "The human's pose in log
 replay") pays a log-replay ego for being where the human of its log is at the same step: the rate at the logged pose,
 falling linearly to 0 at `env.human_pose_reward_radius_m` across the human's heading and

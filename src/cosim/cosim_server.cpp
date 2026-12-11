@@ -291,6 +291,9 @@ std::expected<void, std::string> cosim_serve(int fd, ShadowEgo &shadow) {
             JsonValue reply = json_object();
             json_object_set(reply, "type", json_string("control"));
             json_object_set(reply, "control", std::move(control));
+            // carla.VehicleControl.reverse: in every reply, so that an agent never drives with a server from before
+            // the reverse gear (not in the reference's protocol at the port's commit)
+            json_object_set(reply, "reverse", json_bool(result.reverse));
             if (auto sent = send(fd, reply); !sent) return std::unexpected(sent.error());
         } else if (kind == "finish") {
             if (auto finished = shadow.finish(); !finished) return std::unexpected(finished.error());

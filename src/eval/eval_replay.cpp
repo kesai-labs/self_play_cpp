@@ -332,7 +332,10 @@ ReplayLayout replay_layout(const EvalReplayCapture &env, const EvalReplayPolicy 
     field("reward_conditioning", config.reward_conditioning ? "true" : "false");
     field("obs_slots_partners_n", std::to_string(config.obs_slots_partners_n));
     field("ego_dim", std::to_string(features.ego));
-    field("reward_coef_count", std::to_string(features.reward_coefs));
+    // the page reads this many columns after the ego's: the coefficients, and the braking limit's where it is drawn
+    // (env.brake_limit_random_max_mps2, sim_observation_layout's reward_coefficient_count)
+    field("reward_coef_count",
+          std::to_string(features.reward_coefs + (config.brake_limit_random_max_mps2.has_value ? 1 : 0)));
     field("partner_features", std::to_string(features.partner + features.partner_relative_velocity));
     field("lane_features", std::to_string(features.lane + features.lane_speed_limit));
     field("lane_speed_limit_idx", std::to_string(features.lane));

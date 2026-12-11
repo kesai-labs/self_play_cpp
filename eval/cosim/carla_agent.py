@@ -66,6 +66,43 @@ STATIC_PROP_TYPE = "static.prop."
 # patches of it into the ego's lane
 STATIC_PROP_SKIPPED_TYPE = "dirtdebris"
 STATIC_PROP_LANE_CACHE_MOVE_M = 0.1  # a prop that moved farther than this is tested against the lanes again
+# CARLA 0.9.15 reports the bounding box of a prop that is turned wrongly: its half sizes are those of the prop's own
+# box turned as a vector by the actor's yaw, (|L cos - W sin|, |L sin + W cos|), and the box's rotation is the
+# actor's yaw once more. That is the prop's box only at yaw 0 and 180; at 90 the sizes are swapped, at 45 a cone has
+# no length and a parked car is 2.2 m long and 4.7 m wide. (Measured; it is what a box made from two opposite
+# corners of the turned box gives. world.get_level_bbs returns the right box, without the actor.) The box's centre
+# and height are right. So a prop's own half sizes along its x and y axis are kept here, as CARLA reports them at
+# yaw 0 (measured 2026-12-11 by spawning each at yaw 0 and reading actor.bounding_box.extent; README.md here,
+# "Static props"): every prop that scenario_runner's scenarios and the leaderboard's route files (blocker_model)
+# spawn, but dirt
+STATIC_PROP_HALF_SIZES_M = {
+    "static.prop.trafficwarning": (1.187, 1.435),  # a construction site's sign trailer
+    "static.prop.constructioncone": (0.172, 0.172),
+    "static.prop.warningconstruction": (0.653, 0.528),
+    "static.prop.warningaccident": (0.653, 0.528),
+    "static.prop.streetbarrier": (0.607, 0.186),
+    "static.prop.chainbarrier": (0.747, 0.119),
+    "static.prop.vendingmachine": (0.436, 0.551),
+    "static.prop.container": (0.966, 0.506),
+    "static.prop.advertisement": (0.775, 0.143),
+    "static.prop.busstoplb": (0.947, 1.938),
+    "static.prop.foodcart": (1.142, 2.319),
+    "static.prop.haybalelb": (0.624, 0.597),
+}
+# the leaderboard's parked cars (route_scenario.py, spawn_parked_vehicles): static.prop.mesh with one of these eight
+# meshes of ParkedVehicles/, by the mesh's name; the half sizes at scale 1 (the leaderboard spawns them at 0.9, the
+# actor's attribute). A mesh's front is the actor's +x, so a parked car's heading is the actor's yaw
+STATIC_PROP_MESH_TYPE = "static.prop.mesh"
+PARKED_MESH_HALF_SIZES_M = {
+    "SM_TeslaM3_parked": (2.396, 1.082),
+    "SM_LincolnParked": (2.446, 1.115),
+    "SM_Mini2021_parked": (2.276, 1.093),
+    "SM_NissanPatrol2021_parked": (2.783, 1.218),
+    "SM_MercedesCCC_Parked": (2.337, 1.001),
+    "SM_FordCrown_parked": (2.683, 0.973),
+    "SM_ChargerParked": (2.504, 1.049),
+    "SM_VolkswagenT2_2021_Parked": (2.221, 0.939),
+}
 OPEN_DOORS_VARIABLE = "COSIM_OPEN_DOORS"
 # CARLA has no query for a door's state. CaRL's scenario_runner therefore keeps, in its CarlaDataProvider, which door
 # its scenarios opened: {vehicle id: carla.VehicleDoor}, written by the behaviour OpenVehicleDoor and never taken
@@ -155,38 +192,69 @@ def partner_row(actor):
     ]
 
 
-def static_prop_box(actor):
-    """(centre, yaw_deg, extent) of a prop's bounding box in the world, as CaRL's bev_observation.py reads it; None
-    for an actor without a box (CARLA 0.9.10 has boxes for vehicles and walkers only) or with an empty one."""
-    box = getattr(actor, "bounding_box", None)
-    if box is None or box.extent.x <= 0.0 or box.extent.y <= 0.0:
+def static_prop_half_sizes(actor):
+    """The half sizes of a prop's own box along its x and y axis (STATIC_PROP_HALF_SIZES_M, PARKED_MESH_HALF_SIZES_M
+    times the mesh's scale); None for a prop that was not measured."""
+    if actor.type_id != STATIC_PROP_MESH_TYPE:
+        return STATIC_PROP_HALF_SIZES_M.get(actor.type_id)
+    half_sizes = PARKED_MESH_HALF_SIZES_M.get(actor.attributes.get("mesh_path", "").rsplit(".", 1)[-1])
+    if half_sizes is None:
         return None
+    scale = float(actor.attributes.get("scale", "1"))
+    return half_sizes[0] * scale, half_sizes[1] * scale
+
+
+def static_prop_box(actor):
+    """(centre, yaw_deg, half length, half width, half height) of a prop's box in the world; None for an actor
+    without a box (CARLA 0.9.10 has boxes for vehicles and walkers only) or with an empty one. The half sizes are
+    the prop's own and the yaw the actor's (STATIC_PROP_HALF_SIZES_M: what CARLA reports of a turned prop is not its
+    box); the centre and the height are CARLA's, the centre's offset times the scale of a mesh (CARLA reports the
+    offset of the mesh at scale 1). The policy reads a partner's heading, length and width, and every vehicle it was
+    trained with is longer than wide: a box whose long side lies across the actor's x axis (a sign trailer, a food
+    cart) is the same rectangle with the long side as its length and the yaw turned by 90 degrees. A prop that was
+    not measured is refused: its box is not known."""
+    box = getattr(actor, "bounding_box", None)
+    if box is None or (box.extent.x <= 0.0 and box.extent.y <= 0.0):
+        return None
+    half_sizes = static_prop_half_sizes(actor)
+    if half_sizes is None:
+        raise RuntimeError(
+            f"static prop {actor.type_id} (actor {actor.id}, mesh {actor.attributes.get('mesh_path')!r}): its own box "
+            f"is not in STATIC_PROP_HALF_SIZES_M or PARKED_MESH_HALF_SIZES_M, and CARLA reports the box of a turned "
+            f"prop wrongly; spawn one at yaw 0, read actor.bounding_box.extent and add it"
+        )
+    half_length, half_width = half_sizes
     tf = actor.get_transform()
-    box_rotation = getattr(box, "rotation", None)
-    yaw_deg = tf.rotation.yaw + (0.0 if box_rotation is None else box_rotation.yaw)
-    return tf.transform(box.location), yaw_deg, box.extent
+    yaw_deg = tf.rotation.yaw
+    if half_width > half_length:
+        half_length, half_width = half_width, half_length
+        yaw_deg += 90.0
+    yaw_deg = (yaw_deg + 180.0) % 360.0 - 180.0
+    scale = float(actor.attributes.get("scale", "1")) if actor.type_id == STATIC_PROP_MESH_TYPE else 1.0
+    offset = carla.Location(x=box.location.x * scale, y=box.location.y * scale, z=box.location.z * scale)
+    return tf.transform(offset), yaw_deg, half_length, half_width, box.extent.z
 
 
-def static_prop_on_lane(center, yaw_deg, extent, carla_map, lane_type):
+def static_prop_on_lane(center, yaw_deg, half_length, half_width, carla_map, lane_type):
     """True when the box's centre or one of its corners lies on a lane of the carla.LaneType."""
     yaw = math.radians(yaw_deg)
     cos, sin = math.cos(yaw), math.sin(yaw)
     for along, across in ((0.0, 0.0), (1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)):
-        dx, dy = along * extent.x, across * extent.y
+        dx, dy = along * half_length, across * half_width
         point = carla.Location(x=center.x + cos * dx - sin * dy, y=center.y + sin * dx + cos * dy, z=center.z)
         if carla_map.get_waypoint(point, project_to_road=False, lane_type=lane_type) is not None:
             return True
     return False
 
 
-def static_prop_row(actor, center, yaw_deg, extent):
-    """shadow_ego PARTNER_ROW of a static prop: its bounding box as a partner that is neither walker nor two-wheeler
-    (the server reads the ground under a partner as z + box z - extent z)."""
+def static_prop_row(actor, center, yaw_deg, half_length, half_width, half_height):
+    """shadow_ego PARTNER_ROW of a static prop: its box (static_prop_box) as a partner that is neither walker nor
+    two-wheeler (the server reads the ground under a partner as z + box z - extent z)."""
     v = actor.get_velocity()
     av = actor.get_angular_velocity()
     acc = actor.get_acceleration()
     state = [center.x, center.y, center.z, yaw_deg, v.x, v.y, v.z, av.z, acc.x, acc.y]
-    return state + [0.0, extent.x, extent.y, extent.z, 0.0, 0.0, actor.id]
+    return state + [0.0, half_length, half_width, half_height, 0.0, 0.0, actor.id]
 
 
 def open_door_center(actor, door_name):
@@ -548,7 +616,7 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
         box = static_prop_box(actor)
         if box is None:
             return None
-        center, yaw_deg, extent = box
+        center, yaw_deg, half_length, half_width, half_height = box
         cached = self._static_prop_on_lane.get(actor.id)
         if cached is None or math.hypot(center.x - cached[0], center.y - cached[1]) > STATIC_PROP_LANE_CACHE_MOVE_M:
             lane_types = []
@@ -556,10 +624,12 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
                 lane_types.append(carla.LaneType.Driving)
             if self.parked_cars:
                 lane_types.append(carla.LaneType.Parking)
-            on_lane = any(static_prop_on_lane(center, yaw_deg, extent, self.cmap, kind) for kind in lane_types)
+            on_lane = any(
+                static_prop_on_lane(center, yaw_deg, half_length, half_width, self.cmap, kind) for kind in lane_types
+            )
             cached = (center.x, center.y, on_lane)
             self._static_prop_on_lane[actor.id] = cached
-        return static_prop_row(actor, center, yaw_deg, extent) if cached[2] else None
+        return static_prop_row(actor, center, yaw_deg, half_length, half_width, half_height) if cached[2] else None
 
     def _snapshot(self):
         ego_light = self.vehicle.get_traffic_light()
@@ -581,8 +651,11 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
             self.carla_view_writer.append_data(bgra[:, :, [2, 1, 0]])
         message = {"type": "tick", "snapshot": self._snapshot()}
         message.update(self._tick_ground_truth())
-        steer, throttle, brake = self.server.request(message)["control"]  # shadow env <- CARLA, policy, one dt
-        return carla.VehicleControl(steer=steer, throttle=throttle, brake=brake)
+        reply = self.server.request(message)  # shadow env <- CARLA, policy, one dt
+        steer, throttle, brake = reply["control"]
+        # reverse: only ever true with COSIM_PEDAL_REVERSE=1 (the server's setting). The leaderboards pass it on to the
+        # car (they reset manual_gear_shift only), and CARLA then reports gear -1 in the next snapshot's ego_gear
+        return carla.VehicleControl(steer=steer, throttle=throttle, brake=brake, reverse=bool(reply["reverse"]))
 
     def destroy(self, results=None):
         if not hasattr(self, "server"):

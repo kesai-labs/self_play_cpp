@@ -57,6 +57,12 @@ std::string nonnegative_number(const char *key, double value) {
 std::string probability(const char *key, double value) {
     return std::isfinite(value) && value >= 0.0 && value <= 1.0 ? std::string() : schema_error(key, "must be in [0, 1]");
 }
+// env.brake_limit_random_max_mps2 (ours): the upper end of the draw U(5, value), so above the reference's limit of
+// 5 m/s^2; 20 m/s^2 is twice what a car's tyres give
+std::string brake_limit_random_max(const char *key, double value) {
+    return std::isfinite(value) && value > 5.0 && value <= 20.0 ? std::string()
+                                                                 : schema_error(key, "must be null or above 5 and at most 20");
+}
 std::string finite_number(const char *key, double value) {
     return std::isfinite(value) ? std::string() : schema_error(key, "must be finite");
 }
@@ -71,6 +77,9 @@ std::string field_constraint_error(const SimEnvConfig &c) {
         positive_number("base_max_speed_mps", c.base_max_speed_mps),
         c.max_speed_mps.has_value ? positive_number("max_speed_mps", c.max_speed_mps.value) : std::string(),
         positive_number("conditioning_speed_scale", c.conditioning_speed_scale),
+        c.brake_limit_random_max_mps2.has_value
+            ? brake_limit_random_max("brake_limit_random_max_mps2", c.brake_limit_random_max_mps2.value)
+            : std::string(),
         probability("spawn_lateral_offset_max_frac", c.spawn_lateral_offset_max_frac),
         nonnegative_number("spawn_heading_max_deg", c.spawn_heading_max_deg),
         nonnegative_number("pose_noise_xy_m", c.pose_noise_xy_m),

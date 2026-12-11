@@ -44,17 +44,26 @@
 #   CARLA_VIEW (0)             1 = chase-cam mp4 per route (needs LOGGING=1)
 #   OBS_HTML (1 = failures)    replay pages of the route runs with a flagged infraction or failed status; all; 0 = none
 #   REPORT (0)                 1 = scripts/eval/analyze_carla_cosim.py's HTML report in $OUT/report (needs LOGGING=1)
-#   COSIM_OBS_HTML_MAX_STEPS (20000), COSIM_OBS_HTML_MAX_PARTS (0 = the whole route)
-#                              a route's replay is kept in files of MAX_STEPS ticks each (a tick of a whole town is
-#                              71 KB in the policy server's memory and in the browser), at most MAX_PARTS of them:
-#                              a longer route gets one replay page per part. MAX_PARTS=1 keeps the route's first
-#                              MAX_STEPS ticks only, as the reference and every run until 2026-12-09 did
+#   COSIM_OBS_HTML_COMPACT (50), COSIM_OBS_HTML_MAX_STEPS (100000), COSIM_OBS_HTML_MAX_PARTS (0 = the whole route)
+#                              a route's replay is one page (user, 2026-12-11: "could we have 1 bigger replay"):
+#                              COMPACT=<n> keeps of a tick the ego, its n nearest partners at most and the traffic
+#                              controls within 250 m of the route (a tick of Town13 with 50: 20 KB in the browser
+#                              where every agent slot and control are 71 KB; the policy is shown 20 partners),
+#                              and MAX_STEPS is the policy server's limit of a route's ticks. A smaller MAX_STEPS
+#                              gives a replay page per MAX_STEPS ticks, at most MAX_PARTS of them (1: the route's
+#                              first MAX_STEPS ticks only, as the reference). COMPACT=0 keeps every slot and
+#                              control (the reference's frames): then set MAX_STEPS=20000, since a page of more
+#                              is too large for a browser
 #   TIDY (1)                   0 = keep every file
 #   WANDB_REPORT               refused: no report of its own since 2026-11-25 (the kesai scripts' REPORT_TO_WANDB=1)
 #   LIBTIFF5_COMPAT (1)        no libtiff.so.5 for the egg: the garage env's, else a link to the system .so.6; 0 = never link
 #   COSIM_MAX_SPEED_MPS, COSIM_ZERO_PARTNER_STOPPED_TIME, COSIM_VRU_SIZE_PAD_M, COSIM_OBS_SLOTS_PARTNERS_N,
 #   COSIM_PEDAL_YELLOW_MARGIN  the shadow env's eval settings (spc_cosim_server --print-settings, the reference's
 #                              COSIM_EVAL_DEFAULTS); set one only for an ablation
+#   COSIM_PEDAL_REVERSE (0)    1 = a standing ego that the policy asks to drive backwards does so, in CARLA's reverse
+#                              gear and down to the 2 m/s that training allows (src/cosim/cosim_plant_hold.hpp); the
+#                              results folder's name gets _reverse. 0 = it stays on the brake, as in every result so
+#                              far (the reference's own reverse scored 88.9 against 91.3 driving score here)
 #   COSIM_TOWN_BIN_DIR         folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
 #                              trained on another map version than the repository's maps/carla (empty: that folder)
 #   COMPLETE_RUN               an existing $OUT: reruns in place its route runs without a valid record with the settings
@@ -104,10 +113,10 @@ if [ -n "$COMPLETE_RUN" ]; then
     [ "$PREVIOUS_DYNAMICS_SOURCE" = "carla_pedals" ] || { echo "COMPLETE_RUN=$COMPLETE_RUN was driven with the removed teleport dynamics (dynamics_source ${PREVIOUS_DYNAMICS_SOURCE:-not recorded}) and cannot be completed"; exit 1; }
     PREVIOUS_POLICY_SERVER=$(run_info_value policy_server)   # a run without the line was driven by policy_server.py
     [ "${PREVIOUS_POLICY_SERVER:-python}" = "cpp" ] || { echo "COMPLETE_RUN=$COMPLETE_RUN was driven by the reference's Python policy server, which this checkout no longer has: complete it from a checkout of commit 4ec4d34 or earlier"; exit 1; }
-    PREVIOUS_PEDAL_REVERSE=$(run_info_value pedal_reverse)   # written by runs from before reverse was removed
-    [ "${PREVIOUS_PEDAL_REVERSE:-0}" = "0" ] || { echo "COMPLETE_RUN=$COMPLETE_RUN was driven with the removed pedal reverse (pedal_reverse $PREVIOUS_PEDAL_REVERSE) and cannot be completed"; exit 1; }
     # the run's own shadow-env settings unless set here; one the run did not record keeps the server's default
-    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m obs_slots_partners_n pedal_yellow_margin town_bin_dir; do
+    # (pedal_reverse: a run of the reference's own reverse, removed there before this port, was driven by its Python
+    # server and is refused above)
+    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse brake_limit_mps2 town_bin_dir; do
         setting_name=COSIM_${setting^^}
         [ -z "${!setting_name+x}" ] && grep -Eq "^$setting( |\$)" "$COMPLETE_RUN/run_info.txt" && export "$setting_name=$(run_info_value "$setting")"
     done
@@ -177,6 +186,7 @@ case "$SEEDS" in "0 1 2") ;; "") TAG=${TAG}_legacyseed ;; *) TAG=${TAG}_seeds$(e
 TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}${COSIM_ZERO_PARTNER_STOPPED_TIME+_zerostopped$COSIM_ZERO_PARTNER_STOPPED_TIME}
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N+_partners${COSIM_OBS_SLOTS_PARTNERS_N:-trained}}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
+[ "${COSIM_PEDAL_REVERSE:-}" = "1" ] && TAG=${TAG}_reverse
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=${COMPLETE_RUN:-$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}
@@ -231,8 +241,12 @@ cd "$PD" || exit 1
 OMP_THREADS=${OMP_NUM_THREADS:-$([ "$WORKERS" -ge 16 ] && echo 2 || echo 4)}
 export OMP_NUM_THREADS=$OMP_THREADS MKL_NUM_THREADS=$OMP_THREADS OPENBLAS_NUM_THREADS=$OMP_THREADS NUMEXPR_NUM_THREADS=$OMP_THREADS
 export COSIM_DEVICE=${COSIM_DEVICE:-cpu}
-export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-20000}
-export COSIM_OBS_HTML_MAX_PARTS=${COSIM_OBS_HTML_MAX_PARTS:-0}  # not in the reference: the whole route, in parts of MAX_STEPS ticks
+# not in the reference, which keeps every agent slot and traffic control of a route's first MAX_STEPS ticks: the whole
+# route as one page (100000 is the server's kCosimMaxPolicySteps, so no route reaches a second part), of a tick the
+# ego and its 50 nearest partners (with the parked cars sent a Town13 tick has up to all 149)
+export COSIM_OBS_HTML_COMPACT=${COSIM_OBS_HTML_COMPACT:-50}
+export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-100000}
+export COSIM_OBS_HTML_MAX_PARTS=${COSIM_OBS_HTML_MAX_PARTS:-0}
 export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; the job renders all pages into $OUT/obs_html at its end
 
 export COSIM_SERVER_BINARY=$SPC_COSIM_SERVER

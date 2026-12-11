@@ -21,6 +21,7 @@ spc_add_library(spc_cosim
         cosim_obs_replay.cpp
         cosim_pages.cpp
         cosim_pedals.cpp
+        cosim_plant_hold.cpp
         cosim_policy.cpp
         cosim_segment_grid.cpp
         cosim_server.cpp

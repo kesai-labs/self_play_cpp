@@ -7,9 +7,11 @@ The world: a straight road along x (road 7, the junction road 8 from x = 100 to 
 y = 1.75 and lane -1 driving -x at y = -1.75, a parking lane beside lane 1 from x = 90 to 100, a shoulder; three
 traffic lights (one trigger volume across both lanes before the junction, one inside it, one far away), two stop
 signs (one on the road, one off it), the ego driving lane 1 through the junction, seven vehicles and walkers (one
-parked underground, as scenario_runner parks pending actors) and six static props (a cone on lane 1; a warning sign
-whose box is turned and set off from its origin, reaching into lane -1; dirt on lane 1; a parked car's mesh in the
-parking lane; a cone underground; a prop with an empty box). Every tick moves the actors and steps the lights.
+parked underground, as scenario_runner parks pending actors) and six static props with the sizes CARLA 0.9.15 has
+for them (a food cart on lane 1 that reaches into the parking lane; a construction site's sign trailer, turned by 60
+degrees and its box set off from its origin, reaching into lane -1; dirt on lane 1; a parked car's mesh at the
+leaderboard's scale 0.9 in the parking lane; a cone underground; a prop with an empty box). A prop's bounding box is
+reported as CARLA 0.9.15 reports it, which is not the prop's box once it is turned (Actor.bounding_box). Every tick moves the actors and steps the lights.
 Leaderboard 2.0's CarlaDataProvider has CaRL's record of the vehicles with an open door, empty unless drive() is
 given doors; Leaderboard 1.0's has none. drive() runs an agent module the way its leaderboard does (Leaderboard 1.0:
 the constructor calls setup, then the route's plan; 2.0: the plan before setup) for the first step and `ticks` more,
@@ -36,6 +38,7 @@ JUNCTION_X = (100.0, 130.0)
 LANE_Y = {1: 1.75, -1: -1.75, 2: 5.0, 3: -4.5}  # driving +x, driving -x, parking, shoulder
 LANE_WIDTH = {1: 3.5, -1: 3.5, 2: 2.5, 3: 1.0}
 PARKING_X = (90.0, 100.0)  # beside the ego for its first ticks
+PARKED_CAR_MESH = "/Game/Carla/Static/Car/4Wheeled/ParkedVehicles/FordCrown/SM_FordCrown_parked.SM_FordCrown_parked"
 TICK_DT = 0.05
 CHECKPOINT = "/runs/example/final_model.safetensors"
 SERVER_CONFIG = {
@@ -124,8 +127,8 @@ class VehicleDoor(Enum):  # CARLA 0.9.13 and later
 
 
 class VehicleControl:
-    def __init__(self, steer=0.0, throttle=0.0, brake=0.0):
-        self.steer, self.throttle, self.brake = steer, throttle, brake
+    def __init__(self, steer=0.0, throttle=0.0, brake=0.0, reverse=False):
+        self.steer, self.throttle, self.brake, self.reverse = steer, throttle, brake, reverse
 
 
 class Waypoint:
@@ -217,17 +220,27 @@ class Actor:
 
     def __init__(
         self, world, actor_id, type_id, x0, y, z=0.0, yaw=0.0, speed=0.0, wheels=None, extent=(2.4, 1.0, 0.8),
-        box_offset=(0.0, 0.0), box_yaw=0.0,
+        box_offset=(0.0, 0.0), attributes=None,
     ):
         self.world, self.id, self.type_id = world, actor_id, type_id
         self.x0, self.y, self.z, self.yaw, self.speed = x0, y, z, yaw, speed
         self.attributes = {} if wheels is None else {"number_of_wheels": str(wheels)}
-        self._bounding_box = BoundingBox(extent, extent[2], box_offset[0], box_offset[1], box_yaw)
+        self.attributes.update(attributes or {})
+        self._bounding_box = BoundingBox(extent, extent[2], box_offset[0], box_offset[1])
 
     @property
     def bounding_box(self):
-        """As CARLA's: every reading is a box of its own, so what Transform.transform does to one stays in it."""
-        return self._bounding_box.copy()
+        """As CARLA's: every reading is a box of its own, so what Transform.transform does to one stays in it. Of a
+        static prop CARLA 0.9.15 does not report the prop's own box (the extent given here): the half sizes are that
+        box's turned as a vector by the actor's yaw, and the box's rotation is the actor's yaw."""
+        box = self._bounding_box.copy()
+        if self.type_id.startswith("static.prop."):
+            yaw_deg = self.get_transform().rotation.yaw
+            cos, sin = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+            own_x, own_y = box.extent.x, box.extent.y
+            box.extent.x, box.extent.y = abs(own_x * cos - own_y * sin), abs(own_x * sin + own_y * cos)
+            box.rotation.yaw = yaw_deg
+        return box
 
     @bounding_box.setter
     def bounding_box(self, box):
@@ -335,12 +348,16 @@ class World:
             Actor(self, 105, "vehicle.nissan.patrol", 94.0, 1.75, z=-120.0, wheels=4),  # parked underground
             Actor(self, 106, "vehicle.ford.mustang", 300.0, 1.75, speed=10.0, wheels=4),
             Actor(self, 107, "walker.pedestrian.0002", 60.0, -6.0, speed=1.0, extent=(0.3, 0.3, 0.9)),
-            Actor(self, 150, "static.prop.trafficcone01", 96.0, 3.0),
-            Actor(self, 151, "static.prop.trafficwarning", 99.0, -4.0, yaw=60.0, extent=(1.2, 0.5, 1.1),
-                  box_offset=(0.4, -0.2), box_yaw=15.0),
-            Actor(self, 152, "static.prop.dirtdebris02", 97.0, 1.75, extent=(1.0, 1.0, 0.1)),
-            Actor(self, 153, "static.prop.mesh", 98.0, 5.0),  # in the parking lane
-            Actor(self, 154, "static.prop.constructioncone", 93.0, 1.75, z=-200.0, extent=(0.2, 0.2, 0.3)),
+            # the props' extents: their own boxes in CARLA 0.9.15 (the agent's STATIC_PROP_HALF_SIZES_M)
+            Actor(self, 150, "static.prop.foodcart", 96.0, 3.0, extent=(1.142, 2.319, 1.787)),
+            Actor(self, 151, "static.prop.trafficwarning", 99.0, -4.0, yaw=60.0, extent=(1.187, 1.435, 1.785),
+                  box_offset=(0.4, -0.2)),
+            Actor(self, 152, "static.prop.dirtdebris02", 97.0, 1.75, extent=(0.929, 0.757, 0.075)),
+            # in the parking lane, against the direction of lane 1; the mesh at the leaderboard's scale: its box is
+            # 0.9 times the mesh's (2.683, 0.973), the box's offset is reported as that of the mesh at scale 1
+            Actor(self, 153, "static.prop.mesh", 98.0, 5.0, yaw=180.0, extent=(0.9 * 2.683, 0.9 * 0.973, 0.709),
+                  box_offset=(0.185, 0.0), attributes={"mesh_path": PARKED_CAR_MESH, "scale": "0.9"}),
+            Actor(self, 154, "static.prop.constructioncone", 93.0, 1.75, z=-200.0, extent=(0.172, 0.172, 0.293)),
             Actor(self, 155, "static.prop.warningconstruction", 95.0, 1.75, extent=(0.0, 0.0, 0.0)),
         ]
         self.lights = [
@@ -462,7 +479,11 @@ class FakeLink:
         tick = len(SESSION.requests)
         reply = (
             {"type": "ready"} if kind == "init"
-            else {"type": "control", "control": [0.01 * tick, 0.5 - 0.02 * tick, 0.03 * (tick % 3)]} if kind == "tick"
+            else {
+                "type": "control",
+                "control": [0.01 * tick, 0.5 - 0.02 * tick, 0.03 * (tick % 3)],
+                "reverse": tick % 4 == 3,
+            } if kind == "tick"
             else {"type": "done"}
         )
         SESSION.requests.append({"message": message, "reply": reply})
@@ -650,7 +671,7 @@ def drive(
             frame = np.zeros((2, 3, 4), np.uint8)
             input_data = {sensor_id: (step, frame) for sensor_id in sensor_ids}
             control = agent.run_step(input_data, step * TICK_DT)
-            controls.append([control.steer, control.throttle, control.brake])
+            controls.append([control.steer, control.throttle, control.brake, control.reverse])
             world.tick_count += 1
         agent.destroy()
     return json.loads(json.dumps({

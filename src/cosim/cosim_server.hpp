@@ -4,7 +4,8 @@
 //   server -> client  {"type": "config", "partner_slots", "partner_max_abs_dz_m", "light_probe_steps_m"}
 //   client -> server  {"type": "init", "route": CosimRoute}                    -> {"type": "ready"}
 //   client -> server  {"type": "tick", "snapshot": CosimSnapshot, "ground_truth": LeaderboardOneObservation or null}
-//                                                                               -> {"type": "control", "control": [steer, throttle, brake]}
+//                                           -> {"type": "control", "control": [steer, throttle, brake], "reverse": bool}
+//     ("reverse": carla.VehicleControl.reverse, true only with COSIM_PEDAL_REVERSE=1; not in the reference's protocol)
 //   client -> server  {"type": "finish"}                                        -> {"type": "done"}
 // Leaderboard 1.0's agent sends ground-truth observations (the telemetry's carla_* columns are computed here,
 // LeaderboardOneGroundTruth); the Leaderboard 2.0 agent computes its flags with CaRL's criteria itself and sends them

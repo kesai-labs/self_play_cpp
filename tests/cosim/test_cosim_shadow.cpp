@@ -18,13 +18,18 @@
 
 #include <zlib.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <sstream>
+#include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -226,9 +231,11 @@ constexpr const char *kSetupTags[] = {"light_map",         "line_overrides", "st
 
 // The route of lb1_stream.jsonl with the recorded policy outputs, in `folder` (telemetry, world log, replay).
 // replay_max_steps above 0: the replay in files of that many frames, replay_max_parts of them at most (0: no limit).
+// replay_compact above 0: the compact capture with that many partners of a frame at most (COSIM_OBS_HTML_COMPACT).
 RouteRun run_golden_route(const Expected &expected, const std::vector<spc::JsonValue> &messages, const std::string &folder,
-                          int replay_max_steps = 0, int replay_max_parts = 1) {
+                          int replay_max_steps = 0, int replay_max_parts = 1, int replay_compact = 0) {
     spc::CosimSettings settings = settings_in(folder);
+    settings.obs_html_compact = replay_compact;
     if (replay_max_steps > 0) {
         settings.obs_html_max_steps = replay_max_steps;
         settings.obs_html_max_parts = replay_max_parts;
@@ -350,9 +357,10 @@ RouteRun run_golden_route(const Expected &expected, const std::vector<spc::JsonV
     return run;
 }
 
-// A replay file: its frame count and the bytes of each chunk.
+// A replay file: its frame count, its slot counts and the bytes of each chunk.
 struct ReplayFile {
     int64_t frames = 0;
+    int64_t agent_cap = 0, total_agents = 0, traffic_cap = 0, traffic_static_count = 0;
     std::map<std::string, std::string> chunks;
 };
 
@@ -365,6 +373,10 @@ ReplayFile replay_file(const std::string &path) {
     REQUIRE(header.has_value());
     ReplayFile replay;
     replay.frames = spc::json_find(*header, "frames")->integer_value;
+    replay.agent_cap = spc::json_find(*header, "agent_cap")->integer_value;
+    replay.total_agents = spc::json_find(*header, "total_agents")->integer_value;
+    replay.traffic_cap = spc::json_find(*header, "traffic_cap")->integer_value;
+    replay.traffic_static_count = spc::json_find(*header, "traffic_static_count")->integer_value;
     for (const spc::JsonMember &chunk : spc::json_find(*header, "chunks")->object_members) {
         const auto offset = static_cast<size_t>(spc::json_find(chunk.value, "offset")->integer_value);
         const auto bytes = static_cast<size_t>(spc::json_find(chunk.value, "nbytes")->integer_value);
@@ -509,6 +521,177 @@ TEST_CASE(a_long_route_is_kept_whole_in_replay_files_of_max_steps_frames_each) {
     CHECK(!fs::exists(spc::cosim_obs_replay_file(one, 2)));
 }
 
+// Not in the reference: the compact capture (COSIM_OBS_HTML_COMPACT; cosim_obs_replay.hpp). Its file holds of every
+// frame the full file's rows of the agent slots in use (the ego and the tick's partners) and of the traffic controls
+// within 250 m of the route, nothing of the slots the shadow ego parks far away, and the policy's outputs as they
+// are: the viewer's format with fewer slots.
+TEST_CASE(a_compact_replay_holds_the_agent_slots_in_use_and_the_traffic_controls_near_the_route) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    const Expected expected = load_expected();
+    const RouteRun full_run = run_golden_route(expected, messages, kOutput + "/shadow_full");
+    const ReplayFile full = replay_file(kOutput + "/shadow_full/obs_html/route_golden.replay.zlib");
+    const RouteRun compact_run = run_golden_route(expected, messages, kOutput + "/shadow_compact", 0, 1, 149);
+    const ReplayFile compact = replay_file(kOutput + "/shadow_compact/obs_html/route_golden.replay.zlib");
+    CHECK(compact_run.ticks == full_run.ticks);  // the route is driven as with the full capture
+    CHECK_EQ(compact_run.telemetry_csv, full_run.telemetry_csv);
+    REQUIRE(compact.frames == full.frames);
+    const auto frames = static_cast<size_t>(full.frames);
+    REQUIRE(frames + 2 == messages.size());
+
+    // the agent slots: as many as the fullest tick uses, the ego and its partners
+    std::vector<size_t> in_use;
+    size_t most = 1;
+    for (size_t t = 0; t < frames; ++t) {
+        const spc::JsonValue *snapshot = spc::json_find(messages[t + 1], "snapshot");
+        REQUIRE(snapshot != nullptr);
+        in_use.push_back(1 + spc::json_find(*snapshot, "partners")->array_items.size());
+        most = std::max(most, in_use.back());
+    }
+    const auto full_slots = static_cast<size_t>(full.agent_cap);
+    REQUIRE(most > 1 && most < full_slots);  // the route has partners, and slots without one
+    CHECK_EQ(compact.agent_cap, static_cast<int64_t>(most));
+    CHECK_EQ(compact.total_agents, static_cast<int64_t>(most));
+    for (const char *name : {"agent_f32", "agent_i32", "metrics_f32", "goals_f32", "rewards_f32", "coefs_f32"}) {
+        const std::string &whole = full.chunks.at(name), &kept = compact.chunks.at(name);
+        const size_t width = whole.size() / (frames * full_slots);  // bytes of one slot's row
+        REQUIRE(width > 0 && whole.size() == frames * full_slots * width);
+        REQUIRE(kept.size() == frames * most * width);
+        int wrong_rows = 0, filled_unused_rows = 0;
+        for (size_t t = 0; t < frames; ++t) {
+            const std::string_view row_whole(whole.data() + t * full_slots * width, in_use[t] * width);
+            const std::string_view row_kept(kept.data() + t * most * width, in_use[t] * width);
+            if (row_whole != row_kept) ++wrong_rows;
+            const std::string_view unused(kept.data() + (t * most + in_use[t]) * width, (most - in_use[t]) * width);
+            if (unused.find_first_not_of('\0') != std::string_view::npos) ++filled_unused_rows;
+        }
+        if (!CHECK_EQ(wrong_rows, 0)) test::note(std::string("chunk ") + name);
+        if (!CHECK_EQ(filled_unused_rows, 0)) test::note(std::string("chunk ") + name);
+    }
+    // a slot not in use is no agent to the viewer (agent_i32's field 2, sim_valid), where the full file has a
+    // parked one
+    const size_t i32_width = full.chunks.at("agent_i32").size() / (frames * full_slots);
+    int32_t parked_valid = 0;
+    std::memcpy(&parked_valid, full.chunks.at("agent_i32").data() + (full_slots - 1) * i32_width + 2 * sizeof(int32_t),
+                sizeof parked_valid);
+    CHECK_EQ(parked_valid, 1);
+
+    // the traffic controls: those with an end of their stop line within 250 m of the route's dense plan
+    auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+    REQUIRE(route.has_value());
+    const std::string &lines = full.chunks.at("traffic_stop_lines");
+    const auto controls = static_cast<size_t>(full.traffic_static_count);
+    REQUIRE(lines.size() == controls * 6 * sizeof(float));
+    std::vector<size_t> kept_controls;
+    for (size_t control = 0; control < controls; ++control) {
+        float line[6];
+        std::memcpy(line, lines.data() + control * sizeof line, sizeof line);
+        bool near = false;
+        for (const auto &point : route->dense_plan) {
+            const auto [bx, by] = full_run.transform.loc_to_bin(point[0], point[1]);
+            const auto x = static_cast<float>(bx), y = static_cast<float>(by);
+            near = near || std::hypot(line[0] - x, line[1] - y) <= 250.0f || std::hypot(line[3] - x, line[4] - y) <= 250.0f;
+        }
+        if (near) kept_controls.push_back(control);
+    }
+    REQUIRE(!kept_controls.empty());
+    CHECK_EQ(compact.traffic_static_count, static_cast<int64_t>(kept_controls.size()));
+    CHECK_EQ(compact.traffic_cap, static_cast<int64_t>(kept_controls.size()));
+    const std::string &types = full.chunks.at("traffic_types"), &states = full.chunks.at("traffic_i16");
+    const size_t state_width = states.size() / (frames * controls);
+    std::string kept_lines, kept_types, kept_states;
+    for (size_t control : kept_controls) {
+        kept_lines += lines.substr(control * 6 * sizeof(float), 6 * sizeof(float));
+        kept_types += types.substr(control * sizeof(int16_t), sizeof(int16_t));
+    }
+    for (size_t t = 0; t < frames; ++t) {
+        for (size_t control : kept_controls) kept_states += states.substr((t * controls + control) * state_width, state_width);
+    }
+    CHECK(compact.chunks.at("traffic_stop_lines") == kept_lines);
+    CHECK(compact.chunks.at("traffic_types") == kept_types);
+    CHECK(compact.chunks.at("traffic_i16") == kept_states);
+
+    // everything else is the full file's: the roads, the policy's outputs, the observations
+    for (const auto &[name, bytes] : full.chunks) {
+        if (name.starts_with("agent_") || name.starts_with("traffic_") || name == "metrics_f32" || name == "goals_f32"
+            || name == "rewards_f32" || name == "coefs_f32") {
+            continue;
+        }
+        REQUIRE(compact.chunks.contains(name));
+        if (!CHECK(compact.chunks.at(name) == bytes)) test::note("chunk " + name);
+    }
+    CHECK_EQ(compact.chunks.size(), full.chunks.size());
+
+    // with a limit below the fullest tick's partners a frame keeps the ego and its first two partners (the agent
+    // sends them nearest first): the route is driven alike, and the file has three slots
+    const RouteRun capped_run = run_golden_route(expected, messages, kOutput + "/shadow_compact_capped", 0, 1, 2);
+    const ReplayFile capped = replay_file(kOutput + "/shadow_compact_capped/obs_html/route_golden.replay.zlib");
+    CHECK(capped_run.ticks == full_run.ticks);
+    CHECK_EQ(capped_run.telemetry_csv, full_run.telemetry_csv);
+    REQUIRE(capped.frames == full.frames && most > 3);
+    CHECK_EQ(capped.agent_cap, static_cast<int64_t>(3));
+    CHECK_EQ(capped.total_agents, static_cast<int64_t>(3));
+    for (const char *name : {"agent_f32", "agent_i32", "metrics_f32", "goals_f32", "rewards_f32", "coefs_f32"}) {
+        const std::string &whole = full.chunks.at(name), &kept = capped.chunks.at(name);
+        const size_t width = whole.size() / (frames * full_slots);
+        REQUIRE(kept.size() == frames * 3 * width);
+        int wrong_rows = 0, filled_unused_rows = 0;
+        for (size_t t = 0; t < frames; ++t) {
+            const size_t slots = std::min<size_t>(in_use[t], 3);
+            if (std::string_view(whole.data() + t * full_slots * width, slots * width)
+                != std::string_view(kept.data() + t * 3 * width, slots * width)) {
+                ++wrong_rows;
+            }
+            const std::string_view unused(kept.data() + (t * 3 + slots) * width, (3 - slots) * width);
+            if (unused.find_first_not_of('\0') != std::string_view::npos) ++filled_unused_rows;
+        }
+        if (!CHECK_EQ(wrong_rows, 0)) test::note(std::string("capped chunk ") + name);
+        if (!CHECK_EQ(filled_unused_rows, 0)) test::note(std::string("capped chunk ") + name);
+    }
+    for (const auto &[name, bytes] : compact.chunks) {  // everything but the agents' rows is the compact file's
+        if (name.starts_with("agent_") || name == "metrics_f32" || name == "goals_f32" || name == "rewards_f32"
+            || name == "coefs_f32") {
+            continue;
+        }
+        REQUIRE(capped.chunks.contains(name));
+        if (!CHECK(capped.chunks.at(name) == bytes)) test::note("capped chunk " + name);
+    }
+
+    // in parts, each part has its own fullest frame, the limit at most, and the same controls
+    run_golden_route(expected, messages, kOutput + "/shadow_compact_parts", 128, 0, 2);
+    const std::string parts = kOutput + "/shadow_compact_parts/obs_html/route_golden";
+    size_t first_frame = 0;
+    for (int part = 1; part <= 3; ++part) {
+        const ReplayFile file = replay_file(spc::cosim_obs_replay_file(parts, part));
+        const auto part_frames = static_cast<size_t>(file.frames);
+        REQUIRE(first_frame + part_frames <= frames);
+        size_t part_most = 1;
+        for (size_t t = first_frame; t < first_frame + part_frames; ++t) part_most = std::max(part_most, in_use[t]);
+        CHECK_EQ(file.agent_cap, static_cast<int64_t>(std::min<size_t>(part_most, 3)));
+        CHECK(file.chunks.at("traffic_stop_lines") == kept_lines);
+        CHECK(file.chunks.at("traffic_i16")
+              == kept_states.substr(first_frame * kept_controls.size() * state_width,
+                                    part_frames * kept_controls.size() * state_width));
+        first_frame += part_frames;
+    }
+    CHECK_EQ(first_frame, frames);
+
+    // the rule for the controls alone: an end of the stop line within the margin of a point of the route
+    spc::CosimObsReplay capture;
+    capture.env.scenario.traffic.resize(4);
+    const float stop_lines[4][6] = {{0.0f, 30.0f, 0.0f, 3.0f, 30.0f, 0.0f},         // 30 m beside the first point
+                                    {500.0f, 400.0f, 0.0f, 500.0f, 40.0f, 0.0f},    // its second end 40 m from the last
+                                    {250.0f, 60.0f, 0.0f, 250.0f, 63.0f, 0.0f},     // 60 m from the route between its points
+                                    {0.0f, -51.0f, 0.0f, 3.0f, -51.0f, 0.0f}};      // 51 m beside the first point
+    for (size_t control = 0; control < 4; ++control) {
+        std::copy_n(stop_lines[control], 6, capture.env.scenario.traffic[control].stop_line);
+    }
+    const std::vector<std::array<float, 2>> two_points = {{0.0f, 0.0f}, {500.0f, 0.0f}};
+    spc::cosim_obs_replay_compact(capture, two_points, 50.0f, 7);
+    REQUIRE(capture.compact.has_value());
+    CHECK_EQ(capture.compact->max_agent_slots, 8);  // the ego's and seven partners'
+    CHECK(capture.compact->traffic_kept == std::vector<int>({0, 1}));
+}
+
 TEST_CASE(the_policy_server_answers_the_route_over_its_socket) {
     // policy_server.py's protocol end to end: the stream's messages in, the replies' pedals as the reference's
     const Expected expected = load_expected();
@@ -612,9 +795,10 @@ TEST_CASE(python_and_numpy_arithmetic_helpers) {
 TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     const std::string towns = std::string(SPC_REPO_ROOT) + "/maps/carla";
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
-                             "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_TOWN_BIN_DIR",
+                             "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_PEDAL_REVERSE",
+                             "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
-                             "COSIM_OBS_HTML_MAX_PARTS", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
+                             "COSIM_OBS_HTML_MAX_PARTS", "COSIM_OBS_HTML_COMPACT", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
         ::unsetenv(name);
     }
     auto defaults = spc::cosim_settings_from_environment(towns);
@@ -625,6 +809,9 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK_EQ(defaults->vru_size_pad_m, 0.8);
     CHECK_EQ(defaults->obs_html_max_steps, 12000);
     CHECK_EQ(defaults->obs_html_max_parts, 1);  // the reference: a route's first obs_html_max_steps ticks
+    CHECK_EQ(defaults->obs_html_compact, 0);    // the reference: every agent slot and traffic control in a frame
+    CHECK(!defaults->pedal_reverse);            // the reference: a standing ego never backs up
+    CHECK(!defaults->brake_limit_mps2);         // the reference: every agent brakes at 5 m/s^2 and is not told
     CHECK(defaults->telemetry_dir.empty() && defaults->obs_html_dir.empty() && defaults->world_log_dir.empty());
     ::setenv("COSIM_MAX_SPEED_MPS", "", 1);
     ::setenv("COSIM_OBS_SLOTS_PARTNERS_N", "", 1);
@@ -652,6 +839,38 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
         CHECK(!spc::cosim_settings_from_environment(towns).has_value());
     }
     ::unsetenv("COSIM_OBS_HTML_MAX_PARTS");
+    ::setenv("COSIM_OBS_HTML_COMPACT", "50", 1);
+    auto compact_replay = spc::cosim_settings_from_environment(towns);
+    REQUIRE(compact_replay.has_value());
+    CHECK_EQ(compact_replay->obs_html_compact, 50);
+    for (const char *refused_compact : {"yes", "-1"}) {
+        ::setenv("COSIM_OBS_HTML_COMPACT", refused_compact, 1);
+        CHECK(!spc::cosim_settings_from_environment(towns).has_value());
+    }
+    ::unsetenv("COSIM_OBS_HTML_COMPACT");
+    ::setenv("COSIM_PEDAL_REVERSE", "1", 1);
+    auto with_reverse = spc::cosim_settings_from_environment(towns);
+    REQUIRE(with_reverse.has_value());
+    CHECK(with_reverse->pedal_reverse);
+    ::setenv("COSIM_PEDAL_REVERSE", "true", 1);
+    CHECK(!spc::cosim_settings_from_environment(towns).has_value());
+    ::unsetenv("COSIM_PEDAL_REVERSE");
+    ::setenv("COSIM_BRAKE_LIMIT_MPS2", "7.5", 1);
+    auto with_brake = spc::cosim_settings_from_environment(towns);
+    REQUIRE(with_brake.has_value());
+    REQUIRE(with_brake->brake_limit_mps2.has_value());
+    CHECK_EQ(*with_brake->brake_limit_mps2, 7.5);
+    ::setenv("COSIM_BRAKE_LIMIT_MPS2", "", 1);  // empty text: the reference's 5, as unset
+    auto empty_brake = spc::cosim_settings_from_environment(towns);
+    REQUIRE(empty_brake.has_value());
+    CHECK(!empty_brake->brake_limit_mps2);
+    for (const char *refused_brake : {"abc", "0", "-1", "inf", "nan"}) {
+        ::setenv("COSIM_BRAKE_LIMIT_MPS2", refused_brake, 1);
+        auto refused_settings = spc::cosim_settings_from_environment(towns);
+        REQUIRE(!refused_settings.has_value());
+        CHECK(refused_settings.error().starts_with("COSIM_BRAKE_LIMIT_MPS2"));
+    }
+    ::unsetenv("COSIM_BRAKE_LIMIT_MPS2");
     CHECK(!spc::cosim_settings_from_environment(kOutput).has_value());  // a folder without town maps
     ::unsetenv("COSIM_MAX_SPEED_MPS");
 
@@ -664,6 +883,106 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     auto refused = spc::ShadowEgo::create(kModel, "route", settings);
     REQUIRE(!refused.has_value());
     CHECK(refused.error().find("outside the trained C_vel range") != std::string::npos);
+    // so is a braking limit for this run, which was trained without env.brake_limit_random_max_mps2
+    settings.max_speed_mps = 30.0;
+    settings.brake_limit_mps2 = 7.0;
+    auto untrained_brake = spc::ShadowEgo::create(kModel, "route", settings);
+    REQUIRE(!untrained_brake.has_value());
+    CHECK(untrained_brake.error().find("needs a run trained with env.brake_limit_random_max_mps2") !=
+          std::string::npos);
+}
+
+TEST_CASE(a_braking_limit_reaches_the_shadow_env_only_within_the_runs_trained_range) {
+    // COSIM_BRAKE_LIMIT_MPS2 (ours; sim/README.md "The braking limit per agent"): the shadow env's
+    // SimCosimSettings.brake_limit_mps2, 0 (the reference's 5 m/s^2) when unset
+    auto run = spc::config_load_run_settings(kGolden + "/run_reference");
+    REQUIRE(run.has_value());
+    spc::TrainerConfig config = run->config;
+    REQUIRE(!config.env.brake_limit_random_max_mps2.has_value);
+    spc::CosimCarlaSettings settings;
+    settings.town_bin = "unused.bin";
+    auto plain = spc::cosim_carla_env_setup(config, settings);
+    REQUIRE(plain.has_value());
+    CHECK_EQ(plain->cosim.brake_limit_mps2, 0.0);
+    settings.brake_limit_mps2 = 7.0;
+    auto untrained = spc::cosim_carla_env_setup(config, settings);
+    REQUIRE(!untrained.has_value());
+    CHECK(untrained.error().starts_with(
+        "COSIM_BRAKE_LIMIT_MPS2=7.0 needs a run trained with env.brake_limit_random_max_mps2"));
+
+    config.env.brake_limit_random_max_mps2 = {true, 11.0};
+    auto trained = spc::cosim_carla_env_setup(config, settings);
+    REQUIRE(trained.has_value());
+    CHECK_EQ(trained->cosim.brake_limit_mps2, 7.0);
+    CHECK(trained->env.brake_limit_random_max_mps2.has_value);
+    CHECK_EQ(trained->env.brake_limit_random_max_mps2.value, 11.0);
+    for (double edge : {5.0, 11.0}) {  // the ends of the trained draw U(5, 11)
+        settings.brake_limit_mps2 = edge;
+        auto at_edge = spc::cosim_carla_env_setup(config, settings);
+        REQUIRE(at_edge.has_value());
+        CHECK_EQ(at_edge->cosim.brake_limit_mps2, edge);
+    }
+    for (double outside : {12.0, 4.0}) {
+        settings.brake_limit_mps2 = outside;
+        auto refused = spc::cosim_carla_env_setup(config, settings);
+        REQUIRE(!refused.has_value());
+        CHECK(refused.error().find("is outside the trained braking range [5.0, 11.0] m/s^2") != std::string::npos);
+    }
+    settings.brake_limit_mps2.reset();
+    auto unset = spc::cosim_carla_env_setup(config, settings);
+    REQUIRE(unset.has_value());
+    CHECK_EQ(unset->cosim.brake_limit_mps2, 0.0);
+}
+
+TEST_CASE(the_policy_is_told_the_braking_limit_of_the_carla_car) {
+    // The whole shadow ego on the golden route's first tick, for a copy of the golden run that says it trained with
+    // env.brake_limit_random_max_mps2 = 11 (a scripted policy in place of the network, which has one input fewer):
+    // the column after the 18 reward coefficients is 2 * (7 - 5) / (11 - 5) - 1
+    const std::string run_dir = kOutput + "/brake_run";
+    fs::remove_all(run_dir);
+    fs::create_directories(run_dir);
+    fs::copy_file(kModel, run_dir + "/final_model.safetensors");
+    fs::copy_file(kGolden + "/run_reference/config.yaml", run_dir + "/config.yaml");
+    std::string config_full = read_file(kGolden + "/run_reference/config_full.yaml");
+    const std::string anchor = "\n  max_speed_mps: null\n";
+    const size_t at = config_full.find(anchor);
+    REQUIRE(at != std::string::npos);
+    config_full.insert(at + anchor.size(), "  brake_limit_random_max_mps2: 11.0\n");
+    {
+        std::ofstream file(run_dir + "/config_full.yaml", std::ios::binary);
+        file << config_full;
+        REQUIRE(file.good());
+    }
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    spc::CosimSettings settings = settings_in(kOutput + "/brake");
+    settings.obs_html_dir.clear();
+    settings.world_log_dir.clear();
+    settings.brake_limit_mps2 = 7.0;
+    auto rows = std::make_shared<std::vector<std::vector<float>>>();
+    auto created = spc::ShadowEgo::create(run_dir + "/final_model.safetensors", "route_brake", settings,
+                                          [rows](std::span<const float> row, bool) {
+                                              rows->emplace_back(row.begin(), row.end());
+                                              spc::CosimPolicyStep step;
+                                              step.action = {0.0f, 0.0f};
+                                              step.action_index = 0;
+                                              return step;
+                                          });
+    if (!created) std::printf("ShadowEgo::create: %s\n", created.error().c_str());
+    REQUIRE(created.has_value());
+    spc::ShadowEgo &shadow = **created;
+    auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+    REQUIRE(route.has_value());
+    auto initialized = shadow.init_route(*route);
+    if (!initialized) std::printf("init_route: %s\n", initialized.error().c_str());
+    REQUIRE(initialized.has_value());
+    auto snapshot = spc::cosim_snapshot_from_json(*spc::json_find(messages[1], "snapshot"));
+    REQUIRE(snapshot.has_value());
+    REQUIRE(shadow.step(*snapshot).has_value());
+    REQUIRE(rows->size() == 1);
+    const spc::ObservationLayout layout = spc::observation_layout(shadow.env_config());
+    REQUIRE(rows->front().size() == static_cast<size_t>(layout.row_float_count));
+    const size_t column = static_cast<size_t>(layout.ego_feature_count + 18);
+    CHECK_NEAR(rows->front()[column], 2.0 * (7.0 - 5.0) / (11.0 - 5.0) - 1.0, 1e-6);
 }
 
 TEST_CASE(the_network_drives_the_golden_route_like_the_reference) {
@@ -697,4 +1016,204 @@ TEST_CASE(the_network_drives_the_golden_route_like_the_reference) {
                 expected.ticks.size(), largest[0], largest[1], largest[2], beyond_tolerance);
     CHECK_EQ(beyond_tolerance, 0);
     REQUIRE(shadow.finish().has_value());
+}
+
+namespace {
+
+// A car that answers the pedals exactly as the pedal map's gains say (the inverse of spc::pedals in first gear or in
+// reverse), turns with the curvature its steer stands for and stops under a brake instead of turning round: the
+// stand-in for CARLA's car in the reverse test below.
+struct StandInCar {
+    spc::PedalGains gains;
+    double x = 0.0, y = 0.0, z = 0.0, yaw_deg = 0.0;
+    double speed_mps = 0.0;        // along the forward axis, negative backwards
+    double yaw_rate_deg_s = 0.0;   // CARLA's: positive to the right
+    int gear = 1;                  // as CARLA reports it: 1 forward, -1 in reverse
+
+    void apply(const std::array<double, 3> &control, bool reverse, double dt) {
+        const double direction = reverse ? -1.0 : 1.0;
+        const spc::GearGains &gear_gains = reverse ? gains.reverse : gains.gears[0];
+        const double drive_speed_mps = std::max(direction * speed_mps, 0.0);
+        const double per_throttle = spc::py::interp(drive_speed_mps, gear_gains.speeds_mps, gear_gains.accel_per_throttle_mps2);
+        const double holding = spc::py::interp(drive_speed_mps, gear_gains.speeds_mps, gear_gains.throttle_holding_speed);
+        const double released = gear_gains.engine_braking_per_mps > 0.0 ? gear_gains.engine_braking_per_mps * drive_speed_mps
+                                                                        : holding * per_throttle;
+        const double engine_braking = std::min(released, gains.max_engine_braking_mps2);
+        const double drive_accel = control[2] > 0.0 ? -(control[2] / gains.brake_per_mps2 + engine_braking)
+                                                    : (control[1] - holding) * per_throttle;
+        if (drive_accel >= 0.0) {
+            speed_mps += direction * drive_accel * dt;
+        } else {  // a brake, or the engine's: towards standstill and not beyond
+            const double slower = std::max(std::fabs(speed_mps) + drive_accel * dt, 0.0);
+            speed_mps = std::copysign(slower, speed_mps);
+        }
+        const double curvature_per_steer =
+            gains.curvature_per_steer_at_rest + gains.curvature_per_steer_per_mps * std::max(speed_mps, 0.0);
+        const double yaw_rate_radps = speed_mps * curvature_per_steer * control[0];
+        yaw_rate_deg_s = yaw_rate_radps * 180.0 / std::numbers::pi;
+        yaw_deg += yaw_rate_deg_s * dt;
+        const double yaw_rad = yaw_deg * std::numbers::pi / 180.0;
+        x += speed_mps * std::cos(yaw_rad) * dt;
+        y += speed_mps * std::sin(yaw_rad) * dt;
+        gear = reverse ? spc::kReverseGear : 1;
+    }
+
+    spc::CarlaActorState state() const {
+        const double yaw_rad = yaw_deg * std::numbers::pi / 180.0;
+        return {x, y, z, yaw_deg, speed_mps * std::cos(yaw_rad), speed_mps * std::sin(yaw_rad), 0.0, yaw_rate_deg_s, 0.0, 0.0};
+    }
+};
+
+// What the policy asks for, tick by tick, in the reverse test: wait, back up (with some steering), then drive off.
+constexpr int kWaitTicks = 10, kBackUpJerkTicks = 10, kBackUpTicks = 90, kDriveOffTicks = 100;
+constexpr int kScriptTicks = kWaitTicks + kBackUpTicks + kDriveOffTicks;
+std::array<float, 2> scripted_action(int tick) {
+    if (tick < kWaitTicks) return {0.0f, 0.0f};
+    if (tick < kWaitTicks + kBackUpJerkTicks) return {-0.2f, 0.0f};          // -3 m/s^3: beyond the standstill deadband
+    if (tick < kWaitTicks + kBackUpTicks) {
+        const int backing = tick - kWaitTicks - kBackUpJerkTicks;
+        return {0.0f, backing >= 20 && backing < 28 ? 0.25f : 0.0f};         // the acceleration is kept; a bit of steering
+    }
+    return {1.0f, 0.0f};
+}
+
+struct ReverseDrive {
+    std::vector<double> car_speed_mps, plant_speed_mps, target_speed_mps;  // per tick, before and after the step
+    std::vector<std::array<double, 3>> control;
+    std::vector<bool> reverse;
+    std::string stats, telemetry_csv;
+    double floor_mps = 0.0;
+};
+
+ReverseDrive drive_the_script(bool pedal_reverse, const std::string &folder) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    spc::CosimSettings settings = settings_in(folder);
+    settings.obs_html_dir.clear();
+    settings.world_log_dir.clear();
+    settings.pedal_reverse = pedal_reverse;
+    auto tick_index = std::make_shared<int>(0);
+    auto created = spc::ShadowEgo::create(kModel, "route_reverse", settings, [tick_index](std::span<const float>, bool) {
+        spc::CosimPolicyStep step;
+        step.action = scripted_action((*tick_index)++);
+        step.action_index = 0;
+        return step;
+    });
+    REQUIRE(created.has_value());
+    spc::ShadowEgo &shadow = **created;
+    auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+    REQUIRE(route.has_value());
+    REQUIRE(shadow.init_route(*route).has_value());
+    auto first = spc::cosim_snapshot_from_json(*spc::json_find(messages[1], "snapshot"));
+    REQUIRE(first.has_value());
+
+    auto gains = spc::pedal_gains_for(route->ego.blueprint);
+    REQUIRE(gains.has_value());
+    StandInCar car{.gains = *gains, .x = first->ego[0], .y = first->ego[1], .z = first->ego[2], .yaw_deg = first->ego[3]};
+    SimCosimConstants constants;
+    sim_cosim_constants(&constants);
+    ReverseDrive drive;
+    drive.floor_mps = constants.max_backward_speed;
+    for (int tick = 0; tick < kScriptTicks; ++tick) {
+        spc::CosimSnapshot snapshot = *first;  // the route's lights as the stream's first tick has them
+        snapshot.partners.clear();
+        snapshot.ego = car.state();
+        snapshot.ego_gear = car.gear;
+        auto result = shadow.step(snapshot);
+        if (!result) std::printf("tick %d: %s\n", tick, result.error().c_str());
+        REQUIRE(result.has_value());
+        shadow.telemetry(*result, std::nullopt);
+        drive.car_speed_mps.push_back(car.speed_mps);
+        drive.plant_speed_mps.push_back(shadow.plant_speed_mps());
+        drive.target_speed_mps.push_back(shadow.target_speed_mps());
+        drive.control.push_back(result->control);
+        drive.reverse.push_back(result->reverse);
+        car.apply(result->control, result->reverse, route->tick_dt);
+    }
+    drive.car_speed_mps.push_back(car.speed_mps);
+    drive.stats = shadow.controller().stats();
+    REQUIRE(shadow.finish().has_value());
+    drive.telemetry_csv = read_file(settings.telemetry_dir + "/route_reverse.csv");
+    return drive;
+}
+
+}  // namespace
+
+TEST_CASE(with_pedal_reverse_the_ego_backs_up_to_the_floor_stops_and_drives_off) {
+    // Not in the reference at the port's commit (COSIM_PEDAL_REVERSE; cosim_plant_hold.hpp): the whole shadow ego
+    // with a scripted policy and a stand-in car on the golden route's start
+    const ReverseDrive drive = drive_the_script(true, kOutput + "/reverse_on");
+    const int back_up_from = kWaitTicks, drive_off_from = kWaitTicks + kBackUpTicks;
+
+    // while the policy asks for nothing the car stands on the full brake
+    for (int tick = 0; tick < back_up_from; ++tick) {
+        CHECK(!drive.reverse[static_cast<size_t>(tick)]);
+        CHECK_EQ(drive.control[static_cast<size_t>(tick)][1], 0.0);
+        CHECK_EQ(drive.control[static_cast<size_t>(tick)][2], 1.0);
+        CHECK_EQ(drive.car_speed_mps[static_cast<size_t>(tick)], 0.0);
+    }
+    // the first negative acceleration launches it backwards with the reverse gear's throttle
+    CHECK(drive.reverse[static_cast<size_t>(back_up_from)]);
+    CHECK(drive.control[static_cast<size_t>(back_up_from)][1] > 0.2);
+    CHECK_EQ(drive.control[static_cast<size_t>(back_up_from)][2], 0.0);
+    // it backs up to the jerk model's floor and no faster, and the shadow env reads CARLA's speed with its sign
+    double slowest = 0.0, slowest_plant = 0.0, slowest_target = 0.0;
+    for (int tick = back_up_from; tick < drive_off_from; ++tick) {
+        slowest = std::min(slowest, drive.car_speed_mps[static_cast<size_t>(tick)]);
+        slowest_plant = std::min(slowest_plant, drive.plant_speed_mps[static_cast<size_t>(tick)]);
+        slowest_target = std::min(slowest_target, drive.target_speed_mps[static_cast<size_t>(tick)]);
+    }
+    CHECK_EQ(drive.floor_mps, -2.0);
+    CHECK_NEAR(slowest, drive.floor_mps, 1e-6);
+    CHECK_NEAR(slowest_plant, drive.floor_mps, 1e-6);
+    CHECK_NEAR(slowest_target, drive.floor_mps, 1e-5);
+    CHECK_NEAR(drive.car_speed_mps[static_cast<size_t>(drive_off_from)], drive.floor_mps, 1e-6);  // held there
+    // a positive acceleration brakes it in reverse, then it drives off forwards in a forward gear
+    bool braked_in_reverse = false;
+    int stopped_at = -1;
+    for (int tick = drive_off_from; tick < kScriptTicks; ++tick) {
+        const auto at = static_cast<size_t>(tick);
+        if (drive.reverse[at] && drive.control[at][2] > 0.0) braked_in_reverse = true;
+        if (stopped_at < 0 && drive.car_speed_mps[at] > -spc::kPlantStandstillSpeedMps) stopped_at = tick;
+        if (stopped_at >= 0) CHECK(!drive.reverse[at]);            // never back into reverse once it stood
+        CHECK(drive.car_speed_mps[at + 1] >= drive.car_speed_mps[at] - 1e-12);  // and never faster backwards
+    }
+    CHECK(braked_in_reverse);
+    CHECK(stopped_at > drive_off_from);
+    CHECK(drive.car_speed_mps.back() > 1.0);
+    // the route summary: the reverse gear with pedals that the car answers exactly, and a steer that turns it
+    // backwards as the gains say
+    CHECK(drive.stats.find("-1: (") != std::string::npos);
+    const std::string gain_tag = "'yaw_rate_gain_reverse': ";
+    const size_t gain_at = drive.stats.find(gain_tag);
+    REQUIRE(gain_at != std::string::npos);
+    CHECK_NEAR(std::strtod(drive.stats.c_str() + gain_at + gain_tag.size(), nullptr), 1.0, 1e-9);
+    // the telemetry: the reference's columns, then the pedals'
+    const std::vector<std::string> rows = lines_of(drive.telemetry_csv);
+    REQUIRE(rows.size() == static_cast<size_t>(kScriptTicks) + 1);
+    CHECK(rows[0].ends_with(",carla_infr_stop,plant_speed,steer,throttle,brake,reverse"));
+    int reverse_rows = 0;
+    for (size_t row = 1; row < rows.size(); ++row) {
+        CHECK_EQ(std::ranges::count(rows[row], ','), 20);
+        if (rows[row].ends_with(",1")) ++reverse_rows;
+    }
+    CHECK_EQ(reverse_rows, static_cast<int>(std::ranges::count(drive.reverse, true)));
+}
+
+TEST_CASE(without_pedal_reverse_the_same_requests_leave_the_ego_on_the_brake) {
+    const ReverseDrive drive = drive_the_script(false, kOutput + "/reverse_off");
+    const int drive_off_from = kWaitTicks + kBackUpTicks;
+    CHECK_EQ(std::ranges::count(drive.reverse, true), 0);
+    for (int tick = 0; tick < drive_off_from; ++tick) {
+        CHECK_EQ(drive.car_speed_mps[static_cast<size_t>(tick)], 0.0);
+        CHECK_EQ(drive.control[static_cast<size_t>(tick)][1], 0.0);
+        CHECK_EQ(drive.control[static_cast<size_t>(tick)][2], 1.0);
+    }
+    CHECK(drive.car_speed_mps.back() > 1.0);  // and it drives off when asked to
+    CHECK(drive.stats.find("-1: (") == std::string::npos);
+    CHECK(drive.stats.find("yaw_rate_gain_reverse") == std::string::npos);
+    // the telemetry is the reference's file: no further column
+    const std::vector<std::string> rows = lines_of(drive.telemetry_csv);
+    REQUIRE(rows.size() == static_cast<size_t>(kScriptTicks) + 1);
+    CHECK(rows[0].ends_with(",carla_infr_stop"));
+    CHECK_EQ(std::ranges::count(rows[1], ','), 15);
 }

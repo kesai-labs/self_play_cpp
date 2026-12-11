@@ -101,6 +101,9 @@ struct Agent {
     float wheelbase;
 
     float reward_coefs[NUM_REWARD_COEFS];
+    // strongest braking, m/s^2 > 0, drawn with the coefficients (draw_brake_limit); read only while
+    // env->brake_limit_random_max_mps2 > 0, every other agent brakes at -ACCEL_LONG_LIMIT[0]
+    float brake_limit_mps2;
 
     int phantom_braking_counter;     // >0 means currently phantom braking
     int partner_blindness_counter;   // steps left in the current blind interval, 0 = sees partners normally

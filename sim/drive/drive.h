@@ -259,6 +259,11 @@ struct Drive {
     float goal_heading_max_deg;     // 0 disables the successive-waypoint heading constraint
     float conditioning_accel_scale; // eval C_acc: scales the positive accel cap (ACCEL_LONG_LIMIT[1]); 1.0 = paper eval
     float conditioning_speed_scale; // training C_vel ~ X(a): speed cap = base_max_speed_mps * [1/a, a]; 1.5 = paper
+    // Ours (env.brake_limit_random_max_mps2; sim/README.md "The braking limit per agent"). 0: the reference, every agent
+    // brakes at -ACCEL_LONG_LIMIT[0] and no observation column. Above it, m/s^2: with reward_randomization an agent's
+    // limit is U(-ACCEL_LONG_LIMIT[0], this) per episode, without it brake_limit_eval_mps2; observed (brake_limit_obs)
+    float brake_limit_random_max_mps2;
+    float brake_limit_eval_mps2; // every agent's limit without reward_randomization (evaluation, co-sim), m/s^2 > 0
     int goal_reach_requires_speed;  // 1: final goal is consumed only below goal speed (paper semantics)
     int parking_goals;              // 1: a set's last goal counts at any speed or is a parking goal (draw_parking_goal); 0: the
                                     // reference's rule
@@ -2238,6 +2243,38 @@ static inline void sample_erratic_flags(Drive *env, Agent *agent) {
     agent->partner_blindness_counter = 0;
 }
 
+// The braking limit per agent (ours). The floor of the longitudinal acceleration: the reference's constant unless the
+// limit is drawn per agent.
+static inline float accel_long_floor(const Drive *env, const Agent *agent) {
+    return env->brake_limit_random_max_mps2 > 0.0f ? -agent->brake_limit_mps2 : ACCEL_LONG_LIMIT[0];
+}
+
+// Its observation column: -1 at the reference's limit, 1 at env.brake_limit_random_max_mps2 (as write_reward_target_obs
+// normalizes a coefficient between its bounds)
+static inline float brake_limit_obs(const Drive *env, const Agent *agent) {
+    float lo = -ACCEL_LONG_LIMIT[0];
+    float normalized = (agent->brake_limit_mps2 - lo) / ((env->brake_limit_random_max_mps2 - lo) + 1e-8f);
+    return 2.0f * fmaxf(0.0f, fminf(1.0f, normalized)) - 1.0f;
+}
+
+// The columns of the coefficients in a row: the reward coefficients, then the braking limit where it is drawn
+static inline int coefficient_obs_count(const Drive *env) {
+    if (!env->reward_conditioning) {
+        return 0;
+    }
+    return NUM_REWARD_COEFS + (env->brake_limit_random_max_mps2 > 0.0f ? BRAKE_LIMIT_OBS_FEATURES : 0);
+}
+
+// Called with the coefficients' draw: one draw more from the episode's stream, and none while the option is off
+static inline void draw_brake_limit(Drive *env, Agent *agent) {
+    if (!(env->brake_limit_random_max_mps2 > 0.0f)) {
+        return;
+    }
+    agent->brake_limit_mps2 = env->reward_randomization
+        ? sample_uniform(&env->rng_state, -ACCEL_LONG_LIMIT[0], env->brake_limit_random_max_mps2)
+        : env->brake_limit_eval_mps2;
+}
+
 static void generate_reward_coefs(Drive *env, Agent *agent) {
     if (env->reward_randomization) {
         static const int random_coefs[] = {
@@ -2291,6 +2328,7 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
         agent->reward_coefs[REWARD_COEF_ACC] = env->conditioning_accel_scale;
         agent->reward_coefs[REWARD_COEF_SPEED] = env->max_speed_mps / env->base_max_speed_mps;
     }
+    draw_brake_limit(env, agent);
     if (env->reward_mode == REWARD_MODE_CARL) {
         carl_set_reward_coefs(env, agent);
     }
@@ -3664,7 +3702,7 @@ static int compute_observation_size(Drive *env) {
     return EGO_FEATURES + PARTNER_ROW_FEATURES * env->obs_slots_partners_n
         + LANE_ROW_FEATURES * env->obs_slots_lane_kept + BOUNDARY_FEATURES * env->obs_slots_boundary_kept
         + traffic_control_feature_count(env) * env->obs_slots_traffic_controls_n + OBS_VALID_COUNT_FEATURES
-        + env->reward_conditioning * NUM_REWARD_COEFS + env->num_goals * GOAL_FEATURES + critic_feature_count(env);
+        + coefficient_obs_count(env) + env->num_goals * GOAL_FEATURES + critic_feature_count(env);
 }
 
 int get_track_id_or_placeholder(Drive *env, int agent_idx) {
@@ -4852,6 +4890,9 @@ static int write_reward_target_obs(Drive *env, Agent *ego, float *obs, int obs_i
             float clamped_coef = fmaxf(0.0f, fminf(1.0f, normalized_coef));
             obs[obs_idx++] = 2.0f * clamped_coef - 1.0f;
         }
+        if (env->brake_limit_random_max_mps2 > 0.0f) {
+            obs[obs_idx++] = brake_limit_obs(env, ego);
+        }
     }
 
     for (int goal_idx = 0; goal_idx < env->num_goals; goal_idx++) {
@@ -5324,7 +5365,7 @@ static void move_dynamics(Drive *env, int action_idx, int agent_idx) {
     if (agent->accel_long * a_long_new < 0) {
         a_long_new = 0.0f;
     } else {
-        a_long_new = clip(a_long_new, ACCEL_LONG_LIMIT[0], ACCEL_LONG_LIMIT[1] * c_acc);
+        a_long_new = clip(a_long_new, accel_long_floor(env, agent), ACCEL_LONG_LIMIT[1] * c_acc);
     }
     // Comfort scores the driver's jerk, so take it before the stop resets below zero the stored acceleration
     float jerk_long_before_stop_reset = (a_long_new - agent->accel_long) / env->dt;

@@ -936,3 +936,380 @@ at a later time".
   --cpus-per-task=96 --mem=260G --time=3:00:00 --wrap="bash scripts/kesai/8_eval_town13_val.sh"` from the clone's
   `eval/`: 24 route runs at a time at the 9.5 GB a route run took at most, 4 CPUs each. Started at once on `rtx-00`
   (00:58:18); the job brings `spc_cosim_server` and `spc_cosim_pages` up to date itself.
+
+## Cars ahead that brake hard (HardBreakRoute; job 14799, route 13 seed 0)
+
+User, 2026-12-11, on the page `ds000.1_COL_OFF_TIMEOUT_Town13_route13_s0_part2` of job 14799 at step 4782: "here the
+policy fails at a scenario. Can you figure out what went wrong. Was it a model failure or a harness bug?", then
+"similar scenario at 7528", "and 9934", "and 11300, seems the policy often fails at that type of scenario".
+
+- Route 13 seed 0 of job 14799 drove the whole route (DS 0.067) with 6 vehicle collisions, all in part 2 (route
+  tick = 20,000 + the page's step), each 2 to 4 s after a HardBreakRoute trigger point (numbers 5, 6, 7, 10, 11 and
+  13 of the route's 13): ticks 24,779, 27,053, 27,523, 29,791, 31,269 and 33,160 (`dodge.charger_2020` 5556 three
+  times, the same background car leading the ego for 2 km; `ford.mustang` 6068 once, 6223 twice). Five are
+  rear-ends of the car ahead in the ego's lane, the ego moving up to 1.2 m sideways in its last second. In the
+  fourth the ego drove in the lane beside the route's, a car stopped ahead in each lane, and the ego, braking,
+  turned 6 degrees toward the route's lane, passed beside its own lane's car and hit the one in the route's lane
+  (which had overtaken it). The user's steps 4782, 7528, 9934 and 11300 are the first, third, fourth (143 ticks
+  after, the ego standing against the car) and fifth.
+- HardBreakRoute (`srunner/scenarios/hard_break.py` of CaRL's scenario_runner) sets every background car ahead of the
+  ego to the traffic manager's speed 0 for 10 s (`BackgroundActivity._stop_road_front_vehicles`), then lets them go.
+  They stop from 15.6 to 22.1 m/s at 8.9 to 10.5 m/s² on average and 11.4 to 13.1 m/s² over the hardest second.
+  That is a held full brake in CARLA's physics, not more: the charger of hit 1 ramps up within 0.2 s, holds 7.0 to
+  7.4 m/s² at 20 m/s, peaks at 9 to 14.5 for a few ticks after each downshift and stops from 7 m/s within 0.3 s at
+  19 to 27 m/s² (CARLA's low-speed stop); the same car held at brake 1.0 in a local server brakes as much (the
+  sweep below).
+- The policy's side, the same in all six: it follows at 0.70 to 1.84 s (12 to 34 m), answers the car's first second
+  of braking with braking jerk of 0.5 to 5.5 m/s³ (longitudinal action -0.03 to -0.37; -1 is 15 m/s³), reaches
+  -4.5 m/s² 1.2 to 2.5 s after the car began, and hits it at 6.2 to 16.3 m/s. In the last 3 to 6 ticks before
+  three of the four hits the user named it turns its action positive (+0.3 to +0.98), which moves the commanded
+  deceleration from -5 to about -4.1 at most.
+- What a prompt full brake would have done, in the policy's own dynamics (jerk -15 m/s³, a sign change snaps the
+  acceleration to 0, -5 to 2.5 m/s²) against the cars' logged motion: hits 1 to 5 are avoided with full braking from
+  0.05 to 0.75 s after the car began (the latest that still avoids: about 0.4, 0.1, 0.75, 0.5 and 0.25 s; hit 4
+  against the car in the ego's own lane, which stopped from 15.7 m/s 26.5 m ahead); hit 6 (0.70 s behind at
+  17.7 m/s) not even from the first tick (`counterfactual.py`, `29791:-2.2` picks hit 4's own-lane car).
+- Not the harness: the car was among the 20 nearest of the 22 to 24 partners sent within the 200 m on every tick
+  (the world log's rows are what the policy read), the shadow env's own collision check fired 1 to 3 ticks before
+  CARLA's, the partner features are training's (position, height, size, heading, speed, stopped time, relative
+  velocity; training has no acceleration feature either), and CARLA braked at 5.8 to 7.4 m/s² while the policy asked
+  for -5. The -5 m/s² is the training dynamics' own floor (`ACCEL_LONG_LIMIT`, `sim/drive/constants.h`).
+- The brake pedal (user, 2026-12-11: "but does the harness convert the deceleration to 1.0 brake?"): no. At the
+  policy's floor of -5 m/s² the pedal map (`src/cosim/cosim_pedals.cpp`, the reference's `controller.py`) sends
+  brake 0.22 × (5 - 2.0 of engine braking) = 0.66 with the throttle at 0, and 1.0 only while the gearbox shifts.
+  Measured in a local CARLA 0.9.15 (`brake_probe.py`: Town04, open loop from 20 m/s, throttle 0, the brake held):
+  the ego (`mkz_2020`) stops with 0.66 in 32.6 m and 2.60 s (5.5 m/s² from 20 to 15 m/s, 6.9 from 15 to 10), with
+  1.0 in 27.1 m and 2.20 s (7.0 and 8.5); `dodge.charger_2020` with 1.0 in 26.5 m (9.4 m/s² on average, what the
+  scenario's cars did); a brake step takes about 0.25 s to act fully. With 1.0 instead of 0.66 from the tick the
+  policy reached -4.9 m/s² (`brake_counterfactual.py`: the measured curves against the cars' logged motion; the
+  0.66 curve gives the logged impact speeds within 1.2 m/s), hit 4 stops 1.4 m short and the other five still hit,
+  at 15.3, 6.9, 5.8, 5.8 and 9.0 m/s instead of 16.3, 8.5, 9.3, 8.7 and 11.4: the policy reaches its floor only
+  0.4 to 1.35 s before the hit, with 7 to 19 m left.
+- What CARLA's vehicles brake at full pedal (user, 2026-12-11: "I want to understand the CARLA car better so I can
+  tune the OGF numbers. Can you test the maximum braking speed of the carla car at different speeds? Also for
+  different vehicle models?"): `brake_sweep.py`, all 41 vehicle blueprints of CARLA 0.9.15 from 5, 10, 15, 20,
+  27.78 and 36.11 m/s on Town04 (brake 1.0, throttle 0; the start speed set on every tick for 1 s with the throttle
+  on, then held by the throttle for at least 1.5 s, the brake starting in an engaged gear within 1 m/s of it; against
+  a drive-up under throttle the method stops the ego 3 % longer, from 4th gear instead of 5th). The vehicles that
+  cannot reach a speed (top speeds 25 to 35 m/s; the two-wheelers far less) have no result there. Results in
+  `eval/cosim/README.md`, "What CARLA 0.9.15's vehicles brake at full pedal"; tables from `brake_sweep_table.py`,
+  data in `brake_sweep.json`. Server: `systemd-run --user --scope -p MemoryMax=12G`, `-nullrhi`, port 2700, about
+  20 minutes with the retry of the runs outside the speed window; stopped after.
+- The same for full throttle (user, 2026-12-11: "We would also need to know the positive acceleration limits for
+  real cars and CARLA cars to tune this effectively", with the proposal to randomize the braking cap between -5 and
+  -11 m/s² and tell the policy): `accel_sweep.py`, results in `eval/cosim/README.md`, "What CARLA 0.9.15's vehicles
+  accelerate at full throttle". In the training only the positive cap is randomized and observed (C_acc, 0.667 to
+  1.5 times 2.5 m/s²; C_throttle 0.8 to 1.25 on the jerk); the braking floor of -5 is a constant.
+- The braking limit per agent (user, 2026-12-11, to the plan: no jerk scaling, C_acc "on the todo then to tune
+  later", the power cap "a seperate ablation", and "Training run: randomized braking floor (-5 to -11, observed),
+  nothing else changed. This should be the first step after you have implemented this."). Implemented the same day,
+  uncommitted: `env.brake_limit_random_max_mps2` in the simulator (`sim/README.md`, "The braking limit per agent"),
+  the replay page's column "brake limit" (the four page tests' goldens rewritten: the template is 14 bytes longer),
+  the goldens of the config keys (one line each; the wandb ones written with the `carl_nuplan` env's Python), and the CARLA server's `COSIM_BRAKE_LIMIT_MPS2` by an Opus sub-agent. Checked on the
+  dev PC: the simulator's tests of it, a 12 M-step training with the key at 11 (FP8 kernels, 1.7 to 1.8 M SPS at 16
+  envs) and `spc_eval` on its model with two replay pages (`experiments/scratch/brake_limit_check`). The whole suite on the dev PC: 110 tests, all passed after the page goldens (`eval_python_tests` skipped
+  without `toolchain/python`; its job-script and wandb tests run by hand). Not measured:
+  the simulator's speed with the key off (one comparison more per agent step, and `Agent` is 4 bytes longer).
+- Why the policy does this: no car in training brakes harder than -5 m/s² (the phantom brakers of `k_0151_1000`,
+  `phantom_braking_prob` 0.1, brake at that limit; IDM and PDM agents at 3 and 5), so a gap the ego can close at its
+  own -5 is safe there; the policy is stateless and sees the car's gap and speed, not its deceleration; and the
+  comfort reward (`comfort_max_brake_mps2` 3.0, jerk threshold 5 m/s³) favours the slow onset. A car that stops at
+  10 to 13 m/s² is outside what it was trained against.
+- All HardBreakRoutes of job 14799 (`hbr_all.py`, `hbr_lead.py`): the 60 route runs reached 76 of the benchmark's
+  188 (10.5 % of its 1,786 scenarios, 5 to 13 per route), 48 with a car ahead in the ego's lane within 60 m, 33 with
+  that car braking hard. From 13 m/s or less (20): no collision, but 8 of the 13 from 9.8 to 13.1 m/s ended 0.6 to
+  2.0 m behind the car. From 15.6 to 22.1 m/s (13): no collision in the 6 with a gap of 2.0 to 3.6 s (routes 4 and
+  14), a collision in 6 of the 7 with a gap below 2 s (all route 13 seed 0; the seventh, 1.33 s, stopped 0.8 m
+  behind). So far it is one route run's whole score: its DS without the six would be 1.43 (0.6 per vehicle
+  collision), the benchmark's mean 0.02 higher; most runs end before they meet a HardBreakRoute at speed.
+- Not done, the user's call: training against cars that brake harder than the ego (phantom brakers up to about
+  10 m/s²), or a stronger floor for the ego's own braking, either behind an option that is off by default (the
+  simulator's rule) and tried in a training run; in the harness, brake 1.0 at the policy's floor (one hit of six
+  avoided, above; the policy's dynamics have no stronger brake to ask for). Nothing in the harness to fix; an emergency brake in the server
+  would drive instead of the policy. Scripts: `experiments/scratch/town13_hard_brake/` on the dev PC.
+
+## Two collisions with what the policy was not shown, and one replay page per route (job 14799, route 13 seed 0)
+
+User, 2026-12-11, on the page `ds000.1_COL_OFF_TIMEOUT_Town13_route13_s0` of job 14799: "at 12758 there is a collision
+with an object that is invisible in the policy input suggesting a cosim/harness bug. Can you look into it and fix
+it?", "Also at 17582", "you can probably identify them from the scenario that is at that place", then "I thought we
+had fixed this kind of issues already but they are still all there. Also that the html replay is capped to 19999 is a
+bug." and "it seems the routes are split in parts now? Is that really necessary or could we have 1 bigger replay".
+
+- The steps: a page's step is the route's tick minus one, and `spc_cosim_pages` puts an infraction's mark on the
+  frame where the ego is nearest to the message's position and holds it 40 frames (`REPLAY_AGENT_MARKS`: frames
+  12,748 to 12,788 and 17,568 to 17,608). The collisions are the telemetry's ticks 12,750 and 17,570.
+- **Step 17582: the sign trailer of a construction site.** The leaderboard's message: `static.prop.trafficwarning`,
+  id 4870, at (1656.98, 1102.60). It is the sign of `ConstructionObstacleTwoWays_1` (trigger point (1723.0, 1100.1),
+  `distance` 75), the site of job 14731's step 13912 ("What the ego hits at a construction site", above). CARLA's
+  speed falls from 10.4 to 3.6 m/s in one tick; the shadow env's collision flag stays 0. The policy was not shown
+  it: `run_info.txt` has `static_props 0`, the option of 2026-12-09 was off by default.
+- **Step 12758: the road's guardrail.** The message: `static.terrain`, id 0, at (1550.78, 1110.66, 155.33); CARLA's
+  speed 13.23 to 12.74 m/s in the tick; the nearest partner is an oncoming car 3.9 m away. It is the place of job
+  14731's `static.terrain` message, where "what the body touched there is not found" (above). The scenario there is
+  `ControlLoss_1` (trigger point (1467.8, 1113.3), yaw 357.8): three patches of `static.prop.dirtdebris01` at x
+  1481.8, 1515.8 and 1541.8 (box 1.92 m by 1.44 m, 9 cm high, which a car drives over), and
+  `AddNoiseToRouteEgo`, which adds to the ego's steer within 2 m of each patch a noise of mean 0.055 with a sign
+  drawn per scenario and a deviation of 0.015. The hit is 9 m behind the third patch.
+  - What stands there, in a local CARLA 0.9.15 with Town13 (`experiments/scratch/town13_terrain_hit/`: `probe.py`,
+    `edge.py`, `edge2.py`, their logs, and pictures from `picture.py`, `border_*.png`): rays straight down along
+    the lane (1.2 m to each side of its centre line) hit `Roads` everywhere, so nothing lies in the lane.
+    Horizontal rays across the road hit a strip tagged `Terrain` from 1.54 to 1.62 m to the right of the lane's
+    centre line, between 0.5 and 1.38 m above the road, and the same 4.85 m to the left of it on the road's other
+    side: the guardrail in the pictures, which Town13 tags Terrain and which is no actor (id 0). The lane is 3.25 m
+    wide, so the rail stands on its edge line.
+  - What the policy was shown: the page's road edges are 2.15 m right of the lane's centre line (CARLA y 1112.19 at
+    x 1550.8; the centre line at y 1110.04) and 5.37 m left of it, each 0.52 m behind the rail: the outer border of
+    the 0.525 m shoulder, which the conversion counts as road. The shadow env flags no off-road and no collision.
+  - Why the ego was there: CARLA's ego is 1.84 m wide, so its side reaches the rail when its centre is 0.62 m right
+    of the centre line. Job 14799 passed the place six times at 12.3 to 12.5 m/s (routes 3 and 13 are the same
+    waypoints, three seeds): in `route_03_s1`, `route_13_s0` and `route_13_s1` the ego is 0.57 to 0.60 m right of
+    the centre line at x 1550 and the leaderboard has the message; in `route_03_s0`, `route_03_s2` and
+    `route_13_s2` it is 0.3 to 0.6 m to the left and there is none. The side follows the scenario's noise.
+  - Not changed. The agent can send actors, and a rail is none; the map's edge is the conversion's (py123d's
+    drivable surface with the shoulder). What would put the edge where the rail is: no shoulder in the road where
+    a shoulder follows the driving lane (here within 8 cm of the rail, but every road of the town gets narrower by
+    its shoulders, and the turn lanes of 2.5 m show what narrow edges do), or a stage of the conversion that reads
+    the rails from CARLA, as the stop lines' stage reads the lights (a dump by ray casts along the lanes). How many
+    of Town13's roads have a rail on the lane line is not measured. The user's call.
+- **The whole job**: 39 layout collisions in the 60 route runs: 25 `static.prop.mesh` (parked cars), 9
+  `static.prop.trafficwarning`, 1 `static.prop.constructioncone`, 1 `static.prop.dirtdebris02` (the heap behind a
+  site's sign), 3 `static.terrain` (all at this rail); 26 collisions with vehicles. From the session on route 0
+  seed 2 of the same job (page `ds000.1_COL_TIMEOUT_Town13_route00_s2`): the ego stands ticks 1 to 4,800 in
+  ParkingExit, starts at tick 4,805, reaches 7.1 m/s and hits the parked car `static.prop.mesh` 10070 at tick
+  4,875, 13.6 m from where it stood (6.57 to 1.31 m/s in one tick), and stands against it to the route timeout at
+  tick 6,387; no partner row within 30 m ahead in its lane was sent on tick 4,874.
+- **Made the default on Town13** (to "I thought we had fixed this"): `eval_longest6_v2.sh` sets
+  `COSIM_STATIC_PROPS=1` and `COSIM_PARKED_CARS=1` for `BENCHMARK=town13_val` (`DEFAULT_STATIC_PROPS`,
+  `DEFAULT_PARKED_CARS`), a results folder is named for the value that is not the benchmark's default
+  (`_nostaticprops`, `_noparkedcars` on Town13; `_staticprops`, `_parkedcars` on longest6, as before), and
+  `run_info.txt` has both lines as before. longest6 keeps 0: no `static.prop` message in the nine longest6 v2
+  evaluations on the dev PC (108 route runs each; they have 17 `static.guardrail` messages with id 0, not looked
+  at). The parked cars are this session's reading of "this kind of issues". Until this day `COSIM_STATIC_PROPS=1`
+  had never been driven in CARLA (its tests use a stand-in world); the parked cars had, on routes 0 and 9 (jobs
+  14773 and 14774).
+- **The replay in parts** (to "could we have 1 bigger replay"). Measured on part 1 of the page (20,000 frames,
+  1,418 MB inflated, the file 68.1 MB; parts 2 and 3: 83.2 and 10.6 MB): of a frame's 70.9 KB, `traffic_i16` is
+  21.1 KB (3,521 controls of 3 int16) and the six per-agent chunks 46.8 KB (150 slots of 312 bytes: `metrics_f32`
+  and `coefs_f32` 72 each, `agent_f32` and `rewards_f32` 52, `agent_i32` 40, `goals_f32` 24), the observation 2.6
+  KB. All 150 slots are valid agents in every frame: the shadow env parks the unused ones at 1e6 m. The job's ticks
+  (603,299 in 60 route runs, 5 of them longer than 20,000) have 15.0 partners on average and 50 at most (route 13
+  seed 0: 42,533 ticks, 13.8 on average, 50 at most, 32 at the 99th percentile); 44 of the 3,521 controls lie
+  within 250 m of the ego's path of part 1.
+  - Made: the compact capture (`COSIM_OBS_HTML_COMPACT`, `CosimSettings::obs_html_compact`;
+    `src/cosim/cosim_obs_replay.{hpp,cpp}`). A frame keeps the leading agent slots in use (the ego's and the
+    tick's partners', which the sync puts into slots 1 to M) and the traffic controls with a stop-line end within
+    250 m of a point of the route's dense plan; the file gets as many slots as the fullest frame used, zero rows
+    (not valid) for the rest, the scenario's agent and traffic tables cut alike, and every other chunk as before.
+    The server's default is off (the reference's frames); `eval_longest6_v1.sh` and `eval_longest6_v2.sh` set
+    `COSIM_OBS_HTML_COMPACT=1` and `COSIM_OBS_HTML_MAX_STEPS=100000` (`kCosimMaxPolicySteps`), so a route is one
+    file and one page. The parts stay for a smaller `COSIM_OBS_HTML_MAX_STEPS`. (This first form, every slot in
+    use, did not hold once the parked cars were sent: job 14956 and "The partner limit" below.)
+  - Sizes, computed from the job's partner counts: about 8 KB a tick in the server and 20 KB in the browser
+    (51 slots, the controls near the route, 3 KB of the rest), 0.85 GB for route 13 seed 0 as one page; a route of
+    job 14731's 78,887 ticks with 50 partners at most would be 1.5 GB, a little more than a part was.
+  - Tests: `tests/cosim/test_cosim_shadow.cpp` (the golden route compact and not: the same ticks and telemetry,
+    the slots in use the same rows, the others zero, the controls those of the rule computed again from the dense
+    plan, every other chunk the same bytes, in parts the same controls in every part; `cosim_obs_replay_compact` on
+    four hand-made controls; the setting), `eval/tests/spc/test_carla_v2_job.py` (the three replay settings as the
+    policy server inherits them; the two prop settings per benchmark). On the dev PC: the build without a warning,
+    `ctest -R "cosim|nuplan|alpasim|eval_replay"` 19 of 19, the job file's 54 tests. In headless Firefox
+    (`experiments/scratch/town13_terrain_hit/pagecheck/`: `render_page.py`, `slow_server.py`, which holds the load
+    event back until the replay is decoded) the compact page and the page of every slot of the golden route are
+    the same picture at step 200, byte for byte, and `spc_cosim_pages` renders a run folder whose replay is compact
+    (panel, step links, viewer).
+- **The try-out, job 14956** (2026-12-11 14:08, `rtx-06`, `low`, 24 CPUs, 80 GB, no GPU): routes 0 and 13 with
+  seeds 0, 1 and 2 and `OBS_HTML=all`, from the scratch tree `experiments/scratch/trees/one_page_and_props` (the
+  clone's commit `3f3341e` unpacked, plus this work as the patch
+  `experiments/scratch/one_page_and_props/one_page_and_props.patch`, sha256 `3bfd4adc...`, 8 files; built and
+  tested on the dev PC from the same commit first, since another session was editing `cosim_shadow.cpp` for a
+  reverse gear at that time), with the model copy `experiments/scratch/town13_tryout/k_0151_1000`. 13 min 41 s.
+  Route 0 as with the parked cars before (jobs 14773 and 14774): the ego stands in ParkingExit, no collision,
+  "Agent timed out", DS 0.07, 0.01 and 0.08; all 149 partner slots are sent on every tick. Route 13: all three
+  runs leave the route at 17.6 % of it (DS 8.63, 12.33 and 8.01), where seed 1 left it in jobs 14766 and 14799 and
+  before the construction site; seed 2 touches the rail of the point above 60 m earlier, at (1489.4, 1113.0). The
+  pages: 50.4 to 51.4 KB a frame, the file's agent capacity 149 to 150. With the parked cars sent the slots in use
+  are all of them on route 0, and 20 to 24 partners on average on route 13.
+- **The partner limit.** `COSIM_OBS_HTML_COMPACT=<n>` became the number of partners a frame keeps at most, the
+  nearest (the agent sends a tick's partners nearest first; `CosimCompactFrames::max_agent_slots`, 1 + n); the job
+  scripts set 50, the most a tick of job 14799 had. The 50 are this session's choice: the policy is shown 20, and
+  what a page leaves out is missing in its view of the world only. Into the scratch tree as `partner_limit.patch`
+  (sha256 `fd5f089d...`), and into the main tree as one batch announced to the reverse gear's session
+  (`experiments/scratch/town13_terrain_hit/cluster/cap_edits.py`; the whole change against the cluster's commit is
+  `one_page_and_props_v2.patch` there). Tests in the copy of the cluster's commit: `test_cosim_shadow` 9 cases
+  and 40,698 checks (a run capped at 2 partners has 3 slots, in parts the fullest part's), `test_cosim_pages` 7
+  cases, the job file's 54 tests.
+- **Job 14960** (14:29, the same tree with the limit; routes 0, 2 and 12, seeds 0 to 2, 36 CPUs; 14 min 57 s).
+  The pages: agent capacity 51, 20.5 KB a frame on route 0 (264 controls kept) and 23.2 KB on routes 2 and 12
+  (720); the page of route 2 seed 2 (10,500 frames, 244 MB inflated) opens in headless Firefox with its panel.
+  No layout collision in the 9 route runs (job 14799 had 9 in the same runs). Route 0 as in job 14956. Routes 2
+  and 12: all six runs end at 2.9 to 3.0 % of the route, blocked or at the route timeout (DS 1.27, 1.18, 2.03,
+  1.26, 2.02, 1.19; job 14799: 1.38, 0.86, 3.96, 3.94, 0.93, 3.96 at 13.2 to 15.8 %). The ego turns right at the
+  signalized junction, stops at CARLA (2860, 2307 to 2323) behind the cars that HardBreakRoute_1 (trigger (2859.3,
+  2300.9)) stops, on a street with parked cars on both sides (3.1 m to its right, 4.8 m to its left), and does not
+  start again when they leave: speed 0 from tick 6,900 on, the action between -0.23 and +0.005, nothing in its lane
+  within 50 m at the end, the traffic passing 2 m to its left at 8 m/s; 4 vehicle collisions there in three of the
+  runs. In job 14799, the parked cars not shown, the ego drove through the place at 8.4 m/s.
+- **Jobs 14970 and 14971** (14:48, routes 2 and 12, seeds 0 to 2, 24 CPUs each, to separate the two settings).
+  - 14970, `COSIM_PARKED_CARS=0` (the signs shown, the parked cars not; folder `_noparkedcars`): no collision with
+    the sign trailer in the six runs (job 14799: six of six). In four runs the ego stops before the site of
+    ConstructionObstacleTwoWays_1 (sign at (2949.4, 2523.8)), stands 218 to 228 s until the scenario gives up and
+    removes its props, and drives on to 15.8 % of the route (DS 6.07, 6.03, 6.06 and 1.97; the fourth hit a parked
+    car, which it was not shown, and a walker). It does not go around the site through the oncoming lane. The two
+    runs of seed 1 stand from tick 8,600 at (3057.9, 2396.2), in the junction of BlockedIntersection_1 behind a
+    standing vehicle 8 to 10 m ahead, to "blocked" (DS 2.21 and 2.18, 5.3 %); job 14799 passed that junction in
+    all six runs. Mean DS 4.09 against job 14799's 2.50.
+  - 14971, `COSIM_ZERO_PARTNER_STOPPED_TIME=1` with both prop settings on (to see whether the parked cars' stopped
+    time keeps the ego standing): worse. All six runs stand in the route's first 240 s and after, at (2562, 2288),
+    to the route timeout at tick 6,603 (DS 0.14 to 0.15, 0.2 % of the route). The measured stopped time is not
+    what holds the ego between the parked cars; the user's setting for Town13 stays.
+- **What the parked cars looked like to the policy, and CARLA's box of a turned prop.** At the place of job 14960's
+  standing every parked car was sent as a vehicle 1.8 m long and 4.8 m wide (1.7 by 4.0 to 2.2 by 5.0) whose
+  heading points across the street, the same heading for both rows. The slots there
+  (`leaderboard/utils/parked_vehicles.py`) have yaw 90.2 on the ego's side and -89.8 on the other: the cars stand
+  along the street, in the direction of travel of their side. Measured in a local CARLA 0.9.15 (Town10HD;
+  `experiments/scratch/town13_terrain_hit/`: `box_frame.py`, `prop_sizes.py`, `mesh_front.py`, pictures
+  `mesh_front_*.png`):
+  - `actor.bounding_box` of a static prop at yaw t has the extent (|L cos t - W sin t|, |L sin t + W cos t|) of the
+    prop's own half sizes (L, W), and the actor's yaw as its rotation. The parked Ford (2.415, 0.876): (2.106,
+    1.471) at 15 degrees, (1.653, 1.966) at 30, (1.088, 2.327) at 45, (0.876, 2.415) at 90; a cone (0.172, 0.172):
+    (0.000, 0.243) at 45. The agent added the box's rotation to the actor's, as CaRL's `bev_observation.py` does,
+    so it sent the yaw twice: at 90 degrees the right rectangle with length and width swapped and the heading
+    across, at other angles not the prop's rectangle. A prop with an extent of zero in x was not sent at all.
+  - `world.get_level_bbs` has the prop's own box with the actor's yaw (66,601 boxes of Town10HD in 0.07 s), without
+    the actor's id; for a mesh spawned at scale 0.9 its centre is 0.07 to 0.10 m from the one computed from
+    `bounding_box.location`, which is the offset of the mesh at scale 1.
+  - The eight parked meshes face the actor's +x (each photographed beside a Tesla with yaw 0).
+  - No prop actor exists in a fresh world. The props the benchmark can spawn: scenario_runner's scenarios name
+    `trafficwarning`, `constructioncone`, `warningconstruction`, `warningaccident`, `streetbarrier`,
+    `chainbarrier`, `vendingmachine`, `container` and the two kinds of dirt; `routes_validation.xml` names the
+    blockers `advertisement` (14), `busstoplb` (6), `container` (12), `foodcart` (28) and `haybalelb` (52); the
+    leaderboard spawns the eight meshes at scale 0.9.
+  Made: `eval/cosim/carla_agent.py` keeps those props' own half sizes (`STATIC_PROP_HALF_SIZES_M`,
+  `PARKED_MESH_HALF_SIZES_M`) and sends a prop as that box at the actor's yaw, the long side as the length (a sign
+  trailer is 2.4 m along its x axis and 2.9 m across), the centre from CARLA's offset times a mesh's scale; an
+  unmeasured prop is refused. The stand-in world of the tests reports a prop's box as CARLA does
+  (`eval/tests/cosim/carla_stub.py`), and `test_carla_agent.py` has the rows of a food cart, a sign trailer at 60
+  degrees and a parked car, of a car and a cone at five yaws, and the refusal (60 tests; the whole eval suite 373
+  passed and the 5 of `test_nuplan_planner.py` that fail on an untouched HEAD too, a stand-in ego without
+  `time_point` in the local CaRL checkout).
+- **Job 14977** (14:58, routes 0, 2 and 12, seeds 0 to 2; 20 min 6 s; the scratch tree `trees/prop_box`, a copy of
+  the first with `prop_box.patch`, sha256 `6f517a7c...`), driven before the box defect was found, with the first
+  form of the fix: CARLA's box as before, but a box wider than long sent with its long side as the length and its
+  yaw turned by 90 degrees. On the street of job 14960's standing that is the right rectangle as a car 4.8 m long,
+  every car of both rows with the heading against the ego's. All six runs of routes 2 and 12 drive through the
+  street (job 14960: none). Five then stand from tick 8,300 in the junction of BlockedIntersection_1 at (3057.8,
+  2395.7) to "blocked" at tick 11,985 (5.25 % of the route; DS 3.63, 3.62, 3.62, 2.14, 3.59), one stands there
+  31 s and drives on to 15.8 % (DS 3.62). Mean DS of the six 3.37 (job 14960: 1.49; job 14799: 2.50; job 14970
+  without the parked cars: 4.09), no layout collision, 2 vehicle collisions. Route 0 unchanged (the cluster's
+  commit has no reverse gear). So the way the parked cars were described held the ego between them. (A first
+  submission, job 14975, failed after 1 s: the node read an empty `CMakePresets.json` one second after the tree
+  was copied on the login node. The next trees were checked from the node by a one-CPU `srun` first.)
+- **Job 14983** (15:18, the same nine runs; 18 min 49 s; the scratch tree `trees/prop_box_v2` with
+  `prop_box_v2.patch`, sha256 `1566bd84...`, which gives the agent of the working tree but for one comment): the
+  measured sizes. No prop of the three routes is refused. In the street of job 14960's standing the parked cars
+  reach the policy as 4.83 x 1.75 m with the ego's heading (+0.8 degrees) on its own side and 4.0 to 4.2 m long at
+  -179.2 degrees on the other (route 2 seed 2, tick 6,903); the ego passes at 6.2 m/s or more and stands in none of
+  the six runs. Five of the six end blocked in the junction of BlockedIntersection_1 at tick 11,988 (DS 2.21,
+  3.62, 3.62, 3.57, 2.17), route 2 seed 1 drives on to 15.8 % (DS 6.00, no collision). Mean DS of the six 3.53, of
+  the nine 2.38; no layout collision, 2 vehicle collisions; route 0 unchanged.
+- **The junction of BlockedIntersection_1** (open, not looked into further). In the run of job 14977 that passes
+  (route 2 seed 1) the ego stops at (3057.7, 2396.2) 9 m behind a standing car, which drives off 22 s later, and
+  follows it. In the blocked runs a car stands 8.6 to 9.9 m ahead and 2 m to the right for most of the 180 s
+  (three different cars in route 2 seed 0), the policy's action is negative in the samples read (-0.11 to -0.84),
+  and at the one sample with nothing ahead (tick 8,760, action +0.11) the ego does not move. The scenario's own car is taken away 10 s after
+  the ego is within 13 m of it (`blocked_intersection.py`).
+- **Not done: how many of Town13's roads have a rail inside the policy's road edge.** A scan by ray casts along
+  the routes (`rail_scan.py`) failed on the dev PC: away from the hero's first spawn the tiles of Town13 answered
+  no ray (4,923 of 6,204 samples without ground; `tile_test.py`, `tile_test2.py`: ground only at the first spawn,
+  also with the hero respawned or 60 m above the road). The 801 samples with ground on route 13 (291 with a
+  `Terrain` hit inside the edge) are no measure.
+- **Left on the cluster** (all inside the project folder): the scratch trees
+  `experiments/scratch/trees/{one_page_and_props,prop_box,prop_box_v2}` with their builds, the patches in
+  `experiments/scratch/one_page_and_props/`, the try-outs' results in
+  `experiments/scratch/town13_tryout/k_0151_1000/eval/` and logs `experiments/logs/town13_props_tryout_<job>.*`.
+  Copies of the results without the pages are on the dev PC in
+  `experiments/scratch/town13_terrain_hit/tryout_<job>/`, with the scripts that read them (`compare.py`,
+  `ahead.py`, `tryout.py`).
+
+## The reverse gear for the CARLA path (2026-12-11)
+
+User, 2026-12-11, with route 0 seed 0 of job 14799 (`ds000.1_COL_TIMEOUT_Town13_route00_s0`): "In the Town 13 val
+routes there are parking scenarios. It seems the policy tries to drive backwards to solve them. We have not
+implemented that feature yet. Make me a plan on how you would implement backward driving in CARLA and I will review
+it". To the plan: "ok implement it and make it optional. turn it on by default for the Town 13 eval. A
+speed floor at -2 m/s good idea. A measured steering check in reverse. Also do it. maybe you need to tune the
+conversion differently for backwards driving, play around a bit with this after you have implemented it".
+
+- **What was built** (`eval/cosim/README.md`, "The reverse gear", and `src/cosim/README.md` hold what is in force).
+  `COSIM_PEDAL_REVERSE` (server 0, `eval_longest6_v2.sh` 1 for `BENCHMARK=town13_val` and 0 otherwise,
+  `eval_longest6_v1.sh` 0; only a result folder whose setting is not its benchmark's default gets a tag, `_reverse`
+  on longest6 and `_noreverse` on Town13, so Town13's standard folder stays `carla_town13_val_*`).
+  The model was the reference's reverse of PufferDrive commit 73ffdcbb (removed in cda8d310, where it had scored
+  88.9 against 91.3 DS on longest6 v1): the standstill logic became `src/cosim/cosim_plant_hold.{hpp,cpp}`
+  (standing = slower than 0.1 m/s; a standing ego with a negative intended acceleration starts backwards), the pedal
+  map got a reverse gear (`PedalGains::reverse`, gear -1) and works along the direction of travel, the reply and the
+  agent's `VehicleControl` carry `reverse`. New against the reference: the floor (backwards the pedals are asked for
+  at most (`MAX_BACKWARD_SPEED` - speed) / dt, the jerk model's clip at -2 m/s), the steering check
+  (`yaw_rate_gain_reverse` in the route's summary line, from the ticks faster than 0.5 m/s backwards), five
+  telemetry columns with the plant's speed and the pedals, and measured gains.
+- **The open-loop measurements** (`experiments/scratch/reverse_gear/reverse_probe.py`, logs `probe_mkz_2020.log` and
+  `probe_mkz2017.log`; local servers at 20 Hz on a straight flat lane: CARLA 0.9.15 in Town10HD for the 2.0 car,
+  CARLA 0.9.10 in Town03 for the 1.0 car, the benchmark runs 0.9.10.1).
+
+  | | 2.0 car (`mkz_2020`) | 1.0 car (`mkz2017`) | Reference's reverse |
+  |---|---|---|---|
+  | Throttle that starts the car backwards | 0.19 (0.18 does not) | 0.25 (0.22 does not) | 0.21, 0.20 |
+  | Throttle that holds 1.0, 1.5, 2.0 m/s | 0.20, 0.25, 0.28 | 0.22, 0.25, 0.27 | the same at every speed |
+  | Acceleration per unit throttle | 3.5 to 4.3 m/s^2 | 3.9 to 4.4 m/s^2 | 4.8, 4.4 |
+  | Released throttle backwards | 0.49 m/s^2 per m/s | 0.56 m/s^2 per m/s | the holding throttle's worth (1.0 m/s^2) |
+  | Released throttle in first gear | 0.87 m/s^2 per m/s | 0.66 m/s^2 per m/s | 1.3 to 2.0 m/s^2 (the forward map) |
+  | Gear -1 reported after, first motion after | 1 tick, 0.2 s | 2 ticks, 0.2 s | |
+  | Curvature per unit steer backwards, forwards | 0.39 to 0.44, 0.40 to 0.42 1/m | 0.39 to 0.45 both | 0.376 at rest (the map) |
+
+  Any brake below about 1.5 m/s locks the wheels in both directions: from 1 m/s a brake of 0.01 stops the 2.0 car
+  within 0.1 s, from 2 m/s a brake of 0.01 to 0.1 gives 1.0 to 1.4 m/s^2 for 0.45 s and then a stop within two ticks.
+  The floor (`floor_probe.py`, a Python copy of the law driven against CARLA): a request to back up of 0.5, 1.5 and
+  4 m/s^2 settles at 2.000 m/s with the measured gains and at 1.983 with the reference's, no brake tick, no stop;
+  taking the excess back over 2, 4 or 10 ticks is no better than over one.
+- **What changed after the first closed-loop run**: the reverse gears' tables are the measured ones, and a gear can
+  carry its engine braking per m/s of speed (`GearGains::engine_braking_per_mps`: 0.49 and 0.56 in the reverse
+  gears, 0 = the reference's form in the forward gears, which are unchanged).
+- **Closed loop, three starts of route 0 seed 0** (`run_route_start.sh`: the job script itself on the dev PC with
+  the local CARLA 0.9.15, model `k_0151_1000`, the evaluator interrupted after 192 s of the route; folders
+  `experiments/scratch/reverse_gear/routes/`; Town13's map binary fetched from the cluster into
+  `experiments/carla_large_maps/`, md5 `b9cf1a7e...`). Without the reverse the ego stood in the parking lane for the
+  240 s of ParkingExit (jobs 14772 and 14799).
+
+  | Run | Gains | Left the parking lane | Back-ups | Backwards, asked to slow gently: asked, got | Rolled on after it | Forwards below 2 m/s, asked to slow gently: asked, got | `yaw_rate_gain_reverse` | Collisions |
+  |---|---|---|---|---|---|---|---|---|
+  | `ported_gains` | the reference's 0.21 and 4.8 | after 17 s | 17 | 572 ticks: 0.40, 0.16 m/s^2 | 1.15 m, 2.4 s (2.78 m at most) | 660 ticks: 0.72, 0.07 | 0.92 | 1 (tick 1893) |
+  | `tuned_gains` | measured, as in the tree | after 30 s | 31 | 96 ticks: 0.31, 0.56 | 0.47 m, 0.5 s | 410 ticks: 0.77, 0.19 | 1.05 | 2 (ticks 669, 1380) |
+  | `tuned_forward` | measured, and first gear with 0.87 per m/s (a try-out binary, not in the tree) | yes | 9 | | | 15 ticks: 0.44, 1.84 | 1.07 | 0 |
+
+  Asked to go faster backwards the car got 0.48 for 0.67 m/s^2 with the reference's gains and 0.69 for 0.63 with the
+  measured ones. In the first run a back-up once ended 1.1 m before the car parked behind. The floor was reached
+  with the measured gains: the speed's ripple went to 2.10 m/s, answered by single ticks of brake 0.15 to 0.20 that
+  did not lock the wheels.
+- **Forwards the same dead zone exists and was not changed**: first gear's assumed engine braking is the holding
+  throttle's worth (1.3 to 2.0 m/s^2), the measured one 0.87 m/s^2 per m/s, so below about 2 m/s a gentle request to
+  slow down lowers the throttle and touches no brake (the table's second to last column; the ego crept on at 0.2 to
+  0.5 m/s for 25 s). The forward gears are the reference's and every longest6 number was driven with them:
+  `eval/cosim/README.md`, "Forwards at walking speed the car creeps on", the user's call.
+- **Where route 0 ends now** (all three runs, open): 67 to 71 m after the start, between two rows of parked cars,
+  the ego stands 1.0 to 1.5 m left of its lane's centre, astride the centre line (value -2.3). Oncoming cars stop in
+  front of it or hit it: the collisions of the table are oncoming cars at 8 m/s (run 2) and a Mini Cooper that
+  passes while the ego creeps forwards at 0.35 m/s (run 1), the driving scores of the cut-off runs 0.36, 0.21 and
+  0.57 (run 3: "outside route lanes" for 7 m only, the ego stood still 3,190 of its 3,914 ticks). Not the reverse
+  gear's doing; a likely reason, not shown, is the distance the policy keeps from the parked row it is sent
+  (`COSIM_PARKED_CARS=1`).
+- **Tests**: `tests/cosim/test_cosim_pedals.cpp` (new: 20 cases, the pedal law in both directions, both cars'
+  reverse tables pinned, the floor, the gear statistics), `tests/cosim/test_cosim_shadow.cpp` (the setting, two
+  closed-loop cases against a stand-in car: parking exit backwards then forwards, the floor),
+  `eval/tests/cosim/test_carla_agent.py` (the reply's `reverse` reaches the car's control, a reply without it is
+  refused),
+  `eval/tests/spc/test_carla_v2_job.py` (the default per benchmark, the tags, a bad value). The golden
+  `tests/golden/cosim/carla_agent_messages.json` was written again: its replies gained `"reverse"` and its
+  controls that flag as their fourth entry, nothing else moved. `eval_longest6_v1.sh` has no job-level test
+  (`bash -n` only).
+- **Not driven on the cluster yet**: the clone gets the change with the user's commit and pull.

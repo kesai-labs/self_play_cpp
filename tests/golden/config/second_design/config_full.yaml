@@ -22,6 +22,7 @@ env:
   base_max_speed_mps: 20.0
   max_speed_mps: null
   conditioning_speed_scale: 2.0
+  brake_limit_random_max_mps2: null
   spawn_lateral_offset_max_frac: 1.0
   spawn_heading_max_deg: 30.0
   pose_noise_xy_m: 0.025

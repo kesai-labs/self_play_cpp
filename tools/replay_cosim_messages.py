@@ -42,17 +42,23 @@ def main():
         messages_path.name.replace(".messages.jsonl", ".replies.jsonl")
     )
     recorded = [json.loads(line) for line in replies_path.read_text().splitlines() if line]
-    recorded_controls = [reply["control"] for reply in recorded if reply.get("type") == "control"]
+    recorded_controls = [control_of(reply) for reply in recorded if reply.get("type") == "control"]
     os.environ.pop("COSIM_RECORD_DIR", None)
     os.environ["COSIM_SERVER_BINARY"] = args.server
     replay(args, messages_path, recorded_controls)
+
+
+def control_of(reply):
+    """[steer, throttle, brake, reverse] of a control reply; a recording from before the reverse gear has no "reverse"
+    and never backed up."""
+    return list(reply["control"]) + [float(bool(reply.get("reverse", False)))]
 
 
 def replay(args, messages_path, recorded_controls):
     """Sends the recorded messages to the server COSIM_SERVER_BINARY names and compares its controls; exits 1 when a
     tick differs by more than args.tolerance."""
     link = PolicyServerLink(str(Path(args.checkpoint).resolve()), args.route_tag, "[replay]")
-    largest = [0.0, 0.0, 0.0]
+    largest = [0.0, 0.0, 0.0, 0.0]
     beyond = []
     bursts = []  # [first tick, last tick, largest difference] of each run of consecutive ticks beyond the tolerance
     tick = 0
@@ -65,7 +71,7 @@ def replay(args, messages_path, recorded_controls):
                     continue
                 if tick >= len(recorded_controls):
                     sys.exit(f"the recording has {len(recorded_controls)} controls, the messages more ticks")
-                differences = [abs(a - b) for a, b in zip(reply["control"], recorded_controls[tick])]
+                differences = [abs(a - b) for a, b in zip(control_of(reply), recorded_controls[tick])]
                 largest = [max(a, b) for a, b in zip(largest, differences)]
                 if max(differences) > args.tolerance:
                     beyond.append(tick)
@@ -79,7 +85,8 @@ def replay(args, messages_path, recorded_controls):
         link.close()
     print(
         f"{messages_path.name}: {tick} ticks through {link.name}; largest difference steer {largest[0]:.3g}, "
-        f"throttle {largest[1]:.3g}, brake {largest[2]:.3g}; {len(beyond)} ticks beyond {args.tolerance}"
+        f"throttle {largest[1]:.3g}, brake {largest[2]:.3g}, reverse {largest[3]:.3g}; "
+        f"{len(beyond)} ticks beyond {args.tolerance}"
     )
     if bursts:
         print(f"  in {len(bursts)} bursts of consecutive ticks, the longest {max(b[1] - b[0] + 1 for b in bursts)} ticks "

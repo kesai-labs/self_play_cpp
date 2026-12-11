@@ -7,7 +7,7 @@ Framing: a 4-byte big-endian length, then the message as UTF-8 JSON. CARLA's mes
   server -> client  {"type": "config", "partner_slots", "partner_max_abs_dz_m", "light_probe_steps_m"}
   client -> server  {"type": "init", "route": {...}}                                         -> {"type": "ready"}
   client -> server  {"type": "tick", "snapshot": {...}, "ground_truth": {...} or null[, "carla_flags": {...} or null]}
-                                                            -> {"type": "control", "control": [steer, throttle, brake]}
+                                         -> {"type": "control", "control": [steer, throttle, brake], "reverse": bool}
   client -> server  {"type": "finish"}                                                       -> {"type": "done"}
 nuPlan's: nuplan_planner.py.
 

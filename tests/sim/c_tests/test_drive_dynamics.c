@@ -81,11 +81,99 @@ static int test_jerk_stop_reset_keeps_driver_jerk(void) {
     return 0;
 }
 
+// Full braking from 15 m/s for `steps` steps of 0.1 s with all dynamics coefficients at 1; the acceleration after
+// each step goes to `accel_after` when it is not NULL
+static void brake_fully(Drive *env, Agent *agent, int steps, float *accel_after) {
+    float (*actions)[2] = (float (*)[2]) env->actions;
+    agent->sim_vx = 15.0f * agent->cos_heading;
+    agent->sim_vy = 15.0f * agent->sin_heading;
+    update_agent_speed(agent);
+    agent->accel_long = 0.0f;
+    for (int step = 0; step < steps; step++) {
+        actions[0][0] = -1.0f;
+        actions[0][1] = 0.0f;
+        move_dynamics(env, 0, env->active_agent_indices[0]);
+        if (accel_after != NULL) {
+            accel_after[step] = agent->accel_long;
+        }
+    }
+}
+
+// The braking limit per agent (ours, env.brake_limit_random_max_mps2). Off: the floor is the reference's constant,
+// whatever the agent's field holds. On: the floor is the agent's own limit, reached with the reference's jerk; the
+// limit is drawn within [5, the key] with reward_randomization and is brake_limit_eval_mps2 without it; a draw happens
+// only while the key is set (the episode's random stream is the reference's without it).
+static int test_brake_limit_per_agent(void) {
+    srand(31);
+    Drive env = drive_test_make_env(drive_carla_map(), SIMULATION_MODE_GIGAFLOW, 1, 0);
+    env.dt = 0.1f;
+    Agent *agent = &env.agents[env.active_agent_indices[0]];
+    agent->reward_coefs[REWARD_COEF_THROTTLE] = 1.0f;
+    agent->reward_coefs[REWARD_COEF_STEER] = 1.0f;
+    agent->reward_coefs[REWARD_COEF_ACC] = 1.0f;
+    agent->reward_coefs[REWARD_COEF_SPEED] = 1.0f;
+    agent->is_phantom_braker = 0;
+    float accel[10];
+
+    EXPECT_TRUE(env.brake_limit_random_max_mps2 == 0.0f); // the fixture's env is the reference's
+    agent->brake_limit_mps2 = 9.0f;                         // not read while the key is off
+    brake_fully(&env, agent, 10, accel);
+    EXPECT_NEAR(accel[0], JERK_LONG[0] * env.dt, 1e-6f);
+    EXPECT_TRUE(accel[9] == ACCEL_LONG_LIMIT[0]);
+    EXPECT_TRUE(accel_long_floor(&env, agent) == ACCEL_LONG_LIMIT[0]);
+
+    env.brake_limit_random_max_mps2 = 11.0f;
+    agent->brake_limit_mps2 = 8.0f;
+    brake_fully(&env, agent, 10, accel);
+    EXPECT_NEAR(accel[0], JERK_LONG[0] * env.dt, 1e-6f); // the same jerk: -1.5 m/s^2 after the first step
+    EXPECT_NEAR(accel[3], 4.0f * JERK_LONG[0] * env.dt, 1e-5f); // -6: past the reference's floor
+    EXPECT_TRUE(accel[9] == -8.0f);
+    EXPECT_TRUE(agent->sim_speed > 5.0f); // still driving: the floor was not a standstill's reset
+
+    // the draw: within the range with reward_randomization, and it moves the random stream by one draw per agent
+    env.reward_randomization = 1;
+    float lowest = 1e9f, highest = -1e9f;
+    for (int draw = 0; draw < 2000; draw++) {
+        draw_brake_limit(&env, agent);
+        lowest = fminf(lowest, agent->brake_limit_mps2);
+        highest = fmaxf(highest, agent->brake_limit_mps2);
+    }
+    EXPECT_TRUE(lowest >= -ACCEL_LONG_LIMIT[0] && lowest < 5.1f);
+    EXPECT_TRUE(highest <= 11.0f && highest > 10.9f);
+    // without reward_randomization: the evaluation's limit, no draw
+    env.reward_randomization = 0;
+    env.brake_limit_eval_mps2 = 7.0f;
+    Rng before = env.rng_state;
+    draw_brake_limit(&env, agent);
+    EXPECT_TRUE(agent->brake_limit_mps2 == 7.0f);
+    EXPECT_TRUE(memcmp(&before, &env.rng_state, sizeof before) == 0);
+    // off: no draw and the field untouched
+    env.reward_randomization = 1;
+    env.brake_limit_random_max_mps2 = 0.0f;
+    agent->brake_limit_mps2 = 123.0f;
+    before = env.rng_state;
+    draw_brake_limit(&env, agent);
+    EXPECT_TRUE(agent->brake_limit_mps2 == 123.0f);
+    EXPECT_TRUE(memcmp(&before, &env.rng_state, sizeof before) == 0);
+
+    // the observation's column: -1 at the reference's limit, 1 at the key's value, linear between
+    env.brake_limit_random_max_mps2 = 11.0f;
+    agent->brake_limit_mps2 = 5.0f;
+    EXPECT_NEAR(brake_limit_obs(&env, agent), -1.0f, 1e-6f);
+    agent->brake_limit_mps2 = 11.0f;
+    EXPECT_NEAR(brake_limit_obs(&env, agent), 1.0f, 1e-6f);
+    agent->brake_limit_mps2 = 8.0f;
+    EXPECT_NEAR(brake_limit_obs(&env, agent), 0.0f, 1e-6f);
+    free_allocated(&env);
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
     RUN_TEST(test_jerk_action_clipping);
     RUN_TEST(test_dynamics_stopped_agent_clears_motion);
     RUN_TEST(test_dynamics_removed_agent_invalidated);
     RUN_TEST(test_jerk_stop_reset_keeps_driver_jerk);
+    RUN_TEST(test_brake_limit_per_agent);
     return test_summary(failures);
 }

@@ -477,6 +477,15 @@ TEST_CASE(the_carl_reward_mode_equals_the_references) {
     CHECK_EQ(differing_steps_with_float16_transport(config, 10, 300), 0);
 }
 
+TEST_CASE(the_brake_limit_column_equals_the_references) {
+    // ours (sim/README.md "The braking limit per agent"): the column after the reward coefficients, which shifts the
+    // goals and everything behind them by one, and the agents' own floors in the dynamics, in both transports
+    SimEnvConfig config = base_config();
+    config.brake_limit_random_max_mps2 = {true, 11.0};
+    check_identical(config, 11, 400, "brake limit per agent");
+    CHECK_EQ(differing_steps_with_float16_transport(config, 12, 300), 0);
+}
+
 TEST_CASE(the_human_pose_columns_equal_the_references) {
     // ours (sim/README.md "The human's pose in log replay"): with env.human_pose_reward on, every row ends in the
     // value head's columns for the logged human's pose, alone (seven, or one for `flag`) and behind the CaRL reward

@@ -65,9 +65,13 @@ that number:
   what a policy fails at is work on the harness (what the policy is shown, how its actions reach the simulator) or on
   the policy. The setting that dropped scenarios (`DROP_SCENARIOS`) is removed, and the Town13 job refuses another
   routes file (`eval/README.md`, "CARLA Town13 validation").
-- **A CARLA replay holds the whole route** (2026-12-09, on job 14731's pages, which end after a route's first
-  20,000 ticks): "Can we store the whole run?" The CARLA jobs keep a long route as one replay page per 20,000 ticks
-  (`COSIM_OBS_HTML_MAX_PARTS=0`; `eval/README.md`, "CARLA Town13 validation").
+- **A CARLA replay holds the whole route, as one page** (2026-12-09, on job 14731's pages, which end after a
+  route's first 20,000 ticks: "Can we store the whole run?"; 2026-12-11, on the page per 20,000 ticks that came of
+  it: "that the html replay is capped to 19999 is a bug", and "Is that really necessary or could we have 1 bigger
+  replay"). The CARLA jobs keep of a tick the ego, its 50 nearest partners at most and the traffic controls near
+  the route (`COSIM_OBS_HTML_COMPACT=50`; the 50 are this file's choice, not the user's word: the policy is shown
+  20) and a route of any length in one file (`COSIM_OBS_HTML_MAX_STEPS=100000`;
+  `eval/README.md`, "CARLA Town13 validation").
 - **Town13 validation does not zero the other vehicles' stopped time** (2026-12-09): "turn it off for town 13
   please." `eval_longest6_v2.sh` sets `COSIM_ZERO_PARTNER_STOPPED_TIME=0` for `BENCHMARK=town13_val`; longest6 v1
   and v2 keep the server's default of 1, the reference's.
@@ -75,8 +79,34 @@ that number:
   open door of a parked car): "We should add these open doors into the observation of the policy. I have done
   something similar here I think which you can use for inspiration" (CaRL). The Leaderboard 2.0 agent sends CaRL's
   box of the door as a partner, on by default (`COSIM_OPEN_DOORS`; `eval/README.md`, "CARLA Town13 validation"). No
-  longest6 route opens a door, so only Town13's numbers differ from those without it. Static props stay off by
-  default (`COSIM_STATIC_PROPS`): the word was for the doors.
+  longest6 route opens a door, so only Town13's numbers differ from those without it. Static props stayed off
+  then (`COSIM_STATIC_PROPS`): the word was for the doors.
+- **On Town13 the policy is shown the static props and the parked cars** (2026-12-11, on two collisions of job
+  14799 with what the policy was not shown, the settings for it existing and off: "I thought we had fixed this kind
+  of issues already but they are still all there."). `eval_longest6_v2.sh` sets `COSIM_STATIC_PROPS=1` and
+  `COSIM_PARKED_CARS=1` for `BENCHMARK=town13_val`; longest6 keeps 0, where no static prop was hit (`eval/README.md`,
+  "CARLA Town13 validation"). The parked cars are this file's reading of "this kind of issues": the user named a
+  sign trailer and a guardrail.
+- **The CARLA path can drive backwards, as an option that Town13 validation has on** (2026-12-11, to the plan for
+  it, on the parking starts where the policy asks to back up and the harness held the ego on the brake: "ok implement
+  it and make it optional. turn it on by default for the Town 13 eval. A speed floor at -2 m/s good idea. A measured
+  steering check in reverse. Also do it. maybe you need to tune the conversion differently for backwards driving,
+  play around a bit with this after you have implemented it"). `COSIM_PEDAL_REVERSE` (the server's default 0;
+  `eval_longest6_v2.sh` sets 1 for `BENCHMARK=town13_val`), the floor at the jerk model's `MAX_BACKWARD_SPEED`,
+  `yaw_rate_gain_reverse` in the route's summary line, and reverse gains for both cars that are measured instead
+  of the reference's (`eval/cosim/README.md`, "The reverse gear"). longest6 keeps 0: its numbers so far were driven
+  without, and the reference's reversing lost 2.4 driving score there. This ends "we will do at a later time"
+  (2026-12-10).
+- **The braking limit is drawn per agent and shown to the policy, as an option, and one thing is changed per run**
+  (2026-12-11, after route 13 of job 14799 hit the car ahead at six of Town13's hard stops: "Maybe we should set it to
+  random between -5 to -11 and tell the policy about it as an input? then we can configure it at inference time to
+  match the CARLA cars physical limits."). `env.brake_limit_random_max_mps2` (null by default; `sim/README.md`, "The
+  braking limit per agent") and the CARLA server's `COSIM_BRAKE_LIMIT_MPS2`. To the rest of the plan: no braking jerk
+  that grows with the limit ("Lets go more slowly with the changes and not do jerk scaling for now and see if it
+  works without"); the positive acceleration in the CARLA evaluations stays at C_acc 1 for now ("Lets put it on the
+  todo then to tune later, lets not confound too many things at once"; section 12); a cap by power on the positive
+  acceleration is an ablation of its own ("This sounds like it should be a seperate ablation?"); and the first step
+  after the implementation is the training run with the limit drawn from 5 to 11 m/s² and nothing else changed.
 - **The longest6 v2 job asks for what it uses** (2026-12-09, after the Town13 try-outs had shown 0 MiB on the GPUs
   and the user had seen a pending longest6 v2 job wait for 8 of them: "I see that longest6 v2 eval still requests 8
   GPUs why is that?"; to the measurement without a GPU: "ok so update the longest6 eval script for future runs so
@@ -200,6 +230,13 @@ that number:
   that is outside of scope. if it is py123d or 123drive that is something we can fix as that is our software and other approaches
   evaluating alpasim do not depend on it." The case asked about, scene `0fd06bc3`'s lanes against the traffic, is NuRec's data
   (`docs/history/highway_130.md`, "`0fd06bc3`: the scene's map, not the goal builder"), so nothing was changed.
+- **The converter is 123Drive (`github.com/vcharraut/123Drive`), its development branch `3_bernhard_dev`; py123d_flow
+  is not its successor** (2026-12-11): "note in the repo documentation that this is the current dev branch. I think I
+  incorrctly changed it to 123d_flow some time". `3_bernhard_dev` (`2357d66`) is 123Drive's `main` after PR #7
+  (`ce35566`: the stop-line stage of `0_bernhard_dev` and its data for the eight training towns) plus
+  `2_bernhard_dev`'s two Town13 commits (`maps/README.md`, "Town13"). Where the history names py123d_flow as
+  123Drive's new name (`docs/history/town13_val.md`, 2026-12-09) it is superseded; the log-replay data of 2026-12-04
+  was converted with the cluster's checkout `/cephfs/home/bjaeger/py123d_flow` (`docs/history/log_replay.md`).
 - **The next-scene end value is dropped, and the route-end ideas wait until their benefit can be measured** (2026-12-08, evening):
   "yeah lets drop the next scene idea. [...] I think the whole thing came up because we tried to make the policy be able to drive
   at high speeds. But since 151 seems to have high Alpasim score maybe it is already able to drive at high speeds. I think I first

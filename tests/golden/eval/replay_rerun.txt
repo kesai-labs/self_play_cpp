@@ -1,4 +1,4 @@
-# reference failure re-run with replay capture: tools/export_eval_goldens.py replay (selfplay_small)
+# failure re-run with replay capture (selfplay_small): the episode lines are written by test_eval_replay in its golden update mode (tools/regenerate_goldens.sh), the lines above them are the inputs
 trace selfplay_small
 workers 2
 total_steps 40

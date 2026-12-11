@@ -91,7 +91,9 @@ int main(int argc, char **argv) {
         const std::pair<const char *, std::string> defaults[] = {
             {"COSIM_MAX_SPEED_MPS", "30"},       {"COSIM_ZERO_PARTNER_STOPPED_TIME", "1"},
             {"COSIM_VRU_SIZE_PAD_M", "0.8"},     {"COSIM_OBS_SLOTS_PARTNERS_N", "40"},
-            {"COSIM_PEDAL_YELLOW_MARGIN", "1"},  {"COSIM_TOWN_BIN_DIR", default_town_bin_dir()},
+            {"COSIM_PEDAL_YELLOW_MARGIN", "1"},  {"COSIM_PEDAL_REVERSE", "0"},
+            {"COSIM_BRAKE_LIMIT_MPS2", ""},      // ours; empty: the reference's 5 m/s^2
+            {"COSIM_TOWN_BIN_DIR", default_town_bin_dir()},
         };
         for (const auto &[name, fallback] : defaults) {
             std::string setting = std::string(name).substr(std::string("COSIM_").size());

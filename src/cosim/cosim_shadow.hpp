@@ -20,6 +20,7 @@
 #include "cosim/cosim_obs_replay.hpp"
 #include "cosim/cosim_ground_truth.hpp"
 #include "cosim/cosim_pedals.hpp"
+#include "cosim/cosim_plant_hold.hpp"
 #include "cosim/cosim_policy.hpp"
 #include "env/drive_worker.hpp"
 #include "env/eval_worker.hpp"
@@ -46,6 +47,15 @@ struct CosimSettings {
     double vru_size_pad_m = 0.8;                     // COSIM_VRU_SIZE_PAD_M
     std::optional<int> obs_slots_partners_n = 40;    // COSIM_OBS_SLOTS_PARTNERS_N; empty text: the run's
     bool pedal_yellow_margin = true;                 // COSIM_PEDAL_YELLOW_MARGIN
+    // COSIM_PEDAL_REVERSE (not in the reference at the port's commit; its own setting of that name until its commit
+    // cda8d310): a standing car that is asked for a negative acceleration backs up (cosim_plant_hold.hpp), down to
+    // the jerk model's floor of 2 m/s, and the telemetry gets the columns of the pedals. false: it stays on the
+    // brake, the reference's driving bit for bit.
+    bool pedal_reverse = false;
+    // COSIM_BRAKE_LIMIT_MPS2 (ours; sim/README.md "The braking limit per agent"): the ego's strongest braking that the
+    // policy is told and the shadow env allows, m/s^2; unset or empty: the reference's 5. Needs a run trained with
+    // env.brake_limit_random_max_mps2, within its range.
+    std::optional<double> brake_limit_mps2;
     std::string town_bin_dir;                        // COSIM_TOWN_BIN_DIR (absolute)
     std::string telemetry_dir;                       // COSIM_TELEMETRY; empty: none
     std::string obs_html_dir;                        // COSIM_OBS_HTML; empty: no replay
@@ -55,6 +65,12 @@ struct CosimSettings {
     // route may fill (cosim_obs_replay.hpp, parts). 1: the route's first obs_html_max_steps ticks, as the reference
     // keeps them; 0: no limit, the whole route.
     int obs_html_max_parts = 1;
+    // COSIM_OBS_HTML_COMPACT (not in the reference): n above 0 makes a replay frame hold the ego's agent slot, those
+    // of its n nearest partners at most and the traffic controls within 250 m of the route instead of all the
+    // shadow env's (cosim_obs_replay.hpp, the compact capture), so that a Town13 tick is 71 KB no longer and a whole
+    // route one file. Above the observation's partner slots, or the page's world lacks what the policy was shown.
+    // 0: the reference's frames.
+    int obs_html_compact = 0;
     std::string world_log_dir;                       // COSIM_WORLD_LOG; empty: none
 };
 
@@ -98,6 +114,7 @@ struct CosimSnapshot {
 struct CosimStepResult {
     std::array<float, 2> action{};
     std::array<double, 3> control{};  // steer, throttle, brake
+    bool reverse = false;             // carla.VehicleControl.reverse (only ever true with CosimSettings::pedal_reverse)
     std::optional<InfractionFlags> pd_flags;  // the shadow env's infraction flags (only with telemetry)
 };
 
@@ -134,7 +151,8 @@ class ShadowEgo {
     double target_speed_mps() const { return target_speed_mps_; }
     double intent_accel_mps2() const { return intent_accel_mps2_; }
     double intent_steering_rad() const { return intent_steering_rad_; }
-    bool held() const { return held_; }
+    bool held() const { return hold_.held; }
+    double plant_speed_mps() const { return plant_speed_mps_; }  // CARLA's speed along the car's forward axis
     const PedalMap &controller() const { return *controller_; }
     const std::vector<int32_t> &light_states() const { return last_light_states_; }
     const std::vector<float> &yellow_remaining_s() const { return last_yellow_remaining_s_; }
@@ -147,7 +165,8 @@ class ShadowEgo {
     std::expected<void, std::string> sync(const CosimSnapshot &snapshot);
     // writes the frames held as the route's part obs_replay_part_ (its replay file, and its page with obs_html_render)
     std::expected<void, std::string> write_obs_replay_part();
-    std::expected<std::array<double, 3>, std::string> integrate(const std::array<float, 2> &action);
+    // steps the shadow env with the action; the pedals and steer for it (pd_flags are step()'s to fill)
+    std::expected<CosimStepResult, std::string> integrate(const std::array<float, 2> &action);
     void record_world_state();
     double ego_speed() const;  // the shadow ego's speed: obs[0] * obs_norm_speed_mps
     std::array<double, 8> plant_state(const CarlaBinState &state);
@@ -195,7 +214,7 @@ class ShadowEgo {
     double intent_accel_mps2_ = 0.0, intent_steering_rad_ = 0.0;
     double plant_speed_mps_ = 0.0;
     int plant_gear_ = 0;
-    bool held_ = false;
+    PlantHold hold_;  // standing, held on the brake, the direction of the last motion (cosim_plant_hold.hpp)
     std::vector<std::pair<int64_t, double>> partner_stopped_s_;  // CARLA actor id -> seconds at standstill
     std::vector<int32_t> last_light_states_;
     std::vector<float> last_yellow_remaining_s_;

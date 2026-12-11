@@ -303,14 +303,24 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **A CARLA replay of the whole route, as one page per 20,000 ticks** (user, 2026-12-09: "Can we store the whole
-  run?"; until then a page ended after a route's first 20,000 ticks). Uncommitted, built and tested in the scratch
-  tree `experiments/scratch/trees/replay_parts` (job 14755). No real route has been written in parts yet: jobs
-  14767 (route 13, 5,000-tick files) and 14768 (route 16 with job 14731's settings) drive for that on `rtx-01`
-  (`low`, 2 CPUs each, since 21:50); delete the tree after them. `eval/README.md`, "CARLA Town13 validation";
-  `docs/history/town13_val.md`, its last section.
+- **The whole Town13 validation of `k_0151_1000` with the harness changes of 2026-12-11 is to be started** once
+  the user has committed and pulled on the cluster (user: "you start a new Town13 val run with the update code"):
+  static props and parked cars sent by default, as their own boxes (CARLA 0.9.15 reports a turned prop's box
+  wrongly), the reverse gear, one replay page per route. Try-outs on routes 0, 2, 12 and 13 (jobs 14956 to 14983,
+  scratch trees) are in `eval/README.md`, "Static props and parked cars are sent by default", and `docs/history/town13_val.md`.
 
 Open, the newest first:
+
+- **The braking limit per agent: implemented, its full run is the next step** (user, 2026-12-11).
+  `env.brake_limit_random_max_mps2=11` (off by default; `sim/README.md`, "The braking limit per agent") against
+  `k_0151_1000`, nothing else changed, then Town13 with `COSIM_BRAKE_LIMIT_MPS2=7` and its HardBreakRoute table
+  (`experiments/scratch/town13_hard_brake/hbr_lead.py`: 6 hits in 7 hard stops now). Uncommitted; the run waits for
+  the user's commit, the cluster's pull and the go. `docs/history/town13_val.md`, "Cars ahead that brake hard".
+- **To tune later, one at a time** (user, 2026-12-11: "lets not confound too many things at once"): the positive
+  acceleration of the CARLA evaluations, C_acc 1 (2.5 m/s²) where the car gives 6 below 15 m/s (an evaluation-only
+  try at C_acc 1.5 needs a server setting; `cosim_env.cpp` holds 1.0); a cap by power on the positive acceleration
+  (min(cap, 75 W/kg / v) fits CARLA's ego), an ablation of its own; a braking jerk that grows with the limit, if the
+  run above shows it is needed. Numbers: `eval/cosim/README.md`, "What CARLA 0.9.15's vehicles ...".
 
 - **The first frame of every NuRec replay episode has almost no traffic** (user, 2026-12-09). NuRec's scene files mark
   nearly every agent but the ego invalid in log frame 0: py123d's NuRec parser starts its frame grid before the recording
@@ -318,10 +328,10 @@ Open, the newest first:
   NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
   `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
 - **CARLA's Town13 validation: the first score of the whole benchmark is DS 2.92** (job 14772, `k_0151_1000`; route
-  completion 9.51 %). All 24 parking starts stand the 240 s of ParkingExit, and with the measured stopped time the
-  ego stands in a junction of stop signs until blocked. The policy asks to reverse where it stands; the CARLA path
-  has no reverse. Since 2026-12-10 the map's lights are on the leaderboard's lines and the agent sends no stop
-  waypoint that is never scored: the rerun is job 14799 (2026-12-10 00:58, `rtx-00`). `eval/README.md`, "CARLA Town13".
+  completion 9.51 %; the rerun on the leaderboard's stop lines is job 14799, 2026-12-10). With the measured stopped
+  time the ego stands in a junction of stop signs until blocked. All 24 parking starts stood asking to reverse:
+  since 2026-12-11 the ego can back up (`COSIM_PEDAL_REVERSE`, on for Town13), not driven on the cluster yet (it
+  needs the commit and a pull); locally route 0 leaves its spot and stands after 70 m. `eval/README.md`, "CARLA Town13".
 - **The human-pose reward waits, off, for more data and a benchmark that scores closeness to the human** (user,
   2026-12-10, section 11). It helped in no evaluation and cost nuPlan progress from 0.05 on (sections 1.2 and 4.2).
   To come back to: `env.human_pose_reward=0.05 extensions.truncation_value_max=30` (`k_0159_1000`). Not looked into:

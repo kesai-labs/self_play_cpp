@@ -291,6 +291,8 @@ TEST_CASE(validation_rejects_what_the_reference_rejects) {
         {[](SimEnvConfig &c) { c.speed_limit_random_delta_mps = -1.0; }, "speed_limit_random_delta_mps"},
         {[](SimEnvConfig &c) { c.speed_limit_random_min_mps = 20.0; c.speed_limit_random_max_mps = 10.0; }, "min <= max"},
         {[](SimEnvConfig &c) { c.conditioning_speed_scale = 0.9; }, "conditioning_speed_scale"},
+        {[](SimEnvConfig &c) { c.brake_limit_random_max_mps2 = {true, 5.0}; }, "brake_limit_random_max_mps2"},
+        {[](SimEnvConfig &c) { c.brake_limit_random_max_mps2 = {true, 20.5}; }, "brake_limit_random_max_mps2"},
         {[](SimEnvConfig &c) { c.init_step_min_horizon = 0; }, "stagger_first_episode"},
         {[](SimEnvConfig &c) { c.init_step_min_horizon = c.scenario_length + 1; }, "stagger_first_episode"},
         {[](SimEnvConfig &c) { c.spawn_lateral_offset_max_frac = 1.5; }, "spawn_lateral_offset_max_frac"},
@@ -532,7 +534,8 @@ TEST_CASE(the_cosim_accel_scale_is_every_agents_c_acc_within_the_trained_range) 
     sim_vec_env_destroy(plain);
 
     Buffers cosim_buffers(config);
-    const SimCosimSettings nuplan{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 2.304 / 2.5};
+    const SimCosimSettings nuplan{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 2.304 / 2.5,
+                                  .brake_limit_mps2 = 0.0};
     SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, nuplan, cosim_buffers, &error);
     REQUIRE(cosim != nullptr);
     sim_vec_env_reset(cosim, nullptr);
@@ -542,9 +545,105 @@ TEST_CASE(the_cosim_accel_scale_is_every_agents_c_acc_within_the_trained_range) 
     sim_vec_env_destroy(cosim);
 
     Buffers refused_buffers(config);
-    const SimCosimSettings outside{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 0.5};
+    const SimCosimSettings outside{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 0.5,
+                                   .brake_limit_mps2 = 0.0};
     CHECK(create_cosim_vec_env(config, maps, 3, outside, refused_buffers, &error) == nullptr);
     CHECK(contains(error, "conditioning_accel_scale must be within the trained C_acc range"));
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}
+
+// env.brake_limit_random_max_mps2 (ours, sim/README.md "The braking limit per agent"): null is the reference's layout;
+// a value adds one column after the 18 reward coefficients, which is one more input of the network's context encoder.
+TEST_CASE(the_brake_limit_adds_one_coefficient_column_to_the_layout) {
+    SimEnvConfig config{};
+    SimObservationLayout reference{}, drawn{}, unconditioned{};
+    sim_observation_layout(&config, &reference);
+    config.brake_limit_random_max_mps2 = {true, 11.0};
+    CHECK(validation_error(config).empty());
+    sim_observation_layout(&config, &drawn);
+    CHECK_EQ(reference.reward_coefficient_count, 18);
+    CHECK_EQ(drawn.reward_coefficient_count, 19);
+    CHECK_EQ(drawn.context_feature_count, reference.context_feature_count + 1);
+    CHECK_EQ(drawn.row_float_count, reference.row_float_count + 1);
+    CHECK_EQ(drawn.ego_feature_count, reference.ego_feature_count);
+    config.reward_randomization = false;
+    config.reward_conditioning = false;  // no coefficient columns at all, so none for the limit either
+    sim_observation_layout(&config, &unconditioned);
+    CHECK_EQ(unconditioned.reward_coefficient_count, 0);
+}
+
+namespace {
+
+// The braking limit's column of every agent's row (after the ego's features and the 18 reward coefficients).
+std::vector<float> brake_limit_columns(const SimEnvConfig &config, const Buffers &buffers) {
+    SimObservationLayout layout{};
+    sim_observation_layout(&config, &layout);
+    std::vector<float> column;
+    for (int agent = 0; agent < config.num_agents; ++agent) {
+        column.push_back(buffers.observations[static_cast<size_t>(agent * layout.row_float_count + layout.ego_feature_count
+                                                                  + layout.reward_coefficient_count - 1)]);
+    }
+    return column;
+}
+
+}  // namespace
+
+// In training every agent draws its own limit from U(5, the key) and sees it, -1 at 5 and 1 at the key's value. In an
+// evaluation (no reward_randomization) every agent's is the reference's 5. A co-simulation names its car's limit
+// (SimCosimSettings.brake_limit_mps2), within the trained range and only for a run trained with the key.
+TEST_CASE(the_brake_limit_is_drawn_per_agent_observed_and_set_by_a_cosim) {
+    SimEnvConfig config = small_config(24);
+    config.num_maps = 1;
+    config.brake_limit_random_max_mps2 = {true, 11.0};
+    const std::vector<std::string> maps = {reference_map("opendrive__Town01.bin")};
+    std::string error;
+
+    Buffers training_buffers(config);
+    SimVecEnv *training = create_vec_env(config, maps, 3, training_buffers, &error);
+    REQUIRE(training != nullptr);
+    sim_vec_env_reset(training, nullptr);
+    const std::vector<float> drawn = brake_limit_columns(config, training_buffers);
+    float lowest = 2.0f, highest = -2.0f;
+    for (float value : drawn) {
+        CHECK(value >= -1.0f && value <= 1.0f);
+        lowest = std::min(lowest, value);
+        highest = std::max(highest, value);
+    }
+    CHECK(highest - lowest > 0.5f);  // 24 draws of U(-1, 1): a spread below 0.5 has a chance of 1e-13
+    // the limit holds for the episode: a step changes no agent's column
+    sim_vec_env_step(training);
+    CHECK_ARRAY_EQ(brake_limit_columns(config, training_buffers), drawn);
+    sim_vec_env_destroy(training);
+
+    config.reward_randomization = false;
+    Buffers eval_buffers(config);
+    SimVecEnv *evaluation = create_vec_env(config, maps, 3, eval_buffers, &error);
+    REQUIRE(evaluation != nullptr);
+    sim_vec_env_reset(evaluation, nullptr);
+    for (float value : brake_limit_columns(config, eval_buffers)) CHECK_EQ(value, -1.0f);
+    sim_vec_env_destroy(evaluation);
+
+    Buffers cosim_buffers(config);
+    const SimCosimSettings carla{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 1.0,
+                                 .brake_limit_mps2 = 7.0};
+    SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, carla, cosim_buffers, &error);
+    REQUIRE(cosim != nullptr);
+    sim_vec_env_reset(cosim, nullptr);
+    for (float value : brake_limit_columns(config, cosim_buffers)) CHECK(std::fabs(value - (2.0f * 2.0f / 6.0f - 1.0f)) < 1e-6f);
+    sim_vec_env_destroy(cosim);
+
+    Buffers refused_buffers(config);
+    SimCosimSettings outside = carla;
+    outside.brake_limit_mps2 = 11.5;
+    CHECK(create_cosim_vec_env(config, maps, 3, outside, refused_buffers, &error) == nullptr);
+    CHECK(contains(error, "brake_limit_mps2 must be within the trained range"));
+    outside.brake_limit_mps2 = 4.0;
+    CHECK(create_cosim_vec_env(config, maps, 3, outside, refused_buffers, &error) == nullptr);
+    CHECK(contains(error, "brake_limit_mps2 must be within the trained range"));
+    config.brake_limit_random_max_mps2 = {false, 0.0};
+    Buffers untrained_buffers(config);
+    CHECK(create_cosim_vec_env(config, maps, 3, carla, untrained_buffers, &error) == nullptr);
+    CHECK(contains(error, "brake_limit_mps2 needs a run trained with env.brake_limit_random_max_mps2"));
     CHECK_EQ(sim_map_cache_live_count(), 0);
 }
 

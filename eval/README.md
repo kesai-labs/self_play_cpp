@@ -206,36 +206,110 @@ table and replay pages, and the headline number is the mean driving score over t
   the ego passes the trigger point and removes them once the ego is 50 m past them or after 240 s. The policy drives
   into what it does not see and then stands in it until the 240 s are over (route 13 of job 14731: into the sign at
   53 km/h, then 234 s with full throttle asked for and no movement; `docs/history/town13_val.md`).
-  **`COSIM_STATIC_PROPS=1`** (not in the reference; default 0) makes the agent send the static props that stand on a
+  **`COSIM_STATIC_PROPS=1`** (not in the reference; the job's default here since 2026-12-11 and 0 on longest6: the
+  point after this one) makes the agent send the static props that stand on a
   driving lane as partners too: each `static.prop.*` actor but dirt (CaRL's rule; ControlLoss lays three patches of
-  it into the lane, which a car drives over) whose bounding box has its centre or a corner on a driving lane, as a
-  standing vehicle of the box's size and heading, among the nearest actors. That is the rule of the nuPlan
+  it into the lane, which a car drives over) whose box has its centre or a corner on a driving lane, as a
+  standing vehicle of the box's size and heading, among the nearest actors. The box is the prop's own, from sizes
+  the agent keeps per kind of prop: CARLA 0.9.15 reports a turned prop's bounding box wrongly, and up to job 14977
+  the agent sent that (`cosim/README.md`, "Static props"). That is the rule of the nuPlan
   evaluation, which sends cones, barriers and signs where their box lies on a lane (`cosim/nuplan_planner.py`,
   `partner_tracked_objects`). The policy server needs no change: it takes any partner row, the shadow env's own
-  collision test then counts the props, and the replay page and the world log show them. The results folder's name
-  gets `_staticprops`, `run_info.txt` the line `static_props 1`.
-  **`COSIM_PARKED_CARS=1`** (not in the reference; default 0) sends by the same rule the static props whose box lies
+  collision test then counts the props, and the replay page and the world log show them. `run_info.txt` has the
+  line `static_props 1`, and a results folder is named for the value that is not its benchmark's default
+  (`_nostaticprops` here, `_staticprops` on longest6).
+  **`COSIM_PARKED_CARS=1`** (not in the reference; the job's default here since 2026-12-11, 0 on longest6) sends
+  by the same rule the static props whose box lies
   on a parking lane: the parked cars. Without it the policy does not see them, and since its map holds a parking
   lane as road it drives into them: in job 14772 (2026-12-09, the first on the corrected map) the ego of all 12
   route runs of routes 0, 9, 10 and 19 stood the 240 s of the ParkingExit scenario beside the passing traffic, then
   drove on along the parking lane, hit a parked car ("Collision with static.prop.mesh", at 1.7 to 3.9 m/s in the
   three runs read tick by tick, 14 m from its start on route 0) and stood against it until the route timeout (DS
-  0.06 to 0.15). The results folder's name gets `_parkedcars`, `run_info.txt` the line
-  `parked_cars 1`. The setting takes partner slots (20 in the runs so far) for the parked cars nearest to the ego.
+  0.06 to 0.15). `run_info.txt` has the line `parked_cars 1`; the results folder's name gets `_noparkedcars` here
+  for 0 and `_parkedcars` on longest6 for 1. The setting takes partner slots (20 in the runs so far) for the parked cars nearest to the ego.
   Tried on routes 0 and 9 (jobs 14773 and 14774): no collision, and no way out either. The ego stops behind the
   parked car and stays there until the route timeout (DS 0.06 and 0.20). In the 240 s before, the scenario's traffic
   passes every 4 s at 8 m/s and the policy takes none of the gaps (`docs/history/town13_val.md`, "The parking starts
-  on the corrected map"). **The policy asks to drive backwards there, and the CARLA path cannot** (user,
+  on the corrected map"). **The policy asks to drive backwards there** (user,
   2026-12-09, from the replay: "From the action it looks like it is attempting a backwards driving maneuver"): in the
   parking lane its longitudinal action is negative on 86 to 100 % of the standing ticks (mean -0.11 to -0.20 of its
   range; all 24 parking starts of job 14772; waiting at a red light it is 0.00 on average). Training lets the ego
-  reverse down to -2 m/s
-  (`MAX_BACKWARD_SPEED`, `sim/drive/constants.h`); here the policy server holds the ego at standstill when the
-  intended acceleration is negative (`ShadowEgo::plant_state`, `src/cosim/cosim_shadow.cpp`: "the ego never
-  reverses"), the pedal controller has forward gears only and the agent never sets `reverse` in its control. The
-  reference's pedal reverse was removed before this port (`eval_longest6_v1.sh` still refuses to complete a run
-  driven with it); nuPlan has the speed floor `BICYCLE_MIN_SPEED_MPS` (0 to -2 m/s), CARLA has no setting
-  (user, 2026-12-10, to building one: "we will do at a later time").
+  reverse down to -2 m/s (`MAX_BACKWARD_SPEED`, `sim/drive/constants.h`); up to 2026-12-11 the CARLA path held the
+  ego at standstill instead (every result up to job 14799; the next item).
+- **The ego can back up: `COSIM_PEDAL_REVERSE`, on by default on Town13** (user, 2026-12-11, to the plan for it: "ok
+  implement it and make it optional. turn it on by default for the Town 13 eval."; 0 on longest6 and in the server).
+  A standing ego whose policy asks for a negative acceleration drives in CARLA's reverse gear, no faster than
+  training's 2 m/s, and starts forwards again from standstill (`cosim/README.md`, "The reverse gear", with what was
+  measured in CARLA; the reverse gears' gains are measured there, not the reference's). `run_info.txt` has the line
+  `pedal_reverse 1`; the results folder's name gets `_noreverse` here for 0 and `_reverse` on longest6 for 1.
+  **Not driven on the cluster yet.** Driven on this PC (2026-12-11: CARLA 0.9.15, route 0 seed 0 through the job
+  script with the defaults, the first 192 s, three times; `experiments/scratch/reverse_gear/`): the ego backs up 2 to
+  4 m at up to 2.1 m/s, pulls out between the scenario's passing cars and has left the parking lane after 17 to 30 s,
+  where it stood through the 240 s of ParkingExit before. It gets no further than 70 m. Between the two rows of
+  parked cars it drives 1.0 to 1.5 m left of its lane's centre, astride the centre line, and stops; the oncoming
+  cars stop in front of it or hit it (one and two vehicle collisions in two of the runs, each an oncoming car at
+  8 m/s against the standing or creeping ego). The reverse gear is not the cause (the ego stands there in first gear
+  with its policy asking for nothing), and why the policy keeps that far from the parked row is open.
+- **The car's braking limit** (`COSIM_BRAKE_LIMIT_MPS2`, not in the reference; unset: 5 m/s^2, on both benchmarks)
+  tells the policy how hard its car can brake and lets the shadow env brake that hard (the policy server's setting,
+  `src/cosim/README.md`), for a run trained with `env.brake_limit_random_max_mps2` and within [5, that value]: for
+  any other the job stops before a CARLA server starts. CARLA 0.9.15's cars brake at about 7 m/s^2 at full pedal
+  above 15 m/s (`cosim/README.md`, "What CARLA 0.9.15's vehicles brake at full pedal"), and the pedal map sends
+  brake 1.0 from -6.55 m/s^2 on. The results folder's name gets `_brake<value>`, `run_info.txt` the line
+  `brake_limit_mps2` (empty when unset).
+- **Static props and parked cars are sent by default on Town13** (user, 2026-12-11, on two collisions of route 13
+  seed 0 of job 14799 with what the policy was not shown: "I thought we had fixed this kind of issues already but
+  they are still all there."). Both settings existed and were off: job 14799 (60 route runs, `static_props 0`,
+  `parked_cars 0`) has 39 layout collisions, 25 with a parked car (`static.prop.mesh`), 9 with a construction site's
+  sign trailer (`static.prop.trafficwarning`; the user's step 17582: the sign of ConstructionObstacleTwoWays at
+  10.4 m/s, tick 17,570), one with a cone, one with the heap of dirt behind a sign and 3 with a guardrail (next
+  point). `eval_longest6_v2.sh` now sets `COSIM_STATIC_PROPS=1` and `COSIM_PARKED_CARS=1` for
+  `BENCHMARK=town13_val`. longest6 keeps 0: no static prop was hit in the nine longest6 v2 evaluations on the dev
+  PC (108 route runs each), and its numbers stay comparable. Still not sent: dirt (CaRL's rule, the
+  point above), so the heap behind a construction site's sign is seen only through the sign and cones around it.
+  Driven on routes 0, 2, 12 and 13 with three seeds each (try-out jobs 14956 to 14983 of 2026-12-11 from scratch
+  trees; no run of the whole benchmark yet; `docs/history/town13_val.md`, "Two collisions with what the policy was
+  not shown"):
+  - No collision with a static prop in any of them with both settings on (job 14799: 11 in the 9 runs of routes
+    0, 2 and 12); one with the guardrail of the next point (route 13 seed 2 of job 14956).
+  - **Before a construction site the ego stops and waits.** With the sign trailer shown it stands 218 to 228 s
+    before the site until the scenario gives up and takes its props away, then drives on (job 14970, routes 2 and
+    12 without the parked cars: no hit of the sign in six runs, where job 14799 hit it in six of six; DS 6.0 to
+    6.1 in the three runs without a collision, 3.9 to 4.0 in job 14799's three with the sign as their only
+    collision). It does not go around the site through
+    the oncoming lane, and the scenario's timeout stays an infraction.
+  - **The parked cars had the wrong shape for the policy, which then stood between them.** Up to job 14977 the
+    agent sent CARLA's own box of a prop, which is wrong for a prop that is turned (`cosim/README.md`, "Static
+    props"): on a street along the map's y axis every parked car reached the policy as a vehicle 1.8 m long and
+    4.8 m wide pointing across the street. Between two such rows the ego stopped and did not start again (job
+    14960: all six runs of routes 2 and 12 end at 3 % of the route, DS 1.49 on average; job 14799, which did not
+    show the cars, drove through at 8 m/s and has 2.50). Sent as cars along the street the ego drives through in
+    all six runs (job 14983: DS 3.53 on average; job 14970 without the parked cars: 4.09). The try-outs of the
+    parked cars before that day (jobs 14773 and 14774, "no way out either", and the three local drives of the
+    reverse gear, next to this point) had the wrong boxes too.
+  - **Open: the ego stands in the junction of BlockedIntersection_1 on routes 2 and 12** (at (3058, 2396), from
+    tick 8,300 to "blocked" 180 s later, the scenario's car gone and the cross traffic passing in front of it):
+    in no run of job 14799, in two of six with the signs shown (job 14970), in five of six with signs and parked
+    cars (jobs 14977 and 14983). Not looked into. Zeroing the other vehicles' stopped time does not help with the parked cars
+    shown: all six runs then stand at the route's start to the route timeout (job 14971, DS 0.15).
+- **A guardrail stands inside the policy's road** (user, 2026-12-11, route 13 seed 0 of job 14799, step 12758: "a
+  collision with an object that is invisible in the policy input"). The leaderboard's message names
+  `static.terrain` with id 0 at (1550.8, 1110.7): a mesh of the level that is no actor, which CARLA names by its
+  semantic tag. It is the road's guardrail, which Town13 tags Terrain. Ray casts in CARLA 0.9.15 find it as a strip
+  8 cm wide, 1.54 to 1.62 m to the right of the lane's centre line (the lane is 3.25 m wide: on its edge line),
+  from 0.5 to 1.4 m above the road, and the same on the road's other side. The policy's map has the road edge
+  2.15 m from the centre line, at the outer border of the 0.525 m shoulder that the conversion counts as road. So
+  the rail stands 0.5 m inside what the policy reads as road, an ego 0.6 m right of the centre line touches it,
+  and the shadow env sees neither a collision nor off-road. The place is 9 m behind the third dirt patch of a
+  ControlLoss scenario, which adds steering noise near each patch (mean 0.055 to one side, drawn per scenario): of
+  the six times job 14799 passed it (routes 3 and 13, three seeds) the ego drifted 0.57 to 0.60 m to the right and
+  hit the rail in three (13.2 to 12.7 m/s in one tick, a layout collision) and drifted 0.3 to 0.6 m to the left in
+  the other three. Nothing is changed: a rail is neither an actor the agent can send nor in the map, and where the
+  map puts a road edge is the conversion's rule and the user's call (the edge at the driving lane's border where a
+  shoulder follows, or a stage that puts edges at the rails found in CARLA, as the stop lines' stage does). How
+  many of Town13's roads have a rail on the lane line is not measured. longest6 v2 has such messages too
+  (`static.guardrail`, id 0: 17 in nine evaluations of 108 route runs), not looked at.
+  `docs/history/town13_val.md`, "Two collisions with what the policy was not shown".
 - **Open doors** (user, 2026-12-09: "We should add these open doors into the observation of the policy"). The
   scenario VehicleOpensDoorTwoWays (40 of the 20 routes' scenarios; no longest6 route has it) parks a car in the
   lane to the right of the route's, close to the route's lane, and opens its front door on the ego's side when the
@@ -275,23 +349,39 @@ table and replay pages, and the headline number is the mean driving score over t
   leaderboard's own timeout grows with the progress and can be later: `src/cosim/README.md`, "Town13"). In job 14731
   the longest route run took 78,887 ticks (route 16, driven to its end in 66 minutes of game time, standing on 56 %
   of them): 79 % of the server's cap.
-- **The replay pages hold the whole route, in parts of 20,000 ticks** (user, 2026-12-09: "Can we store the whole
-  run?"; not in the reference, which keeps a route's first `COSIM_OBS_HTML_MAX_STEPS` ticks, 20,000 in the job
-  scripts, and so did every run until then: of job 14731's 340,571 ticks its pages show 240,499, routes 3, 5, 13, 16
-  and 19 are cut after 20,000 of 24,890, 21,418, 37,624, 78,887 and 37,402). A tick of Town13 is 71 KB uncompressed
-  (150 agent slots and 3,521 traffic controls, every tick), in the policy server's memory until the file is written
-  and in the browser, which inflates a page into one buffer: 1.42 GB for 20,000 ticks, 5.6 GB for route 16. So one
-  file for the route is no way. The server writes a file every `COSIM_OBS_HTML_MAX_STEPS` ticks and starts the next
-  (`COSIM_OBS_HTML_MAX_PARTS`: 0 in the job scripts, no limit; the server's own default 1 is the reference's cut):
-  `<stem>.replay.zlib` as before, then `<stem>.replay.part2.zlib` and so on, and `spc_cosim_pages` renders a page
-  for each: part 1 under the page's name as before, the others with `_part<k>` (they follow it in the gallery).
-  The infractions are placed on the whole route: a page links its own steps and names the other parts' ("part 2,
-  step 11") with a link to their page, and its panel says which ticks of the route it shows. The server's memory and
-  a page's size stay what they were; the folder grows with what was cut (job 14731's 849 MB of pages by about 0.4).
-  `COSIM_OBS_HTML_MAX_PARTS=1` gives the cut back.
+- **A replay page holds the whole route** (user, 2026-12-09: "Can we store the whole run?", and 2026-12-11, to the
+  pages of 20,000 ticks each that answered it: "could we have 1 bigger replay"; not in the reference, which keeps
+  a route's first `COSIM_OBS_HTML_MAX_STEPS` ticks, and so did every run until 2026-12-09: of job 14731's 340,571
+  ticks its pages show 240,499). As the reference writes it, a tick of Town13 is 71 KB uncompressed, in the policy
+  server's memory until the file is written and in the browser, which inflates a page into one buffer: all 150
+  agent slots (47 KB; the unused ones are agents parked far away) and all 3,521 traffic controls of the town
+  (21 KB). 20,000 ticks are 1.42 GB, the 78,887 of job 14731's longest route 5.6 GB. With
+  `COSIM_OBS_HTML_COMPACT=<n>` (not in the reference; 50 in the job scripts since 2026-12-11, 0 the server's
+  default) the server keeps of a tick the agent slots of the ego and of its n nearest partners at most (the agent
+  sends a tick's partners nearest first) and the traffic controls with a stop-line end within 250 m of the route;
+  the file gets as many slots as the fullest tick kept, with zero rows where a tick has fewer, which the viewer
+  reads as no agent. The limit is needed since the parked cars are sent: without them a Town13 tick has 15
+  partners on average and 50 at most (job 14799), with them up to all 149 (job 14956: every tick of route 0, 20 to
+  24 on average on route 13), and a page with every slot in use was 51 KB a tick again. What the limit leaves out
+  is missing in the page's view of the world; the observation the page shows is the policy's own row (20
+  partners) in any case. With 50 a tick is 20.5 to 23.2 KB in the browser (job 14960: 51 slots of 312 bytes, 264
+  controls of 6 bytes on route 0 and 720 on routes 2 and 12, 3 KB of the policy's outputs), so job 14799's longest
+  route (route 13 seed 0, 42,533 ticks, three pages of 1.42, 1.42 and 0.18 GB until then) would be one page of 0.9
+  to 1.0 GB inflated, and a route of job 14731's 78,887 ticks 1.6 to 1.8 GB. Checked on the golden route: the
+  compact page and the page of every slot are the same picture in Firefox, and the file's other chunks the same
+  bytes; a page of job 14960 (route 2 seed 2, 10,500 ticks, 244 MB inflated) opens in Firefox with its panel. The
+  job scripts set
+  `COSIM_OBS_HTML_MAX_STEPS=100000`, the server's limit of a route's ticks, so no route gets a second page. The
+  parts stay as a setting: with a smaller `COSIM_OBS_HTML_MAX_STEPS` the server writes a file every that many ticks
+  and starts the next (`COSIM_OBS_HTML_MAX_PARTS`: 0 in the job scripts, no limit; the server's own default 1 is
+  the reference's cut): `<stem>.replay.zlib`, then `<stem>.replay.part2.zlib` and so on, and `spc_cosim_pages`
+  renders a page for each (the others with `_part<k>`), places the infractions on the whole route, links the other
+  parts' steps to their page, and says in the panel which ticks a page shows. A step of a page is the route's tick
+  minus one; the mark of an infraction is put on the frame where the ego is nearest to the message's position and
+  stays for 40 frames.
 - **The first score of the whole benchmark: DS 2.92** (job 14772, 2026-12-09: `k_0151_1000`, which has 65.89 DS on
-  longest6 v2; the 20 routes with seeds 0, 1 and 2 on the corrected map with the job's defaults: open doors sent,
-  static props and parked cars not, the measured stopped time). Mean over the 60 route runs: driving score 2.92,
+  longest6 v2; the 20 routes with seeds 0, 1 and 2 on the corrected map with the job's defaults of that day: open
+  doors sent, static props and parked cars not, the measured stopped time). Mean over the 60 route runs: driving score 2.92,
   route completion 9.51 %, infraction penalty 0.588. One route run reached its end (route 13, seed 0: DS 0.04 with
   11 layout and 4 vehicle collisions), 29 ended blocked, 16 off the route and 14 with the route timeout; 57 of the
   60 ended in the first 2.5 km. Per km driven: 0.44 collisions with vehicles, 0.57 with layout (of the 40, 26 with
@@ -321,10 +411,30 @@ table and replay pages, and the headline number is the mean driving score over t
     longitudinal action below -0.05 on more than 60 % of the stand's ticks, mean -0.11 to -0.54; routes 8 and 18
     in the lane that leaves the road are six of them), in six more the mean is negative (-0.06 to -0.13), and in six
     it waits (0.00: the five stands in the stop-sign junction of routes 5 and 15, and route 7 seed 0). The CARLA
-    path has no reverse (`COSIM_PARKED_CARS` above), so what the ego would do with one is not known.
+    path had no reverse then (`COSIM_PEDAL_REVERSE` above, since 2026-12-11), so what the ego does with one in these
+    stands is not known yet.
   The job took 35 minutes: 48 route runs at a time on 160 CPUs and 536 GB of `rtx-00`, without a GPU and beside
   another job (pace 0.73 times real time, 8.1 h of game time). The results folder holds 2.3 GB, 2.0 GB of it the
   replay pages.
+- **Cars ahead that brake hard: a failure of the policy, not of the harness** (user, 2026-12-11, on route 13 seed 0
+  of job 14799: "seems the policy often fails at that type of scenario"). HardBreakRoute (188 of the 1,786
+  scenarios, 5 to 13 per route) stops every background car ahead of the ego for 10 s: from 15 to 22 m/s they stop at
+  9 to 10.5 m/s² (11 to 13 over the hardest second), a held full brake: 7 to 7.5 m/s² above 10 m/s, peaks after
+  downshifts and CARLA's stop below 7 m/s at 20 m/s² and more (`cosim/README.md`, "What CARLA 0.9.15's vehicles
+  brake at full pedal"). No car in training brakes harder than the ego's own -5 m/s²
+  (`ACCEL_LONG_LIMIT`; the phantom brakers brake at it), and the stateless policy sees the car's gap and speed, not
+  its deceleration. It follows at 0.7 to 1.8 s, brakes with 0.5 to 5.5 m/s³ of jerk in the first second (the
+  comfort reward's threshold is 5; 15 is available) and reaches full braking 1.2 to 2.5 s after the car began. In
+  job 14799 that stopped it in time in all 20 hard brakes from 13 m/s or less (8 of them 0.6 to 2.0 m behind the
+  car) and in the 6 from 19 to 22 m/s with a gap of 2.0 to 3.6 s, and ran it into a car in 6 of the 7 from 15 to
+  22 m/s with a gap below 2 s, at 6 to 16 m/s (all six vehicle collisions of route 13 seed 0, which alone drove that
+  far; full braking within 0.1 to 0.75 s would have avoided five of them in the policy's own dynamics). The harness
+  showed the car on every tick (the shadow env's collision check fired before CARLA's), the features are training's,
+  and CARLA braked at 5.8 to 7.4 m/s² when the policy asked for 5. The pedal map sends brake 0.66 there, not 1.0;
+  1.0 gives the car about 1.5 m/s² more (measured in CARLA 0.9.15), and from the tick the policy reached its floor
+  it would have avoided one of the six hits. A fix is training against cars that brake harder than the ego, or a
+  stronger braking floor: the user's call. `docs/history/town13_val.md`, "Cars ahead that brake
+  hard".
 - **The first map's numbers do not stand.** The one run of all 20 routes on it (job 14731, 2026-12-09: seed 0, the
   stopped time zeroed, a routes file without the 8 ParkingExit scenarios) had a mean DS of 3.72 and a route
   completion of 20.07 %, which is no Town13 validation score: the benchmark is driven as it is (user, 2026-12-09,

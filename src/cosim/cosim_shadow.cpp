@@ -22,17 +22,22 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr double kFarAway = 1.0e6;              // arch.py FAR_AWAY: unused agent slots out of observation range
+// a compact replay's traffic controls: those this near to the route, the margin of its roads (cosim_obs_replay.cpp)
+constexpr float kReplayTrafficMarginM = 250.0f;
 constexpr int kEgoObsSpeedIdx = 0;              // arch.py EGO_OBS_*: write_ego_obs's column order
 constexpr int kEgoObsSteeringIdx = 3;
 constexpr int kEgoObsAccelLongIdx = 4;
 constexpr double kMinPartnerSizeM = 0.1;        // shadow_ego.py MIN_PARTNER_SIZE_M
 constexpr double kDriveWheelbasePerLength = 0.6;  // DRIVE_WHEELBASE_PER_LENGTH
-constexpr double kStandstillSpeedMps = 0.1;     // STANDSTILL_SPEED_MPS
 constexpr const char *kTelemetryHeader =
     "step,current_speed,target_speed,ego_action,goal_cursor,goal_dist_m,"
     "near_light_dist_m,near_light_state,"
     "pd_infr_collision,pd_infr_offroad,pd_infr_red,pd_infr_stop,"
-    "carla_infr_collision,carla_infr_offroad,carla_infr_red,carla_infr_stop\n";
+    "carla_infr_collision,carla_infr_offroad,carla_infr_red,carla_infr_stop";
+// Not in the reference, only with CosimSettings::pedal_reverse (without it the file is the reference's byte for
+// byte): CARLA's speed along the car's forward axis before the step (negative backwards; current_speed is its
+// magnitude) and what the pedal map answered.
+constexpr const char *kTelemetryPedalColumns = ",plant_speed,steer,throttle,brake,reverse";
 // shadow_ego.py ACTOR_STATE / PARTNER_ROW columns
 enum { kX, kY, kZ, kYawDeg, kVx, kVy, kVz, kAngularVelocityZ, kAccelX, kAccelY };
 enum { kBoxZ = 10, kExtentX, kExtentY, kExtentZ, kIsWalker, kIsTwoWheeler, kActorId };
@@ -109,6 +114,19 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
     auto yellow_margin = env_flag("COSIM_PEDAL_YELLOW_MARGIN", "1");
     if (!yellow_margin) return std::unexpected(yellow_margin.error());
     settings.pedal_yellow_margin = *yellow_margin;
+    auto reverse = env_flag("COSIM_PEDAL_REVERSE", "0");
+    if (!reverse) return std::unexpected(reverse.error());
+    settings.pedal_reverse = *reverse;
+    // not in the reference: unset or empty is its 5 m/s^2 (cosim_carla_env_setup checks the run's trained range)
+    if (const std::string brake = environment("COSIM_BRAKE_LIMIT_MPS2").value_or(""); !brake.empty()) {
+        auto value = python_float(brake);
+        if (!value) return std::unexpected(std::format("COSIM_BRAKE_LIMIT_MPS2: {}", value.error()));
+        if (!(std::isfinite(*value) && *value > 0.0)) {
+            return std::unexpected(
+                std::format("COSIM_BRAKE_LIMIT_MPS2 must be a positive number of m/s^2, got '{}'", brake));
+        }
+        settings.brake_limit_mps2 = *value;
+    }
     auto pad = python_float(environment("COSIM_VRU_SIZE_PAD_M").value_or("0.8"));
     if (!pad) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M: {}", pad.error()));
     if (!(*pad >= 0.0)) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M must be >= 0, got {}", *pad));
@@ -147,6 +165,14 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
         return std::unexpected(std::format("COSIM_OBS_HTML_MAX_PARTS must be >= 0 (0: the whole route), got {}", *max_parts));
     }
     settings.obs_html_max_parts = static_cast<int>(*max_parts);
+    auto compact = python_int(environment("COSIM_OBS_HTML_COMPACT").value_or("0"));
+    if (!compact) return std::unexpected(std::format("COSIM_OBS_HTML_COMPACT: {}", compact.error()));
+    if (*compact < 0 || *compact > 1000000) {
+        return std::unexpected(std::format(
+            "COSIM_OBS_HTML_COMPACT must be 0 (every agent slot of a frame) or a number of partners to keep, got {}",
+            *compact));
+    }
+    settings.obs_html_compact = static_cast<int>(*compact);
     auto render = env_flag("COSIM_OBS_HTML_RENDER", "1");
     if (!render) return std::unexpected(render.error());
     settings.obs_html_render = *render;
@@ -178,7 +204,8 @@ std::expected<std::unique_ptr<ShadowEgo>, std::string> ShadowEgo::create(const s
     shadow->run_config_ = std::move(run_settings->config);
     // ShadowEgo.__init__ checks the speed cap against the run's trained range at once
     CosimCarlaSettings check{.town_bin = "unused.bin", .tick_dt = 0.05, .max_speed_mps = settings.max_speed_mps,
-                             .obs_slots_partners_n = settings.obs_slots_partners_n};
+                             .obs_slots_partners_n = settings.obs_slots_partners_n,
+                             .brake_limit_mps2 = settings.brake_limit_mps2};
     if (auto checked = cosim_carla_env_setup(shadow->run_config_, check); !checked) {
         return std::unexpected(checked.error());
     }
@@ -210,7 +237,8 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                                                                        .tick_dt = dt_,
                                                                        .max_speed_mps = settings_.max_speed_mps,
                                                                        .obs_slots_partners_n =
-                                                                           settings_.obs_slots_partners_n});
+                                                                           settings_.obs_slots_partners_n,
+                                                                       .brake_limit_mps2 = settings_.brake_limit_mps2});
     if (!setup) return std::unexpected(setup.error());
     env_setup_ = *setup;
     const ObservationLayout layout = observation_layout(env_setup_.env);
@@ -346,6 +374,14 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
     if (!settings_.obs_html_dir.empty()) {
         fs::create_directories(settings_.obs_html_dir);
         obs_replay_ = cosim_obs_replay_begin(worker_->vec_env, env_setup_.env.num_goals, settings_.obs_html_max_steps);
+        if (settings_.obs_html_compact > 0) {
+            std::vector<std::array<float, 2>> route_xy;
+            for (const auto &point : dense_plan_xy_) {
+                const auto [bx, by] = transform_.loc_to_bin(point[0], point[1]);
+                route_xy.push_back({static_cast<float>(bx), static_cast<float>(by)});
+            }
+            cosim_obs_replay_compact(*obs_replay_, route_xy, kReplayTrafficMarginM, settings_.obs_html_compact);
+        }
     }
     if (!settings_.telemetry_dir.empty()) {
         fs::create_directories(settings_.telemetry_dir);
@@ -353,6 +389,8 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
         telemetry_file_ = std::fopen(path.c_str(), "w");
         if (telemetry_file_ == nullptr) return std::unexpected(std::format("{}: cannot write the telemetry", path));
         std::fputs(kTelemetryHeader, telemetry_file_);
+        if (settings_.pedal_reverse) std::fputs(kTelemetryPedalColumns, telemetry_file_);
+        std::fputs("\n", telemetry_file_);
     }
     const SimEnvConfig &env = env_setup_.env;
     const double max_speed_mps = env.max_speed_mps.has_value ? env.max_speed_mps.value : env.base_max_speed_mps;
@@ -361,6 +399,17 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                  town, python_float_repr(tick_dt_), python_float_repr(dt_), route_goals_.size(), max_speed_mps,
                  max_speed_mps / env.base_max_speed_mps, settings_.zero_partner_stopped_time ? 1 : 0,
                  settings_.vru_size_pad_m);
+    if (settings_.pedal_reverse) {
+        std::println("[opengigaflow_agent] pedal_reverse=1: a standing ego backs up when the policy asks for it, "
+                     "down to {} m/s",
+                     python_float_repr(constants_.max_backward_speed));
+    }
+    if (settings_.brake_limit_mps2) {
+        std::println("[opengigaflow_agent] brake_limit_mps2={}: the ego's strongest braking, told to the policy "
+                     "(the run trained with up to {} m/s^2)",
+                     python_float_repr(*settings_.brake_limit_mps2),
+                     python_float_repr(env.brake_limit_random_max_mps2.value));
+    }
     std::fflush(stdout);
     initialized_ = true;
     return {};
@@ -370,20 +419,14 @@ std::array<double, 8> ShadowEgo::plant_state(const CarlaBinState &state) {
     double vx = state.vx, vy = state.vy;
     plant_speed_mps_ = vx * std::cos(state.heading) + vy * std::sin(state.heading);
     controller_->observe(plant_speed_mps_, -state.yaw_rate, tick_dt_);
-    if (plant_speed_mps_ < kStandstillSpeedMps) {
-        const bool braked_to_a_stop = !held_ && intent_accel_mps2_ <= 0.0;
-        if (braked_to_a_stop || intent_accel_mps2_ < 0.0) {
-            // like the jerk model's, the acceleration starts again from zero; the ego never reverses
-            held_ = true;
-            intent_accel_mps2_ = 0.0;
-        }
-        if (plant_speed_mps_ * intent_accel_mps2_ <= 0.0) {
-            // held, or creeping against the launch: the jerk model would read that as a stop and cancel the launch
-            vx = 0.0;
-            vy = 0.0;
-        }
-    } else {
-        held_ = false;
+    // a standing car is held on the brake and reads exactly stopped, its acceleration starts again from zero; it
+    // backs up only with settings_.pedal_reverse (cosim_plant_hold.hpp)
+    const PlantHoldReading reading =
+        plant_hold_read(hold_, plant_speed_mps_, intent_accel_mps2_, settings_.pedal_reverse);
+    intent_accel_mps2_ = reading.intent_accel_mps2;
+    if (reading.reads_stopped) {
+        vx = 0.0;
+        vy = 0.0;
     }
     // the jerk model moves the box centre along its heading; CARLA's centre swings about the rear axle instead
     const double wheelbase_m = kDriveWheelbasePerLength * 2.0 * ego_extent_[0];
@@ -583,7 +626,7 @@ double ShadowEgo::ego_speed() const {
     return static_cast<double>(observations_[kEgoObsSpeedIdx]) * env_setup_.env.obs_norm_speed_mps;
 }
 
-std::expected<std::array<double, 3>, std::string> ShadowEgo::integrate(const std::array<float, 2> &action) {
+std::expected<CosimStepResult, std::string> ShadowEgo::integrate(const std::array<float, 2> &action) {
     if (step_count_ >= kCosimMaxPolicySteps) {
         return std::unexpected(std::format("route exceeded MAX_POLICY_STEPS={} policy steps", kCosimMaxPolicySteps));
     }
@@ -601,9 +644,13 @@ std::expected<std::array<double, 3>, std::string> ShadowEgo::integrate(const std
     const double wheelbase_m = kDriveWheelbasePerLength * 2.0 * ego_extent_[0];
     // the bin frame is y-mirrored: its left-positive curvature is a negative CARLA steer
     const double curvature_per_m = -std::tan(intent_steering_rad_) / wheelbase_m;
+    const PlantDrive drive = plant_hold_drive(hold_, plant_speed_mps_, intent_accel_mps2_, settings_.pedal_reverse,
+                                              constants_.max_backward_speed, dt_);
     try {
-        return controller_->step(intent_accel_mps2_, curvature_per_m, plant_speed_mps_, plant_gear_,
-                                 held_ && intent_accel_mps2_ <= 0.0);
+        const std::array<double, 3> control =
+            controller_->step(drive.target_accel_mps2, curvature_per_m, plant_speed_mps_, plant_gear_,
+                              drive.hold_standstill, drive.reverse);
+        return CosimStepResult{action, control, drive.reverse, std::nullopt};
     } catch (const std::exception &failure) {
         return std::unexpected(failure.what());
     }
@@ -624,11 +671,13 @@ std::expected<CosimStepResult, std::string> ShadowEgo::step(const CosimSnapshot 
             cosim_obs_replay_restart(*obs_replay_);
             obs_replay_part_ += 1;
         }
-        cosim_obs_replay_capture(*obs_replay_, worker_->vec_env, observation_row(), last_policy_.action, last_policy_);
+        // the ego in slot 0 and this tick's partners behind it (sync): what a compact capture keeps
+        cosim_obs_replay_capture(*obs_replay_, worker_->vec_env, observation_row(), last_policy_.action, last_policy_,
+                                 1 + static_cast<int>(snapshot.partners.size()));
     }
-    auto control = integrate(last_policy_.action);
-    if (!control) return std::unexpected(control.error());
-    CosimStepResult result{last_policy_.action, *control, std::nullopt};
+    auto integrated = integrate(last_policy_.action);
+    if (!integrated) return std::unexpected(integrated.error());
+    CosimStepResult result = *integrated;
     if (telemetry_file_ != nullptr) {
         float metrics[SIM_COSIM_METRIC_COUNT];
         char error[SIM_ERROR_CAPACITY] = {};
@@ -686,10 +735,15 @@ void ShadowEgo::telemetry(const CosimStepResult &result, const std::optional<Inf
         near_dist = std::sqrt(nearest_d2);
         near_state = last_light_states_[nearest];
     }
-    std::print(telemetry_file_, "{},{:.3f},{:.3f},{},{},{:.1f},{:.1f},{},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f}\n",
+    std::print(telemetry_file_, "{},{:.3f},{:.3f},{},{},{:.1f},{:.1f},{},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f}",
                step_count_, ego_speed_carla_, target_speed_mps_, python_float_repr(result.action[0]),
                goal_window_->current_index(), goal_dist, near_dist, near_state, pd.collision, pd.offroad, pd.red_light,
                pd.stop_sign, carla.collision, carla.offroad, carla.red_light, carla.stop_sign);
+    if (settings_.pedal_reverse) {
+        std::print(telemetry_file_, ",{:.3f},{:.4f},{:.4f},{:.4f},{}", plant_speed_mps_, result.control[0],
+                   result.control[1], result.control[2], result.reverse ? 1 : 0);
+    }
+    std::fputs("\n", telemetry_file_);
 }
 
 std::vector<NpyArray> ShadowEgo::world_log_arrays() const {

@@ -25,9 +25,9 @@ the table of route distances between its 14,574 lanes, so it is not in git. It i
 it: `experiments/carla_large_maps/` of the checkout (on the cluster the project folder's, with a `SOURCE.txt`; a
 scratch tree gets a link to that folder). The reference has no Town13 map; this one was made on 2026-12-09 from
 CARLA 0.9.15's OpenDRIVE file with the tools the training maps come from, py123d and 123Drive's `bin_factory` (the
-user's repositories; py123d_flow is 123Drive under its new name and lacks the stop-line stage of 123Drive's branch
-`0_bernhard_dev`: user, 2026-12-09, "Ah I see we forgot to merge 0_bernhard_dev. Use that branch then to convert the
-maps."):
+user's repositories; 123Drive's development branch is `3_bernhard_dev`, user, 2026-12-11, `docs/decisions.md`; this
+map came from its forerunner `0_bernhard_dev`: user, 2026-12-09, "Ah I see we forgot to merge 0_bernhard_dev. Use
+that branch then to convert the maps."):
 
 ```bash
 S=<an empty folder>
@@ -50,6 +50,21 @@ project folder (and what the user's repository needs when the branch is merged):
   `test_carla_light_stop_lines_town13.patch` on its test: a light without a scored stop point keeps the line the
   conversion gave it and is named in a warning, where the branch's stage stops with a `ValueError`. Town13's
   OpenDRIVE file has three such lights (1508, 1509 and 1510, one junction), for which CARLA has no actor.
+
+Merging into 123Drive's `main` (2026-12-11; the merge is the user's): `main` holds `0_bernhard_dev` up to `4df4f13`
+as the squash `b449a53`, so `git merge` conflicts in three files, while cherry-picks onto `main` apply cleanly. As
+pushed, the branch fails 8 tests of `tests/bin_factory/test_pipeline.py` (their config lacks the new switch), the
+stage's test of a town without points (no data file) and the repository's CI (ruff on the stage's test and the dump
+tool, ty on the stage). The user chose a PR with only `0_bernhard_dev`'s two commits (branch `carla_stop_lines`)
+and a fix commit, `experiments/scratch/123drive_merge/stop_lines_additions_0_only.patch` on the dev PC: the data file
+as the user's own of 2026-11-17 (the eight training towns, byte for byte, md5 `18256f34...`; `*.json` had kept it
+out of git, now an exception in `.gitignore`), and the test and CI fixes (327 tests pass; ruff, ty and `uv lock
+--check` clean). Town01, Town03 and Town10HD in it are job 14777's points in the same lights, under other actor ids.
+Merged as PR #7 (`ce35566`, 2026-12-11). Not in `main`: the Town13 patch above (`46d4fc7`), and `3afa3b6`, a
+heading for stop zones inside curved connectors (`traffic_controls.py`, every dataset; not in the maps of this
+folder). Both are on `3_bernhard_dev`, 123Drive's development branch (on `ce35566`: `4b9e99e`, `2357d66`; 330 tests
+pass, ruff and ty clean). Town13's points are in no branch: without them the stage stops on Town13.
+`stop_lines_additions.patch` in the same folder holds them (job 14777) in its data file.
 
 **py123d must be v0.8.0 or newer.** Its CARLA conversion makes parking lanes part of the road
 (`drivable_parking_lanes: true`, since `279c1d3a` of 2026-11-17), as the training maps have them. The first Town13

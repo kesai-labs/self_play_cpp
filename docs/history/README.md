@@ -15,7 +15,7 @@ new topic, a line for it in the table below.
 | `human_pose_reward.md` | The reward for being where the human is in log replay: the local tests behind the rate, and the full run `k_0154_1000` | 2026-12-09 |
 | `highway_130.md` | Driving up to 130 km/h on highways: where it stood on 2026-12-08, the runs `k_0146_1000` to `k_0151_1000`, what a log's end is worth (`k_0153_1000`), what was proposed to delete. Its tests from "Why it does not drive faster" to "The stop at the last goal" are in `log_replay.md` | 2026-12-08 and 09 |
 | `selfplay_loss.md` | Why the log-replay runs are half as safe in self-play: Town07's jams, Town02's collisions | 2026-12-08 |
-| `town13_val.md` | Setting up CARLA's Town13 validation as an evaluation: the map, its offset with a height, the lane-search grid, the try-outs, the parking starts | 2026-12-09 |
+| `town13_val.md` | Setting up CARLA's Town13 validation as an evaluation: the map, its offset with a height, the lane-search grid, the try-outs, the parking starts, what the policy is not shown, the replay pages, the reverse gear | 2026-12-09 to 11 |
 | `alpasim.md` | Model 148 as a PyTorch teacher for the colleague's distillation; AlpaSim of the released weights (opengigaflow v1.0.0) on protocols 405 and 441 | 2026-12-04 to 08 |
 | `log_replay.md` | Log-replay training from the plan to the defaults: the stages, the runs from `k_0123_1000` on, the route's end, red lights by lane, starts off the road, NuRec, the filter on a quantile, the highway-speed tests, the data conversion | 2026-12-04 to 08 |
 | `nuplan_eval_speed.md` | The nuPlan evaluation six times faster (commit 449320c) and what was left undone | 2026-12-04 |

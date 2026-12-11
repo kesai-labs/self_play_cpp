@@ -9,7 +9,7 @@
 //   report.json   what was packed, what was dropped and why (replay_pack_report_json)
 //
 // The inputs:
-//   nuPlan   a folder of scenario files with the converter's metadata.jsonl (123Drive / py123d_flow `convert --preset
+//   nuPlan   a folder of scenario files with the converter's metadata.jsonl (123Drive's `convert --preset
 //            nuplan --no_reindex --emit_metadata`: source lane ids, coordinates relative to the centre the metadata
 //            names), and the city maps converted twice with `--map_only --emit_metadata`, once as the simulator loads
 //            them and once with `--no_reindex`. The scenarios packed are the metadata's lines; a file of the folder

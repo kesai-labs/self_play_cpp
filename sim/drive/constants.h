@@ -306,6 +306,10 @@ static const int ROAD_OFFSETS[ROAD_QUERY_CELL_COUNT][2]
 #define REWARD_COEF_ACC 16
 #define REWARD_COEF_SPEED 17
 #define NUM_REWARD_COEFS 18
+// Ours, not the reference's (user, 2026-12-11; sim/README.md "The braking limit per agent"): with
+// env.brake_limit_random_max_mps2 an agent's strongest braking is drawn per episode from -ACCEL_LONG_LIMIT[0] up to
+// that value, and its observation has this many columns for it after the reward coefficients
+#define BRAKE_LIMIT_OBS_FEATURES 1
 
 // Indices into Agent.metrics_array; NUM_METRICS is the slot count, slots 11 and 15 are unused
 #define NUM_METRICS 18

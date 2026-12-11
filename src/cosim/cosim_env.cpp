@@ -105,6 +105,26 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
         return std::unexpected(
             std::format("COSIM_OBS_SLOTS_PARTNERS_N must be >= 1, got '{}'", *settings.obs_slots_partners_n));
     }
+    // COSIM_BRAKE_LIMIT_MPS2 (ours): inside the run's trained braking range [5, env.brake_limit_random_max_mps2]
+    // (sim_vec_env_create_cosim refuses the rest too, with the simulator's message)
+    if (settings.brake_limit_mps2) {
+        const double brake = *settings.brake_limit_mps2;
+        if (!run.env.brake_limit_random_max_mps2.has_value) {
+            return std::unexpected(std::format(
+                "COSIM_BRAKE_LIMIT_MPS2={} needs a run trained with env.brake_limit_random_max_mps2 (this run's agents "
+                "all braked at the reference's 5 m/s^2 and were not told)",
+                cfg::format_scalar(brake)));
+        }
+        SimCosimConstants constants{};
+        sim_cosim_constants(&constants);
+        const double low = constants.accel_long_norm, high = run.env.brake_limit_random_max_mps2.value;
+        if (!(low <= brake && brake <= high)) {
+            return std::unexpected(std::format(
+                "COSIM_BRAKE_LIMIT_MPS2={} is outside the trained braking range [{:.1f}, {:.1f}] m/s^2 "
+                "(brake_limit_random_max_mps2={})",
+                cfg::format_scalar(brake), low, high, cfg::format_scalar(high)));
+        }
+    }
 
     // ShadowEgo._load_policy_and_env's structural keys
     const int agent_slots = run.env.max_agents_per_env;  // ShadowEgo.num_agents
@@ -140,7 +160,10 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
     CosimEnvSetup setup;
     setup.env = config.env;
     // shadow_ego.py leaves conditioning_accel_scale at drive.py's 1.0 (nuPlan's planner does not)
-    setup.cosim = SimCosimSettings{.partner_slots = agent_slots - 1, .eval_semantics = 1, .conditioning_accel_scale = 1.0};
+    setup.cosim = SimCosimSettings{.partner_slots = agent_slots - 1,
+                                   .eval_semantics = 1,
+                                   .conditioning_accel_scale = 1.0,
+                                   .brake_limit_mps2 = settings.brake_limit_mps2.value_or(0.0)};
     setup.agent_slots = agent_slots;
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
@@ -199,7 +222,8 @@ std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerCo
     // C_acc conditioning: the jerk model's positive acceleration capped at the planner's cap instead of 2.5 m/s^2
     setup.cosim = SimCosimSettings{.partner_slots = settings.num_agents - 1,
                                    .eval_semantics = 1,
-                                   .conditioning_accel_scale = kNuplanEgoAccelCapMps2 / constants.accel_long_max};
+                                   .conditioning_accel_scale = kNuplanEgoAccelCapMps2 / constants.accel_long_max,
+                                   .brake_limit_mps2 = 0.0};
     setup.agent_slots = settings.num_agents;
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
@@ -263,7 +287,10 @@ std::expected<CosimEnvSetup, std::string> cosim_alpasim_env_setup(const TrainerC
     }
     CosimEnvSetup setup;
     setup.env = config.env;
-    setup.cosim = SimCosimSettings{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 1.0};
+    setup.cosim = SimCosimSettings{.partner_slots = 0,
+                                   .eval_semantics = 1,
+                                   .conditioning_accel_scale = 1.0,
+                                   .brake_limit_mps2 = 0.0};
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
         return std::unexpected(std::format("shadow env settings: {}", error));

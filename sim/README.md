@@ -105,6 +105,40 @@ in front of them. The evaluations of a run with the setting use 0 (`src/eval/eva
 asks for a stop. Its self-play kilometres per infraction therefore do not compare exactly with a run's under the old rule,
 whose agents slow down at every last goal there.
 
+## The braking limit per agent
+
+GigaFlow's jerk model clips every agent's longitudinal acceleration at -5 m/s² (`ACCEL_LONG_LIMIT`), the same for all, and the
+policy is not told. So a car ahead never brakes harder than the ego can, and a policy learns gaps and a braking onset that hold
+against such cars only: CARLA's cars stop at 7 m/s² and more at full pedal, and against the scenario that stops them
+(HardBreakRoute of Leaderboard 2.0) run `k_0151_1000` hit the car ahead in 6 of 7 stops from 15 m/s or more with a gap below 2 s
+(`docs/history/town13_val.md`, "Cars ahead that brake hard"; what CARLA's and real cars brake: `eval/cosim/README.md`).
+`env.brake_limit_random_max_mps2` (ours, 2026-12-11; null, the default, is the reference's constant) draws the limit per agent.
+User: "Maybe we should set it to random between -5 to -11 and tell the policy about it as an input? then we can configure it at
+inference time to match the CARLA cars physical limits."
+- **The draw.** With `reward_randomization` each agent's limit is drawn from U(5, the key's value) m/s² with its reward
+  coefficients, once per episode (`draw_brake_limit`, called by `generate_reward_coefs`; one draw more from the
+  sub-environment's generator, and none without the key). Without `reward_randomization` (the evaluations) it is 5, and in a
+  co-simulation what `SimCosimSettings.brake_limit_mps2` names (0: 5; else within 5 to the key's value and only with the key:
+  `sim_vec_env_create_cosim` refuses anything else).
+- **The dynamics.** `move_dynamics` clips at the agent's own floor (`accel_long_floor`: the constant without the key, so the
+  reference's bits). Nothing else changes: the braking jerk stays 15 m/s³ times C_throttle (user: "Lets go more slowly with
+  the changes and not do jerk scaling for now"), so the floor is 0.33 s away at 5 m/s² and 0.73 s at 11; a phantom braker
+  brakes to its own floor; the comfort thresholds (3 m/s², 5 m/s³) and the positive cap (2.5 m/s² times C_acc) are as before.
+- **The observation.** One column after the 18 reward coefficients, -1 at 5 m/s² and 1 at the key's value (`brake_limit_obs`,
+  written by `write_reward_target_obs` and by the fast path, `fast_observations.h`): a row has 825 floats instead of 824,
+  `reward_coefficient_count` is 19 and the context encoder has 28 inputs (`coefficient_obs_count`, `sim_observation_layout`).
+  The ego's acceleration column keeps its scale (m/s² over 5), so it reaches -2.2 at 11 m/s². An agent does not see another
+  agent's limit: against a car ahead it has to assume a hard one.
+- **Not touched.** The log-replay agents' recorded acceleration is still clipped at the constant where it is derived
+  (`init_dynamics_state_from_log`; no observation holds it), IDM and PDM keep their own limits, and the replay frame's
+  coefficients stay 18 (the page shows the limit as the observation's column "brake limit").
+
+Tests: `c_tests/test_drive_dynamics.c` (the floor with and without the key, the same jerk, the draw's range and that there is
+none without the key or without `reward_randomization`, the column's values), `tests/sim/test_sim_api.cpp` (the layout, the
+column per agent in training, evaluation and co-simulation, what a co-simulation is refused), `tests/env/test_fast_observations.cpp`
+(the fast path's rows with the key, float32 and float16). Checked on the dev PC (2026-12-11): a training of 12 M steps with the
+key at 11 runs on the FP8 kernels, and `spc_eval` plays and renders its model (`experiments/scratch/brake_limit_check`).
+
 ## CaRL reward mode
 
 `env.reward_mode: carl` (ours, 2026-11-27; the user's design after CaRL, arXiv 2504.17838, for the on-policy study of

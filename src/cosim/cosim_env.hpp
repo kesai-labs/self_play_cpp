@@ -30,6 +30,7 @@ struct CosimCarlaSettings {
     double tick_dt = 0.05;                      // CARLA's fixed_delta_seconds: the shadow env's dt
     std::optional<double> max_speed_mps;        // COSIM_MAX_SPEED_MPS; nullopt: the run's own cap
     std::optional<int> obs_slots_partners_n;    // COSIM_OBS_SLOTS_PARTNERS_N; nullopt: the run's
+    std::optional<double> brake_limit_mps2 = std::nullopt;  // COSIM_BRAKE_LIMIT_MPS2 (ours); nullopt: the 5 m/s^2
 };
 
 struct CosimEnvSetup {
@@ -40,7 +41,8 @@ struct CosimEnvSetup {
 
 // run: the run's settings (TrainerConfig loaded from its config_full.yaml or config.yaml). Refuses a speed cap
 // outside the run's trained C_vel range [base / scale, base * scale] (cosim_max_speed_mps) and a partner slot count
-// below 1, with the reference's messages.
+// below 1, with the reference's messages, and (ours) a braking limit outside the run's trained range
+// [5, env.brake_limit_random_max_mps2], or any for a run trained without that key.
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
                                                                 const CosimCarlaSettings &settings);
 

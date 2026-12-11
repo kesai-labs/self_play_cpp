@@ -65,11 +65,16 @@
 #   CARLA_VIEW (0)             1 = chase-cam mp4 per route on a rendering server (needs LOGGING=1)
 #   OBS_HTML (1 = failures)    replay pages of the route runs with a flagged infraction or failed status; all; 0 = none
 #   REPORT (0)                 1 = scripts/eval/analyze_carla_cosim.py's HTML report in $OUT/report (needs LOGGING=1)
-#   COSIM_OBS_HTML_MAX_STEPS (20000), COSIM_OBS_HTML_MAX_PARTS (0 = the whole route)
-#                              a route's replay is kept in files of MAX_STEPS ticks each (a tick of a whole town is
-#                              71 KB in the policy server's memory and in the browser), at most MAX_PARTS of them:
-#                              a longer route gets one replay page per part. MAX_PARTS=1 keeps the route's first
-#                              MAX_STEPS ticks only, as the reference and every run until 2026-12-09 did
+#   COSIM_OBS_HTML_COMPACT (50), COSIM_OBS_HTML_MAX_STEPS (100000), COSIM_OBS_HTML_MAX_PARTS (0 = the whole route)
+#                              a route's replay is one page (user, 2026-12-11: "could we have 1 bigger replay"):
+#                              COMPACT=<n> keeps of a tick the ego, its n nearest partners at most and the traffic
+#                              controls within 250 m of the route (a tick of Town13 with 50: 20 KB in the browser
+#                              where every agent slot and control are 71 KB; the policy is shown 20 partners),
+#                              and MAX_STEPS is the policy server's limit of a route's ticks. A smaller MAX_STEPS
+#                              gives a replay page per MAX_STEPS ticks, at most MAX_PARTS of them (1: the route's
+#                              first MAX_STEPS ticks only, as the reference). COMPACT=0 keeps every slot and
+#                              control (the reference's frames): then set MAX_STEPS=20000, since a page of more
+#                              is too large for a browser
 #   TIDY (1)                   0 = keep every file
 #   WANDB_REPORT               refused: no report of its own since 2026-11-25 (the kesai scripts' REPORT_TO_WANDB=1)
 #   COSIM_MAX_SPEED_MPS, COSIM_ZERO_PARTNER_STOPPED_TIME, COSIM_VRU_SIZE_PAD_M, COSIM_PEDAL_YELLOW_MARGIN
@@ -80,12 +85,30 @@
 #                              theirs), 0 = the time the server has measured. Set by the caller, whatever the value,
 #                              the results folder's name gets _zerostopped<value>
 #   COSIM_OBS_SLOTS_PARTNERS_N (empty)  partner slots in the policy's obs; empty = the checkpoint's training value
-#   COSIM_STATIC_PROPS (0)     1 = the agent also sends the static props on a driving lane (a construction site's
-#                              warning sign and cones) as standing partners (not in the reference; cosim/carla_agent.py)
-#   COSIM_PARKED_CARS (0)      1 = the agent also sends the static props on a parking lane (the parked cars
+#   COSIM_PEDAL_REVERSE (longest6: 0; town13_val: 1)
+#                              1 = a standing ego that the policy asks to drive backwards does so, in CARLA's reverse
+#                              gear and down to the 2 m/s that training allows (src/cosim/cosim_plant_hold.hpp; not in
+#                              the reference at the port's commit); 0 = it stays on the brake. A value that is not
+#                              the benchmark's default names the results folder: _reverse (longest6 with 1),
+#                              _noreverse (town13_val with 0). run_info.txt: pedal_reverse
+#   COSIM_BRAKE_LIMIT_MPS2 (unset)
+#                              the ego's strongest braking in m/s^2 that the policy is told and the shadow env allows
+#                              (not in the reference, whose cars all brake at 5 m/s^2 and are not told;
+#                              src/cosim/README.md). Only for a run trained with env.brake_limit_random_max_mps2,
+#                              within [5, that value]: the policy server refuses the rest before a CARLA server
+#                              starts. Set, the results folder's name gets _brake<value>. run_info.txt:
+#                              brake_limit_mps2 (empty: unset)
+#   COSIM_STATIC_PROPS (longest6: 0; town13_val: 1)
+#                              1 = the agent also sends the static props on a driving lane (a construction site's
+#                              warning sign and cones) as standing partners (not in the reference; cosim/carla_agent.py).
+#                              A value that is not the benchmark's default names the results folder: _staticprops
+#                              (longest6 with 1), _nostaticprops (town13_val with 0)
+#   COSIM_PARKED_CARS (longest6: 0; town13_val: 1)
+#                              1 = the agent also sends the static props on a parking lane (the parked cars
 #                              Leaderboard 2.0 puts along a route of Town12 and Town13) as standing partners: the
 #                              policy's maps hold a parking lane as road (not in the reference; cosim/carla_agent.py).
-#                              The results folder's name gets _parkedcars
+#                              A value that is not the benchmark's default names the results folder: _parkedcars
+#                              (longest6 with 1), _noparkedcars (town13_val with 0)
 #   COSIM_OPEN_DOORS (1)       1 = the agent sends the open door of a vehicle (the scenario VehicleOpensDoorTwoWays;
 #                              no longest6 route has it, 40 of town13_val's scenarios are it) as a standing partner
 #                              beside the vehicle; 0 = the vehicle's box only, as in the reference and in every
@@ -118,9 +141,13 @@ SCENARIOS=${SCENARIOS:-1}
 # that folder out); DEFAULT_WORKERS: its workers when WORKERS names none; REQUIRED_TOWN_BIN: a town map the benchmark
 # cannot run without and git does not hold (checked below, before a CARLA server starts);
 # DEFAULT_ZERO_PARTNER_STOPPED_TIME: its COSIM_ZERO_PARTNER_STOPPED_TIME when the caller sets none (empty: the
-# server's own default, 1).
+# server's own default, 1). DEFAULT_STATIC_PROPS, DEFAULT_PARKED_CARS, DEFAULT_PEDAL_REVERSE: its COSIM_STATIC_PROPS,
+# COSIM_PARKED_CARS and COSIM_PEDAL_REVERSE when the caller sets none.
 REQUIRED_TOWN_BIN=
 DEFAULT_ZERO_PARTNER_STOPPED_TIME=
+DEFAULT_STATIC_PROPS=0
+DEFAULT_PARKED_CARS=0
+DEFAULT_PEDAL_REVERSE=0
 case "$BENCHMARK" in
     longest6)
         BENCHMARK_TAG=longest6_v2
@@ -138,6 +165,14 @@ case "$BENCHMARK" in
         REQUIRED_TOWN_BIN=opendrive__Town13.bin
         DEFAULT_WORKERS=64  # the most the job takes: one worker per route run (20 routes x 3 seeds)
         DEFAULT_ZERO_PARTNER_STOPPED_TIME=0  # user, 2026-12-09: "turn it off for town 13 please."
+        # user, 2026-12-11, on two collisions with what the policy was not shown: "I thought we had fixed this kind
+        # of issues already but they are still all there." The policy sees what stands on its road: a construction
+        # site's sign and cones, and the parked cars of the parking lanes (which its map holds as road)
+        DEFAULT_STATIC_PROPS=1
+        DEFAULT_PARKED_CARS=1
+        # user, 2026-12-11, on the parking starts where the policy asks to back up and the harness held it on the
+        # brake: "ok implement it and make it optional. turn it on by default for the Town 13 eval."
+        DEFAULT_PEDAL_REVERSE=1
         [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
         # The benchmark is this file as it is (header, ROUTES): a result named town13_val never comes from another.
         BENCHMARK_ROUTES=$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml
@@ -161,12 +196,20 @@ CARLA_VIEW=${CARLA_VIEW:-0}
 STAGGER_S=${STAGGER_S:-$([ "$CARLA_VIEW" = "1" ] && echo 5 || echo 1)}
 STAGE_DIR=${STAGE_DIR:-}
 [ "$CARLA_VIEW" = "1" ] && [ "$LOGGING" != "1" ] && { echo "CARLA_VIEW=1 needs LOGGING=1"; exit 1; }
-COSIM_STATIC_PROPS=${COSIM_STATIC_PROPS:-0}
+COSIM_STATIC_PROPS=${COSIM_STATIC_PROPS:-$DEFAULT_STATIC_PROPS}
 case "$COSIM_STATIC_PROPS" in 0|1) ;; *) echo "COSIM_STATIC_PROPS=\"$COSIM_STATIC_PROPS\" must be 0 or 1"; exit 1 ;; esac
-COSIM_PARKED_CARS=${COSIM_PARKED_CARS:-0}
+COSIM_PARKED_CARS=${COSIM_PARKED_CARS:-$DEFAULT_PARKED_CARS}
 case "$COSIM_PARKED_CARS" in 0|1) ;; *) echo "COSIM_PARKED_CARS=\"$COSIM_PARKED_CARS\" must be 0 or 1"; exit 1 ;; esac
 COSIM_OPEN_DOORS=${COSIM_OPEN_DOORS:-1}
 case "$COSIM_OPEN_DOORS" in 0|1) ;; *) echo "COSIM_OPEN_DOORS=\"$COSIM_OPEN_DOORS\" must be 0 or 1"; exit 1 ;; esac
+COSIM_PEDAL_REVERSE=${COSIM_PEDAL_REVERSE:-$DEFAULT_PEDAL_REVERSE}
+case "$COSIM_PEDAL_REVERSE" in 0|1) ;; *) echo "COSIM_PEDAL_REVERSE=\"$COSIM_PEDAL_REVERSE\" must be 0 or 1"; exit 1 ;; esac
+# no default: unset or empty is the reference's 5 m/s^2; the server checks a set value against the run's trained range
+if [ -n "${COSIM_BRAKE_LIMIT_MPS2:-}" ] && { ! [[ "$COSIM_BRAKE_LIMIT_MPS2" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+        || [[ "$COSIM_BRAKE_LIMIT_MPS2" =~ ^0+([.]0+)?$ ]]; }; then
+    echo "COSIM_BRAKE_LIMIT_MPS2=\"$COSIM_BRAKE_LIMIT_MPS2\" must be a positive number of m/s^2 (unset: the reference's 5)"
+    exit 1
+fi
 OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; all: every route run; 0: none
 case "$OBS_HTML" in 1) OBS_HTML=failures ;; 0|failures|all) ;; *) echo "OBS_HTML=\"$OBS_HTML\" must be 0, 1, failures or all"; exit 1 ;; esac
 REPORT=${REPORT:-0}
@@ -209,8 +252,12 @@ OMP_THREADS=${OMP_NUM_THREADS:-$([ "$WORKERS" -ge 16 ] && echo 2 || echo 4)}
 export OMP_NUM_THREADS=$OMP_THREADS MKL_NUM_THREADS=$OMP_THREADS OPENBLAS_NUM_THREADS=$OMP_THREADS NUMEXPR_NUM_THREADS=$OMP_THREADS
 export COSIM_DEVICE=${COSIM_DEVICE:-cpu}
 COSIM_OBS_SLOTS_PARTNERS_N=${COSIM_OBS_SLOTS_PARTNERS_N-}  # the longest6 v2 numbers so far use the checkpoint's slots, not the server's 40
-export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-20000}
-export COSIM_OBS_HTML_MAX_PARTS=${COSIM_OBS_HTML_MAX_PARTS:-0}  # not in the reference: the whole route, in parts of MAX_STEPS ticks
+# not in the reference, which keeps every agent slot and traffic control of a route's first MAX_STEPS ticks: the whole
+# route as one page (100000 is the server's kCosimMaxPolicySteps, so no route reaches a second part), of a tick the
+# ego and its 50 nearest partners (with the parked cars sent a Town13 tick has up to all 149)
+export COSIM_OBS_HTML_COMPACT=${COSIM_OBS_HTML_COMPACT:-50}
+export COSIM_OBS_HTML_MAX_STEPS=${COSIM_OBS_HTML_MAX_STEPS:-100000}
+export COSIM_OBS_HTML_MAX_PARTS=${COSIM_OBS_HTML_MAX_PARTS:-0}
 export COSIM_OBS_HTML_RENDER=0  # routes save the compact replay only; the job renders all pages into $OUT/obs_html at its end
 # the server's own default is maps/carla (longest6's), so another benchmark's default folder is named to it
 case "${COSIM_TOWN_BIN_DIR:-}" in
@@ -238,8 +285,10 @@ TAG=$TAG$([ "$SEEDS" = "0 1 2" ] || echo "_seeds$(echo "$SEEDS" | tr ' ' '-')")
 TAG=$TAG${COSIM_MAX_SPEED_MPS+_maxspeed${COSIM_MAX_SPEED_MPS:-trained}}$ZERO_STOPPED_TAG
 TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PARTNERS_N:+_partners$COSIM_OBS_SLOTS_PARTNERS_N}
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
-[ "$COSIM_STATIC_PROPS" = "1" ] && TAG=${TAG}_staticprops
-[ "$COSIM_PARKED_CARS" = "1" ] && TAG=${TAG}_parkedcars
+[ "$COSIM_PEDAL_REVERSE" = "$DEFAULT_PEDAL_REVERSE" ] || TAG=${TAG}_$([ "$COSIM_PEDAL_REVERSE" = "1" ] || echo no)reverse
+TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}
+[ "$COSIM_STATIC_PROPS" = "$DEFAULT_STATIC_PROPS" ] || TAG=${TAG}_$([ "$COSIM_STATIC_PROPS" = "1" ] || echo no)staticprops
+[ "$COSIM_PARKED_CARS" = "$DEFAULT_PARKED_CARS" ] || TAG=${TAG}_$([ "$COSIM_PARKED_CARS" = "1" ] || echo no)parkedcars
 [ "$COSIM_OPEN_DOORS" = "0" ] && TAG=${TAG}_nodoors
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$DEFAULT_TOWN_BIN_DIR") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals

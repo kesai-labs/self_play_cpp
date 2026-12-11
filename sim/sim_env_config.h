@@ -116,6 +116,13 @@ typedef struct SimEnvConfig {
     SimOptionalDouble max_speed_mps SIM_DEFAULT({false, 0.0});
     /* training C_vel ~ 0.5 U(1/a, 1) + 0.5 U(1, a): speed cap = base_max_speed_mps * [1/a, a] */
     double conditioning_speed_scale SIM_DEFAULT(2.0);
+    /* Ours, not the reference's (user, 2026-12-11; sim/README.md "The braking limit per agent"). null: the reference,
+       every agent's strongest braking is 5 m/s^2 (ACCEL_LONG_LIMIT) and the policy is not told. A value above 5,
+       at most 20, m/s^2: with reward_randomization an agent's strongest braking is drawn per episode from U(5, value)
+       and the policy sees its own in one more column after the reward coefficients (-1 at 5, 1 at the value), so
+       the network has one more input; without reward_randomization (evaluation) every agent's is 5, a co-simulation's
+       what SimCosimSettings.brake_limit_mps2 says. The braking jerk stays the reference's. */
+    SimOptionalDouble brake_limit_random_max_mps2 SIM_DEFAULT({false, 0.0});
     double spawn_lateral_offset_max_frac SIM_DEFAULT(1.0); /* spawn lateral offset, fraction of half the lane width */
     double spawn_heading_max_deg SIM_DEFAULT(30.0);        /* spawn heading offset, deg */
     double pose_noise_xy_m SIM_DEFAULT(0.025);             /* per-step position noise std, m; 0 disables */

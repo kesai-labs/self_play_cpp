@@ -655,6 +655,10 @@ typedef struct SimCosimSettings {
      * (it scales the positive acceleration cap ACCEL_LONG_LIMIT[1] and is observed); 1.0 = training and the CARLA
      * co-sim, 0.9216 = nuPlan's planner; within the trained C_acc range (REWARD_BOUNDS) */
     double conditioning_accel_scale;
+    /* brake_limit_mps2 (ours): every agent's strongest braking when reward_randomization is off, m/s^2, and what
+     * the policy is told. 0: the reference's 5 (ACCEL_LONG_LIMIT), the only value without
+     * env.brake_limit_random_max_mps2; with that key a value from 5 up to the key's (the trained range) */
+    double brake_limit_mps2;
 } SimCosimSettings;
 /* sim_vec_env_create with co-sim settings (checked like drive.py:189-194 and 282-294). The simulator allocates the
  * partner slots when it creates a sub-environment (init -> set_active_agents), so they cannot be set afterwards. */

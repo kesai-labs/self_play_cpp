@@ -27,7 +27,8 @@ shadow env once (the jerk integrator) and turns its acceleration and steering in
 | `cosim_segment_grid.{hpp,cpp}` | not in the reference (numpy scans every lane segment of the town) | a grid over a town's lane segments for the bridge's two lane searches, which finds exactly what the scans find ("Town13" below) |
 | `cosim_bridge.{hpp,cpp}` | `carla_bridge.py` (its numeric part) | CARLA frame <-> bin frame (a town's offset, with a height for Town13), the offset calibration against CARLA's lanes, lights mapped onto bin elements (junction outliers dropped), light stop lines moved onto the leaderboard's, CARLA's stop-sign trigger volumes as stop lines, light states and timers |
 | `cosim_goals.{hpp,cpp}` | `goals.py`, `light_timing.py` | route goals from the leaderboard's target points, the sliding goal window, the yellow countdown |
-| `cosim_pedals.{hpp,cpp}` | `carla/controller.py` | `PedalMap`: acceleration and curvature -> throttle, brake, steer per blueprint and gear |
+| `cosim_pedals.{hpp,cpp}` | `carla/controller.py` | `PedalMap`: acceleration and curvature -> throttle, brake, steer per blueprint and gear, the reverse gear included |
+| `cosim_plant_hold.{hpp,cpp}` | `carla/shadow_ego.py` `_plant_state` and the standstill part of `_integrate`, with the reverse gear of the reference's commit 73ffdcbb | when CARLA's car counts as standing and as held on the brake, which gear drives it next (`COSIM_PEDAL_REVERSE`), and the speed floor backwards |
 | `cosim_ground_truth.{hpp,cpp}` | `carla/lb1/ground_truth.py` | the Leaderboard 1.0 criteria for the telemetry's carla_* columns |
 | `cosim_npz.{hpp,cpp}` | `np.savez_compressed` | the world log's .npz (numpy's format: a ZIP of .npy files) |
 | `cosim_shadow.{hpp,cpp}` | `carla/shadow_ego.py` `ShadowEgo`, `obs_replay.py` | the route's set-up, one tick, telemetry, world log, replay (through `src/eval/eval_replay.hpp`) |
@@ -57,11 +58,19 @@ on this machine `carla/lb1/run_leaderboard.sh` and the two `run_evaluator.py` of
 is the run's `final_model.safetensors`, next to its `config.yaml` / `config_full.yaml` (or one level up for
 `models/*`; read through `config_load_run_settings`, `src/config/README.md`); no `.pt` file is needed. The options are the reference's environment variables (`CosimSettings` in `cosim_shadow.hpp`):
 `COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1; the Town13 validation job sets 0, `eval/README.md`), `COSIM_VRU_SIZE_PAD_M` (0.8),
-`COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_TOWN_BIN_DIR`
+`COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_PEDAL_REVERSE` (0; not the reference's at the
+port's commit; the Town13 validation job sets 1: the reverse gear, `eval/cosim/README.md`), `COSIM_BRAKE_LIMIT_MPS2`
+(not the reference's; unset or empty: its 5 m/s^2; the ego's strongest braking that the policy is told and the shadow
+env allows, `SimCosimSettings.brake_limit_mps2`, only for a run trained with `env.brake_limit_random_max_mps2` and
+within [5, that value], else the server refuses to start, `sim/README.md` "The braking limit per agent"), `COSIM_TOWN_BIN_DIR`
 (`maps/carla` of the repository, `resolve_resource_path`), the outputs `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`,
-`COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`, and `COSIM_OBS_HTML_MAX_PARTS`, which is
-not the reference's: 1, a route's first `COSIM_OBS_HTML_MAX_STEPS` ticks as in the reference; 0, the whole route
-in files of that many ticks, `cosim_obs_replay.hpp`); `COSIM_DEVICE` must be `cpu` or unset. On Leaderboard
+`COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`, and two that are not the reference's:
+`COSIM_OBS_HTML_MAX_PARTS`, 1, a route's first `COSIM_OBS_HTML_MAX_STEPS` ticks as in the reference; 0, the whole
+route in files of that many ticks; and `COSIM_OBS_HTML_COMPACT`, 0, every agent slot and traffic control of every
+tick as in the reference; n, the ego, its n nearest partners at most and the controls within 250 m of the route
+(with 50 less than a third of the bytes on Town13), which the CARLA job scripts set to 50 together with 100,000
+ticks so that a route is one file;
+`cosim_obs_replay.hpp`); `COSIM_DEVICE` must be `cpu` or unset. On Leaderboard
 2.0 the agent sends its CaRL-criteria flags with each tick (`"carla_flags"`), on Leaderboard 1.0 its observations, from
 which the server computes them (`cosim_server.hpp`).
 
@@ -88,6 +97,13 @@ gets hit), with two small runs (the reference design; the second design with bf1
   solved through the normal equations, not LAPACK's SVD: compared to 1e-9 m, here equal to the last bit); the telemetry
   file is the same bytes, the world log the same arrays (numpy reads the .npz), the replay the same header and chunks
   (`test_cosim_shadow`).
+- **The reverse gear** (`COSIM_PEDAL_REVERSE=1`; with 0 the golden route above is driven as before, bit for bit): the
+  reference's own standstill cases of its commit 73ffdcbb pass on `plant_hold_read`, and the pedal map's reverse
+  cases on plain numbers (`test_cosim_pedals`). The whole shadow ego with a scripted policy and a stand-in car that
+  answers the pedals exactly as the gains say backs up to -2.000 m/s, stays there, brakes in reverse, stands and
+  drives off forwards; without the setting the same requests leave it on the brake, and the telemetry file is the
+  reference's (`test_cosim_shadow`, its last two cases). What CARLA's car does: `eval/cosim/README.md`, "The reverse
+  gear".
 - **The network is the reference's up to float32 rounding:** against PyTorch's CPU outputs, logits within 1.6e-6, the
   action, value, entropy and probabilities within 2e-5 relative, pool winners equal (`test_cosim_policy`). With the
   network in place, the pedals over the golden route are the reference's within 1e-7, in process and through the

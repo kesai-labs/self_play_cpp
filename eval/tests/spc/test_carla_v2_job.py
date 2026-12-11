@@ -19,6 +19,8 @@ NOT_INHERITED = {
     "STAGGER_S", "MAX_ATTEMPTS", "PORT_BASE", "LOGGING", "CARLA_VIEW", "OBS_HTML", "REPORT", "TIDY", "WANDB_REPORT",
     "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
     "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
+    "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
+    "COSIM_BRAKE_LIMIT_MPS2",
 }
 
 ROUTES_XML = """<routes>
@@ -172,6 +174,11 @@ def carla_v2_job(tmp_path):
         "            f\"props={os.environ.get('COSIM_STATIC_PROPS', '<unset>')}|\"\n"
         "            f\"parked={os.environ.get('COSIM_PARKED_CARS', '<unset>')}|\"\n"
         "            f\"doors={os.environ.get('COSIM_OPEN_DOORS', '<unset>')}|\"\n"
+        "            f\"reverse={os.environ.get('COSIM_PEDAL_REVERSE', '<unset>')}|\"\n"
+        "            f\"brake={os.environ.get('COSIM_BRAKE_LIMIT_MPS2', '<unset>')}|\"\n"
+        "            f\"replay={os.environ.get('COSIM_OBS_HTML_COMPACT', '<unset>')},\"\n"
+        "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_STEPS', '<unset>')},\"\n"
+        "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_PARTS', '<unset>')}|\"\n"
         "            f\"zero_stopped={os.environ.get('COSIM_ZERO_PARTNER_STOPPED_TIME', '<unset>')}\\n\")\n"
         f"fail_once = Path({str(records)!r}) / 'fail_once'\n"
         "status = 'Completed'\n"
@@ -199,7 +206,9 @@ def carla_v2_job(tmp_path):
     make_executable(
         server_bin,
         "#!/bin/bash\necho 'max_speed_mps 0'\n"
-        'echo "zero_partner_stopped_time ${COSIM_ZERO_PARTNER_STOPPED_TIME-1}"\n',
+        'echo "zero_partner_stopped_time ${COSIM_ZERO_PARTNER_STOPPED_TIME-1}"\n'
+        'echo "pedal_reverse ${COSIM_PEDAL_REVERSE-0}"\n'
+        'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n',
     )
 
     port_locks = tmp_path / "port_locks"  # never the node's /dev/shm, where real jobs hold their port ranges
@@ -519,20 +528,37 @@ def test_town13_val_without_its_town_map_stops_before_a_carla_server_starts(carl
     assert not carla_v2_job["server_starts"].exists()
 
 
-@pytest.mark.parametrize("setting, tagged", [(None, False), ("0", False), ("1", True)])
-def test_static_props_reach_the_agent_and_name_the_results_folder(carla_v2_job, setting, tagged):
-    """COSIM_STATIC_PROPS (the agent's option: static props on a driving lane as partners) reaches every evaluator as
-    0 or 1; run_info.txt has it, and a results folder of a run with the props says so in its name."""
+# (benchmark, results folder, COSIM_STATIC_PROPS or COSIM_PARKED_CARS of the caller, the value the agent gets, the
+# folder's tag): Town13 validation sends the props unless told not to, longest6 only when told to, and a folder is
+# tagged when its run differs from its benchmark's default
+PROP_SETTING_CASES = [
+    ("town13_val", "carla_town13_val", None, "1", None),
+    ("town13_val", "carla_town13_val", "1", "1", None),
+    ("town13_val", "carla_town13_val", "0", "0", "_no{}_"),
+    ("longest6", "carla_longest6_v2", None, "0", None),
+    ("longest6", "carla_longest6_v2", "0", "0", None),
+    ("longest6", "carla_longest6_v2", "1", "1", "_{}_"),
+]
+
+
+@pytest.mark.parametrize("benchmark, folder, setting, expected, tag", PROP_SETTING_CASES)
+def test_static_props_reach_the_agent_and_name_the_results_folder(carla_v2_job, benchmark, folder, setting, expected, tag):
+    """COSIM_STATIC_PROPS (the agent's option: static props on a driving lane as partners; on by default for Town13
+    validation, off for longest6) reaches every evaluator as 0 or 1; run_info.txt has it, and a results folder of a
+    run that differs from its benchmark's default says so in its name."""
     settings = {} if setting is None else {"COSIM_STATIC_PROPS": setting}
-    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
     assert res.returncode == 0, res.stdout + res.stderr
-    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
     assert len(out_dirs) == 1
-    assert ("_staticprops_" in out_dirs[0].name) == tagged
-    expected = "1" if tagged else "0"
+    if tag is None:
+        assert "staticprops" not in out_dirs[0].name
+    else:
+        assert tag.format("staticprops") in out_dirs[0].name
+    assert "parkedcars" not in out_dirs[0].name
     assert f"static_props {expected}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
     calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
-    assert len(calls) == 3
+    assert calls
     for call in calls:
         assert call_fields(call)["props"] == expected, call
 
@@ -591,6 +617,29 @@ def test_open_doors_reach_the_agent_and_a_run_without_them_names_its_results_fol
         assert call_fields(call)["doors"] == expected, call
 
 
+@pytest.mark.parametrize("benchmark", ["town13_val", "longest6"])
+@pytest.mark.parametrize(
+    "settings, reaches_server",
+    [
+        ({}, "50,100000,0"),  # one replay page per route: the 50 nearest partners, up to the server's limit of ticks
+        ({"COSIM_OBS_HTML_MAX_STEPS": "5000"}, "50,5000,0"),  # a page per 5,000 ticks
+        ({"COSIM_OBS_HTML_COMPACT": "0", "COSIM_OBS_HTML_MAX_STEPS": "20000", "COSIM_OBS_HTML_MAX_PARTS": "1"},
+         "0,20000,1"),  # the reference's replay: every slot of a route's first 20,000 ticks
+    ],
+)
+def test_a_routes_replay_is_one_page_of_the_nearest_partners_unless_the_caller_sets_otherwise(
+    carla_v2_job, benchmark, settings, reaches_server
+):
+    """The policy server of every route run (the evaluator's child: it inherits the environment) reads
+    COSIM_OBS_HTML_COMPACT, COSIM_OBS_HTML_MAX_STEPS and COSIM_OBS_HTML_MAX_PARTS as the job set them."""
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["replay"] == reaches_server, call
+
+
 def test_an_open_doors_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
     res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_OPEN_DOORS="yes")
     assert res.returncode != 0
@@ -599,26 +648,30 @@ def test_an_open_doors_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
     assert not carla_v2_job["server_starts"].exists()
 
 
-@pytest.mark.parametrize("setting, tagged", [(None, False), ("0", False), ("1", True)])
-def test_parked_cars_reach_the_agent_and_name_the_results_folder(carla_v2_job, setting, tagged):
-    """COSIM_PARKED_CARS (the agent's option: static props on a parking lane as partners) reaches every evaluator as
-    0 or 1; run_info.txt has it, and a results folder of a run with the parked cars says so in its name."""
+@pytest.mark.parametrize("benchmark, folder, setting, expected, tag", PROP_SETTING_CASES)
+def test_parked_cars_reach_the_agent_and_name_the_results_folder(carla_v2_job, benchmark, folder, setting, expected, tag):
+    """COSIM_PARKED_CARS (the agent's option: static props on a parking lane as partners; on by default for Town13
+    validation, off for longest6) reaches every evaluator as 0 or 1; run_info.txt has it, and a results folder of a
+    run that differs from its benchmark's default says so in its name. COSIM_STATIC_PROPS keeps its own default."""
     settings = {} if setting is None else {"COSIM_PARKED_CARS": setting}
-    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
     assert res.returncode == 0, res.stdout + res.stderr
-    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
     assert len(out_dirs) == 1
-    assert ("_parkedcars_" in out_dirs[0].name) == tagged
-    assert "_staticprops_" not in out_dirs[0].name
-    expected = "1" if tagged else "0"
+    if tag is None:
+        assert "parkedcars" not in out_dirs[0].name
+    else:
+        assert tag.format("parkedcars") in out_dirs[0].name
+    assert "staticprops" not in out_dirs[0].name
+    static_props = "1" if benchmark == "town13_val" else "0"
     run_info = (out_dirs[0] / "run_info.txt").read_text().splitlines()
     assert f"parked_cars {expected}" in run_info
-    assert "static_props 0" in run_info
+    assert f"static_props {static_props}" in run_info
     calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
-    assert len(calls) == 3
+    assert calls
     for call in calls:
         assert call_fields(call)["parked"] == expected, call
-        assert call_fields(call)["props"] == "0", call
+        assert call_fields(call)["props"] == static_props, call
 
 
 def test_a_parked_cars_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
@@ -672,3 +725,88 @@ def test_town13_val_refuses_another_routes_file(carla_v2_job, tmp_path):
     assert res.returncode == 0, res.stdout + res.stderr
     for call in carla_v2_job["evaluator_calls"].read_text().splitlines():
         assert call_fields(call)["routes"] == str(other), call
+
+
+@pytest.mark.parametrize(
+    "benchmark, folder, setting, expected, tag",
+    [
+        ("town13_val", "carla_town13_val", None, "1", None),  # the benchmark's own default: the ego may back up
+        ("town13_val", "carla_town13_val", "1", "1", None),
+        ("town13_val", "carla_town13_val", "0", "0", "_noreverse_"),
+        ("longest6", "carla_longest6_v2", None, "0", None),  # as every longest6 result so far
+        ("longest6", "carla_longest6_v2", "0", "0", None),
+        ("longest6", "carla_longest6_v2", "1", "1", "_reverse_"),
+    ],
+)
+def test_the_reverse_gear_is_on_for_town13_val_and_off_for_longest6(carla_v2_job, benchmark, folder, setting, expected, tag):
+    """COSIM_PEDAL_REVERSE (the policy server's option: a standing ego that is asked to drive backwards does so; user,
+    2026-12-11: "make it optional. turn it on by default for the Town 13 eval.") reaches every evaluator, and with it
+    the server the agent starts, as 0 or 1. run_info.txt has the value the server reads, and a results folder of a run
+    that differs from its benchmark's default says so in its name."""
+    settings = {} if setting is None else {"COSIM_PEDAL_REVERSE": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "reverse" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    assert f"pedal_reverse {expected}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["reverse"] == expected, call
+
+
+def test_a_reverse_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_PEDAL_REVERSE="yes")
+    assert res.returncode != 0
+    assert 'COSIM_PEDAL_REVERSE="yes" must be 0 or 1' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+@pytest.mark.parametrize("benchmark, folder", [("town13_val", "carla_town13_val"), ("longest6", "carla_longest6_v2")])
+@pytest.mark.parametrize(
+    "setting, reaches_server, tag",
+    [
+        (None, "<unset>", None),  # no default: the reference's 5 m/s^2, as every result so far
+        ("", "", None),  # empty text is unset
+        ("7", "7", "_brake7_"),
+        ("7.5", "7.5", "_brake7.5_"),
+    ],
+)
+def test_a_braking_limit_reaches_the_server_and_names_the_results_folder(
+    carla_v2_job, benchmark, folder, setting, reaches_server, tag
+):
+    """COSIM_BRAKE_LIMIT_MPS2 (the policy server's option, not in the reference: the ego's strongest braking that the
+    policy is told, for a run trained with env.brake_limit_random_max_mps2) reaches every evaluator, and with it the
+    server the agent starts, as the caller set it; unset stays unset. run_info.txt has the value the server reads
+    (empty: the reference's 5 m/s^2), and a results folder of a run with a limit says so in its name."""
+    settings = {} if setting is None else {"COSIM_BRAKE_LIMIT_MPS2": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "_brake" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    in_run_info = setting or ""
+    assert f"brake_limit_mps2 {in_run_info}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["brake"] == reaches_server, call
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "0.0", "-1", "7,5", "1e1"])
+def test_a_braking_limit_that_is_not_a_positive_number_is_refused(carla_v2_job, value):
+    """A value that is not a positive decimal number stops the job before a results folder or a CARLA server exists
+    (the policy server refuses a positive one outside the run's trained range itself, through --print-settings)."""
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_BRAKE_LIMIT_MPS2=value)
+    assert res.returncode != 0
+    assert f'COSIM_BRAKE_LIMIT_MPS2="{value}" must be a positive number of m/s^2' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()

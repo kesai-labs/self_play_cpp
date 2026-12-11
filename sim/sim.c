@@ -75,7 +75,9 @@ _Static_assert(sizeof(Log) % sizeof(float) == 0, "Log must hold only floats");
 #define SIM_USE_EXACT_EPISODE_SEED 0 /* eval_mode and eval_scenario_seeds only */
 /* cosim_partner_slots, cosim_eval_semantics and conditioning_accel_scale (drive.py defaults) of every environment but
  * a co-sim's */
-static const SimCosimSettings SIM_NO_COSIM = {0, 0, SIM_CONDITIONING_ACCEL_SCALE};
+static const SimCosimSettings SIM_NO_COSIM = {0, 0, SIM_CONDITIONING_ACCEL_SCALE, 0.0};
+/* env.brake_limit_random_max_mps2 is above -ACCEL_LONG_LIMIT[0] and at most this (twice what a car's tyres give) */
+#define SIM_BRAKE_LIMIT_RANDOM_MAX_CEILING_MPS2 20.0
 /* Seeds must survive the binding's non-negative int64 conversion (binding.c:19-36). */
 #define SIM_SEED_LIMIT (UINT64_C(1) << 63)
 
@@ -138,7 +140,8 @@ void sim_observation_layout(const SimEnvConfig *config, SimObservationLayout *la
     SimDerivedConfig derived;
     sim_derive_config(config, &derived);
     layout->ego_feature_count = EGO_FEATURES;
-    layout->reward_coefficient_count = config->reward_conditioning ? NUM_REWARD_COEFS : 0;
+    layout->reward_coefficient_count = !config->reward_conditioning ? 0
+        : NUM_REWARD_COEFS + (config->brake_limit_random_max_mps2.has_value ? BRAKE_LIMIT_OBS_FEATURES : 0);
     layout->goal_feature_count = config->num_goals * GOAL_FEATURES;
     layout->context_feature_count = layout->reward_coefficient_count + layout->goal_feature_count;
     layout->partner_slot_count = config->obs_slots_partners_n;
@@ -176,6 +179,8 @@ void sim_observation_layout(const SimEnvConfig *config, SimObservationLayout *la
     probe.obs_slots_traffic_controls_n = config->obs_slots_traffic_controls_n;
     probe.obs_traffic_light_yellow_remaining = (int) config->obs_traffic_light_yellow_remaining;
     probe.reward_conditioning = (int) config->reward_conditioning;
+    probe.brake_limit_random_max_mps2
+        = config->brake_limit_random_max_mps2.has_value ? (float) config->brake_limit_random_max_mps2.value : 0.0f;
     probe.num_goals = config->num_goals;
     probe.reward_mode = (int) config->reward_mode;
     probe.human_pose_reward = (float) config->human_pose_reward;
@@ -383,6 +388,12 @@ int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t erro
     if (c->parking_goal_share.has_value && !(c->parking_goal_share.value >= 0.0 && c->parking_goal_share.value <= 1.0)) {
         return sim_fail(error, error_capacity, "parking_goal_share must be null or in [0, 1]");
     }
+    if (c->brake_limit_random_max_mps2.has_value
+        && !(c->brake_limit_random_max_mps2.value > (double) -ACCEL_LONG_LIMIT[0]
+             && c->brake_limit_random_max_mps2.value <= SIM_BRAKE_LIMIT_RANDOM_MAX_CEILING_MPS2)) {
+        return sim_fail(error, error_capacity, "brake_limit_random_max_mps2 must be null or above %g and at most %g",
+                        (double) -ACCEL_LONG_LIMIT[0], SIM_BRAKE_LIMIT_RANDOM_MAX_CEILING_MPS2);
+    }
     float max_speed_mps = (float) derived.max_speed_mps;
     if (!(max_speed_mps > 0.0f) || !isfinite(max_speed_mps)) {
         return sim_fail(error, error_capacity, "max_speed_mps must be a positive finite float");
@@ -573,6 +584,9 @@ static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCos
     env->goal_speed = (float) c->goal_speed;
     env->conditioning_accel_scale = (float) cosim->conditioning_accel_scale;
     env->conditioning_speed_scale = (float) c->conditioning_speed_scale;
+    env->brake_limit_random_max_mps2
+        = c->brake_limit_random_max_mps2.has_value ? (float) c->brake_limit_random_max_mps2.value : 0.0f;
+    env->brake_limit_eval_mps2 = cosim->brake_limit_mps2 > 0.0 ? (float) cosim->brake_limit_mps2 : -ACCEL_LONG_LIMIT[0];
     env->goal_reach_requires_speed = (int) c->goal_reach_requires_speed;
     env->parking_goals = (int) c->parking_goal_share.has_value;
     env->parking_goal_share = (float) c->parking_goal_share.value;
@@ -1172,6 +1186,22 @@ SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSe
                  "conditioning_accel_scale must be within the trained C_acc range [%.17g, %.17g]. Got: %.17g", acc_min,
                  acc_max, cosim->conditioning_accel_scale);
         return NULL;
+    }
+    if (cosim->brake_limit_mps2 != 0.0) {
+        const double brake_min = (double) -ACCEL_LONG_LIMIT[0];
+        if (!config->brake_limit_random_max_mps2.has_value) {
+            sim_fail(error, error_capacity,
+                     "brake_limit_mps2 needs a run trained with env.brake_limit_random_max_mps2. Got: %.17g",
+                     cosim->brake_limit_mps2);
+            return NULL;
+        }
+        if (!(brake_min <= cosim->brake_limit_mps2
+              && cosim->brake_limit_mps2 <= config->brake_limit_random_max_mps2.value)) {
+            sim_fail(error, error_capacity,
+                     "brake_limit_mps2 must be within the trained range [%.17g, %.17g]. Got: %.17g", brake_min,
+                     config->brake_limit_random_max_mps2.value, cosim->brake_limit_mps2);
+            return NULL;
+        }
     }
     return sim_vec_env_create_mode(config, cosim, SIM_TRAINING_EVAL_MODE, SIM_USE_EXACT_EPISODE_SEED, map_paths,
                                    env_count, agent_offsets, map_ids, env_seeds, buffers, error, error_capacity);

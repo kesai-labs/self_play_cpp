@@ -63,18 +63,43 @@ The 0.9.10 egg links `libtiff.so.5`, which newer distros no longer ship (Ubuntu 
 The agent's variables are in `carla_agent.py`'s docstring, the server's (`COSIM_*`: telemetry, world log, replay)
 in `src/cosim/README.md`. Three of the agent's change what the policy is shown (`../README.md`, "CARLA Town13
 validation"): `COSIM_STATIC_PROPS=1` adds the static props on a driving lane (a construction site's warning sign and
-cones) to the partners it sends (default 0), `COSIM_PARKED_CARS=1` those on a parking lane (Leaderboard 2.0's parked
-cars; default 0), and `COSIM_OPEN_DOORS=0` leaves out the open door of a vehicle, which on
+cones) to the partners it sends (the agent's default 0; the Town13 validation job sets 1), `COSIM_PARKED_CARS=1`
+those on a parking lane (Leaderboard 2.0's parked cars; 0, and 1 in the Town13 job), and `COSIM_OPEN_DOORS=0` leaves out the open door of a vehicle, which on
 Leaderboard 2.0 is otherwise a partner of its own beside the vehicle (default 1; the scenario
-VehicleOpensDoorTwoWays, which CARLA's bounding boxes do not show).
+VehicleOpensDoorTwoWays, which CARLA's bounding boxes do not show). One of the server's does too:
+`COSIM_BRAKE_LIMIT_MPS2` (not in the reference; unset: its 5 m/s^2) tells a run trained with
+`env.brake_limit_random_max_mps2` what its car can brake and lets the shadow env brake that hard (`src/cosim/README.md`;
+CARLA's cars brake at about 7 m/s^2 at full pedal, "What CARLA 0.9.15's vehicles brake at full pedal" below).
+
+**Static props: the box a prop is sent with is not CARLA's.** CARLA 0.9.15 reports the bounding box of a static
+prop wrongly once the prop is turned: `actor.bounding_box.extent` is the prop's own half sizes (L, W) turned as a
+vector by the actor's yaw t, (|L cos t - W sin t|, |L sin t + W cos t|), and the box's rotation is the actor's yaw
+once more (what a box made from two opposite corners of the turned box gives; CARLA's source was not read). That
+is the prop's box at yaw 0 and 180 only. At 90 degrees the half sizes are swapped, and with the two yaws added it is still
+the right rectangle, described as a vehicle 1.8 m long and 4.8 m wide that points across the road; at 45 degrees a
+parked car is reported 2.2 m by 4.7 m and a cone has no length; at 15 degrees a parked car is 4.2 m by 2.9 m and
+was sent with a yaw of 30. Measured 2026-12-11 in a local CARLA 0.9.15 (each prop spawned at yaw 0, 15, 30, 45, 90, -89.8, 180 and
+200; `world.get_level_bbs` returns the right box, but without the actor it belongs to). The box's centre and height
+are right, the centre's offset that of the mesh at scale 1. CaRL's observation draws the reported boxes
+(`bev_observation.py`). The agent therefore keeps the props' own half sizes, as CARLA reports them at yaw 0
+(`STATIC_PROP_HALF_SIZES_M`: the twelve props that scenario_runner's scenarios and the route files' `blocker_model`
+spawn, without dirt; `PARKED_MESH_HALF_SIZES_M`: the eight meshes of the leaderboard's parked cars at scale 1, sent
+times the actor's `scale`, 0.9), and sends a prop as that box at the actor's yaw; a prop of another kind is refused
+with the way to measure it. A parked car's front is its actor's +x (pictures of the eight meshes beside a
+vehicle), so its yaw is the car's heading. The policy reads a partner's heading, length and width and was trained
+with vehicles longer than wide: a prop that is longer across its x axis (the sign trailer, 2.4 m by 2.9 m; a food
+cart; a bus stop) is sent as the same rectangle with the long side as its length and the yaw turned by 90 degrees.
+Until 2026-12-11 the agent sent CARLA's box with both yaws added (every run up to job 14977).
 
 ### Outputs
 
 The leaderboard's `result.json`; with `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`, `COSIM_OBS_HTML` and
 `COSIM_DEBUG_CARLA_VIEW` (the job scripts set them per route folder) `telemetry/<route>.csv`,
-`world_log/<route>.npz`, `obs_html/<route>.replay.zlib` and `carla_view/<route>.mp4`. A route longer than
-`COSIM_OBS_HTML_MAX_STEPS` ticks (20,000 in the job scripts) leaves one more replay file per further part,
-`obs_html/<route>.replay.part<k>.zlib` (`COSIM_OBS_HTML_MAX_PARTS`, `../README.md`, "CARLA Town13 validation"). The job scripts render the
+`world_log/<route>.npz`, `obs_html/<route>.replay.zlib` and `carla_view/<route>.mp4`. The job scripts keep a whole
+route in the one replay file (`COSIM_OBS_HTML_COMPACT=50`: of a tick the ego, its 50 nearest partners at most and
+the traffic controls near the route; `COSIM_OBS_HTML_MAX_STEPS=100000`). A route longer than `COSIM_OBS_HTML_MAX_STEPS` ticks leaves one more
+replay file per further part, `obs_html/<route>.replay.part<k>.zlib` (`COSIM_OBS_HTML_MAX_PARTS`, `../README.md`,
+"CARLA Town13 validation"). The job scripts render the
 pages of the failed route runs (`spc_cosim_pages`) and flatten every route folder (`scripts/eval/tidy_carla_run.py`:
 `results.csv` at the top, `routes/route_<id>_s<seed>.result.json` per route run plus `.telemetry.csv` and
 `.world_log.npz` of the failed ones, `details/`); `TIDY=0` keeps the route folders.
@@ -130,10 +155,81 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   `max_engine_braking_mps2` so that hard braking acts at once, and the whole deceleration while the gearbox shifts.
   Steer = path curvature divided by the curvature one unit of steer gives, which falls with speed. A car braked
   below `STANDSTILL_SPEED_MPS` is held on the full brake, reads exactly stopped and starts its acceleration again
-  from zero; it never backs up (reversing scored 88.9 against 91.3 driving score on longest6 v1). An automatic
+  from zero; it backs up only with `COSIM_PEDAL_REVERSE=1` (the next item; the reference's reversing scored 88.9
+  against 91.3 driving score on longest6 v1 and was removed there). An automatic
   shift leaves the car without drive for `gear_shift_seconds` (0.5 s on the v1 car), so the policy sees that much
   less remaining yellow than CARLA reports and stops at those lights (`COSIM_PEDAL_YELLOW_MARGIN=0`: CARLA's value;
   the longest6 scripts tag that `_noyellowmargin`). Road grade is not compensated.
+- **The reverse gear** (`COSIM_PEDAL_REVERSE`: 0 in the server and on longest6, 1 on Town13 validation; not in the
+  reference at the port's commit, built after its `COSIM_PEDAL_REVERSE` of commit 73ffdcbb;
+  `src/cosim/cosim_plant_hold.hpp`). A standing ego (slower than 0.1 m/s) whose intended acceleration is negative is
+  driven with CARLA's `VehicleControl.reverse`: the pedal map then works along the direction of travel with the
+  reverse gear's gains, the steer is the forward one, and a positive acceleration slows the car until it stands, from
+  where it starts forwards in first gear. Backwards the pedals are never asked for more than what reaches the jerk
+  model's floor in one tick, (`MAX_BACKWARD_SPEED` - speed) / dt: training clips the speed at 2 m/s. With 0 a negative
+  intended acceleration at standstill holds the car on the brake, as in the reference. The server's reply carries
+  `"reverse"`; with the setting the telemetry has five more columns (`plant_speed,steer,throttle,brake,reverse`) and
+  the route's summary line the reverse gear as gear -1 and `yaw_rate_gain_reverse` (realised over commanded yaw rate
+  on the ticks faster than 0.5 m/s backwards: 1 = the steer turns the car as the gains say, a negative value = the
+  wrong way). Measured on 2026-12-11 in local servers (`experiments/scratch/reverse_gear/`: 20 Hz, a straight flat
+  lane):
+  - *The reverse gears' gains are measured, not the reference's.* The 2.0 car (CARLA 0.9.15) starts to move at 0.19
+    throttle and holds 1.0, 1.5 and 2.0 m/s at 0.20, 0.25 and 0.28 (the reference: 0.21 at every speed), answers a
+    change of throttle with 3.5 to 4.3 m/s^2 per unit (4.8), and with the throttle released brakes 0.49 m/s^2 per m/s
+    of speed (the reference's form, the holding throttle's worth: 1.0 m/s^2 at every speed). The 1.0 car (CARLA
+    0.9.10; the benchmark runs 0.9.10.1) stands at 0.22 and starts at 0.25 (the reference's 0.20 does not move it),
+    holds the three speeds at 0.22, 0.25 and 0.27, gives 3.9 to 4.4 m/s^2 per unit and brakes 0.56 m/s^2 per m/s.
+    Neither gearbox takes time between the directions (gear -1 is reported after one and two ticks, the car moves
+    after 0.2 s). The steer needs no reverse gain: at 1 and 2 m/s a unit of steer (0.05 to 0.4 held) gives a
+    curvature of 0.39 to 0.45 1/m backwards and 0.39 to 0.43 forwards, on both cars.
+  - *Below about 1.5 m/s any brake stops the car at once, in both directions.* From 1 m/s a brake of 0.01 stops the
+    2.0 car within 0.1 s (the 1.0 car within 0.2 s); from 2 m/s a brake of 0.01 to 0.1 slows it by 1.0 to 1.4 m/s^2
+    for half a second and then stops it within two ticks. A gentle stop at walking speed is the throttle's alone.
+  - *The floor holds.* A scripted request to back up (0.5, 1.5 and 4 m/s^2) settles at 2.000 m/s without a brake
+    tick (with the reference's gains at 1.98 m/s); taking the excess back over 2, 4 or 10 ticks instead of one is no
+    better.
+  - *Closed loop* (Town13 validation route 0 seed 0 through the job script, the first 192 s). With the reference's
+    gains the car rolled on when the policy asked it to slow down gently backwards: over 572 such ticks it asked for
+    0.40 and got 0.16 m/s^2, and after the first such request of a back-up the car went 1.15 m further on average
+    (2.8 m at most, once to 1.1 m before the car behind it), because a request below the assumed engine braking met
+    neither pedal. With the measured gains it went 0.47 m (0.5 s) further, and asked to go faster backwards it got
+    0.69 for 0.63 m/s^2 (before: 0.48 for 0.67). `yaw_rate_gain_reverse` was 0.92, 1.05 and 1.07 in three runs (the
+    forward gain 1.02 to 1.04). The policy uses the gear: 9 to 31 back-ups in 192 s.
+- **Forwards at walking speed the car creeps on when it is asked to slow down gently** (found with the above on
+  2026-12-11, not changed). First gear's assumed engine braking is the holding throttle's worth, 1.3 to 2.0 m/s^2;
+  with the throttle released the 2.0 car brakes 0.87 m/s^2 per m/s of speed (the 1.0 car 0.66). Slower than about
+  2 m/s a request of less than that 1.3 m/s^2 therefore lowers the throttle and touches no brake: on the route start
+  above, 660 ticks slower than 2 m/s asked for 0.72 and got 0.07 m/s^2 (the second run: 410 ticks, 0.77 and 0.19),
+  and the ego crept on at 0.2 to 0.5 m/s for 25 s while the policy asked it to stop. With first gear's measured
+  value in the reverse gear's form (a try-out binary, one run) those requests stopped the car (15 such ticks, got
+  1.8 for 0.44 m/s^2) and it stood still where it had crept. The forward gears are the reference's and every longest6
+  number was driven with them: a change is the user's call.
+- **What CARLA 0.9.15's vehicles brake at full pedal** (measured 2026-12-11 in a local server: Town04, the
+  leaderboard's 20 Hz, brake 1.0 and throttle 0 held from 5 to 36 m/s, all 41 vehicle blueprints;
+  `experiments/scratch/town13_hard_brake/brake_sweep.py` and `brake_sweep_table.py`). The training's floor is
+  -5 m/s² (`ACCEL_LONG_LIMIT`), and the pedal map turns it into brake 0.66 on the Leaderboard 2.0 ego (0.22 ×
+  (5 - 2.0)): 5.5 m/s² from 20 to 15 m/s, against 7.0 at 1.0. At full pedal the 23 cars brake at 6.6 to 7.5 m/s²
+  above 15 m/s (median 7.0 to 7.7 by speed band; the ego 6.9 to 7.3; 100 to 0 km/h in 50 to 58 m, the ego 54.7 m;
+  130 km/h in 88 to 98 m), 8 at 10 to 15 m/s, 10 at 5 to 10 m/s, and 20 m/s² and more below 5 m/s (beyond any tyre:
+  CARLA's low-speed stop, also in the traffic manager's cars). Three electric cars brake harder at speed (Tesla
+  Model 3 12.6, Audi e-tron 11.3, Cybertruck 11.1 m/s² at 25 to 30 m/s; Prius 9.2), the vans at 6, the trucks at
+  5.3 (Carla Cola), 2.8 (European HGV) and 2.4 (fire truck); the motorcycles stop at 30 m/s² (3 g) at every speed
+  and the bicycles erratically. The brake takes 0.15 to 0.4 s to act fully (a jerk of about 30 m/s³), and a
+  downshift during the stop adds engine braking (peaks of 9 to 14 m/s² for a few ticks). The traffic manager's cars
+  stop the same way: HardBreakRoute's charger in route 13 of job 14799 held 7.0 to 7.4 m/s² at 20 m/s, peaked
+  after its downshifts and stopped from 7 m/s within 0.3 s (`docs/history/town13_val.md`, "Cars ahead that brake
+  hard").
+- **What CARLA 0.9.15's vehicles accelerate at full throttle** (measured 2026-12-11 the same way: a standing start
+  with throttle 1.0 and the automatic gearbox over 205 m, the bands above the speed reached there from a set and
+  held speed; `accel_sweep.py`, `accel_sweep_table.py` beside the brake scripts). The training's cap is 2.5 m/s² ×
+  C_acc (1.67 to 3.75; 2.5 in the CARLA evaluations), the same at every speed. The 25 cars by speed band (median;
+  the Leaderboard 2.0 ego in brackets): 3.7 m/s² at 0 to 5 m/s (3.9), 5.7 at 5 to 10 (6.1), 5.1 at 10 to 15 (6.0),
+  3.9 at 15 to 20 (4.2), 3.3 at 20 to 25 (3.4), 2.7 at 25 to 30 (2.7), 2.1 at 30 to 35 (2.3), 1.9 at 35 to 40
+  (2.2); the peak over 0.5 s is 7.4 (7.5), 0 to 100 km/h takes 6.8 s (6.6 s; 4.4 to 9.8 s over the cars). Above
+  10 m/s that is constant power, acceleration × speed of 65 to 75 W/kg (the ego 75); below, a cap of about 6. The
+  Tesla Model 3 and the Cybertruck hold 5 to 7 m/s² up to 40 m/s (190 W/kg), the vans reach 3.6 and fall to 1.2 at
+  25 to 30 m/s (0 to 100 km/h in 10.4 to 12.8 s), the three big trucks 1.0 to 1.7 above 5 m/s and 0.4 to 0.8 above
+  25 m/s. From rest the ego does nothing for 0.5 s (the gearbox engages), then starts at 9 m/s².
 - **Bin frame calibration.** The town bins sit a fraction of a metre off the CARLA frame (Town01 0.28 m, Town02
   0.62 m, Town06 1.2 m along x), so every actor would drive that far off CARLA's lane centre. The server fits the
   translation against CARLA's driving waypoints (`driving_waypoints` of the agent's route message) at init (median

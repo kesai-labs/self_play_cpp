@@ -75,6 +75,32 @@ def test_the_agent_does_what_the_replaced_agents_did(tmp_path, name, leaderboard
         assert (tmp_path / "carla_view").is_dir()
 
 
+@pytest.mark.parametrize("leaderboard", [1, 2])
+def test_the_servers_reverse_flag_reaches_the_cars_control(leaderboard):
+    """COSIM_PEDAL_REVERSE: the server's reply names carla.VehicleControl.reverse in every tick, and the agent hands
+    it to the leaderboard with the pedals (the stand-in server sets it on every fourth request)."""
+    record = carla_stub.drive(AGENT, leaderboard, ticks=9, environment={"COSIM_LEADERBOARD": str(leaderboard)})
+    replies = [r["reply"] for r in record["requests"] if r["message"]["type"] == "tick"]
+    assert len(replies) == 9 and {reply["reverse"] for reply in replies} == {True, False}
+    assert record["controls"][0] == [0.0, 0.0, 1.0, False]  # the tick that starts the server: the brake
+    for reply, control in zip(replies, record["controls"][1:]):
+        assert control == reply["control"] + [reply["reverse"]]
+
+
+def test_a_reply_without_the_reverse_flag_is_refused(monkeypatch):
+    """A server from before the reverse gear sends none: the agent must not drive with it as if it never backed up."""
+    request = carla_stub.FakeLink.request
+
+    def old_server_request(self, message):
+        reply = request(self, message)
+        reply.pop("reverse", None)
+        return reply
+
+    monkeypatch.setattr(carla_stub.FakeLink, "request", old_server_request)
+    with pytest.raises(KeyError, match="reverse"):
+        carla_stub.drive(AGENT, 2, ticks=2, environment={"COSIM_LEADERBOARD": "2"})
+
+
 def test_every_case_of_the_golden_is_driven():
     assert sorted(golden_cases()) == sorted(name for name, *_ in carla_stub.CASES)
 
@@ -86,14 +112,14 @@ def test_the_leaderboard_must_be_named(tmp_path, value):
         carla_stub.drive(AGENT, 2, environment=environment)
 
 
-def tick_partners(leaderboard, static_props, ticks=2, parked_cars=None):
+def tick_partners(leaderboard, static_props, ticks=2, parked_cars=None, prepare_world=None):
     """Per tick message the partner rows by actor id, in the order sent."""
     environment = {"COSIM_LEADERBOARD": str(leaderboard)}
     if static_props is not None:
         environment["COSIM_STATIC_PROPS"] = static_props
     if parked_cars is not None:
         environment["COSIM_PARKED_CARS"] = parked_cars
-    record = carla_stub.drive(AGENT, leaderboard, ticks=ticks, environment=environment)
+    record = carla_stub.drive(AGENT, leaderboard, ticks=ticks, environment=environment, prepare_world=prepare_world)
     ticks_sent = [r["message"] for r in record["requests"] if r["message"]["type"] == "tick"]
     assert len(ticks_sent) == ticks
     return [[(int(row[-1]), row) for row in message["snapshot"]["partners"]] for message in ticks_sent]
@@ -108,12 +134,15 @@ def test_static_props_are_not_sent_unless_asked_for(leaderboard, static_props):
 
 @pytest.mark.parametrize("leaderboard", [1, 2])
 def test_static_props_on_a_driving_lane_are_sent_as_standing_partners(leaderboard, monkeypatch):
-    """Of the stub's six props: the cone on lane 1 and the warning sign that reaches into lane -1 are sent, each as
-    its bounding box (centre, yaw and extent in the world), neither walker nor two-wheeler; the dirt, the parked
-    car's mesh in the parking lane, the cone underground and the prop with an empty box are not. The props take
-    their place among the nearest actors."""
+    """Of the stub's six props: the food cart on lane 1 and the sign trailer that reaches into lane -1 are sent,
+    neither walker nor two-wheeler; the dirt, the parked car's mesh in the parking lane, the cone underground and
+    the prop with an empty box are not. The props take their place among the nearest actors. A row is the prop's own
+    box, not what CARLA reports of a turned prop (the stub's bounding_box, as CARLA 0.9.15: of the sign trailer at 60
+    degrees half sizes of 0.65 and 1.75 m and a rotation of 60 degrees more): the centre CARLA gives, the half sizes
+    the agent keeps per prop, the actor's yaw; both props are longer across their x axis than along it, so the long
+    side is the row's length and its yaw the actor's plus 90 degrees."""
     monkeypatch.setitem(carla_stub.SERVER_CONFIG, "partner_slots", 12)
-    # by the distance of the actors' own places to the ego, which is at x = 94 and then at 96: the cone (x = 96) is
+    # by the distance of the actors' own places to the ego, which is at x = 94 and then at 96: the cart (x = 96) is
     # 2.4 m and then 1.3 m away, the cyclist (x = 93, then 98) 1.6 m and then 2.4 m, the sign (x = 99, y = -4) 7.6 m
     # and then 6.5 m, the oncoming car (x = 120, then 100) 26 m and then 5.3 m
     nearest_first = ([104, 150, 103, 151, 102, 107, 101, 106], [150, 104, 103, 102, 151, 107, 101, 106])
@@ -121,16 +150,16 @@ def test_static_props_on_a_driving_lane_are_sent_as_standing_partners(leaderboar
         rows = dict(partners)
         assert [actor_id for actor_id, _ in partners] == nearest_first[tick - 1]
         drift_y, turn_deg = 0.01 * tick, 0.5 * tick  # the stub moves every actor a little each tick
-        cone = rows[150]
-        assert cone[:4] == pytest.approx([96.0, 3.0 + drift_y, 0.8, turn_deg])
-        assert cone[4:10] == pytest.approx([0.0, 0.1 * tick, 0.0, 0.25 * tick, 0.2, -0.05 * tick])
-        assert cone[10:] == pytest.approx([0.0, 2.4, 1.0, 0.8, 0.0, 0.0, 150.0])
+        cart = rows[150]
+        assert cart[:4] == pytest.approx([96.0, 3.0 + drift_y, 1.787, turn_deg + 90.0])
+        assert cart[4:10] == pytest.approx([0.0, 0.1 * tick, 0.0, 0.25 * tick, 0.2, -0.05 * tick])
+        assert cart[10:] == pytest.approx([0.0, 2.319, 1.142, 1.787, 0.0, 0.0, 150.0])
         sign = rows[151]
         yaw = math.radians(60.0 + turn_deg)
         center_x = 99.0 + math.cos(yaw) * 0.4 - math.sin(yaw) * -0.2
         center_y = -4.0 + drift_y + math.sin(yaw) * 0.4 + math.cos(yaw) * -0.2
-        assert sign[:4] == pytest.approx([center_x, center_y, 1.1, 60.0 + turn_deg + 15.0])
-        assert sign[10:] == pytest.approx([0.0, 1.2, 0.5, 1.1, 0.0, 0.0, 151.0])
+        assert sign[:4] == pytest.approx([center_x, center_y, 1.785, 60.0 + turn_deg + 90.0])
+        assert sign[10:] == pytest.approx([0.0, 1.435, 1.187, 1.785, 0.0, 0.0, 151.0])
 
 
 def test_the_nearest_actors_fill_the_slots_with_static_props_among_them():
@@ -156,22 +185,104 @@ def test_props_in_a_parking_lane_are_not_sent_unless_asked_for(leaderboard, park
 
 @pytest.mark.parametrize("leaderboard", [1, 2])
 def test_static_props_on_a_parking_lane_are_sent_as_standing_partners(leaderboard, monkeypatch):
-    """COSIM_PARKED_CARS=1 alone: of the stub's six props the parked car's mesh in the parking lane is sent as its
-    bounding box, and the cone of lane 1, whose box reaches 0.25 m into the parking lane beside it; the warning sign
-    on lane -1 is not (COSIM_STATIC_PROPS sends that one), nor the dirt, the cone underground and the prop with an
-    empty box. They take their place among the nearest actors."""
+    """COSIM_PARKED_CARS=1 alone: of the stub's six props the parked car's mesh in the parking lane is sent, and
+    the food cart of lane 1, whose box reaches 1.6 m into the parking lane beside it; the sign trailer on lane -1 is
+    not (COSIM_STATIC_PROPS sends that one), nor the dirt, the cone underground and the prop with an empty box. They
+    take their place among the nearest actors. The parked car's row is the car: the mesh's half sizes times the
+    actor's scale (0.9, the leaderboard's), the actor's yaw as its heading (the mesh's front is the actor's +x; here
+    180 degrees, against lane 1) kept within -180 to 180, and the centre at the scale's share of the offset CARLA
+    reports."""
     monkeypatch.setitem(carla_stub.SERVER_CONFIG, "partner_slots", 12)
     # the parked car (x = 98, y = 5) is 5.2 m and then 3.8 m from the ego at x = 94 and then 96; the walker (x = 95,
-    # y = 6) 4.4 m both times, the cyclist 1.6 m and then 2.4 m, the cone 2.4 m and then 1.3 m
+    # y = 6) 4.4 m both times, the cyclist 1.6 m and then 2.4 m, the cart 2.4 m and then 1.3 m
     nearest_first = ([104, 150, 103, PARKED_CAR, 102, 107, 101, 106], [150, 104, PARKED_CAR, 103, 102, 107, 101, 106])
     for tick, partners in enumerate(tick_partners(leaderboard, None, parked_cars="1"), start=1):
         rows = dict(partners)
         assert [actor_id for actor_id, _ in partners] == nearest_first[tick - 1]
         drift_y, turn_deg = 0.01 * tick, 0.5 * tick  # the stub moves every actor a little each tick
         parked = rows[PARKED_CAR]
-        assert parked[:4] == pytest.approx([98.0, 5.0 + drift_y, 0.8, turn_deg])
+        yaw = math.radians(180.0 + turn_deg)
+        center = [98.0 + math.cos(yaw) * 0.9 * 0.185, 5.0 + drift_y + math.sin(yaw) * 0.9 * 0.185, 0.9 * 0.709]
+        assert parked[:4] == pytest.approx(center + [turn_deg - 180.0])
         assert parked[4:10] == pytest.approx([0.0, 0.1 * tick, 0.0, 0.25 * tick, 0.2, -0.05 * tick])
-        assert parked[10:] == pytest.approx([0.0, 2.4, 1.0, 0.8, 0.0, 0.0, float(PARKED_CAR)])
+        assert parked[10:] == pytest.approx([0.0, 0.9 * 2.683, 0.9 * 0.973, 0.709, 0.0, 0.0, float(PARKED_CAR)])
+
+
+@pytest.mark.parametrize("yaw_deg", [0.0, 44.5, 75.0, 90.0, -160.0])
+def test_a_turned_prop_is_sent_as_its_own_box(monkeypatch, yaw_deg):
+    """What CARLA 0.9.15 reports of a turned prop is not its box: of the parked car at 45 degrees half sizes of 1.1
+    and 2.3 m (its own: 2.41 and 0.88), of a cone at 45 degrees no length at all. The rows are the props' own half
+    sizes at the actors' yaw, whatever the yaw."""
+    monkeypatch.setitem(carla_stub.SERVER_CONFIG, "partner_slots", 12)
+    CONE = 154
+
+    def turn_the_props(world):
+        by_id = {actor.id: actor for actor in world.actors}
+        by_id[PARKED_CAR].yaw = yaw_deg
+        by_id[CONE].yaw, by_id[CONE].z = yaw_deg, 0.0  # out of the ground, onto lane 1
+        reported = by_id[PARKED_CAR].bounding_box.extent
+        if yaw_deg == 44.5:
+            assert (reported.x, reported.y) == pytest.approx((1.108, 2.317), abs=2e-3)
+        if yaw_deg in (0.0, -160.0, 90.0):
+            own = (0.9 * 2.683, 0.9 * 0.973)
+            assert ((reported.x, reported.y) == pytest.approx(own)) == (yaw_deg == 0.0)
+
+    ticks = tick_partners(2, "1", parked_cars="1", prepare_world=turn_the_props)
+    for tick, partners in enumerate(ticks, start=1):
+        rows = dict(partners)
+        heading = (yaw_deg + 0.5 * tick + 180.0) % 360.0 - 180.0
+        assert rows[PARKED_CAR][3] == pytest.approx(heading)
+        assert rows[PARKED_CAR][10:] == pytest.approx([0.0, 0.9 * 2.683, 0.9 * 0.973, 0.709, 0.0, 0.0, float(PARKED_CAR)])
+        assert rows[CONE][3] == pytest.approx(heading)
+        assert rows[CONE][10:] == pytest.approx([0.0, 0.172, 0.172, 0.293, 0.0, 0.0, float(CONE)])
+
+
+@pytest.mark.parametrize("type_id, attributes", [
+    ("static.prop.bench01", {}),
+    ("static.prop.mesh", {"mesh_path": "/Game/Carla/Static/Other/SM_Crate.SM_Crate", "scale": "1.0"}),
+])
+def test_a_prop_whose_own_box_was_not_measured_is_refused(type_id, attributes):
+    """CARLA's report of such a prop cannot be trusted and the agent has no size for it."""
+
+    def swap_the_cart(world):
+        cart = next(actor for actor in world.actors if actor.id == 150)
+        cart.type_id, cart.attributes = type_id, attributes
+
+    with pytest.raises(RuntimeError, match="not in STATIC_PROP_HALF_SIZES_M or PARKED_MESH_HALF_SIZES_M"):
+        tick_partners(2, "1", prepare_world=swap_the_cart)
+
+
+def test_the_measured_props_are_those_the_leaderboard_spawns():
+    """Every static prop that scenario_runner's scenarios and the leaderboard's route files name (but dirt, which
+    is never sent), and the eight meshes of the leaderboard's parked cars."""
+    names = {
+        name: value for name, value in ast_assignments(AGENT).items()
+        if name in ("STATIC_PROP_HALF_SIZES_M", "PARKED_MESH_HALF_SIZES_M")
+    }
+    assert set(names["STATIC_PROP_HALF_SIZES_M"]) == {
+        "static.prop." + name for name in (
+            "trafficwarning", "constructioncone", "warningconstruction", "warningaccident", "streetbarrier",
+            "chainbarrier", "vendingmachine", "container", "advertisement", "busstoplb", "foodcart", "haybalelb",
+        )
+    }
+    assert set(names["PARKED_MESH_HALF_SIZES_M"]) == {
+        "SM_TeslaM3_parked", "SM_LincolnParked", "SM_Mini2021_parked", "SM_NissanPatrol2021_parked",
+        "SM_MercedesCCC_Parked", "SM_FordCrown_parked", "SM_ChargerParked", "SM_VolkswagenT2_2021_Parked",
+    }
+    for half_sizes in list(names["STATIC_PROP_HALF_SIZES_M"].values()) + list(names["PARKED_MESH_HALF_SIZES_M"].values()):
+        assert len(half_sizes) == 2 and all(0.1 < half_size < 3.0 for half_size in half_sizes)
+
+
+def ast_assignments(path):
+    """{name: value} of a module's top-level assignments of literals."""
+    values = {}
+    for node in ast.parse(Path(path).read_text()).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                values[node.targets[0].id] = ast.literal_eval(node.value)
+            except ValueError:
+                pass
+    return values
 
 
 def test_both_prop_settings_send_the_props_of_driving_and_parking_lanes(monkeypatch):
