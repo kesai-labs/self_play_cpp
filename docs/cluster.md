@@ -28,6 +28,10 @@ that number:
 - A tree that is not committed goes to the cluster as a copy under `experiments/scratch/trees/<name>` with a link to
   the project folder's `toolchain`, and is deleted after its jobs. Unpack with `tar xzmf`: plain `tar xzf` restores
   the dev PC's modification times, and a file that then looks older than its object file is silently not rebuilt.
+- A script sent as `ssh kesai-00 'bash -s' <<'EOF'` reaches bash through stdin, so a command in it that reads stdin
+  (`srun`, `ssh`) swallows the rest of the script: give each such command `< /dev/null` (2026-12-11: the `sbatch`
+  lines after an `srun` check never ran). A command whose output is piped into a local `tar -x` must send everything
+  else to stderr.
 - Every job that builds does so under `build/.build_release.lock` (`tools/with_build_lock.sh`), because all jobs build
   in one `build/release`.
 - `experiments/carla_large_maps/` of the project folder holds the town maps that are too large for git: Town13's
@@ -120,6 +124,14 @@ approval of exactly this:
   `experiments/scratch/size_margin/size_margin_005.patch`), the model copy `experiments/scratch/town13_tryout/k_0151_1000`,
   in `dev` with 12 CPUs and 36 GB, no GPU, 3 route runs at a time (no node had more memory free), 4 hours at most,
   no wandb report. Used up by that job;
+- (user, 2026-12-11, after job 15015's routes 7 and 17 stood at InvadingTurn_1 asking to creep forward below the
+  standstill deadband: "Try to lower the deadband to 0 plus the padding to 0 and queue an ablation on Town 13 val with
+  1 seed.") one Town13 validation of `k_0151_1000`, seed 0 (20 route runs), with `eval_standstill_jerk_deadband_mps3`
+  and `eval_perceived_size_margin_m` at 0 (the reference's 1.5 and 0.2): the scratch tree
+  `experiments/scratch/trees/deadband0_margin0` (the clone's `fb52d34` with
+  `experiments/scratch/size_margin/deadband0_margin0.patch`), the model copy, `dev` on `rtx-01` with 12 CPUs and 36 GB,
+  no GPU, 3 route runs at a time (37 GB was the most any node had free), 4 hours at most, no wandb report. Used up by
+  that job;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

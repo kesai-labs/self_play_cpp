@@ -303,11 +303,6 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **Try-out job 15014: Town13 with a goal radius of 2 m instead of 10** (2026-12-11, rtx-01 `low`, 3 workers, scratch
-  tree `experiments/scratch/trees/goal_radius2`): routes 0, 1, 3, 4, 8 and 9, seeds 0 and 1, where job 14998 left the
-  route at turns, mostly from the lane beside the route's. Its control is job 14998. Results under
-  `experiments/scratch/town13_tryout/k_0151_1000/eval/` on the cluster; `docs/history/town13_val.md`, "The validation
-  at commit 0b528ac".
 - **Job 15015: the Town13 validation of `k_0151_1000`, seed 0, with the ego's size margin at 0.05 m** (user,
   2026-12-11; `dev`, rtx-02, 3 workers, 12 CPUs, 36 GB; scratch tree `size_margin`, the reference's 0.2 m in
   `kCosimEvalOverrides`): route 7 seed 0 gives up a right turn that its padded box does not fit. Results in the
@@ -321,11 +316,11 @@ Open, the newest first:
   forwards. On the dev PC (route 7 s0, 4,100 ticks) the shown heading turned against the steer on 0.8 % of reverse
   ticks (43.5 % without) and back-ups turned 2.6° (median) instead of 20.3°. Next: the whole Town13 benchmark with it,
   after the user's commit and pull. `docs/history/town13_val.md`, "Backing up: the heading the policy is shown ...".
-- **Town13's InvadingTurn: the ego stands where it is told the room beside oncoming cars is tight** (user,
+- **Town13's InvadingTurn: the ego stands in front of oncoming cars that invade its lane** (user,
   2026-12-11, route 7 s0 of job 14998). On 2.75 m lanes with `offset` 0.4 to 0.6 the cars leave the 1.84 m ego 0.42 to
   0.75 m to the shoulder's edge (no off-road), but 0.02 to 0.35 m to the 2.24 m it is told (the size margin); it
-  passed 1 of those 18 encounters, and 9 of 12 where it is told 0.42 m or more. Job 15015 (margin 0.05) shows
-  whether the margin is why. `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
+  passed 1 of those 18. With the margin at 0.05 (job 15015) routes 7 and 17 still stood until "blocked", asking to
+  creep below the standstill deadband. `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
 - **The braking limit per agent: its full run `k_0161_1000` trains** (user, 2026-12-11: "I pulled on the cluster
   you can queue the training"). Job 14986 on `rtx-06` since 16:47 (check job 14985 passed): `k_0151_1000`'s command at
   0b528ac with `env.brake_limit_random_max_mps2=11`, nuPlan and self-play in the job; behind it longest6 v2 15009 and
@@ -343,10 +338,10 @@ Open, the newest first:
   NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
   `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
 - **CARLA's Town13 validation: DS 7.00 with the harness of commit 0b528ac** (job 14998, `k_0151_1000`; job 14799
-  before: 3.18). 52 of 60 runs end "deviated from the route": 27 at right turns (18 from the lane beside the route's;
-  the goal radius of 10 m, job 15014 above), 13 at left turns across traffic (the policy), 12 backed up 30 m along
-  the route, which the leaderboard counts as leaving it. Open, the user's: how far the ego may back up, the guardrail
-  inside the road edge, the standstill deadband (routes 5, 15). `eval/README.md`, "The score with the harness of 2026-12-11".
+  before: 3.18). 52 of 60 runs end "deviated from the route": 27 at right turns (18 from the lane beside the route's),
+  13 at left turns across traffic, 12 backed up 30 m along the route (the leaderboard's rule). A goal radius of 2 m
+  instead of 10 got 4 of 12 such runs past their place (try-out 15014). Open, the user's: that radius, the
+  guardrail inside the road edge, the standstill deadband (routes 5, 15). `eval/README.md`, "The score with the harness of 2026-12-11".
 - **The human-pose reward waits, off, for more data and a benchmark that scores closeness to the human** (user,
   2026-12-10, section 11). It helped in no evaluation and cost nuPlan progress from 0.05 on (sections 1.2 and 4.2).
   To come back to: `env.human_pose_reward=0.05 extensions.truncation_value_max=30` (`k_0159_1000`). Not looked into:

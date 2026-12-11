@@ -1436,8 +1436,36 @@ the improvements we made. Afterward look into the other problems you found".
   (`RouteGoalWindow::next_window_start`). With 10 m a goal on the route's lane is reached from the lane beside it,
   which is where the ego drives on routes 0, 3, 8, 9 and their twins. Job 15014 (2026-12-11, rtx-01 `low`, 3
   workers, 12 CPUs, 36 GB: the 37 GB rtx-01 had free beside another user's job; rtx-06 gives jobs 480 of its 512
-  CPUs, 4 of them free beside the training, so job 15013 there was planned for after midnight and cancelled) drives
-  routes 0, 1, 3, 4, 8 and 9, seeds 0 and 1, from the scratch tree `goal_radius2` with 2 m.
+  CPUs, 4 of them free beside the training, so job 15013 there was planned for after midnight and cancelled) drove
+  routes 0, 1, 3, 4, 8 and 9, seeds 0 and 1, from the scratch tree `goal_radius2` with 2 m (55 min; folder
+  `carla_town13_val_seeds0-1_20261211_170234_15014`, local copy `experiments/scratch/town13_junction/tryout_15014`).
+  90 % of its 334 goals were consumed within 2.1 m (median 1.80 m; the rest passed up to 6.9 m to the side), where
+  job 14998's same runs consumed 157 at 9.9 m. Four of the 12 runs got past the place where all of job 14998's runs of
+  their route left it:
+  - route 3 seed 0 moved to the route's lane in the last 30 m before the turn and drove to the route's end (RC
+    100 %, DS 0.42 with 8 vehicle collisions);
+  - route 4 seed 0 reached 61.16 %;
+  - route 8 seed 0 changed to the route's lane 100 to 60 m before the fork and took it (13.46 %);
+  - route 9 seed 0 got past its turn-round and then backed up 28 m at the next right turn, from the lane beside the
+    route's (13.50 %).
+
+  The other eight ended where they did before:
+  - routes 0 (both seeds), 3 seed 1 and 9 seed 1 came to their right turn 3.0 to 3.3 m left of the route;
+  - route 8 seed 1 began to change lanes 100 m before the fork (-1.9 m) and went back;
+  - route 4 seed 1 was on the route's lane, consumed the junction's entry goal at 2.4 m and slowed to 2.5 m/s 13 m from
+    the exit goal, with the scenario's car standing 17 m into the street it turns into, and drove straight on;
+  - route 1, both seeds, at its left turn.
+
+  Mean over the 12: route completion 9.64 against 22.74 %, DS 8.45 against 7.50, 14.1 against 34.2 km driven,
+  3 against 16 vehicle collisions (0.21 against 0.47 per km, on stretches job 14998 did not reach), 0 against 6
+  scenario timeouts. So a radius of 2 m makes the policy go for the route's lane, but late and not always; it does
+  not make it turn into a street where a car stands, nor turn left across traffic. At route 0's turn the lanes
+  are as named: 557 and 558 both run east, the route uses 558, the right one, and turns right; the ego came on 557
+  (`end_route_00_s0.png`).
+- Backing up 30 m changed how 12 runs end, not how far they got: route 8 had already missed its fork, routes 6, 7,
+  16 and 17 stood in front of the oncoming car, and routes 9 and 19 seed 0 stood blocked at the same place in job
+  14799 (6 and 16 seed 2 got further with the reverse gear than without: RC 20.3 against 1.7). The leaderboard
+  applies no penalty to the ending itself, so a limit on backing up would not raise their scores.
 - On the way: a fourth CARLA job on a node stops at once with "no free port range for 6 workers on this node" (job
   15004; four ranges per node); a scratch tree needs the link `toolchain` to the project's (jobs 14999 and 15000
   stopped at once without it); an `srun` inside `ssh kesai-00 'bash -s' <<EOF` reads the rest of the script as its
@@ -1509,12 +1537,20 @@ this scenario requires the model to drive slightly offroad?" Read from the world
   (0.50 m) and 22 on lanes of 3.5 m (1.50 m). With its true size every one leaves the ego 0.44 m or more to spare
   beside a flow car 2.15 m wide; as the policy is told its size, 22 of them leave less than 0.4 m beside a car of
   2.0 m and 48 beside one of 2.15 m (none less than 0).
-- **Open, nothing changed.** The ego got past where it is told 0.42 m or more to spare and in 1 of the 18 encounters
-  where it is told 0.02 to 0.35 m; with its true size those 18 leave 0.42 to 0.75 m, as much as the ones it passes
-  are told. So the size margin of the co-sims may be what keeps it standing; that is not shown in closed loop. Job
-  15015 drives seed 0 of all 20 routes with the margin at 0.05 m per side ("The last right turn of route 7 seed 0
-  and the ego's size margin" below), where the 18 would be told 0.32 to 0.65 m; its routes 7 and 17 will show it.
-  The scenario is driven as it is (user, 2026-12-09).
+- **The size margin is not enough by itself** (user, 2026-12-11: "is the + 20cm margin the problem? Like would the car
+  try to squeeze through without it?"). The ego got past where it is told 0.42 m or more to spare and in 1 of the 18
+  encounters where it is told 0.02 to 0.35 m, which suggested the margin. Job 15015 drove seed 0 with the margin at
+  0.05 m per side ("The last right turn of route 7 seed 0 and the ego's size margin" below): at InvadingTurn_1 the
+  policy is told 0.46 m to spare (free 2.40 m, cars of 2.10 m; true 0.56 m), and routes 7 and 17 both still ended
+  "blocked" there (`invading_15015.txt`, `encounter.py`). The ego met the flow at 7.3 m/s near its lane's centre
+  without moving right, the first car stopped for it, the ego backed up once and then stood from about 35 s after
+  the trigger to the end, route 7 0.32 m left of its lane's centre and route 17 on it, 7.4 and 7.7 m from the first
+  car's centre. In the last 150 s it asked to creep forward (longitudinal action median 0.36 and 0.29, at most 0.37,
+  never below 0, steer slightly left), all below the 0.375 the standstill deadband lets through, so the ego never
+  moved; with the margin at 0.2 it had asked for nothing in its stand (job 14998, above). Whether a creep would have
+  turned into a pass is not known: it would need both settings changed at once, the user's call. In job 14998 the
+  ten back-ups kept the 180 s rule from ending the run, which then drove on after the 240 s scenario timeout (RC
+  31.45 %); in job 15015 one back-up did not (RC 4.97 %). The scenario is driven as it is (user, 2026-12-09).
 
 ## Backing up: the heading the policy is shown turns against its steer (job 14998, route 7 seed 0)
 
@@ -1704,9 +1740,18 @@ world log's row f and the telemetry's step f + 1), seconds are game time.
   (0.36 at most), routes 5's after the removal 0.17 to 0.21. So the policy asks to start after the blocker's removal
   no more strongly than it asks seconds before a green, and a lower forward threshold trades the blocked stands for
   releases at red lights; what that costs is a closed-loop question that needs the whole benchmark (its red lights).
-- Not done, the user's call: such a try-out (all 60 runs with the forward threshold lowered, judged on blocked runs
-  against red-light infractions; it needs a server setting or a scratch tree), the weak request itself (the held
-  cars' standing time, the policy's side), and the page's date of a blocked message.
+- **A request held for 10 s separates them, but not routes 5 and 15.** Job 15015 (margin 0.05) ended routes 7 and
+  17 seed 0 blocked at InvadingTurn_1 with a request of median 0.36 and 0.29 through the last 150 s, every tick
+  under 0.375 (the route 7 session's finding, "Oncoming cars that invade the ego's lane"; checked here). Its largest
+  10 s average: 0.36 and 0.32. The red-light stands of job 14998 long enough for it (38): 0.19 at most (median 0.02;
+  over 5 s: 3 of 46 reach 0.2, at most 0.29). Routes 5 and 15 after the removal: 0.02 to 0.12, since their request
+  fades within seconds. So a rule "at standstill, a forward request whose 10 s average reaches about 0.2 passes"
+  beside today's 0.375 would have released the two InvadingTurn stands and no red-light stand of this run, and not
+  routes 5 and 15. One run of one model; the margin to the red lights is 0.19 against 0.2.
+- Not done, the user's call: a closed-loop try-out of either change (a lower threshold per tick, or the 10 s rule;
+  all 60 runs, judged on blocked runs against red-light infractions; it needs a server setting or a scratch tree),
+  the weak request itself on routes 5 and 15 (the held cars' standing time, the policy's side), and the page's date
+  of a blocked message.
 
 ## The Town13 job without a GPU (2026-12-11)
 

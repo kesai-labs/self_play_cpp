@@ -422,11 +422,19 @@ table and replay pages, and the headline number is the mean driving score over t
     600 m, go straight on where the route's lane forks off and back up to it; routes 6, 7, 16 and 17 seed 2 in a
     stand-off with an oncoming car in their lane beside InvadingTurn's cones; routes 9 and 19 seed 0 turn round in
     a junction. Training makes backing up cheap: the reverse penalty α_reverse is drawn from U(2.5e-4, 7.5e-3) per
-    second (the evaluation tells 0.005), a goal is worth 1.
+    second (the evaluation tells 0.005), a goal is worth 1. These runs had already failed (a missed fork, a
+    stand-off, or blocked at the same place in job 14799), and the leaderboard puts no penalty on how a route
+    ends, so a limit on backing up would not raise their scores.
   - *27 left at right turns*, 18 of them from the lane left of the route's (3.1 to 3.5 m beside it for the last 60
     m and more); in 22 a vehicle stood in the street the route turns into (BlockedIntersection). The turn's goals
     are consumed from the lane beside them: the evaluation's goal radius is 10 m (training draws it from U(2, 12)
-    and shows it to the policy). Open: try-out job 15014 drives routes 0, 1, 3, 4, 8 and 9 with 2 m.
+    and shows it to the policy). With 2 m (try-out job 15014: routes 0, 1, 3, 4, 8 and 9, seeds 0 and 1, from a
+    scratch tree) 4 of those 12 runs got past the place where all of job 14998's runs of their route left it: route
+    3 seed 0 to the route's end, route 4 seed 0 to 61 %, route 8 seed 0 changed lanes before its fork. In the other
+    eight the ego still came in the lane beside the route's, or drove straight on past the car in the turn's exit
+    from the route's lane (route 4 seed 1). Mean over the 12: route completion 9.6 against 22.7 %, DS 8.45 against
+    7.50 (16 vehicle collisions against 3 on 2.4 times the distance). The radius the policy is told is the user's
+    call; the lane choice and the blocked turn are the policy's.
   - *13 left at left turns*, all from the route's lane: the policy does not take the turn across oncoming traffic
     (the T-junction of routes 2 and 12, NonSignalizedJunctionLeftTurn_1: unchanged with a goal radius of 2 m).
   Route by route in `docs/history/town13_val.md`, "The validation at commit 0b528ac".
@@ -502,8 +510,9 @@ table and replay pages, and the headline number is the mean driving score over t
   to 0.35 m (0.42 to 0.75 m with its true size); in the others it stood in front of the cars, which stood for it,
   until the 240 s ran out (12, route 7 seed 0 among them), until "blocked" after 180 s (4, job 14799, without the
   reverse gear: the stands of routes 7 and 17 near route metre 640), or it backed up 30 m and the route ended
-  "deviated" (4). The margin may be what keeps it standing; not shown in closed loop: job 15015 drives seed 0 with
-  0.05 m. `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
+  "deviated" (4). The margin is not enough by itself: with 0.05 m (job 15015, seed 0; told 0.46 m to spare) routes 7
+  and 17 still stood there until "blocked", the policy asking to creep forward below the 0.375 that the standstill
+  deadband lets through. `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
 - **The first map's numbers do not stand.** The one run of all 20 routes on it (job 14731, 2026-12-09: seed 0, the
   stopped time zeroed, a routes file without the 8 ParkingExit scenarios) had a mean DS of 3.72 and a route
   completion of 20.07 %, which is no Town13 validation score: the benchmark is driven as it is (user, 2026-12-09,
