@@ -148,6 +148,14 @@ approval of exactly this:
   `experiments/scratch/accel_cap/accel_cap.patch`, checked by `accel_cap.files.sha256`), the model copy
   `experiments/scratch/town13_tryout/k_0161_1000`, the site script's 160 CPUs and 480 GB in `dev`, no GPU, no wandb
   report: job 15027, behind the tree's build and suite on `rtx-06` (job 15026). Used up by that job;
+- (user, 2026-12-11, after committing the stop signs' fix as 110f846 and pulling it on the cluster: "I pulled your
+  changes onto the cluster can you queue a Town 13 eval to test it") one Town13 validation of `k_0151_1000`, all
+  three seeds, from the clone at 110f846 with its defaults (`COSIM_STOP_SIGN_LANE_LINES` 1 among them), into the run's
+  own `eval/`, no wandb report: job 15068, in `low` on `rtx-06` with 128 CPUs and 384 GB, no GPU, 32 route runs at a
+  time, 4 hours at most. In `dev` it would have started on 2026-12-13 at the earliest (job 15045, cancelled): a node
+  keeps 64 GB for the system (`MemSpecLimit`), so beside another user's jobs of 900 GB four nodes had 37 GB left, and
+  `rtx-06` is planned for Town13 job 15027 and then `k_0162_1000` (15030). In `low` a `dev` job that needs the room
+  requeues it; 384 GB leave 15027 its 480 GB. Used up by that job;
 - (user, 2026-12-11, to the design of a training with a higher acceleration limit: "ok implement k_0162_1000 and queue
   the training run") the full run `k_0162_1000`: `k_0161_1000`'s command (7 ranks in `dev` on `rtx-01` or `rtx-06`, seed
   1000, the default 375 B rows, `env.brake_limit_random_max_mps2=11`, nuPlan and self-play in the job) with
@@ -234,6 +242,10 @@ Once, for one benchmark (2026-11-24): a CPU-only job on another node with free C
 - **A pending small job may be waiting for memory,** not GPUs: another user's CPU-only array held 896 GB of a node's 1
   TB. `sbatch --test-only` gives a start estimate without submitting; a request of 4 CPUs and 8 to 12 GB started the
   same hour. Binaries built on the dev PC run on the cluster unchanged (same Ubuntu and glibc).
+- **A node gives jobs 936.8 GB, not its 1,000.8** (`scontrol show node`: `MemSpecLimit=65536` beside `RealMemory`):
+  beside another user's job of 900 GB 37 GB are left, whatever `sinfo`'s free memory says (2026-12-11). Where `dev`
+  plans a node for the jobs queued before, a small `dev` job waits for them all (job 15045, 32 CPUs and 100 GB:
+  2026-12-13 at the earliest), while `low` starts it in their gap and requeues it when one of them needs the room.
 - CPUs on the 7-GPU nodes: ask for 68 per rank so that the ranks on NUMA node 0 get about 60.
 - `#SBATCH --exclusive` in an evaluation script cannot be taken back by any option; for a try-out on part of a node
   use `sbatch <options> --wrap="bash scripts/kesai/<script>"`. The wrapped line runs under dash: no `source`.

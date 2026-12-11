@@ -2085,8 +2085,19 @@ files in `job14998/`, the dump in `stop_signs_*_15028.json`).
   routes 2, 7, 12, 16 and 17, seeds 0 to 2, from the tree with Town13's new default, the model copy
   `experiments/scratch/town13_tryout/k_0151_1000`, 9 route runs at a time in 36 CPUs and 120 GB, no GPU, in `low`.
   Job 15041 on `rtx-01` was planned by Slurm for 2026-12-13 (another user's job holds the node) and cancelled; job
-  15042 on `rtx-06` waits there, which Slurm keeps for the `dev` jobs queued before it (Town13 15025 and 15027, then
-  `k_0162_1000`), so it starts when they leave room.
+  15042 on `rtx-06` waited there, which Slurm kept for the `dev` jobs queued before it (Town13 15025 and 15027, then
+  `k_0162_1000`), and was cancelled before it started when the user's Town13 validation (next point) replaced it.
+- **The commit and the validation.** The user committed the rest as 110f846 ("fix stop signs", with the other work's
+  fix of `test_trainer_config`) and pulled it on the cluster: "I pulled your changes onto the cluster can you queue a
+  Town 13 eval to test it". The Town13 validation of `k_0151_1000`, seeds 0 to 2, from the clone at 110f846 with its
+  defaults, into `experiments/k_0151_1000/eval/`, no wandb report: first job 15045 (23:46, `dev`, any node, 32 CPUs
+  and 100 GB, 8 route runs at a time), which Slurm planned for 2026-12-13 07:39 and which was cancelled (a node keeps
+  64 GB for the system, so another user's four 900 GB jobs left 37 GB each, and `rtx-06` is planned for Town13 15027
+  and then `k_0162_1000`; `docs/cluster.md` section 9.3); then job 15068 (23:49, `low` on `rtx-06`, 128 CPUs
+  and 384 GB, 32 route runs at a time, 4 h at most), whose 384 GB leave 15027 its 480 GB once 15025 has ended; a
+  `dev` job that needs the node requeues it. Its control is job 14998 (0b528ac), whose harness differs besides in the
+  size margin and deadband (0 since 4c2efd3), the bicycles' pad (0 since 14d0600) and the heading backing up
+  (`COSIM_SLIP_FORWARD_ONLY` since fb52d34); the stop signs are compared sign by sign (`passes.py`).
 - **Check 15040 passed** (22:44 to 22:58 on `rtx-06`): the build without a warning, 110 of 110 tests, `--print-config`
   with `brake_limit_random_max_mps2: 11.0`, `accel_scale_random_max: 3.0`, seed 1000, 375 B rows, the shared network,
   log replay and red lights by lane and no `optimizer` key, three epochs of the settings with exit code 0 and the key

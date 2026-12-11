@@ -207,6 +207,13 @@ seeds, and seed 1000's checkpoint through this repository's pipeline for CARLA.
 - CARLA Town13 validation (Leaderboard 2.0's 20 validation routes, three seeds) has no column yet:
   `k_0151_1000` DS 7.00, route completion 11.19 % with the harness of commit 0b528ac (job 14998, 2026-12-11; DS 2.92
   and 9.51 % with the harness of 2026-12-09, job 14772; `eval/README.md`, "CARLA Town13 validation").
+  `k_0161_1000` (the braking limit drawn per agent) told 7 m/s², with the harness of 4c2efd3 (the ego's true size, no
+  standstill deadband, unpadded bicycles, the heading while backing up): DS 6.43, route completion 33.70 % (job
+  15024). 8 of the 60 runs completed their route (none in job 14998), none ended blocked (8), the average speed
+  14.7 km/h (11.2). The driving score stays because the runs go three times as far: infraction penalty 0.51 (0.80),
+  vehicle collisions 0.66 per km (0.25), most on routes 5, 15, 6 and 7 (6 to 10 per run). The 8 routes that start
+  from a parking lane complete 11 % (5 to 19), the other 12 49 % (18 to 68). Model, harness and the told limit all
+  differ from job 14998; job 15025 (no told limit) separates the last.
 - AlpaSim (official score, 400 scenes): the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) 0.7901,
   with the reference's pipeline (the user's job 6823) and with `spc_alpasim`; since 2026-11-29 in every evaluation
   suite (user). Job 10770's run 0.7427 (5.83 km per at-fault incident, a collision in 11.5 % of the scenes) and

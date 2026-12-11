@@ -307,8 +307,8 @@ Open, the newest first:
 
 - **Town13's stop signs: `COSIM_STOP_SIGN_LANE_LINES`, on for Town13** (user, 2026-12-11: "Fix it."). CARLA turns
   their trigger volumes with the road, so lines were 0.02 to 3.41 m; at 0.15 and 0.21 m the ego ran 8 of 8 (job 14998).
-  Server in ff11297, the rest uncommitted; check 15039 passed but for ff11297's own `test_trainer_config`. Try-out
-  15042 waits for `rtx-06`. `docs/history/town13_val.md`, "Stop signs".
+  Committed as 110f846 (check 15039). Town13 validation of `k_0151_1000` with it: job 15068, against job 14998.
+  `docs/history/town13_val.md`, "Stop signs".
 - **CARLA shows bicycles unpadded (`COSIM_TWO_WHEELER_SIZE_PAD_M`, the server's default 0, uncommitted); the ego still
   waits behind standing ones** (user, 2026-12-11; Town13 job 15018, seed 0). It passed a riding pair at once where
   padded it followed 35 s, but 0.16 to 0.88 m from the true box (padded 1.3 to 2.2 m); behind a standing pair it
