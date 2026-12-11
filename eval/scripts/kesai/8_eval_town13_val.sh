@@ -2,10 +2,9 @@
 #SBATCH --job-name eval_town13_val
 #SBATCH --ntasks 1
 #SBATCH --nodes 1
-#SBATCH --time 1-00:00
-#SBATCH --gres gpu:8
-#SBATCH --mem=0
-#SBATCH --exclusive                      # whole node on either cluster, --mem=0 = all of its memory
+#SBATCH --cpus-per-task 160
+#SBATCH --mem=480G
+#SBATCH --time 4:00:00
 #SBATCH --output experiments/logs/carla_town13_val_%j.out
 #SBATCH --error experiments/logs/carla_town13_val_%j.err
 #SBATCH --partition dev
@@ -14,10 +13,19 @@
 # the same evaluator, agent and policy server, other routes. Our values for scripts/slurm/eval_longest6_v2.sh, which
 # documents the settings (SEEDS, WORKERS, the COSIM_* ablation settings, ...).
 #   RUN_DIR=<run directory inside the project folder> sbatch scripts/kesai/8_eval_town13_val.sh
-# Every route run gets a worker of its own (20 routes x the 3 seeds = 60 CARLA servers on the node), because one of
-# these routes takes about as long as all of longest6. Among the evaluations of a run, the last of them
-# (default_evaluations.sh; user, 2026-12-09: "Make town 13 eval one that is automatically queued at the end of
-# training (or executed in parallel)").
+# As a job of its own it asks for what it uses (user, 2026-12-11, on two of its jobs that waited for whole 8-GPU
+# nodes: "So update it for future training runs to only request the ressources they need"): no GPU and not the whole
+# node, so it starts on any node with this much free. Nothing in it computes on a GPU (CARLA runs under -nullrhi, the
+# policy server and the agent on the CPU). A route run holds 9 to 12 GB and about 2 cores; 160 CPUs and 480 GB run 40
+# of the 60 route runs (20 routes x the 3 seeds) at a time, which took 50 min with k_0151_1000's model (job 14998; 48
+# at a time on 160 CPUs and 536 GB: 35 min, job 14772). The 4 hours leave room for a worker that drives two of the
+# longest routes. A job of more than 32 workers takes two of a node's four CARLA port ranges (claim_port_base,
+# scripts/slurm/job_env.sh). Inside a training job (run_evals_in_job.sh) these lines do not apply.
+# Route runs at a time (WORKERS, unless given): one per 12 GB of the job's memory, at most one per route run (64);
+# on a whole node (--mem=0, as a training job that evaluates itself holds it) every route run has a worker of its own
+# from the start, because one of these routes takes about as long as all of longest6.
+# Among the evaluations of a run, the last of them (default_evaluations.sh; user, 2026-12-09: "Make town 13 eval one
+# that is automatically queued at the end of training (or executed in parallel)").
 # The generic job does not zero the other vehicles' stopped time for this benchmark (COSIM_ZERO_PARTNER_STOPPED_TIME 0;
 # user, 2026-12-09: "turn it off for town 13 please."); longest6 keeps the server's 1.
 # The generic job lets the ego back up on this benchmark (COSIM_PEDAL_REVERSE 1; user, 2026-12-11: "turn it on by
@@ -38,6 +46,13 @@ STAGE_DIR=${STAGE_DIR-$([ "$CLUSTER" = kesai ] && echo /dev/shm)}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
 WANDB_REPORT=${WANDB_REPORT:-0}  # the generic job refuses a report of its own: REPORT_TO_WANDB=1 reports
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
+# One route run per 12 GB of the job's memory (job 14998: 40 in 480 GB), at most one per route run. SLURM_MEM_PER_NODE
+# is in MB; without it (not under Slurm), or 0, the generic job's default (64) holds.
+if [ -z "${WORKERS:-}" ] && [[ "${SLURM_MEM_PER_NODE:-}" =~ ^[0-9]+$ ]] && [ "$SLURM_MEM_PER_NODE" -gt 0 ]; then
+    WORKERS=$((SLURM_MEM_PER_NODE / 12288))
+    [ "$WORKERS" -gt 64 ] && WORKERS=64
+    [ "$WORKERS" -lt 1 ] && WORKERS=1
+fi
 set +a
 require_inside_project "$RUN_DIR" RUN_DIR || exit 1
 

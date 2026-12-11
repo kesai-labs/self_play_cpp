@@ -120,6 +120,11 @@ that number:
   that it only requests the ressources that it effectively uses", "*longest6 v2"). As a job of its own it asks for 128
   CPUs and 160 GB, no GPU and not the whole node (section 8.1; `eval/README.md`, "On the cluster"). The other
   evaluations' requests are as they were: the word was for longest6 v2.
+- **The Town13 validation job asks for what it uses** (2026-12-11, on its two jobs of `k_0161_1000`, 15010 and
+  15012, that waited for whole 8-GPU nodes: "I don't see why the town 13 runs need GPUs should run faster on CPU only
+  or", then "So update it for future training runs to only request the ressources they need"). As a job of its own
+  it asks for 160 CPUs and 480 GB for 4 hours, no GPU and not the whole node, and drives one route run per 12 GB of
+  the job's memory, at most 64 (`eval/README.md`, "CARLA Town13 validation"). Jobs queued before keep their request.
 - **AlpaSim is the fork's branch `damiano/e2e-corridor-fix`** (2026-12-04, commit b04a6ad, in `~/alpasim` here and
   on the cluster): "I switched alpasim folders to damiano/e2e-corridor-fix here and on the cluster". Before it was
   commit b52dbf2 of `damiano/direct-actions`. The branch decides AlpaSim's corridor verdict otherwise (section 8.3)

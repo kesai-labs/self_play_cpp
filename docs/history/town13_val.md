@@ -1693,6 +1693,37 @@ world log's row f and the telemetry's step f + 1), seconds are game time.
   hack and froze five run-426 stalls whose start intent was below it" (its `ocean/cosim/nuplan/README.md`); nuPlan
   has `STANDSTILL_JERK_DEADBAND`, the CARLA path no setting. The self-play evaluation showed the same
   (`selfplay_loss.md`: it makes waits permanent, it does not start them).
-- Not done, the user's call: a closed-loop try-out of routes 5 and 15 with a lower deadband for forward starts on the
-  CARLA path (a server setting or a scratch tree; with the reverse gear on, the backward side keeps its reason), and
-  the page's date of a blocked message.
+- **What the deadband holds besides** (user, 2026-12-11: "should we remove or replace it?"; all 60 runs of job
+  14998, standing = CARLA's speed under 0.1 m/s, "at a red light" = the nearest light's stop line within 8 m and red,
+  so another approach's light can count). The policy's mean action is never exactly 0 while the car stands: at a red
+  light its median is +0.005, its 90th percentile +0.077, its 99th +0.34. Without a deadband the jerk model would sum
+  that into a forward creep, and the negative values (with the reverse gear) into backing up. Of the 64 red-light
+  stands of 2 s or more, 5 pass today's 0.375, each within 2.5 s of the red's end (median 0.7 s). At 0.2, 16 would
+  pass, 12 of them with more than 3 s of red left (6 with more than 10 s); at 0.1, 31 (25 and 13). An average over
+  time does not separate the two cases: the largest 1 s average of a red-light stand is 0.23 at the 90th percentile
+  (0.36 at most), routes 5's after the removal 0.17 to 0.21. So the policy asks to start after the blocker's removal
+  no more strongly than it asks seconds before a green, and a lower forward threshold trades the blocked stands for
+  releases at red lights; what that costs is a closed-loop question that needs the whole benchmark (its red lights).
+- Not done, the user's call: such a try-out (all 60 runs with the forward threshold lowered, judged on blocked runs
+  against red-light infractions; it needs a server setting or a scratch tree), the weak request itself (the held
+  cars' standing time, the policy's side), and the page's date of a blocked message.
+
+## The Town13 job without a GPU (2026-12-11)
+
+User, 2026-12-11: "I see town 13 runs that ask for 8 GPUs are those yours or from the training? I don't see why the
+town 13 runs need GPUs should run faster on CPU only or. Can you figure out where it came from", then "So update it
+for future training runs to only request the ressources they need".
+
+- **Where it came from.** The two jobs were `k_0161_1000`'s Town13 evaluations 15010 and 15012, queued at 16:49 by
+  `submit_run_evals.sh` behind its training 14986. `8_eval_town13_val.sh` asked for `--gres gpu:8 --mem=0
+  --exclusive` since it was written (commit b29e821, 2026-12-09), the reference's whole-node request; the user's word
+  of that day ("Among a run's evaluations, and longest6 v2 without a GPU") was taken for longest6 v2 only. Every
+  Town13 job that ran (14772, 14799, 14998, 15015) was submitted by hand with `--wrap`, which reads no `#SBATCH`
+  line, and CPUs and memory only; 15010 and 15012 were the first through the site script's own request.
+- **The change.** The site script asks for 160 CPUs, 480 GB and 4 hours, no GPU and not the whole node (job 14998:
+  all 60 route runs, 40 at a time, in 50 min), and unless `WORKERS` is given runs one route run per 12 GB of the
+  job's memory (`SLURM_MEM_PER_NODE`), at most 64: 40 so, all 60 on a whole node inside a training job. Tests:
+  `eval/tests/spc/test_site_scripts.py` (the request; the workers for 480, 36 and 959 GB, 8 GB, none and a given
+  `WORKERS`). Jobs 15010 and 15012 keep the request they were submitted with (Slurm keeps the script of a pending job).
+- Not known: the job's peak memory (`sacct` records no `MaxRSS` here) and its CPU time (`TotalCPU` gives 9 h for job
+  14998, which does not count the CARLA servers); 12 GB a route run is the ratio jobs 14772, 14799 and 14998 ran with.

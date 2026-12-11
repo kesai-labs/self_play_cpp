@@ -227,9 +227,9 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   jobs 14613 to 14615; `k_0153_1000`'s job 14642 was submitted without them, lost self-play and AlpaSim at once and
   got them as jobs afterwards). The evaluations of a run that has ended,
   side by side in `dev`: `RUN_DIR=<absolute run directory> [AFTER_JOB=<training job id>] bash
-  eval/scripts/kesai/submit_run_evals.sh`. As a job of its own longest6 v2 asks for what it uses, 128 CPUs and 160 GB
-  without a GPU (user, 2026-12-09, section 11), and starts on any node with that much free; the others ask for a
-  whole 8-GPU node. longest6 v1 runs only when `EVALUATIONS` names it (user, 2026-11-26). One
+  eval/scripts/kesai/submit_run_evals.sh`. As jobs of their own longest6 v2 and Town13 validation ask for what they use,
+  without a GPU (longest6 v2 128 CPUs and 160 GB, user, 2026-12-09; Town13 160 CPUs and 480 GB, user, 2026-12-11;
+  section 11), and start on any node with that much free; the others ask for a whole 8-GPU node. longest6 v1 runs only when `EVALUATIONS` names it (user, 2026-11-26). One
   self-play evaluation by hand: `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
 
 ## 3. Repository map and conventions

@@ -78,7 +78,10 @@ approval of exactly this:
 - (user, 2026-12-09: "ok so update the longest6 eval script for future runs so that it only requests the ressources
   that it effectively uses", "*longest6 v2") the longest6 v2 evaluation of a run, as a job of its own, asks for 128
   CPUs and 160 GB in `dev`, no GPU and not the whole node, so Slurm starts it on any node with that much free, beside
-  other jobs (`eval/scripts/kesai/6_eval_longest6_v2.sh`). The other evaluations keep their whole 8-GPU node;
+  other jobs (`eval/scripts/kesai/6_eval_longest6_v2.sh`). Likewise the Town13 validation since 2026-12-11 (user, on
+  its two jobs of `k_0161_1000` that waited for whole 8-GPU nodes: "So update it for future training runs to only
+  request the ressources they need"): 160 CPUs and 480 GB in `dev` for 4 hours, no GPU
+  (`eval/scripts/kesai/8_eval_town13_val.sh`). The other evaluations keep their whole 8-GPU node;
 - (user, 2026-12-09: "I would like to train a couple of ablations where we systematically increase the strength of the
   human reward (to the point where its reasonable) to study the effect. Can you queue three runs maybe at 10x, 100x and
   1000x (if 1000x does not eceed the goal rewards too much). Also make sure the clipping from 155 causes no problems")

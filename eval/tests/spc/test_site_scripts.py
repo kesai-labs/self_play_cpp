@@ -27,7 +27,7 @@ REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
     "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS BENCHMARK "
-    "PORT_LOCK_DIR"
+    "PORT_LOCK_DIR WORKERS"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -44,6 +44,7 @@ NOT_INHERITED = set(REPORTED_SETTINGS.split()) | {"PD", "SLURM_SUBMIT_DIR", "COM
 NOT_INHERITED |= {"CARLA_CACHE_SOURCE", "AFTER_JOB", "EVALUATIONS"}
 NOT_INHERITED |= {"REPORT_TO_WANDB", "REPORT_KIND", "GENERIC_JOB_EXIT_CODE", "REPORT_RECORD", "REPORT_EXIT_CODE", "WANDB_REPORT"}
 NOT_INHERITED |= {"SELFPLAY_IMPLEMENTATION", "WORKERS_PER_BATCH", "SPC_EVAL"}
+NOT_INHERITED |= {"SLURM_MEM_PER_NODE"}  # the tests may run inside a Slurm job
 NOT_INHERITED -= {"HOME", "PYTHONDONTWRITEBYTECODE"}
 SITE_SCRIPTS_WITH_A_RUN = (
     "2_eval_selfplay.sh",
@@ -326,15 +327,43 @@ def test_longest6_v2_asks_for_the_cpus_and_memory_it_uses_and_no_gpu():
     """As a job of its own longest6 v2 asks for what it uses (user, 2026-12-09: "update the longest6 eval script for
     future runs so that it only requests the ressources that it effectively uses", "*longest6 v2"): no GPU and not the
     whole node, 128 CPUs and 160 GB for its 32 workers (about 66 busy threads and 114 GiB at the peak, jobs 14742 and
-    14744), and a time limit that lets Slurm fit it in before a larger job. The CARLA jobs it was changed beside keep
-    their whole 8-GPU node."""
+    14744), and a time limit that lets Slurm fit it in before a larger job. longest6 v1 keeps its whole 8-GPU node
+    (Town13 validation asks for what it uses since 2026-12-11: the next test)."""
     request = sbatch_request("6_eval_longest6_v2.sh")
     assert "--gres" not in request and "--exclusive" not in request
     assert request["--cpus-per-task"] == "128" and request["--mem"] == "160G" and request["--time"] == "2:00:00"
     assert request["--partition"] == "dev" and request["--nodes"] == "1" and request["--ntasks"] == "1"
-    for whole_node in ("5_eval_longest6_v1.sh", "8_eval_town13_val.sh"):
-        request = sbatch_request(whole_node)
-        assert request["--gres"] == "gpu:8" and request["--exclusive"] == "" and request["--mem"] == "0", whole_node
+    request = sbatch_request("5_eval_longest6_v1.sh")
+    assert request["--gres"] == "gpu:8" and request["--exclusive"] == "" and request["--mem"] == "0"
+
+
+def test_town13_val_asks_for_the_cpus_and_memory_it_uses_and_no_gpu():
+    """As a job of its own Town13 validation asks for what it uses (user, 2026-12-11: "So update it for future
+    training runs to only request the ressources they need"): no GPU and not the whole node, 160 CPUs and 480 GB for
+    40 route runs at a time (job 14998 drove all 60 so in 50 min), and 4 hours at most."""
+    request = sbatch_request("8_eval_town13_val.sh")
+    assert "--gres" not in request and "--exclusive" not in request
+    assert request["--cpus-per-task"] == "160" and request["--mem"] == "480G" and request["--time"] == "4:00:00"
+    assert request["--partition"] == "dev" and request["--nodes"] == "1" and request["--ntasks"] == "1"
+
+
+@pytest.mark.parametrize(
+    "settings, workers",
+    [
+        ({"SLURM_MEM_PER_NODE": 491520}, "40"),  # --mem=480G, the site script's own request
+        ({"SLURM_MEM_PER_NODE": 36864}, "3"),  # --mem=36G, as job 15015 ran with WORKERS=3
+        ({"SLURM_MEM_PER_NODE": 959271}, "64"),  # a whole node's memory: a worker per route run
+        ({"SLURM_MEM_PER_NODE": 8000}, "1"),  # less than one route run's: one at a time
+        ({"SLURM_MEM_PER_NODE": 0}, "<unset>"),  # nothing to go by: the generic job's default
+        ({}, "<unset>"),  # not under Slurm
+        ({"SLURM_MEM_PER_NODE": 491520, "WORKERS": 7}, "7"),  # the caller's WORKERS wins
+    ],
+)
+def test_town13_val_runs_one_route_run_per_12_gb_of_the_job(site, settings, workers):
+    """How many route runs go at once follows the job's memory, about 12 GB each (job 14998: 40 in 480 GB), so a
+    job given less memory than the site script asks for does not run out of it, and a whole node runs all 60."""
+    result = run_site_script(site, "8_eval_town13_val.sh", RUN_DIR=make_run(site["inside"]), **settings)
+    assert reported(result)["WORKERS"] == workers
 
 
 @pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])

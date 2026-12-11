@@ -144,15 +144,19 @@ reference. It is the longest6 v2 job with `BENCHMARK=town13_val`: the same evalu
 table and replay pages, and the headline number is the mean driving score over the route runs
 (`final_eval/town13_val_DS`).
 
-- **Run it:** `RUN_DIR=<absolute run directory> bash scripts/kesai/submit_eval.sh 8_eval_town13_val.sh` asks for a
-  whole 8-GPU node of `dev` for a day at most and runs 20 routes x 3 seeds = 60 route runs, each on a worker and a
-  CARLA server of its own from the start (`WORKERS` 64), because one route is as long as all of longest6. It is the
+- **Run it:** `RUN_DIR=<absolute run directory> bash scripts/kesai/submit_eval.sh 8_eval_town13_val.sh` asks for 160
+  CPUs and 480 GB of `dev` for 4 hours at most, no GPU and not the whole node (user, 2026-12-11: "So update it for
+  future training runs to only request the ressources they need"; nothing in the job computes on a GPU, and until
+  then it asked for a whole 8-GPU node for a day), and runs 20 routes x 3 seeds = 60 route runs, 40 at a time: one
+  per 12 GB of the job's memory, at most one per route run (`WORKERS`, unless given). Job 14998 drove the 60 so in
+  50 min. On a whole node (`--mem=0`, as inside a training job) each route run has a worker and a CARLA server of its
+  own from the start, because one route is as long as all of longest6. It is the
   last of a run's evaluations (`default_evaluations.sh`; user, 2026-12-09: "Make town 13 eval one that is
   automatically queued at the end of training (or executed in parallel)"): a training job with `EVALUATE=1` runs it
   after AlpaSim, and `submit_run_evals.sh` submits it with the others. A try-out on part
   of a node, from this folder of a cluster checkout (a job submitted by hand reports nothing to wandb):
   `RUN_DIR=<run> SEEDS=0 ROUTE_SUBSET="3 7" WORKERS=2 sbatch -w rtx-01 -p dev --ntasks=1 --cpus-per-task=32 --mem=96G
-  --gres=gpu:1 --time=8:00:00 --output=experiments/logs/%x_%j.out --error=experiments/logs/%x_%j.err
+  --time=8:00:00 --output=experiments/logs/%x_%j.out --error=experiments/logs/%x_%j.err
   --wrap="bash scripts/kesai/8_eval_town13_val.sh"`. Without `ROUTE_SUBSET` and with `WORKERS=20 --cpus-per-task=64
   --mem=220G` that is one seed of the whole benchmark.
 - **The map** is `experiments/carla_large_maps/opendrive__Town13.bin` of the checkout's root (857 MB, so not in git;
@@ -366,8 +370,10 @@ table and replay pages, and the headline number is the mean driving score over t
   The junction is BlockedIntersection_1's: the scenario holds the cars at the other entries and removes the car it
   parked in the ego's exit 10 s after the ego came within 13 m. The policy then asks to start with a mean action of
   0.05 to 0.32 (all six runs of job 14998; 0.995 with the time zeroed, job 14775), under the 0.375 that the CARLA
-  path's standstill deadband lets through (a jerk of 1.5 m/s³, `src/cosim/cosim_env.cpp`), and the ego never moves
-  (`docs/history/town13_val.md`, "Routes 5 and 15 blocked at BlockedIntersection_1").
+  path's standstill deadband lets through (a jerk of 1.5 m/s³, `src/cosim/cosim_env.cpp`), and the ego never moves.
+  The deadband is not simply too strict: standing at red lights the policy asks for as much seconds before the green
+  (with 0.2 in place of 0.375, 12 of the 64 red-light stands would pass it with more than 3 s of red left;
+  `docs/history/town13_val.md`, "Routes 5 and 15 blocked at BlockedIntersection_1").
 - **Limits a long route can reach:** the policy server ends a route after 100,000 ticks (5,000 s of game time; the
   leaderboard's own timeout grows with the progress and can be later: `src/cosim/README.md`, "Town13"). In job 14731
   the longest route run took 78,887 ticks (route 16, driven to its end in 66 minutes of game time, standing on 56 %
@@ -563,19 +569,21 @@ training once it has finished.
   when one is named (it then starts only if the training
   ended successfully). longest6 v1 runs only when it is named (user, 2026-11-26: "disable evals for longest6 v1 by
   default"): `EVALUATIONS` replaces the list of site scripts, so give it the six and `5_eval_longest6_v1.sh`, or
-  submit that one alone with `submit_eval.sh`. They run side by side: each but longest6 v2 asks for a whole 8-GPU
-  node of `dev` and names none, four fit the partition's 32 GPUs per user, the others follow. longest6 v2 asks for
+  submit that one alone with `submit_eval.sh`. They run side by side: each but longest6 v2 and Town13 validation asks
+  for a whole 8-GPU node of `dev` and names none, four fit the partition's 32 GPUs per user, the others follow. longest6 v2 asks for
   what it uses (user, 2026-12-09: "update the longest6 eval script for future runs so that it only requests the
   ressources that it effectively uses"): 128 CPUs and 160 GB, no GPU, for two hours at most, so it starts on any node
   with that much free (its 32 workers keep about 66 threads busy and hold 114 GiB at the peak; with `k_0151_1000`'s
   model the job took 10 min 43 s so, 8 min 36 s on 256 CPUs and 10 min 10 s on a whole node: jobs 14742, 14744,
-  14614; two at once on a node with 480 of its 512 CPUs taken took 11 min 49 s and 12 min 34 s: jobs 14750, 14751). What they share holds locks or is put in place by renaming (the builds of the programs, the city-bin
+  14614; two at once on a node with 480 of its 512 CPUs taken took 11 min 49 s and 12 min 34 s: jobs 14750, 14751). Town13 validation likewise since 2026-12-11: 160 CPUs and 480 GB, no GPU, for four hours at
+  most ("CARLA Town13 validation" above). What they share holds locks or is put in place by renaming (the builds of the programs, the city-bin
   copy, the CARLA map cache of the job home). Results go to `$RUN_DIR/eval/`, job logs to `experiments/logs/`.
   The other site scripts ask for a whole 8-GPU node. For a try-out on part of a node give the matching settings
   (`GPUS_PER_NODE=1 BENCHMARK=selfplay_fast`; nuPlan: `THREADS_PER_NODE`, which is 384 otherwise, and
   `LIMIT_TOTAL_SCENARIOS`, with which the databases are read where they are and the copies take 2 GB; CARLA:
   `WORKERS`, `SEEDS`, `ROUTE_SUBSET`) and the resources on the command line:
-  `2_` and `6_` take them as sbatch options (`--gres=gpu:1 --cpus-per-task=64 --mem=64G`). `3_` to `5_` and `8_` carry
+  `2_`, `6_` and `8_` take them as sbatch options (`--gres=gpu:1 --cpus-per-task=64 --mem=64G`; `6_` and `8_` need
+  no GPU). `3_` to `5_` carry
   `#SBATCH --exclusive`, which this Slurm (25.11) lets no option take back (`--oversubscribe` is refused) and which
   takes every CPU and GPU of the node: start those as a plain script inside a job of the wanted size, from this
   folder, `sbatch <options> --output=experiments/logs/%x_%j.out --error=experiments/logs/%x_%j.err
