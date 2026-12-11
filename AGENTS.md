@@ -305,6 +305,10 @@ Running:
 
 Open, the newest first:
 
+- **Town13's stop signs: `COSIM_STOP_SIGN_LANE_LINES`, on for Town13** (user, 2026-12-11: "Fix it."). CARLA turns
+  their trigger volumes with the road, so lines were 0.02 to 3.41 m; at 0.15 and 0.21 m the ego ran 8 of 8 (job 14998).
+  Server in ff11297, the rest uncommitted; check 15039 passed but for ff11297's own `test_trainer_config`. Try-out
+  15042 waits for `rtx-06`. `docs/history/town13_val.md`, "Stop signs".
 - **CARLA shows bicycles unpadded (`COSIM_TWO_WHEELER_SIZE_PAD_M`, the server's default 0, uncommitted); the ego still
   waits behind standing ones** (user, 2026-12-11; Town13 job 15018, seed 0). It passed a riding pair at once where
   padded it followed 35 s, but 0.16 to 0.88 m from the true box (padded 1.3 to 2.2 m); behind a standing pair it
@@ -332,9 +336,9 @@ Open, the newest first:
   Town13 with `COSIM_BRAKE_LIMIT_MPS2=7` (15024, CPU only, from 4c2efd3), AlpaSim 15011, Town13 15025 unset (the
   control). Then the HardBreakRoute table (`hbr_lead.py`). `docs/history/town13_val.md`, "Cars ahead that brake hard".
 - **`k_0162_1000` trains C_acc up to 3.0; Town13 tries C_acc 1.5 on `k_0161_1000`** (user, 2026-12-11).
-  `k_0161_1000` with `env.accel_scale_random_max=3.0` (uncommitted; tree `accel_range`): check 15029, run 15030, evals
-  15031 to 15035 (CARLA at brake 7 with 6.1 m/s², and without, no report). Job 15027: `k_0161_1000` at 3.75 m/s² and
-  brake 7, against 15024. Later: a cap by power, a braking jerk that grows with the limit.
+  `k_0161_1000` with `env.accel_scale_random_max=3.0` (ff11297; tree `accel_range`): check 15040 passed, run 15030,
+  evals 15031 to 15035 (CARLA at brake 7 with 6.1 m/s², and without, no report). Job 15027: `k_0161_1000` at 3.75
+  m/s² and brake 7, against 15024. Later: a cap by power, a braking jerk that grows with the limit.
   `docs/history/town13_val.md`, "The acceleration cap in the CARLA evaluations".
 
 - **The first frame of every NuRec replay episode has almost no traffic** (user, 2026-12-09). NuRec's scene files mark

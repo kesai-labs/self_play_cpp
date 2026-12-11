@@ -799,8 +799,8 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     const std::string towns = std::string(SPC_REPO_ROOT) + "/maps/carla";
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_PEDAL_REVERSE",
-                             "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2",
-                             "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_PERCEIVED_SIZE_MARGIN_M",
+                             "COSIM_SLIP_FORWARD_ONLY", "COSIM_STOP_SIGN_LANE_LINES", "COSIM_BRAKE_LIMIT_MPS2",
+                             "COSIM_ACCEL_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_PERCEIVED_SIZE_MARGIN_M",
                              "COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
                              "COSIM_OBS_HTML_MAX_PARTS", "COSIM_OBS_HTML_COMPACT", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
@@ -818,6 +818,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK_EQ(defaults->obs_html_compact, 0);    // the reference: every agent slot and traffic control in a frame
     CHECK(!defaults->pedal_reverse);            // the reference: a standing ego never backs up
     CHECK(!defaults->slip_forward_only);        // the reference: the travel heading at every speed
+    CHECK(!defaults->stop_sign_lane_lines);     // the reference: the trigger volume's reported width
     CHECK(!defaults->brake_limit_mps2);         // the reference: every agent brakes at 5 m/s^2 and is not told
     CHECK(!defaults->accel_limit_mps2);         // the reference: C_acc 1, a positive cap of 2.5 m/s^2
     CHECK_EQ(defaults->perceived_size_margin_m, 0.2);         // the reference's COSIM_EVAL_OVERRIDES
@@ -893,6 +894,15 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     ::setenv("COSIM_SLIP_FORWARD_ONLY", "yes", 1);
     CHECK(!spc::cosim_settings_from_environment(towns).has_value());
     ::unsetenv("COSIM_SLIP_FORWARD_ONLY");
+    ::setenv("COSIM_STOP_SIGN_LANE_LINES", "1", 1);
+    auto lane_lines = spc::cosim_settings_from_environment(towns);
+    REQUIRE(lane_lines.has_value());
+    CHECK(lane_lines->stop_sign_lane_lines);
+    ::setenv("COSIM_STOP_SIGN_LANE_LINES", "yes", 1);
+    auto refused_lane_lines = spc::cosim_settings_from_environment(towns);
+    REQUIRE(!refused_lane_lines.has_value());
+    CHECK_EQ(refused_lane_lines.error(), std::string("COSIM_STOP_SIGN_LANE_LINES must be '0' or '1', got 'yes'"));
+    ::unsetenv("COSIM_STOP_SIGN_LANE_LINES");
     ::setenv("COSIM_BRAKE_LIMIT_MPS2", "7.5", 1);
     auto with_brake = spc::cosim_settings_from_environment(towns);
     REQUIRE(with_brake.has_value());
@@ -1578,4 +1588,98 @@ TEST_CASE(without_pedal_reverse_the_same_requests_leave_the_ego_on_the_brake) {
     REQUIRE(rows.size() == static_cast<size_t>(kScriptTicks) + 1);
     CHECK(rows[0].ends_with(",carla_infr_stop"));
     CHECK_EQ(std::ranges::count(rows[1], ','), 15);
+}
+
+namespace {
+
+// The golden stream through the shadow env with the reference's recorded policy outputs (which it replays by tick,
+// whatever the rows), the route's stop signs given the lane widths `lane_widths` (none: as recorded, without), and
+// COSIM_STOP_SIGN_LANE_LINES as `lane_lines`.
+struct StopSignRun {
+    spc::CosimRoute route;
+    spc::CarlaTransform transform{};
+    spc::CarlaStopSignLines lines;
+    int traffic_elements = 0;
+    std::vector<size_t> stop_sign_ticks;  // the ticks at which the shadow env flags a stop sign as run
+};
+
+std::expected<StopSignRun, std::string> run_the_stop_signs(const Expected &expected, bool lane_lines,
+                                                           const std::vector<double> &lane_widths,
+                                                           const std::string &folder) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    spc::CosimSettings settings = settings_in(folder);  // with telemetry, for the flags
+    settings.obs_html_dir.clear();
+    settings.world_log_dir.clear();
+    settings.stop_sign_lane_lines = lane_lines;
+    auto recorded_policy = std::make_shared<RecordedPolicy>();
+    recorded_policy->tensors = &expected.tensors;
+    auto created = spc::ShadowEgo::create(kModel, "route_stop_signs", settings,
+                                          [recorded_policy](std::span<const float> row, bool details) {
+                                              return (*recorded_policy)(row, details);
+                                          });
+    if (!created) return std::unexpected(created.error());
+    spc::ShadowEgo &shadow = **created;
+    auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+    if (!route) return std::unexpected(route.error());
+    for (size_t k = 0; k < lane_widths.size() && k < route->stop_signs.size(); ++k) {
+        route->stop_signs[k].lane_width = lane_widths[k];
+    }
+    if (auto initialized = shadow.init_route(*route); !initialized) return std::unexpected(initialized.error());
+    StopSignRun run;
+    run.route = *route;
+    run.transform = shadow.transform();
+    run.lines = shadow.stop_sign_lines();
+    run.traffic_elements = shadow.traffic_element_count();
+    for (size_t t = 0; t + 2 < messages.size(); ++t) {
+        auto snapshot = spc::cosim_snapshot_from_json(*spc::json_find(messages[t + 1], "snapshot"));
+        if (!snapshot) return std::unexpected(snapshot.error());
+        auto result = shadow.step(*snapshot);
+        if (!result) return std::unexpected(result.error());
+        if (!result->pd_flags) return std::unexpected(std::string("no infraction flags without telemetry"));
+        if (result->pd_flags->stop_sign > 0.0) run.stop_sign_ticks.push_back(t);
+    }
+    return run;
+}
+
+}  // namespace
+
+TEST_CASE(with_stop_sign_lane_lines_the_shadow_env_runs_on_lines_across_the_lanes) {
+    // COSIM_STOP_SIGN_LANE_LINES (ours): the golden route's two stop signs with the widths of their lanes, which the
+    // agent sends since 2026-12-11. The shadow env's lines are carla_stop_sign_lane_lines' for the route's ego and the
+    // simulator's zone, and its stop sign rule runs on them: the ego runs the first sign at tick 76 in the reference's
+    // run (lb1_expected.txt), and on the line moved 0.33 m along the lane at most a tick later (7.75 m/s).
+    const Expected expected = load_expected();
+    const auto reference = run_the_stop_signs(expected, false, {}, kOutput + "/stop_lines_reference");
+    if (!reference) std::printf("reference: %s\n", reference.error().c_str());
+    REQUIRE(reference.has_value());
+    CHECK_EQ(reference->stop_sign_ticks, std::vector<size_t>{76});
+    // a route whose agent sent no lane width is refused at its start
+    const auto unsent = run_the_stop_signs(expected, true, {}, kOutput + "/stop_lines_unsent");
+    REQUIRE(!unsent.has_value());
+    CHECK(unsent.error().find("COSIM_STOP_SIGN_LANE_LINES=1 needs") != std::string::npos);
+
+    const auto lane = run_the_stop_signs(expected, true, {3.5, 3.0}, kOutput + "/stop_lines_lane");
+    if (!lane) std::printf("lane lines: %s\n", lane.error().c_str());
+    REQUIRE(lane.has_value());
+    SimCosimConstants constants{};
+    sim_cosim_constants(&constants);
+    const auto bridge_lines = spc::carla_stop_sign_lane_lines(lane->route.stop_signs, lane->transform,
+                                                              lane->route.ego.extent[0],
+                                                              constants.stop_sign_trigger_half_depth_m);
+    REQUIRE(bridge_lines.has_value());
+    CHECK_EQ(lane->lines.lines, bridge_lines->lines);
+    CHECK_EQ(lane->lines.headings, bridge_lines->headings);
+    CHECK_EQ(lane->lines.headings, reference->lines.headings);  // the lane's heading either way
+    REQUIRE(lane->lines.lines.size() == 12);
+    for (size_t k = 0; k < 2; ++k) {
+        const float *line = lane->lines.lines.data() + 6 * k;
+        CHECK_NEAR(std::hypot(line[3] - line[0], line[4] - line[1]), lane->route.stop_signs[k].lane_width, 1e-4);
+        // the trigger centres lie 0.5 m above their lane points: the line moves 1.7 + 2.4508 - sqrt(16 - 0.25) + 0.15
+        CHECK_NEAR(spc::carla_stop_sign_lane_line_shift_m(lane->route.stop_signs[k], lane->route.ego.extent[0],
+                                                          constants.stop_sign_trigger_half_depth_m),
+                   0.332, 0.001);
+    }
+    CHECK_EQ(lane->traffic_elements, reference->traffic_elements);  // the bin's controls and the two signs either way
+    REQUIRE(lane->stop_sign_ticks.size() == 1);
+    CHECK(lane->stop_sign_ticks[0] == 76 || lane->stop_sign_ticks[0] == 77);
 }

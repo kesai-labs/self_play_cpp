@@ -1,12 +1,14 @@
 // CARLA's frame on the bin (src/cosim/cosim_bridge.hpp) on a made-up town of two crossing lanes: the towns' offsets
 // (the reference's and this port's Town13 with its height), the offset calibration's shift, its height test against
-// the town's tz and its refusals, and the lights' lanes. The reference's numbers on a real route are
+// the town's tz and its refusals, and the lights' lanes; and the stop signs' lines across their lanes
+// (COSIM_STOP_SIGN_LANE_LINES, not in the reference) on plain numbers. The reference's numbers on a real route are
 // test_cosim_shadow.cpp's goldens (Town01); that the lane searches' grid finds what the reference's scans find is
 // test_cosim_segment_grid.cpp's.
 #include "cosim/cosim_bridge.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <array>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <vector>
@@ -216,4 +218,119 @@ TEST_CASE(a_light_controls_the_element_of_the_lane_its_stop_waypoint_walks_onto)
     edges.roads[0].type = 21;
     edges.roads[1].type = 21;
     for (const auto &elements : spc::carla_map_lights_to_bin(lights, transform, edges)) CHECK(elements.empty());
+}
+
+namespace {
+
+// A stop sign as the agent describes one (stop_sign_geometry, CARLA frame): its trigger centre on the lane point
+// (x, y, z) of a lane running along lane_yaw_deg, plus `center_offset` (CARLA frame), with the extent and actor yaw
+// CARLA reports.
+spc::CarlaStopSignGeometry stop_sign(int64_t id, double x, double y, double z, double lane_yaw_deg,
+                                     std::array<double, 3> extent, double actor_yaw_deg, double lane_width,
+                                     std::array<double, 3> center_offset = {0.0, 0.0, 0.0}) {
+    spc::CarlaStopSignGeometry sign;
+    sign.id = id;
+    sign.center = {x + center_offset[0], y + center_offset[1], z + center_offset[2]};
+    sign.extent = extent;
+    sign.yaw_deg = actor_yaw_deg;
+    sign.lane = {x, y, z, lane_yaw_deg};
+    sign.lane_width = lane_width;
+    return sign;
+}
+
+constexpr double kLeaderboardTwoEgoHalfLengthM = 2.445;  // vehicle.lincoln.mkz_2020, 4.89 m
+constexpr double kZoneHalfDepthM = 1.7;                  // STOP_SIGN_TRIGGER_HALF_DEPTH_M (test_sim_api.cpp)
+
+}  // namespace
+
+TEST_CASE(a_stop_sign_line_spans_its_lane_where_the_leaderboard_counts_the_stop) {
+    // Town13's sign 1006 (job 15028's dump; run in all four passes of routes 7 and 17 in job 14998): CARLA reports its
+    // lane-aligned trigger box (1.5 m along, 0.69 across) as (0.107, 1.637) along the world's axes on a lane at 249
+    // degrees, and the agent sends the actor's yaw. The reference's line is 0.214 m long.
+    const spc::CarlaTransform transform{30.0, -12.0, 1.5};
+    const spc::CarlaStopSignGeometry sign = stop_sign(3, 100.0, 40.0, 2.0, 249.0, {0.107, 1.637, 1.0}, -21.4, 2.75);
+    const spc::CarlaStopSignLines reference = spc::carla_stop_sign_lines({sign}, transform);
+    REQUIRE(reference.lines.size() == 6);
+    CHECK_NEAR(std::hypot(reference.lines[3] - reference.lines[0], reference.lines[4] - reference.lines[1]), 0.214,
+               5e-5);
+
+    const auto lane_lines =
+        spc::carla_stop_sign_lane_lines({sign}, transform, kLeaderboardTwoEgoHalfLengthM, kZoneHalfDepthM);
+    REQUIRE(lane_lines.has_value());
+    REQUIRE(lane_lines->lines.size() == 6 && lane_lines->headings.size() == 1);
+    const std::vector<float> &line = lane_lines->lines;
+    CHECK_NEAR(std::hypot(line[3] - line[0], line[4] - line[1]), 2.75, 5e-5);  // the lane's width
+    CHECK_EQ(line[2], 3.5f);                                                     // the lane's height in the bin
+    CHECK_EQ(line[5], 3.5f);
+    CHECK_EQ(lane_lines->headings[0], static_cast<float>(spc::CarlaTransform::yaw_to_bin(249.0)));
+    CHECK_EQ(lane_lines->headings[0], reference.headings[0]);
+    // the line's middle: 0.295 m (1.7 + 2.445 - 4 + 0.15) ahead of the lane point along the bin heading, on the lane
+    const double heading = lane_lines->headings[0];
+    const auto lane_point = transform.loc_to_bin(100.0, 40.0);
+    const double mid_x = 0.5 * (line[0] + line[3]) - lane_point.first;
+    const double mid_y = 0.5 * (line[1] + line[4]) - lane_point.second;
+    const double shift_m = 1.7 + 2.445 - 4.0 + 0.15;
+    CHECK_NEAR(spc::carla_stop_sign_lane_line_shift_m(sign, kLeaderboardTwoEgoHalfLengthM, kZoneHalfDepthM), shift_m,
+               1e-12);
+    CHECK_NEAR(mid_x * std::cos(heading) + mid_y * std::sin(heading), shift_m, 1e-4);
+    CHECK_NEAR(-mid_x * std::sin(heading) + mid_y * std::cos(heading), 0.0, 1e-4);
+    // across the heading, the ends in the reference's order: the first end on the left of the travel direction
+    const double line_dx = line[3] - line[0], line_dy = line[4] - line[1];
+    CHECK_NEAR(line_dx * std::cos(heading) + line_dy * std::sin(heading), 0.0, 1e-4);
+    const double ref_dx = reference.lines[3] - reference.lines[0], ref_dy = reference.lines[4] - reference.lines[1];
+    CHECK(line_dx * ref_dx + line_dy * ref_dy > 0.0);
+    // the earliest standstill the shadow env counts (the ego's box just reaching the zone, its centre 1.7 m + its half
+    // length before the line) is 3.85 m before the lane point: 0.15 m inside RunningStopTest's 4 m
+    CHECK_NEAR(shift_m - kZoneHalfDepthM - kLeaderboardTwoEgoHalfLengthM, -3.85, 1e-12);
+}
+
+TEST_CASE(a_stop_sign_lines_shift_reaches_back_to_the_leaderboards_4_m_around_the_trigger_centre) {
+    // the 4 m are 3D, so a trigger centre off its lane point (Town07, Town10HD and 5 of Town05's signs: 1.5 to 1.7 m
+    // below it) leaves less of them along the lane, and the line moves further
+    const auto shift = [](const spc::CarlaStopSignGeometry &sign, double half_length) {
+        return spc::carla_stop_sign_lane_line_shift_m(sign, half_length, kZoneHalfDepthM);
+    };
+    const double half = kLeaderboardTwoEgoHalfLengthM;
+    CHECK_NEAR(shift(stop_sign(1, 0.0, 0.0, 0.0, 0.0, {1.7, 1.7, 0.86}, 0.0, 3.5, {0.0, 0.0, -1.5}), half),
+               1.7 + half - std::sqrt(16.0 - 2.25) + 0.15, 1e-12);
+    CHECK_NEAR(shift(stop_sign(1, 0.0, 0.0, 0.0, 90.0, {1.7, 1.7, 0.86}, 0.0, 3.5, {3.0, 0.0, 0.0}), half),
+               1.7 + half - std::sqrt(7.0) + 0.15, 1e-12);
+    // a centre 4 m or more from its lane point: the leaderboard counts no stop on the lane; the line moves the
+    // whole earliest standstill past the lane point
+    CHECK_NEAR(shift(stop_sign(1, 0.0, 0.0, 0.0, 0.0, {1.7, 1.7, 0.86}, 0.0, 3.5, {0.0, 5.0, 0.0}), half),
+               1.7 + half + 0.15, 1e-12);
+    // a car short enough to stand within the 4 m wherever the shadow env counts it: the line stays at the lane point
+    CHECK_EQ(shift(stop_sign(1, 0.0, 0.0, 0.0, 0.0, {1.7, 1.7, 0.86}, 0.0, 3.5), 1.0), 0.0);
+    // the line is centred on the lane point whatever the trigger centre's offset across the lane
+    const spc::CarlaTransform transform{0.0, 0.0, 0.0};
+    const spc::CarlaStopSignGeometry beside = stop_sign(2, 10.0, 5.0, 0.0, 0.0, {1.7, 1.7, 0.86}, 0.0, 3.5,
+                                                        {0.0, 1.0, 0.0});
+    const auto lines = spc::carla_stop_sign_lane_lines({beside}, transform, half, kZoneHalfDepthM);
+    REQUIRE(lines.has_value());
+    const double beside_shift = shift(beside, half);
+    CHECK_NEAR(0.5 * (lines->lines[0] + lines->lines[3]), 10.0 + beside_shift, 1e-5);  // bin x = CARLA x
+    CHECK_NEAR(0.5 * (lines->lines[1] + lines->lines[4]), -5.0, 1e-5);                 // bin y = -CARLA y
+}
+
+TEST_CASE(stop_sign_lines_across_the_lane_need_the_lanes_width) {
+    const spc::CarlaTransform transform{0.0, 0.0, 0.0};
+    const spc::CarlaStopSignGeometry sent = stop_sign(5, 10.0, 0.0, 0.0, 0.0, {1.5, 0.7, 1.0}, 90.0, 2.75);
+    spc::CarlaStopSignGeometry without = sent;
+    without.id = 7;
+    without.lane_width = 0.0;  // an agent from before the setting sends none
+    const auto refused =
+        spc::carla_stop_sign_lane_lines({sent, without}, transform, kLeaderboardTwoEgoHalfLengthM, kZoneHalfDepthM);
+    REQUIRE(!refused.has_value());
+    CHECK_EQ(refused.error(), std::string("stop sign 7: the route message gives no lane width (an agent from before "
+                                          "2026-12-11), which COSIM_STOP_SIGN_LANE_LINES=1 needs"));
+    without.lane_width = std::nan("");
+    CHECK(!spc::carla_stop_sign_lane_lines({without}, transform, kLeaderboardTwoEgoHalfLengthM, kZoneHalfDepthM)
+               .has_value());
+    CHECK(!spc::carla_stop_sign_lane_lines({sent}, transform, 0.0, kZoneHalfDepthM).has_value());
+    CHECK(!spc::carla_stop_sign_lane_lines({sent}, transform, kLeaderboardTwoEgoHalfLengthM, 0.0).has_value());
+    // no sign, no line; the reference's lines do not read the width
+    const auto none = spc::carla_stop_sign_lane_lines({}, transform, kLeaderboardTwoEgoHalfLengthM, kZoneHalfDepthM);
+    REQUIRE(none.has_value());
+    CHECK(none->lines.empty() && none->headings.empty());
+    CHECK_EQ(spc::carla_stop_sign_lines({sent}, transform).lines, spc::carla_stop_sign_lines({without}, transform).lines);
 }

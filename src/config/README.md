@@ -63,13 +63,14 @@ a way that was red (`sim/README.md`, "Red lights by lane", also for the two earl
 
 `env.brake_limit_random_max_mps2` (null, the reference; 2026-12-11) draws each agent's strongest braking from U(5, the
 value) m/s² and shows the policy its own in one more input column (`sim/README.md`, "The braking limit per agent"); a value
-must be above 5 and at most 20 (`config_validate` through the env section's checks, and the simulator's own). A run's
-evaluations read the key from its `config_full.yaml`; a file without it reads as null.
+must be above 5 and at most 20 (the env section's checks, `env_config_error` in `src/env/env_config.cpp`, which the
+trainer runs at its start, not `config_validate`; and the simulator's own). A run's evaluations read the key from its
+`config_full.yaml`; a file without it reads as null.
 
 `env.accel_scale_random_max` (null, the reference; 2026-12-11) is the top of C_acc's draw, the factor on the positive
 acceleration cap of 2.5 m/s², instead of 1.5, and of the range its observation column is scaled over (`sim/README.md`, "The
-range of the acceleration limit"); a value must be above 1.5 and at most 4, checked in the same two places. A file without
-it reads as null.
+range of the acceleration limit"); a value must be above 1.5 and at most 4, checked in the same two places
+(`tests/env/test_env_config.cpp`). A file without it reads as null.
 
 `env.human_pose_reward` above 0 (2026-12-09; the reward of a replay ego at the human's logged pose, `sim/README.md`, "The
 human's pose in log replay") needs `extensions.log_replay=true`: without replay workers it would pay nobody

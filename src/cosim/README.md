@@ -25,7 +25,7 @@ shadow env once (the jerk integrator) and turns its acceleration and steering in
 | `cosim_env.{hpp,cpp}` | `arch.py` `shadow_env_kwargs`, `CLEAN_EVAL_OVERRIDES`, `COSIM_EVAL_OVERRIDES`; `ShadowEgo._load_policy_and_env` | the shadow env's settings from the run's: clean-eval profile, co-sim keys (`sim_api.h` `SimCosimSettings`), speed cap and partner slots checked against the run |
 | `cosim_town.{hpp,cpp}` | `data_utils/mirror_map_bin.py` `read_bin` (roads, traffic controls) | a town's map file as the bridge reads it |
 | `cosim_segment_grid.{hpp,cpp}` | not in the reference (numpy scans every lane segment of the town) | a grid over a town's lane segments for the bridge's two lane searches, which finds exactly what the scans find ("Town13" below) |
-| `cosim_bridge.{hpp,cpp}` | `carla_bridge.py` (its numeric part) | CARLA frame <-> bin frame (a town's offset, with a height for Town13), the offset calibration against CARLA's lanes, lights mapped onto bin elements (junction outliers dropped), light stop lines moved onto the leaderboard's, CARLA's stop-sign trigger volumes as stop lines, light states and timers |
+| `cosim_bridge.{hpp,cpp}` | `carla_bridge.py` (its numeric part) | CARLA frame <-> bin frame (a town's offset, with a height for Town13), the offset calibration against CARLA's lanes, lights mapped onto bin elements (junction outliers dropped), light stop lines moved onto the leaderboard's, CARLA's stop-sign trigger volumes as stop lines (or, ours, `carla_stop_sign_lane_lines`: lines across the lane where the leaderboard counts the stop), light states and timers |
 | `cosim_goals.{hpp,cpp}` | `goals.py`, `light_timing.py` | route goals from the leaderboard's target points, the sliding goal window, the yellow countdown |
 | `cosim_pedals.{hpp,cpp}` | `carla/controller.py` | `PedalMap`: acceleration and curvature -> throttle, brake, steer per blueprint and gear, the reverse gear included |
 | `cosim_plant_hold.{hpp,cpp}` | `carla/shadow_ego.py` `_plant_state` and the standstill part of `_integrate`, with the reverse gear of the reference's commit 73ffdcbb | when CARLA's car counts as standing and as held on the brake, which gear drives it next (`COSIM_PEDAL_REVERSE`), and the speed floor backwards |
@@ -66,7 +66,12 @@ set that to drive as it did; `eval/cosim/README.md`, "Eval adjustments"),
 port's commit; the Town13 validation job sets 1: the reverse gear, `eval/cosim/README.md`), `COSIM_SLIP_FORWARD_ONLY`
 (0; not the reference's; the Town13 validation job sets 1: the ego is told CARLA's yaw while it stands or backs up and
 the travel heading's slip only forwards, faded in up to 0.5 m/s, because backwards the slip turns the heading against
-the steer; `CosimSettings::slip_forward_only`, `eval/cosim/README.md` "The reverse gear"), `COSIM_BRAKE_LIMIT_MPS2`
+the steer; `CosimSettings::slip_forward_only`, `eval/cosim/README.md` "The reverse gear"), `COSIM_STOP_SIGN_LANE_LINES`
+(0; not the reference's; the Town13 validation job sets 1: a stop sign's line spans its driving lane, whose width the
+agent sends, and lies 0.295 m past the trigger centre on Town13, so that a standstill the shadow env counts is one
+Leaderboard 2.0 counts; 0: the reference's line as wide as the trigger volume CARLA reports, which CARLA 0.9.15 turns
+with the road's direction, 0.02 to 3.41 m on Town13; `cosim_bridge.hpp` `carla_stop_sign_lane_lines`,
+`eval/cosim/README.md` "Stop signs"), `COSIM_BRAKE_LIMIT_MPS2`
 (not the reference's; unset or empty: its 5 m/s^2; the ego's strongest braking that the policy is told and the shadow
 env allows, `SimCosimSettings.brake_limit_mps2`, only for a run trained with `env.brake_limit_random_max_mps2` and
 within [5, that value], else the server refuses to start, `sim/README.md` "The braking limit per agent"),
@@ -124,6 +129,12 @@ gets hit), with two small runs (the reference design; the second design with bf1
   0.5 m/s forwards and the slip in proportion to the speed below; without it the told heading turns against the car
   on some of the steering ticks backwards, with it on none. What CARLA's car does: `eval/cosim/README.md`, "The reverse
   gear".
+- **Stop lines across the lane** (`COSIM_STOP_SIGN_LANE_LINES=1`; with 0 the golden route's lines are the reference's
+  bit for bit): their width, place, height and heading on plain numbers, among them Town13's sign whose reported box
+  is 0.107 m wide on a lane at 249 degrees, how far they move for a trigger centre off its lane and for a short car,
+  and the refusal of a sign without a lane width (`test_cosim_bridge`); on the golden route the shadow env runs on
+  them, and the ego that runs the first sign at tick 76 on the reference's line runs it on the moved one a tick later
+  at most (`test_cosim_shadow`).
 - **The network is the reference's up to float32 rounding:** against PyTorch's CPU outputs, logits within 1.6e-6, the
   action, value, entropy and probabilities within 2e-5 relative, pool winners equal (`test_cosim_policy`). With the
   network in place, the pedals over the golden route are the reference's within 1e-7, in process and through the

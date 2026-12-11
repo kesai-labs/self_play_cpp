@@ -266,6 +266,16 @@ table and replay pages, and the headline number is the mean driving score over t
   ticks (the car itself on 0.1 %). With the setting the slip is added only forwards, faded in up to 0.5 m/s
   (`cosim/README.md`, "The reverse gear"). `run_info.txt` has the line `slip_forward_only 1`; the results folder's
   name gets `_slipalways` here for 0 and `_slipforward` on longest6 for 1.
+- **Stop lines across the lane: `COSIM_STOP_SIGN_LANE_LINES`, on by default on Town13** (user, 2026-12-11: "In the
+  town 13 evaluations the model still gets stop sign infractions. This is likely due to stop signs not being correctly
+  put into the map of the policy. Fix it."; 0 on longest6 and in the server). CARLA 0.9.15 reports Town13's stop
+  sign trigger volumes turned by the road's direction, so the reference's lines were 0.02 to 3.41 m wide; on those of
+  0.15 and 0.21 m the policy never had the sign as its own and drove through, in all 8 such passes of job 14998 (8 of
+  that job's 10 stop signs run). With the setting the line spans the lane and lies where Leaderboard 2.0 counts the
+  stop the shadow env counts. Left as they are: 3 signs on the routes whose scoring CARLA's report breaks into
+  pieces, and a stop the ego backs out of (`cosim/README.md`, "Stop signs"). `run_info.txt` has the line
+  `stop_sign_lane_lines`; the results folder's name gets `_stoplinestrigger` here for 0 and `_stoplineslane` on
+  longest6 for 1. Not driven on CARLA yet.
 - **Bicycles are shown their true box: `COSIM_TWO_WHEELER_SIZE_PAD_M`, 0 by default on every CARLA benchmark**
   (user, 2026-12-11, on bicycles of HazardAtSideLane the policy failed to overtake: first for Town13, "So you suggest
   splitting the setting for bicycles and pedestrians and turning it off for bicycles on Town 13? If yes do it", then

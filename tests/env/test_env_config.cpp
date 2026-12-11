@@ -164,6 +164,13 @@ TEST_CASE(schema_rules_of_the_env_section) {
          "env.human_pose_reward_radius_m: must be positive"},
         {[](SimEnvConfig &c) { c.human_pose_reward_along_radius_m = -2.0; },
          "env.human_pose_reward_along_radius_m: must be positive"},
+        // ours (sim/README.md "The range of the acceleration limit"): above the reference's top of 1.5, at most 4
+        {[](SimEnvConfig &c) { c.accel_scale_random_max = SimOptionalDouble{true, 1.5}; },
+         "env.accel_scale_random_max: must be null or above 1.5 and at most 4"},
+        {[](SimEnvConfig &c) { c.accel_scale_random_max = SimOptionalDouble{true, 4.5}; },
+         "env.accel_scale_random_max: must be null or above 1.5 and at most 4"},
+        {[](SimEnvConfig &c) { c.accel_scale_random_max = SimOptionalDouble{true, std::nan("")}; },
+         "env.accel_scale_random_max: must be null or above 1.5 and at most 4"},
     };
     for (const Case &test_case : cases) {
         SimEnvConfig config{};

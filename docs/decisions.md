@@ -125,6 +125,13 @@ that number:
   two values are not in a run's config but in the overrides every co-simulation applies on top of it, so a default of
   their own needed code (the user's question: "why are you changing the c++ code and not just the default values in
   the config?").
+- **Town13's stop signs get lines across their lanes, where the leaderboard counts the stop** (2026-12-11: "In the
+  town 13 evaluations the model still gets stop sign infractions. This is likely due to stop signs not being correctly
+  put into the map of the policy. Fix it."). `COSIM_STOP_SIGN_LANE_LINES` (the server's default 0;
+  `eval_longest6_v2.sh` sets 1 for `BENCHMARK=town13_val`): the line spans the driving lane and lies 0.295 m past the
+  trigger centre on Town13 (`eval/cosim/README.md`, "Stop signs"). Town13 only is this file's reading: the request
+  named Town13, and longest6's hand-placed signs already give lines across the lane (2.70 to 5.12 m), where the
+  setting would move them 0.3 m and change numbers that compare with the reference's. longest6 is the user's call.
 - **The braking limit is drawn per agent and shown to the policy, as an option, and one thing is changed per run**
   (2026-12-11, after route 13 of job 14799 hit the car ahead at six of Town13's hard stops: "Maybe we should set it to
   random between -5 to -11 and tell the policy about it as an input? then we can configure it at inference time to

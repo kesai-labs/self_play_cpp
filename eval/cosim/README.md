@@ -330,6 +330,46 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   0.62 m, Town06 1.2 m along x), so every actor would drive that far off CARLA's lane centre. The server fits the
   translation against CARLA's driving waypoints (`driving_waypoints` of the agent's route message) at init (median
   lane residual 0.00 m on Town01-06) and refuses a bin whose lanes do not match the loaded map.
+- **Stop signs** (`COSIM_STOP_SIGN_LANE_LINES`, not in the reference: 0 in the server and on longest6, 1 on Town13
+  validation since 2026-12-11). The agent sends every `traffic.stop` actor's trigger volume, and the server puts a
+  stop line for each into the shadow env in place of the bin's. The simulator's rule, which the policy learned
+  (`sim/drive/drive.h`): a stop sign reads red until the ego has stood still with its box in the zone of the line
+  +-1.7 m along the lane, then green; it becomes the ego's sign only while the ego's centre passes within 1.2 half
+  lines of the line's middle, and a sign that is not the ego's reads no state. Leaderboard 2.0's `RunningStopTest`
+  counts a standstill while the ego's lane point lies within 4 m (3D) of the trigger centre and it or one of its 8
+  lane waypoints 0.5 m apart ahead lies in the trigger box scaled by 1.2 along the world's axes, and books a run when
+  that ends without one. What CARLA 0.9.15 reports, and where along the lane that test counts a stop, for every
+  `traffic.stop` actor of Town13 and of the eight smaller towns: job 15028 (`experiments/scratch/town13_stop_signs/`
+  of the cluster's project folder and of `jaeger-home`; `docs/history/town13_val.md`, "Stop signs").
+  - **What CARLA reports.** Town13's 1,064 stop signs come from its OpenDRIVE file: a box 1.5 m along the lane and a
+    quarter of the lane's width across (0.69 m on its 2.75 m lanes), its centre 3.0 to 3.25 m before the junction,
+    at the lane's height. CARLA reports it as a box along the world's axes whose extent is those half sizes turned
+    by the lane's yaw: (1.50, 0.71) on a lane along x, (0.107, 1.637) on a lane at 249 degrees. The reference's line
+    spans twice the extent it takes for "across the lane", judged by the sign actor's yaw, not the box's: 0.02 to
+    3.41 m on Town13 (30 signs under 0.5 m; on the validation routes 18 of the 384 places a route passes a sign).
+    The eight smaller towns hold 84 signs placed by hand, whose lines are 2.52 to 5.12 m long on lanes of 3.1 to
+    3.5 m (the 62 in longest6's Town01 to Town06: 2.70 to 5.12 m on 3.5 m lanes).
+  - **What the policy did** (job 14998, `k_0151_1000`, 60 route runs: 153 passes of a stop sign). Shown a line of
+    0.15 or 0.21 m it never had the sign as its own and drove through, 8 times in 8, each booked (routes 2 and 12 at
+    the sign at CARLA (2997.2, 2839.7), routes 7 and 17 at (-4121.3, 3943.4)). On the 145 other passes (lines of
+    0.48 to 3.03 m) it stood still before the trigger centre 144 times, its centre 0.2 to 4.0 m before it, and 2
+    were booked: a standstill 4.00 m before it, where the leaderboard's 4 m had not begun (route 16 seed 0), and one
+    after which the ego backed up 1.6 m out of them and drove through without a second stop (route 2 seed 0: the
+    shadow env keeps a completed stop until the ego is 20 m away).
+  - **With the setting** the line spans the lane's width, which the agent sends with each sign (`lane_width`),
+    across the lane's heading, centred on the lane point under the trigger centre and moved forward along the lane
+    until the earliest standstill the shadow env counts (the ego's centre 1.7 m and its half length before the line)
+    lies 0.15 m inside the leaderboard's 4 m: by 0.295 m on Town13 for the 4.89 m car, by up to 0.68 m in the
+    smaller towns, whose trigger centres lie up to 1.7 m off the lane (`src/cosim/cosim_bridge.hpp`,
+    `carla_stop_sign_lane_lines`). On CARLA's own scoring that earliest standstill counts at all 1,050 Town13 signs
+    whose scoring is one stretch of lane (with the reference's line at none), and the 144 standstills of job 14998,
+    moved with the line, would all have counted. Not driven yet.
+  - **Left as they are.** 13 of Town13's signs, 3 on the validation routes ((2997.2, 2839.7) on routes 2 and 12,
+    (-4647.7, -171.3) on 7 and 17, (-1049.0, 2223.6) on 6 and 16), whose reported box covers less than 0.5 m of the
+    lane's centre line: the test's waypoints, 0.5 m apart, meet it only at some places, so it takes the sign up at
+    the first such place the ego reaches within 4 m and books it at the first tick the ego is between two of them,
+    unless it has stood still by then; an ego that comes braking is booked whatever it does after. And a stop the ego backs out of with the reverse gear, which the
+    leaderboard books unless the ego stops again.
 - **Route goals.** The leaderboard's own target points (`set_global_plan`'s sparse plan: junction entries/exits,
   lane changes and a point every 50 or 200 m, the list every leaderboard agent gets); the ego sees the next
   `num_goals` as a sliding window, refilled after every consumed point, so the window shrinks only at the route end.

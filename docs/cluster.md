@@ -155,7 +155,8 @@ approval of exactly this:
   (the clone's `b740e2a` with `experiments/scratch/accel_range/accel_range.patch`, checked by
   `accel_range.files.sha256`; `check.sbatch` and `submit.sh` beside them), behind its check job (build, whole suite,
   three epochs on one GPU of `rtx-06`), and its evaluations: AlpaSim, longest6 v2 and Town13 at brake 7 with 6.1 m/s²
-  (reporting) and at brake 7 alone (no report). Jobs 15029 (check), 15030 (run), 15031 to 15035;
+  (reporting) and at brake 7 alone (no report). Jobs 15029 (check, failed on its own test), 15040 (check with
+  `accel_range_fix.patch`), 15030 (run), 15031 to 15035;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

@@ -145,8 +145,9 @@ inline constexpr double kCarlaStopSignProximityM = 4.0;  // RunningStopTest.PROX
 inline constexpr double kCarlaStopSignLaneLineMarginM = 0.15;
 // How far the sign's line is moved forward along its lane from the lane point under its trigger centre (>= 0):
 // zone_half_depth_m + ego_half_length_m - sqrt(4^2 - d^2) + kCarlaStopSignLaneLineMarginM, where d is the trigger
-// centre's 3D distance from that lane point (0 on Town13, up to 1.7 m in the towns of longest6, whose trigger centres
-// lie off the lane), so that sqrt(4^2 - d^2) is how far before the lane point the leaderboard's 4 m begin.
+// centre's 3D distance from that lane point (0 on Town13; 1.5 to 1.7 m at the signs of Town07, Town10HD and 5 of
+// Town05's, whose trigger centres lie below the lane), so that sqrt(4^2 - d^2) is how far before the lane point the
+// leaderboard's 4 m begin.
 double carla_stop_sign_lane_line_shift_m(const CarlaStopSignGeometry &sign, double ego_half_length_m,
                                          double zone_half_depth_m);
 // The lines and headings for set_stop_signs, as carla_stop_sign_lines gives them but for the width and the place; a

@@ -72,6 +72,11 @@
 #                              the travel heading's slip only forwards, faded in up to 0.5 m/s
 #                              (src/cosim/cosim_shadow.hpp); the results folder's name gets _slipforward. 0 = the
 #                              travel heading at every speed, as in every result so far
+#   COSIM_STOP_SIGN_LANE_LINES (0) 1 = a stop sign's line spans its driving lane, 0.3 m past the trigger centre, where
+#                              Leaderboard 2.0 counts the stop the shadow env counts (Leaderboard 1.0 counts it while a
+#                              point up to 20 m ahead of the ego lies in the trigger box; src/cosim/cosim_bridge.hpp);
+#                              the results folder's name gets _stoplineslane. 0 = the line as wide as the trigger
+#                              volume CARLA reports, as in every result so far
 #   COSIM_PERCEIVED_SIZE_MARGIN_M, COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (unset)  metres added on each side to the ego's
 #                              own box in its observation, and the m/s^3 below which a standing ego's jerk is zeroed;
 #                              unset or empty: the server's, the reference's 0.2 and 1.5 (src/cosim/cosim_shadow.hpp).
@@ -128,7 +133,7 @@ if [ -n "$COMPLETE_RUN" ]; then
     # the run's own shadow-env settings unless set here; one the run did not record keeps the server's default
     # (pedal_reverse: a run of the reference's own reverse, removed there before this port, was driven by its Python
     # server and is refused above)
-    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m two_wheeler_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse slip_forward_only brake_limit_mps2 accel_limit_mps2 town_bin_dir; do
+    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m two_wheeler_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse slip_forward_only stop_sign_lane_lines brake_limit_mps2 accel_limit_mps2 town_bin_dir; do
         setting_name=COSIM_${setting^^}
         [ -z "${!setting_name+x}" ] && grep -Eq "^$setting( |\$)" "$COMPLETE_RUN/run_info.txt" && export "$setting_name=$(run_info_value "$setting")"
     done
@@ -200,6 +205,7 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
 [ "${COSIM_PEDAL_REVERSE:-}" = "1" ] && TAG=${TAG}_reverse
 [ "${COSIM_SLIP_FORWARD_ONLY:-}" = "1" ] && TAG=${TAG}_slipforward
+[ "${COSIM_STOP_SIGN_LANE_LINES:-}" = "1" ] && TAG=${TAG}_stoplineslane
 [[ "${COSIM_TWO_WHEELER_SIZE_PAD_M:-0}" =~ ^0+([.]0+)?$ ]] || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
 TAG=$TAG${COSIM_PERCEIVED_SIZE_MARGIN_M:+_sizemargin$COSIM_PERCEIVED_SIZE_MARGIN_M}
 TAG=$TAG${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:+_deadband$COSIM_STANDSTILL_JERK_DEADBAND_MPS3}

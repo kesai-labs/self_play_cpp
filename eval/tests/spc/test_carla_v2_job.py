@@ -20,7 +20,8 @@ NOT_INHERITED = {
     "STAGE_DIR", "COSIM_TOWN_BIN_DIR", "JOB_ENV_PRINTED_FOR", "BENCHMARK", "COSIM_STATIC_PROPS",
     "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
     "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
-    "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M",
+    "COSIM_SLIP_FORWARD_ONLY", "COSIM_STOP_SIGN_LANE_LINES", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2",
+    "COSIM_TWO_WHEELER_SIZE_PAD_M",
     "COSIM_VRU_SIZE_PAD_M",
     "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
 }
@@ -178,6 +179,7 @@ def carla_v2_job(tmp_path):
         "            f\"doors={os.environ.get('COSIM_OPEN_DOORS', '<unset>')}|\"\n"
         "            f\"reverse={os.environ.get('COSIM_PEDAL_REVERSE', '<unset>')}|\"\n"
         "            f\"slip={os.environ.get('COSIM_SLIP_FORWARD_ONLY', '<unset>')}|\"\n"
+        "            f\"stop_lines={os.environ.get('COSIM_STOP_SIGN_LANE_LINES', '<unset>')}|\"\n"
         "            f\"brake={os.environ.get('COSIM_BRAKE_LIMIT_MPS2', '<unset>')}|\"\n"
         "            f\"accel={os.environ.get('COSIM_ACCEL_LIMIT_MPS2', '<unset>')}|\"\n"
         "            f\"two_wheeler_pad={os.environ.get('COSIM_TWO_WHEELER_SIZE_PAD_M', '<unset>')}|\"\n"
@@ -216,6 +218,7 @@ def carla_v2_job(tmp_path):
         'echo "zero_partner_stopped_time ${COSIM_ZERO_PARTNER_STOPPED_TIME-1}"\n'
         'echo "pedal_reverse ${COSIM_PEDAL_REVERSE-0}"\n'
         'echo "slip_forward_only ${COSIM_SLIP_FORWARD_ONLY-0}"\n'
+        'echo "stop_sign_lane_lines ${COSIM_STOP_SIGN_LANE_LINES-0}"\n'
         'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n'
         'echo "accel_limit_mps2 ${COSIM_ACCEL_LIMIT_MPS2-}"\n'
         'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-0}"\n'
@@ -803,6 +806,49 @@ def test_the_slip_is_forward_only_on_town13_val_and_at_every_speed_on_longest6(
     assert calls
     for call in calls:
         assert call_fields(call)["slip"] == expected, call
+
+
+@pytest.mark.parametrize(
+    "benchmark, folder, setting, expected, tag",
+    [
+        ("town13_val", "carla_town13_val", None, "1", None),  # the benchmark's own default: lines across the lane
+        ("town13_val", "carla_town13_val", "1", "1", None),
+        ("town13_val", "carla_town13_val", "0", "0", "_stoplinestrigger_"),
+        ("longest6", "carla_longest6_v2", None, "0", None),  # as every longest6 result so far
+        ("longest6", "carla_longest6_v2", "0", "0", None),
+        ("longest6", "carla_longest6_v2", "1", "1", "_stoplineslane_"),
+    ],
+)
+def test_stop_sign_lines_span_their_lanes_on_town13_val_and_are_the_trigger_volumes_on_longest6(
+    carla_v2_job, benchmark, folder, setting, expected, tag
+):
+    """COSIM_STOP_SIGN_LANE_LINES (the policy server's option: a stop sign's line spans its lane where the leaderboard
+    counts the stop; user, 2026-12-11: "In the town 13 evaluations the model still gets stop sign infractions. This is
+    likely due to stop signs not being correctly put into the map of the policy. Fix it.") reaches every evaluator as
+    0 or 1, run_info.txt has the value the server reads, and a results folder of a run that differs from its
+    benchmark's default says so in its name."""
+    settings = {} if setting is None else {"COSIM_STOP_SIGN_LANE_LINES": setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "stoplines" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    assert f"stop_sign_lane_lines {expected}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["stop_lines"] == expected, call
+
+
+def test_a_stop_line_setting_that_is_neither_0_nor_1_is_refused(carla_v2_job):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_STOP_SIGN_LANE_LINES="yes")
+    assert res.returncode != 0
+    assert 'COSIM_STOP_SIGN_LANE_LINES="yes" must be 0 or 1' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
 
 
 @pytest.mark.parametrize(

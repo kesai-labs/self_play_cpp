@@ -167,7 +167,8 @@ Tests: `c_tests/test_drive_dynamics.c` (the reference's draw value for value wit
 generator's state unchanged, the range, the shares below 1 and above 1.5, the observation's bounds, full throttle reaching
 7.5 m/s² with the reference's jerk), `tests/sim/test_sim_api.cpp` (refused values, the layout, the draw in training, what a
 co-simulation may name with and without the key), `tests/env/test_fast_observations.cpp` (the fast path's rows with the key,
-float32 and float16), `tests/config/test_trainer_config.cpp` (default, override, both files, refused values),
+float32 and float16), `tests/config/test_trainer_config.cpp` (default, override, both files),
+`tests/env/test_env_config.cpp` (refused values: the env section's checks, which the trainer runs at its start),
 `tests/cosim/test_cosim_shadow.cpp` (`COSIM_ACCEL_LIMIT_MPS2` up to 7.5 m/s² for a run trained with 3.0).
 
 ## CaRL reward mode

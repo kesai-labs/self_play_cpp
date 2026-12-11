@@ -1988,3 +1988,108 @@ afterward you can queue a third eval of that model."
   and behind the run longest6 v2 15031 and Town13 15032 at brake 7 with 6.1 m/s² (reporting), AlpaSim 15033, longest6
   v2 15034 and Town13 15035 at brake 7 alone (no report). Town13 jobs 15025 and 15027 were queued first and need
   `rtx-06`'s memory too, so the check and the run are likely to wait for them.
+- **The commit** (user: "I pulled the changes on the cluster"). The user committed the change as ff11297 together with
+  other work, the CARLA server's `COSIM_STOP_SIGN_LANE_LINES` (off by default; `cosim_bridge`, `cosim_server.cpp`,
+  `cosim_shadow`, the agent's `lane_width`, and in the simulator only the exported constant
+  `SimCosimConstants::stop_sign_trigger_half_depth_m`), and pulled it on the cluster before job 15029 started. The tree
+  differs from the clone in that work's files only (`diff`, 22:40), none of which the training reads, and the job
+  script is the same, so the queued jobs stay in their places: the run trains the commit's code, and its CARLA
+  evaluations drive the stop signs as `k_0161_1000`'s did. Their `run_info.txt` will name ff11297 (the tree lies
+  inside the clone).
+- **The first check failed on its own test** (job 15029, 13 min 39 s): the build had no warning, and 109 of 110 tests
+  passed; `test_trainer_config`'s new case asked `config_validate` to refuse an `env.accel_scale_random_max` out of range,
+  but the env section's ranges are `env_config_error`'s (`src/env/env_config.cpp`), which the trainer runs at its start
+  and `config_validate` does not call (the key itself was refused nowhere wrongly; `src/config/README.md` said the same
+  of the braking key and is corrected). The fix, `experiments/scratch/accel_range/accel_range_fix.patch`: the refused
+  values moved to `tests/env/test_env_config.cpp`, and `test_trainer_config` checks the default, the override, `null` and
+  both files. `resubmit_check.sh` applied it to the tree (40 files checked), queued check 15040 with the same settings
+  and pointed the waiting run 15030 at it (`scontrol update ... Dependency=afterok:15040`), so the run keeps its place.
+
+## Stop signs (2026-12-11)
+
+User, 2026-12-11: "In the town 13 evaluations the model still gets stop sign infractions. This is likely due to stop
+signs not being correctly put into the map of the policy. Fix it." What is true now: `eval/cosim/README.md`, "Stop
+signs". Scripts and copies on `jaeger-home` in `experiments/scratch/town13_stop_signs/` (`scripts/`, job 14998's route
+files in `job14998/`, the dump in `stop_signs_*_15028.json`).
+
+- **Where.** The Town13 jobs of `k_0151_1000` booked 26 stop signs run (14772: 4, 14799: 7, 15015: 1, 15017: 3, 15018:
+  1, 14998: 10), at four signs: CARLA (2997.2, 2839.7) on routes 2 and 12, 18 times in every job that got there;
+  (-4121.3, 3943.4) on routes 7 and 17, 5; (2636.9, 3125.5) on route 2, 2; (-1774.0, 1935.6) on route 16, 1. The
+  message names the sign's pole; its actor id differs from run to run.
+- **What the policy was shown** (`infractions.py`, `trace.py` on job 14998's world logs: the stop lines the server
+  gave the shadow env are the log's `stop_signs`). At the first two signs lines of 0.15 and 0.21 m, through which
+  the ego drove at 2 to 4 m/s and the shadow env never flagged a run: its rule makes a sign the ego's only while the
+  ego's centre passes within 1.2 half lines of the line's middle (+-0.09 and +-0.13 m; the ego's centre passed 0.12
+  to 0.32 m off it),
+  and a sign that is not the ego's reads no state in the observation. At route 16's sign a line of 2.82 m, before
+  which the ego stood still for one tick with its centre 4.00 m before the line, its front 0.15 m inside the zone of
+  the line +-1.7 m, so the shadow env counted the stop and the sign turned green. At route 2's (2636.9, 3125.5) a line
+  of 1.43 m: the ego stood 4 s 2.53 m before it, backed up to 4.09 m before it and drove through at 0.7 m/s.
+- **The dump: job 15028** (22:17, `rtx-06`, `low`, 4 CPUs, 24 GB, 1 min 3 s; port 26600, outside the slots of the
+  CARLA jobs, since Town13 job 15024 ran on the node). `dump_stop_signs.py` writes per `traffic.stop` actor of Town13
+  and of Town01 to Town07 and Town10HD the trigger volume (its own rotation included, which the agent does not read),
+  the driving lane under its centre (width, yaw, the junction ahead), and the ego positions along that lane at which
+  `RunningStopTest.is_actor_affected_by_stop` holds (CaRL's `original_leaderboard`, emulated with CARLA's own map
+  every 0.1 m from 10 m before the centre to 6 m past it).
+  - Town13's 1,064 signs: all centred on their lane at the lane's height, 3.0 to 3.25 m before the junction. The
+    reported box is rotated by minus the actor's yaw (world yaw 0) and its extent is the lane-aligned box's half sizes,
+    about (1.5, a quarter of the lane's width), turned by the lane's yaw: sign 1110 on a lane at 0.8 degrees (1.498,
+    0.709), which turned back is (1.508, 0.6875 = 2.75 / 4); sign 1006, route 7's, on a lane at 249 degrees (0.107,
+    1.637). The reference's line takes the extent "across the lane" by the actor's yaw: 0.02 to 3.41 m, median 2.36,
+    30 under 0.5 m, 75 under 1 m; the Town13 bin's own stop lines span their lanes (2.49 to 7.01 m, median 2.75), as
+    the training maps' do (3.09 to 3.51 m, 6.99 for two lanes).
+  - Where the leaderboard counts a stop: 1,050 signs in one stretch, from 3.9 or 4.0 m before the centre (the 4 m) to
+    0.2 to 2.0 m past it (median 1.7); 13 in several pieces and 1 never: their box covers less than 0.5 m of the
+    lane's centre line. 3 of those 13 lie on the validation routes: (2997.2, 2839.7), routes 2 and 12, 9 pieces;
+    (-4647.7, -171.3), 7 and 17; (-1049.0, 2223.6), 6 and 16. Of the 384 places where the 20 routes pass a sign, the
+    reference's line is under 0.5 m at 18, 0.5 to 1 m at 12, 1 to 2 m at 142 and longer at 212.
+  - The eight smaller towns: 84 signs placed by hand (none in Town01 and Town02), reported boxes about 1.7 by 1.7 m;
+    the reference's lines 2.52 to 5.12 m on lanes of 3.1 to 3.5 m. All of Town07's and Town10HD's trigger centres
+    and 5 of Town05's lie 1.5 to 1.7 m below their lane, where the leaderboard's 4 m begin 3.6 to 3.7 m before them.
+- **Every pass of job 14998** (`passes.py`, 153 passes in 28 route runs): lines under 1 m 16 passes, 8 without a
+  standstill, all 8 booked (the lines of 0.15 and 0.21 m), and 8 with one (0.48 and 0.75 m), none booked; lines of 1
+  to 2 m 56 passes, 55 with a standstill, 1 booked (route 2's back-up); 2 m and longer 81 and 81, 1 booked (route
+  16). The standstills lay with the ego's centre 0.2 to 4.0 m before the trigger centre, most 0.5 to 2 m: the front
+  past the line, inside the zone. One of 144 at the zone's near end, which the leaderboard's 4 m does not reach for
+  a 4.89 m car (4.145 m).
+- **The change** (`COSIM_STOP_SIGN_LANE_LINES`, on by default for Town13 in `eval_longest6_v2.sh`; 0 in the server,
+  so longest6 stays as it was). The line spans the lane's width, which the agent now sends with each sign
+  (`lane_width`), centred on the lane point under the trigger centre and moved forward along the lane by
+  1.7 + the ego's half length - sqrt(4^2 - d^2) + 0.15 m (d: the trigger centre's distance from that lane point;
+  0.295 m on Town13): the shadow env's earliest standstill then lies 0.15 m inside the leaderboard's 4 m.
+  `check_placement.py` on job 15028's data: that standstill is inside the leaderboard's stretch for all 1,050 Town13
+  signs that have one (with the reference's line for none of them), and so are the 144 standstills of job 14998
+  moved with the line, the latest 0.1 m past the trigger centre against stretches that end 0.2 m and more past it.
+  In the smaller towns inside for 83 of 84, Town05's sign 5226 0.05 m short at 0.1 m resolution (its stretch begins
+  at 3.8 m for its lane's sake, not the 4 m). The simulator exports its zone depth for it
+  (`SimCosimConstants::stop_sign_trigger_half_depth_m`). Not changed: the 13 signs in pieces (the leaderboard takes
+  them up at the first piece within 4 m, a moving ego included, and books them the tick it leaves that piece unless
+  it stands still there), and a stop the ego backs out of (the shadow env keeps the stop until the ego is 20 m
+  away; the leaderboard asks for a second one once the ego was 4 m off).
+- **Tests and the commit.** `test_cosim_bridge` (the lines on plain numbers: sign 1006's 0.214 m against the lane's
+  2.75 m, the place, the shift for an off-lane centre and a short car, the refusals), `test_cosim_shadow` (the
+  setting; the golden route with lane widths: the shadow env's lines are the bridge's, and the ego that runs the first
+  sign at tick 76 runs it on the moved line a tick later at most; a route without widths is refused),
+  `test_sim_api` (the exported constant), `eval/tests/spc/test_carla_v2_job.py` (Town13 1, longest6 0, the tags,
+  `run_info.txt`, a value other than 0 or 1 refused) and the agent's golden messages (`lane_width` 3.5 on the stand-in
+  world's signs, written by the golden update mode). The eval Python suite on `jaeger-home`: 401 passed, 10 failed,
+  the machine's own (no pyarrow, `LD_LIBRARY_PATH`). The user committed the server's part with other work as
+  ff11297 at 22:33, while the tests were being written; the rest is in the working tree. The check job 15039 (22:43,
+  `rtx-06`, `low`; the scratch tree `experiments/scratch/trees/stop_sign_lines`: ff11297 with
+  `experiments/scratch/town13_stop_signs/stop_sign_lane_lines_on_ff11297.patch`, sha256 `ed700aef...`) built all 375
+  targets without a warning and passed 109 of the 110 tests in 14 min 48 s (`test_cosim_bridge` 8 cases,
+  `test_cosim_shadow` 19, `test_sim_api` 20; `eval_python_tests` skipped without `toolchain/python`). The one that failed
+  is the other work's: `test_trainer_config.cpp:343` on `env.accel_scale_random_max`, as in its own check 15029, whose
+  fix (`accel_range_fix.patch`, in the working tree, not in ff11297) its check 15040 runs.
+- **The try-out** (`experiments/scratch/town13_stop_signs/tryout/submit_tryout.sh` in the cluster's project folder):
+  routes 2, 7, 12, 16 and 17, seeds 0 to 2, from the tree with Town13's new default, the model copy
+  `experiments/scratch/town13_tryout/k_0151_1000`, 9 route runs at a time in 36 CPUs and 120 GB, no GPU, in `low`.
+  Job 15041 on `rtx-01` was planned by Slurm for 2026-12-13 (another user's job holds the node) and cancelled; job
+  15042 on `rtx-06` waits there, which Slurm keeps for the `dev` jobs queued before it (Town13 15025 and 15027, then
+  `k_0162_1000`), so it starts when they leave room.
+- **Check 15040 passed** (22:44 to 22:58 on `rtx-06`): the build without a warning, 110 of 110 tests, `--print-config`
+  with `brake_limit_random_max_mps2: 11.0`, `accel_scale_random_max: 3.0`, seed 1000, 375 B rows, the shared network,
+  log replay and red lights by lane and no `optimizer` key, three epochs of the settings with exit code 0 and the key
+  recorded at 3.0. Run 15030 then waited for a 7-GPU node: `rtx-01` held another user's 7-GPU job, `rtx-06` our Town13
+  jobs 15024, 15025 and 15027 (queued before it) and another user's one-GPU job (Slurm's estimate at 23:00: a start by
+  09:27 from the time limits).

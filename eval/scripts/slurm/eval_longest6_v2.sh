@@ -107,6 +107,14 @@
 #                              travel heading at every speed, which turns against the steer while the ego backs up. A
 #                              value that is not the benchmark's default names the results folder: _slipforward
 #                              (longest6 with 1), _slipalways (town13_val with 0). run_info.txt: slip_forward_only
+#   COSIM_STOP_SIGN_LANE_LINES (longest6: 0; town13_val: 1)
+#                              1 = a stop sign's line spans its driving lane, as the training maps' lines do, and lies
+#                              0.3 m past its trigger volume's centre (Town13), so that a stop the policy makes is one
+#                              the leaderboard counts (src/cosim/cosim_bridge.hpp; not in the reference); 0 = the line
+#                              is as wide as the trigger volume CARLA 0.9.15 reports, which it turns with the road's
+#                              direction: 0.02 to 3.4 m on Town13 (eval/cosim/README.md, "Stop signs"). A value that is
+#                              not the benchmark's default names the results folder: _stoplineslane (longest6 with 1),
+#                              _stoplinestrigger (town13_val with 0). run_info.txt: stop_sign_lane_lines
 #   COSIM_PERCEIVED_SIZE_MARGIN_M (longest6: unset; town13_val: 0)
 #                              metres added on each side to the length and the width of the ego's own box in its
 #                              observation; unset or empty: the server's, the reference's 0.2 (its COSIM_EVAL_OVERRIDES;
@@ -178,7 +186,8 @@ SCENARIOS=${SCENARIOS:-1}
 # DEFAULT_ZERO_PARTNER_STOPPED_TIME: its COSIM_ZERO_PARTNER_STOPPED_TIME when the caller sets none (empty: the
 # server's own default, 1). DEFAULT_STATIC_PROPS, DEFAULT_PARKED_CARS, DEFAULT_PEDAL_REVERSE,
 # DEFAULT_SLIP_FORWARD_ONLY: its COSIM_STATIC_PROPS, COSIM_PARKED_CARS, COSIM_PEDAL_REVERSE and COSIM_SLIP_FORWARD_ONLY
-# when the caller sets none. DEFAULT_PERCEIVED_SIZE_MARGIN_M, DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3: its
+# when the caller sets none; DEFAULT_STOP_SIGN_LANE_LINES likewise. DEFAULT_PERCEIVED_SIZE_MARGIN_M,
+# DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3: its
 # COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 when the caller sets none (empty: the server's,
 # the reference's 0.2 m and 1.5 m/s^3).
 REQUIRED_TOWN_BIN=
@@ -187,6 +196,7 @@ DEFAULT_STATIC_PROPS=0
 DEFAULT_PARKED_CARS=0
 DEFAULT_PEDAL_REVERSE=0
 DEFAULT_SLIP_FORWARD_ONLY=0
+DEFAULT_STOP_SIGN_LANE_LINES=0
 DEFAULT_PERCEIVED_SIZE_MARGIN_M=
 DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3=
 case "$BENCHMARK" in
@@ -217,6 +227,11 @@ case "$BENCHMARK" in
         # user, 2026-12-11, on the heading the policy is shown while it backs up, which turned against its steer:
         # "Can you fix it?"
         DEFAULT_SLIP_FORWARD_ONLY=1
+        # user, 2026-12-11: "In the town 13 evaluations the model still gets stop sign infractions. This is likely due
+        # to stop signs not being correctly put into the map of the policy. Fix it." CARLA reports Town13's stop sign
+        # trigger volumes turned by the road's direction, so the reference's lines were 0.02 to 3.4 m wide; on those of
+        # 0.15 and 0.21 m the ego ran the sign in all 8 passes of job 14998
+        DEFAULT_STOP_SIGN_LANE_LINES=1
         # user, 2026-12-11, after the one-seed run with both at 0 (job 15017: no run ended "blocked", against 6 with the
         # reference's values in job 15018): "i have seen the agent now solve some scenarios that required tight
         # maneuvering. I want to keep this setting as default for now"
@@ -255,6 +270,8 @@ COSIM_PEDAL_REVERSE=${COSIM_PEDAL_REVERSE:-$DEFAULT_PEDAL_REVERSE}
 case "$COSIM_PEDAL_REVERSE" in 0|1) ;; *) echo "COSIM_PEDAL_REVERSE=\"$COSIM_PEDAL_REVERSE\" must be 0 or 1"; exit 1 ;; esac
 COSIM_SLIP_FORWARD_ONLY=${COSIM_SLIP_FORWARD_ONLY:-$DEFAULT_SLIP_FORWARD_ONLY}
 case "$COSIM_SLIP_FORWARD_ONLY" in 0|1) ;; *) echo "COSIM_SLIP_FORWARD_ONLY=\"$COSIM_SLIP_FORWARD_ONLY\" must be 0 or 1"; exit 1 ;; esac
+COSIM_STOP_SIGN_LANE_LINES=${COSIM_STOP_SIGN_LANE_LINES:-$DEFAULT_STOP_SIGN_LANE_LINES}
+case "$COSIM_STOP_SIGN_LANE_LINES" in 0|1) ;; *) echo "COSIM_STOP_SIGN_LANE_LINES=\"$COSIM_STOP_SIGN_LANE_LINES\" must be 0 or 1"; exit 1 ;; esac
 COSIM_TWO_WHEELER_SIZE_PAD_M=${COSIM_TWO_WHEELER_SIZE_PAD_M:-0}  # the server's default, set so every run records it
 if ! [[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "COSIM_TWO_WHEELER_SIZE_PAD_M=\"$COSIM_TWO_WHEELER_SIZE_PAD_M\" must be a number of metres >= 0 (unset: 0)"
@@ -365,6 +382,8 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
 [ "$COSIM_PEDAL_REVERSE" = "$DEFAULT_PEDAL_REVERSE" ] || TAG=${TAG}_$([ "$COSIM_PEDAL_REVERSE" = "1" ] || echo no)reverse
 [ "$COSIM_SLIP_FORWARD_ONLY" = "$DEFAULT_SLIP_FORWARD_ONLY" ] \
     || TAG=${TAG}_slip$([ "$COSIM_SLIP_FORWARD_ONLY" = "1" ] && echo forward || echo always)
+[ "$COSIM_STOP_SIGN_LANE_LINES" = "$DEFAULT_STOP_SIGN_LANE_LINES" ] \
+    || TAG=${TAG}_stoplines$([ "$COSIM_STOP_SIGN_LANE_LINES" = "1" ] && echo lane || echo trigger)
 [[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" =~ ^0+([.]0+)?$ ]] || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
 [ "${COSIM_PERCEIVED_SIZE_MARGIN_M:-}" = "$DEFAULT_PERCEIVED_SIZE_MARGIN_M" ] \
     || TAG=${TAG}_sizemargin${COSIM_PERCEIVED_SIZE_MARGIN_M:-}
