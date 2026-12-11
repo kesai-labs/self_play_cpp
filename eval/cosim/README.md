@@ -307,7 +307,8 @@ processes: 384 workers with their servers take 207 GB (job 12991, beside 89 GB o
   full +4 m/s^3 ramp reads 5.0 m/s^3 (bound 4.13) when it starts at t = 0.
 - **Eval adjustments:** `vru_size_pad_m` (0.8 m added to pedestrian and bicycle boxes in the policy's observation:
   self-play spawns nothing below 0.8 x 0.8 m and its scripted pedestrians at 1.0 to 1.5 m; nuPlan scores the true
-  boxes; the CARLA evaluations pad the same, `COSIM_VRU_SIZE_PAD_M`). Since log replay (2026-12-07) training also
+  boxes; the CARLA evaluations pad walkers the same, `COSIM_VRU_SIZE_PAD_M`, and since 2026-12-11 no two-wheeler, see
+  below). Since log replay (2026-12-07) training also
   shows VRUs at their logged sizes, unpadded (the observation has no type column, size and motion are the cues).
   Measured 2026-12-11 on `experiments/log_replay_store_local` (200 nuPlan tapes, 1,739 NuRec ones), per track,
   length x width p5-p95: nuPlan cyclists 1.20-2.54 x 0.71-1.09 m (median 1.89 x 0.86), pedestrians 0.66-0.94 x
@@ -318,8 +319,9 @@ processes: 384 workers with their servers take 207 GB (job 12991, beside 89 GB o
   So CARLA's two-wheelers lie in the cyclists' range unpadded and beyond it padded (2.31-2.64 x 1.38-1.67 m), while
   its walkers are smaller than any pedestrian in training unpadded. HazardAtSideLane rides its bicycles
   0.55 x half the lane width right of the centre (0.96 m on 3.5 m): their inner edge is 0.52-0.67 m from the centre,
-  padded 0.13-0.27 m. Hence the CARLA path's `COSIM_TWO_WHEELER_SIZE_PAD_M` (`src/cosim/README.md`; unset: the walkers'
-  pad), 0 on Town13 validation (user, 2026-12-11; `eval/README.md`); nuPlan and AlpaSim keep one pad for both.
+  padded 0.13-0.27 m. Hence the CARLA path's `COSIM_TWO_WHEELER_SIZE_PAD_M` (`src/cosim/README.md`), 0 by default on
+  every CARLA benchmark since 2026-12-11 (user; the reference's 0.8 drives as before; `eval/README.md`); nuPlan and
+  AlpaSim keep one pad for both.
   `obs_lane_width_clip_min_m` /
   `_max_m` (2.85-4.4 m, the CARLA training maps' range; nuPlan's connectors reach 50 m), `stop_signs_enabled: false`
   (the city bins export TURN_STOP zones as stop signs).

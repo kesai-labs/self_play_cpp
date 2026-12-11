@@ -7,7 +7,9 @@
 //
 // actions.f32: the reference server's actions, float32 [ticks][2] (the raw_action chunk of its COSIM_OBS_HTML replay
 // of the same route). The COSIM_* settings come from the environment, as for spc_cosim_server: set them as the
-// recorded run had them (its run_info.txt). Exit code 0 when every reply matched.
+// recorded run had them (its run_info.txt). A run of the reference server, whose run_info.txt has no line
+// two_wheeler_size_pad_m, padded two-wheelers as walkers: COSIM_TWO_WHEELER_SIZE_PAD_M=0.8 (this server's default
+// is 0 since 2026-12-11). Exit code 0 when every reply matched.
 #include "cosim/cosim_server.hpp"
 
 #include <cstdio>

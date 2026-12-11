@@ -84,13 +84,14 @@
 #                              1 = the policy reads a stopped time of 0 s for every other vehicle (walkers keep
 #                              theirs), 0 = the time the server has measured. Set by the caller, whatever the value,
 #                              the results folder's name gets _zerostopped<value>
-#   COSIM_TWO_WHEELER_SIZE_PAD_M (longest6: unset; town13_val: 0)
+#   COSIM_TWO_WHEELER_SIZE_PAD_M (0)
 #                              metres added to the length and the width of a two-wheeler's box (a bicycle's or a
-#                              motorbike's) in the policy's observation; unset or empty: COSIM_VRU_SIZE_PAD_M's (the
-#                              server's 0.8), which pads walkers and two-wheelers alike as the reference does. Not in
-#                              the reference: log replay trains on logged cyclists at their true size, where CARLA's
-#                              bicycles lie unpadded (eval/cosim/README.md, "Eval adjustments"). A value that is not
-#                              the benchmark's default names the results folder: _twowheelerpad<value>. run_info.txt:
+#                              motorbike's) in the policy's observation; 0, the true box, is the server's default since
+#                              2026-12-11 on every benchmark (user: "lets make the smaller bicycles the default then"):
+#                              log replay trains on logged cyclists at their true size, in whose range CARLA's bicycles
+#                              lie unpadded (eval/cosim/README.md, "Eval adjustments"). 0.8 is the reference's (it
+#                              padded two-wheelers as walkers, COSIM_VRU_SIZE_PAD_M), as in every result before that day.
+#                              A value other than 0 names the results folder: _twowheelerpad<value>. run_info.txt:
 #                              two_wheeler_size_pad_m
 #   COSIM_OBS_SLOTS_PARTNERS_N (empty)  partner slots in the policy's obs; empty = the checkpoint's training value
 #   COSIM_PEDAL_REVERSE (longest6: 0; town13_val: 1)
@@ -158,15 +159,13 @@ SCENARIOS=${SCENARIOS:-1}
 # DEFAULT_ZERO_PARTNER_STOPPED_TIME: its COSIM_ZERO_PARTNER_STOPPED_TIME when the caller sets none (empty: the
 # server's own default, 1). DEFAULT_STATIC_PROPS, DEFAULT_PARKED_CARS, DEFAULT_PEDAL_REVERSE,
 # DEFAULT_SLIP_FORWARD_ONLY: its COSIM_STATIC_PROPS, COSIM_PARKED_CARS, COSIM_PEDAL_REVERSE and COSIM_SLIP_FORWARD_ONLY
-# when the caller sets none. DEFAULT_TWO_WHEELER_SIZE_PAD_M: its COSIM_TWO_WHEELER_SIZE_PAD_M when the caller sets
-# none (empty: the walkers' COSIM_VRU_SIZE_PAD_M).
+# when the caller sets none.
 REQUIRED_TOWN_BIN=
 DEFAULT_ZERO_PARTNER_STOPPED_TIME=
 DEFAULT_STATIC_PROPS=0
 DEFAULT_PARKED_CARS=0
 DEFAULT_PEDAL_REVERSE=0
 DEFAULT_SLIP_FORWARD_ONLY=0
-DEFAULT_TWO_WHEELER_SIZE_PAD_M=
 case "$BENCHMARK" in
     longest6)
         BENCHMARK_TAG=longest6_v2
@@ -195,11 +194,6 @@ case "$BENCHMARK" in
         # user, 2026-12-11, on the heading the policy is shown while it backs up, which turned against its steer:
         # "Can you fix it?"
         DEFAULT_SLIP_FORWARD_ONLY=1
-        # user, 2026-12-11, on the bicycles the policy failed to overtake, which the 0.8 m pad showed 2.3 to 2.6 m long
-        # and 1.4 to 1.7 m wide where log replay trains on cyclists of 1.2 to 2.5 x 0.7 to 1.1 m: "So you suggest
-        # splitting the setting for bicycles and pedestrians and turning it off for bicycles on Town 13? If yes do it".
-        # Walkers keep the server's 0.8 (CARLA's 0.38 m walkers are smaller than any pedestrian in training)
-        DEFAULT_TWO_WHEELER_SIZE_PAD_M=0
         [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
         # The benchmark is this file as it is (header, ROUTES): a result named town13_val never comes from another.
         BENCHMARK_ROUTES=$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml
@@ -233,9 +227,9 @@ COSIM_PEDAL_REVERSE=${COSIM_PEDAL_REVERSE:-$DEFAULT_PEDAL_REVERSE}
 case "$COSIM_PEDAL_REVERSE" in 0|1) ;; *) echo "COSIM_PEDAL_REVERSE=\"$COSIM_PEDAL_REVERSE\" must be 0 or 1"; exit 1 ;; esac
 COSIM_SLIP_FORWARD_ONLY=${COSIM_SLIP_FORWARD_ONLY:-$DEFAULT_SLIP_FORWARD_ONLY}
 case "$COSIM_SLIP_FORWARD_ONLY" in 0|1) ;; *) echo "COSIM_SLIP_FORWARD_ONLY=\"$COSIM_SLIP_FORWARD_ONLY\" must be 0 or 1"; exit 1 ;; esac
-COSIM_TWO_WHEELER_SIZE_PAD_M=${COSIM_TWO_WHEELER_SIZE_PAD_M:-$DEFAULT_TWO_WHEELER_SIZE_PAD_M}
-if [ -n "$COSIM_TWO_WHEELER_SIZE_PAD_M" ] && ! [[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-    echo "COSIM_TWO_WHEELER_SIZE_PAD_M=\"$COSIM_TWO_WHEELER_SIZE_PAD_M\" must be a number of metres >= 0 (unset: COSIM_VRU_SIZE_PAD_M's)"
+COSIM_TWO_WHEELER_SIZE_PAD_M=${COSIM_TWO_WHEELER_SIZE_PAD_M:-0}  # the server's default, set so every run records it
+if ! [[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "COSIM_TWO_WHEELER_SIZE_PAD_M=\"$COSIM_TWO_WHEELER_SIZE_PAD_M\" must be a number of metres >= 0 (unset: 0)"
     exit 1
 fi
 # no default: unset or empty is the reference's 5 m/s^2; the server checks a set value against the run's trained range
@@ -322,8 +316,7 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
 [ "$COSIM_PEDAL_REVERSE" = "$DEFAULT_PEDAL_REVERSE" ] || TAG=${TAG}_$([ "$COSIM_PEDAL_REVERSE" = "1" ] || echo no)reverse
 [ "$COSIM_SLIP_FORWARD_ONLY" = "$DEFAULT_SLIP_FORWARD_ONLY" ] \
     || TAG=${TAG}_slip$([ "$COSIM_SLIP_FORWARD_ONLY" = "1" ] && echo forward || echo always)
-[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" = "$DEFAULT_TWO_WHEELER_SIZE_PAD_M" ] \
-    || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
+[[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" =~ ^0+([.]0+)?$ ]] || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
 TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}
 [ "$COSIM_STATIC_PROPS" = "$DEFAULT_STATIC_PROPS" ] || TAG=${TAG}_$([ "$COSIM_STATIC_PROPS" = "1" ] || echo no)staticprops
 [ "$COSIM_PARKED_CARS" = "$DEFAULT_PARKED_CARS" ] || TAG=${TAG}_$([ "$COSIM_PARKED_CARS" = "1" ] || echo no)parkedcars

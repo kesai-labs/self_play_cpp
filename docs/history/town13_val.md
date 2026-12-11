@@ -1710,7 +1710,17 @@ what-ifs below change rows that were recorded: open loop only.
   for Town13) and `experiments/scratch/size_margin/deadband0_margin0.patch`: `eval_standstill_jerk_deadband_mps3` and
   `eval_perceived_size_margin_m` at 0 in `kCosimEvalOverrides` (the reference's 1.5 and 0.2; a deadband of 0 zeroes
   nothing, `drive.h`), both printed in the server's start-up line. Model copy and results folder as job 15015's. Not
-  a clean ablation of the two settings: its commit also holds the heading fix for backing up. Result: pending.
+  a clean ablation of the two settings: its commit also holds the heading fix for backing up. Its near control is
+  job 15018 of the bicycle size (the same code with the reference's two values, bicycles unpadded; its section).
+  Ended after 1 h 15 min; copied to `experiments/scratch/size_margin/results_15017/`. DS 5.79, RC 15.00 %, penalty
+  0.717, 36.96 km driven (job 14998: 5.42, 12.18 %, 0.710, 30.35 km); vehicle collisions 23 (0.62 per km; 14 and
+  0.46 in job 14998), 17 of them on route 5, which completed its route (RC 100, DS 0.01, the first completed
+  Town13 route); scenario timeouts 10 (16), stop signs 3 (5), blocked 0 (3). Routes 6 and 16 left at RC 1.67, 4 and
+  14 at 1.45 as in job 15015. **Route 7 passed InvadingTurn_1 and missed the last right turn all the same**, at its
+  true size: at the junction 100 s earlier than in job 14998, from 6.6 m/s down to 2.1 m/s, heading +89° to +79°
+  and back, then straight on (RC 31.45, as in job 14998). The size the policy is shown is not why it gives up that
+  turn; the open-loop what-ifs above said it was. What remains is the channel itself: 2.45 m at the island's tip on
+  the map's edges, 0.0 to 0.08 m per side for the true box. Not looked into further.
 
 ## Routes 5 and 15 blocked at BlockedIntersection_1, and where the page dates "blocked" (job 14998)
 
@@ -1841,4 +1851,29 @@ a one seed Town 13 eval run with this change + all the other fixes we did today"
   wording of a comment in `cosim_shadow.hpp`. The user committed the change as 49ce421 and pulled it on the cluster
   at 18:57, after the job had started; the tree's files differ from the clone's only by those two (`diff`, 19:01),
   so the job runs the commit's code. The tree is needed until the job ends; then it can go (the user's call).
-  Result: pending.
+- **Result** (57 min; local copy `experiments/scratch/bike_pad/results_15018/` with its pages; scripts beside it:
+  `encounters.py`, `episodes.py`, `timeline.py`, which find the bicycles in the world logs by their exact boxes): DS
+  6.88, RC 8.59 %, penalty 0.837, 21.3 km, against job 14998's seed 0: 5.42, 12.18 %, 0.710, 30.4 km
+  (`experiments/scratch/size_margin/summary.py`). No run of either job hit a bicycle, and no score difference
+  between them comes from one: the runs reach bicycles on routes 01/11 (one in traffic), 03/13 (HazardAtSideLaneTwoWays,
+  twins), 06/16 (one that crosses at a junction, twins); route 03's penalty in 14998 is a terrain hit 100 s after its
+  last bicycle, and the other changes (02, 07, 11, 16, 17, 19) lie where no bicycle is near (route 16 of 15018 ended
+  backing up 30 m at 1050 s for an oncoming car). What changed at the bicycles:
+  - Route 03, the first pair, riding at 2.6 m/s with oncoming cars every 10 to 20 s: padded, the ego slowed to their
+    speed, followed 6 to 12 m behind for 35 s, waited 12 s after they stopped and then overtook; unpadded it passed
+    them at 10 m/s within 1.2 m left of its lane's centre, 0.56 m from the bicycle's true box, an oncoming car 2 m
+    ahead in the other lane.
+  - Route 03, the second pair, standing after its 50 m: both runs stood 5 to 7 m behind it, 104 s (15018) and about
+    120 s (14998), while oncoming cars came every 30 to 36 s, and then overtook. The pad is not why the ego waits there.
+  - Routes 06/16, the crossing bicycle: padded, the ego slowed and let it cross; unpadded it kept going or swerved
+    around it, 0.16 to 0.20 m from its true box.
+  - The true side gap when alongside: 0.16 to 0.88 m unpadded against 1.3 to 2.2 m padded. The policy kept less room
+    to the unpadded box than to the padded one (route 03: 0.56 against 1.08 m to the box it was shown); CARLA scores
+    no near miss.
+  One seed, and the bicycle scenarios are reached on three distinct routes.
+- **The default on every CARLA benchmark** (user, after this result: "lets make the smaller bicycles the default
+  then", and to the question whether that meant all CARLA evaluations or nuPlan and AlpaSim too: "All CARLA evals"):
+  the policy server's `COSIM_TWO_WHEELER_SIZE_PAD_M` defaults to 0, so longest6 v1 and v2 show the true box too;
+  `eval_longest6_v2.sh` lost its Town13-only default and sets 0 unless the caller sets a value, which names the
+  results folder unless it is 0. The tests that compare with the reference's recorded outputs (`test_cosim_shadow`'s
+  `settings_in`) set the reference's 0.8: its golden stream has 300 two-wheeler rows (one of 1.8 x 0.7 m).

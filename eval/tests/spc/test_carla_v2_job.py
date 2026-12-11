@@ -212,7 +212,7 @@ def carla_v2_job(tmp_path):
         'echo "pedal_reverse ${COSIM_PEDAL_REVERSE-0}"\n'
         'echo "slip_forward_only ${COSIM_SLIP_FORWARD_ONLY-0}"\n'
         'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n'
-        'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-}"\n',
+        'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-0}"\n',
     )
 
     port_locks = tmp_path / "port_locks"  # never the node's /dev/shm, where real jobs hold their port ranges
@@ -800,21 +800,21 @@ def test_the_slip_is_forward_only_on_town13_val_and_at_every_speed_on_longest6(
 @pytest.mark.parametrize(
     "benchmark, folder, setting, expected, tag",
     [
-        ("town13_val", "carla_town13_val", None, "0", None),  # the benchmark's own default: the true box
+        ("town13_val", "carla_town13_val", None, "0", None),  # the default: the true box
         ("town13_val", "carla_town13_val", "", "0", None),  # empty text is unset
-        ("town13_val", "carla_town13_val", "0", "0", None),
+        ("town13_val", "carla_town13_val", "0.0", "0.0", None),
         ("town13_val", "carla_town13_val", "0.8", "0.8", "_twowheelerpad0.8_"),  # the reference's pad
-        ("longest6", "carla_longest6_v2", None, "", None),  # the walkers' pad, as every longest6 result so far
-        ("longest6", "carla_longest6_v2", "0", "0", "_twowheelerpad0_"),
+        ("longest6", "carla_longest6_v2", None, "0", None),  # the true box on longest6 too
+        ("longest6", "carla_longest6_v2", "0.8", "0.8", "_twowheelerpad0.8_"),
     ],
 )
-def test_a_two_wheeler_is_shown_its_true_box_on_town13_val_and_padded_as_a_walker_on_longest6(
+def test_a_two_wheeler_is_shown_its_true_box_on_every_benchmark_unless_the_caller_pads_it(
     carla_v2_job, benchmark, folder, setting, expected, tag
 ):
-    """COSIM_TWO_WHEELER_SIZE_PAD_M (the policy server's option: a two-wheeler's box padded by its own value instead
-    of the walkers' COSIM_VRU_SIZE_PAD_M; user, 2026-12-11: "turning it off for bicycles on Town 13") reaches every
-    evaluator, and with it the server the agent starts. run_info.txt has the value the server reads (empty: the
-    walkers' pad), and a results folder of a run that differs from its benchmark's default says so in its name."""
+    """COSIM_TWO_WHEELER_SIZE_PAD_M (the policy server's option: a two-wheeler's box padded by its own value, 0 unless
+    set, where the reference padded it as a walker; user, 2026-12-11: "lets make the smaller bicycles the default
+    then") reaches every evaluator, and with it the server the agent starts, as 0 when the caller sets none.
+    run_info.txt has the value the server reads, and a results folder of a run with a pad says so in its name."""
     settings = {} if setting is None else {"COSIM_TWO_WHEELER_SIZE_PAD_M": setting}
     res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
     assert res.returncode == 0, res.stdout + res.stderr

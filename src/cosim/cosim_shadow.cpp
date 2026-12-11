@@ -134,15 +134,14 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
     if (!pad) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M: {}", pad.error()));
     if (!(*pad >= 0.0)) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M must be >= 0, got {}", *pad));
     settings.vru_size_pad_m = *pad;
-    // not in the reference: unset or empty pads a two-wheeler as a walker (COSIM_VRU_SIZE_PAD_M)
+    // not in the reference, which pads a two-wheeler as a walker: unset or empty is 0, the true box
     if (const std::string two_wheeler_pad = environment("COSIM_TWO_WHEELER_SIZE_PAD_M").value_or("");
         !two_wheeler_pad.empty()) {
         auto value = python_float(two_wheeler_pad);
         if (!value) return std::unexpected(std::format("COSIM_TWO_WHEELER_SIZE_PAD_M: {}", value.error()));
         if (!(std::isfinite(*value) && *value >= 0.0)) {
             return std::unexpected(std::format(
-                "COSIM_TWO_WHEELER_SIZE_PAD_M must be a number of metres >= 0 (unset: COSIM_VRU_SIZE_PAD_M's), got '{}'",
-                two_wheeler_pad));
+                "COSIM_TWO_WHEELER_SIZE_PAD_M must be a number of metres >= 0 (unset: 0), got '{}'", two_wheeler_pad));
         }
         settings.two_wheeler_size_pad_m = *value;
     }
@@ -414,11 +413,10 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                  town, python_float_repr(tick_dt_), python_float_repr(dt_), route_goals_.size(), max_speed_mps,
                  max_speed_mps / env.base_max_speed_mps, settings_.zero_partner_stopped_time ? 1 : 0,
                  settings_.vru_size_pad_m);
-    if (settings_.two_wheeler_size_pad_m) {  // ours: the reference pads a two-wheeler as a walker
-        std::println("[opengigaflow_agent] two_wheeler_size_pad_m={:g}: a two-wheeler's box is padded by this, a "
-                     "walker's by vru_size_pad_m",
-                     *settings_.two_wheeler_size_pad_m);
-    }
+    // ours: the reference pads a two-wheeler as a walker
+    std::println("[opengigaflow_agent] two_wheeler_size_pad_m={:g}: a two-wheeler's box is padded by this, a walker's "
+                 "by vru_size_pad_m",
+                 settings_.two_wheeler_size_pad_m);
     if (settings_.pedal_reverse) {
         std::println("[opengigaflow_agent] pedal_reverse=1: a standing ego backs up when the policy asks for it, "
                      "down to {} m/s",
@@ -542,7 +540,7 @@ std::expected<void, std::string> ShadowEgo::sync(const CosimSnapshot &snapshot) 
             stopped_s[j] = static_cast<float>(settings_.zero_partner_stopped_time && !(row[kIsWalker] > 0.0) ? 0.0
                                                                                                              : seconds);
             const double pad = row[kIsWalker] > 0.0      ? settings_.vru_size_pad_m
-                               : row[kIsTwoWheeler] > 0.0 ? cosim_two_wheeler_pad_m(settings_)
+                               : row[kIsTwoWheeler] > 0.0 ? settings_.two_wheeler_size_pad_m
                                                           : 0.0;
             length[j] = static_cast<float>(std::max(2.0 * row[kExtentX], kMinPartnerSizeM) + pad);
             width[j] = static_cast<float>(std::max(2.0 * row[kExtentY], kMinPartnerSizeM) + pad);

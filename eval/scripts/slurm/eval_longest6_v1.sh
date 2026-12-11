@@ -60,9 +60,10 @@
 #   COSIM_MAX_SPEED_MPS, COSIM_ZERO_PARTNER_STOPPED_TIME, COSIM_VRU_SIZE_PAD_M, COSIM_OBS_SLOTS_PARTNERS_N,
 #   COSIM_PEDAL_YELLOW_MARGIN  the shadow env's eval settings (spc_cosim_server --print-settings, the reference's
 #                              COSIM_EVAL_DEFAULTS); set one only for an ablation
-#   COSIM_TWO_WHEELER_SIZE_PAD_M (unset)  metres added to a two-wheeler's box length and width in the policy's
-#                              observation (not in the reference); unset or empty: COSIM_VRU_SIZE_PAD_M's, which pads
-#                              walkers and two-wheelers alike. Set, the results folder's name gets _twowheelerpad<value>
+#   COSIM_TWO_WHEELER_SIZE_PAD_M (0)  metres added to a two-wheeler's box length and width in the policy's
+#                              observation (not in the reference, which padded it as a walker: 0.8); unset or empty:
+#                              the server's 0, the true box (since 2026-12-11). Another value names the results folder
+#                              _twowheelerpad<value>
 #   COSIM_PEDAL_REVERSE (0)    1 = a standing ego that the policy asks to drive backwards does so, in CARLA's reverse
 #                              gear and down to the 2 m/s that training allows (src/cosim/cosim_plant_hold.hpp); the
 #                              results folder's name gets _reverse. 0 = it stays on the brake, as in every result so
@@ -195,7 +196,7 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
 [ "${COSIM_PEDAL_YELLOW_MARGIN:-}" = "0" ] && TAG=${TAG}_noyellowmargin
 [ "${COSIM_PEDAL_REVERSE:-}" = "1" ] && TAG=${TAG}_reverse
 [ "${COSIM_SLIP_FORWARD_ONLY:-}" = "1" ] && TAG=${TAG}_slipforward
-TAG=$TAG${COSIM_TWO_WHEELER_SIZE_PAD_M:+_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M}
+[[ "${COSIM_TWO_WHEELER_SIZE_PAD_M:-0}" =~ ^0+([.]0+)?$ ]] || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=${COMPLETE_RUN:-$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}

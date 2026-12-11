@@ -58,10 +58,10 @@ on this machine `carla/lb1/run_leaderboard.sh` and the two `run_evaluator.py` of
 is the run's `final_model.safetensors`, next to its `config.yaml` / `config_full.yaml` (or one level up for
 `models/*`; read through `config_load_run_settings`, `src/config/README.md`); no `.pt` file is needed. The options are the reference's environment variables (`CosimSettings` in `cosim_shadow.hpp`):
 `COSIM_MAX_SPEED_MPS` (30), `COSIM_ZERO_PARTNER_STOPPED_TIME` (1; the Town13 validation job sets 0, `eval/README.md`), `COSIM_VRU_SIZE_PAD_M` (0.8,
-added to the length and the width of a walker's box and of a two-wheeler's in the policy's observation),
-`COSIM_TWO_WHEELER_SIZE_PAD_M` (not the reference's; unset or empty: `COSIM_VRU_SIZE_PAD_M`'s; the Town13 validation job
-sets 0: a two-wheeler's true box, which lies in the range of the logged cyclists log replay trains on, while walkers
-keep their pad; `eval/cosim/README.md`, "Eval adjustments"),
+added to the length and the width of a walker's box in the policy's observation),
+`COSIM_TWO_WHEELER_SIZE_PAD_M` (0 since 2026-12-11, the true box, on every CARLA benchmark; the same for a two-wheeler,
+whose box lies in the range of the logged cyclists log replay trains on; the reference padded it as a walker, 0.8:
+set that to drive as it did; `eval/cosim/README.md`, "Eval adjustments"),
 `COSIM_OBS_SLOTS_PARTNERS_N` (40), `COSIM_PEDAL_YELLOW_MARGIN` (1), `COSIM_PEDAL_REVERSE` (0; not the reference's at the
 port's commit; the Town13 validation job sets 1: the reverse gear, `eval/cosim/README.md`), `COSIM_SLIP_FORWARD_ONLY`
 (0; not the reference's; the Town13 validation job sets 1: the ego is told CARLA's yaw while it stands or backs up and

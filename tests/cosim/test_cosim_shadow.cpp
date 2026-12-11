@@ -160,9 +160,11 @@ std::vector<spc::JsonValue> stream_messages() {
     return messages;
 }
 
+// The reference server's settings: its recorded outputs (lb1_*) pad the stream's two-wheelers as walkers, by 0.8 m
 spc::CosimSettings settings_in(const std::string &folder) {
     fs::remove_all(folder);
     spc::CosimSettings settings;
+    settings.two_wheeler_size_pad_m = settings.vru_size_pad_m;
     settings.town_bin_dir = std::string(SPC_REPO_ROOT) + "/maps/carla";
     settings.telemetry_dir = folder + "/telemetry";
     settings.world_log_dir = folder + "/world_log";
@@ -808,8 +810,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK_EQ(*defaults->obs_slots_partners_n, 40);
     CHECK(defaults->zero_partner_stopped_time && defaults->pedal_yellow_margin && defaults->obs_html_render);
     CHECK_EQ(defaults->vru_size_pad_m, 0.8);
-    CHECK(!defaults->two_wheeler_size_pad_m);                     // the reference: a two-wheeler padded as a walker
-    CHECK_EQ(spc::cosim_two_wheeler_pad_m(*defaults), 0.8);
+    CHECK_EQ(defaults->two_wheeler_size_pad_m, 0.0);  // ours, the true box (the reference: padded as a walker)
     CHECK_EQ(defaults->obs_html_max_steps, 12000);
     CHECK_EQ(defaults->obs_html_max_parts, 1);  // the reference: a route's first obs_html_max_steps ticks
     CHECK_EQ(defaults->obs_html_compact, 0);    // the reference: every agent slot and traffic control in a frame
@@ -830,18 +831,17 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     ::setenv("COSIM_VRU_SIZE_PAD_M", "0.5", 1);
     auto walker_pad = spc::cosim_settings_from_environment(towns);
     REQUIRE(walker_pad.has_value());
-    CHECK_EQ(spc::cosim_two_wheeler_pad_m(*walker_pad), 0.5);  // unset: the two-wheelers follow the walkers' pad
-    ::setenv("COSIM_TWO_WHEELER_SIZE_PAD_M", "0", 1);
+    CHECK_EQ(walker_pad->vru_size_pad_m, 0.5);
+    CHECK_EQ(walker_pad->two_wheeler_size_pad_m, 0.0);  // the walkers' pad leaves the two-wheelers' alone
+    ::setenv("COSIM_TWO_WHEELER_SIZE_PAD_M", "0.8", 1);  // the reference's
     auto two_wheeler_pad = spc::cosim_settings_from_environment(towns);
     REQUIRE(two_wheeler_pad.has_value());
     CHECK_EQ(two_wheeler_pad->vru_size_pad_m, 0.5);
-    REQUIRE(two_wheeler_pad->two_wheeler_size_pad_m.has_value());
-    CHECK_EQ(*two_wheeler_pad->two_wheeler_size_pad_m, 0.0);
-    CHECK_EQ(spc::cosim_two_wheeler_pad_m(*two_wheeler_pad), 0.0);
+    CHECK_EQ(two_wheeler_pad->two_wheeler_size_pad_m, 0.8);
     ::setenv("COSIM_TWO_WHEELER_SIZE_PAD_M", "", 1);  // empty text: unset
     auto empty_two_wheeler_pad = spc::cosim_settings_from_environment(towns);
     REQUIRE(empty_two_wheeler_pad.has_value());
-    CHECK(!empty_two_wheeler_pad->two_wheeler_size_pad_m);
+    CHECK_EQ(empty_two_wheeler_pad->two_wheeler_size_pad_m, 0.0);
     for (const char *refused_pad : {"-0.1", "abc", "inf", "nan"}) {
         ::setenv("COSIM_TWO_WHEELER_SIZE_PAD_M", refused_pad, 1);
         auto refused_settings = spc::cosim_settings_from_environment(towns);
@@ -1092,14 +1092,14 @@ void check_boxes(const std::vector<std::pair<double, double>> &told, std::vector
 
 }  // namespace
 
-TEST_CASE(walkers_and_two_wheelers_are_shown_padded_and_two_wheelers_can_have_a_pad_of_their_own) {
-    // COSIM_VRU_SIZE_PAD_M pads a walker's and a two-wheeler's box alike, a car's never (the reference);
-    // COSIM_TWO_WHEELER_SIZE_PAD_M (ours; 0 on Town13 validation, user 2026-12-11) gives the two-wheelers their own
+TEST_CASE(walkers_are_shown_padded_and_two_wheelers_at_their_true_box_unless_they_get_a_pad) {
+    // COSIM_VRU_SIZE_PAD_M pads a walker's box, a car's never; COSIM_TWO_WHEELER_SIZE_PAD_M (ours) a two-wheeler's,
+    // by 0 unless set (user, 2026-12-11); the reference padded both by 0.8 m
     spc::CosimSettings settings = settings_in(kOutput + "/vru_pad");
     settings.obs_html_dir.clear();
     settings.world_log_dir.clear();
     check_boxes(told_partner_boxes(settings, "route_vru_pad"), {{4.0, 1.8}, {1.18, 1.18}, {2.46, 1.38}});
-    settings.two_wheeler_size_pad_m = 0.0;
+    settings.two_wheeler_size_pad_m = spc::CosimSettings{}.two_wheeler_size_pad_m;  // the default
     check_boxes(told_partner_boxes(settings, "route_two_wheeler_pad_0"), {{4.0, 1.8}, {1.18, 1.18}, {1.66, 0.58}});
     settings.two_wheeler_size_pad_m = 0.3;
     settings.vru_size_pad_m = 0.0;

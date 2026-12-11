@@ -303,18 +303,19 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **Job 15017: Town13 seed 0 of `k_0151_1000` with the standstill deadband and the ego's size margin at 0** (user,
-  2026-12-11; `dev`, rtx-01, 3 workers; scratch tree `deadband0_margin0`: fb52d34 with the reference's 1.5 m/s^3 and
-  0.2 m set to 0). Job 15015 (margin 0.05 alone, at 0b528ac) is done: DS 7.70 against 14998's 5.42, RC 9.44 against
-  12.18 %, routes 7 and 17 blocked at InvadingTurn_1 below the deadband. `docs/history/town13_val.md`, "The last right
-  turn of route 7 seed 0 and the ego's size margin".
-- **Job 15018: Town13 seed 0 of `k_0151_1000` with bicycles shown unpadded** (user, 2026-12-11; `dev`, rtx-02, 3
-  workers; scratch tree `bike_pad`: c4025be, all the day's Town13 defaults, plus `COSIM_TWO_WHEELER_SIZE_PAD_M`, 0 on
-  Town13, walkers keep 0.8), which runs commit 49ce421's code (it differs by a space and a comment); compare with job
-  14998's seed 0. `docs/history/town13_val.md`, "Bicycles shown at their true size (job 15018)".
-
 Open, the newest first:
 
+- **CARLA shows bicycles unpadded (`COSIM_TWO_WHEELER_SIZE_PAD_M`, the server's default 0, uncommitted); the ego still
+  waits behind standing ones** (user, 2026-12-11; Town13 job 15018, seed 0). It passed a riding pair at once where
+  padded it followed 35 s, but 0.16 to 0.88 m from the true box (padded 1.3 to 2.2 m); behind a standing pair it
+  stood about 100 s while oncoming cars left 30 s gaps, padded or not. Scratch tree `trees/bike_pad`: the user's to
+  delete. `docs/history/town13_val.md`, "Bicycles shown at their true size".
+
+- **The ego's size margin and the standstill deadband on CARLA** (user, 2026-12-11), Town13 seed 0 of `k_0151_1000`:
+  job 15015 (margin 0.05) DS 7.70, RC 9.44 %; job 15017 (margin and deadband 0, with the backing-up heading fix) DS
+  5.79, RC 15.00 %, 23 vehicle collisions; job 14998 5.42, 12.18 %, 14. Route 7 misses its last right turn at its true
+  size too. Defaults unchanged; job 15018 is 15017's near control. `docs/history/town13_val.md`, "The last right turn
+  of route 7 seed 0 and the ego's size margin".
 - **Backing up on CARLA: the heading shown turned against the steer; fixed on 2026-12-11** (user: "Can you fix
   it?"). `COSIM_SLIP_FORWARD_ONLY=1`, Town13's default: CARLA's yaw while standing or backing up, the slip only
   forwards. On the dev PC (route 7 s0, 4,100 ticks) the shown heading turned against the steer on 0.8 % of reverse

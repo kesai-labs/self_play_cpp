@@ -104,16 +104,18 @@ that number:
   CARLA's yaw only forwards, faded in up to 0.5 m/s (`eval/cosim/README.md`, "The reverse gear"). longest6 keeps 0:
   its ego never backs up, and the setting would change only its heading at walking speed and at standstill. The fade
   forwards is this file's reading of the fix: without it the heading would jump where the car changes direction.
-- **On Town13 the policy is shown a two-wheeler's true box, walkers keep their pad** (2026-12-11, on bicycles that
+- **The CARLA evaluations show a two-wheeler's true box, walkers keep their pad** (2026-12-11, on bicycles that
   the policy failed to overtake, after the finding that log replay trains on cyclists at their logged size and that
-  CARLA's bicycles lie in that range unpadded: "So you suggest splitting the setting for bicycles and pedestrians and
-  turning it off for bicycles on Town 13? If yes do it and queue a one seed Town 13 eval run with this change + all
-  the other fixes we did today"). `COSIM_TWO_WHEELER_SIZE_PAD_M` (the server's default unset: the walkers'
-  `COSIM_VRU_SIZE_PAD_M`, 0.8 m, as the reference; `eval_longest6_v2.sh` sets 0 for `BENCHMARK=town13_val`).
-  Walkers stay padded because CARLA's 0.38 m walkers are smaller than any pedestrian in training; longest6, nuPlan
-  and AlpaSim keep one pad for both (`eval/cosim/README.md`, "Eval adjustments"). "All the other fixes we did
-  today" is this file's reading of the clone's c4025be: the Town13 defaults committed that day, not the size margin
-  and the standstill deadband of jobs 15015 and 15017, which were ablations.
+  CARLA's bicycles lie in that range unpadded). First for Town13 only: "So you suggest splitting the setting for
+  bicycles and pedestrians and turning it off for bicycles on Town 13? If yes do it and queue a one seed Town 13 eval
+  run with this change + all the other fixes we did today" (commit 49ce421, job 15018). Then, after job 15018's
+  result: "lets make the smaller bicycles the default then", and to the question whether that meant all CARLA
+  evaluations or nuPlan and AlpaSim too: "All CARLA evals". `COSIM_TWO_WHEELER_SIZE_PAD_M`, the policy server's
+  default 0 (the reference's 0.8 drives as before), for longest6 v1, v2 and Town13. Walkers stay padded by
+  `COSIM_VRU_SIZE_PAD_M` because CARLA's 0.38 m walkers are smaller than any pedestrian in training; nuPlan and
+  AlpaSim keep one pad for both (`eval/cosim/README.md`, "Eval adjustments"). "All the other fixes we did today" is
+  this file's reading of the clone's c4025be: the Town13 defaults committed that day, not the size margin and the
+  standstill deadband of jobs 15015 and 15017, which were ablations.
 - **The braking limit is drawn per agent and shown to the policy, as an option, and one thing is changed per run**
   (2026-12-11, after route 13 of job 14799 hit the car ahead at six of Town13's hard stops: "Maybe we should set it to
   random between -5 to -11 and tell the policy about it as an input? then we can configure it at inference time to

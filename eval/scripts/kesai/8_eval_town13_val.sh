@@ -30,8 +30,6 @@
 # user, 2026-12-09: "turn it off for town 13 please."); longest6 keeps the server's 1.
 # The generic job lets the ego back up on this benchmark (COSIM_PEDAL_REVERSE 1; user, 2026-12-11: "turn it on by
 # default for the Town 13 eval"); longest6 keeps the server's 0.
-# The generic job shows the policy a two-wheeler's true box on this benchmark (COSIM_TWO_WHEELER_SIZE_PAD_M 0; user,
-# 2026-12-11: "turning it off for bicycles on Town 13"); walkers keep the server's 0.8 m pad, longest6 pads both.
 # The routes file is driven as it is, the 8 routes that start in a parking lane included (user, 2026-12-09: "we
 # definetly don't drop scenarios or hack the benchmark in any other way"): the generic job takes no other file.
 # Not in the reference. RUN_DIR must be given, and CARLA, CaRL and the conda environment are taken from EXTERNAL_HOME
