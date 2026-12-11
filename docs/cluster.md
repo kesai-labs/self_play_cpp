@@ -141,12 +141,21 @@ approval of exactly this:
   and 36 GB, no GPU, 3 route runs at a time, 4 hours at most, no wandb report: job 15018 (rtx-02). Used up by that
   job;
 - (user, 2026-12-11: "can you tune the eval parameters such that the model can use the full range of the vehicle
-  physics both in breaking and acceleration", "afterward you can queue a third eval of that model") one Town13
+  physics both in breaking and acceleration", "afterward you can queue a third eval of that model", and after the
+  proposal: "Queue an ablation with brake limit 7 m/s², acceleration limit 3.75 m/s² (C_acc 1.5)") one Town13
   validation of `k_0161_1000` beside its jobs 15024 and 15025, all three seeds, with `COSIM_BRAKE_LIMIT_MPS2=7` and
   `COSIM_ACCEL_LIMIT_MPS2=3.75`: the scratch tree `experiments/scratch/trees/accel_cap` (the clone's `4c2efd3` with
   `experiments/scratch/accel_cap/accel_cap.patch`, checked by `accel_cap.files.sha256`), the model copy
   `experiments/scratch/town13_tryout/k_0161_1000`, the site script's 160 CPUs and 480 GB in `dev`, no GPU, no wandb
   report: job 15027, behind the tree's build and suite on `rtx-06` (job 15026). Used up by that job;
+- (user, 2026-12-11, to the design of a training with a higher acceleration limit: "ok implement k_0162_1000 and queue
+  the training run") the full run `k_0162_1000`: `k_0161_1000`'s command (7 ranks in `dev` on `rtx-01` or `rtx-06`, seed
+  1000, the default 375 B rows, `env.brake_limit_random_max_mps2=11`, nuPlan and self-play in the job) with
+  `env.accel_scale_random_max=3.0` and the store's path, from the scratch tree `experiments/scratch/trees/accel_range`
+  (the clone's `b740e2a` with `experiments/scratch/accel_range/accel_range.patch`, checked by
+  `accel_range.files.sha256`; `check.sbatch` and `submit.sh` beside them), behind its check job (build, whole suite,
+  three epochs on one GPU of `rtx-06`), and its evaluations: AlpaSim, longest6 v2 and Town13 at brake 7 with 6.1 m/s²
+  (reporting) and at brake 7 alone (no report). Jobs 15029 (check), 15030 (run), 15031 to 15035;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

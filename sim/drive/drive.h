@@ -264,6 +264,10 @@ struct Drive {
     // limit is U(-ACCEL_LONG_LIMIT[0], this) per episode, without it brake_limit_eval_mps2; observed (brake_limit_obs)
     float brake_limit_random_max_mps2;
     float brake_limit_eval_mps2; // every agent's limit without reward_randomization (evaluation, co-sim), m/s^2 > 0
+    // Ours (env.accel_scale_random_max; sim/README.md "The range of the acceleration limit"). 0: the reference, C_acc is
+    // drawn and observed within REWARD_BOUNDS. Above 1.5: the top of C_acc's draw and of its observation's range
+    // (sample_accel_scale, reward_coef_bounds)
+    float accel_scale_random_max;
     int goal_reach_requires_speed;  // 1: final goal is consumed only below goal speed (paper semantics)
     int parking_goals;              // 1: a set's last goal counts at any speed or is a parking goal (draw_parking_goal); 0: the
                                     // reference's rule
@@ -372,10 +376,13 @@ static float carl_strength_of_coef(const Drive *env, int coef_idx) {
 
 // The range of reward coefficient coef_idx: of its draw with reward_randomization (generate_reward_coefs) and of its
 // observation's normalization (write_reward_target_obs). REWARD_BOUNDS, but [0, the configured strength] for a
-// strength in CaRL mode.
+// strength in CaRL mode, and C_acc's top env.accel_scale_random_max where that is set (ours).
 static void reward_coef_bounds(const Drive *env, int coef_idx, float *lo, float *hi) {
     *lo = REWARD_BOUNDS[coef_idx].min_val;
     *hi = REWARD_BOUNDS[coef_idx].max_val;
+    if (coef_idx == REWARD_COEF_ACC && env->accel_scale_random_max > 0.0f) {
+        *hi = env->accel_scale_random_max;
+    }
     float strength = env->reward_mode == REWARD_MODE_CARL ? carl_strength_of_coef(env, coef_idx) : -1.0f;
     if (strength >= 0.0f) {
         *lo = 0.0f;
@@ -2275,6 +2282,20 @@ static inline void draw_brake_limit(Drive *env, Agent *agent) {
         : env->brake_limit_eval_mps2;
 }
 
+// C_acc with reward_randomization: the reference's sample_mixed_uniform of REWARD_BOUNDS' top, half U(1/1.5, 1) and
+// half U(1, 1.5). With env.accel_scale_random_max (ours) the upper half is U(1, that value) and the lower half stays,
+// with the same two draws from the generator, so the episode's random stream is the reference's
+static inline float sample_accel_scale(Drive *env) {
+    const float reference_top = REWARD_BOUNDS[REWARD_COEF_ACC].max_val;
+    if (!(env->accel_scale_random_max > 0.0f)) {
+        return sample_mixed_uniform(&env->rng_state, reference_top);
+    }
+    if (rng_uniform_f32(&env->rng_state) < 0.5f) {
+        return sample_uniform(&env->rng_state, 1.0f / reference_top, 1.0f);
+    }
+    return sample_uniform(&env->rng_state, 1.0f, env->accel_scale_random_max);
+}
+
 static void generate_reward_coefs(Drive *env, Agent *agent) {
     if (env->reward_randomization) {
         static const int random_coefs[] = {
@@ -2305,8 +2326,7 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
             = sample_mixed_uniform(&env->rng_state, REWARD_BOUNDS[REWARD_COEF_THROTTLE].max_val);
         agent->reward_coefs[REWARD_COEF_STEER]
             = sample_mixed_uniform(&env->rng_state, REWARD_BOUNDS[REWARD_COEF_STEER].max_val);
-        agent->reward_coefs[REWARD_COEF_ACC]
-            = sample_mixed_uniform(&env->rng_state, REWARD_BOUNDS[REWARD_COEF_ACC].max_val);
+        agent->reward_coefs[REWARD_COEF_ACC] = sample_accel_scale(env);
         agent->reward_coefs[REWARD_COEF_SPEED] = sample_mixed_uniform(&env->rng_state, env->conditioning_speed_scale);
     } else {
         agent->reward_coefs[REWARD_COEF_GOAL_RADIUS] = env->goal_radius;

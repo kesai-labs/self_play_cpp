@@ -322,6 +322,28 @@ TEST_CASE(the_red_light_rule_is_by_lane_by_default) {
     CHECK(!config_apply_override(config, "extensions.red_light_rule=extended").has_value());
 }
 
+// The range of the acceleration limit (env.accel_scale_random_max, ours, 2026-12-11; sim/README.md "The range of the
+// acceleration limit"): null by default, the reference's C_acc draw; a value above 1.5 and at most 4 is the top of the
+// draw and is written into both of a run's files; anything else is refused by the validation.
+TEST_CASE(the_range_of_the_acceleration_limit_is_the_references_by_default_and_reaches_at_most_4) {
+    TrainerConfig config;
+    CHECK(!config.env.accel_scale_random_max.has_value);
+    CHECK(config_to_yaml(config, true).find("  accel_scale_random_max: null\n") != std::string::npos);
+    REQUIRE(config_apply_override(config, "env.accel_scale_random_max=3.0").has_value());
+    CHECK(config.env.accel_scale_random_max.has_value);
+    CHECK_EQ(config.env.accel_scale_random_max.value, 3.0);
+    ConfigResult valid = config_validate(config);
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+    CHECK(config_to_yaml(config, false).find("  accel_scale_random_max: 3.0\n") != std::string::npos);
+    for (const char *refused :
+         {"env.accel_scale_random_max=1.5", "env.accel_scale_random_max=4.5", "env.accel_scale_random_max=-2.0"}) {
+        TrainerConfig outside;
+        REQUIRE(config_apply_override(outside, refused).has_value());
+        CHECK(error_mentions(config_validate(outside), "accel_scale_random_max"));
+    }
+}
+
 // Log-replay training (extensions.log_replay, user 2026-12-04) is on by default since 2026-12-07 and has ten settings
 // of its own, with run k_0129_1000's values as defaults: 75 B replay steps beside 300 B self-play steps, the store of
 // the nuPlan train split and NuRec's train scenes at 90 and 10 %, only starts on the road, the goal

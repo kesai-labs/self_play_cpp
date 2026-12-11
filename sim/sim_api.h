@@ -738,6 +738,11 @@ typedef struct SimCosimConstants {
      * binding does not export it) */
     double accel_scale_min;
     double accel_scale_max;
+    /* STOP_SIGN_TRIGGER_HALF_DEPTH_M: a stop sign's zone reaches this far before and past its stop line along the
+     * lane, and a standstill counts while the agent's box overlaps it (drive.h check_agent_in_stop_sign_box; ours,
+     * the binding does not export it). The CARLA policy server places its stop lines by it (cosim_bridge.hpp
+     * carla_stop_sign_lane_lines). */
+    double stop_sign_trigger_half_depth_m;
 } SimCosimConstants;
 void sim_cosim_constants(SimCosimConstants *constants);
 

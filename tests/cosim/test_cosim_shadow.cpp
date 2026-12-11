@@ -1083,6 +1083,21 @@ TEST_CASE(an_acceleration_cap_reaches_the_shadow_env_as_c_acc_only_within_the_tr
         CHECK(refused.error().find("is outside the trained acceleration range [1.665, 3.75] m/s^2 (C_acc [0.666, 1.5] "
                                    "times 2.5 m/s^2)") != std::string::npos);
     }
+    // a run trained with env.accel_scale_random_max = 3 may be told up to 7.5 m/s^2
+    spc::TrainerConfig wide = run->config;
+    wide.env.accel_scale_random_max = {true, 3.0};
+    for (const auto &[cap, accel_scale] : {std::pair{7.5, 3.0}, std::pair{6.1, 2.44}, std::pair{3.8, 1.52}}) {
+        settings.accel_limit_mps2 = cap;
+        auto inside = spc::cosim_carla_env_setup(wide, settings);
+        if (!inside) std::printf("cosim_carla_env_setup: %s\n", inside.error().c_str());
+        REQUIRE(inside.has_value());
+        CHECK_NEAR(inside->cosim.conditioning_accel_scale, accel_scale, 1e-12);
+    }
+    settings.accel_limit_mps2 = 7.6;
+    auto beyond = spc::cosim_carla_env_setup(wide, settings);
+    REQUIRE(!beyond.has_value());
+    CHECK(beyond.error().find("is outside the trained acceleration range [1.665, 7.5] m/s^2 (C_acc [0.666, 3] times "
+                              "2.5 m/s^2)") != std::string::npos);
 }
 
 TEST_CASE(the_policy_is_told_the_acceleration_cap_of_the_carla_car_as_c_acc) {

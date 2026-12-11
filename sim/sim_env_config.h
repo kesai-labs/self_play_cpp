@@ -123,6 +123,13 @@ typedef struct SimEnvConfig {
        the network has one more input; without reward_randomization (evaluation) every agent's is 5, a co-simulation's
        what SimCosimSettings.brake_limit_mps2 says. The braking jerk stays the reference's. */
     SimOptionalDouble brake_limit_random_max_mps2 SIM_DEFAULT({false, 0.0});
+    /* Ours, not the reference's (user, 2026-12-11; sim/README.md "The range of the acceleration limit"). null: the
+       reference, C_acc (the factor on the positive acceleration cap ACCEL_LONG_LIMIT[1], 2.5 m/s^2) is drawn with
+       reward_randomization from 0.5 U(1/1.5, 1) + 0.5 U(1, 1.5) and observed scaled over [0.666, 1.5]. A value above
+       1.5, at most 4: the upper half of the draw is U(1, value), with the same draws from the generator, and the
+       observation scales C_acc over [0.666, value] (the same columns, another model); a co-simulation may then name a
+       C_acc up to the value (SimCosimSettings.conditioning_accel_scale). The jerk stays the reference's. */
+    SimOptionalDouble accel_scale_random_max SIM_DEFAULT({false, 0.0});
     double spawn_lateral_offset_max_frac SIM_DEFAULT(1.0); /* spawn lateral offset, fraction of half the lane width */
     double spawn_heading_max_deg SIM_DEFAULT(30.0);        /* spawn heading offset, deg */
     double pose_noise_xy_m SIM_DEFAULT(0.025);             /* per-step position noise std, m; 0 disables */

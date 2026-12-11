@@ -434,6 +434,50 @@ CarlaStopSignLines carla_stop_sign_lines(const std::vector<CarlaStopSignGeometry
     return result;
 }
 
+double carla_stop_sign_lane_line_shift_m(const CarlaStopSignGeometry &sign, double ego_half_length_m,
+                                         double zone_half_depth_m) {
+    const double dx = sign.center[0] - sign.lane[0];
+    const double dy = sign.center[1] - sign.lane[1];
+    const double dz = sign.center[2] - sign.lane[2];
+    // how far before the lane point the leaderboard's 4 m around the trigger centre begin, along the lane
+    const double reach_m = std::sqrt(
+        std::max(0.0, kCarlaStopSignProximityM * kCarlaStopSignProximityM - (dx * dx + dy * dy + dz * dz)));
+    return std::max(0.0, zone_half_depth_m + ego_half_length_m - reach_m + kCarlaStopSignLaneLineMarginM);
+}
+
+std::expected<CarlaStopSignLines, std::string> carla_stop_sign_lane_lines(
+    const std::vector<CarlaStopSignGeometry> &signs, const CarlaTransform &transform, double ego_half_length_m,
+    double zone_half_depth_m) {
+    if (!(std::isfinite(ego_half_length_m) && ego_half_length_m > 0.0 && std::isfinite(zone_half_depth_m)
+          && zone_half_depth_m > 0.0)) {
+        return std::unexpected(std::format("stop sign lines across the lane: the ego's half length ({}) and the stop "
+                                           "zone's half depth ({}) must be positive metres",
+                                           ego_half_length_m, zone_half_depth_m));
+    }
+    CarlaStopSignLines result;
+    for (const CarlaStopSignGeometry &sign : signs) {
+        if (!(std::isfinite(sign.lane_width) && sign.lane_width > 0.0)) {
+            return std::unexpected(std::format("stop sign {}: the route message gives no lane width (an agent from "
+                                               "before 2026-12-11), which COSIM_STOP_SIGN_LANE_LINES=1 needs",
+                                               sign.id));
+        }
+        const double lane_yaw = py::radians(sign.lane[3]);
+        const double along_x = std::cos(lane_yaw), along_y = std::sin(lane_yaw);
+        const double across_x = -along_y, across_y = along_x;  // carla_stop_sign_lines' across, so the same end first
+        const double shift_m = carla_stop_sign_lane_line_shift_m(sign, ego_half_length_m, zone_half_depth_m);
+        const double mid_x = sign.lane[0] + shift_m * along_x, mid_y = sign.lane[1] + shift_m * along_y;
+        const double half_width = 0.5 * sign.lane_width;
+        const auto left = transform.loc_to_bin(mid_x - half_width * across_x, mid_y - half_width * across_y);
+        const auto right = transform.loc_to_bin(mid_x + half_width * across_x, mid_y + half_width * across_y);
+        const double line_z = transform.z_to_bin(sign.lane[2]);
+        for (double value : {left.first, left.second, line_z, right.first, right.second, line_z}) {
+            result.lines.push_back(static_cast<float>(value));
+        }
+        result.headings.push_back(static_cast<float>(CarlaTransform::yaw_to_bin(sign.lane[3])));
+    }
+    return result;
+}
+
 std::optional<int> carla_light_state(const std::string &name) {
     if (name == "Red") return 1;
     if (name == "Yellow") return kCarlaLightYellow;

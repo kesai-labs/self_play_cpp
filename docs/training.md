@@ -86,7 +86,16 @@ files load in the evaluations, which read the key from the run's `config_full.ya
 it). Jerk, comfort thresholds and the positive cap are unchanged. In the evaluations every agent's limit is 5 unless a
 co-simulation names its car's: the CARLA server's `COSIM_BRAKE_LIMIT_MPS2` (`eval/README.md`, "CARLA Town13 validation"),
 7 for CARLA 0.9.15's cars (`eval/cosim/README.md`, "What CARLA 0.9.15's vehicles brake at full pedal"). Why: the cars of
-Town13's HardBreakRoute stop harder than any car of the training (section 12). No full run yet.
+Town13's HardBreakRoute stop harder than any car of the training (section 12). Its full run is `k_0161_1000`.
+
+`env.accel_scale_random_max=<C_acc>` (ours; user, 2026-12-11; default null, the reference's draw of C_acc from 0.666 to 1.5;
+`sim/README.md`, "The range of the acceleration limit") moves the top of C_acc, the factor on the positive acceleration cap
+of 2.5 m/s² that every agent draws and is shown: the upper half of the draw is U(1, the value) instead of U(1, 1.5), and the
+column is scaled over [0.666, the value], so it is another model (the same inputs, another scale). Jerk, comfort thresholds and
+the braking limit are unchanged. In the evaluations C_acc is 1 unless a co-simulation names its car's: the CARLA server's
+`COSIM_ACCEL_LIMIT_MPS2` in m/s², up to 2.5 × the value, 6.1 for CARLA 0.9.15's ego (`eval/cosim/README.md`, "What CARLA
+0.9.15's vehicles accelerate at full throttle"). Why: at C_acc 1.5 the strongest request still gives the CARLA ego only 0.73
+to 0.86 throttle from 2.6 to 17 m/s. Its full run is `k_0162_1000` (3.0 on `k_0161_1000`'s settings).
 
 `env.human_pose_reward=<per second>` (ours; user, 2026-12-09; default 0, off; `sim/README.md`, "The human's pose in log
 replay") pays a log-replay ego for being where the human of its log is at the same step: the rate at the logged pose,

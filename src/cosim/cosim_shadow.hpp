@@ -71,13 +71,21 @@ struct CosimSettings {
     // CARLA's car on 0.1 % (eval/cosim/README.md, "The reverse gear"), and training's heading never does. Faded in
     // forwards, the heading does not jump where the car starts or stops. false: the travel heading at every speed.
     bool slip_forward_only = false;
+    // COSIM_STOP_SIGN_LANE_LINES (ours, not in the reference; on for Town13 validation): a stop sign's line spans its
+    // driving lane, as the training maps' lines do, and lies 0.3 m (Town13) past the trigger centre along the lane,
+    // so that a standstill the shadow env counts is one Leaderboard 2.0 counts (cosim_bridge.hpp
+    // carla_stop_sign_lane_lines). false: the reference's line through the trigger centre as wide as the trigger
+    // volume's reported extent, which CARLA 0.9.15 turns with the road's direction: on Town13 0.02 to 3.4 m wide on
+    // lanes of 2.75 m, and on its lines of 0.15 and 0.21 m the ego ran the sign in every pass of job 14998.
+    bool stop_sign_lane_lines = false;
     // COSIM_BRAKE_LIMIT_MPS2 (ours; sim/README.md "The braking limit per agent"): the ego's strongest braking that the
     // policy is told and the shadow env allows, m/s^2; unset or empty: the reference's 5. Needs a run trained with
     // env.brake_limit_random_max_mps2, within its range.
     std::optional<double> brake_limit_mps2;
     // COSIM_ACCEL_LIMIT_MPS2 (ours, not in the reference): the ego's positive acceleration cap that the shadow env
     // allows and the policy is told, m/s^2, as the conditioning coefficient C_acc = it / 2.5 that every run's agents
-    // draw from [0.666, 1.5] and are shown; unset or empty: C_acc 1, the reference's 2.5 m/s^2. Within [1.665, 3.75].
+    // draw from [0.666, 1.5] and are shown; unset or empty: C_acc 1, the reference's 2.5 m/s^2. Within the run's
+    // trained range: [1.665, 3.75], or up to 2.5 x env.accel_scale_random_max for a run trained with that key.
     // At 2.5 the strongest request reaches throttle 0.64 to 0.73 between 2.6 and 17 m/s on the Leaderboard 2.0 ego,
     // whose full throttle gives 5 to 7 m/s^2 there (eval/cosim/README.md, "What CARLA 0.9.15's vehicles accelerate at
     // full throttle").

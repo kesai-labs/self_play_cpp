@@ -293,6 +293,8 @@ TEST_CASE(validation_rejects_what_the_reference_rejects) {
         {[](SimEnvConfig &c) { c.conditioning_speed_scale = 0.9; }, "conditioning_speed_scale"},
         {[](SimEnvConfig &c) { c.brake_limit_random_max_mps2 = {true, 5.0}; }, "brake_limit_random_max_mps2"},
         {[](SimEnvConfig &c) { c.brake_limit_random_max_mps2 = {true, 20.5}; }, "brake_limit_random_max_mps2"},
+        {[](SimEnvConfig &c) { c.accel_scale_random_max = {true, 1.5}; }, "accel_scale_random_max"},
+        {[](SimEnvConfig &c) { c.accel_scale_random_max = {true, 4.5}; }, "accel_scale_random_max"},
         {[](SimEnvConfig &c) { c.init_step_min_horizon = 0; }, "stagger_first_episode"},
         {[](SimEnvConfig &c) { c.init_step_min_horizon = c.scenario_length + 1; }, "stagger_first_episode"},
         {[](SimEnvConfig &c) { c.spawn_lateral_offset_max_frac = 1.5; }, "spawn_lateral_offset_max_frac"},
@@ -552,6 +554,56 @@ TEST_CASE(the_cosim_accel_scale_is_every_agents_c_acc_within_the_trained_range) 
     CHECK_EQ(sim_map_cache_live_count(), 0);
 }
 
+// env.accel_scale_random_max (ours, sim/README.md "The range of the acceleration limit"): training draws C_acc up to the
+// key, and a co-simulation may name a C_acc up to it; without the key the reference's top of 1.5 holds. The layout is
+// the reference's: only the C_acc column's scale changes.
+TEST_CASE(the_range_of_the_acceleration_limit_reaches_the_training_draw_and_the_cosim) {
+    SimEnvConfig config = small_config(24);
+    config.num_maps = 1;
+    config.accel_scale_random_max = {true, 3.0};
+    CHECK(validation_error(config).empty());
+    SimObservationLayout reference{}, wide{};
+    SimEnvConfig plain_config = config;
+    plain_config.accel_scale_random_max = {false, 0.0};
+    sim_observation_layout(&plain_config, &reference);
+    sim_observation_layout(&config, &wide);
+    CHECK_EQ(wide.row_float_count, reference.row_float_count);
+    const std::vector<std::string> maps = {reference_map("opendrive__Town01.bin")};
+    std::string error;
+
+    Buffers training_buffers(config);
+    SimVecEnv *training = create_vec_env(config, maps, 3, training_buffers, &error);
+    REQUIRE(training != nullptr);
+    sim_vec_env_reset(training, nullptr);
+    const std::vector<float> drawn = c_acc_coefficients(training, config.num_goals);
+    CHECK(!drawn.empty());
+    for (float value : drawn) CHECK(value >= 1.0f / 1.5f && value <= 3.0f);
+    sim_vec_env_destroy(training);
+
+    config.reward_randomization = false;
+    Buffers cosim_buffers(config);
+    const SimCosimSettings carla{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 6.1 / 2.5,
+                                 .brake_limit_mps2 = 0.0};
+    SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, carla, cosim_buffers, &error);
+    REQUIRE(cosim != nullptr);
+    sim_vec_env_reset(cosim, nullptr);
+    const std::vector<float> told = c_acc_coefficients(cosim, config.num_goals);
+    CHECK(!told.empty());
+    for (float value : told) CHECK_EQ(value, static_cast<float>(6.1 / 2.5));
+    sim_vec_env_destroy(cosim);
+
+    Buffers refused_buffers(config);
+    SimCosimSettings outside = carla;
+    outside.conditioning_accel_scale = 3.1;
+    CHECK(create_cosim_vec_env(config, maps, 3, outside, refused_buffers, &error) == nullptr);
+    CHECK(contains(error, "conditioning_accel_scale must be within the trained C_acc range"));
+    config.accel_scale_random_max = {false, 0.0};  // 2.44 is beyond the reference's 1.5
+    Buffers untrained_buffers(config);
+    CHECK(create_cosim_vec_env(config, maps, 3, carla, untrained_buffers, &error) == nullptr);
+    CHECK(contains(error, "conditioning_accel_scale must be within the trained C_acc range"));
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}
+
 // env.brake_limit_random_max_mps2 (ours, sim/README.md "The braking limit per agent"): null is the reference's layout;
 // a value adds one column after the 18 reward coefficients, which is one more input of the network's context encoder.
 TEST_CASE(the_brake_limit_adds_one_coefficient_column_to_the_layout) {
@@ -659,6 +711,7 @@ TEST_CASE(the_cosim_constants_are_the_bindings) {
     CHECK(constants.steering_limit > 0.0);
     CHECK_EQ(constants.accel_scale_min, static_cast<double>(0.666f));  // REWARD_BOUNDS[REWARD_COEF_ACC]
     CHECK_EQ(constants.accel_scale_max, 1.5);
+    CHECK_EQ(constants.stop_sign_trigger_half_depth_m, static_cast<double>(1.7f));  // STOP_SIGN_TRIGGER_HALF_DEPTH_M
 }
 
 TEST_CASE(unloadable_maps_fail_creation_cleanly) {

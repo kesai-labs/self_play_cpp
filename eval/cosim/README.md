@@ -71,7 +71,8 @@ VehicleOpensDoorTwoWays, which CARLA's bounding boxes do not show). One of the s
 `env.brake_limit_random_max_mps2` what its car can brake and lets the shadow env brake that hard (`src/cosim/README.md`;
 CARLA's cars brake at about 7 m/s^2 at full pedal, "What CARLA 0.9.15's vehicles brake at full pedal" below), and
 `COSIM_ACCEL_LIMIT_MPS2` (not in the reference; unset: its 2.5 m/s^2, C_acc 1) tells any run what its car can
-accelerate at, as the C_acc every run is trained with, within [1.665, 3.75] ("What throttle the policy's strongest
+accelerate at, as the C_acc every run is trained with, within the run's trained range: [1.665, 3.75], or up to 2.5 ×
+`env.accel_scale_random_max` for a run trained with that key ("What throttle the policy's strongest
 request gives" below).
 
 **Static props: the box a prop is sent with is not CARLA's.** CARLA 0.9.15 reports the bounding box of a static
@@ -269,6 +270,62 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   m/s² the policy cannot ask for without a C_acc above its trained range, which the simulator refuses. Braking needs
   no such setting: with `COSIM_BRAKE_LIMIT_MPS2=7` the strongest request gives brake 1.0 in every gear (from
   -6.55 m/s² on), and the car brakes 7 m/s² and more at full pedal at every speed (above).
+- **The C_acc range that would cover the ego** (worked out 2026-12-11; `k_0162_1000` trains C_acc up to 3.0 with
+  `env.accel_scale_random_max`, `sim/README.md` "The range of the acceleration limit"). Its full throttle by speed band (above) in units of 2.5 m/s²: 1.56 at 0 to 5 m/s, 2.44 at 5 to
+  10, 2.40 at 10 to 15, 1.68 at 15 to 20, 1.36 at 20 to 25, 1.08 at 25 to 30, 0.92 at 30 to 35, 0.88 at 35 to 40;
+  its 7.5 m/s² peaks and the pedal map's 7.3 m/s² at full throttle at the top of gear 2 are 3.0. So the top of the
+  range would be about 2.5 (3.0 for the peaks), and the bottom could stay at 0.666 for this car (1.67 m/s², below its
+  2.2 at 40 m/s); the reference's draw, half in U(1/a, 1) and half in U(1, a), makes it 0.4 for a top of 2.5. A cap
+  that is the same at every speed overstates the car above about 12 m/s, where its constant power (75 W/kg) gives
+  less than 6.1 m/s²: min(2.5 × C_acc, 75 W/kg / v) with C_acc 2.45 is within 0.2 m/s² of every band from 5 m/s on.
+  Two other limits would hold the policy below the range: the jerk model reaches 6 m/s² in 1.5 s (4 m/s³), and the
+  comfort term counts every step above 3 m/s² (`COMFORT_ACCEL_THRESHOLD_MPS2`) at the α_comfort the policy is shown,
+  0.05 in the CARLA evaluations (training draws U(0, 0.1)).
+- **The comfort thresholds against nuPlan's comfort limits** (nuplan-devkit's
+  `nuplan/planning/script/config/common/simulation_metric/low_level/ego_*_statistics.yaml`, read 2026-12-11). nuPlan:
+  longitudinal acceleration -4.05 to 2.40 m/s², lateral 4.89 m/s², longitudinal jerk 4.13 m/s³, jerk magnitude
+  8.37 m/s³, yaw rate 0.95 rad/s, yaw acceleration 1.93 rad/s². Training's comfort term: |longitudinal| and |lateral|
+  acceleration above 3.0 m/s², |jerk| above 5.0 m/s³. Positive acceleration and jerk are already above nuPlan's limits,
+  so neither can be raised within them (user, 2026-12-11: "If not we keep them"; `docs/decisions.md`); braking (4.05)
+  and lateral acceleration (4.89) could be, with the threshold split by sign. The nuPlan evaluation caps the ego at
+  2.30 m/s² itself (C_acc 0.9216, `kNuplanEgoAccelCapMps2`).
+- **What real cars accelerate at** (published numbers, collected 2026-12-11; the user: "did our past research into the
+  distribution for real cars give a hint on the maximum acceleration limit for different types of cars? If not look up
+  the numbers and document some". It had not: the sweeps above are CARLA's vehicles only.)
+  - *Passenger cars of 1995 to 2001, measured* (M. C. Snare, "Dynamics model for predicting maximum and typical
+    acceleration rates of passenger vehicles", MSc thesis, Virginia Tech 2002, under H. Rakha,
+    https://vtechworks.lib.vt.edu/handle/10919/34779: 13 vehicles from a subcompact to an SUV, a pickup and a minivan,
+    full throttle from a stop on the Smart Road, GPS at 1 Hz). Power over mass with the occupants 36 W/kg (Geo Metro,
+    41 kW, 1,130 kg) to 89 W/kg (BMW 740i, 210 kW, 2,370 kg), most 55 to 66 W/kg (its Table 4-2). From a stop they
+    reach 2.6 to 3.3 m/s², held by traction to 50 to 55 km/h (its model: 9.81 m/s² × the driven axle's share of the
+    mass, 0.38 to 0.72, × a friction coefficient of 0.6 on good asphalt), then falling as at constant power: the
+    Saturn SL (75 W/kg) 2.65 m/s² to 55 km/h and 1.9 at 72 km/h (Table 4-3), the Ford Taurus (55 W/kg) 3.3 m/s² at 20
+    to 30 km/h, 1 at 100 km/h and 0.5 at 130 to 150 km/h (Figure 4-10). Constant power fits 10 of the 13 with R² above
+    0.93. Drivers use 0.60 of the maximum on average (normally distributed, standard deviation 0.08; its 20 drivers
+    0.50 to 0.85).
+  - *Cars on sale now, from their 0 to 100 km/h times* (the average acceleration is 27.8 m/s over the time, 26.8 m/s
+    to 60 mph; the peak at low speed is higher: CARLA's ego 7.5 m/s² against its average of 4.2). Economy cars and
+    compact SUVs 7 to 9 s to 60 mph (3.0 to 3.8 m/s²), family sedans and mainstream SUVs 5.5 to 7.5 s (3.6 to 4.9),
+    sporty compacts 5 to 6 s (4.5 to 5.4) (motorbiscuit.com, "What is a respectable 0 to 60 mph time", and
+    engineerfix.com, "What is the average 0-60 time for a car?"); 122 models on sale in Europe reach 100 km/h in 5.0 s
+    or less (5.6 m/s² and more), the quickest in 2.3 s (12 m/s²) (cars-data.com, "Cars that do 0-100 under 5
+    seconds"); electric cars bring such times to mainstream classes, the Volvo EX30 Twin Motor Performance 3.7 s (7.5
+    m/s², volvocars.com) and a Porsche Taycan wagon measured at 4.1 s (6.8 m/s², whichcar.com.au); a small SUV claimed
+    at 9.3 s took 10.4 s in a test (2.7 m/s²).
+  - *Heavy vehicles and the rest.* A single-unit truck reaches about 1.4 m/s² (4.7 ft/s²) against 2.6 to 2.9 m/s² (8.5
+    to 9.5 ft/s²) for the passenger cars of the same drive-cycle study (arXiv 2003.07861, "Longitudinal control of
+    vehicles in traffic microsimulation"); transit vehicles are designed for 0.9 m/s² (3 ft/s², TxDOT Roadway Design
+    Manual, 22.3.4); in mixed traffic in India the largest accelerations seen were 1.0 m/s² for trucks, 1.95 for
+    two-wheelers, 2.23 for diesel and 2.87 for petrol cars (Bokare and Maurya 2017, as quoted on endless-sphere.com;
+    the paper itself was not read). Power over mass: a small car 57 W/kg (Ford Fiesta, 66 kW, 1,155 kg) and a pickup
+    117 W/kg (Ford F-Series, 216 kW, 1,846 kg) (the examples of omnicalculator.com's power-to-weight calculator), sports
+    cars about 200 W/kg (Lotus Exige 206, Corvette C6 223; automobile.fandom.com, a fan wiki), hypercars 470 to 1,050
+    W/kg (motor1.com's list in kg/PS, converted); a loaded semi-trailer truck about 10 W/kg (370 kW and 36 t, an
+    estimate without a source).
+  - *In C_acc units* (÷ 2.5 m/s²): trucks and buses 0.36 to 0.56, the cars of 2001 1.05 to 1.3 at their peak, today's
+    family cars 1.4 to 2.0 on average to 100 km/h, sporty and quick electric cars 2.2 to 3.0, CARLA's ego 2.44 at 5 to
+    15 m/s; training draws 0.666 to 1.5. The constant power of real cars (36 to 223 W/kg outside hypercars) is what
+    the cap by power would draw.
 - **Bin frame calibration.** The town bins sit a fraction of a metre off the CARLA frame (Town01 0.28 m, Town02
   0.62 m, Town06 1.2 m along x), so every actor would drive that far off CARLA's lane centre. The server fits the
   translation against CARLA's driving waypoints (`driving_waypoints` of the agent's route message) at init (median

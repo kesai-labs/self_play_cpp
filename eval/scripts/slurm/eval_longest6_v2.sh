@@ -129,7 +129,8 @@
 #                              the ego's positive acceleration cap in m/s^2 that the shadow env allows and the policy
 #                              is told, as the conditioning coefficient C_acc = value / 2.5 that every run is trained
 #                              with (drawn from [0.666, 1.5]); unset: C_acc 1, the reference's 2.5 m/s^2 (not in the
-#                              reference; src/cosim/README.md). Within [1.665, 3.75]: the policy server refuses the
+#                              reference; src/cosim/README.md). Within the run's trained range, [1.665, 3.75] or up to
+#                              2.5 x env.accel_scale_random_max for a run trained with that key: the policy server refuses the
 #                              rest before a CARLA server starts. Set, the results folder's name gets _accel<value>.
 #                              run_info.txt: accel_limit_mps2 (empty: unset)
 #   COSIM_STATIC_PROPS (longest6: 0; town13_val: 1)

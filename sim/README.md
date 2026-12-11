@@ -111,7 +111,8 @@ GigaFlow's jerk model clips every agent's longitudinal acceleration at -5 m/s² 
 policy is not told. So a car ahead never brakes harder than the ego can, and a policy learns gaps and a braking onset that hold
 against such cars only: CARLA's cars stop at 7 m/s² and more at full pedal, and against the scenario that stops them
 (HardBreakRoute of Leaderboard 2.0) run `k_0151_1000` hit the car ahead in 6 of 7 stops from 15 m/s or more with a gap below 2 s
-(`docs/history/town13_val.md`, "Cars ahead that brake hard"; what CARLA's and real cars brake: `eval/cosim/README.md`).
+(`docs/history/town13_val.md`, "Cars ahead that brake hard"; what CARLA's cars brake and accelerate and what real cars
+accelerate: `eval/cosim/README.md`).
 `env.brake_limit_random_max_mps2` (ours, 2026-12-11; null, the default, is the reference's constant) draws the limit per agent.
 User: "Maybe we should set it to random between -5 to -11 and tell the policy about it as an input? then we can configure it at
 inference time to match the CARLA cars physical limits."
@@ -138,6 +139,36 @@ none without the key or without `reward_randomization`, the column's values), `t
 column per agent in training, evaluation and co-simulation, what a co-simulation is refused), `tests/env/test_fast_observations.cpp`
 (the fast path's rows with the key, float32 and float16). Checked on the dev PC (2026-12-11): a training of 12 M steps with the
 key at 11 runs on the FP8 kernels, and `spc_eval` plays and renders its model (`experiments/scratch/brake_limit_check`).
+
+## The range of the acceleration limit
+
+GigaFlow's jerk model caps every agent's positive acceleration at 2.5 m/s² (`ACCEL_LONG_LIMIT[1]`) times its C_acc, a
+reward-conditioning coefficient that training draws per agent and episode from 0.5 U(1/1.5, 1) + 0.5 U(1, 1.5) and shows the
+policy (`REWARD_BOUNDS`, 0.666 to 1.5). So no policy has driven a car stronger than 3.75 m/s², while CARLA's ego gives 6.1 m/s²
+at full throttle from 5 to 15 m/s and today's family cars 3 to 5 (`eval/cosim/README.md`, "What real cars accelerate at").
+`env.accel_scale_random_max` (ours, 2026-12-11; null, the default, is the reference's draw) moves the top of the range. User:
+"ok lets design a new training ablation based on the higher limit", and to the design: "ok implement k_0162_1000".
+- **The draw.** With `reward_randomization` the lower half stays U(1/1.5, 1) and the upper half is U(1, the key) instead of
+  U(1, 1.5), with the same two draws from the sub-environment's generator (`sample_accel_scale`, called by
+  `generate_reward_coefs`), so the episode's random stream is the reference's and only the values of the upper half
+  change. At 3.0 the caps span 1.67 to 7.5 m/s², and 37.5 % of the agents get more than the old top. The value must be above
+  1.5 and at most 4 (10 m/s², about what a car's tyres give).
+- **The observation.** The same column, scaled over [0.666, the key] instead of [0.666, 1.5] (`reward_coef_bounds`, read by
+  `write_reward_target_obs` and the fast path): the layout is the reference's, but a model trained with the key reads the
+  column on another scale, so it is another model, and its evaluations read the key from its `config_full.yaml`.
+- **The dynamics and the co-simulations.** `move_dynamics` caps at 2.5 m/s² × C_acc as before; the jerk stays 4 m/s³ times
+  C_throttle, so 7.5 m/s² is 1.9 s away. Without `reward_randomization` (the evaluations) C_acc is
+  `conditioning_accel_scale`, 1 unless a co-simulation names another, which `sim_vec_env_create_cosim` accepts up to the
+  key (up to 1.5 without it); the CARLA server's `COSIM_ACCEL_LIMIT_MPS2` names it in m/s² (`src/cosim/README.md`).
+- **Not touched.** The comfort term still counts every step above 3 m/s² (nuPlan allows 2.40, `docs/decisions.md`), IDM
+  and PDM keep their own limits, and log replay's ego draws C_acc as self-play's agents do.
+
+Tests: `c_tests/test_drive_dynamics.c` (the reference's draw value for value without the key; with it the lower half and the
+generator's state unchanged, the range, the shares below 1 and above 1.5, the observation's bounds, full throttle reaching
+7.5 m/s² with the reference's jerk), `tests/sim/test_sim_api.cpp` (refused values, the layout, the draw in training, what a
+co-simulation may name with and without the key), `tests/env/test_fast_observations.cpp` (the fast path's rows with the key,
+float32 and float16), `tests/config/test_trainer_config.cpp` (default, override, both files, refused values),
+`tests/cosim/test_cosim_shadow.cpp` (`COSIM_ACCEL_LIMIT_MPS2` up to 7.5 m/s² for a run trained with 3.0).
 
 ## CaRL reward mode
 

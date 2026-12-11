@@ -8,6 +8,7 @@ base_max_speed_mps float 0x1.4000000000000p+4
 max_speed_mps null null
 conditioning_speed_scale float 0x1.0000000000000p+1
 brake_limit_random_max_mps2 null null
+accel_scale_random_max null null
 spawn_lateral_offset_max_frac float 0x1.0000000000000p+0
 spawn_heading_max_deg float 0x1.e000000000000p+4
 pose_noise_xy_m float 0x1.999999999999ap-6

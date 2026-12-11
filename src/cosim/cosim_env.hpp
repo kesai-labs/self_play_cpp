@@ -56,8 +56,8 @@ struct CosimEnvSetup {
 // outside the run's trained C_vel range [base / scale, base * scale] (cosim_max_speed_mps) and a partner slot count
 // below 1, with the reference's messages, and (ours) a braking limit outside the run's trained range
 // [5, env.brake_limit_random_max_mps2], or any for a run trained without that key, an acceleration cap outside the
-// trained C_acc range times 2.5 m/s^2 ([1.665, 3.75]), and a size margin or a standstill deadband below 0 or not
-// finite.
+// run's trained C_acc range times 2.5 m/s^2 ([1.665, 3.75], or up to 2.5 x env.accel_scale_random_max), and a size
+// margin or a standstill deadband below 0 or not finite.
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
                                                                 const CosimCarlaSettings &settings);
 

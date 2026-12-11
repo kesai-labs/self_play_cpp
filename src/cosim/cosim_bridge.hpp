@@ -113,6 +113,9 @@ struct CarlaStopSignGeometry {
     std::array<double, 3> center{}, extent{};
     double yaw_deg = 0.0;
     std::array<double, 4> lane{};  // x, y, z, yaw_deg of the driving-lane waypoint under the centre
+    // the width of that driving lane there (m); 0: not sent (not in the reference's message; eval/cosim/carla_agent.py
+    // sends it since 2026-12-11, for carla_stop_sign_lane_lines)
+    double lane_width = 0.0;
 };
 // stop_sign_lines: the bin-frame lines (float32 [K][6]) and headings (float32 [K]) for set_stop_signs.
 struct CarlaStopSignLines {
@@ -121,6 +124,36 @@ struct CarlaStopSignLines {
 };
 CarlaStopSignLines carla_stop_sign_lines(const std::vector<CarlaStopSignGeometry> &signs,
                                          const CarlaTransform &transform);
+
+// Not in the reference (COSIM_STOP_SIGN_LANE_LINES, cosim_shadow.hpp): stop lines that span their lanes, as the
+// training maps' do, placed where Leaderboard 2.0 counts the stop the shadow env counts.
+// - The width. CARLA 0.9.15 reports the trigger volume of an OpenDRIVE stop sign as a box along the world's axes whose
+//   extent is its lane-aligned box's half sizes (1.5 m along the lane, a quarter of the lane's width across) turned by
+//   the lane's yaw, and the agent sends the sign actor's yaw, not the box's: carla_stop_sign_lines spans 0.02 to
+//   3.4 m on Town13's 2.75 m lanes, by the road's direction. The shadow env makes a sign the ego's target only while
+//   the ego's centre passes within 1.2 half lines of the line's middle: on the lines of 0.15 and 0.21 m of job 14998
+//   it never did, so the policy was shown a stop sign of no state and drove through, 8 times in 8 (eval/cosim/
+//   README.md, "Stop signs"). Here the line spans the lane's width, centred on the lane point under the trigger
+//   centre, across the lane's heading at its height.
+// - The place. RunningStopTest counts a standstill while the ego's lane point is within 4 m (3D) of the trigger
+//   centre; the shadow env counts one while the ego's box overlaps the zone of the line +- zone_half_depth_m along
+//   the lane, from the ego's centre zone_half_depth_m + its half length before the line on. Through the trigger
+//   centre that earliest standstill lies 0.145 m outside the leaderboard's 4 m for its 4.89 m car (job 14998, route 16
+//   seed 0: a standstill 4.00 m before the line, booked as a stop sign run). The line is moved forward along the lane
+//   until that standstill lies kCarlaStopSignLaneLineMarginM inside: by carla_stop_sign_lane_line_shift_m.
+inline constexpr double kCarlaStopSignProximityM = 4.0;  // RunningStopTest.PROXIMITY_THRESHOLD (Leaderboard 2.0)
+inline constexpr double kCarlaStopSignLaneLineMarginM = 0.15;
+// How far the sign's line is moved forward along its lane from the lane point under its trigger centre (>= 0):
+// zone_half_depth_m + ego_half_length_m - sqrt(4^2 - d^2) + kCarlaStopSignLaneLineMarginM, where d is the trigger
+// centre's 3D distance from that lane point (0 on Town13, up to 1.7 m in the towns of longest6, whose trigger centres
+// lie off the lane), so that sqrt(4^2 - d^2) is how far before the lane point the leaderboard's 4 m begin.
+double carla_stop_sign_lane_line_shift_m(const CarlaStopSignGeometry &sign, double ego_half_length_m,
+                                         double zone_half_depth_m);
+// The lines and headings for set_stop_signs, as carla_stop_sign_lines gives them but for the width and the place; a
+// sign without a lane width is refused (an agent from before the setting).
+std::expected<CarlaStopSignLines, std::string> carla_stop_sign_lane_lines(
+    const std::vector<CarlaStopSignGeometry> &signs, const CarlaTransform &transform, double ego_half_length_m,
+    double zone_half_depth_m);
 
 // carla.TrafficLightState name -> the simulator's light state (UNKNOWN 0, RED 1, YELLOW 2, GREEN 3, OFF 4)
 inline constexpr int kCarlaLightYellow = 2;

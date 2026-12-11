@@ -1928,7 +1928,7 @@ afterward you can queue a third eval of that model."
   7 m/s²) needs a training whose C_acc range reaches it, or the cap by power, which the user named an ablation of its
   own. Not changed: the jerk scale C_throttle (0.8 to 1.25 in training, 1.0 here; the user: no jerk scaling for now)
   and the pedal map's gains (the reference's, every longest6 number was driven with them).
-- **The change** (uncommitted): the policy server's `COSIM_ACCEL_LIMIT_MPS2` (`CosimSettings::accel_limit_mps2`,
+- **The change** (commit b740e2a): the policy server's `COSIM_ACCEL_LIMIT_MPS2` (`CosimSettings::accel_limit_mps2`,
   `CosimCarlaSettings`; unset: C_acc 1) sets `SimCosimSettings.conditioning_accel_scale` to the value / 2.5 and refuses
   a value outside [1.665, 3.75] before a CARLA server starts (`SimCosimConstants` exports the C_acc range for it); it
   prints a start-up line when set and `--print-settings` writes `accel_limit_mps2` into `run_info.txt`.
@@ -1944,4 +1944,47 @@ afterward you can queue a third eval of that model."
   `experiments/scratch/accel_cap/accel_cap.patch`, the 17 changed files checked by `accel_cap.files.sha256`), the model
   copy `experiments/scratch/town13_tryout/k_0161_1000`, so that the run's wandb page keeps 15024's result; no wandb
   report. It waits for job 15026 (`tools/cluster_build_test.sbatch` in the tree on `rtx-06`, 90 minutes at most: the
-  build and the whole suite). Its control is job 15024 (brake 7, C_acc 1, the same harness of 4c2efd3).
+  build and the whole suite; it passed in 14 min 41 s, 110 of 110 tests, `eval_python_tests` skipped without
+  `toolchain/python` on the cluster, the build without a warning under `-Werror`). Its control is job 15024 (brake 7,
+  C_acc 1, the same harness of 4c2efd3). The user
+  committed the change as b740e2a and pulled it on the cluster before the job started; at 21:47 the tree differed
+  from the clone in four documentation files only (`diff`), so the job runs the commit's code, and was left in its
+  place in the queue. The user, after the proposal: "Ok note that down as potential future ablation" (a training whose
+  C_acc range reaches the car's 5 to 7 m/s², or the cap by power; `docs/decisions.md`) and "Queue an ablation with
+  brake limit 7 m/s², acceleration limit 3.75 m/s² (C_acc 1.5)": job 15027 is that ablation.
+- **What real cars can do, and nuPlan's comfort limits** (user, 2026-12-11: "As for the comfort penalty can we raise it
+  while still staying within the nuPlan comfort limits? If not we keep them. Also did our past research into the
+  distribution for real cars give a hint on the maximum acceleration limit for different types of cars? If not look up
+  the numbers and document some"). The earlier sweeps measured CARLA's vehicles only, and `sim/README.md` pointed to
+  real cars' braking that was never written down (the pointer is corrected). Published numbers, with their sources, and
+  nuPlan's comfort limits read from the nuplan-devkit of the cluster: `eval/cosim/README.md`, "What real cars accelerate
+  at" and "The comfort thresholds against nuPlan's comfort limits". Positive acceleration (nuPlan 2.40 m/s²) and jerk
+  (4.13 m/s³) are already below training's 3.0 and 5.0, so the comfort thresholds stay (`docs/decisions.md`). The
+  search: three web searches; of the three pages read by a sub-agent the FDOT report was gone (HTTP 404) and the bus
+  study behind a cookie wall; the Virginia Tech thesis was read from its PDF.
+- **The training ablation, designed** (user: "ok lets design a new training ablation based on the higher limit", "base
+  should be 161"; waiting for the user's word): `k_0162_1000`, `k_0161_1000`'s command (b740e2a's training code is
+  0b528ac's) with a new key `env.accel_scale_random_max=3.0` and nothing else. The key moves the top of C_acc's draw
+  from 1.5 to 3.0: half the agents keep U(0.667, 1), the other half draw U(1, 3.0) instead of U(1, 1.5), so the caps
+  span 1.67 to 7.5 m/s² (CARLA's ego 6.1 sits inside the range, not at its edge; 37.5 % of the agents get more than
+  the old top), with the same draws from the generator, and the observation scales C_acc over [0.666, 3.0], so it is
+  another model. The co-simulations check `COSIM_ACCEL_LIMIT_MPS2` against the run's range. Not changed: the comfort
+  thresholds, the jerk (6 m/s² is 1.5 s away), the braking draw U(5, 11). Evaluations: nuPlan and self-play in the
+  job as for `k_0161_1000`; AlpaSim; longest6 v2 and Town13 each at brake 7 with 6.1 m/s² (C_acc 2.44, reporting to
+  wandb) and with 2.5 m/s² (C_acc 1, the training change alone against jobs 15009 and 15024, no report).
+- **`k_0162_1000`, implemented and queued** (user, 2026-12-11: "ok implement k_0162_1000 and queue the training run").
+  The key `env.accel_scale_random_max` (uncommitted): `SimEnvConfig`, the draw `sample_accel_scale` and the range in
+  `reward_coef_bounds` (`drive.h`), the checks of `sim.c` and `env_config.cpp` (above 1.5, at most 4), the co-simulation
+  check of `sim_vec_env_create_cosim` and of `cosim_carla_env_setup` against the run's top, one line in each config golden
+  (`config*.yaml`, `env_yaml_defaults.txt`, the wandb configs), tests in `test_drive_dynamics.c`, `test_sim_api`,
+  `test_fast_observations`, `test_trainer_config` and `test_cosim_shadow` (`sim/README.md`, "The range of the
+  acceleration limit"). On the dev PC: `test_wandb_config_golden.py` passes with the edited goldens, and every changed C
+  and C++ file compiles with the build's flags (`-fsyntax-only`, `-Werror`); nothing was built there (the user's
+  desktop). The tree `experiments/scratch/trees/accel_range` (b740e2a with `accel_range.patch`, 39 files checked by
+  `accel_range.files.sha256`), and `experiments/scratch/accel_range/submit.sh` queued at 22:28: check 15029
+  (`check.sbatch`: build, whole suite, `--print-config`, three epochs of the run's settings on one GPU of `rtx-06`, the
+  key recorded at 3.0), run 15030 behind it (`k_0161_1000`'s submit line with `env.accel_scale_random_max=3.0`,
+  `wandb_group=accel_range`, tag `nuplan90_nurec10_brake_limit_5_11_cacc_3_300b_7gpu`, the store's absolute path),
+  and behind the run longest6 v2 15031 and Town13 15032 at brake 7 with 6.1 m/s² (reporting), AlpaSim 15033, longest6
+  v2 15034 and Town13 15035 at brake 7 alone (no report). Town13 jobs 15025 and 15027 were queued first and need
+  `rtx-06`'s memory too, so the check and the run are likely to wait for them.

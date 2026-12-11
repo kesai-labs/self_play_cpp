@@ -486,6 +486,15 @@ TEST_CASE(the_brake_limit_column_equals_the_references) {
     CHECK_EQ(differing_steps_with_float16_transport(config, 12, 300), 0);
 }
 
+TEST_CASE(the_c_acc_column_over_the_wider_range_equals_the_references) {
+    // ours (sim/README.md "The range of the acceleration limit"): with env.accel_scale_random_max the agents' C_acc
+    // reaches the key and its column is scaled over [0.666, the key], in both paths and both transports
+    SimEnvConfig config = base_config();
+    config.accel_scale_random_max = {true, 3.0};
+    check_identical(config, 13, 300, "range of the acceleration limit");
+    CHECK_EQ(differing_steps_with_float16_transport(config, 14, 200), 0);
+}
+
 TEST_CASE(the_human_pose_columns_equal_the_references) {
     // ours (sim/README.md "The human's pose in log replay"): with env.human_pose_reward on, every row ends in the
     // value head's columns for the logged human's pose, alone (seven, or one for `flag`) and behind the CaRL reward

@@ -143,23 +143,27 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
                 cfg::format_scalar(brake), low, high, cfg::format_scalar(high)));
         }
     }
-    // COSIM_ACCEL_LIMIT_MPS2 (ours): C_acc = the cap / 2.5 m/s^2 inside the trained C_acc range, which every run
-    // draws (sim_vec_env_create_cosim refuses the rest too, after a CARLA server has started)
+    // COSIM_ACCEL_LIMIT_MPS2 (ours): C_acc = the cap / 2.5 m/s^2 inside the run's trained C_acc range, the reference's
+    // [0.666, 1.5] or up to env.accel_scale_random_max (sim_vec_env_create_cosim refuses the rest too, after a CARLA
+    // server has started)
     double accel_scale = 1.0;  // shadow_ego.py leaves conditioning_accel_scale at drive.py's 1.0
     if (settings.accel_limit_mps2) {
         SimCosimConstants constants{};
         sim_cosim_constants(&constants);
+        const double low = constants.accel_scale_min;
+        const double high = run.env.accel_scale_random_max.has_value ? run.env.accel_scale_random_max.value
+                                                                     : constants.accel_scale_max;
         const double cap = *settings.accel_limit_mps2;
         accel_scale = cap / constants.accel_long_max;
-        if (!(constants.accel_scale_min <= accel_scale && accel_scale <= constants.accel_scale_max)) {
-            // the bounds are the simulator's floats: printed as floats, 0.666 and not 0.6660000085830688
+        if (!(low <= accel_scale && accel_scale <= high)) {
+            // the bounds are floats in the simulator: printed as floats, 0.666 and not 0.6660000085830688
             const auto as_float = [](double value) { return static_cast<float>(value); };
             return std::unexpected(std::format(
                 "COSIM_ACCEL_LIMIT_MPS2={} is outside the trained acceleration range [{}, {}] m/s^2 (C_acc [{}, {}] "
                 "times {} m/s^2)",
-                cfg::format_scalar(cap), as_float(constants.accel_scale_min * constants.accel_long_max),
-                as_float(constants.accel_scale_max * constants.accel_long_max), as_float(constants.accel_scale_min),
-                as_float(constants.accel_scale_max), as_float(constants.accel_long_max)));
+                cfg::format_scalar(cap), as_float(low * constants.accel_long_max),
+                as_float(high * constants.accel_long_max), as_float(low), as_float(high),
+                as_float(constants.accel_long_max)));
         }
     }
 

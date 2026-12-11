@@ -78,6 +78,9 @@ _Static_assert(sizeof(Log) % sizeof(float) == 0, "Log must hold only floats");
 static const SimCosimSettings SIM_NO_COSIM = {0, 0, SIM_CONDITIONING_ACCEL_SCALE, 0.0};
 /* env.brake_limit_random_max_mps2 is above -ACCEL_LONG_LIMIT[0] and at most this (twice what a car's tyres give) */
 #define SIM_BRAKE_LIMIT_RANDOM_MAX_CEILING_MPS2 20.0
+/* env.accel_scale_random_max is above C_acc's reference top (REWARD_BOUNDS) and at most this: 4 x 2.5 m/s^2 = 10 m/s^2,
+   about what a car's tyres give */
+#define SIM_ACCEL_SCALE_RANDOM_MAX_CEILING 4.0
 /* Seeds must survive the binding's non-negative int64 conversion (binding.c:19-36). */
 #define SIM_SEED_LIMIT (UINT64_C(1) << 63)
 
@@ -394,6 +397,12 @@ int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t erro
         return sim_fail(error, error_capacity, "brake_limit_random_max_mps2 must be null or above %g and at most %g",
                         (double) -ACCEL_LONG_LIMIT[0], SIM_BRAKE_LIMIT_RANDOM_MAX_CEILING_MPS2);
     }
+    if (c->accel_scale_random_max.has_value
+        && !(c->accel_scale_random_max.value > (double) REWARD_BOUNDS[REWARD_COEF_ACC].max_val
+             && c->accel_scale_random_max.value <= SIM_ACCEL_SCALE_RANDOM_MAX_CEILING)) {
+        return sim_fail(error, error_capacity, "accel_scale_random_max must be null or above %g and at most %g",
+                        (double) REWARD_BOUNDS[REWARD_COEF_ACC].max_val, SIM_ACCEL_SCALE_RANDOM_MAX_CEILING);
+    }
     float max_speed_mps = (float) derived.max_speed_mps;
     if (!(max_speed_mps > 0.0f) || !isfinite(max_speed_mps)) {
         return sim_fail(error, error_capacity, "max_speed_mps must be a positive finite float");
@@ -587,6 +596,7 @@ static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCos
     env->brake_limit_random_max_mps2
         = c->brake_limit_random_max_mps2.has_value ? (float) c->brake_limit_random_max_mps2.value : 0.0f;
     env->brake_limit_eval_mps2 = cosim->brake_limit_mps2 > 0.0 ? (float) cosim->brake_limit_mps2 : -ACCEL_LONG_LIMIT[0];
+    env->accel_scale_random_max = c->accel_scale_random_max.has_value ? (float) c->accel_scale_random_max.value : 0.0f;
     env->goal_reach_requires_speed = (int) c->goal_reach_requires_speed;
     env->parking_goals = (int) c->parking_goal_share.has_value;
     env->parking_goal_share = (float) c->parking_goal_share.value;
@@ -1180,7 +1190,9 @@ SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSe
     }
     /* drive.py:189-194, with the bounds as the binding exports them (float -> double) */
     const double acc_min = (double) REWARD_BOUNDS[REWARD_COEF_ACC].min_val;
-    const double acc_max = (double) REWARD_BOUNDS[REWARD_COEF_ACC].max_val;
+    /* ours: a run trained with env.accel_scale_random_max was trained up to that value */
+    const double acc_max = config->accel_scale_random_max.has_value ? config->accel_scale_random_max.value
+                                                                     : (double) REWARD_BOUNDS[REWARD_COEF_ACC].max_val;
     if (!(acc_min <= cosim->conditioning_accel_scale && cosim->conditioning_accel_scale <= acc_max)) {
         sim_fail(error, error_capacity,
                  "conditioning_accel_scale must be within the trained C_acc range [%.17g, %.17g]. Got: %.17g", acc_min,
@@ -2305,4 +2317,5 @@ void sim_cosim_constants(SimCosimConstants *constants) {
     constants->accel_lat_norm = ACCEL_LAT_LIMIT[1];
     constants->accel_scale_min = REWARD_BOUNDS[REWARD_COEF_ACC].min_val;
     constants->accel_scale_max = REWARD_BOUNDS[REWARD_COEF_ACC].max_val;
+    constants->stop_sign_trigger_half_depth_m = STOP_SIGN_TRIGGER_HALF_DEPTH_M;
 }

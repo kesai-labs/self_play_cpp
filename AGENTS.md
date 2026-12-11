@@ -331,10 +331,10 @@ Open, the newest first:
   0b528ac with `env.brake_limit_random_max_mps2=11`, nuPlan and self-play in the job; behind it longest6 v2 15009 and
   Town13 with `COSIM_BRAKE_LIMIT_MPS2=7` (15024, CPU only, from 4c2efd3), AlpaSim 15011, Town13 15025 unset (the
   control). Then the HardBreakRoute table (`hbr_lead.py`). `docs/history/town13_val.md`, "Cars ahead that brake hard".
-- **The positive acceleration of the CARLA evaluations: C_acc 1.5 is tried on Town13** (user, 2026-12-11). C_acc 1
-  never gives full throttle (at most 0.64 to 0.73 between 2.6 and 17 m/s); the server's new `COSIM_ACCEL_LIMIT_MPS2`
-  (uncommitted) sets C_acc. Job 15027, `k_0161_1000` at 3.75 and brake 7, behind check 15026 (tree `accel_cap`),
-  against 15024. Still to tune, one at a time: a cap by power (an ablation), a braking jerk that grows with the limit.
+- **`k_0162_1000` trains C_acc up to 3.0; Town13 tries C_acc 1.5 on `k_0161_1000`** (user, 2026-12-11).
+  `k_0161_1000` with `env.accel_scale_random_max=3.0` (uncommitted; tree `accel_range`): check 15029, run 15030, evals
+  15031 to 15035 (CARLA at brake 7 with 6.1 m/s², and without, no report). Job 15027: `k_0161_1000` at 3.75 m/s² and
+  brake 7, against 15024. Later: a cap by power, a braking jerk that grows with the limit.
   `docs/history/town13_val.md`, "The acceleration cap in the CARLA evaluations".
 
 - **The first frame of every NuRec replay episode has almost no traffic** (user, 2026-12-09). NuRec's scene files mark

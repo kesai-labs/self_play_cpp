@@ -395,7 +395,10 @@ def light_geometry(lights, carla_map, probe_steps_m, ego_half_length_m):
 
 def stop_sign_geometry(world, carla_map):
     """CARLA-frame dicts per `traffic.stop` actor on a driving lane {id, center, extent, yaw_deg of the trigger volume,
-    lane: [x, y, z, yaw_deg] of the driving-lane waypoint under the centre}."""
+    lane: [x, y, z, yaw_deg] of the driving-lane waypoint under the centre, lane_width: that lane's width there}.
+    lane_width is not in the reference's message: the policy server's COSIM_STOP_SIGN_LANE_LINES draws the line
+    across the lane with it, because CARLA 0.9.15 reports an OpenDRIVE stop sign's trigger volume as a box along the
+    world's axes whose extent is turned by the road's direction (src/cosim/cosim_bridge.hpp)."""
     geometry = []
     for actor in world.get_actors().filter("traffic.stop"):
         actor_transform = actor.get_transform()
@@ -418,6 +421,7 @@ def stop_sign_geometry(world, carla_map):
                     lane_location.z,
                     math.degrees(math.atan2(forward.y, forward.x)),
                 ],
+                "lane_width": waypoint.lane_width,
             }
         )
     return geometry

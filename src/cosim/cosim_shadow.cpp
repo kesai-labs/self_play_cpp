@@ -133,6 +133,9 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
     auto slip_forward_only = env_flag("COSIM_SLIP_FORWARD_ONLY", "0");
     if (!slip_forward_only) return std::unexpected(slip_forward_only.error());
     settings.slip_forward_only = *slip_forward_only;
+    auto stop_sign_lane_lines = env_flag("COSIM_STOP_SIGN_LANE_LINES", "0");
+    if (!stop_sign_lane_lines) return std::unexpected(stop_sign_lane_lines.error());
+    settings.stop_sign_lane_lines = *stop_sign_lane_lines;
     // not in the reference: unset or empty is its 5 m/s^2 (cosim_carla_env_setup checks the run's trained range)
     if (const std::string brake = environment("COSIM_BRAKE_LIMIT_MPS2").value_or(""); !brake.empty()) {
         auto value = python_float(brake);
@@ -389,7 +392,15 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                      line_overrides_.indices.size(), max_shift_m);
     }
     // the shadow env runs on CARLA's trigger volumes: the bin's exported stop lines sit up to 9 m off
-    stop_sign_lines_ = carla_stop_sign_lines(route.stop_signs, transform_);
+    if (settings_.stop_sign_lane_lines) {
+        // ours: across the whole lane, where the leaderboard counts the stop the shadow env counts
+        auto lane_lines = carla_stop_sign_lane_lines(route.stop_signs, transform_, route.ego.extent[0],
+                                                     constants_.stop_sign_trigger_half_depth_m);
+        if (!lane_lines) return std::unexpected(lane_lines.error());
+        stop_sign_lines_ = std::move(*lane_lines);
+    } else {
+        stop_sign_lines_ = carla_stop_sign_lines(route.stop_signs, transform_);
+    }
     const int bin_num_traffic = static_cast<int>(town_map->traffic.size());
     if (sim_cosim_set_stop_signs(worker_->vec_env, static_cast<int>(stop_sign_lines_.headings.size()),
                                  stop_sign_lines_.lines.data(), stop_sign_lines_.headings.data(), &num_traffic_, error,
@@ -397,9 +408,22 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
         != 0) {
         return std::unexpected(std::string(error));
     }
-    std::println("[opengigaflow_agent] stop signs: {} CARLA trigger volumes replace the bin's (traffic elements {} -> "
-                 "{})",
-                 stop_sign_lines_.headings.size(), bin_num_traffic, num_traffic_);
+    if (settings_.stop_sign_lane_lines) {
+        double least_shift_m = 0.0, most_shift_m = 0.0;
+        for (size_t k = 0; k < route.stop_signs.size(); ++k) {
+            const double shift_m = carla_stop_sign_lane_line_shift_m(route.stop_signs[k], route.ego.extent[0],
+                                                                     constants_.stop_sign_trigger_half_depth_m);
+            least_shift_m = k == 0 ? shift_m : std::min(least_shift_m, shift_m);
+            most_shift_m = k == 0 ? shift_m : std::max(most_shift_m, shift_m);
+        }
+        std::println("[opengigaflow_agent] stop signs: {} lines across their lanes, {:.3f} to {:.3f} m past CARLA's "
+                     "trigger volumes (COSIM_STOP_SIGN_LANE_LINES=1), replace the bin's (traffic elements {} -> {})",
+                     stop_sign_lines_.headings.size(), least_shift_m, most_shift_m, bin_num_traffic, num_traffic_);
+    } else {
+        std::println("[opengigaflow_agent] stop signs: {} CARLA trigger volumes replace the bin's (traffic elements {} "
+                     "-> {})",
+                     stop_sign_lines_.headings.size(), bin_num_traffic, num_traffic_);
+    }
     light_bin_indices_by_id_.clear();
     for (size_t i = 0; i < route.lights.size(); ++i) {
         const int64_t id = route.lights[i].id;

@@ -135,6 +135,19 @@ that number:
   todo then to tune later, lets not confound too many things at once"; section 12); a cap by power on the positive
   acceleration is an ablation of its own ("This sounds like it should be a seperate ablation?"); and the first step
   after the implementation is the training run with the limit drawn from 5 to 11 m/s² and nothing else changed.
+- **A training whose positive acceleration reaches the CARLA car's is a potential future ablation** (2026-12-11, to
+  the finding that C_acc 1.5, the most any run is trained with, still leaves the 5 to 7 m/s² that CARLA's ego reaches
+  between 2.6 and 17 m/s out of the policy's reach: "Ok note that down as potential future ablation"): a wider C_acc
+  range in training, or the cap by power of the item above. Nothing is planned. The CARLA evaluations can tell the
+  policy C_acc up to 1.5 (`COSIM_ACCEL_LIMIT_MPS2`, unset: 1); its try-out with brake 7 is Town13 job 15027 ("Queue an
+  ablation with brake limit 7 m/s², acceleration limit 3.75 m/s² (C_acc 1.5)"; `docs/history/town13_val.md`, "The
+  acceleration cap in the CARLA evaluations").
+- **The comfort thresholds are raised only within nuPlan's comfort limits** (2026-12-11, for the training with a
+  higher acceleration limit: "As for the comfort penalty can we raise it while still staying within the nuPlan comfort
+  limits? If not we keep them."). nuPlan allows 2.40 m/s² of positive longitudinal acceleration and 4.13 m/s³ of
+  longitudinal jerk, below training's 3.0 and 5.0 already, so those stay (`eval/cosim/README.md`, "The comfort
+  thresholds against nuPlan's comfort limits"). The training ablation of the higher limit is based on `k_0161_1000`
+  (user: "base should be 161").
 - **The longest6 v2 job asks for what it uses** (2026-12-09, after the Town13 try-outs had shown 0 MiB on the GPUs
   and the user had seen a pending longest6 v2 job wait for 8 of them: "I see that longest6 v2 eval still requests 8
   GPUs why is that?"; to the measurement without a GPU: "ok so update the longest6 eval script for future runs so

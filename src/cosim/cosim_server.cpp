@@ -70,6 +70,11 @@ std::expected<CarlaStopSignGeometry, std::string> stop_sign_from_json(const Json
     geometry.extent = extent;
     geometry.yaw_deg = yaw;
     geometry.lane = lane;
+    // not in the reference's message: the agent sends it since 2026-12-11 (carla_stop_sign_lane_lines needs it)
+    if (const JsonValue *lane_width = json_find(sign, "lane_width"); lane_width != nullptr) {
+        COSIM_TRY(width, number(*lane_width, "stop_sign.lane_width"));
+        geometry.lane_width = width;
+    }
     return geometry;
 }
 
