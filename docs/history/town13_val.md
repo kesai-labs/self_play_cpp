@@ -2104,3 +2104,9 @@ files in `job14998/`, the dump in `stop_signs_*_15028.json`).
   recorded at 3.0. Run 15030 then waited for a 7-GPU node: `rtx-01` held another user's 7-GPU job, `rtx-06` our Town13
   jobs 15024, 15025 and 15027 (queued before it) and another user's one-GPU job (Slurm's estimate at 23:00: a start by
   09:27 from the time limits).
+- **Job 15024's result** (`k_0161_1000` at brake 7 with the harness of 4c2efd3: DS 6.43, route completion 33.70 %;
+  `docs/results.md`, the Town13 item). Against job 14998 the model, four harness settings (`perceived_size_margin_m`,
+  `standstill_jerk_deadband_mps3`, `two_wheeler_size_pad_m`, `slip_forward_only`; their `run_info.txt`) and the told
+  braking limit differ. By seed 16.4, 44.3 and 40.4 % (14998: 12.2, 11.6, 9.8); on seed 0 `k_0151_1000` with most of the
+  new harness had 15.0 % (job 15017). Separating model and harness was offered (a Town13 job of `k_0151_1000` with the
+  harness of 4c2efd3) and declined (user: "no need to seperate them").
