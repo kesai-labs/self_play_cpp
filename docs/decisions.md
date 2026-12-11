@@ -116,6 +116,15 @@ that number:
   AlpaSim keep one pad for both (`eval/cosim/README.md`, "Eval adjustments"). "All the other fixes we did today" is
   this file's reading of the clone's c4025be: the Town13 defaults committed that day, not the size margin and the
   standstill deadband of jobs 15015 and 15017, which were ablations.
+- **Town13 shows the ego its true box and has no standstill deadband** (2026-12-11, after job 15017, the one-seed
+  Town13 validation with both at 0: "i have seen the agent now solve some scenarios that required tight
+  maneuvering. I want to keep this setting as default for now"; asked whether for Town13 only or for every
+  co-simulation: "Town13 only"). `COSIM_PERCEIVED_SIZE_MARGIN_M` and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3`, settings of
+  the policy server whose unset value is the reference's `COSIM_EVAL_OVERRIDES`, 0.2 m and 1.5 m/s^3, which longest6,
+  nuPlan and AlpaSim keep; `eval_longest6_v2.sh` sets 0 and 0 for `BENCHMARK=town13_val` (`eval/README.md`). The
+  two values are not in a run's config but in the overrides every co-simulation applies on top of it, so a default of
+  their own needed code (the user's question: "why are you changing the c++ code and not just the default values in
+  the config?").
 - **The braking limit is drawn per agent and shown to the policy, as an option, and one thing is changed per run**
   (2026-12-11, after route 13 of job 14799 hit the car ahead at six of Town13's hard stops: "Maybe we should set it to
   random between -5 to -11 and tell the policy about it as an input? then we can configure it at inference time to

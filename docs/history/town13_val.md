@@ -1721,6 +1721,23 @@ what-ifs below change rows that were recorded: open loop only.
   and back, then straight on (RC 31.45, as in job 14998). The size the policy is shown is not why it gives up that
   turn; the open-loop what-ifs above said it was. What remains is the channel itself: 2.45 m at the island's tip on
   the map's edges, 0.0 to 0.08 m per side for the true box. Not looked into further.
+- **Job 15017 against its near control, job 15018** (the heading fix with the reference's margin and deadband,
+  bicycles unpadded; its folder `experiments/scratch/bike_pad/results_15018/`): RC 15.00 against 8.59 %, 36.96
+  against 21.31 km, runs ending blocked 0 against 6 (routes 5, 6, 7, 15, 17 and 19; job 14998: 3), vehicle
+  collisions 23 against 5. So the margin and the deadband at 0, not the heading fix, end the blocked stands. Routes 4
+  and 14 reach 7.11 in jobs 14998 and 15018 and 1.45 in jobs 15015 and 15017: the smaller margin turns them off the
+  route at their first junction. Routes 9, 19 and 12 go further with the smaller margin (1.15 to 5.24 there, 13.5 to
+  25.5 here).
+- **Both at 0 by default on Town13** (user, 2026-12-11: "i have seen the agent now solve some scenarios that
+  required tight maneuvering. I want to keep this setting as default for now"; for Town13 only). The two values are
+  the reference's `COSIM_EVAL_OVERRIDES`, which every co-simulation applies on top of the run's config (the user asked
+  why not "just the default values in the config"), so they became the policy server's settings
+  `COSIM_PERCEIVED_SIZE_MARGIN_M` and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3`: unset, the reference's 0.2 and 1.5
+  (`kCosimPerceivedSizeMarginM`, `kCosimStandstillJerkDeadbandMps3` in `cosim_env.hpp`; nuPlan and AlpaSim pass those),
+  and `eval_longest6_v2.sh` sets 0 and 0 for `BENCHMARK=town13_val` (`docs/decisions.md`). Checked with
+  `test_cosim_shadow` (the settings, the shadow env's values, the ego's own row on the golden route), the 17 tests of
+  the co-simulations, and `eval/tests/spc/test_carla_v2_job.py` (115 passed, with the defaults per benchmark); not
+  driven on the cluster from the main tree yet.
 
 ## Routes 5 and 15 blocked at BlockedIntersection_1, and where the page dates "blocked" (job 14998)
 

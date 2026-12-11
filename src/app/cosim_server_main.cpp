@@ -95,6 +95,9 @@ int main(int argc, char **argv) {
             {"COSIM_SLIP_FORWARD_ONLY", "0"},    // ours; 0: the reference's travel heading at every speed
             {"COSIM_BRAKE_LIMIT_MPS2", ""},      // ours; empty: the reference's 5 m/s^2
             {"COSIM_TWO_WHEELER_SIZE_PAD_M", "0"},  // ours; the reference pads a two-wheeler as a walker (0.8)
+            // ours; unset: the reference's (cosim_env.hpp)
+            {"COSIM_PERCEIVED_SIZE_MARGIN_M", std::format("{:g}", spc::kCosimPerceivedSizeMarginM)},
+            {"COSIM_STANDSTILL_JERK_DEADBAND_MPS3", std::format("{:g}", spc::kCosimStandstillJerkDeadbandMps3)},
             {"COSIM_TOWN_BIN_DIR", default_town_bin_dir()},
         };
         for (const auto &[name, fallback] : defaults) {

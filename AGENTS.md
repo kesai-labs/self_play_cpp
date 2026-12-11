@@ -311,11 +311,11 @@ Open, the newest first:
   stood about 100 s while oncoming cars left 30 s gaps, padded or not. Scratch tree `trees/bike_pad`: the user's to
   delete. `docs/history/town13_val.md`, "Bicycles shown at their true size".
 
-- **The ego's size margin and the standstill deadband on CARLA** (user, 2026-12-11), Town13 seed 0 of `k_0151_1000`:
-  job 15015 (margin 0.05) DS 7.70, RC 9.44 %; job 15017 (margin and deadband 0, with the backing-up heading fix) DS
-  5.79, RC 15.00 %, 23 vehicle collisions; job 14998 5.42, 12.18 %, 14. Route 7 misses its last right turn at its true
-  size too. Defaults unchanged; job 15018 is 15017's near control. `docs/history/town13_val.md`, "The last right turn
-  of route 7 seed 0 and the ego's size margin".
+- **Town13 shows the ego its true box and has no standstill deadband** (user, 2026-12-11; `COSIM_PERCEIVED_SIZE_MARGIN_M`
+  and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3` 0 on town13_val, the reference's 0.2 and 1.5 elsewhere; docs/decisions.md).
+  Seed 0 against the same code with the reference's values (jobs 15017, 15018): RC 15.00 against 8.59 %, blocked 0
+  against 6, vehicle collisions 23 against 5. Open: route 7 misses its last right turn at its true size too; routes 4
+  and 14 leave at their first junction. `docs/history/town13_val.md`, "The last right turn of route 7 seed 0 ...".
 - **Backing up on CARLA: the heading shown turned against the steer; fixed on 2026-12-11** (user: "Can you fix
   it?"). `COSIM_SLIP_FORWARD_ONLY=1`, Town13's default: CARLA's yaw while standing or backing up, the slip only
   forwards. On the dev PC (route 7 s0, 4,100 ticks) the shown heading turned against the steer on 0.8 % of reverse

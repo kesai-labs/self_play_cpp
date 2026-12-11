@@ -69,7 +69,12 @@ the travel heading's slip only forwards, faded in up to 0.5 m/s, because backwar
 the steer; `CosimSettings::slip_forward_only`, `eval/cosim/README.md` "The reverse gear"), `COSIM_BRAKE_LIMIT_MPS2`
 (not the reference's; unset or empty: its 5 m/s^2; the ego's strongest braking that the policy is told and the shadow
 env allows, `SimCosimSettings.brake_limit_mps2`, only for a run trained with `env.brake_limit_random_max_mps2` and
-within [5, that value], else the server refuses to start, `sim/README.md` "The braking limit per agent"), `COSIM_TOWN_BIN_DIR`
+within [5, that value], else the server refuses to start, `sim/README.md` "The braking limit per agent"),
+`COSIM_PERCEIVED_SIZE_MARGIN_M` and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3` (not the reference's as settings; unset or
+empty: its `COSIM_EVAL_OVERRIDES`, 0.2 m and 1.5 m/s^3, `kCosimPerceivedSizeMarginM` and
+`kCosimStandstillJerkDeadbandMps3` in `cosim_env.hpp`, which nuPlan and AlpaSim keep: the metres added on each side to
+the ego's own box in its observation, and the jerk below which a standing ego's is zeroed; the Town13 validation job
+sets 0 and 0, `eval/README.md`; a value other than the reference's is printed when a route starts), `COSIM_TOWN_BIN_DIR`
 (`maps/carla` of the repository, `resolve_resource_path`), the outputs `COSIM_TELEMETRY`, `COSIM_WORLD_LOG`,
 `COSIM_OBS_HTML` (+ `COSIM_OBS_HTML_RENDER`, `COSIM_OBS_HTML_MAX_STEPS`, and two that are not the reference's:
 `COSIM_OBS_HTML_MAX_PARTS`, 1, a route's first `COSIM_OBS_HTML_MAX_STEPS` ticks as in the reference; 0, the whole

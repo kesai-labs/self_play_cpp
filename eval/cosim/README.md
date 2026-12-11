@@ -321,7 +321,11 @@ processes: 384 workers with their servers take 207 GB (job 12991, beside 89 GB o
   0.55 x half the lane width right of the centre (0.96 m on 3.5 m): their inner edge is 0.52-0.67 m from the centre,
   padded 0.13-0.27 m. Hence the CARLA path's `COSIM_TWO_WHEELER_SIZE_PAD_M` (`src/cosim/README.md`), 0 by default on
   every CARLA benchmark since 2026-12-11 (user; the reference's 0.8 drives as before; `eval/README.md`); nuPlan and
-  AlpaSim keep one pad for both.
+  AlpaSim keep one pad for both. The ego's own box is shown 0.2 m larger on each side (`eval_perceived_size_margin_m`)
+  and a standing ego's jerk below 1.5 m/s^3 is zeroed (`eval_standstill_jerk_deadband_mps3`), the reference's
+  `COSIM_EVAL_OVERRIDES` for every co-simulation; training has neither. The CARLA path's `COSIM_PERCEIVED_SIZE_MARGIN_M`
+  and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3` (`src/cosim/README.md`) set both, 0 and 0 by default on Town13 since
+  2026-12-11 (user, `eval/README.md`).
   `obs_lane_width_clip_min_m` /
   `_max_m` (2.85-4.4 m, the CARLA training maps' range; nuPlan's connectors reach 50 m), `stop_signs_enabled: false`
   (the city bins export TURN_STOP zones as stop signs).

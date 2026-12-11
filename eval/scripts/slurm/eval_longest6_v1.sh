@@ -72,6 +72,10 @@
 #                              the travel heading's slip only forwards, faded in up to 0.5 m/s
 #                              (src/cosim/cosim_shadow.hpp); the results folder's name gets _slipforward. 0 = the
 #                              travel heading at every speed, as in every result so far
+#   COSIM_PERCEIVED_SIZE_MARGIN_M, COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (unset)  metres added on each side to the ego's
+#                              own box in its observation, and the m/s^3 below which a standing ego's jerk is zeroed;
+#                              unset or empty: the server's, the reference's 0.2 and 1.5 (src/cosim/cosim_shadow.hpp).
+#                              Set, the results folder's name gets _sizemargin<value> and _deadband<value>
 #   COSIM_TOWN_BIN_DIR        folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
 #                              trained on another map version than the repository's maps/carla (empty: that folder)
 #   COMPLETE_RUN               an existing $OUT: reruns in place its route runs without a valid record with the settings
@@ -197,6 +201,8 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
 [ "${COSIM_PEDAL_REVERSE:-}" = "1" ] && TAG=${TAG}_reverse
 [ "${COSIM_SLIP_FORWARD_ONLY:-}" = "1" ] && TAG=${TAG}_slipforward
 [[ "${COSIM_TWO_WHEELER_SIZE_PAD_M:-0}" =~ ^0+([.]0+)?$ ]] || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
+TAG=$TAG${COSIM_PERCEIVED_SIZE_MARGIN_M:+_sizemargin$COSIM_PERCEIVED_SIZE_MARGIN_M}
+TAG=$TAG${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:+_deadband$COSIM_STANDSTILL_JERK_DEADBAND_MPS3}
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=${COMPLETE_RUN:-$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}

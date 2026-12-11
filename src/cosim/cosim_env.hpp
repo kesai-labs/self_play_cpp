@@ -25,12 +25,22 @@ namespace spc {
 inline constexpr int kCosimMaxPolicySteps = 100000;
 inline constexpr int kCosimScenarioLengthMarginSteps = 2;
 
+// arch.py COSIM_EVAL_OVERRIDES, which every co-simulation applies: the ego is shown its own box this much longer and
+// wider on each side (eval_perceived_size_margin_m, m), and a standing ego's longitudinal jerk below this is zeroed
+// (eval_standstill_jerk_deadband_mps3, m/s^3: a forward action below 0.375; sim/drive/drive.h). The CARLA path can
+// set its own (CosimCarlaSettings): 0 and 0 on Town13 validation (user, 2026-12-11).
+inline constexpr double kCosimPerceivedSizeMarginM = 0.2;
+inline constexpr double kCosimStandstillJerkDeadbandMps3 = 1.5;
+
 struct CosimCarlaSettings {
     std::string town_bin;                       // the town's map file (map_dir; num_maps 1)
     double tick_dt = 0.05;                      // CARLA's fixed_delta_seconds: the shadow env's dt
     std::optional<double> max_speed_mps;        // COSIM_MAX_SPEED_MPS; nullopt: the run's own cap
     std::optional<int> obs_slots_partners_n;    // COSIM_OBS_SLOTS_PARTNERS_N; nullopt: the run's
     std::optional<double> brake_limit_mps2 = std::nullopt;  // COSIM_BRAKE_LIMIT_MPS2 (ours); nullopt: the 5 m/s^2
+    // COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (ours): the reference's unless set
+    double perceived_size_margin_m = kCosimPerceivedSizeMarginM;
+    double standstill_jerk_deadband_mps3 = kCosimStandstillJerkDeadbandMps3;
 };
 
 struct CosimEnvSetup {
@@ -42,7 +52,8 @@ struct CosimEnvSetup {
 // run: the run's settings (TrainerConfig loaded from its config_full.yaml or config.yaml). Refuses a speed cap
 // outside the run's trained C_vel range [base / scale, base * scale] (cosim_max_speed_mps) and a partner slot count
 // below 1, with the reference's messages, and (ours) a braking limit outside the run's trained range
-// [5, env.brake_limit_random_max_mps2], or any for a run trained without that key.
+// [5, env.brake_limit_random_max_mps2], or any for a run trained without that key, and a size margin or a standstill
+// deadband below 0 or not finite.
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
                                                                 const CosimCarlaSettings &settings);
 

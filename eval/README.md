@@ -281,6 +281,19 @@ table and replay pages, and the headline number is the mean driving score over t
   waited about 100 s, padded or not; no score difference came from the bicycles (`docs/history/town13_val.md`,
   "Bicycles shown at their true size"). `run_info.txt` has the line `two_wheeler_size_pad_m`; a value other than 0
   names the results folder (`_twowheelerpad<value>`).
+- **The ego is shown its true box and creeps from standstill: `COSIM_PERCEIVED_SIZE_MARGIN_M` and
+  `COSIM_STANDSTILL_JERK_DEADBAND_MPS3`, both 0 by default on Town13** (user, 2026-12-11, after job 15017: "i have
+  seen the agent now solve some scenarios that required tight maneuvering. I want to keep this setting as default for
+  now", and for Town13 only; longest6, nuPlan and AlpaSim keep the reference's 0.2 m and 1.5 m/s^3, the server's
+  defaults). The reference shows the ego its own box 0.2 m larger on each side and zeroes a standing ego's jerk below
+  1.5 m/s^3, a forward action below 0.375; training has neither. Town13 seed 0 with both at 0 (job 15017) against the
+  same code with the reference's values (job 15018): route completion 15.00 against 8.59 %, 37.0 against 21.3 km, no
+  run ended "blocked" against 6, vehicle collisions 23 against 5 (17 of them on route 5, which drove its whole route),
+  red lights 0 and 0, stop signs 3 and 1; routes 4 and 14 leave the route at their first junction with the smaller
+  margin (RC 1.45 against 7.11). Route 7 still misses its last right turn at its true size. `run_info.txt` has the
+  lines `perceived_size_margin_m` and `standstill_jerk_deadband_mps3`; another value names the results folder
+  (`_sizemargin<value>`, `_deadband<value>`). `docs/history/town13_val.md`, "The last right turn of route 7 seed 0
+  and the ego's size margin".
 - **The car's braking limit** (`COSIM_BRAKE_LIMIT_MPS2`, not in the reference; unset: 5 m/s^2, on both benchmarks)
   tells the policy how hard its car can brake and lets the shadow env brake that hard (the policy server's setting,
   `src/cosim/README.md`), for a run trained with `env.brake_limit_random_max_mps2` and within [5, that value]: for
@@ -388,7 +401,9 @@ table and replay pages, and the headline number is the mean driving score over t
   path's standstill deadband lets through (a jerk of 1.5 m/s³, `src/cosim/cosim_env.cpp`), and the ego never moves.
   The deadband is not simply too strict: standing at red lights the policy asks for as much seconds before the green
   (with 0.2 in place of 0.375, 12 of the 64 red-light stands would pass it with more than 3 s of red left;
-  `docs/history/town13_val.md`, "Routes 5 and 15 blocked at BlockedIntersection_1").
+  `docs/history/town13_val.md`, "Routes 5 and 15 blocked at BlockedIntersection_1"). Since 2026-12-11 Town13 has no
+  deadband (above): in job 15017 routes 5 and 15 passed this junction, route 5 to its route's end, and no red light
+  was run.
 - **Limits a long route can reach:** the policy server ends a route after 100,000 ticks (5,000 s of game time; the
   leaderboard's own timeout grows with the progress and can be later: `src/cosim/README.md`, "Town13"). In job 14731
   the longest route run took 78,887 ticks (route 16, driven to its end in 66 minutes of game time, standing on 56 %
@@ -527,7 +542,8 @@ table and replay pages, and the headline number is the mean driving score over t
   reverse gear: the stands of routes 7 and 17 near route metre 640), or it backed up 30 m and the route ended
   "deviated" (4). The margin is not enough by itself: with 0.05 m (job 15015, seed 0; told 0.46 m to spare) routes 7
   and 17 still stood there until "blocked", the policy asking to creep forward below the 0.375 that the standstill
-  deadband lets through. `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
+  deadband lets through. With both at 0, Town13's default since 2026-12-11 (above), no run of job 15017 ended
+  "blocked". `docs/history/town13_val.md`, "Oncoming cars that invade the ego's lane".
 - **The first map's numbers do not stand.** The one run of all 20 routes on it (job 14731, 2026-12-09: seed 0, the
   stopped time zeroed, a routes file without the 8 ParkingExit scenarios) had a mean DS of 3.72 and a route
   completion of 20.07 %, which is no Town13 validation score: the benchmark is driven as it is (user, 2026-12-09,

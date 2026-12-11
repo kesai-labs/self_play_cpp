@@ -83,6 +83,19 @@ std::expected<bool, std::string> env_flag(const char *name, const char *default_
     return raw == "1";
 }
 
+// A setting of ours that is a finite number >= 0 in the given unit; unset or empty: the reference's value.
+std::expected<double, std::string> env_nonnegative(const char *name, double reference_value, std::string_view unit) {
+    const std::string raw = environment(name).value_or("");
+    if (raw.empty()) return reference_value;
+    auto value = python_float(raw);
+    if (!value) return std::unexpected(std::format("{}: {}", name, value.error()));
+    if (!(std::isfinite(*value) && *value >= 0.0)) {
+        return std::unexpected(std::format("{} must be a number of {} >= 0 (unset: the reference's {}), got '{}'", name,
+                                           unit, python_float_repr(reference_value), raw));
+    }
+    return *value;
+}
+
 // json.dumps of the world log's meta: Python's float repr for the numbers
 std::string json_string(std::string_view text) {
     std::string out = "\"";
@@ -145,6 +158,13 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
         }
         settings.two_wheeler_size_pad_m = *value;
     }
+    // not in the reference: unset or empty is its value (cosim_env.hpp)
+    auto margin = env_nonnegative("COSIM_PERCEIVED_SIZE_MARGIN_M", kCosimPerceivedSizeMarginM, "metres");
+    if (!margin) return std::unexpected(margin.error());
+    settings.perceived_size_margin_m = *margin;
+    auto deadband = env_nonnegative("COSIM_STANDSTILL_JERK_DEADBAND_MPS3", kCosimStandstillJerkDeadbandMps3, "m/s^3");
+    if (!deadband) return std::unexpected(deadband.error());
+    settings.standstill_jerk_deadband_mps3 = *deadband;
     const std::string slots = environment("COSIM_OBS_SLOTS_PARTNERS_N").value_or("40");
     if (slots.empty()) {
         settings.obs_slots_partners_n.reset();
@@ -219,7 +239,9 @@ std::expected<std::unique_ptr<ShadowEgo>, std::string> ShadowEgo::create(const s
     // ShadowEgo.__init__ checks the speed cap against the run's trained range at once
     CosimCarlaSettings check{.town_bin = "unused.bin", .tick_dt = 0.05, .max_speed_mps = settings.max_speed_mps,
                              .obs_slots_partners_n = settings.obs_slots_partners_n,
-                             .brake_limit_mps2 = settings.brake_limit_mps2};
+                             .brake_limit_mps2 = settings.brake_limit_mps2,
+                             .perceived_size_margin_m = settings.perceived_size_margin_m,
+                             .standstill_jerk_deadband_mps3 = settings.standstill_jerk_deadband_mps3};
     if (auto checked = cosim_carla_env_setup(shadow->run_config_, check); !checked) {
         return std::unexpected(checked.error());
     }
@@ -252,7 +274,11 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
                                                                        .max_speed_mps = settings_.max_speed_mps,
                                                                        .obs_slots_partners_n =
                                                                            settings_.obs_slots_partners_n,
-                                                                       .brake_limit_mps2 = settings_.brake_limit_mps2});
+                                                                       .brake_limit_mps2 = settings_.brake_limit_mps2,
+                                                                       .perceived_size_margin_m =
+                                                                           settings_.perceived_size_margin_m,
+                                                                       .standstill_jerk_deadband_mps3 =
+                                                                           settings_.standstill_jerk_deadband_mps3});
     if (!setup) return std::unexpected(setup.error());
     env_setup_ = *setup;
     const ObservationLayout layout = observation_layout(env_setup_.env);
@@ -417,6 +443,14 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
     std::println("[opengigaflow_agent] two_wheeler_size_pad_m={:g}: a two-wheeler's box is padded by this, a walker's "
                  "by vru_size_pad_m",
                  settings_.two_wheeler_size_pad_m);
+    // ours: the reference shows the margin and zeroes below the deadband at kCosimPerceivedSizeMarginM and
+    // kCosimStandstillJerkDeadbandMps3
+    if (env.eval_perceived_size_margin_m != kCosimPerceivedSizeMarginM
+        || env.eval_standstill_jerk_deadband_mps3 != kCosimStandstillJerkDeadbandMps3) {
+        std::println("[opengigaflow_agent] perceived_size_margin_m={:g} standstill_jerk_deadband_mps3={:g}: the ego is "
+                     "shown its own box this much larger on each side, and a standing ego's jerk below this is zeroed",
+                     env.eval_perceived_size_margin_m, env.eval_standstill_jerk_deadband_mps3);
+    }
     if (settings_.pedal_reverse) {
         std::println("[opengigaflow_agent] pedal_reverse=1: a standing ego backs up when the policy asks for it, "
                      "down to {} m/s",

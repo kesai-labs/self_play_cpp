@@ -75,6 +75,15 @@ struct CosimSettings {
     // policy is told and the shadow env allows, m/s^2; unset or empty: the reference's 5. Needs a run trained with
     // env.brake_limit_random_max_mps2, within its range.
     std::optional<double> brake_limit_mps2;
+    // COSIM_PERCEIVED_SIZE_MARGIN_M (ours, not in the reference): metres added on each side to the length and the
+    // width of the ego's own box in its observation (eval_perceived_size_margin_m); unset or empty: the reference's
+    // kCosimPerceivedSizeMarginM, 0.2. Training shows the true box. 0 on Town13 validation (user, 2026-12-11).
+    double perceived_size_margin_m = kCosimPerceivedSizeMarginM;
+    // COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (ours, not in the reference): a standing ego's longitudinal jerk below this
+    // many m/s^3 is zeroed (eval_standstill_jerk_deadband_mps3); unset or empty: the reference's
+    // kCosimStandstillJerkDeadbandMps3, 1.5, a forward action below 0.375. Training has none. 0 on Town13 validation
+    // (user, 2026-12-11), where the ego stood at InvadingTurn_1 asking to creep forward with 0.29 to 0.36 (job 15015).
+    double standstill_jerk_deadband_mps3 = kCosimStandstillJerkDeadbandMps3;
     std::string town_bin_dir;                        // COSIM_TOWN_BIN_DIR (absolute)
     std::string telemetry_dir;                       // COSIM_TELEMETRY; empty: none
     std::string obs_html_dir;                        // COSIM_OBS_HTML; empty: no replay

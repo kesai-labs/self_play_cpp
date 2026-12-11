@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <sstream>
@@ -799,6 +800,7 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_PEDAL_REVERSE",
                              "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M",
+                             "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
                              "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
                              "COSIM_OBS_HTML_MAX_PARTS", "COSIM_OBS_HTML_COMPACT", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
@@ -817,6 +819,8 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK(!defaults->pedal_reverse);            // the reference: a standing ego never backs up
     CHECK(!defaults->slip_forward_only);        // the reference: the travel heading at every speed
     CHECK(!defaults->brake_limit_mps2);         // the reference: every agent brakes at 5 m/s^2 and is not told
+    CHECK_EQ(defaults->perceived_size_margin_m, 0.2);         // the reference's COSIM_EVAL_OVERRIDES
+    CHECK_EQ(defaults->standstill_jerk_deadband_mps3, 1.5);
     CHECK(defaults->telemetry_dir.empty() && defaults->obs_html_dir.empty() && defaults->world_log_dir.empty());
     ::setenv("COSIM_MAX_SPEED_MPS", "", 1);
     ::setenv("COSIM_OBS_SLOTS_PARTNERS_N", "", 1);
@@ -904,6 +908,27 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
         CHECK(refused_settings.error().starts_with("COSIM_BRAKE_LIMIT_MPS2"));
     }
     ::unsetenv("COSIM_BRAKE_LIMIT_MPS2");
+    ::setenv("COSIM_PERCEIVED_SIZE_MARGIN_M", "0", 1);  // Town13 validation's (user, 2026-12-11)
+    ::setenv("COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "0", 1);
+    auto true_size = spc::cosim_settings_from_environment(towns);
+    REQUIRE(true_size.has_value());
+    CHECK_EQ(true_size->perceived_size_margin_m, 0.0);
+    CHECK_EQ(true_size->standstill_jerk_deadband_mps3, 0.0);
+    ::setenv("COSIM_PERCEIVED_SIZE_MARGIN_M", "", 1);  // empty text: the reference's, as unset
+    ::setenv("COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "", 1);
+    auto empty_margin = spc::cosim_settings_from_environment(towns);
+    REQUIRE(empty_margin.has_value());
+    CHECK_EQ(empty_margin->perceived_size_margin_m, 0.2);
+    CHECK_EQ(empty_margin->standstill_jerk_deadband_mps3, 1.5);
+    for (const char *name : {"COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3"}) {
+        for (const char *refused_value : {"-0.1", "abc", "inf", "nan"}) {
+            ::setenv(name, refused_value, 1);
+            auto refused_settings = spc::cosim_settings_from_environment(towns);
+            REQUIRE(!refused_settings.has_value());
+            CHECK(refused_settings.error().starts_with(name));
+        }
+        ::unsetenv(name);
+    }
     CHECK(!spc::cosim_settings_from_environment(kOutput).has_value());  // a folder without town maps
     ::unsetenv("COSIM_MAX_SPEED_MPS");
 
@@ -1104,6 +1129,84 @@ TEST_CASE(walkers_are_shown_padded_and_two_wheelers_at_their_true_box_unless_the
     settings.two_wheeler_size_pad_m = 0.3;
     settings.vru_size_pad_m = 0.0;
     check_boxes(told_partner_boxes(settings, "route_walker_pad_0"), {{4.0, 1.8}, {0.38, 0.38}, {1.96, 0.88}});
+}
+
+namespace {
+
+// The ego's own box (length, width in m) in the policy's observation on the golden route's first tick, and CARLA's
+// box of the route's ego (twice its extent)
+struct EgoBoxes {
+    double told_length, told_width, carla_length, carla_width;
+};
+
+EgoBoxes told_ego_box(const spc::CosimSettings &settings, const std::string &tag) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    auto rows = std::make_shared<std::vector<std::vector<float>>>();
+    auto created = spc::ShadowEgo::create(kModel, tag, settings, [rows](std::span<const float> row, bool) {
+        rows->emplace_back(row.begin(), row.end());
+        spc::CosimPolicyStep step;
+        step.action = {0.0f, 0.0f};
+        step.action_index = 0;
+        return step;
+    });
+    REQUIRE(created.has_value());
+    spc::ShadowEgo &shadow = **created;
+    auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+    REQUIRE(route.has_value());
+    REQUIRE(shadow.init_route(*route).has_value());
+    auto snapshot = spc::cosim_snapshot_from_json(*spc::json_find(messages[1], "snapshot"));
+    REQUIRE(snapshot.has_value());
+    REQUIRE(shadow.step(*snapshot).has_value());
+    REQUIRE(rows->size() == 1);
+    const SimEnvConfig &env = shadow.env_config();
+    // write_ego_obs: speed, then width and length with the margin on each side
+    const EgoBoxes boxes{rows->front()[2] * env.obs_norm_veh_length_m, rows->front()[1] * env.obs_norm_veh_width_m,
+                         2.0 * route->ego.extent[0], 2.0 * route->ego.extent[1]};
+    REQUIRE(shadow.finish().has_value());
+    return boxes;
+}
+
+}  // namespace
+
+TEST_CASE(the_size_margin_and_the_standstill_deadband_reach_the_shadow_env_and_the_egos_own_row) {
+    // COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (ours; 0 on Town13 validation, user
+    // 2026-12-11): the reference's COSIM_EVAL_OVERRIDES, 0.2 m and 1.5 m/s^3, unless set
+    auto run = spc::config_load_run_settings(kGolden + "/run_reference");
+    REQUIRE(run.has_value());
+    spc::CosimCarlaSettings carla;
+    carla.town_bin = "unused.bin";
+    auto reference = spc::cosim_carla_env_setup(run->config, carla);
+    REQUIRE(reference.has_value());
+    CHECK_EQ(reference->env.eval_perceived_size_margin_m, 0.2);
+    CHECK_EQ(reference->env.eval_standstill_jerk_deadband_mps3, 1.5);
+    carla.perceived_size_margin_m = 0.0;
+    carla.standstill_jerk_deadband_mps3 = 0.0;
+    auto town13 = spc::cosim_carla_env_setup(run->config, carla);
+    REQUIRE(town13.has_value());
+    CHECK_EQ(town13->env.eval_perceived_size_margin_m, 0.0);
+    CHECK_EQ(town13->env.eval_standstill_jerk_deadband_mps3, 0.0);
+    carla.perceived_size_margin_m = -0.1;
+    auto refused_margin = spc::cosim_carla_env_setup(run->config, carla);
+    REQUIRE(!refused_margin.has_value());
+    CHECK(refused_margin.error().starts_with("COSIM_PERCEIVED_SIZE_MARGIN_M=-0.1 must be a number of metres >= 0"));
+    carla.perceived_size_margin_m = 0.0;
+    carla.standstill_jerk_deadband_mps3 = std::numeric_limits<double>::infinity();
+    auto refused_deadband = spc::cosim_carla_env_setup(run->config, carla);
+    REQUIRE(!refused_deadband.has_value());
+    CHECK(refused_deadband.error().starts_with("COSIM_STANDSTILL_JERK_DEADBAND_MPS3=.inf must be a number"));
+
+    // the policy is shown CARLA's box of the ego, longer and wider by twice the margin
+    spc::CosimSettings settings = settings_in(kOutput + "/size_margin");
+    settings.obs_html_dir.clear();
+    settings.world_log_dir.clear();
+    const EgoBoxes padded = told_ego_box(settings, "route_size_margin_reference");
+    CHECK_NEAR(padded.told_length, padded.carla_length + 0.4, 1e-5);
+    CHECK_NEAR(padded.told_width, padded.carla_width + 0.4, 1e-5);
+    settings.perceived_size_margin_m = 0.0;
+    settings.standstill_jerk_deadband_mps3 = 0.0;
+    const EgoBoxes true_box = told_ego_box(settings, "route_size_margin_0");
+    CHECK_NEAR(true_box.told_length, true_box.carla_length, 1e-5);
+    CHECK_NEAR(true_box.told_width, true_box.carla_width, 1e-5);
 }
 
 TEST_CASE(the_network_drives_the_golden_route_like_the_reference) {

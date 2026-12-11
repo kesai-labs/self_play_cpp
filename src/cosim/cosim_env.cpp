@@ -2,6 +2,7 @@
 
 #include "config/reflect.hpp"
 
+#include <cmath>
 #include <format>
 #include <string_view>
 #include <utility>
@@ -44,12 +45,6 @@ constexpr std::pair<std::string_view, std::string_view> kCleanEvalOverrides[] = 
     {"scripted_pedestrian_ratio", "0.0"},
 };
 
-// arch.py COSIM_EVAL_OVERRIDES without cosim_eval_semantics (a constructor key, SimCosimSettings)
-constexpr std::pair<std::string_view, std::string_view> kCosimEvalOverrides[] = {
-    {"eval_perceived_size_margin_m", "0.2"},
-    {"eval_standstill_jerk_deadband_mps3", "1.5"},
-};
-
 // shadow_ego.py: Drive() defaults for checkpoints whose config predates the keys (read with Python's `or`)
 constexpr double kDefaultBaseMaxSpeedMps = 20.0;
 constexpr double kDefaultConditioningSpeedScale = 1.5;
@@ -67,6 +62,18 @@ std::expected<void, std::string> apply(TrainerConfig &config, std::string_view k
     return {};
 }
 
+// arch.py COSIM_EVAL_OVERRIDES without cosim_eval_semantics (a constructor key, SimCosimSettings), in its order: the
+// reference's values are kCosimPerceivedSizeMarginM and kCosimStandstillJerkDeadbandMps3 (cosim_env.hpp), the CARLA
+// path passes its own settings
+std::expected<void, std::string> apply_cosim_eval_overrides(TrainerConfig &config, double perceived_size_margin_m,
+                                                            double standstill_jerk_deadband_mps3) {
+    if (auto applied = apply(config, "eval_perceived_size_margin_m", cfg::format_scalar(perceived_size_margin_m));
+        !applied) {
+        return applied;
+    }
+    return apply(config, "eval_standstill_jerk_deadband_mps3", cfg::format_scalar(standstill_jerk_deadband_mps3));
+}
+
 }  // namespace
 
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
@@ -76,8 +83,19 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
     for (const auto &[key, value] : kCleanEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }
-    for (const auto &[key, value] : kCosimEvalOverrides) {
-        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    // COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (ours): the reference's values unless set
+    if (!(std::isfinite(settings.perceived_size_margin_m) && settings.perceived_size_margin_m >= 0.0)) {
+        return std::unexpected(std::format("COSIM_PERCEIVED_SIZE_MARGIN_M={} must be a number of metres >= 0",
+                                           cfg::format_scalar(settings.perceived_size_margin_m)));
+    }
+    if (!(std::isfinite(settings.standstill_jerk_deadband_mps3) && settings.standstill_jerk_deadband_mps3 >= 0.0)) {
+        return std::unexpected(std::format("COSIM_STANDSTILL_JERK_DEADBAND_MPS3={} must be a number of m/s^3 >= 0",
+                                           cfg::format_scalar(settings.standstill_jerk_deadband_mps3)));
+    }
+    if (auto applied = apply_cosim_eval_overrides(config, settings.perceived_size_margin_m,
+                                                  settings.standstill_jerk_deadband_mps3);
+        !applied) {
+        return std::unexpected(applied.error());
     }
     // Not in the reference: no neighbour cache, as in nuPlan's shadow env below. The cache holds 16-bit indices of
     // the map's grid entities (road segments), so the simulator refuses to build it for more than 65,535 of them
@@ -179,8 +197,9 @@ std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerCo
     for (const auto &[key, value] : kCleanEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }
-    for (const auto &[key, value] : kCosimEvalOverrides) {
-        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    if (auto applied = apply_cosim_eval_overrides(config, kCosimPerceivedSizeMarginM, kCosimStandstillJerkDeadbandMps3);
+        !applied) {
+        return std::unexpected(applied.error());
     }
     // Not in the reference: no neighbour cache. The simulator fills it for every grid cell of the map, which on a
     // whole city takes seconds (6 s for Las Vegas on an idle desktop core: 94 % of the server's time for a scenario,
@@ -243,8 +262,9 @@ std::expected<CosimEnvSetup, std::string> cosim_alpasim_env_setup(const TrainerC
     for (const auto &[key, value] : kCleanEvalOverrides) {
         if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
     }
-    for (const auto &[key, value] : kCosimEvalOverrides) {
-        if (auto applied = apply(config, key, value); !applied) return std::unexpected(applied.error());
+    if (auto applied = apply_cosim_eval_overrides(config, kCosimPerceivedSizeMarginM, kCosimStandstillJerkDeadbandMps3);
+        !applied) {
+        return std::unexpected(applied.error());
     }
     // shadow_env_kwargs' overrides, in the order ShadowScene builds them (each key once)
     std::vector<std::pair<std::string_view, std::string>> keys = {

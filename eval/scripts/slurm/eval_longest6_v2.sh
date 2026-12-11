@@ -107,6 +107,17 @@
 #                              travel heading at every speed, which turns against the steer while the ego backs up. A
 #                              value that is not the benchmark's default names the results folder: _slipforward
 #                              (longest6 with 1), _slipalways (town13_val with 0). run_info.txt: slip_forward_only
+#   COSIM_PERCEIVED_SIZE_MARGIN_M (longest6: unset; town13_val: 0)
+#                              metres added on each side to the length and the width of the ego's own box in its
+#                              observation; unset or empty: the server's, the reference's 0.2 (its COSIM_EVAL_OVERRIDES;
+#                              a setting of ours, src/cosim/cosim_shadow.hpp). Training shows the true box. A value
+#                              that is not the benchmark's default names the results folder: _sizemargin<value>.
+#                              run_info.txt: perceived_size_margin_m
+#   COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (longest6: unset; town13_val: 0)
+#                              a standing ego's longitudinal jerk below this many m/s^3 is zeroed; unset or empty: the
+#                              server's, the reference's 1.5, a forward action below 0.375. Training has none. A value
+#                              that is not the benchmark's default names the results folder: _deadband<value>.
+#                              run_info.txt: standstill_jerk_deadband_mps3
 #   COSIM_BRAKE_LIMIT_MPS2 (unset)
 #                              the ego's strongest braking in m/s^2 that the policy is told and the shadow env allows
 #                              (not in the reference, whose cars all brake at 5 m/s^2 and are not told;
@@ -159,13 +170,17 @@ SCENARIOS=${SCENARIOS:-1}
 # DEFAULT_ZERO_PARTNER_STOPPED_TIME: its COSIM_ZERO_PARTNER_STOPPED_TIME when the caller sets none (empty: the
 # server's own default, 1). DEFAULT_STATIC_PROPS, DEFAULT_PARKED_CARS, DEFAULT_PEDAL_REVERSE,
 # DEFAULT_SLIP_FORWARD_ONLY: its COSIM_STATIC_PROPS, COSIM_PARKED_CARS, COSIM_PEDAL_REVERSE and COSIM_SLIP_FORWARD_ONLY
-# when the caller sets none.
+# when the caller sets none. DEFAULT_PERCEIVED_SIZE_MARGIN_M, DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3: its
+# COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 when the caller sets none (empty: the server's,
+# the reference's 0.2 m and 1.5 m/s^3).
 REQUIRED_TOWN_BIN=
 DEFAULT_ZERO_PARTNER_STOPPED_TIME=
 DEFAULT_STATIC_PROPS=0
 DEFAULT_PARKED_CARS=0
 DEFAULT_PEDAL_REVERSE=0
 DEFAULT_SLIP_FORWARD_ONLY=0
+DEFAULT_PERCEIVED_SIZE_MARGIN_M=
+DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3=
 case "$BENCHMARK" in
     longest6)
         BENCHMARK_TAG=longest6_v2
@@ -194,6 +209,11 @@ case "$BENCHMARK" in
         # user, 2026-12-11, on the heading the policy is shown while it backs up, which turned against its steer:
         # "Can you fix it?"
         DEFAULT_SLIP_FORWARD_ONLY=1
+        # user, 2026-12-11, after the one-seed run with both at 0 (job 15017: no run ended "blocked", against 6 with the
+        # reference's values in job 15018): "i have seen the agent now solve some scenarios that required tight
+        # maneuvering. I want to keep this setting as default for now"
+        DEFAULT_PERCEIVED_SIZE_MARGIN_M=0
+        DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3=0
         [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
         # The benchmark is this file as it is (header, ROUTES): a result named town13_val never comes from another.
         BENCHMARK_ROUTES=$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml
@@ -230,6 +250,21 @@ case "$COSIM_SLIP_FORWARD_ONLY" in 0|1) ;; *) echo "COSIM_SLIP_FORWARD_ONLY=\"$C
 COSIM_TWO_WHEELER_SIZE_PAD_M=${COSIM_TWO_WHEELER_SIZE_PAD_M:-0}  # the server's default, set so every run records it
 if ! [[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "COSIM_TWO_WHEELER_SIZE_PAD_M=\"$COSIM_TWO_WHEELER_SIZE_PAD_M\" must be a number of metres >= 0 (unset: 0)"
+    exit 1
+fi
+# empty: unset, so that the server uses and --print-settings records the reference's value
+COSIM_PERCEIVED_SIZE_MARGIN_M=${COSIM_PERCEIVED_SIZE_MARGIN_M:-$DEFAULT_PERCEIVED_SIZE_MARGIN_M}
+if [ -z "$COSIM_PERCEIVED_SIZE_MARGIN_M" ]; then
+    unset COSIM_PERCEIVED_SIZE_MARGIN_M
+elif ! [[ "$COSIM_PERCEIVED_SIZE_MARGIN_M" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "COSIM_PERCEIVED_SIZE_MARGIN_M=\"$COSIM_PERCEIVED_SIZE_MARGIN_M\" must be a number of metres >= 0 (unset: the reference's 0.2)"
+    exit 1
+fi
+COSIM_STANDSTILL_JERK_DEADBAND_MPS3=${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:-$DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3}
+if [ -z "$COSIM_STANDSTILL_JERK_DEADBAND_MPS3" ]; then
+    unset COSIM_STANDSTILL_JERK_DEADBAND_MPS3
+elif ! [[ "$COSIM_STANDSTILL_JERK_DEADBAND_MPS3" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "COSIM_STANDSTILL_JERK_DEADBAND_MPS3=\"$COSIM_STANDSTILL_JERK_DEADBAND_MPS3\" must be a number of m/s^3 >= 0 (unset: the reference's 1.5)"
     exit 1
 fi
 # no default: unset or empty is the reference's 5 m/s^2; the server checks a set value against the run's trained range
@@ -317,6 +352,10 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
 [ "$COSIM_SLIP_FORWARD_ONLY" = "$DEFAULT_SLIP_FORWARD_ONLY" ] \
     || TAG=${TAG}_slip$([ "$COSIM_SLIP_FORWARD_ONLY" = "1" ] && echo forward || echo always)
 [[ "$COSIM_TWO_WHEELER_SIZE_PAD_M" =~ ^0+([.]0+)?$ ]] || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
+[ "${COSIM_PERCEIVED_SIZE_MARGIN_M:-}" = "$DEFAULT_PERCEIVED_SIZE_MARGIN_M" ] \
+    || TAG=${TAG}_sizemargin${COSIM_PERCEIVED_SIZE_MARGIN_M:-}
+[ "${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:-}" = "$DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3" ] \
+    || TAG=${TAG}_deadband${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:-}
 TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}
 [ "$COSIM_STATIC_PROPS" = "$DEFAULT_STATIC_PROPS" ] || TAG=${TAG}_$([ "$COSIM_STATIC_PROPS" = "1" ] || echo no)staticprops
 [ "$COSIM_PARKED_CARS" = "$DEFAULT_PARKED_CARS" ] || TAG=${TAG}_$([ "$COSIM_PARKED_CARS" = "1" ] || echo no)parkedcars

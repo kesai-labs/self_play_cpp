@@ -21,6 +21,7 @@ NOT_INHERITED = {
     "PORT_LOCK_DIR", "BIND_FAILS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
     "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
     "COSIM_SLIP_FORWARD_ONLY", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_VRU_SIZE_PAD_M",
+    "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
 }
 
 ROUTES_XML = """<routes>
@@ -178,6 +179,8 @@ def carla_v2_job(tmp_path):
         "            f\"slip={os.environ.get('COSIM_SLIP_FORWARD_ONLY', '<unset>')}|\"\n"
         "            f\"brake={os.environ.get('COSIM_BRAKE_LIMIT_MPS2', '<unset>')}|\"\n"
         "            f\"two_wheeler_pad={os.environ.get('COSIM_TWO_WHEELER_SIZE_PAD_M', '<unset>')}|\"\n"
+        "            f\"size_margin={os.environ.get('COSIM_PERCEIVED_SIZE_MARGIN_M', '<unset>')}|\"\n"
+        "            f\"deadband={os.environ.get('COSIM_STANDSTILL_JERK_DEADBAND_MPS3', '<unset>')}|\"\n"
         "            f\"replay={os.environ.get('COSIM_OBS_HTML_COMPACT', '<unset>')},\"\n"
         "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_STEPS', '<unset>')},\"\n"
         "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_PARTS', '<unset>')}|\"\n"
@@ -212,7 +215,9 @@ def carla_v2_job(tmp_path):
         'echo "pedal_reverse ${COSIM_PEDAL_REVERSE-0}"\n'
         'echo "slip_forward_only ${COSIM_SLIP_FORWARD_ONLY-0}"\n'
         'echo "brake_limit_mps2 ${COSIM_BRAKE_LIMIT_MPS2-}"\n'
-        'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-0}"\n',
+        'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-0}"\n'
+        'echo "perceived_size_margin_m ${COSIM_PERCEIVED_SIZE_MARGIN_M-0.2}"\n'
+        'echo "standstill_jerk_deadband_mps3 ${COSIM_STANDSTILL_JERK_DEADBAND_MPS3-1.5}"\n',
     )
 
     port_locks = tmp_path / "port_locks"  # never the node's /dev/shm, where real jobs hold their port ranges
@@ -836,6 +841,59 @@ def test_a_two_wheeler_pad_that_is_not_a_number_of_metres_is_refused(carla_v2_jo
     res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", COSIM_TWO_WHEELER_SIZE_PAD_M=value)
     assert res.returncode != 0
     assert f'COSIM_TWO_WHEELER_SIZE_PAD_M="{value}" must be a number of metres >= 0' in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
+@pytest.mark.parametrize(
+    "name, field, run_info_key, reference, tag_word",
+    [
+        ("COSIM_PERCEIVED_SIZE_MARGIN_M", "size_margin", "perceived_size_margin_m", "0.2", "sizemargin"),
+        ("COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "deadband", "standstill_jerk_deadband_mps3", "1.5", "deadband"),
+    ],
+)
+@pytest.mark.parametrize(
+    "benchmark, folder, setting, expected, tagged",
+    [
+        ("town13_val", "carla_town13_val", None, "0", False),  # the benchmark's own default
+        ("town13_val", "carla_town13_val", "", "0", False),  # empty text is unset
+        ("town13_val", "carla_town13_val", "0", "0", False),
+        ("town13_val", "carla_town13_val", "0.3", "0.3", True),
+        ("longest6", "carla_longest6_v2", None, None, False),  # the server's, the reference's, as every result so far
+        ("longest6", "carla_longest6_v2", "0", "0", True),
+    ],
+)
+def test_the_ego_is_shown_its_true_box_and_no_standstill_deadband_on_town13_val_and_the_references_on_longest6(
+    carla_v2_job, name, field, run_info_key, reference, tag_word, benchmark, folder, setting, expected, tagged
+):
+    """COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 (the policy server's options, the
+    reference's 0.2 m and 1.5 m/s^3 unless set; user, 2026-12-11, on Town13: "I want to keep this setting as default
+    for now"): town13_val hands every evaluator 0, longest6 leaves them unset. run_info.txt has the value the server
+    reads, and a results folder of a run that differs from its benchmark's default says so in its name."""
+    settings = {} if setting is None else {name: setting}
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
+    assert len(out_dirs) == 1
+    if tagged:
+        assert f"_{tag_word}{setting}_" in out_dirs[0].name
+    else:
+        assert tag_word not in out_dirs[0].name
+    told = reference if expected is None else expected
+    assert f"{run_info_key} {told}" in (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)[field] == ("<unset>" if expected is None else expected), call
+
+
+@pytest.mark.parametrize("name, unit", [("COSIM_PERCEIVED_SIZE_MARGIN_M", "metres"),
+                                        ("COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "m/s^3")])
+@pytest.mark.parametrize("value", ["abc", "-1", "0,5", "1e1", "inf"])
+def test_a_size_margin_or_deadband_that_is_not_a_number_at_least_0_is_refused(carla_v2_job, name, unit, value):
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **{name: value})
+    assert res.returncode != 0
+    assert f'{name}="{value}" must be a number of {unit} >= 0' in res.stdout + res.stderr
     assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
     assert not carla_v2_job["server_starts"].exists()
 
