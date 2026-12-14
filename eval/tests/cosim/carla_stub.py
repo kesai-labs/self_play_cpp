@@ -1,4 +1,4 @@
-"""A stand-in for CARLA, the two leaderboards, CaRL's criteria and OpenCV, to drive a CARLA agent without CARLA:
+"""A stand-in for CARLA, the three leaderboards, CaRL's criteria and OpenCV, to drive a CARLA agent without CARLA:
 eval/cosim/carla_agent.py in tests/cosim/test_carla_agent.py. The two agents it replaced, driven here by
 tools/export_carla_agent_goldens.py (removed 2026-11-25; git history), wrote the expected messages
 (tests/golden/cosim/carla_agent_messages.json; test_carla_agent.py rewrites them in the golden update mode).
@@ -17,6 +17,11 @@ given doors; Leaderboard 1.0's has none. drive() runs an agent module the way it
 the constructor calls setup, then the route's plan; 2.0: the plan before setup) for the first step and `ticks` more,
 then destroys it, and returns a JSON-able record: the link's arguments, every request with its reply, what each step
 returned, and what the agent did to the world (settings, spawned sensors, CaRL detectors, the video).
+
+Leaderboard 2.1 (drive(..., 2.1)) runs on World10, the same road as CARLA 1.0 has it: its Lincoln and its props, no
+traffic.stop (the signs' actors are traffic.unknown) but the signs in the map's file, doors that can be asked for, and no
+scenario_runner. Its constructor and plan are Leaderboard 2.0's; its setup gets the checkpoint alone, and its base class
+does not keep the dense plan.
 """
 
 import contextlib
@@ -90,8 +95,8 @@ class Transform:
         return Location(local.x, local.y, local.z)
 
     def get_forward_vector(self):
-        yaw = math.radians(self.rotation.yaw)
-        return Vector3D(math.cos(yaw), math.sin(yaw), 0.0)
+        yaw, pitch = math.radians(self.rotation.yaw), math.radians(self.rotation.pitch)
+        return Vector3D(math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
 
     def get_right_vector(self):
         yaw = math.radians(self.rotation.yaw)
@@ -140,6 +145,7 @@ class Waypoint:
         self.transform = Transform(Location(x, LANE_Y[lane_id], 0.0), Rotation(yaw=yaw))
         self.is_junction = lane_type is LaneType.Driving and JUNCTION_X[0] <= x <= JUNCTION_X[1]
         self.road_id = 7 if x < JUNCTION_X[0] else 8 if x <= JUNCTION_X[1] else 9
+        self.s = x
 
     def _moved(self, distance_m):
         x = self.transform.location.x + (-distance_m if self.lane_id == -1 else distance_m)
@@ -181,6 +187,44 @@ class Map:
             if not on_road or abs(location.y - LANE_Y[lane_id]) > 0.5 * LANE_WIDTH[lane_id]:
                 return None
         return Waypoint(x, lane_id)
+
+
+class Landmark:
+    """A signal of the map's OpenDRIVE file as one road names it."""
+
+    def __init__(self, signal_id, name, road_id, s, lanes):
+        self.id, self.name, self.road_id, self.s, self.lanes = signal_id, name, road_id, s, lanes
+
+    def get_lane_validities(self):
+        return self.lanes
+
+
+class Map10(Map):
+    """With what CARLA 1.0 is asked for beside it: a stop sign of lane 1 at x = 60 and the word on the road before it; one
+    that stands 2 m inside the junction and is named by two of its roads; and the slope of the road, uphill along +x."""
+
+    name = "Carla/Maps/Town13"
+    slope_deg = 2.0
+
+    def __init__(self):
+        self.landmarks = [
+            Landmark("5001", "Sign_Stop", 7, 60.0, [(1, 1)]), Landmark("5009", "Stencil_STOP", 7, 58.0, [(1, 1)]),
+            Landmark("5002", "Sign_Stop", 8, 102.0, [(-1, 1)]), Landmark("5002", "Sign_Stop", 8, 102.0, [(1, 1)]),
+        ]
+
+    def get_all_landmarks_of_type(self, landmark_type):
+        return self.landmarks if landmark_type == "206" else []
+
+    def get_waypoint_xodr(self, road_id, lane_id, s):
+        waypoint = Waypoint(s, lane_id, LaneType.Shoulder if lane_id == 3 else LaneType.Driving)
+        assert waypoint.road_id == road_id
+        return waypoint
+
+    def get_waypoint(self, location, project_to_road=True, lane_type=LaneType.Driving):
+        waypoint = super().get_waypoint(location, project_to_road, lane_type)
+        if waypoint is not None:
+            waypoint.transform.rotation.pitch = -self.slope_deg if waypoint.lane_id == -1 else self.slope_deg
+        return waypoint
 
 
 class Settings:
@@ -273,6 +317,10 @@ class Actor:
     def get_traffic_light(self):
         x = self._x()
         return self.world.light_by_id[2001] if 85.0 <= x <= 100.0 else None
+
+    def is_door_open(self, door):  # CARLA 1.0
+        assert self.type_id.startswith("vehicle."), "only a carla.Vehicle has doors"
+        return self.world.open_doors.get(self.id) == door.name
 
 
 class TrafficLight(Actor):
@@ -400,6 +448,30 @@ class World:
                 actor.callback(types.SimpleNamespace(other_actor=other_actor))
 
 
+PARKED_CAR_MESH_1_0 = "/Game/Carla/Static/Car/4Wheeled/FordCrown/Parked/SM_FordCrown02_Parked.SM_FordCrown02_Parked"
+
+
+class World10(World):
+    """World as CARLA 1.0 has it (the module's docstring). open_doors: {vehicle id: door name}."""
+
+    def __init__(self, open_doors=None):
+        super().__init__()
+        self.map = Map10()
+        self.open_doors = dict(open_doors or {})
+        by_id = {actor.id: actor for actor in self.actors}
+        self.ego.type_id = "vehicle.lincoln.mkz"
+        self.ego.attributes["role_name"] = "hero"
+        by_id[101].attributes["role_name"] = "scenario"
+        # the own boxes of CARLA 1.0's props (the agent's STATIC_PROP_HALF_SIZES_1_0_M); a kiosk stands for the food cart
+        by_id[150].type_id = "static.prop.kiosk_01"
+        by_id[150].bounding_box = BoundingBox((0.813, 0.832, 1.644), 1.644)
+        by_id[153].attributes["mesh_path"] = PARKED_CAR_MESH_1_0
+        by_id[153].bounding_box = BoundingBox((0.9 * 2.678, 0.9 * 0.966, 0.709), 0.709, 0.185)
+        by_id[154].bounding_box = BoundingBox((0.239, 0.239, 0.356), 0.356)
+        for sign in (by_id[3001], by_id[3002]):
+            sign.type_id = "traffic.unknown"
+
+
 # ---- the leaderboards' agent base classes
 
 
@@ -435,8 +507,8 @@ class AutonomousAgent1:
         self._global_plan = [global_plan_gps[x] for x in ids]
 
 
-class AutonomousAgent2:
-    """CaRL's Leaderboard 2.0 base: the plan (with the dense route kept) before setup; 200 m target points."""
+class AutonomousAgent21:
+    """Leaderboard 2.1's base: the plan before setup; 200 m target points."""
 
     def __init__(self, carla_host, carla_port, debug=False):
         self.track = Track2.SENSORS
@@ -444,10 +516,17 @@ class AutonomousAgent2:
         self._global_plan_world_coord = None
 
     def set_global_plan(self, global_plan_gps, global_plan_world_coord):
-        self.dense_global_plan_world_coord = global_plan_world_coord
         ids = downsample(global_plan_world_coord, 200)
         self._global_plan_world_coord = [global_plan_world_coord[x] for x in ids]
         self._global_plan = [global_plan_gps[x] for x in ids]
+
+
+class AutonomousAgent2(AutonomousAgent21):
+    """CaRL's Leaderboard 2.0 base: the same, with the dense route kept."""
+
+    def set_global_plan(self, global_plan_gps, global_plan_world_coord):
+        self.dense_global_plan_world_coord = global_plan_world_coord
+        super().set_global_plan(global_plan_gps, global_plan_world_coord)
 
 
 # ---- the link to the policy server, CaRL's criteria, OpenCV
@@ -549,19 +628,22 @@ class VideoWriter:
 
 def stub_modules(world, leaderboard, open_doors=None, door_record=True):
     """The modules an agent imports, as stand-ins. open_doors: {vehicle id: door name} for the record of open doors
-    that CaRL's Leaderboard 2.0 CarlaDataProvider keeps; door_record=False: a provider without that record."""
+    that CaRL's Leaderboard 2.0 CarlaDataProvider keeps; door_record=False: a provider without that record. On
+    Leaderboard 2.1 there is no srunner to import (None in sys.modules: ModuleNotFoundError)."""
     provider = types.SimpleNamespace(get_hero_actor=lambda: world.ego, get_map=lambda: world.map)
     if leaderboard == 2 and door_record:
         provider._vehicles_with_open_doors = {
             vehicle_id: VehicleDoor[name] for vehicle_id, name in (open_doors or {}).items()
         }
-    base = AutonomousAgent1 if leaderboard == 1 else AutonomousAgent2
+    base = {1: AutonomousAgent1, 2: AutonomousAgent2, 2.1: AutonomousAgent21}[leaderboard]
     track = Track if leaderboard == 1 else Track2
     carla = types.ModuleType("carla")
     for name in ("Location", "Vector3D", "Rotation", "Transform", "LaneType", "TrafficLightState", "VehicleControl"):
         setattr(carla, name, globals()[name])
-    if leaderboard == 2:
+    if leaderboard != 1:
         carla.VehicleDoor = VehicleDoor
+    if leaderboard == 2.1:
+        carla.Vehicle = Actor
     modules = {
         "carla": carla,
         "leaderboard": types.ModuleType("leaderboard"),
@@ -581,10 +663,18 @@ def stub_modules(world, leaderboard, open_doors=None, door_record=True):
         "birds_eye_view": types.ModuleType("birds_eye_view"),
         "birds_eye_view.traffic_light": types.ModuleType("birds_eye_view.traffic_light"),
     }
+    if leaderboard == 2.1:
+        for name in [name for name in modules if name.split(".")[0] == "srunner"]:
+            modules[name] = None
+        simulation_data = types.ModuleType("leaderboard.scenariomanager.simulation_data")
+        simulation_data.SimulationData = types.SimpleNamespace(get_world=lambda: world)
+        modules["leaderboard.scenariomanager"] = types.ModuleType("leaderboard.scenariomanager")
+        modules["leaderboard.scenariomanager.simulation_data"] = simulation_data
+    else:
+        modules["srunner.scenariomanager.carla_data_provider"].CarlaDataProvider = provider
     modules["leaderboard.autoagents.autonomous_agent"].AutonomousAgent = base
     modules["leaderboard.autoagents.autonomous_agent"].Track = track
     modules["leaderboard.autoagents"].autonomous_agent = modules["leaderboard.autoagents.autonomous_agent"]
-    modules["srunner.scenariomanager.carla_data_provider"].CarlaDataProvider = provider
     modules["server_link"].PolicyServerLink = FakeLink
     modules["policy_server_link"].PolicyServerLink = FakeLink
     modules["cv2"].VideoWriter = VideoWriter
@@ -607,7 +697,7 @@ def patched(modules, environment):
     for name in (
         "COSIM_TELEMETRY", "COSIM_DEBUG_CARLA_VIEW", "CARL_WORK_DIR", "COSIM_LEADERBOARD", "COSIM_STATIC_PROPS",
         "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS", "COSIM_PARKED_HORIZON_S",
-        "COSIM_ACCEL_LIMIT_MPS2",
+        "COSIM_ACCEL_LIMIT_MPS2", "SCENARIO_RUNNER_ROOT",
     ):
         os.environ.pop(name, None)
     os.environ.update(environment)
@@ -636,14 +726,15 @@ def drive(
     """Runs the agent file at agent_path as its leaderboard would (see the module's docstring); returns the record.
     open_doors and door_record: stub_modules; prepare_world(world) changes the world before the agent sees it."""
     global SESSION
-    world = World()
+    world = World10(open_doors) if leaderboard == 2.1 else World()
     if prepare_world is not None:
         prepare_world(world)
     SESSION = Session(world)
-    env = {"SCENARIO_RUNNER_ROOT": "/scenario_runner"}
+    env = {} if leaderboard == 2.1 else {"SCENARIO_RUNNER_ROOT": "/scenario_runner"}
     if telemetry:
         env["COSIM_TELEMETRY"] = "1"
-        env["CARL_WORK_DIR"] = "/carl"
+        if leaderboard != 2.1:
+            env["CARL_WORK_DIR"] = "/carl"
     if camera_dir is not None:
         env["COSIM_DEBUG_CARLA_VIEW"] = str(camera_dir)
     env.update(environment or {})
@@ -662,7 +753,7 @@ def drive(
         else:
             agent = agent_class("localhost", 2000, False)
             agent.set_global_plan(gps, route)
-            agent.setup(CHECKPOINT, "RouteScenario_7 rep 0")
+            agent.setup(CHECKPOINT, *([] if leaderboard == 2.1 else ["RouteScenario_7 rep 0"]))
         sensors = [dict(sensor, id=CAMERA_ID) for sensor in agent.sensors()]
         sensor_ids = [sensor["id"] for sensor in agent.sensors()]
         for step in range(ticks + 1):
@@ -690,4 +781,6 @@ CASES = (  # (name, leaderboard, telemetry, camera): every case of the golden fi
     ("leaderboard1_telemetry_camera", 1, True, True),
     ("leaderboard2", 2, False, False),
     ("leaderboard2_telemetry_camera", 2, True, True),
+    ("leaderboard21", 2.1, False, False),
+    ("leaderboard21_telemetry_camera", 2.1, True, True),
 )

@@ -18,11 +18,12 @@ that number:
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 10 to 25 min. v2 as a job of its own asks for 128 CPUs and 160 GB, no GPU and not the whole node (user, 2026-12-09, section 11): 10 min 43 s so, 10 min 10 s on a whole 8-GPU node (jobs 14742 and 14614, `k_0151_1000`), about 12 min on a node that is otherwise full (jobs 14750 and 14751) |
 | AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min |
 | CARLA Town13 validation (Leaderboard 2.0's 20 validation routes; since 2026-12-09, the last of a run's evaluations) | `8_eval_town13_val.sh` | as longest6 v2, one worker and CARLA server per route run, on the Town13 map of `experiments/carla_large_maps/` | as a job of its own on 160 CPUs and 480 GB without a GPU (its request since 2026-12-11) all 60 route runs in 50 min (job 14998); not run on an 8-GPU node yet; one seed of the 20 routes on 64 CPUs of `rtx-01` took 1 h 8 min (job 14731): as long as its slowest route, 13.5 km in 66 minutes of game time |
+| Town 13 1.0: the same 20 routes on CARLA 1.0 with Leaderboard 2.1 (since 2026-12-14, behind the one above, which it is to replace) | `9_eval_town13_1_0.sh` | as the one above, with the benchmarking repository's evaluator and the environment `carla1` (`eval/README.md`, "Town 13 1.0") | not run whole yet; three route runs at a time went at 1.2 to 1.5 times real time on the dev PC |
 
 `submit_run_evals.sh` submits self-play, both nuPlan evaluations, longest6 v2, AlpaSim (since 2026-11-29: "when
 you run eval suites include alpasim") and Town13 validation (since 2026-12-09: "Make town 13 eval one that is
 automatically queued at the end of training (or executed in parallel)"; `eval/README.md`, "CARLA Town13
-validation"); longest6 v1 only when asked for (since 2026-11-26, section 2.4). Each job writes into `<run directory>/eval/` and reports its headline number to the
+validation"), on CARLA 1.0 too since 2026-12-14; longest6 v1 only when asked for (since 2026-11-26, section 2.4). Each job writes into `<run directory>/eval/` and reports its headline number to the
 run's wandb page as `final_eval/...`. `eval/README.md` has the jobs' settings, the environments they use outside the
 project folder (conda environments, CARLA, nuplan-devkit, AlpaSim: only read) and the job home that keeps their writes
 inside.

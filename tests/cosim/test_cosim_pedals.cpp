@@ -3,17 +3,22 @@
 // at its commit 73ffdcbb, which had the reverse gear (PufferDrive tests/unit_tests/test_shadow_ego_plant_state.py);
 // the cases of the pedal request, the speed floor, the reverse gear's pedals and the reverse yaw-rate gain are this
 // repository's. The golden route (test_cosim_shadow) checks the same code without reverse against the reference's
-// server bit for bit; its last test case drives a stand-in car backwards through the whole shadow ego.
+// server bit for bit; its last test case drives a stand-in car backwards through the whole shadow ego. The cases of
+// CARLA 1.0's car (PedalGains::squared_throttle, plant_hold_*_rolling) are at the end; test_cosim_shadow drives that
+// car too.
 #include "cosim/cosim_numeric.hpp"
 #include "cosim/cosim_pedals.hpp"
 #include "cosim/cosim_plant_hold.hpp"
 #include "tests/harness/test_harness.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -338,4 +343,252 @@ TEST_CASE(the_stats_report_the_reverse_gear_and_the_reverse_yaw_rate_gain) {
     }
     wrong_way.observe(speed_mps, -0.05 * speed_mps, kDt);
     CHECK_NEAR(stat_value(wrong_way.stats(), "yaw_rate_gain_reverse"), -1.0, 1e-12);
+}
+
+// ---- CARLA 1.0's car (vehicle.lincoln.mkz)
+
+namespace {
+
+const spc::SquaredThrottleDrive &drive_1_0() {
+    static const spc::PedalGains gains = gains_of("vehicle.lincoln.mkz");
+    REQUIRE(gains.squared_throttle.has_value());
+    return *gains.squared_throttle;
+}
+
+// what the car does for the pedals by its measured map: the other way round from squared_throttle_pedals
+double accel_1_0(double gear_ratio, double speed_mps, double slope_sin, const std::array<double, 2> &pedals) {
+    const spc::SquaredThrottleDrive &drive = drive_1_0();
+    const double whole = gear_ratio * spc::py::interp(gear_ratio * speed_mps, drive.engine_speeds_mps, drive.engine_accel_mps2);
+    return whole * pedals[0] * pedals[0] - spc::py::interp(speed_mps, drive.drag_speeds_mps, drive.drag_mps2) -
+           9.81 * slope_sin * std::min(speed_mps / drive.road_pull_whole_speed_mps, 1.0) - drive.brake_mps2 * pedals[1];
+}
+
+}  // namespace
+
+TEST_CASE(carla_1_0s_car_has_its_measured_gains) {
+    // the measurements of 2026-12-14 (cosim_pedals.cpp): a change of these numbers is a new measurement
+    const spc::SquaredThrottleDrive &drive = drive_1_0();
+    CHECK(drive.gear_ratios == std::vector<double>({1.0, 0.625, 0.478, 0.403, 0.25, 0.1865}));
+    CHECK_EQ(drive.reverse_ratio, 0.7358);
+    CHECK_EQ(drive.brake_mps2, 6.65);
+    CHECK_EQ(drive.start_accel_mps2, 0.34);
+    CHECK_EQ(drive.rolling_speed_mps, 0.05);
+    CHECK_EQ(drive.wheelbase_m, 2.867);
+    for (const auto &[x, y] : {std::pair(&drive.engine_speeds_mps, &drive.engine_accel_mps2),
+                               std::pair(&drive.drag_speeds_mps, &drive.drag_mps2),
+                               std::pair(&drive.steer_speeds_mps, &drive.wheel_angle_per_steer_rad)}) {
+        REQUIRE(x->size() == y->size());
+        CHECK(std::ranges::is_sorted(*x, std::less_equal<>{}));
+    }
+    // a held throttle of 0.5 in first gear at 6 m/s gave 2.27 m/s^2, one of 0.6 in third at 20 m/s 1.5, the whole
+    // brake 6.95 at 20 m/s (car_map_probe.log)
+    CHECK_NEAR(accel_1_0(1.0, 6.0, 0.0, {0.5, 0.0}), 2.3, 0.1);
+    CHECK_NEAR(accel_1_0(0.478, 20.0, 0.0, {0.6, 0.0}), 1.5, 0.05);
+    CHECK_NEAR(accel_1_0(0.25, 20.0, 0.0, {0.0, 1.0}), -6.95, 0.05);
+    // only this car has such a drive, and it keeps the gearbox's 0.1 s
+    for (const char *blueprint : {"vehicle.lincoln.mkz_2020", "vehicle.lincoln.mkz2017"}) {
+        CHECK(!gains_of(blueprint).squared_throttle.has_value());
+    }
+    CHECK_EQ(gains_of("vehicle.lincoln.mkz").gear_shift_seconds, 0.1);
+}
+
+TEST_CASE(carla_1_0s_pedals_give_the_acceleration_asked_for) {
+    const spc::SquaredThrottleDrive &drive = drive_1_0();
+    std::vector<double> ratios = drive.gear_ratios;
+    ratios.push_back(drive.reverse_ratio);
+    int gas = 0, braked = 0, whole_throttle = 0, whole_brake = 0;
+    for (double ratio : ratios) {
+        for (double speed_mps : {0.0, 0.5, 2.0, 5.0, 9.0, 14.0, 22.0, 31.0}) {
+            for (double slope_sin : {-0.07, 0.0, 0.03}) {
+                for (double accel_mps2 = -8.0; accel_mps2 <= 4.0; accel_mps2 += 0.25) {
+                    const auto pedals = spc::squared_throttle_pedals(drive, ratio, accel_mps2, speed_mps, slope_sin);
+                    REQUIRE(pedals[0] >= 0.0 && pedals[0] <= 1.0 && pedals[1] >= 0.0 && pedals[1] <= 1.0);
+                    const double got_mps2 = accel_1_0(ratio, speed_mps, slope_sin, pedals);
+                    if (pedals[0] == 1.0) {  // more than the engine has in this gear
+                        CHECK(got_mps2 <= accel_mps2 + 1e-9);
+                        ++whole_throttle;
+                    } else if (pedals[1] == 1.0) {  // the engine brakes too: the throttle is released
+                        CHECK_EQ(pedals[0], 0.0);
+                        CHECK(got_mps2 >= accel_mps2 - 1e-9);
+                        ++whole_brake;
+                    } else {
+                        // never both pedals, but for the throttle that keeps the engine's braking away (below 1 mm/s^2)
+                        CHECK(pedals[1] == 0.0 || pedals[0] == spc::kIdleThrottle);
+                        CHECK_NEAR(got_mps2, accel_mps2, 1.1e-3);
+                        ++(pedals[1] > 0.0 ? braked : gas);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(gas > 1000 && braked > 1000 && whole_throttle > 50 && whole_brake > 100);
+}
+
+TEST_CASE(a_slope_that_leads_uphill_takes_more_throttle_and_backwards_less) {
+    spc::PedalMap map(gains_of("vehicle.lincoln.mkz"));
+    auto throttle = [&](double speed_mps, bool reverse, double slope_sin) {
+        return map.step(reverse ? -0.5 : 0.5, 0.0, speed_mps, reverse ? spc::kReverseGear : 1, false, reverse, slope_sin)[1];
+    };
+    CHECK(throttle(8.0, false, 0.03) > throttle(8.0, false, 0.0));
+    CHECK(throttle(8.0, false, -0.03) < throttle(8.0, false, 0.0));
+    CHECK(throttle(-1.5, true, 0.03) < throttle(-1.5, true, 0.0));  // what is uphill ahead pulls a car that backs up along
+    // below 4.4 m/s the car feels the share speed / 4.4 of it
+    const double flat = spc::squared_throttle_pedals(drive_1_0(), 1.0, 0.5, 2.2, 0.0)[0];
+    const double uphill = spc::squared_throttle_pedals(drive_1_0(), 1.0, 0.5, 2.2, 0.03)[0];
+    const double whole = spc::py::interp(2.2, drive_1_0().engine_speeds_mps, drive_1_0().engine_accel_mps2);
+    CHECK_NEAR(whole * (uphill * uphill - flat * flat), 0.5 * 9.81 * 0.03, 1e-12);
+}
+
+TEST_CASE(carla_1_0s_steer_stands_for_the_curvature_up_to_its_full_lock) {
+    const spc::SquaredThrottleDrive &drive = drive_1_0();
+    spc::PedalMap map(gains_of("vehicle.lincoln.mkz"));
+    for (double speed_mps : {-1.5, 0.0, 1.0, 4.0, 12.0, 25.0, 40.0}) {
+        const double angle_per_steer =
+            spc::py::interp(std::fabs(speed_mps), drive.steer_speeds_mps, drive.wheel_angle_per_steer_rad);
+        for (double curvature_per_m : {-0.2, -0.01, 0.0, 0.004, 0.05, 0.25}) {  // the full lock at 31 m/s: 0.27
+            const double steer = map.step(0.2, curvature_per_m, speed_mps, speed_mps < 0.0 ? spc::kReverseGear : 1, false,
+                                          speed_mps < 0.0)[0];
+            REQUIRE(std::fabs(steer) < 1.0);
+            CHECK_NEAR(std::tan(steer * angle_per_steer) / drive.wheelbase_m, curvature_per_m, 1e-12);
+        }
+        CHECK_EQ(map.step(0.2, 2.0, speed_mps, 1, true, false)[0], 1.0);  // tighter than it can turn, also while it is held
+        CHECK_EQ(map.step(0.2, -2.0, speed_mps, 1, true, false)[0], -1.0);
+    }
+    // measured at 2 m/s: a steer of 0.45 turned it with a curvature of 0.164 1/m (steer_table_probe.log)
+    CHECK_NEAR(map.step(0.2, 0.164, 2.0, 1, false, false)[0], 0.45, 0.01);
+}
+
+TEST_CASE(a_standing_car_is_started_with_the_least_drive_that_moves_it_and_more_when_that_does_not) {
+    const spc::SquaredThrottleDrive &drive = drive_1_0();
+    spc::PedalMap map(gains_of("vehicle.lincoln.mkz"));
+    const double start_throttle = std::sqrt(drive.start_accel_mps2 / drive.engine_accel_mps2[0]);
+    CHECK(start_throttle > 0.245);  // which moved the car where 0.240 did not (low_speed_probe.log)
+    CHECK(start_throttle < 0.26);
+    // a small request starts it all the same; on a level road it rolls after three ticks and gets what was asked for
+    for (int tick = 0; tick < 3; ++tick) CHECK_NEAR(map.step(0.05, 0.0, 0.0, tick == 0 ? 0 : 1, false, false)[1], start_throttle, 1e-12);
+    const double rolling = map.step(0.05, 0.0, 0.06, 1, false, false)[1];
+    CHECK_NEAR(rolling * rolling * drive.engine_accel_mps2[0], 0.05, 1e-3);
+    // a car that does not move is pushed harder from the fifth tick on, up to 1 m/s^2 more
+    std::vector<double> throttles;
+    for (int tick = 0; tick < 40; ++tick) throttles.push_back(map.step(0.05, 0.0, 0.0, 1, false, false)[1]);
+    CHECK_NEAR(throttles[4], start_throttle, 1e-12);
+    CHECK(throttles[5] > throttles[4] && throttles[20] > throttles[5]);
+    CHECK_NEAR(throttles[39], std::sqrt(1.34 / drive.engine_accel_mps2[0]), 1e-12);
+    // the hold ends the push, and a strong request is the policy's own
+    CHECK_EQ(map.step(0.0, 0.0, 0.0, 0, true, false)[2], 1.0);
+    CHECK_NEAR(map.step(0.05, 0.0, 0.0, 0, false, false)[1], start_throttle, 1e-12);
+    CHECK_NEAR(map.step(2.0, 0.0, 0.0, 1, false, false)[1], std::sqrt(2.0 / drive.engine_accel_mps2[0]), 1e-12);
+    // backwards the same drive takes the reverse gear's throttle: 0.28 left the car where it was, 0.30 moved it
+    spc::PedalMap backwards(gains_of("vehicle.lincoln.mkz"));
+    const double reverse_throttle = backwards.step(-0.05, 0.0, 0.0, 1, false, true)[1];
+    CHECK(reverse_throttle > 0.28 && reverse_throttle < 0.30);
+}
+
+TEST_CASE(gear_0_is_first_gear_where_the_car_stands_and_the_last_one_during_a_shift) {
+    spc::PedalMap map(gains_of("vehicle.lincoln.mkz"));
+    const double third = map.step(1.0, 0.0, 20.0, 3, false, false)[1];
+    CHECK_EQ(map.step(1.0, 0.0, 20.0, 0, false, false)[1], third);  // 0.1 s without a gear: as before it
+    CHECK_EQ(map.engaged_gear(), 3);
+    map.step(0.5, 0.0, 0.0, 0, false, false);  // braked to a stop, the gear never reported in between
+    CHECK_EQ(map.engaged_gear(), 1);
+    bool refused = false;
+    try {
+        map.step(0.5, 0.0, 50.0, 7, false, false);
+    } catch (const std::out_of_range &) {
+        refused = true;
+    }
+    CHECK(refused);
+}
+
+TEST_CASE(a_held_rolling_car_is_told_the_jerk_models_speed_until_it_can_roll) {
+    const spc::SquaredThrottleDrive &car = drive_1_0();
+    auto drive_held = [&](spc::PlantHold &hold, double model_speed_mps, double accel_mps2, bool pedal_reverse = true) {
+        return spc::plant_hold_drive_rolling(hold, 0.0, model_speed_mps, accel_mps2, car.rolling_speed_mps,
+                                             car.start_accel_mps2, pedal_reverse, kFloorMps, kDt);
+    };
+    // braked to a stop: held, told 0, the acceleration from zero
+    spc::PlantHold hold = hold_state();
+    spc::PlantHoldReading reading = spc::plant_hold_read_rolling(hold, 0.06, 0.02, -0.8, true);
+    CHECK(hold.held && reading.reads_stopped);
+    CHECK_EQ(reading.intent_accel_mps2, 0.0);
+    CHECK_EQ(reading.told_speed_mps, 0.0);
+    // a policy that dithers: the jerk model's car moves by itself, CARLA's stays on the brake
+    for (double model_speed_mps : {0.01, 0.04, 0.02, -0.03}) {
+        const double accel_mps2 = model_speed_mps > 0.0 ? 0.2 : -0.2;
+        CHECK(drive_held(hold, model_speed_mps, accel_mps2).hold_standstill);
+        reading = spc::plant_hold_read_rolling(hold, 0.0, model_speed_mps, accel_mps2, true);
+        CHECK(reading.reads_stopped);
+        CHECK_EQ(reading.told_speed_mps, model_speed_mps);
+        CHECK_EQ(reading.intent_accel_mps2, accel_mps2);
+    }
+    // its speed is one that CARLA's car can roll at: released, in that direction
+    spc::PlantHold forward = hold;
+    const spc::PlantDrive rolls = drive_held(forward, 0.05, 0.1);
+    CHECK(!rolls.hold_standstill && !rolls.reverse && !forward.held);
+    CHECK_EQ(rolls.target_accel_mps2, 0.1);
+    spc::PlantHold backward = hold;
+    const spc::PlantDrive backs = drive_held(backward, -0.05, -0.1);
+    CHECK(!backs.hold_standstill && backs.reverse && !backward.held);
+    // so is one that the policy asks to move hard enough, but not against the way it has started
+    spc::PlantHold hard = hold;
+    CHECK(!drive_held(hard, 0.01, car.start_accel_mps2).hold_standstill);
+    spc::PlantHold turned = hold;
+    CHECK(drive_held(turned, 0.01, -2.0).hold_standstill);
+    // without the reverse gear it never goes backwards, nor does the jerk model's
+    spc::PlantHold no_reverse = hold;
+    CHECK(drive_held(no_reverse, -0.05, -2.0, false).hold_standstill);
+    reading = spc::plant_hold_read_rolling(no_reverse, 0.0, -0.05, -2.0, false);
+    CHECK_EQ(reading.told_speed_mps, 0.0);
+    CHECK_EQ(reading.intent_accel_mps2, 0.0);
+}
+
+TEST_CASE(a_released_car_starts_until_the_policy_gives_it_up) {
+    const spc::SquaredThrottleDrive &car = drive_1_0();
+    for (double direction : {1.0, -1.0}) {
+        spc::PlantHold hold{.standing = true, .held = false, .moving_direction = direction};  // released the tick before
+        spc::PlantHoldReading reading = spc::plant_hold_read_rolling(hold, 0.0, direction * 0.06, direction * 0.2, true);
+        CHECK(!reading.reads_stopped && !hold.held);  // CARLA's own speed, and the acceleration goes on
+        CHECK_EQ(reading.intent_accel_mps2, direction * 0.2);
+        const spc::PlantDrive drive = spc::plant_hold_drive_rolling(hold, 0.0, direction * 0.01, direction * 0.3, car.rolling_speed_mps,
+                                                                    car.start_accel_mps2, true, kFloorMps, kDt);
+        CHECK(!drive.hold_standstill);
+        CHECK_EQ(drive.reverse, direction < 0.0);
+        reading = spc::plant_hold_read_rolling(hold, direction * 0.03, direction * 0.01, 0.0, true);
+        CHECK(reading.reads_stopped && hold.held);  // given up: back on the brake
+    }
+}
+
+TEST_CASE(a_moving_car_stops_in_the_step_in_which_the_jerk_model_stops) {
+    const spc::SquaredThrottleDrive &car = drive_1_0();
+    for (double speed_mps : {0.12, 0.3, -0.12}) {
+        spc::PlantHold hold{.standing = false, .held = false, .moving_direction = std::copysign(1.0, speed_mps)};
+        const spc::PlantDrive drive = spc::plant_hold_drive_rolling(hold, speed_mps, 0.0, 0.0, car.rolling_speed_mps,
+                                                                    car.start_accel_mps2, true, kFloorMps, kDt);
+        CHECK(!drive.hold_standstill);
+        CHECK_EQ(drive.reverse, speed_mps < 0.0);
+        CHECK_EQ(drive.target_accel_mps2, -speed_mps / kDt);
+        spc::PedalMap map(gains_of("vehicle.lincoln.mkz"));
+        const auto pedals = map.step(drive.target_accel_mps2, 0.0, speed_mps, drive.reverse ? spc::kReverseGear : 1, false, drive.reverse);
+        CHECK(pedals[2] > 0.3);  // the brake, in either gear
+    }
+}
+
+TEST_CASE(a_rolling_car_that_moves_is_driven_as_the_other_cars_are) {
+    const spc::SquaredThrottleDrive &car = drive_1_0();
+    for (double speed_mps : {0.3, 7.0, -0.5, -1.98}) {
+        for (double accel_mps2 : {-1.0, 0.0, 1.5}) {
+            spc::PlantHold rolling = hold_state(true), other = hold_state(true);
+            const spc::PlantHoldReading a = spc::plant_hold_read_rolling(rolling, speed_mps, 0.0, accel_mps2, true);
+            const spc::PlantHoldReading b = spc::plant_hold_read(other, speed_mps, accel_mps2, true);
+            CHECK(!a.reads_stopped && !b.reads_stopped);
+            CHECK_EQ(a.intent_accel_mps2, b.intent_accel_mps2);
+            CHECK_EQ(rolling.moving_direction, other.moving_direction);
+            const spc::PlantDrive c = spc::plant_hold_drive_rolling(rolling, speed_mps, speed_mps, accel_mps2, car.rolling_speed_mps,
+                                                                    car.start_accel_mps2, true, kFloorMps, kDt);
+            const spc::PlantDrive d = spc::plant_hold_drive(other, speed_mps, accel_mps2, true, kFloorMps, kDt);
+            CHECK_EQ(c.hold_standstill, d.hold_standstill);
+            CHECK_EQ(c.reverse, d.reverse);
+            CHECK_EQ(c.target_accel_mps2, d.target_accel_mps2);
+        }
+    }
 }

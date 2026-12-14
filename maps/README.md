@@ -19,8 +19,8 @@ Check the training set after copying it somewhere: `cd maps/carla_128_affine_aug
 
 ## Town13 (not in git)
 
-`opendrive__Town13.bin` is the map of CARLA's Town13 for the Town13 validation evaluation (`eval/README.md`,
-`BENCHMARK=town13_val`). It is 857 MB (857,188,284 bytes, md5 `b9cf1a7ef2c8c48a4384c83a6c3bbe72`), nearly all of it
+`opendrive__Town13.bin` is the map of CARLA's Town13 for the Town13 validation evaluations (`eval/README.md`,
+`BENCHMARK=town13_val` and `town13_1_0`: CARLA 1.0's Town13 has the same lanes to the centimetre). It is 857 MB (857,188,284 bytes, md5 `b9cf1a7ef2c8c48a4384c83a6c3bbe72`), nearly all of it
 the table of route distances between its 14,574 lanes, so it is not in git. It is kept where the evaluation looks for
 it: `experiments/carla_large_maps/` of the checkout (on the cluster the project folder's, with a `SOURCE.txt`; a
 scratch tree gets a link to that folder). The reference has no Town13 map; this one was made on 2026-12-09 from

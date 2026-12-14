@@ -213,26 +213,26 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   training". `LOG_REPLAY_STAGE=no` reads it from where it is.
 - A full run evaluates itself, one evaluation after the other inside its training job, so they wait for no node of
   their own (user, 2026-12-06, section 11): `EVALUATE=1 sbatch --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=0
-  --time=<the training's + 5 h> ... tools/cluster_train.sbatch train.data_dir=experiments/<name> ...` (the script's
+  --time=<the training's + 7 h> ... tools/cluster_train.sbatch train.data_dir=experiments/<name> ...` (the script's
   head). Once the trainer has left `training_finished.txt`, the job runs `eval/scripts/kesai/run_evals_in_job.sh`:
   nuPlan reactive and non-reactive, self-play, longest6 v2 and AlpaSim (user, 2026-11-29: "when you run eval suites
   include alpasim"; `eval/scripts/kesai/default_evaluations.sh`), about 80 minutes on an 8-GPU node, and CARLA's
-  Town13 validation last (user, 2026-12-09, section 11: as long as its slowest route, up to two hours;
-  `eval/README.md`, "CARLA Town13 validation"), each reporting
+  Town13 validation last, on CARLA 0.9.15 and on 1.0 (user, 2026-12-09 and 2026-12-14, section 11: each as long as its
+  slowest route, up to two hours; `eval/README.md`, "CARLA Town13 validation" and "Town 13 1.0"), each reporting
   its result to wandb at its end (`eval/README.md`, "On the cluster"). `--mem=0` because the evaluations ask for a
   node's whole memory. A run stopped before its last step is not evaluated. **A run on a 7-GPU node** (`rtx-01`,
-  `rtx-06`) cannot run all six in its job: the self-play evaluation starts 8 ranks unless it is told 7, AlpaSim
-  has topologies for 8, 2 or 1 GPUs only, and Town13 validation's 60 route runs take about 550 GB. Submit it with
+  `rtx-06`) cannot run them all in its job: the self-play evaluation starts 8 ranks unless it is told 7, AlpaSim
+  has topologies for 8, 2 or 1 GPUs only, and a Town13 validation's 60 route runs take about 550 GB. Submit it with
   `EVALUATE=1 GPUS_PER_NODE=7
   EVALUATIONS="3_eval_nuplan_reactive.sh 4_eval_nuplan_nonreactive.sh 2_eval_selfplay.sh"` and `--mem=480G`, and
-  longest6 v2, AlpaSim and Town13 validation as jobs of their own behind it: `RUN_DIR=<run> AFTER_JOB=<training job>
-  EVALUATIONS="6_eval_longest6_v2.sh 7_eval_alpasim.sh 8_eval_town13_val.sh" bash
+  longest6 v2, AlpaSim and the Town13 validations as jobs of their own behind it: `RUN_DIR=<run> AFTER_JOB=<training job>
+  EVALUATIONS="6_eval_longest6_v2.sh 7_eval_alpasim.sh 8_eval_town13_val.sh 9_eval_town13_1_0.sh" bash
   eval/scripts/kesai/submit_run_evals.sh` (as `k_0151_1000`, without Town13,
   jobs 14613 to 14615; `k_0153_1000`'s job 14642 was submitted without them, lost self-play and AlpaSim at once and
   got them as jobs afterwards). The evaluations of a run that has ended,
   side by side in `dev`: `RUN_DIR=<absolute run directory> [AFTER_JOB=<training job id>] bash
   eval/scripts/kesai/submit_run_evals.sh`. As jobs of their own longest6 v2 and Town13 validation ask for what they use,
-  without a GPU (longest6 v2 128 CPUs and 160 GB, user, 2026-12-09; Town13 160 CPUs and 480 GB, user, 2026-12-11;
+  without a GPU (longest6 v2 128 CPUs and 160 GB, user, 2026-12-09; each Town13 160 CPUs and 480 GB, user, 2026-12-11;
   section 11), and start on any node with that much free; the others ask for a whole 8-GPU node. longest6 v1 runs only when `EVALUATIONS` names it (user, 2026-11-26). One
   self-play evaluation by hand: `spc_eval selfplay_fast load_model_path=<run>/final_model.safetensors`.
 
@@ -317,16 +317,16 @@ Running:
 
 Open, the newest first:
 
-- **Town13 on CARLA 1.0**: analysed, not built. `docs/history/carla_1_0.md`.
+- **Town 13 1.0** (CARLA 1.0; user, 2026-12-14): built, three routes begun here. Open: a whole route, then the cluster.
+  `eval/README.md`, "Town 13 1.0".
 - **Remove `env.swerve_jerk_mps3` (16-action swerve classes) once existing policies no longer need loading** (user, 2026-12-14:
   "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that we
   remove this feature in the future."). Default reverted to `null` (12 actions); option kept temporarily for `k_0167_1000`–`k_0169_2000`.
 
-- **Town13's turns that a car blocks beside parked cars** (2026-12-14) ended 14 and 18 of `k_0163_1000`'s and `k_0169_2000`'s 60 runs.
-  With the goals' lanes right, gates of 2 m, 5 m and parked cars sent only within 12 m route completion is 69.0 and 54.3 % (56.0, 48.9).
-  The user's: that as Town13's default; the 12 m, a hack for these policies, are a probe's yet. `docs/history/town13_val.md`, "Turn gates, ...".
-- **The goals' lanes and turn gates on CARLA, off** (user, 2026-12-14). longest6: the lanes gain 3.5 +- 1.7 DS, the gates nothing.
-  Running: jobs 15350 to 15352, 15363, 15364. The user's: the lanes as longest6's default; trees `gate_goals`, `gate_exit` to delete.
+- **Town13's new defaults, results to be read out** (user, 2026-12-14: "Ok make it the default"): the goals' lanes corrected, turn gates of 2 m,
+  parked vehicles sent only when the ego could be at them within 3 s. Committed (cb48f91). Cluster jobs 15412 to 15416, 15399 and 15402
+  to 15405 drive the benchmarks. `ssh kesai-00 'python3 -I /cephfs/home/bjaeger/self_play_cpp/experiments/scratch/gate_goals/careful_result.py t13'`
+  prints the result; what it decides, what is asked of the user and what to write where: `docs/history/town13_val.md`, the last section.
 - **Town13's stop signs: `COSIM_STOP_SIGN_LANE_LINES`, on by default** (user, 2026-12-11: "Fix it."; 110f846). With it
   0.062 signs run per km (job 15068) against 0.120; 13 of the 22 at two signs that book every normal stop. Open: in 5 the
   ego rolls through at 0.4 to 0.7 m/s. `docs/history/town13_val.md`, "Stop signs".

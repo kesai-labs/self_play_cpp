@@ -25,7 +25,7 @@ NOT_INHERITED = {
     "COSIM_ROUTE_GOAL_LANES", "COSIM_GATE_GOAL_RADIUS_M", "COSIM_PARKED_HORIZON_S",
     "COSIM_VRU_SIZE_PAD_M",
     "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
-    "RESULT_FOLDER_FILE",
+    "RESULT_FOLDER_FILE", "BENCHMARKING_DIR", "PARSER_PY", "COSIM_LEADERBOARD",
 }
 
 ROUTES_XML = """<routes>
@@ -165,6 +165,7 @@ def carla_v2_job(tmp_path):
         "ap.add_argument('--port', type=int)\n"
         "ap.add_argument('--traffic-manager-port', type=int)\n"
         "ap.add_argument('--traffic-manager-seed')\n"
+        "ap.add_argument('--timeout')\n"
         "args = ap.parse_args()\n"
         f"calls_file = Path({str(evaluator_calls)!r})\n"
         f"ready_file = Path({str(records)!r}) / f'port_{{args.port}}.up'\n"
@@ -196,9 +197,14 @@ def carla_v2_job(tmp_path):
         "            f\"replay={os.environ.get('COSIM_OBS_HTML_COMPACT', '<unset>')},\"\n"
         "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_STEPS', '<unset>')},\"\n"
         "            f\"{os.environ.get('COSIM_OBS_HTML_MAX_PARTS', '<unset>')}|\"\n"
-        "            f\"zero_stopped={os.environ.get('COSIM_ZERO_PARTNER_STOPPED_TIME', '<unset>')}\\n\")\n"
+        "            f\"zero_stopped={os.environ.get('COSIM_ZERO_PARTNER_STOPPED_TIME', '<unset>')}|\"\n"
+        "            f\"leaderboard={os.environ.get('COSIM_LEADERBOARD', '<unset>')}|timeout={args.timeout}|\"\n"
+        "            f\"evaluator={os.path.abspath(__file__)}|home={os.environ.get('HOME')}|\"\n"
+        "            f\"pythonpath={os.environ.get('PYTHONPATH')}\\n\")\n"
         f"fail_once = Path({str(records)!r}) / 'fail_once'\n"
         "status = 'Completed'\n"
+        # as both leaderboards once the agent is set up: no record of the route in progress
+        "Path(args.checkpoint).write_text(json.dumps({'_checkpoint': {'records': []}}))\n"
         # as the real one when CARLA freezes: the client's time-out in its log, then a long wait per actor it destroys
         "if os.environ.get('FREEZE_FIRST_ROUTE_1') == '1' and args.routes_subset == '1' and not fail_once.exists():\n"
         "    import time\n"
@@ -208,6 +214,8 @@ def carla_v2_job(tmp_path):
         "    time.sleep(300)\n"
         "if os.environ.get('CRASH_FIRST_ROUTE_1') == '1' and args.routes_subset == '1' and not fail_once.exists():\n"
         "    fail_once.write_text('1')\n"
+        "    status = 'Failed - Simulation crashed'\n"
+        "if os.environ.get('CRASH_ROUTE_1') == '1' and args.routes_subset == '1':\n"
         "    status = 'Failed - Simulation crashed'\n"
         "rec = {'route_id': f'RouteScenario_{args.routes_subset}', 'status': status,\n"
         "       'meta': {'duration_game': 20.0}, 'scores': {'score_composed': 85.0, 'score_route': 90.0, 'score_penalty': 0.944}}\n"
@@ -531,7 +539,7 @@ def test_default_benchmark_is_longest6_with_the_server_choosing_its_town_maps(ca
 @pytest.mark.parametrize(
     ("settings", "message"),
     [
-        ({"BENCHMARK": "town12"}, "must be longest6 or town13_val"),
+        ({"BENCHMARK": "town12"}, "must be longest6, town13_val or town13_1_0"),
         ({"BENCHMARK": "town13_val", "SCENARIOS": "0"}, "has no routes without scenarios"),
     ],
 )
@@ -1325,3 +1333,282 @@ def test_the_job_names_its_results_folder_for_its_report(carla_v2_job, tmp_path,
     assert res.returncode == 0, res.stdout + res.stderr
     (out,) = (carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888")
     assert folder_file.read_text() == f"{out.resolve()}\n" and (out / "results.csv").is_file()
+
+
+# --- Town 13 1.0 (BENCHMARK=town13_1_0): the same job with CARLA 1.0, Leaderboard 2.1 and the benchmarking repository ---
+
+# What an evaluator is told of the policy's side of the benchmark: the COSIM_* settings among evaluator_calls' fields
+POLICY_FIELDS = (
+    "props", "parked", "parked_horizon", "doors", "reverse", "slip", "stop_lines", "brake", "steer", "lateral", "accel", "radius",
+    "goal_lanes", "gate", "two_wheeler_pad", "size_margin", "deadband", "replay", "zero_stopped",
+)
+
+
+@pytest.fixture
+def carla_1_0_job(carla_v2_job, tmp_path):
+    """carla_v2_job with what town13_1_0 takes from elsewhere: a CARLA 1.0 package, whose server is one program that
+    ignores SIGTERM, a checkout of the benchmarking repository (evaluator, routes, scoring), and a second Python for
+    CaRL's result parser. run_v2 gets them from `settings`."""
+    records = carla_v2_job["server_starts"].parent
+    carla_root = tmp_path / "CARLA_1.0"
+    program = carla_root / "CarlaUnreal" / "Binaries" / "Linux" / "CarlaUnreal-Linux-Shipping"
+    make_executable(
+        program,
+        "#!/bin/bash\ntrap '' TERM\n"
+        '[ "$1" = CarlaUnreal ] || { echo "the first argument names the project: CarlaUnreal"; exit 3; }\n'
+        'for arg in "$@"; do case "$arg" in -carla-rpc-port=*) port=${arg#-carla-rpc-port=} ;; esac; done\n'
+        f'echo "START pid=$$ port=$port home=$HOME args=$*" >> "{carla_v2_job["server_starts"]}"\n'
+        f'echo $$ > "{records}/port_$port.up"\n'
+        "sleep 300\n",
+    )
+    # the wheel of CARLA 1.0 in its environment; here a client that takes only a living server's port for answered
+    (carla_root / "PythonAPI" / "carla").mkdir(parents=True)
+    (carla_root / "PythonAPI" / "carla" / "carla.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "class _World:\n"
+        "    def get_map(self): return 'Town13'\n"
+        "class Client:\n"
+        "    def __init__(self, host, port):\n"
+        "        self.port = port\n"
+        "    def set_timeout(self, t): pass\n"
+        "    def get_world(self):\n"
+        f"        os.kill(int((Path({str(records)!r}) / f'port_{{self.port}}.up').read_text()), 0)\n"
+        "        return _World()\n"
+    )
+    benchmarking = tmp_path / "benchmarking"
+    evaluator = benchmarking / "leaderboard" / "leaderboard_evaluator.py"
+    evaluator.parent.mkdir(parents=True)
+    of_leaderboard_2_0 = carla_v2_job["carl_work"] / "original_leaderboard/leaderboard/leaderboard/leaderboard_evaluator.py"
+    evaluator.write_text(of_leaderboard_2_0.read_text())
+    routes = benchmarking / "data" / "routes_validation.xml"
+    routes.parent.mkdir()
+    routes.write_text(VALIDATION_ROUTES_XML)
+    score_calls, parser_calls = records / "score_calls.txt", records / "parser_calls.txt"
+    score = benchmarking / "bench" / "common" / "score.py"
+    score.parent.mkdir(parents=True)
+    score.write_text(  # scores the seed s<n> with 10 + n by Leaderboard 2.1's rules and 5 + n by 2.0's
+        "import argparse, json, os, sys\nfrom pathlib import Path\n"
+        "ap = argparse.ArgumentParser()\n"
+        "for name in ('--records', '--pattern', '--routes', '--planned', '--out'): ap.add_argument(name, required=True)\n"
+        "args = ap.parse_args()\n"
+        f"print(json.dumps(sys.argv[1:]), file=open({str(score_calls)!r}, 'a'))\n"
+        "if os.environ.get('SCORE_FAILS') == '1': sys.exit('no score')\n"
+        "planned = Path(args.planned).read_text().split()\n"
+        "recorded = len(list(Path(args.records).rglob(args.pattern)))\n"
+        "seed = int(Path(args.records).name[1:])\n"
+        "Path(args.out).mkdir(parents=True)\n"
+        "(Path(args.out) / 'results.json').write_text(json.dumps({'routes': len(planned), 'recorded': recorded,\n"
+        "    'driving_score_lb21': 10.0 + seed, 'driving_score_lb20': 5.0 + seed, 'route_completion': 50.0}))\n"
+    )
+    parser_py = tmp_path / "envs" / "carl" / "bin" / "python"
+    make_executable(parser_py, f'#!/bin/bash\necho "$1" >> "{parser_calls}"\nexec "{sys.executable}" "$@"\n')
+    return dict(
+        carla_v2_job, program=program, benchmarking=benchmarking, routes=routes, score_calls=score_calls, parser_calls=parser_calls,
+        settings={"BENCHMARK": "town13_1_0", "CARLA_ROOT": carla_root, "BENCHMARKING_DIR": benchmarking, "PARSER_PY": parser_py},
+    )
+
+
+def town13_1_0_folder(job):
+    (folder,) = (job["run_dir"] / "eval").glob("carla_town13_1_0_*_8888")
+    return folder
+
+
+def evaluator_calls(job):
+    return [(line.split("|")[0], call_fields(line)) for line in job["evaluator_calls"].read_text().splitlines()]
+
+
+def test_town13_1_0_is_carla_1_0_with_the_benchmarking_repositorys_evaluator_and_routes(carla_1_0_job, tmp_path):
+    """Three routes with two seeds: six workers, each with CARLA 1.0's own program, and the benchmarking checkout's
+    evaluator, called as bench/eval_agent.sh there does (--timeout 600), on its routes file, with our agent's part for
+    Leaderboard 2.1 and our Town13 map. Nothing of CaRL's leaderboard is on the path."""
+    job, stage_dir = carla_1_0_job, tmp_path / "shm"
+    stage_dir.mkdir()
+    res = run_v2(job, **job["settings"], STAGE_DIR=stage_dir)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = town13_1_0_folder(job)
+    assert out.name.startswith("carla_town13_1_0_seeds0-1_2"), out.name
+    assert list((job["run_dir"] / "eval").glob("carla_town13_val_*")) == []
+
+    starts = job["server_starts"].read_text().splitlines()
+    assert len(starts) == 6, starts
+    for start in starts:
+        assert " args=CarlaUnreal -corelimit=4 -RenderOffScreen -nullrhi -nosound -carla-rpc-port=" in start, start
+    calls = evaluator_calls(job)
+    assert sorted(unit for unit, _ in calls) == ["0:0", "0:1", "1:0", "1:1", "2:0", "2:1"]
+    for _, fields in calls:
+        assert fields["evaluator"] == str(job["benchmarking"] / "leaderboard" / "leaderboard_evaluator.py")
+        assert fields["routes"] == str(job["routes"])
+        assert fields["leaderboard"] == "2.1" and fields["timeout"] == "600"
+        assert fields["towns"].startswith(str(stage_dir)) and fields["town_files"] == "opendrive__Town13.bin"
+        path = fields["pythonpath"].split(":")
+        assert path[0] == str(job["root"]) and str(job["benchmarking"]) in path
+        assert not [folder for folder in path if "original_leaderboard" in folder], path
+    assert list(stage_dir.iterdir()) == []
+
+    run_info = (out / "run_info.txt").read_text().splitlines()
+    assert "benchmark town13_1_0" in run_info and "leaderboard 2.1" in run_info
+    assert f"routes {job['routes']}" in run_info
+    assert any(line.startswith("benchmarking_git ") for line in run_info)
+    assert (out / "results.csv").is_file()
+    assert "6 route records of 6 route runs" in res.stdout
+
+
+def test_the_other_benchmarks_keep_leaderboard_2_0(carla_v2_job):
+    """The shared job hands longest6 and town13_val their evaluator without --timeout and the agent's part 2."""
+    for benchmark in ("longest6", "town13_val"):
+        res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0")
+        assert res.returncode == 0, res.stdout + res.stderr
+        for _, fields in evaluator_calls(carla_v2_job):
+            assert fields["leaderboard"] == "2" and fields["timeout"] == "None"
+            assert fields["evaluator"].endswith("CARLA/original_leaderboard/leaderboard/leaderboard/leaderboard_evaluator.py")
+        carla_v2_job["evaluator_calls"].unlink()
+
+
+def test_town13_1_0_tells_the_policy_what_town13_val_tells_it(carla_1_0_job):
+    """The two Town13 benchmarks differ in the simulator and the leaderboard, not in our settings: every COSIM_* setting
+    an evaluator gets is the same, whether the caller sets none or one."""
+    job = carla_1_0_job
+    for settings in ({}, {"COSIM_BRAKE_LIMIT_MPS2": "7", "COSIM_PARKED_CARS": "0"}):
+        told = {}
+        for benchmark in ("town13_val", "town13_1_0"):
+            of_benchmark = job["settings"] if benchmark == "town13_1_0" else {"BENCHMARK": benchmark}
+            res = run_v2(job, **of_benchmark, SEEDS="0", **settings)
+            assert res.returncode == 0, res.stdout + res.stderr
+            told[benchmark] = sorted((unit, [fields[name] for name in POLICY_FIELDS]) for unit, fields in evaluator_calls(job))
+            job["evaluator_calls"].unlink()
+        assert told["town13_1_0"] == told["town13_val"] and len(told["town13_1_0"]) == 3
+        shutil.rmtree(job["run_dir"] / "eval")
+
+
+def test_town13_1_0_starts_a_carla_server_for_every_route_run_and_leaves_none(carla_1_0_job):
+    """The benchmark's protocol is a fresh server per route: one worker drives three route runs on three servers, one
+    after the other, and the program, which ignores SIGTERM, is gone after each."""
+    job = carla_1_0_job
+    res = run_v2(job, **job["settings"], SEEDS="0", WORKERS="1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    pids = [int(line.split("pid=")[1].split()[0]) for line in job["server_starts"].read_text().splitlines()]
+    assert len(set(pids)) == 3
+    assert [(unit, int(fields["srv"])) for unit, fields in evaluator_calls(job)] == list(zip(["1:0", "2:0", "0:0"], pids))
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("attempts_set, attempts", [(None, 2), ("3", 3)])
+def test_a_route_run_of_town13_1_0_has_two_attempts(carla_1_0_job, attempts_set, attempts):
+    """bench/BENCHMARK.md: a route that ends without a record is driven once more on a new server; MAX_ATTEMPTS changes
+    it. The other benchmarks keep their three."""
+    job = carla_1_0_job
+    settings = {} if attempts_set is None else {"MAX_ATTEMPTS": attempts_set}
+    run_v2(job, **job["settings"], SEEDS="0", WORKERS="1", CRASH_ROUTE_1="1", **settings)
+    assert [unit for unit, _ in evaluator_calls(job)] == ["1:0"] * attempts + ["2:0", "0:0"]
+    assert len(job["server_starts"].read_text().splitlines()) == attempts + 2
+    if attempts_set is None:
+        job["evaluator_calls"].unlink()
+        run_v2(job, BENCHMARK="town13_val", SEEDS="0", WORKERS="1", CRASH_ROUTE_1="1")
+        assert [unit for unit, _ in evaluator_calls(job)] == ["1:0"] * 3 + ["2:0", "0:0"]
+
+
+def test_every_worker_of_town13_1_0_has_a_home_for_carlas_map_cache(carla_1_0_job, tmp_path):
+    """CARLA's client writes the map it is sent into $HOME/carlaCache, in place, and the server its settings under
+    $HOME/.config: each worker has a home of its own for both, in the job's TMPDIR and removed at the end. The job itself
+    and town13_val's workers keep HOME."""
+    job, home, scratch = carla_1_0_job, tmp_path / "home", tmp_path / "node_tmp"
+    home.mkdir()
+    scratch.mkdir()
+    res = run_v2(job, **job["settings"], SEEDS="0", HOME=home, TMPDIR=scratch)
+    assert res.returncode == 0, res.stdout + res.stderr
+    homes = {fields["port"]: fields["home"] for _, fields in evaluator_calls(job)}
+    assert len(homes) == 3 and len(set(homes.values())) == 3
+    assert all(Path(worker_home).parent.parent == scratch for worker_home in homes.values()), homes
+    starts = [line.split() for line in job["server_starts"].read_text().splitlines()]
+    assert {start[2]: start[3] for start in starts} == {f"port={port}": f"home={home}" for port, home in homes.items()}
+    assert list(scratch.iterdir()) == [] and list(home.iterdir()) == []
+    job["evaluator_calls"].unlink()
+    res = run_v2(job, BENCHMARK="town13_val", SEEDS="0", HOME=home, TMPDIR=scratch)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert {fields["home"] for _, fields in evaluator_calls(job)} == {str(home)}
+
+
+def test_town13_1_0_is_also_scored_by_the_benchmarks_own_script(carla_1_0_job):
+    """CaRL's parser (its own Python, PARSER_PY) writes results.csv as for every CARLA benchmark; the benchmark's
+    score.py then scores each seed's records by the rules of both leaderboards, and the job writes their mean."""
+    job = carla_1_0_job
+    res = run_v2(job, **job["settings"], ROUTE_SUBSET="2 0")
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = town13_1_0_folder(job)
+    assert job["parser_calls"].read_text().splitlines() == [str(job["carl_work"] / "tools" / "result_parser.py")]
+    score_calls = [json.loads(line) for line in job["score_calls"].read_text().splitlines()]
+    assert [call[call.index("--out") + 1].rsplit("/", 1)[1] for call in score_calls] == ["s0", "s1"]
+    for call in score_calls:
+        assert call[call.index("--routes") + 1] == str(job["routes"])
+    for seed in (0, 1):
+        scored = json.loads((out / "score" / f"s{seed}" / "results.json").read_text())
+        assert scored["recorded"] == 2 and scored["routes"] == 2  # the planned routes: the two the job was given
+    rows = [line.split(",") for line in (out / "score" / "over_seeds.csv").read_text().splitlines()]
+    assert rows == [
+        ["seed", "driving_score_lb21", "driving_score_lb20", "route_completion", "routes", "recorded"],
+        ["0", "10.0", "5.0", "50.0", "2", "2"],
+        ["1", "11.0", "6.0", "50.0", "2", "2"],
+        ["mean", "10.5", "5.5", "50.0", "4", "4"],
+    ]
+    assert "mean over 2 seeds: DS 10.50 by Leaderboard 2.1's rules, 5.50 by 2.0's" in res.stdout
+    assert "INCOMPLETE" not in res.stdout
+    assert not (out / "planned_routes.txt").exists()
+
+
+def test_the_report_of_town13_1_0_runs_in_the_parsers_python(carla_1_0_job):
+    """REPORT=1's script needs pandas and matplotlib, which the environment of the new leaderboard does not have."""
+    job = carla_1_0_job
+    run_v2(job, **job["settings"], SEEDS="0", ROUTE_SUBSET="0", REPORT="1")
+    assert job["parser_calls"].read_text().splitlines() == [
+        str(job["carl_work"] / "tools" / "result_parser.py"), str(job["root"] / "scripts" / "eval" / "analyze_carla_cosim.py"),
+    ]
+
+
+def test_town13_1_0_says_when_the_score_misses_routes(carla_1_0_job):
+    """A route that no attempt finished has no record in the benchmark (bench/common/route_plan.py), and a run with such
+    a route is no result: its crashed record is neither scored nor counted, and the job says so. town13_val counts the
+    partial score of such a record, as the reference does."""
+    job = carla_1_0_job
+    res = run_v2(job, **job["settings"], SEEDS="0", CRASH_ROUTE_1="1", TIDY="0")  # TIDY removes aggregate/
+    out = town13_1_0_folder(job)
+    assert sorted(path.name for path in (out / "aggregate" / "s0").iterdir()) == ["route_00.json", "route_02.json"]
+    assert (out / "score" / "over_seeds.csv").read_text().splitlines()[-1] == "mean,10.0,5.0,50.0,3,2"
+    assert "INCOMPLETE, 2 of 3 route runs have a record: not a result" in res.stdout
+    assert "2 route records of 3 route runs" in res.stdout
+    res = run_v2(job, BENCHMARK="town13_val", SEEDS="0", CRASH_ROUTE_1="1")
+    assert "3 route records of 3 route runs" in res.stdout
+
+
+def test_town13_1_0_keeps_its_results_when_the_benchmarks_script_fails(carla_1_0_job):
+    job = carla_1_0_job
+    res = run_v2(job, **job["settings"], SEEDS="0", SCORE_FAILS="1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "the benchmark's scoring of seed 0 failed" in res.stdout
+    out = town13_1_0_folder(job)
+    assert (out / "results.csv").is_file() and not (out / "score" / "over_seeds.csv").exists()
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        ({"SCENARIOS": "0"}, "BENCHMARK=town13_1_0 has no routes without scenarios"),
+        ({"ROUTES": "{other_routes}"}, "BENCHMARK=town13_1_0 drives {routes} as it is, no other routes file"),
+        ({"CARLA_VIEW": "1"}, "no chase camera on CARLA 1.0"),
+        ({"BENCHMARKING_DIR": "/nonexistent"}, "missing /nonexistent/leaderboard/leaderboard_evaluator.py"),
+        ({"CARLA_ROOT": "/nonexistent"}, "missing /nonexistent/CarlaUnreal/Binaries/Linux/CarlaUnreal-Linux-Shipping"),
+        ({"PARSER_PY": "/nonexistent/python"}, "missing /nonexistent/python"),
+    ],
+)
+def test_town13_1_0_refuses_what_it_cannot_or_must_not_drive(carla_1_0_job, settings, message):
+    """Before a results folder or a CARLA server exists. The routes file is the benchmark's, as it is (user, 2026-12-09),
+    and that of town13_val is another file here."""
+    job = carla_1_0_job
+    names = {"other_routes": job["validation_routes"], "routes": job["routes"]}
+    settings = {name: value.format(**names) for name, value in settings.items()}
+    res = run_v2(job, **{**job["settings"], "SEEDS": "0", **settings})
+    assert res.returncode != 0
+    assert message.format(**names) in res.stdout + res.stderr, res.stdout + res.stderr
+    assert list((job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not job["server_starts"].exists()

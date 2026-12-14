@@ -1,4 +1,4 @@
-"""eval/cosim/carla_agent.py, the agent of both CARLA leaderboards, without CARLA.
+"""eval/cosim/carla_agent.py, the agent of the three CARLA leaderboards, without CARLA.
 
 The agent merged the two agents eval/opengigaflow/ocean/cosim/carla/{lb1/,}leaderboard_agent.py (2026-11-24). On the
 stand-in world of carla_stub.py, driven the way each leaderboard drives an agent, it must do exactly what those did
@@ -15,6 +15,9 @@ COSIM_PARKED_CARS=1 those on a parking lane, COSIM_PARKED_HORIZON_S leaves out p
 at, and on Leaderboard 2.0 the open door of a vehicle is a partner of its own unless COSIM_OPEN_DOORS=0. And one difference in
 the golden cases themselves (2026-12-10, written by the golden update mode): the route message leaves out the stop
 waypoints the leaderboard cannot score, 3 of the stand-in world's 5 (light_stop_waypoints).
+
+Leaderboard 2.1 (CARLA 1.0; not in the reference) runs on the stub's World10: its two golden cases are this agent's own,
+and the cases at the end hold what is different there.
 """
 
 import ast
@@ -36,6 +39,7 @@ GARAGE_PYTHON = Path.home() / "miniconda3" / "envs" / "garage" / "bin" / "python
 # lazily OpenCV (the chase camera), shapely and CaRL's criteria (Leaderboard 2.0 telemetry)
 ALLOWED_IMPORTS = {
     "carla", "numpy", "leaderboard.autoagents", "srunner.scenariomanager.carla_data_provider", "server_link", "cv2",
+    "leaderboard.scenariomanager.simulation_data",
     "shapely.geometry", "reward.criteria.collision", "reward.criteria.outside_route_lanes",
     "reward.criteria.run_stop_sign2", "birds_eye_view.traffic_light",
     "json", "math", "os", "re", "socket", "struct", "subprocess", "sys", "datetime", "pathlib",
@@ -76,7 +80,7 @@ def test_the_agent_does_what_the_replaced_agents_did(tmp_path, name, leaderboard
         assert (tmp_path / "carla_view").is_dir()
 
 
-@pytest.mark.parametrize("leaderboard", [1, 2])
+@pytest.mark.parametrize("leaderboard", [1, 2, 2.1])
 def test_the_servers_reverse_flag_reaches_the_cars_control(leaderboard):
     """COSIM_PEDAL_REVERSE: the server's reply names carla.VehicleControl.reverse in every tick, and the agent hands
     it to the leaderboard with the pedals (the stand-in server sets it on every fourth request)."""
@@ -106,7 +110,7 @@ def test_every_case_of_the_golden_is_driven():
     assert sorted(golden_cases()) == sorted(name for name, *_ in carla_stub.CASES)
 
 
-@pytest.mark.parametrize("value", [None, "", "3", "2.0"])
+@pytest.mark.parametrize("value", [None, "", "3", "2.0", "21"])
 def test_the_leaderboard_must_be_named(tmp_path, value):
     environment = {} if value is None else {"COSIM_LEADERBOARD": value}
     with pytest.raises(RuntimeError, match="COSIM_LEADERBOARD"):
@@ -126,7 +130,7 @@ def tick_partners(leaderboard, static_props, ticks=2, parked_cars=None, prepare_
     return [[(int(row[-1]), row) for row in message["snapshot"]["partners"]] for message in ticks_sent]
 
 
-@pytest.mark.parametrize("leaderboard", [1, 2])
+@pytest.mark.parametrize("leaderboard", [1, 2, 2.1])
 @pytest.mark.parametrize("static_props", [None, "0"])
 def test_static_props_are_not_sent_unless_asked_for(leaderboard, static_props):
     for partners in tick_partners(leaderboard, static_props):
@@ -174,7 +178,7 @@ def test_the_static_props_setting_must_be_0_or_1(value):
         carla_stub.drive(AGENT, 2, environment={"COSIM_LEADERBOARD": "2", "COSIM_STATIC_PROPS": value})
 
 
-@pytest.mark.parametrize("leaderboard", [1, 2])
+@pytest.mark.parametrize("leaderboard", [1, 2, 2.1])
 @pytest.mark.parametrize("parked_cars", [None, "0"])
 def test_props_in_a_parking_lane_are_not_sent_unless_asked_for(leaderboard, parked_cars, monkeypatch):
     """Neither by default nor with COSIM_STATIC_PROPS=1, whose props are those on a driving lane."""
@@ -326,14 +330,15 @@ def door_tick_partners(open_doors, leaderboard=2, slots=12, setting=None, monkey
     return [[(int(row[-1]), row) for row in message["snapshot"]["partners"]] for message in ticks_sent]
 
 
+@pytest.mark.parametrize("leaderboard", [2, 2.1])
 @pytest.mark.parametrize("door, ahead, right", [("FL", 1, -1), ("FR", 1, 1), ("RL", -1, -1), ("RR", -1, 1)])
-def test_an_open_door_is_sent_as_a_partner_beside_its_vehicle(monkeypatch, door, ahead, right):
+def test_an_open_door_is_sent_as_a_partner_beside_its_vehicle(monkeypatch, door, ahead, right, leaderboard):
     """The door's row: CaRL's box (0.4 m along the vehicle, 2.0 m across it; its centre 0.7 m before or behind the
     centre of the vehicle's bounding box and 1.8 m to the door's side, CARLA's y pointing right), with the vehicle's
     heading, motion, box height and ground, neither walker nor two-wheeler, under the vehicle's id, negative. Every
     other row is what it is without the door."""
-    without = door_tick_partners({}, monkeypatch=monkeypatch)
-    for tick, partners in enumerate(door_tick_partners({DOOR_VEHICLE: door}, monkeypatch=monkeypatch), start=1):
+    without = door_tick_partners({}, leaderboard, monkeypatch=monkeypatch)
+    for tick, partners in enumerate(door_tick_partners({DOOR_VEHICLE: door}, leaderboard, monkeypatch=monkeypatch), start=1):
         rows = dict(partners)
         assert sorted(rows) == sorted(dict(without[tick - 1]).keys() | {-DOOR_VEHICLE})
         assert [row for actor_id, row in partners if actor_id != -DOOR_VEHICLE] == [row for _, row in without[tick - 1]]
@@ -360,17 +365,19 @@ def test_an_open_door_takes_its_place_among_the_nearest_partners(monkeypatch):
     assert [actor_id for actor_id, _ in in_three_slots[1]] == [104, -102, 103]
 
 
-def test_open_doors_are_not_sent_with_the_setting_0(monkeypatch):
-    without = door_tick_partners({}, monkeypatch=monkeypatch)
-    assert door_tick_partners({DOOR_VEHICLE: "FL"}, setting="0", monkeypatch=monkeypatch) == without
-    assert door_tick_partners({DOOR_VEHICLE: "FL"}, setting="1", monkeypatch=monkeypatch) != without
+@pytest.mark.parametrize("leaderboard", [2, 2.1])
+def test_open_doors_are_not_sent_with_the_setting_0(monkeypatch, leaderboard):
+    without = door_tick_partners({}, leaderboard, monkeypatch=monkeypatch)
+    assert door_tick_partners({DOOR_VEHICLE: "FL"}, leaderboard, setting="0", monkeypatch=monkeypatch) == without
+    assert door_tick_partners({DOOR_VEHICLE: "FL"}, leaderboard, setting="1", monkeypatch=monkeypatch) != without
 
 
-def test_only_the_doors_of_vehicles_that_are_sent_are_sent(monkeypatch):
+@pytest.mark.parametrize("leaderboard", [2, 2.1])
+def test_only_the_doors_of_vehicles_that_are_sent_are_sent(monkeypatch, leaderboard):
     """The record keeps a door after its scenario has destroyed the vehicle (here id 999, no actor), and a vehicle
     parked underground (105) is not a partner: neither door is sent."""
-    without = door_tick_partners({}, monkeypatch=monkeypatch)
-    assert door_tick_partners({999: "FL", 105: "FR"}, monkeypatch=monkeypatch) == without
+    without = door_tick_partners({}, leaderboard, monkeypatch=monkeypatch)
+    assert door_tick_partners({999: "FL", 105: "FR"}, leaderboard, monkeypatch=monkeypatch) == without
 
 
 @pytest.mark.parametrize("setting", [None, "1"])
@@ -396,7 +403,9 @@ def test_the_open_doors_setting_must_be_0_or_1(value):
         carla_stub.drive(AGENT, 2, environment={"COSIM_LEADERBOARD": "2", "COSIM_OPEN_DOORS": value})
 
 
-def parked_tick_partners(monkeypatch, horizon, ego_speed=1.0, ticks=2, open_doors=None, prepare=None, accel_limit=None):
+def parked_tick_partners(
+    monkeypatch, horizon, ego_speed=1.0, ticks=2, open_doors=None, prepare=None, accel_limit=None, leaderboard=2
+):
     """Per tick {actor id: row} with COSIM_PARKED_HORIZON_S and both prop settings, for an ego that comes from x = 92, in a
     world where the parked car's mesh stands at x = 98, 6 and then 5 m from an ego at 1 m/s, and these at x = 132 to 135:
     STANDING["off"], a car beside the road; "touching", one whose box reaches 0.3 m into lane 1; "in lane", one in lane 1;
@@ -415,13 +424,13 @@ def parked_tick_partners(monkeypatch, horizon, ego_speed=1.0, ticks=2, open_door
         if prepare is not None:
             prepare(world)
 
-    environment = {"COSIM_LEADERBOARD": "2", "COSIM_STATIC_PROPS": "1", "COSIM_PARKED_CARS": "1"}
+    environment = {"COSIM_LEADERBOARD": str(leaderboard), "COSIM_STATIC_PROPS": "1", "COSIM_PARKED_CARS": "1"}
     if horizon is not None:
         environment["COSIM_PARKED_HORIZON_S"] = horizon
     if accel_limit is not None:
         environment["COSIM_ACCEL_LIMIT_MPS2"] = accel_limit
     record = carla_stub.drive(
-        AGENT, 2, ticks=ticks, environment=environment, open_doors=open_doors, prepare_world=prepare_world
+        AGENT, leaderboard, ticks=ticks, environment=environment, open_doors=open_doors, prepare_world=prepare_world
     )
     sent = [r["message"]["snapshot"]["partners"] for r in record["requests"] if r["message"]["type"] == "tick"]
     assert len(sent) == ticks
@@ -515,7 +524,7 @@ def route_light_stop_points(leaderboard, prepare_world=None):
     return {light["id"]: [(wp["x"], wp["y"]) for wp in light["stop_waypoints"]] for light in route["lights"]}
 
 
-@pytest.mark.parametrize("leaderboard", [1, 2])
+@pytest.mark.parametrize("leaderboard", [1, 2, 2.1])
 def test_a_stop_waypoint_the_leaderboard_cannot_score_is_not_sent(leaderboard):
     """The stub's light 2001 has its trigger volume (centre x = 90) across both lanes before the junction: lane 1's
     waypoint advances to the junction entry at x = 99.5, lane -1 leaves the junction and its waypoint advances to the
@@ -566,3 +575,154 @@ def test_the_agent_and_its_link_compile_in_carla_garages_python(tmp_path):
              str(path), str(tmp_path / (path.name + "c"))],
             check=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
         )
+
+
+# ---- Leaderboard 2.1 on CARLA 1.0
+
+
+def messages_2_1(prepare_world=None, telemetry=False, ticks=2, environment=None):
+    """(the route of the init message, the tick messages) of the agent on the stub's World10."""
+    record = carla_stub.drive(
+        AGENT, 2.1, telemetry, ticks=ticks, environment={"COSIM_LEADERBOARD": "2.1", **(environment or {})},
+        prepare_world=prepare_world,
+    )
+    messages = [request["message"] for request in record["requests"]]
+    return messages[0]["route"], [message for message in messages if message["type"] == "tick"]
+
+
+def test_leaderboard_2_1_names_its_car_town_and_the_whole_route():
+    """The ego is the actor with the role name hero, and the dense route is the plan the leaderboard gives (its base
+    class keeps the target points only)."""
+    route, _ = messages_2_1()
+    assert route["town"] == "Town13"
+    assert route["ego"]["blueprint"] == "vehicle.lincoln.mkz"
+    assert len(route["dense_plan"]) == len(carla_stub.dense_route()) > len(route["sparse_plan"])
+
+
+@pytest.mark.parametrize("egos", [0, 2])
+def test_leaderboard_2_1_needs_one_ego(egos):
+    def name_the_egos(world):
+        world.ego.attributes["role_name"] = "hero" if egos else "someone"
+        if egos == 2:
+            world.actors[1].attributes["role_name"] = "hero"
+
+    with pytest.raises(RuntimeError, match=f"{egos} actors with the role name 'hero'"):
+        messages_2_1(name_the_egos)
+
+
+def test_leaderboard_2_1_takes_the_stop_signs_from_the_maps_file():
+    """CARLA 1.0 has no traffic.stop actor for them. One trigger volume per lane that a sign stands at, as CARLA 0.9.15
+    makes it: its centre 3 m before the sign along the lane, 1.5 m to each side along it and a quarter of its width
+    across. The sign at x = 60 of lane 1 has it at 57; the one 2 m inside the junction (from x = 100) before the
+    junction, at 97, once, although two roads name it, and one for each lane it stands at: lane -1 comes from the
+    junction's other side (x = 130), so there it lies at 133. The word on the road at x = 58 is no sign."""
+    route, _ = messages_2_1()
+    signs = {(sign["id"], round(sign["center"][0], 1)): sign for sign in route["stop_signs"]}
+    assert sorted(signs) == [(5001, 57.0), (5002, 97.0), (5002, 133.0)] and len(route["stop_signs"]) == 3
+    for (_, x), yaw_deg, y in zip(sorted(signs), (0.0, 0.0, 180.0), (1.75, 1.75, -1.75)):
+        sign = signs[next(key for key in signs if key[1] == x)]
+        assert sign["center"] == sign["lane"][:3] == pytest.approx([x, y, 0.0], abs=0.011)
+        assert sign["extent"] == pytest.approx([1.5, 0.25 * 3.5, 1.0])
+        assert sign["yaw_deg"] == sign["lane"][3] == pytest.approx(yaw_deg)
+        assert sign["lane_width"] == 3.5
+
+
+def test_leaderboard_2_1_refuses_a_stop_sign_it_cannot_place():
+    """A sign for which no lane is found must not go missing: the policy would drive through it."""
+
+    def put_a_sign_at_the_shoulder(world):
+        world.map.landmarks.append(carla_stub.Landmark("5003", "Sign_Stop", 7, 20.0, [(3, 3)]))
+
+    with pytest.raises(RuntimeError, match="stop signs without a lane that leads to them: .*5003"):
+        messages_2_1(put_a_sign_at_the_shoulder)
+
+
+def test_leaderboard_2_1_sends_the_roads_slope_along_the_egos_way():
+    """The stub's road leads uphill by 2 degrees along +x, the ego drives there (its yaw turns by 0.5 degrees a tick).
+    Turned round, it looks downhill. Its own pitch does not matter: the slope is the lane's."""
+    _, ticks = messages_2_1(ticks=3)
+    for tick, message in enumerate(ticks, start=1):
+        assert message["snapshot"]["ego_road_slope"] == pytest.approx(
+            math.sin(math.radians(2.0)) * math.cos(math.radians(0.5 * tick))
+        )
+
+    def turn_round(world):
+        world.ego.yaw, world.ego.speed = 180.0, 0.0
+
+    _, ticks = messages_2_1(turn_round, ticks=1)
+    assert ticks[0]["snapshot"]["ego_road_slope"] == pytest.approx(-math.sin(math.radians(2.0)) * math.cos(math.radians(0.5)))
+
+
+def test_the_other_leaderboards_send_no_slope():
+    for leaderboard in (1, 2):
+        record = carla_stub.drive(AGENT, leaderboard, ticks=1, environment={"COSIM_LEADERBOARD": str(leaderboard)})
+        assert "ego_road_slope" not in record["requests"][1]["message"]["snapshot"]
+
+
+def test_leaderboard_2_1_sends_carla_1_0s_props(monkeypatch):
+    """Their own boxes in CARLA 1.0, which reports a turned one as wrongly as 0.9.15: the kiosk (longer across than
+    along: turned by 90 degrees), the sign trailer, the parked car at the leaderboard's scale."""
+    monkeypatch.setitem(carla_stub.SERVER_CONFIG, "partner_slots", 12)
+    for tick, partners in enumerate(tick_partners(2.1, "1", parked_cars="1"), start=1):
+        rows = dict(partners)
+        turn_deg = 0.5 * tick
+        assert rows[150][3] == pytest.approx(turn_deg + 90.0)
+        assert rows[150][10:] == pytest.approx([0.0, 0.832, 0.813, 1.644, 0.0, 0.0, 150.0])
+        assert rows[151][10:] == pytest.approx([0.0, 1.435, 1.187, 1.785, 0.0, 0.0, 151.0])
+        assert rows[PARKED_CAR][3] == pytest.approx(turn_deg - 180.0)
+        assert rows[PARKED_CAR][10:] == pytest.approx([0.0, 0.9 * 2.678, 0.9 * 0.966, 0.709, 0.0, 0.0, float(PARKED_CAR)])
+        assert not {152, 154, 155} & set(rows)  # the dirt, the cone underground, the prop with an empty box
+
+
+def test_a_prop_of_0_9_15_is_refused_on_carla_1_0():
+    """The same type can have another size there (a cone 0.24 m for 0.17), so one leaderboard never uses the other's."""
+
+    def old_food_cart(world):
+        next(actor for actor in world.actors if actor.id == 150).type_id = "static.prop.foodcart"
+
+    with pytest.raises(RuntimeError, match="static.prop.foodcart .*_1_0_M"):
+        tick_partners(2.1, "1", prepare_world=old_food_cart)
+
+
+def test_the_parked_horizon_holds_on_carla_1_0(monkeypatch):
+    """COSIM_PARKED_HORIZON_S asks for the box of a parked car too, CARLA 1.0's here."""
+    everything = parked_tick_partners(monkeypatch, None, leaderboard=2.1)
+    for tick, partners in enumerate(parked_tick_partners(monkeypatch, "1", leaderboard=2.1)):
+        assert set(everything[tick]) - set(partners) == {170, PARKED_CAR}
+        assert all(everything[tick][actor_id] == row for actor_id, row in partners.items())
+
+
+def test_the_props_measured_in_carla_1_0_are_those_leaderboard_2_1_spawns():
+    """Every static prop that its scenarios and its Town13 routes spawn on CARLA 1.0, after the replacements of its
+    actor_factory.py (but dirt, which is never sent), with three more of 0.9.15's list; and its eight parked cars."""
+    values = ast_assignments(AGENT)
+    assert set(values["STATIC_PROP_HALF_SIZES_1_0_M"]) == {
+        "static.prop." + name for name in (
+            "trafficwarning", "constructioncone", "warningconstruction", "warningaccident", "vendingmachine", "dumpster",
+            "advertisement", "busstop", "kiosk_01", "haybale", "streetbarrier", "chainbarrier", "container",
+        )
+    }
+    assert set(values["PARKED_MESH_HALF_SIZES_1_0_M"]) == {
+        "SM_TeslaM3_parked", "SM_LincolnMKZ_Parked", "SM_MiniCooper_Parked", "SM_NissanPatrol_Parked",
+        "SM_MercedesCCC_Parked", "SM_FordCrown02_Parked", "SM_DodgeCharger_Parked", "SM_VolkswagenT2_Parked",
+    }
+    for name in ("STATIC_PROP_HALF_SIZES_1_0_M", "PARKED_MESH_HALF_SIZES_1_0_M"):
+        for half_sizes in values[name].values():
+            assert len(half_sizes) == 2 and all(0.1 < half_size < 3.0 for half_size in half_sizes)
+
+
+def test_leaderboard_2_1s_telemetry_is_judged_by_the_server():
+    """The collisions since the last tick and the ego's lane, as on Leaderboard 1.0: nothing of CaRL is imported (the
+    stub gives no CARL_WORK_DIR), and rendering is left alone."""
+    record = carla_stub.drive(AGENT, 2.1, True, ticks=4, environment={"COSIM_LEADERBOARD": "2.1"})
+    messages = [request["message"] for request in record["requests"]]
+    assert messages[0]["route"]["ground_truth"] is True
+    observations = [message["ground_truth"] for message in messages if message["type"] == "tick"]
+    assert [observation["collision"] for observation in observations] == [
+        [], [], ["vehicle.audi.a2", "walker.pedestrian.0001"], [],
+    ]
+    assert all(len(observation["lane"]) == 6 for observation in observations)
+    assert all("carla_flags" not in message for message in messages)
+    kinds = [entry[0] for entry in record["world"]]
+    assert "spawn_actor" in kinds and "collision sensor destroy" in kinds
+    assert "apply_settings" not in kinds and not any(kind.startswith("carl ") for kind in kinds)

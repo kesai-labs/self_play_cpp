@@ -1,5 +1,5 @@
 #!/bin/bash
-# The last step of a site script (2_ to 8_): runs the generic evaluation job and then, inside the same Slurm job,
+# The last step of a site script (2_ to 9_): runs the generic evaluation job and then, inside the same Slurm job,
 # reports the evaluation's result to the run's page on wandb.
 #   REPORT_KIND=<evaluation> exec bash scripts/kesai/eval_then_report.sh scripts/slurm/<generic job>
 # REPORT_TO_WANDB=1 switches the report on. submit_run_evals.sh sets it for the evaluations of a run; a job that is
@@ -27,7 +27,7 @@ if [ "${REPORT_TO_WANDB:-0}" = 1 ]; then
     # before the hours of driving, as 7_eval_alpasim.sh refuses another protocol. What the policy is told of its car
     # and how the harness drives it (COSIM_*) is the caller's choice and stands in the result folder's name.
     case "$REPORT_KIND" in
-        longest6_v1 | longest6_v2 | town13_val)
+        longest6_v1 | longest6_v2 | town13_val | town13_1_0)
             if [ "${SEEDS-0 1 2}" != "0 1 2" ] || [ "${REPETITIONS:-1}" != 1 ] || [ "${SCENARIOS:-1}" != 1 ] \
                 || [ -n "${ROUTE_SUBSET:-}" ]; then
                 echo "eval_then_report.sh: SEEDS=\"${SEEDS-0 1 2}\" REPETITIONS=${REPETITIONS:-1} SCENARIOS=${SCENARIOS:-1}" \

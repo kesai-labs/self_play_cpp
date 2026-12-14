@@ -1,11 +1,12 @@
 # cosim: the co-simulations' policy servers in C++: CARLA's (spc_cosim_server), nuPlan's (spc_nuplan_server), the replay pages of both (spc_cosim_pages), and AlpaSim's driver (spc_alpasim)
 
-The policy behind the CARLA longest6 evaluations (Leaderboard 1.0 and 2.0) without Python: the port of the reference's
+The policy behind the CARLA evaluations (longest6 on Leaderboard 1.0 and 2.0, Town13 on 2.0 and 2.1) without Python: the port of the reference's
 policy server and shadow env (PufferDrive at commit `c36636c5`: `opengigaflow/ocean/cosim/carla/shadow_ego.py`,
 `carla/lb1/policy_server.py`, `carla/lb1/lb1_protocol.py`, `carla/lb1/ground_truth.py`, `carla/controller.py`,
 `carla_bridge.py`, `goals.py`, `light_timing.py`, `arch.py`, `obs_replay.py`). The leaderboard agent stays Python,
 because the leaderboards import it and CARLA's API is Python: `eval/cosim/carla_agent.py` (one file for Leaderboard
-1.0, CARLA 0.9.10.1, Python 3.7, and Leaderboard 2.0, CARLA 0.9.15, Python 3.10; `eval/cosim/README.md`) reads CARLA
+1.0, CARLA 0.9.10.1, Python 3.7, Leaderboard 2.0, CARLA 0.9.15, Python 3.10, and Leaderboard 2.1, CARLA 1.0, Python 3.12;
+`eval/cosim/README.md`) reads CARLA
 and starts one server per route through `eval/cosim/server_link.py`; it imports nothing of opengigaflow. nuPlan's
 planner: section "nuPlan" below; AlpaSim's driver: section "AlpaSim". The reference's Python server and
 page renderer were removed from `eval/` on 2026-11-24; until 2026-11-25 `tools/reference_cosim.py` put them back
@@ -105,7 +106,7 @@ tick as in the reference; n, the ego, its n nearest partners at most and the con
 (with 50 less than a third of the bytes on Town13), which the CARLA job scripts set to 50 together with 100,000
 ticks so that a route is one file;
 `cosim_obs_replay.hpp`); `COSIM_DEVICE` must be `cpu` or unset. On Leaderboard
-2.0 the agent sends its CaRL-criteria flags with each tick (`"carla_flags"`), on Leaderboard 1.0 its observations, from
+2.0 the agent sends its CaRL-criteria flags with each tick (`"carla_flags"`), on Leaderboard 1.0 and 2.1 its observations, from
 which the server computes them (`cosim_server.hpp`).
 
 `COSIM_RECORD_DIR=<dir>` makes the agent record every message and reply of a route;
@@ -221,6 +222,11 @@ gets hit), with two small runs (the reference design; the second design with bf1
   0.5 m/s forwards and the slip in proportion to the speed below; without it the told heading turns against the car
   on some of the steering ticks backwards, with it on none. What CARLA's car does: `eval/cosim/README.md`, "The reverse
   gear".
+- **CARLA 1.0's car** (`vehicle.lincoln.mkz`; the other cars go through the code they went through, bit for bit): the throttle,
+  the brake, the steer and the start on plain numbers (`test_cosim_pedals`), and the whole shadow ego with a stand-in car
+  that moves as the measured one (`test_cosim_shadow`): it follows the jerk model over a launch, a creep, a stop and the
+  reverse gear, level and on a slope of 3 %, stays where it stands while the policy asks for less than moves it, and a tick
+  without the road's slope is refused. What CARLA's does: `eval/cosim/README.md`, "CARLA 1.0's car".
 - **Stop lines across the lane** (`COSIM_STOP_SIGN_LANE_LINES=1`; with 0 the golden route's lines are the reference's
   bit for bit): their width, place, height and heading on plain numbers, among them Town13's sign whose reported box
   is 0.107 m wide on a lane at 249 degrees, how far they move for a trigger centre off its lane and for a short car,

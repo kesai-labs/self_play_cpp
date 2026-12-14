@@ -20,7 +20,7 @@ tools, the map helpers `data_utils/` and the co-simulation agents, copied at the
 changed where this trainer's models needed it (user's decision of 2026-11-21: "move the necessary eval code into
 our directory", "keeping the envs or docker for the eval part of the code is fine"). The reference's Python package
 `opengigaflow` is no longer here (2026-11-25, "What was changed", last row): no evaluation runs PyTorch or the
-reference's policy any more. The four evaluations, and CARLA's Town13 validation, which is this repository's own:
+reference's policy any more. The four evaluations, and CARLA's two Town13 validations, which are this repository's own:
 
 | Evaluation | Site script (`scripts/kesai/`) | Generic job | What runs the policy |
 |---|---|---|---|
@@ -28,6 +28,7 @@ reference's policy any more. The four evaluations, and CARLA's Town13 validation
 | nuPlan Val14, reactive and non-reactive | `3_eval_nuplan_reactive.sh`, `4_eval_nuplan_nonreactive.sh` | `scripts/slurm/eval_nuplan.sh` | `spc_nuplan_server` (`src/cosim/README.md`), one per scenario, started by `cosim/nuplan_planner.py` inside nuplan-devkit's simulation |
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_eval_longest6_v1.sh`, `6_eval_longest6_v2.sh` | `scripts/slurm/eval_longest6_v{1,2}.sh` | this repository's C++ policy server `spc_cosim_server` (`src/cosim/README.md`), one per route, started by `cosim/carla_agent.py`, and its replay pages `spc_cosim_pages` |
 | CARLA Town13 validation (Leaderboard 2.0's 20 validation routes of about 12 km with scenarios; not in the reference; "CARLA Town13 validation" below) | `8_eval_town13_val.sh` | `scripts/slurm/eval_longest6_v2.sh` with `BENCHMARK=town13_val` | as longest6 v2: `spc_cosim_server`, one per route run, on the Town13 map of `experiments/carla_large_maps/` |
+| Town 13 1.0 (the same 20 routes on CARLA 1.0 with Leaderboard 2.1; not in the reference; "Town 13 1.0" below) | `9_eval_town13_1_0.sh` | `scripts/slurm/eval_longest6_v2.sh` with `BENCHMARK=town13_1_0` | as the row above |
 | AlpaSim (NuRec scenes) | `7_eval_alpasim.sh` | `scripts/slurm/eval_alpasim.sh` | this repository's `spc_alpasim` (`src/cosim/README.md`): AlpaSim's driver service and the scene submission, beside AlpaSim's own wizard and services in the job (enroot containers) |
 
 ## What is here
@@ -344,8 +345,8 @@ driven (user, 2026-12-12: "more robust to the exponential nature of collisions")
   which the ego's goal counts as reached, and the policy is told it (the policy server's setting,
   `src/cosim/README.md`); a value outside the [2, 12] m that training draws it from stops the job before a CARLA
   server starts. At 10 m a goal on the route's lane is reached from the lane beside it, where 18 of job 14998's 27
-  missed right turns began ("The score with the harness of 2026-12-11"; at three junctions parked cars decide, not the lane: the item
-  after the next). Measured on 2026-12-12 with `k_0162_1000`, told 7 m/s^2 of braking, the cap at 2.5. On Town13, 60 route runs each:
+  missed right turns began ("The score with the harness of 2026-12-11"; at three junctions parked cars decide, not the lane: "Parked
+  vehicles out of the ego's reach" below). Measured on 2026-12-12 with `k_0162_1000`, told 7 m/s^2 of braking, the cap at 2.5. On Town13, 60 route runs each:
 
   | Goal radius (job) | Route completion | Driving score | Normalized driving score |
   |---|---|---|---|
@@ -369,52 +370,52 @@ driven (user, 2026-12-12: "more robust to the exponential nature of collisions")
   15088). At 2 and 3 m 26 and 20 of the 108 runs end blocked (12 to 19 at 4 to 9 m, 9 to 15 in the seven jobs at 10 m),
   12 and 7 of them within 3 m of reaching their goal (0 to 5 at 10 m). Another value names the results folder
   (`_goalradius<value>`); `run_info.txt` has the line `goal_radius_m`.
-- **Goal lanes and turn gates** (`COSIM_ROUTE_GOAL_LANES` and `COSIM_GATE_GOAL_RADIUS_M`, not in the reference, off by default; user,
-  2026-12-14, for a goal radius of 10 m on straight roads and a tight goal in front of turns that one lane alone takes;
-  `src/cosim/README.md`, "Goal lanes and turn gates"). The first ties each goal to the lane the route drives on: without it 36 of
-  longest6's 546 junction entries and 76 of Town13's 838 have a goal with no lane or a wrong one. The second gives the 120 and 94 goals
-  where the route leaves the lane beside it a radius of their own; only 2 m keeps the ego to the lane. They name the results folder
-  (`_routelanes`, `_gate<value>`) and are in `run_info.txt` (`route_goal_lanes`, `gate_goal_radius_m`). Measured on 2026-12-14, all
-  routes and three seeds each, the jobs' other defaults:
+- **Goal lanes and turn gates** (`COSIM_ROUTE_GOAL_LANES`, 1, and `COSIM_GATE_GOAL_RADIUS_M`, 2, by default on Town13 since 2026-12-14; not
+  in the reference; user, to the runs below: "Ok make it the default and try to see if you can improve it with your careful version. But
+  make sure you use principled solutions /heuristic not benchmark specific hacks."). The first gives a goal whose lane is none of the
+  route's, or that has none, the lane the route drives on there: 444 of Town13's 2,592 goals and 254 of longest6's 1,401, most of them at
+  junctions, where several lanes begin and end in one point. The second gives the 94 and 120 goals where the route leaves the lane beside
+  it a radius of their own, so that they count only from the route's lane. Both read the map and the route alone (`src/cosim/README.md`,
+  "Goal lanes and turn gates"). `run_info.txt` has `route_goal_lanes` and `gate_goal_radius_m`; a value that is not the benchmark's default
+  names the results folder (`_noroutelanes`, `_nogates`, `_gate<value>`; `_routelanes` on longest6).
+  Measured on 2026-12-14, all routes and three seeds each (route completion, DS; on Town13 also NDS):
 
-  | Goals (beside the jobs' defaults) | longest6 v2, `k_0163_1000` | longest6 v2, `k_0169_2000` | Town13, `k_0163_1000` | Town13, `k_0169_2000` |
+  | Goals and parked vehicles | longest6 v2, `k_0163_1000` | longest6 v2, `k_0169_2000` | Town13, `k_0163_1000` | Town13, `k_0169_2000` |
   |---|---|---|---|---|
-  | 5 m, the runs' standard jobs | 95.0 %, DS 70.2 (15153) | 85.8 %, 66.9 (15250) | 56.0 %, 7.9, NDS 16.3 (15154) | 48.9 %, 5.4, 10.5 (15251) |
-  | the same from the arms' own tree | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | running (15352) | 49.9 %, 8.1, 13.2 with 58 runs done (15351) |
-  | 5 m, goal lanes | 96.7 %, 71.9 (15306) | 91.5 %, 72.7 (15314) | 47.1 %, 6.5, 12.1 (15308) | 46.2 %, 4.3, 8.1 (15350) |
-  | 10 m, goal lanes | 96.6 %, 72.8 (15307) | 92.1 %, 72.5 (15313) | | |
-  | 10 m, goal lanes, gates of 2 m | 97.4 %, 69.6 (15305) | 94.5 %, 75.6 (15309) | 52.9 %, 6.9, 13.5 (15304) | 41.4 %, 4.2, 7.2 (15343) |
-  | 5 m, goal lanes, gates of 2 m, parked cars within 12 m | | | **69.0 %, 9.7, 23.2** (15346) | **54.3 %, 6.4, 11.7** with 58 runs done (15347) |
+  | none of the three, the runs' standard jobs | 95.0 %, 70.2 (15153) | 85.8 %, 66.9 (15250) | 56.0 %, 7.9, 16.3 (15154) | 48.9 %, 5.4, 10.5 (15251) |
+  | the same again | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | 50.2 %, 7.0, 14.2, 59 runs (15352) | 51.6 %, 7.8, 12.9 (15351) |
+  | the first form of the three (every goal's lane set anew, parked cars by CARLA's label and 12 m) | | | 69.0 %, 9.7, 23.2 (15346) | 54.3 %, 6.4, 11.7, 58 runs (15347) |
+  | **Town13's default** | 94.7 %, 70.9 (15401) | 89.8 %, 70.6 (15400) | to be read out (15399) | to be read out (15412 to 15416) |
 
-  Over both models on longest6 v2, with the standard error over the routes: the three arms with the goals' lanes against the mean of the
-  standard job and the control +4.2 +- 1.7 points of route completion and +3.5 +- 1.7 DS (the control itself against the standard job
-  +0.4 +- 0.5 and +0.9 +- 0.9); 10 m against 5 m, both with the lanes, +0.3 +- 1.6 and +0.4 +- 2.2; the gates at 10 m +1.6 +- 1.0 and
-  -0.1 +- 1.6. So the route completion that 5 m cost there (above) goes with the goals' lanes, not with the radius, and the gates
-  change nothing that shows there. On Town13 neither the lanes alone (-8.9 +- 4.4 and -2.5 +- 4.1
-  points of route completion against the standard jobs) nor 10 m with gates (-3.2 +- 4.1, -7.5 +- 5.6) gain anything as long as all
-  parked cars are sent. All of it together gains +12.9 +- 6.2 with `k_0163_1000`. With
-  `k_0169_2000` it is +6.6 +- 7.9 in route completion and nothing in the driving scores, which lie between those of its two standard runs: it
-  gains 12 points on the four routes of the junctions (0, 10, 9, 19) and loses 8 at two forks (routes 3, 13, 8, 18) that the model misses with
-  the goals' lanes corrected. One parked car was hit in 909 km.
-- **Parked cars beside the car that blocks a turn make the ego leave the route** (2026-12-14). BlockedIntersection parks a car in the
-  street a turn leads into and takes it away 10 s after the ego has come near. `k_0163_1000` and `k_0169_2000`, trained with wrecks
-  that leave once someone waits, get past it in 241 of 244 meetings at the 32 junctions without parked cars, whatever lane they come
-  in, and in 4 of 36 at the three with: routes 0 and 10 at metre 884, 1 and 11 at 1,812, 9 and 19 at 1,720. 14 and 18 of the two
-  models' 60 runs end there. At metre 884 the parked cars are the cause: with them not sent, or only within 12 m of the ego, it got past
-  in 10 of 10 drives, from either lane (with them sent 0 of 7). At the other two the goals count too. Turns taken in a test of the three
-  junctions alone, with the goals' lanes corrected, gates of 2 m, 5 m for every other goal and parked cars sent only within 12 m (6 a
-  junction): `k_0163_1000` 6, 6 and 5, `k_0169_2000` 6, 6 and 0 at 884, 1,720 and 1,812, against 0, 4 and 0 and none at all in the
-  standard jobs; with the same goals and all parked cars sent 1 and 0 of 18. Without the gates `k_0163_1000` takes none at 1,812. The whole benchmark with these settings is the last row of the table
-  above. Nothing is changed yet: the 12 m are a probe's (`experiments/scratch/gate_goals/cluster/probe_agent.patch`).
-  **Sending parked cars only within 12 m is a hack of the evaluation for these policies** (user, 2026-12-14: "This is a policy specific
-  eval hack you should note that down for future documentation"). The agent knows a parked car by CARLA's actor type alone, not by how
-  it stands: Leaderboard 2.0 spawns its parked cars as props (`static.prop.mesh` with one of eight car meshes), the cars of its scenarios
-  and its traffic as `vehicle.*`, which are always sent, the blocking car among them. So it withholds cars that are there, by a label
-  that no perception and no other benchmark has, because these two policies turn away from a street full of standing cars; why they do is
-  not shown (self-play has no parked cars, so such a street may look like a jam that never clears). Therefore: a score with it says
-  so and is compared only with scores that have it; another policy is first driven without it, since it may not need it; and the fix it
-  stands in for is the training's (parked cars in self-play), after which it goes. It changes no route, scenario or scoring rule.
-  `docs/history/town13_val.md`, "Turn gates, the goals' lanes, and the parked cars beside a blocked turn".
+  The last two are read with the command in `docs/history/town13_val.md`, "The careful goal lanes, ...", which also says what they decide. With the
+  standard error over the routes, both models together against the mean of their two standard runs: the first form +10.4 +- 5.3 points of route
+  completion on Town13, +1.0 +- 1.0 DS and +4.2 +- 2.1 NDS; the default on longest6 +1.6 +- 1.7 points and +1.8 +- 1.6 DS, so it costs nothing there
+  (whether longest6 takes it over is asked of the user). The goals' lanes alone, in the first form, -5.2 +- 2.7 points on Town13 and +3.4 +- 1.9 on
+  longest6.
+- **Parked vehicles out of the ego's reach are not sent** (`COSIM_PARKED_HORIZON_S`, 3 by default on Town13 since 2026-12-14, the same words
+  of the user; not in the reference; the agent's, `cosim/carla_agent.py`, `_is_parked` and `_parked_reach_m`). A vehicle, or a prop sent as
+  one, that stands and touches no driving lane goes to the policy only when the ego could be at it within 3 s, from its speed and with its
+  strongest acceleration: 11.7 m from centre to centre at a standstill, 53 m at 50 km/h, the time a full stop from there takes. It counts by
+  how it stands, not by what CARLA calls it, so it holds for the cars of the scenarios too; what stands in a lane or reaches into it, what
+  moves, what has an open door, and every walker is always sent. `run_info.txt` has `parked_horizon_s`; another value names the results folder
+  (`_parkedhorizon<value>`, `_parkedall` for none).
+  **Why: parked cars the ego cannot reach make these policies leave the route.** BlockedIntersection parks a car in the street a turn
+  leads into and takes it away 10 s after the ego has come near. `k_0163_1000` and `k_0169_2000`, trained with wrecks that leave once someone
+  waits, get past it in 241 of 244 meetings at the 32 junctions without parked cars, whatever lane they come in, and in 4 of 36 at the three
+  with: routes 0 and 10 at metre 884, 1 and 11 at 1,812, 9 and 19 at 1,720; 14 and 18 of the two models' 60 runs ended there. Shown at metre
+  884 *only* the parked cars more than 12 m away, both leave as they do with all of them (4 of 4 drives on the dev PC, against 3 of 3): at
+  2 to 3 m/s, 12 to 15 m behind the blocking car and with the next parked car 16 to 18 m away, they swing out and drive off
+  (`experiments/scratch/gate_goals/local/far_test.sh`). So the cars are no obstacle to them but a sign of where they are. A likely reason, not
+  shown: in training only log replay has parked cars, and there a car that stands in the lane never clears, while in self-play, where nothing
+  is parked, three in four do.
+  Turns taken of 18 at the three junctions driven alone (routes 0, 1, 9, 10, 11 and 19, three seeds): 18 and 17 for the two models with 3 s, 18 and 16 with
+  12 m or 2 s at the ego's speed instead, 17 for `k_0163_1000` with 20 m, and 4 and 0 in the standard jobs: the number matters little. 2 s alone are
+  too few: the car that a parking start has 9 m in front is then shown only when the ego touches it.
+  **It is an adjustment of the evaluation to today's policies** (user, 2026-12-14: "This is a policy specific eval hack you should note that
+  down for future documentation"). The rule is general, the need for it is theirs: it withholds cars that are there. Therefore a score with
+  it says so and is compared only with scores that have it; another policy is driven without it too (`COSIM_PARKED_HORIZON_S=`), since it may not need
+  it; and what it stands in for is the training's: parked cars in self-play, after which it goes. It changes no route, scenario or scoring rule.
+  `docs/history/town13_val.md`, "Turn gates, the goals' lanes, and the parked cars beside a blocked turn" and the section after it.
 - **Static props and parked cars are sent by default on Town13** (user, 2026-12-11, on two collisions of route 13
   seed 0 of job 14799 with what the policy was not shown: "I thought we had fixed this kind of issues already but
   they are still all there."). Both settings existed and were off: job 14799 (60 route runs, `static_props 0`,
@@ -667,6 +668,48 @@ driven (user, 2026-12-12: "more robust to the exponential nature of collisions")
   26 of its 30 layout collisions were with a construction site's warning signs, cones and debris, which the policy
   does not see. Route by route: `docs/history/town13_val.md`, "The first run of all 20 routes".
 
+## Town 13 1.0
+
+The 20 routes of "CARLA Town13 validation" on CARLA 1.0 with Leaderboard 2.1 (user, 2026-12-14: "add this as a second town 13
+benchmark, which we call Town 13 1.0 for now. In the future we will remove the original one once we successfully transistioned
+to the new one."). It is the same job with `BENCHMARK=town13_1_0`: the section above holds for it too, with our settings, their
+defaults, the map and the replay pages. What is different:
+
+- **The benchmark is the benchmarking repository's** (`kesai-labs/benchmarking`; `BENCHMARKING_DIR`, its commit stands in
+  `run_info.txt`): its evaluator, its `data/routes_validation.xml` and its scoring, as they are. `bench/BENCHMARK.md` there
+  defines it. Routes and scenarios are those of 0.9.15's file but for the model of 12 obstacles. Of its protocol: a new CARLA
+  server for every route run, two attempts at most, seeds 0, 1 and 2, and no rendering, which it allows an agent without cameras.
+  Our job drives it and not its `bench/eval_agent.sh`, which counts its workers by GPUs, runs one seed a job and keeps no pages.
+- **Run it:** `RUN_DIR=<absolute run directory> bash scripts/kesai/submit_eval.sh 9_eval_town13_1_0.sh`, 160 CPUs and 480 GB of
+  `dev` without a GPU, as `8_eval_town13_val.sh`. It is the last of a run's evaluations (`default_evaluations.sh`).
+- **Its environment, `carla1`,** has Python 3.12 (the leaderboard needs `py_trees` 2.6.0, CaRL's environment holds 0.8.3). Once
+  per machine, by the user; `<envs>` is the folder of the conda environments:
+
+  ```bash
+  conda create -n carla1 python=3.12 pip
+  <envs>/carla1/bin/python -m pip install -r <benchmarking>/requirements.txt shapely==2.2.0 networkx==3.7 \
+      <CARLA_1.0>/PythonAPI/carla/dist/carla-1.0-cp312-cp312-linux_x86_64.whl
+  ```
+
+  CaRL's result parser keeps CaRL's environment (`PARSER_PY`).
+- **Which numbers compare.** The driving score of `results.csv` and wandb (`final_eval/town13_1_0_DS`) is Leaderboard 2.1's: route
+  completion / (1 + the sum of the infractions' costs), where 2.0 multiplies by a factor per infraction. It does not compare with
+  `town13_val`'s. Route completion and the normalized driving score do. `score/over_seeds.csv` has the driving score by both
+  rules, from the benchmark's own `bench/common/score.py` (its summaries: `score/s<seed>/`). A route that no attempt finished has
+  no record there, and such a run is INCOMPLETE: no result, and wandb's report refuses it.
+- **No stop sign can be booked:** the leaderboard looks for actors of the type `traffic.stop`, and CARLA 1.0 has none on Town13. The
+  policy is shown the signs all the same, from the map.
+- **The agent's part and the car** (`vehicle.lincoln.mkz`, with a pedal map of its own): `cosim/README.md`, "Leaderboard 2.1 on
+  CARLA 1.0" and "CARLA 1.0's car". How it was found out: `docs/history/carla_1_0.md`.
+- **Checked so far** (2026-12-14, `bernhard-jaeger-kesai`): the agent, the policy server and the car on routes 0 and 5, without the
+  scenarios (`cosim/README.md`). The job script with real CARLA 1.0 servers and the real scoring, where a stand-in for the
+  evaluator wrote the 60 route records of the 0.9.15 job 15251: `results.csv` has that job's numbers to the last digits, and the same
+  records are DS 5.42 by Leaderboard 2.0's rules and 10.72 by 2.1's. The new evaluator with its scenarios on routes 0, 3 and 13, ended
+  by hand after 139, 193 and 192 s of game time: 5.3 to 6.4 % of the route, no infraction. **Not run yet: a whole route, the cluster.**
+- **To remove the original one:** `8_eval_town13_val.sh`, the `town13_val` cases of `scripts/slurm/eval_longest6_v2.sh`, of
+  `default_evaluations.sh`, `report_run_evals.sh` and `eval_then_report.sh` in `scripts/kesai/` and of `src/wandb/eval_result.cpp`,
+  with their tests. The agent's part for Leaderboard 2.0 and the gains of 0.9.15's car stay: longest6 v2 drives with them.
+
 ## Build and test
 
 ```
@@ -690,7 +733,7 @@ training once it has finished.
 - **Results on wandb:** every evaluation job that `submit_run_evals.sh` submits reports its own result as its
   last step (`REPORT_TO_WANDB=1`, `scripts/kesai/eval_then_report.sh`): the evaluation's headline number goes into
   the run's page as `final_eval/...` (`nuplan_reactive_CLS`, `nuplan_nonreactive_CLS`, `longest6_v2_DS`,
-  `longest6_v1_DS`, `town13_val_DS`, `selfplay_km_per_infraction`), sent by `spc_wandb report` (no Python). **There is no report
+  `longest6_v1_DS`, `town13_val_DS`, `town13_1_0_DS`, `selfplay_km_per_infraction`), sent by `spc_wandb report` (no Python). **There is no report
   job and no other wandb job** (user, 2026-11-23): a training uploads itself (`wandb=true`), an evaluation reports
   itself. Before it reports, the step makes sure the run is complete and ended on wandb (`spc_wandb upload`,
   `src/wandb/README.md`; the program of the checkout the run was trained in is found by itself, `SPC_WANDB_BINARY`
@@ -711,12 +754,12 @@ training once it has finished.
   in this project's place (server, team and project as in `tools/wandb_env.sh`); `WANDB_BASE_URL`, `WANDB_ENTITY`
   and `WANDB_PROJECT` name another.
 - **A new full run evaluates itself** (user, 2026-12-06: "in the future can you start evals alls on the same job as
-  the train sequentially then they dont need to requeue"): `EVALUATE=1 sbatch ... --mem=0 --time=<the training's + 3
+  the train sequentially then they dont need to requeue"): `EVALUATE=1 sbatch ... --mem=0 --time=<the training's + 7
   h> tools/cluster_train.sbatch train.data_dir=experiments/<name> ...` (the script's head has the whole command). Once
   the trainer has left its mark of a finished run (`training_finished.txt` in the run directory; a run stopped early
   exits 0 as well and has none), the job runs `scripts/kesai/run_evals_in_job.sh`: the list of
   `scripts/kesai/default_evaluations.sh` (nuPlan reactive and non-reactive, self-play, longest6 v2, AlpaSim; about 80
-  minutes on an 8-GPU node), one after the other from this folder in the training job's allocation, each reporting to
+  minutes on an 8-GPU node; then the two Town13 validations, each up to two hours), one after the other from this folder in the training job's allocation, each reporting to
   wandb at its end, each logging to `experiments/logs/<site script>_<job id>.out` and `.err`. It sets what a job of
   their own would show them: `PD` this folder, one task with every CPU of the node (`SLURM_NTASKS` and
   `SLURM_CPUS_PER_TASK` are the defaults of every `srun` that names none). `--mem=0` because the evaluations ask for a
@@ -728,31 +771,31 @@ training once it has finished.
   `sbatch` in this folder (the scripts' `PD`), which the jobs' log paths are relative to. **All evaluations of a
   run that has ended:** `RUN_DIR=<run> [AFTER_JOB=<training job id>] bash scripts/kesai/submit_run_evals.sh` submits
   nuPlan reactive and non-reactive, self-play, longest6 v2, AlpaSim (since 2026-11-29, user: "when you run eval
-  suites include alpasim") and CARLA's Town13 validation (since 2026-12-09) at once, each behind the training job
+  suites include alpasim") and CARLA's Town13 validation (since 2026-12-09; on CARLA 1.0 too since 2026-12-14) at once, each behind the training job
   when one is named (it then starts only if the training
   ended successfully). longest6 v1 runs only when it is named (user, 2026-11-26: "disable evals for longest6 v1 by
-  default"): `EVALUATIONS` replaces the list of site scripts, so give it the six and `5_eval_longest6_v1.sh`, or
-  submit that one alone with `submit_eval.sh`. They run side by side: each but longest6 v2 and Town13 validation asks
+  default"): `EVALUATIONS` replaces the list of site scripts, so give it the seven and `5_eval_longest6_v1.sh`, or
+  submit that one alone with `submit_eval.sh`. They run side by side: each but longest6 v2 and the two Town13 validations asks
   for a whole 8-GPU node of `dev` and names none, four fit the partition's 32 GPUs per user, the others follow. longest6 v2 asks for
   what it uses (user, 2026-12-09: "update the longest6 eval script for future runs so that it only requests the
   ressources that it effectively uses"): 128 CPUs and 160 GB, no GPU, for two hours at most, so it starts on any node
   with that much free (its 32 workers keep about 66 threads busy and hold 114 GiB at the peak; with `k_0151_1000`'s
   model the job took 10 min 43 s so, 8 min 36 s on 256 CPUs and 10 min 10 s on a whole node: jobs 14742, 14744,
   14614; two at once on a node with 480 of its 512 CPUs taken took 11 min 49 s and 12 min 34 s: jobs 14750, 14751). Town13 validation likewise since 2026-12-11: 160 CPUs and 480 GB, no GPU, for four hours at
-  most ("CARLA Town13 validation" above). What they share holds locks or is put in place by renaming (the builds of the programs, the city-bin
+  most ("CARLA Town13 validation" above), and Town 13 1.0 the same. What they share holds locks or is put in place by renaming (the builds of the programs, the city-bin
   copy, the CARLA map cache of the job home). Results go to `$RUN_DIR/eval/`, job logs to `experiments/logs/`.
   The other site scripts ask for a whole 8-GPU node. For a try-out on part of a node give the matching settings
   (`GPUS_PER_NODE=1 BENCHMARK=selfplay_fast`; nuPlan: `THREADS_PER_NODE`, which is 384 otherwise, and
   `LIMIT_TOTAL_SCENARIOS`, with which the databases are read where they are and the copies take 2 GB; CARLA:
   `WORKERS`, `SEEDS`, `ROUTE_SUBSET`) and the resources on the command line:
-  `2_`, `6_` and `8_` take them as sbatch options (`--gres=gpu:1 --cpus-per-task=64 --mem=64G`; `6_` and `8_` need
+  `2_`, `6_`, `8_` and `9_` take them as sbatch options (`--gres=gpu:1 --cpus-per-task=64 --mem=64G`; `6_`, `8_` and `9_` need
   no GPU). `3_` to `5_` carry
   `#SBATCH --exclusive`, which this Slurm (25.11) lets no option take back (`--oversubscribe` is refused) and which
   takes every CPU and GPU of the node: start those as a plain script inside a job of the wanted size, from this
   folder, `sbatch <options> --output=experiments/logs/%x_%j.out --error=experiments/logs/%x_%j.err
   --wrap="bash scripts/kesai/<script>"` (`--wrap` does not read the script's `#SBATCH` lines, and the wrapped line
   itself runs under `/bin/sh`, which is dash here: no `source`, no `[[`, so call `bash` in it). Two CARLA
-  evaluations of Leaderboard 2.0 (longest6 v2, Town13 validation) on one node take port ranges of their own, also
+  evaluations of Leaderboard 2.0 or 2.1 (longest6 v2, the Town13 validations) on one node take port ranges of their own, also
   when they start in the same second (since 2026-12-09, when longest6 v2 stopped taking the whole node:
   `claim_port_base` of `scripts/slurm/job_env.sh` holds a lock file per node and range in `PORT_LOCK_DIR`, which
   `cluster_env.sh` sets to `experiments/scratch/carla_port_locks/` of the project folder, because a job's `/dev/shm`

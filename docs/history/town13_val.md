@@ -2433,7 +2433,7 @@ trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `clus
   | Goals (beside the jobs' defaults) | longest6 v2, `k_0163_1000` | longest6 v2, `k_0169_2000` | Town13, `k_0163_1000` | Town13, `k_0169_2000` |
   |---|---|---|---|---|
   | 5 m, the runs' standard jobs | 95.0 %, DS 70.2 (15153) | 85.8 %, 66.9 (15250) | 56.0 %, 7.9, NDS 16.3 (15154) | 48.9 %, 5.4, 10.5 (15251) |
-  | the same from the arms' own tree | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | running (15352) | 49.9 %, 8.1, 13.2 with 58 runs done (15351) |
+  | the same from the arms' own tree | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | 50.2 %, 7.0, 14.2 with 59 runs done (15352) | 51.6 %, 7.8, 12.9 (15351) |
   | 5 m, goal lanes | 96.7 %, 71.9 (15306) | 91.5 %, 72.7 (15314) | 47.1 %, 6.5, 12.1 (15308) | 46.2 %, 4.3, 8.1 (15350) |
   | 10 m, goal lanes | 96.6 %, 72.8 (15307) | 92.1 %, 72.5 (15313) | | |
   | 10 m, goal lanes, gates of 2 m | 97.4 %, 69.6 (15305) | 94.5 %, 75.6 (15309) | 52.9 %, 6.9, 13.5 (15304) | 41.4 %, 4.2, 7.2 (15343) |
@@ -2508,7 +2508,7 @@ trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `clus
 - **How the agent knows a parked car:** by CARLA's actor type, `static.prop.mesh` (the leaderboard's own parked cars, props that never
   move), with its box on a lane; every car of a scenario or of the traffic is a `vehicle.*` and always sent. The user calls withholding them a
   "policy specific eval hack" (2026-12-14); what follows from that is in `eval/README.md`, "Parked cars beside the car that blocks a turn".
-- **Why parked cars do that is not measured.** In training the rule that lets wrecks leave holds in self-play alone, where nothing is
+- **Why parked cars do that is not measured** (what they are to the policy is, in the next section). In training the rule that lets wrecks leave holds in self-play alone, where nothing is
   parked; in log replay, where streets have parked cars, a vehicle that stands in the lane stands as long as it did in the log.
 - **At those junctions the gates** bring the ego into the route's lane and it leaves from there: in job 15304 1 of 16 approaches took
   the turn (30 runs done).
@@ -2521,7 +2521,7 @@ trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `clus
   and `k_0163_1000` always. That costs the last row about 5 of its points. The lanes told at the forks are the same or lead to the right
   branch under either rule, and the drives of one seed repeat each other up to the fork, so these are three situations near a tie, not
   30 tries: what the correction changes is where the ego is a little earlier (at route 8 the goal of a lane change at metre 224).
-  Whether it does harm there is not settled. The correction changes more than it repairs (`changed_goals.py`): 1,358 of Town13's
+  Whether it does harm there is not settled (next section). The correction changes more than it repairs (`changed_goals.py`): 1,358 of Town13's
   2,592 goals and 871 of longest6's 1,401, of which 352 and 224 had a lane that is none of the route's, or none at all. The other 1,006
   and 647 went from one of the route's lanes to the next one, without need, also before both forks. A version that keeps every lane
   that is the route's is not built.
@@ -2535,3 +2535,99 @@ trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `clus
 - **Corrected in "Blocked turns" above:** "The lane decides with it" compares different junctions, and "The told goal radius does not
   change the lane it comes in" counted the three junctions above, whose goals had no lane of their own: at turns whose goal has its
   lane 8 % come in another lane at 2 m and 59 % at 10 m.
+
+## The careful goal lanes, parked vehicles by the ego's reach, and Town13's defaults (2026-12-14, evening): not finished, read this to finish it
+
+User, to the table of the section above, whose last row (5 m, goal lanes, gates of 2 m, parked cars within 12 m) was the best: "Ok make it
+the default and try to see if you can improve it with your careful version. But make sure you use principled solutions /heuristic not
+benchmark specific hacks." Later that evening: "this computer will be shut down soon", so the results below are still to be read out.
+
+**State.** The code is commit cb48f91 (the user's, 20:30), which the cluster's clone has: Town13's job sets `COSIM_ROUTE_GOAL_LANES=1`,
+`COSIM_GATE_GOAL_RADIUS_M=2` and `COSIM_PARKED_HORIZON_S=3`, longest6 none of them. The whole suite passed on it (90 CPU, 22 GPU tests; of the
+Python tests 589, and 5 of `test_nuplan_planner.py` fail in the dev PC's environment as they did before). The cluster drives the same code from
+`experiments/scratch/trees/careful_final` (the clone's bd523ca with `cluster/careful_final.patch`). What the settings do:
+`src/cosim/README.md`, "Goal lanes and turn gates", and `eval/README.md`, "Goal lanes and turn gates" and "Parked vehicles out of the ego's reach are
+not sent".
+
+**How to read the results.** From any computer with the cluster:
+
+```
+ssh kesai-00 'python3 -I /cephfs/home/bjaeger/self_play_cpp/experiments/scratch/gate_goals/careful_result.py t13'   # Town13; l6: longest6 v2
+ssh kesai-00 'python3 -I /cephfs/home/bjaeger/self_play_cpp/experiments/scratch/gate_goals/junction_result.py'      # the three junctions alone
+```
+
+The first prints every arm with its number of runs (Town13 60, longest6 108 when complete), route completion (RC), DS and NDS, the difference from the mean of
+the model's two standard runs with its standard error over the routes, the route completion by road, and at the end both models together.
+`jobs.tsv` beside it names the arm of every job. Until an arm is complete its numbers are too low: the runs that fail early end first.
+
+| Jobs | What | State at 21:03 |
+|---|---|---|
+| 15412 to 15416 | Town13, `k_0169_2000`, the new default, one benchmark in five parts by routes: the line "final default (15412+..." | running since 20:34, expected by 23:30 |
+| 15399 | Town13, `k_0163_1000`, the new default | waits for 468 GB on `rtx-01`, which another user's `dev` jobs hold |
+| 15404, 15405 | Town13, both models, as the default but without the lane correction ("final n5g2t3") | behind 15399 |
+| 15402, 15403 | longest6 v2, both models, the lane correction alone ("final c5a") | wait for `rtx-01` |
+| 15386, 15387 | the three junctions without gates ("c5h12") | behind 15403 |
+
+All are ours, CPU only, in `low`. A preempted one starts again by itself and completes its folder. One that ended within seconds found no CARLA port
+range on its node (a node has four, a whole Town13 job holds two, any other one): submit it again. If 15399 never gets its memory, cancel it and drive
+it in parts as `k_0169_2000`: `cluster/submit_final_parts.sh` (also on the cluster, in `experiments/scratch/gate_goals`), 12 GB a worker.
+
+**What to decide from them.**
+
+1. *The default stands* if both models lie well above their standard runs (56.0 and 50.2 % for `k_0163_1000`, 48.9 and 51.6 % for `k_0169_2000`) and not
+   clearly below the first combination (69.0 and 54.3 %). One evaluation of a model moves by 3 to 6 points between two runs.
+2. *The lane correction* stays if "final default" is not worse than "final n5g2t3" over both models. **First sign against it, not a result:** of the first
+   12 finished runs of `k_0169_2000` ten are on roads 3/13 and 8/18 and left the route early again (routes 8 and 18 at 4.7 % in four of five runs, 3 and
+   13 at 9.5 to 28.0 %; the standard runs have 45.8 and 69.8 % on 3/13, 29.1 and 59.8 % on 8/18), as with the first version, although the careful
+   one changes no goal's lane right before these two forks. The runs that get through finish last, so wait for all 12. If it stays so, the gates or the
+   parked rule may do it there: compare with "final n5g2t3" on these roads, then look at the drives (`forks.py`, on `jaeger-home`).
+3. *longest6*: asked, not answered: "Should longest6 use the same three settings by default?" The agent's answer is yes (no loss, below). It is three
+   lines in `eval_longest6_v2.sh` (the `DEFAULT_...` above the `town13_val` case), the longest6 rows of
+   `test_the_goals_lanes_the_gates_and_the_parked_horizon_are_the_benchmarks_unless_set`, and the headers and READMEs that say "longest6 none".
+4. *Then write it down*: the numbers into `eval/README.md` ("Goal lanes and turn gates"), `docs/results.md` (the Town13 paragraph) and `docs/evaluation.md`
+   section 8.3 (Town13 scores from before this evening do not compare with later ones), this section's title and state, and take the item out of
+   `AGENTS.md` section 12. The evaluations of `k_0170_2000` and `k_0171_2000` (Town13: 15367, 15372) run from frozen trees without the three settings: they
+   compare with the standard runs above, not with the new default.
+5. *For the user*: the trees `gate_goals`, `gate_exit`, `careful_lanes` and `careful_final` under the cluster's `experiments/scratch/trees/` can go once all is
+   read. The session "Internal benchmarking package" merges this code into its port to CARLA 1.0 (`experiments/scratch/trees/town13_1_0`) and waits
+   for word that the docs are complete.
+
+**What is measured so far.**
+
+- **The junctions alone** (routes 0, 1, 9, 10, 11 and 19, three seeds; turns taken of 6 at metre 884, 1,720 and 1,812; 5 m for the other goals;
+  `cluster/submit_careful_junctions.sh` from the tree `careful_lanes`):
+
+  | Goal lanes | Gates | Parked vehicles sent | `k_0163_1000` | `k_0169_2000` |
+  |---|---|---|---|---|
+  | the simulator's (standard jobs) | none | all | 0, 4, 0 | 0, 0, 0 |
+  | first version | 2 m | props within 12 m (15335, 15336) | 6, 6, 5 | 6, 6, 0 |
+  | careful | 2 m | within 12 m, or 2 s at the ego's speed (15376, 15377) | 6, 6, 6 | 6, 6, 4 |
+  | careful | 2 m | within 20 m, or 2 s (15382) | 6, 6, 5 | not driven |
+  | **careful** | **2 m** | **what the ego could be at within 3 s** (15378, 15394) | **6, 6, 6** | **6, 6, 5** |
+  | the simulator's | 2 m | within 12 m, or 2 s (15392) | 6, 6, 6 | not driven |
+
+  So the parked rule decides there and its number hardly matters, the lane correction does nothing there for `k_0163_1000`, and what the gates
+  add with the careful lanes is open (15386, 15387).
+- **longest6 v2 with all three** (15401, 15400): `k_0163_1000` 94.7 %, DS 70.9, NDS 56.4 (standard 95.0 and 94.7 %, 70.2 and 70.4), `k_0169_2000` 89.8 %, 70.6,
+  54.0 (85.8 and 86.9 %, 66.9 and 68.5). Over both +1.6 +- 1.7 points of route completion, +1.8 +- 1.6 DS, +0.9 +- 2.0 NDS: no loss, no gain shown.
+- **The first combination against the mean of two standard runs a model:** +10.4 +- 5.3 points of route completion over both models, +1.0 +- 1.0 DS,
+  +4.2 +- 2.1 NDS; the first lanes alone -5.2 +- 2.7, -1.6 +- 0.6, -3.3 +- 0.9.
+- **The careful lanes.** The first version gave every goal the lane that the route drives on 5 m past it. Now the route is followed along the
+  map's lanes, and only a goal whose lane is none that the route is on there gets another one. Two drafts were wrong and fell in the check
+  over all 56 routes (`careful_lanes.py`; `lane_follow_check.py` judges from the map alone): taking the *next* lane of the route where it changes
+  lanes right behind a junction, 3.5 m beside the goal, and following only the exits that the map names, where Town13 leaves one out (lane 7756
+  does not name 10206; route 7 at metre 10,719). 444 of Town13's goals and 254 of longest6's change, against 1,358 and 871.
+- **Distant parked cars are a sign to the policy, not an obstacle** (`local/far_test.sh`, dev PC, route 0 past metre 884). From 300 m after the
+  start on *only* the parked cars more than 12 m from the ego sent: it leaves in 4 of 4 drives (`k_0163_1000` seeds 0 to 2, `k_0169_2000` seed
+  0), nearly tick for tick as with all of them (3 of 3). It slows to 2.0 to 3.2 m/s 12 to 15 m behind the blocking car, with the next parked car 16 to
+  18 m away and 2.7 m beside the route, and drives off to the side at 11 to 13 m/s without ever having stood.
+- **The parked rule.** The probe of the afternoon withheld `static.prop.mesh` beyond 12 m. The setting withholds whatever stands and touches no
+  driving lane unless the ego could be at it within the horizon. 2 s are too few: at a standstill that is 5.2 m from centre to centre, 0.3 m
+  between two bumpers, and at the parking starts the ego crept against the car in front and did not get off in 2 of 3 drives (`local/reach_test.sh`).
+  3 s show it, 9 m ahead, and cover a full stop from 50 km/h (2.8 s at 5 m/s2). On longest6 it would act on 0.3 % of the standing vehicles that are
+  sent (`parked_census.py`). With the 12 m one parked car was hit on 915 km, with all of them sent one on 2,966 km.
+- **Beside it: `k_0170_2000` looked dead on wandb and was not** (user: "could you quickly check if 170 run crashed or froze (wandb seems to indicate
+  that)"). `src/wandb/README.md`, the last of the measured points. Asked, not answered: whether to fix the uploader.
+
+The scripts named without a folder are in `experiments/scratch/gate_goals/` on `jaeger-home` alone (git ignores them); the cluster's folder of the same
+name has the jobs, the results, the submit scripts and the two readers above.

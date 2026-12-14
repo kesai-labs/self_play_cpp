@@ -28,13 +28,14 @@ namespace spc {
 namespace {
 
 // Sorted by name, as the Python report's command line lists them (sorted(HEADLINE_METRIC_KEYS)).
-constexpr std::array<WandbEvalTypeInfo, 7> eval_types = {{
+constexpr std::array<WandbEvalTypeInfo, 8> eval_types = {{
     {WandbEvalType::alpasim, "alpasim", "final_eval/alpasim_score"},
     {WandbEvalType::longest6_v1, "longest6_v1", "final_eval/longest6_v1_DS"},
     {WandbEvalType::longest6_v2, "longest6_v2", "final_eval/longest6_v2_DS"},
     {WandbEvalType::nuplan_nonreactive, "nuplan_nonreactive", "final_eval/nuplan_nonreactive_CLS"},
     {WandbEvalType::nuplan_reactive, "nuplan_reactive", "final_eval/nuplan_reactive_CLS"},
     {WandbEvalType::selfplay, "selfplay", "final_eval/selfplay_km_per_infraction"},
+    {WandbEvalType::town13_1_0, "town13_1_0", "final_eval/town13_1_0_DS"},
     {WandbEvalType::town13_val, "town13_val", "final_eval/town13_val_DS"},
 }};
 
@@ -539,6 +540,7 @@ std::expected<WandbEvalResult, std::string> wandb_read_eval_result(WandbEvalType
         case WandbEvalType::longest6_v1:
         case WandbEvalType::longest6_v2:
         case WandbEvalType::town13_val:
+        case WandbEvalType::town13_1_0:
             headline = wandb_read_longest6_driving_score(result_path, *expected_episode_count);
             break;
     }

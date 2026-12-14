@@ -228,7 +228,8 @@ approval of exactly this:
 - (user, 2026-12-14, to the pending CARLA evaluations of the goals' lanes, turn gates and parked cars, which asked for `rtx-01` and
   `rtx-06` alone while `rtx-04` and `rtx-07` stood idle: "lets them run on any node is that they finiish faster") those evaluations of
   `k_0163_1000` and `k_0169_2000` on any node, CPU only, in `low`, where every `dev` job goes first, not on `rtx-03`: jobs 15326 to
-  15328, 15335 to 15352 (`docs/history/town13_val.md`, "Turn gates, the goals' lanes, ...");
+  15328, 15335 to 15352 (`docs/history/town13_val.md`, "Turn gates, the goals' lanes, ..."), and that evening, for "try to see if you can improve it with
+  your careful version", 15375 to 15405 and 15412 to 15416 from the trees `careful_lanes` and `careful_final` (its next section);
 - (user, 2026-12-14: "Now queue a training run with the fixes we made today based on 169. I think the main one was the smaller action
   space.", and "I pulled on the cluster") the full run `k_0170_2000`: the defaults of the clone's f6bd5a7 with no setting named, and
   `k_0169_2000`'s command (seed 2000, 7 ranks in `dev` on any node but `rtx-03`, nuPlan and self-play in the job), behind a check

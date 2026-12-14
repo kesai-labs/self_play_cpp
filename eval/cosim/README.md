@@ -7,7 +7,7 @@ folder holds it and nothing else:
 
 | File | What |
 |---|---|
-| `carla_agent.py` | the agent of both CARLA leaderboards (`--agent eval/cosim/carla_agent.py`; `COSIM_LEADERBOARD=1` for Leaderboard 1.0, `2` for 2.0): reads CARLA, sends the route and every tick's snapshot to `spc_cosim_server`, applies its controls |
+| `carla_agent.py` | the agent of the three CARLA leaderboards (`--agent eval/cosim/carla_agent.py`; `COSIM_LEADERBOARD=1` for Leaderboard 1.0, `2` for 2.0, `2.1` for 2.1 on CARLA 1.0): reads CARLA, sends the route and every tick's snapshot to `spc_cosim_server`, applies its controls |
 | `nuplan_planner.py` | nuPlan's planner class (Hydra `planner=opengigaflow_planner`, target `nuplan_planner.OpenGigaFlowPlanner`): reads nuPlan's map and objects (CaRL's route correction, the route's lanes, the roadblock goals, the static objects on lanes), sends them to `spc_nuplan_server`, turns its commands into CaRL's `ActionTrajectory`; its docstring holds the protocol |
 | `server_link.py` | starts the C++ server per route or scenario on an inherited socket, and the messages' framing; Python 3.7 |
 | `nuplan_worker.py` | nuPlan's worker pool for the simulations (Hydra `worker=forked_pool`, target `nuplan_worker.ForkedWorkerPool`): workers forked from nuPlan's own process at every `map()`, with the scenarios' maps loaded once before the fork; each task's arguments pickled once, as on the way into a Ray worker (that decides nuPlan's scores, see the module); a task that raises or a worker that dies ends the evaluation with its traceback or its scenario |
@@ -55,6 +55,12 @@ python $GARAGE_WORK_DIR/leaderboard/leaderboard/leaderboard_evaluator_local.py \
     --routes <routes.xml> --scenarios $GARAGE_WORK_DIR/leaderboard/data/scenarios/eval_scenarios.json \
     --agent eval/cosim/carla_agent.py --agent-config <run>/final_model.safetensors --checkpoint <out>/result.json \
     --track MAP --timeout 600
+# Leaderboard 2.1 (CARLA 1.0 at port 2000, the environment of ../README.md, "Town 13 1.0")
+COSIM_LEADERBOARD=2.1 COSIM_SERVER_BINARY=... COSIM_TOWN_BIN_DIR=<repo>/experiments/carla_large_maps \
+PYTHONPATH=$BENCHMARKING_DIR:$CARLA_ROOT/PythonAPI/carla \
+python $BENCHMARKING_DIR/leaderboard/leaderboard_evaluator.py --timeout 600 \
+    --routes $BENCHMARKING_DIR/data/routes_validation.xml --routes-subset <id> --agent eval/cosim/carla_agent.py \
+    --agent-config <run>/final_model.safetensors --checkpoint <out>/result.json --track MAP
 ```
 
 The 0.9.10 egg links `libtiff.so.5`, which newer distros no longer ship (Ubuntu 24.04: `libtiff.so.6` only):
@@ -438,6 +444,54 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   observations are live as in training.
 - **Not obtainable from CARLA.** A partner's `seconds_stopped` accumulates at the shadow env's step cadence from the
   synced speeds. Partners' yaw rate and acceleration (CARLA's physics) feed only the ego's own observation features.
+
+### Leaderboard 2.1 on CARLA 1.0
+
+`COSIM_LEADERBOARD=2.1` (Town 13 1.0, `../README.md`): the agent for the leaderboard of the benchmarking repository on CARLA 1.0.
+It gets its calls, the route and its target points as on Leaderboard 2.0, at 20 Hz, and drives the same pipeline. Different (2026-12-14;
+probes and logs in `experiments/scratch/carla_1_0_port/` on `bernhard-jaeger-kesai`):
+
+- **No scenario_runner.** The ego is the one actor with the role name `hero`; the telemetry's `carla_*` columns come from the
+  server's own criteria, as on Leaderboard 1.0, because CaRL's need scenario_runner.
+- **Stop signs come from the map** (`map_stop_sign_geometry`). CARLA 1.0 gives Town13's signs the type `traffic.unknown`, all with
+  one default trigger volume up to 12 m from the place, and has no `traffic.stop`. The leaderboard looks for that type, so it
+  can book no stop sign there. The policy is shown them all the same, as in training: the signs of the OpenDRIVE file, each with
+  the trigger volume CARLA 0.9.15 makes for it. That gives 0.9.15's 1,064 signs within 0.011 m and one more.
+- **Doors**: CARLA is asked (`Vehicle.is_door_open`). **Props and parked cars** have tables of their own
+  (`STATIC_PROP_HALF_SIZES_1_0_M`, `PARKED_MESH_HALF_SIZES_1_0_M`): CARLA 1.0 reports the box of a turned prop as wrongly as 0.9.15
+  ("Static props" above), and some are other models. A prop without an entry ends the route with how to measure it.
+- **The road's slope** goes with every tick (`ego_road_slope`, the sine along the ego's heading). The pedal map of CARLA 1.0's
+  car needs it, and the server refuses a tick without it.
+
+### CARLA 1.0's car
+
+The ego `vehicle.lincoln.mkz` has the box of 0.9.15's Lincoln (4.89 by 1.84 m) and another drive train (Unreal's Chaos physics). Its
+part of the pedal map has a form of its own (`SquaredThrottleDrive`, `src/cosim/cosim_pedals.hpp`; the numbers are in
+`cosim_pedals.cpp`). Measured on 2026-12-14 at 20 Hz under `-nullrhi`:
+
+- **Throttle.** Acceleration = r × E(r × speed) × throttle² - drag - the road's pull. r is the gear's ratio over first gear's
+  (1, 0.625, 0.478, 0.403, 0.25, 0.187; reverse 0.736), and E is one curve for all gears: 5.4 m/s² at rest, 8.5 at 5 m/s, 10.5 from
+  10 m/s on. A line per gear, the other cars' form, does not fit it. The drag is 0.03 m/s² at 5 m/s, 0.15 at 13 and 0.55 at 30.
+  A throttle of exactly 0 brakes with the engine on top (0.1 to 0.4 m/s² by gear); the map gives 0.01 instead, which drives
+  nothing.
+- **Gears** go up at 11.7, 18.6, 24.3, 28.8 and 46.5 m/s, with 0.1 s without drive. The car reads gear 0 then and while it stands.
+  In first gear the tyres hold 8 m/s²; from a throttle of 0.9 on the wheels slip and the gearbox skips gears. The policy asks for
+  2.6 at most.
+- **Brake.** 6.65 m/s² times the pedal at every speed down to the stop, so it can stop gently, which 0.9.15's car cannot.
+- **The road's pull** is g × the slope's sine from 4.4 m/s on and less below (0.45 of it at 2 m/s). A standing car stays where it is.
+  The slope is the lane's: the actor's pitch is the body's, 0.25° lower at rest and more when it brakes.
+- **Steer.** The front wheels of a bicycle model with a wheelbase of 2.867 m turn by 57.4° per unit at 1 m/s and 37.5° at 31 m/s, the
+  same for small and large steers. The car turns about a point 1.45 to 1.6 m behind its centre (`rear_axle_to_center_m` 1.5).
+- **Standing still.** The standing car moves only from 0.34 m/s² of drive on, and from 0.05 m/s on it follows any smaller one. The
+  other cars' hold would let it go at every small request, and it would jerk and stop all the time. So while CARLA's car is
+  held, the jerk model's own car goes on in its place: the policy is told that one's speed, and CARLA's is let go once that
+  speed is one it can roll at, or the policy asks for 0.34 m/s² (`plant_hold_drive_rolling`, `src/cosim/cosim_plant_hold.hpp`).
+- **What the jobs tell the policy** is what they tell it of 0.9.15's car. It holds here: 7 m/s² of braking and of cornering (the
+  car corners at 15), and 2.6 m/s² of gas up to 28.8 m/s, where fifth gear leaves 2.0.
+- **Driven** (`k_0169_2000`, the first 280 s of route 0 and 330 s of route 5, with the leaderboard's parked cars and 14 and 17 cars of
+  the traffic manager, without the scenarios): no collision. The acceleration reached is 0.03 m/s² from the one asked for on
+  average (0.9.15's saved drives: 0.8 to 1.0), the yaw rate 0.996 of it. The car stands for up to 16 s at a time and moves off when
+  the policy wants it to. `docs/history/carla_1_0.md` has how the form was found.
 
 ## nuPlan
 

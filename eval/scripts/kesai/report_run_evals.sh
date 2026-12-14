@@ -4,8 +4,8 @@
 # the reference's report, opengigaflow/ocean/evaluation_utils/eval_wandb_report.py, in C++; no Python and no wandb
 # library are needed).
 #   RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh [evaluation[=<result folder>] ...]
-# evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, town13_val, selfplay, alpasim; none =
-# all seven. <result folder>: the result to report, as a full path or by its name in $RUN_DIR/eval.
+# evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, town13_val, town13_1_0, selfplay, alpasim;
+# none = all eight. <result folder>: the result to report, as a full path or by its name in $RUN_DIR/eval.
 #
 # Who calls it: every evaluation job of a run, as its last step and with the folder it has just written
 # (scripts/kesai/eval_then_report.sh, with REPORT_TO_WANDB=1, which submit_run_evals.sh sets). wandb work is never
@@ -76,20 +76,22 @@ fi
 # result is the one with the corrected steering (user, 2026-12-08: "The alpasim score in our evals should include it").
 # The CARLA jobs also tag what a standard evaluation tells the policy of its car (_brake7_steer0.83_lateral7), so there
 # the name alone does not tell an ablation.
-EVALUATIONS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 town13_val selfplay alpasim"
+EVALUATIONS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 town13_val town13_1_0 selfplay alpasim"
 declare -A FOLDER_NAMES=(
     [nuplan_reactive]='nuplan_val14_[0-9]*' [nuplan_nonreactive]='nuplan_val14_nonreactive_[0-9]*'
     [longest6_v2]='carla_longest6_v2_*' [longest6_v1]='carla_longest6_v1_*' [town13_val]='carla_town13_val_*'
+    [town13_1_0]='carla_town13_1_0_*'
     [selfplay]="selfplay_$(basename "$RUN_DIR")/*" [alpasim]='alpasim_corrected_2[0-9]*'
 )
 declare -A RESULT_FILES=(
     [nuplan_reactive]=overview.csv [nuplan_nonreactive]=overview.csv [longest6_v2]="results.csv aggregate/results.csv"
     [longest6_v1]="results.csv aggregate/results.csv" [town13_val]="results.csv aggregate/results.csv"
+    [town13_1_0]="results.csv aggregate/results.csv"
     [selfplay]=evaluation_summary.json [alpasim]=results.txt
 )
 VAL14_SCENARIO_COUNT=1118  # scripts/slurm/eval_nuplan.sh
 LONGEST6_RUN_COUNT=108     # 36 routes, once for each of the traffic-manager seeds 0, 1 and 2
-TOWN13_VAL_RUN_COUNT=60    # the 20 routes of Leaderboard 2.0's routes_validation.xml (Town13), with the same seeds
+TOWN13_RUN_COUNT=60        # the 20 routes of the leaderboards' routes_validation.xml (Town13), with the same seeds
 
 # Whether the folder $2 holds a finished result of the whole evaluation $1. When it does, RESULT is its result file and
 # COUNT the episodes of a complete evaluation, which the report checks (none for self-play, whose summary carries them).
@@ -103,7 +105,7 @@ check_result() {
     [ -n "$RESULT" ] || { PROBLEM="has no finished result (${RESULT_FILES[$evaluation]})"; return 1; }
     case "$evaluation" in
         nuplan_*) COUNT=$VAL14_SCENARIO_COUNT ;;
-        longest6_* | town13_val)
+        longest6_* | town13_*)
             seeds=$(sed -n 's/^seeds //p' "$info" 2>/dev/null)
             repetitions=$(sed -n 's/^repetitions //p' "$info" 2>/dev/null)
             if [ -z "$seeds" ] || [ -z "$repetitions" ]; then
@@ -115,7 +117,7 @@ check_result() {
                 PROBLEM="is not the whole benchmark, with its scenarios and once for each of the seeds 0 1 2 (run_info.txt)"
                 return 1
             fi
-            [ "$evaluation" = town13_val ] && COUNT=$TOWN13_VAL_RUN_COUNT || COUNT=$LONGEST6_RUN_COUNT
+            [[ "$evaluation" = town13_* ]] && COUNT=$TOWN13_RUN_COUNT || COUNT=$LONGEST6_RUN_COUNT
             ;;
         alpasim)  # only a complete one: the reference reported neither a subset nor a run with failed scenes
             COUNT=$(awk '$1 == "n_scenes" && $2 != "0" {subset = 1} $1 == "scenes" {count = $2} END {if (!subset) print count}' "$info" 2>/dev/null)

@@ -32,7 +32,7 @@ spc_wandb config experiments/<name>                                 # prints the
 
 ```bash
 spc_wandb report <evaluation> <result file> --run-dir experiments/<name> [--expected-episode-count N] [--project NAME]
-#   evaluation: longest6_v1, longest6_v2, town13_val (results.csv), nuplan_reactive, nuplan_nonreactive (overview.csv),
+#   evaluation: longest6_v1, longest6_v2, town13_val, town13_1_0 (results.csv), nuplan_reactive, nuplan_nonreactive (overview.csv),
 #               selfplay (evaluation_summary.json), alpasim (results.txt)
 ```
 
@@ -103,6 +103,7 @@ Measured on that server on 2026-11-22 (PLAN.md section 10 has the transcripts):
 - `historyTail` holds only `_step` and `_runtime` of the last line, and for some seconds after a post a placeholder (`_step` 0). The uploader therefore waits (up to 120 s) before it calls a mismatch a mismatch.
 - `summaryMetrics` and `config` read as `{}` while a run is running and are complete once it has ended.
 - A finished run that gets lines again is running again. `preempting` shows as the state "preempting".
+- That state stays when the run goes on (measured 2026-12-14, `k_0170_2000`: its first attempt was cancelled, the second continued the same run; the server had a current heartbeat and all 1,343 lines, ten more within 47 s, and still said "preempting"). On the web page such a run looks stopped. Nothing is lost, and the end should set "finished" (not seen yet). A run that Slurm requeues should show the same. A fix would clear the mark when a follower attaches; which request does that is to be tried in `self_play_cpp_scratch`. Offered to the user, not answered.
 - A key without write access to a team: `UpsertBucket` answers HTTP 403, "the provided API key cannot access this resource".
 - Posts per run are limited: about ten posts of 500 lines within two seconds got HTTP 429, "rate limit exceeded: per_run limit on filestream requests". It counts as transient and is retried; an upload of a whole run pauses 0.25 s between its posts.
 - wandb's library attaches to a run of this uploader (`resume="must"`) and adds lines to it; an upload of the folder afterwards finds more lines on the server than in the folder and sends nothing.

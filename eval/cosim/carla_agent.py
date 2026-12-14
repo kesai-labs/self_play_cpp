@@ -1,9 +1,11 @@
-"""The policy as a CARLA leaderboard agent, for both leaderboards the evaluations run. COSIM_LEADERBOARD says which
+"""The policy as a CARLA leaderboard agent, for the three leaderboards the evaluations run. COSIM_LEADERBOARD says which
 (the job scripts set it):
   1  Leaderboard 1.0: carla_garage's leaderboard_evaluator_local.py, CARLA 0.9.10.1, Python 3.7
      (scripts/slurm/eval_longest6_v1.sh)
   2  Leaderboard 2.0: CaRL's original_leaderboard leaderboard_evaluator.py, CARLA 0.9.15, Python 3.10
      (scripts/slurm/eval_longest6_v2.sh)
+  2.1  Leaderboard 2.1: the benchmarking repository's leaderboard_evaluator.py, CARLA 1.0, Python 3.12
+     (scripts/slurm/eval_longest6_v2.sh with BENCHMARK=town13_1_0)
 
   python <leaderboard_evaluator.py> --routes <routes.xml> --agent eval/cosim/carla_agent.py \
       --agent-config <run>/final_model.safetensors --checkpoint <result.json> --track MAP [...]
@@ -15,9 +17,9 @@ and applies the controls the server answers. The leaderboards import this file a
 API, numpy and the standard library only.
 
 Environment variables (the server reads the shadow env's COSIM_* itself, src/cosim/README.md):
-  COSIM_LEADERBOARD            required: 1 or 2
-  SCENARIO_RUNNER_ROOT         required: the leaderboard's scenario_runner checkout (route scenarios silently fail
-                               to load without it)
+  COSIM_LEADERBOARD            required: 1, 2 or 2.1
+  SCENARIO_RUNNER_ROOT         required but on Leaderboard 2.1, which has no scenario_runner: the leaderboard's
+                               scenario_runner checkout (route scenarios silently fail to load without it)
   COSIM_SERVER_BINARY          required: spc_cosim_server
   COSIM_STATIC_PROPS           1: the static props on a driving lane (a construction site's warning sign and cones, a
                                barrier, a container; without dirt debris) go to the policy as standing partners.
@@ -32,14 +34,14 @@ Environment variables (the server reads the shadow env's COSIM_* itself, src/cos
                                Parked is what stands and touches no driving lane (_is_parked), whatever CARLA calls
                                it. Unset or empty (default): at any distance (eval/README.md, "Parked vehicles out of
                                the ego's reach are not sent")
-  COSIM_OPEN_DOORS             Leaderboard 2.0 only. 1 (default): the open door of a vehicle (the scenario
+  COSIM_OPEN_DOORS             Leaderboards 2.0 and 2.1. 1 (default): the open door of a vehicle (the scenario
                                VehicleOpensDoorTwoWays opens one of a parked car beside the ego's lane) goes to the
                                policy as a standing partner of its own beside the vehicle, with CaRL's box of a door.
                                0: the vehicle's own box only, as in the reference (eval/README.md, "CARLA Town13
                                validation")
   COSIM_TELEMETRY              set: CARLA's ground truth for the telemetry's carla_* columns, measured here: on
-                               Leaderboard 1.0 the collisions and the ego's lane ("ground_truth"), on 2.0 CaRL's own
-                               criteria ("carla_flags"; needs CARL_WORK_DIR, CaRL's checkout)
+                               Leaderboards 1.0 and 2.1 the collisions and the ego's lane ("ground_truth"), on 2.0
+                               CaRL's own criteria ("carla_flags"; needs CARL_WORK_DIR, CaRL's checkout)
   COSIM_RECORD_DIR=/dir        every message and reply of a route (server_link.py)
   COSIM_DEBUG_CARLA_VIEW=/dir  a CARLA chase-camera mp4 per route
 
@@ -61,9 +63,12 @@ from leaderboard.autoagents import autonomous_agent
 from server_link import (
     PolicyServerLink,  # a sibling module: the leaderboards put the agent's folder on sys.path
 )
-from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
 
 LEADERBOARD_VARIABLE = "COSIM_LEADERBOARD"
+LEADERBOARD_2_1 = "2.1"
+if os.environ.get(LEADERBOARD_VARIABLE) != LEADERBOARD_2_1:  # it has its scenarios inside and no scenario_runner
+    from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
+
 STATIC_PROPS_VARIABLE = "COSIM_STATIC_PROPS"
 PARKED_CARS_VARIABLE = "COSIM_PARKED_CARS"
 STATIC_PROP_TYPE = "static.prop."
@@ -94,6 +99,25 @@ STATIC_PROP_HALF_SIZES_M = {
     "static.prop.foodcart": (1.142, 2.319),
     "static.prop.haybalelb": (0.624, 0.597),
 }
+# CARLA 1.0's, measured the same way on 2026-12-14 (experiments/scratch/carla_1_0_port/car_static_probe.py; it reports a
+# turned prop's box as wrongly as 0.9.15): the props that Leaderboard 2.1's scenarios and its Town13 routes spawn, some
+# in place of one of 0.9.15's that 1.0 does not have (actor_factory.py: busstop for busstoplb, haybale for haybalelb,
+# kiosk_01 for foodcart), and three more of 0.9.15's list
+STATIC_PROP_HALF_SIZES_1_0_M = {
+    "static.prop.trafficwarning": (1.187, 1.435),
+    "static.prop.constructioncone": (0.239, 0.239),
+    "static.prop.warningconstruction": (0.653, 0.528),
+    "static.prop.warningaccident": (0.653, 0.528),
+    "static.prop.streetbarrier": (0.607, 0.186),
+    "static.prop.chainbarrier": (0.842, 0.122),
+    "static.prop.vendingmachine": (0.436, 0.551),
+    "static.prop.container": (2.700, 0.826),
+    "static.prop.dumpster": (1.129, 0.582),
+    "static.prop.advertisement": (0.775, 0.143),
+    "static.prop.busstop": (0.947, 1.938),
+    "static.prop.kiosk_01": (0.813, 0.832),
+    "static.prop.haybale": (0.624, 0.597),
+}
 # the leaderboard's parked cars (route_scenario.py, spawn_parked_vehicles): static.prop.mesh with one of these eight
 # meshes of ParkedVehicles/, by the mesh's name; the half sizes at scale 1 (the leaderboard spawns them at 0.9, the
 # actor's attribute). A mesh's front is the actor's +x, so a parked car's heading is the actor's yaw
@@ -108,15 +132,25 @@ PARKED_MESH_HALF_SIZES_M = {
     "SM_ChargerParked": (2.504, 1.049),
     "SM_VolkswagenT2_2021_Parked": (2.221, 0.939),
 }
+PARKED_MESH_HALF_SIZES_1_0_M = {  # Leaderboard 2.1's eight, of CARLA 1.0's vehicles
+    "SM_TeslaM3_parked": (2.396, 1.082),
+    "SM_LincolnMKZ_Parked": (2.446, 1.113),
+    "SM_MiniCooper_Parked": (2.277, 1.130),
+    "SM_NissanPatrol_Parked": (2.796, 1.206),
+    "SM_MercedesCCC_Parked": (2.337, 1.006),
+    "SM_FordCrown02_Parked": (2.678, 0.966),
+    "SM_DodgeCharger_Parked": (2.503, 1.048),
+    "SM_VolkswagenT2_Parked": (2.221, 0.939),
+}
 PARKED_HORIZON_VARIABLE = "COSIM_PARKED_HORIZON_S"
 PARKED_MAX_SPEED_MPS = 0.1  # a vehicle slower than this stands
 PARKED_CACHE_TURN_DEG = 1.0  # a vehicle that turned by more is tested against the lanes again
 ACCEL_LIMIT_VARIABLE = "COSIM_ACCEL_LIMIT_MPS2"  # the policy server's: the ego's strongest acceleration
 DEFAULT_ACCEL_LIMIT_MPS2 = 2.5  # the server's without it
 OPEN_DOORS_VARIABLE = "COSIM_OPEN_DOORS"
-# CARLA has no query for a door's state. CaRL's scenario_runner therefore keeps, in its CarlaDataProvider, which door
-# its scenarios opened: {vehicle id: carla.VehicleDoor}, written by the behaviour OpenVehicleDoor and never taken
-# back (the scenario destroys the vehicle at its end)
+# CARLA 0.9.15 has no query for a door's state (1.0 has one). CaRL's scenario_runner therefore keeps, in its
+# CarlaDataProvider, which door its scenarios opened: {vehicle id: carla.VehicleDoor}, written by the behaviour
+# OpenVehicleDoor and never taken back (the scenario destroys the vehicle at its end)
 OPEN_DOOR_REGISTRY = "_vehicles_with_open_doors"
 # CaRL's box of an open door (team_code/birds_eye_view/bev_observation.py, BoxType.DOOR: "Guess value for where the
 # door should roughly be"), in the frame of the vehicle's bounding box: its centre 0.7 m before (a front door) or
@@ -134,8 +168,11 @@ OPEN_DOOR_SIDES = {  # carla.VehicleDoor name -> the door's place (ahead, to the
 }
 # what a row of a tick's partners is made from (CosimAgent._nearby_partner_rows)
 PARTNER_KIND_ACTOR, PARTNER_KIND_PROP, PARTNER_KIND_DOOR = "actor", "prop", "door"
-AGENT_CLASSES = {"1": "CosimAgentLeaderboard1", "2": "CosimAgentLeaderboard2"}
+AGENT_CLASSES = {
+    "1": "CosimAgentLeaderboard1", "2": "CosimAgentLeaderboard2", LEADERBOARD_2_1: "CosimAgentLeaderboard21",
+}
 
+EGO_ROLE_NAME = "hero"  # the leaderboards' name for the ego vehicle
 CARLA_VIEW_SENSOR_ID = "cosim_chase_cam"
 CARLA_VIEW_WIDTH, CARLA_VIEW_HEIGHT, CARLA_VIEW_FOV = 960, 540, 90
 # behind and above the ego, within the leaderboards' 3 m MAX_ALLOWED_RADIUS_SENSOR
@@ -154,6 +191,14 @@ MAX_JUNCTION_ADVANCE_STEPS = 400  # 200 m: a trigger volume farther from its jun
 RED_LIGHT_SCORED_RADIUS_M = 15.0
 RED_LIGHT_TAIL_BEHIND_M = 1.0
 RED_LIGHT_LINE_HALF_LANE_WIDTHS = 0.6
+# CARLA's trigger volume of a stop sign of the OpenDRIVE file (StopSignComponent.cpp): 1.5 m to each side along the lane
+# and a quarter of the lane's width across it, its centre 3 m before the sign; a sign that stands in the junction has it
+# before the end of the lane that leads there
+STOP_SIGN_LANDMARK_TYPE = "206"
+STOP_SIGN_PAINT_NAME = "Stencil_STOP"  # the word on the road, a signal of the same type beside the sign
+STOP_TRIGGER_BEFORE_SIGN_M = 3.0
+STOP_TRIGGER_HALF_LENGTH_M, STOP_TRIGGER_HALF_HEIGHT_M = 1.5, 1.0
+STOP_SIGN_STEP_M, MAX_STOP_SIGN_STEPS = 0.01, 6000  # back along a junction's lane to the lane before it: 60 m
 NO_LIGHT_ID = -1
 NO_PARKING_LANE = -1.0  # Leaderboard 1.0 ground truth: no parking lane near the ego
 RED_LIGHT_CHECK_DISTANCE_M = 30.0  # Leaderboard 2.0 ground truth: CaRL RunRedLight's own distance_light default
@@ -163,8 +208,8 @@ def get_entry_point():
     agent_class = AGENT_CLASSES.get(os.environ.get(LEADERBOARD_VARIABLE, ""))
     if agent_class is None:
         raise RuntimeError(
-            f"{LEADERBOARD_VARIABLE}={os.environ.get(LEADERBOARD_VARIABLE)!r}: set it to 1 (Leaderboard 1.0) or 2 "
-            "(Leaderboard 2.0); the job scripts do"
+            f"{LEADERBOARD_VARIABLE}={os.environ.get(LEADERBOARD_VARIABLE)!r}: set it to 1 (Leaderboard 1.0), 2 "
+            "(Leaderboard 2.0) or 2.1 (Leaderboard 2.1); the job scripts do"
         )
     return agent_class
 
@@ -202,19 +247,19 @@ def partner_row(actor):
     ]
 
 
-def static_prop_half_sizes(actor):
-    """The half sizes of a prop's own box along its x and y axis (STATIC_PROP_HALF_SIZES_M, PARKED_MESH_HALF_SIZES_M
-    times the mesh's scale); None for a prop that was not measured."""
+def static_prop_half_sizes(actor, prop_half_sizes_m, mesh_half_sizes_m):
+    """The half sizes of a prop's own box along its x and y axis (the leaderboard's prop_half_sizes_m, and
+    mesh_half_sizes_m times the mesh's scale); None for a prop that was not measured."""
     if actor.type_id != STATIC_PROP_MESH_TYPE:
-        return STATIC_PROP_HALF_SIZES_M.get(actor.type_id)
-    half_sizes = PARKED_MESH_HALF_SIZES_M.get(actor.attributes.get("mesh_path", "").rsplit(".", 1)[-1])
+        return prop_half_sizes_m.get(actor.type_id)
+    half_sizes = mesh_half_sizes_m.get(actor.attributes.get("mesh_path", "").rsplit(".", 1)[-1])
     if half_sizes is None:
         return None
     scale = float(actor.attributes.get("scale", "1"))
     return half_sizes[0] * scale, half_sizes[1] * scale
 
 
-def static_prop_box(actor):
+def static_prop_box(actor, prop_half_sizes_m, mesh_half_sizes_m):
     """(centre, yaw_deg, half length, half width, half height) of a prop's box in the world; None for an actor
     without a box (CARLA 0.9.10 has boxes for vehicles and walkers only) or with an empty one. The half sizes are
     the prop's own and the yaw the actor's (STATIC_PROP_HALF_SIZES_M: what CARLA reports of a turned prop is not its
@@ -226,11 +271,12 @@ def static_prop_box(actor):
     box = getattr(actor, "bounding_box", None)
     if box is None or (box.extent.x <= 0.0 and box.extent.y <= 0.0):
         return None
-    half_sizes = static_prop_half_sizes(actor)
+    half_sizes = static_prop_half_sizes(actor, prop_half_sizes_m, mesh_half_sizes_m)
     if half_sizes is None:
         raise RuntimeError(
             f"static prop {actor.type_id} (actor {actor.id}, mesh {actor.attributes.get('mesh_path')!r}): its own box "
-            f"is not in STATIC_PROP_HALF_SIZES_M or PARKED_MESH_HALF_SIZES_M, and CARLA reports the box of a turned "
+            f"is not in STATIC_PROP_HALF_SIZES_M or PARKED_MESH_HALF_SIZES_M (on CARLA 1.0 those named "
+            f"_1_0_M), and CARLA reports the box of a turned "
             f"prop wrongly; spawn one at yaw 0, read actor.bounding_box.extent and add it"
         )
     half_length, half_width = half_sizes
@@ -294,6 +340,15 @@ def open_door_row(actor, door_name):
     state = [center.x, center.y, center.z] + actor_state_row(actor)[3:]  # the vehicle's yaw and motion
     box = actor.bounding_box
     return state + [box.location.z, OPEN_DOOR_EXTENT_ALONG_M, OPEN_DOOR_EXTENT_ACROSS_M, box.extent.z, 0.0, 0.0, -actor.id]
+
+
+def road_slope(transform, carla_map):
+    """The sine of the road's slope in the direction a vehicle points, positive uphill: of the driving lane under it. The
+    vehicle's own pitch is its body's on the suspension (CARLA 1.0's Lincoln stands 0.25 degrees nose down, and more
+    when it brakes)."""
+    lane = carla_map.get_waypoint(transform.location).transform.get_forward_vector()
+    yaw = math.radians(transform.rotation.yaw)
+    return lane.z * (lane.x * math.cos(yaw) + lane.y * math.sin(yaw)) / math.hypot(lane.x, lane.y)
 
 
 def driving_waypoint_samples(carla_map):
@@ -437,6 +492,64 @@ def stop_sign_geometry(world, carla_map):
     return geometry
 
 
+def lane_before_junction(waypoint):
+    """The way back from a waypoint to the end of the lane that leads into its junction (m), 0 for one outside of any;
+    None where several lanes lead there, or none."""
+    if not waypoint.is_junction:
+        return 0.0
+    for step in range(1, MAX_STOP_SIGN_STEPS + 1):
+        lanes = waypoint.previous(step * STOP_SIGN_STEP_M)
+        if len(lanes) != 1:
+            return None
+        if not lanes[0].is_junction:
+            return step * STOP_SIGN_STEP_M
+    return None
+
+
+def map_stop_sign_geometry(carla_map):
+    """stop_sign_geometry's dicts for the stop signs of the map's OpenDRIVE file, worked out from the file: one per lane
+    that a sign stands at, with the trigger volume CARLA 0.9.15 makes for it (STOP_TRIGGER_*). CARLA 1.0 gives its
+    actors of these signs the type traffic.unknown and one default trigger volume each, up to 12 m from the place. On
+    Town13 these are the 1,065 signs, each within 0.011 m of 0.9.15's (2026-12-14,
+    experiments/scratch/carla_1_0_port/stop_sign_rule2.py)."""
+    signs = [
+        mark for mark in carla_map.get_all_landmarks_of_type(STOP_SIGN_LANDMARK_TYPE)
+        if mark.name != STOP_SIGN_PAINT_NAME
+    ]
+    geometry, placed = {}, set()
+    for mark in signs:  # every road of a junction names its sign again: the lanes before it are the same
+        for first, last in mark.get_lane_validities():
+            for lane_id in range(min(first, last), max(first, last) + 1):
+                at_sign = None if lane_id == 0 else carla_map.get_waypoint_xodr(mark.road_id, lane_id, mark.s)
+                if at_sign is None or at_sign.lane_type != carla.LaneType.Driving:
+                    continue
+                out_of_junction_m = lane_before_junction(at_sign)
+                if out_of_junction_m is None:
+                    continue
+                lanes = at_sign.previous(out_of_junction_m + STOP_TRIGGER_BEFORE_SIGN_M)
+                if len(lanes) != 1:
+                    continue
+                lane = lanes[0]
+                placed.add(mark.id)
+                location, forward = lane.transform.location, lane.transform.get_forward_vector()
+                yaw_deg = math.degrees(math.atan2(forward.y, forward.x))
+                geometry.setdefault(
+                    (lane.road_id, lane.lane_id, round(lane.s)),
+                    {
+                        "id": int(mark.id),
+                        "center": [location.x, location.y, location.z],
+                        "extent": [STOP_TRIGGER_HALF_LENGTH_M, 0.25 * lane.lane_width, STOP_TRIGGER_HALF_HEIGHT_M],
+                        "yaw_deg": yaw_deg,
+                        "lane": [location.x, location.y, location.z, yaw_deg],
+                        "lane_width": lane.lane_width,
+                    },
+                )
+    unplaced = sorted({mark.id for mark in signs} - placed)
+    if unplaced:
+        raise RuntimeError(f"stop signs without a lane that leads to them: {unplaced}")
+    return list(geometry.values())
+
+
 class Mp4Writer:
     """Streams RGB uint8 frames to an mp4 via OpenCV."""
 
@@ -466,13 +579,17 @@ class Mp4Writer:
 
 
 class CosimAgent(autonomous_agent.AutonomousAgent):
-    """What both leaderboards' agents do; the subclasses add their leaderboard's telemetry ground truth."""
+    """What all leaderboards' agents do; the subclasses add their leaderboard's telemetry ground truth, and what the
+    leaderboard's own Python and its CARLA have differently."""
 
     log_prefix = "[carla_agent]"
+    has_scenario_runner = True
     doors_can_open = False  # whether this leaderboard's scenarios open vehicle doors (COSIM_OPEN_DOORS)
+    prop_half_sizes_m = STATIC_PROP_HALF_SIZES_M  # of its CARLA's props and parked cars
+    mesh_half_sizes_m = PARKED_MESH_HALF_SIZES_M
 
     def setup(self, path_to_conf_file, route_index=None):
-        if "SCENARIO_RUNNER_ROOT" not in os.environ:
+        if self.has_scenario_runner and "SCENARIO_RUNNER_ROOT" not in os.environ:
             raise RuntimeError(
                 "SCENARIO_RUNNER_ROOT is not set: export the leaderboard's scenario_runner checkout "
                 "(without it route scenarios silently fail to load)"
@@ -509,12 +626,8 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
         if open_doors not in ("0", "1"):
             raise RuntimeError(f"{OPEN_DOORS_VARIABLE}={open_doors!r}: set it to 1 (open doors are sent) or 0")
         self.open_doors = open_doors == "1" and self.doors_can_open
-        if self.open_doors and not isinstance(getattr(CarlaDataProvider, OPEN_DOOR_REGISTRY, None), dict):
-            raise RuntimeError(
-                f"{OPEN_DOORS_VARIABLE}=1: the CarlaDataProvider of this scenario_runner has no {OPEN_DOOR_REGISTRY} "
-                "(CaRL's records there which doors its scenarios opened; CARLA itself cannot be asked). Set "
-                f"{OPEN_DOORS_VARIABLE}=0 to drive without the doors"
-            )
+        if self.open_doors:
+            self._check_open_doors_are_known()
         self.server = PolicyServerLink(str(Path(path_to_conf_file).resolve()), self.route_tag, self.log_prefix)
         self.partner_slots = int(self.server.config["partner_slots"])
         self.partner_max_abs_dz_m = float(self.server.config["partner_max_abs_dz_m"])
@@ -546,11 +659,11 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
 
     def _init_on_first_step(self):
         """Deferred init: the ego and world only exist once the route runs."""
-        self.vehicle = CarlaDataProvider.get_hero_actor()
+        self.vehicle = self._ego_vehicle()
         self.world = self.vehicle.get_world()
         self._prepare_world()
         self.cmap = self.world.get_map()
-        town = CarlaDataProvider.get_map().name.split("/")[-1]
+        town = self.cmap.name.split("/")[-1]
         self.tick_dt = float(self.world.get_settings().fixed_delta_seconds)  # 0.05 @ 20 Hz
         self.lights = list(self.world.get_actors().filter("traffic.traffic_light"))
         body = self.vehicle.bounding_box
@@ -567,7 +680,7 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
             "dense_plan": plan_xyz(self.dense_global_plan_world_coord),
             "driving_waypoints": driving_waypoint_samples(self.cmap),
             "lights": light_geometry(self.lights, self.cmap, self.light_probe_steps_m, body.extent.x),
-            "stop_signs": stop_sign_geometry(self.world, self.cmap),
+            "stop_signs": self._stop_signs(),
         }
         route.update(self._route_ground_truth())
         reply = self.server.request({"type": "init", "route": route})
@@ -595,7 +708,7 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
         COSIM_PARKED_HORIZON_S a parked vehicle out of the ego's reach is left out; one with an open door is none, since
         somebody is at it."""
         ego_loc = self.vehicle.get_location()
-        open_doors = self._open_door_names()
+        open_doors = {}  # vehicle id -> name of its open door
         candidates = []  # (distance to the ego, PARTNER_KIND_*, actor)
         for a in self.world.get_actors():
             if a.id == self.vehicle.id:
@@ -610,8 +723,10 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
             if abs(loc.z - ego_loc.z) > self.partner_max_abs_dz_m:
                 continue
             candidates.append((loc.distance(ego_loc), PARTNER_KIND_PROP if is_prop else PARTNER_KIND_ACTOR, a))
-            if not is_prop and a.id in open_doors:
-                door_distance = open_door_center(a, open_doors[a.id]).distance(ego_loc)
+            door_name = self._open_door_name(a) if self.open_doors and "vehicle" in a.type_id else None
+            if door_name is not None:
+                open_doors[a.id] = door_name
+                door_distance = open_door_center(a, door_name).distance(ego_loc)
                 candidates.append((door_distance, PARTNER_KIND_DOOR, a))
         candidates.sort(key=lambda item: item[0])
         parked_reach_m = self._parked_reach_m()
@@ -648,7 +763,7 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
         if math.hypot(v.x, v.y) > PARKED_MAX_SPEED_MPS:
             return False
         if kind == PARTNER_KIND_PROP:
-            box = static_prop_box(actor)
+            box = static_prop_box(actor, self.prop_half_sizes_m, self.mesh_half_sizes_m)
             if box is None:
                 return False
             center, yaw_deg, half_length, half_width, _ = box
@@ -664,18 +779,11 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
             self._off_driving_lanes[actor.id] = cached
         return cached[3]
 
-    def _open_door_names(self):
-        """{vehicle id: name of its open door (a carla.VehicleDoor's: FL, FR, RL, RR)} of the leaderboard's record;
-        empty with COSIM_OPEN_DOORS=0 and where no scenario opens a door. An entry outlives its vehicle."""
-        if not self.open_doors:
-            return {}
-        return {vehicle_id: door.name for vehicle_id, door in getattr(CarlaDataProvider, OPEN_DOOR_REGISTRY).items()}
-
     def _static_prop_row(self, actor):
         """The prop's PARTNER_ROW, or None for a prop without a box and a prop off the lanes whose props are sent
         (COSIM_STATIC_PROPS: driving lanes, COSIM_PARKED_CARS: parking lanes). The lane test is kept per actor until the
         prop moves (a scenario lifts its props from underground into place, and a prop that was hit rolls away)."""
-        box = static_prop_box(actor)
+        box = static_prop_box(actor, self.prop_half_sizes_m, self.mesh_half_sizes_m)
         if box is None:
             return None
         center, yaw_deg, half_length, half_width, half_height = box
@@ -735,6 +843,20 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
 
     # ---- what differs between the leaderboards: the subclasses'
 
+    def _ego_vehicle(self):
+        return CarlaDataProvider.get_hero_actor()
+
+    def _stop_signs(self):
+        return stop_sign_geometry(self.world, self.cmap)
+
+    def _check_open_doors_are_known(self):
+        """Raises where an open door could not be told (only called where doors_can_open)."""
+        raise NotImplementedError
+
+    def _open_door_name(self, vehicle):
+        """The name of the vehicle's open door, a carla.VehicleDoor's (FL, FR, RL, RR), or None."""
+        raise NotImplementedError
+
     def _reset_ground_truth(self):
         raise NotImplementedError
 
@@ -754,23 +876,13 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
         raise NotImplementedError
 
 
-class CosimAgentLeaderboard1(CosimAgent):
-    """Leaderboard 1.0 (carla_garage, CARLA 0.9.10.1): the telemetry's ground truth is the server's own criteria
-    (src/cosim/cosim_ground_truth.hpp) on what the agent measures: the collisions of a collision sensor and the
-    ego's lane situation."""
-
-    log_prefix = "[carla_agent_lb1]"
-    doors_can_open = False  # CARLA 0.9.10.1 has no doors that open, and carla_garage's scenario_runner no record
+class CosimAgentServerCriteria(CosimAgent):
+    """The telemetry's ground truth is the server's own criteria (src/cosim/cosim_ground_truth.hpp) on what the agent
+    measures: the collisions of a collision sensor and the ego's lane situation."""
 
     def _reset_ground_truth(self):
         self._collision_sensor = None
         self._collision_events = []
-
-    def _prepare_world(self):
-        if not self.sensors():  # no camera anywhere: skip the server's spectator rendering
-            settings = self.world.get_settings()
-            settings.no_rendering_mode = True
-            self.world.apply_settings(settings)
 
     def _route_ground_truth(self):
         return {"ground_truth": self.telemetry}
@@ -813,12 +925,76 @@ class CosimAgentLeaderboard1(CosimAgent):
             self._collision_sensor = None
 
 
+class CosimAgentLeaderboard1(CosimAgentServerCriteria):
+    """Leaderboard 1.0 (carla_garage, CARLA 0.9.10.1)."""
+
+    log_prefix = "[carla_agent_lb1]"
+    doors_can_open = False  # CARLA 0.9.10.1 has no doors that open, and carla_garage's scenario_runner no record
+
+    def _prepare_world(self):
+        if not self.sensors():  # no camera anywhere: skip the server's spectator rendering
+            settings = self.world.get_settings()
+            settings.no_rendering_mode = True
+            self.world.apply_settings(settings)
+
+
+class CosimAgentLeaderboard21(CosimAgentServerCriteria):
+    """Leaderboard 2.1 (the benchmarking repository, CARLA 1.0): no scenario_runner, CARLA itself knows which doors are
+    open, the stop signs come from the map's file (CARLA 1.0 has no traffic.stop on Town13, and the leaderboard, which
+    looks for that type, scores none there), and the props are CARLA 1.0's."""
+
+    log_prefix = "[carla_agent_lb21]"
+    has_scenario_runner = False
+    doors_can_open = True  # the scenario VehicleOpensDoorTwoWays
+    prop_half_sizes_m = STATIC_PROP_HALF_SIZES_1_0_M
+    mesh_half_sizes_m = PARKED_MESH_HALF_SIZES_1_0_M
+
+    def _ego_vehicle(self):
+        from leaderboard.scenariomanager.simulation_data import SimulationData
+
+        egos = [a for a in SimulationData.get_world().get_actors() if a.attributes.get("role_name") == EGO_ROLE_NAME]
+        if len(egos) != 1:
+            raise RuntimeError(f"{len(egos)} actors with the role name {EGO_ROLE_NAME!r}, not one")
+        return egos[0]
+
+    def _stop_signs(self):
+        return map_stop_sign_geometry(self.cmap)
+
+    def _snapshot(self):
+        snapshot = super()._snapshot()
+        # the server's pedal map for CARLA 1.0's car takes the road's pull out of the throttle and the brake
+        snapshot["ego_road_slope"] = road_slope(self.vehicle.get_transform(), self.cmap)
+        return snapshot
+
+    def _check_open_doors_are_known(self):
+        if not hasattr(carla.Vehicle, "is_door_open"):
+            raise RuntimeError(f"{OPEN_DOORS_VARIABLE}=1: this CARLA's client has no Vehicle.is_door_open (1.0 has)")
+
+    def _open_door_name(self, vehicle):
+        for name in OPEN_DOOR_SIDES:
+            if vehicle.is_door_open(getattr(carla.VehicleDoor, name)):
+                return name
+        return None
+
+
 class CosimAgentLeaderboard2(CosimAgent):
     """Leaderboard 2.0 (CaRL's original_leaderboard, CARLA 0.9.15): the telemetry's ground truth is CaRL's own
     criteria (CARL_WORK_DIR/team_code) on CARLA's actors, sent as flags per tick."""
 
     log_prefix = "[carla_agent_lb2]"
     doors_can_open = True  # the scenario VehicleOpensDoorTwoWays
+
+    def _check_open_doors_are_known(self):
+        if not isinstance(getattr(CarlaDataProvider, OPEN_DOOR_REGISTRY, None), dict):
+            raise RuntimeError(
+                f"{OPEN_DOORS_VARIABLE}=1: the CarlaDataProvider of this scenario_runner has no {OPEN_DOOR_REGISTRY} "
+                "(CaRL's records there which doors its scenarios opened; CARLA 0.9.15 itself cannot be asked). Set "
+                f"{OPEN_DOORS_VARIABLE}=0 to drive without the doors"
+            )
+
+    def _open_door_name(self, vehicle):
+        door = getattr(CarlaDataProvider, OPEN_DOOR_REGISTRY).get(vehicle.id)  # an entry outlives its vehicle
+        return None if door is None else door.name
 
     def _reset_ground_truth(self):
         self._carla_collision = None  # set by _start_ground_truth

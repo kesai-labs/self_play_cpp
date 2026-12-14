@@ -176,6 +176,9 @@ struct CosimRoute {
 struct CosimSnapshot {
     CarlaActorState ego{};
     int ego_gear = 0;
+    // The sine of the road's slope along the ego's heading, positive uphill ("ego_road_slope"; not in the reference):
+    // sent on CARLA 1.0, whose pedal map takes the road's pull out (SquaredThrottleDrive) and refuses a tick without it
+    std::optional<double> ego_road_slope_sin;
     std::vector<CarlaPartnerRow> partners;                         // nearest first
     std::vector<std::pair<int64_t, std::string>> light_states;     // [id, state name]
     std::vector<std::array<double, 3>> light_timers;               // [id, elapsed s, yellow time s]
@@ -296,6 +299,7 @@ class ShadowEgo {
     std::deque<double> recent_speeds_mps_;  // of the last ticks, for the measured acceleration
     double measured_yaw_rate_radps_ = 0.0, measured_accel_mps2_ = 0.0;
     int plant_gear_ = 0;
+    double road_slope_sin_ = 0.0;
     PlantHold hold_;  // standing, held on the brake, the direction of the last motion (cosim_plant_hold.hpp)
     std::vector<std::pair<int64_t, double>> partner_stopped_s_;  // CARLA actor id -> seconds at standstill
     std::vector<int32_t> last_light_states_;

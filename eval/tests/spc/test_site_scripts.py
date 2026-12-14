@@ -27,7 +27,7 @@ REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
     "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS BENCHMARK "
-    "PORT_LOCK_DIR WORKERS RESULT_FOLDER_FILE"
+    "PORT_LOCK_DIR WORKERS RESULT_FOLDER_FILE PARSER_PY CARLA_ROOT BENCHMARKING_DIR CARL_WORK_DIR"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
@@ -57,12 +57,13 @@ SITE_SCRIPTS_WITH_A_RUN = (
     "6_eval_longest6_v2.sh",
     "7_eval_alpasim.sh",
     "8_eval_town13_val.sh",
+    "9_eval_town13_1_0.sh",
 )
 # The evaluations of a run (scripts/kesai/default_evaluations.sh): no longest6 v1 (user, 2026-11-26), AlpaSim since
 # 2026-11-29 (user: "when you run eval suites include alpasim"), the short ones first (inside a training job they run
 # one after the other), nuPlan before every other (it copies the job's logs that exist when it ends), and CARLA's
 # Town13 validation, the longest, last (user, 2026-12-09: "Make town 13 eval one that is automatically queued at the
-# end of training (or executed in parallel)").
+# end of training (or executed in parallel)"), on CARLA 0.9.15 and on 1.0 until 1.0 replaces it (user, 2026-12-14).
 DEFAULT_EVALUATIONS = (
     "3_eval_nuplan_reactive.sh",
     "4_eval_nuplan_nonreactive.sh",
@@ -70,6 +71,7 @@ DEFAULT_EVALUATIONS = (
     "6_eval_longest6_v2.sh",
     "7_eval_alpasim.sh",
     "8_eval_town13_val.sh",
+    "9_eval_town13_1_0.sh",
 )
 # the name under which each site script's evaluation is reported to wandb (scripts/kesai/report_run_evals.sh)
 REPORT_KINDS = {
@@ -80,6 +82,7 @@ REPORT_KINDS = {
     "6_eval_longest6_v2.sh": "longest6_v2",
     "7_eval_alpasim.sh": "alpasim",
     "8_eval_town13_val.sh": "town13_val",
+    "9_eval_town13_1_0.sh": "town13_1_0",
 }
 
 
@@ -246,6 +249,7 @@ def test_longest6_v1_checks_every_place_it_is_told_to_write_to(site, setting):
         ("4_eval_nuplan_nonreactive.sh", "carl_nuplan"),
         ("6_eval_longest6_v2.sh", "carl"),
         ("8_eval_town13_val.sh", "carl"),
+        ("9_eval_town13_1_0.sh", "carla1"),
     ],
 )
 def test_the_python_of_the_submitting_shell_is_not_used(site, script, environment_name):
@@ -278,6 +282,7 @@ def test_nuplan_reads_from_the_jobs_memory_on_the_cluster_unless_told_otherwise(
         "6_eval_longest6_v2.sh",
         "7_eval_alpasim.sh",
         "8_eval_town13_val.sh",
+        "9_eval_town13_1_0.sh",
     ):
         assert reported(run_site_script(site, script, **settings))["STAGE_DIR"] == expected_default
         assert reported(run_site_script(site, script, STAGE_DIR="", **settings))["STAGE_DIR"] == ""
@@ -340,16 +345,19 @@ def test_longest6_v2_asks_for_the_cpus_and_memory_it_uses_and_no_gpu():
     assert request["--gres"] == "gpu:8" and request["--exclusive"] == "" and request["--mem"] == "0"
 
 
-def test_town13_val_asks_for_the_cpus_and_memory_it_uses_and_no_gpu():
+@pytest.mark.parametrize("script", ["8_eval_town13_val.sh", "9_eval_town13_1_0.sh"])
+def test_town13_asks_for_the_cpus_and_memory_it_uses_and_no_gpu(script):
     """As a job of its own Town13 validation asks for what it uses (user, 2026-12-11: "So update it for future
     training runs to only request the ressources they need"): no GPU and not the whole node, 160 CPUs and 480 GB for
-    40 route runs at a time (job 14998 drove all 60 so in 50 min), and 4 hours at most."""
-    request = sbatch_request("8_eval_town13_val.sh")
+    40 route runs at a time (job 14998 drove all 60 so in 50 min), and 4 hours at most. Town 13 1.0 asks for the same:
+    a route run on CARLA 1.0 takes as much."""
+    request = sbatch_request(script)
     assert "--gres" not in request and "--exclusive" not in request
     assert request["--cpus-per-task"] == "160" and request["--mem"] == "480G" and request["--time"] == "4:00:00"
     assert request["--partition"] == "dev" and request["--nodes"] == "1" and request["--ntasks"] == "1"
 
 
+@pytest.mark.parametrize("script", ["8_eval_town13_val.sh", "9_eval_town13_1_0.sh"])
 @pytest.mark.parametrize(
     "settings, workers",
     [
@@ -362,14 +370,14 @@ def test_town13_val_asks_for_the_cpus_and_memory_it_uses_and_no_gpu():
         ({"SLURM_MEM_PER_NODE": 491520, "WORKERS": 7}, "7"),  # the caller's WORKERS wins
     ],
 )
-def test_town13_val_runs_one_route_run_per_12_gb_of_the_job(site, settings, workers):
+def test_town13_runs_one_route_run_per_12_gb_of_the_job(site, script, settings, workers):
     """How many route runs go at once follows the job's memory, about 12 GB each (job 14998: 40 in 480 GB), so a
     job given less memory than the site script asks for does not run out of it, and a whole node runs all 60."""
-    result = run_site_script(site, "8_eval_town13_val.sh", RUN_DIR=make_run(site["inside"]), **settings)
+    result = run_site_script(site, script, RUN_DIR=make_run(site["inside"]), **settings)
     assert reported(result)["WORKERS"] == workers
 
 
-@pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+@pytest.mark.parametrize("script", ["6_eval_longest6_v2.sh", "8_eval_town13_val.sh", "9_eval_town13_1_0.sh"])
 def test_the_port_locks_of_the_carla_jobs_lie_in_one_folder_of_the_project(site, script):
     """The CARLA jobs of a node hold their port ranges by lock files (claim_port_base). On kesai every job has a
     /dev/shm and /tmp of its own, where two jobs would not see each other's lock (jobs 14747 and 14748 both took
@@ -386,6 +394,28 @@ def test_town13_val_is_the_longest6_v2_job_with_the_town13_validation_benchmark(
     assert "REACHED eval_longest6_v2.sh" in town13_val.stdout, town13_val.stdout + town13_val.stderr
     assert reported(town13_val)["BENCHMARK"] == "town13_val"
     assert reported(run_site_script(site, "6_eval_longest6_v2.sh", RUN_DIR=run_dir))["BENCHMARK"] == "<unset>"
+
+
+def test_town13_1_0_is_the_same_job_with_carla_1_0_and_the_benchmarking_checkout(site):
+    """9_eval_town13_1_0.sh drives the same generic job with BENCHMARK=town13_1_0. What it uses lies in the real home,
+    whatever the submitting shell says of HOME: CARLA 1.0, the benchmarking repository, the environment carla1, and
+    CaRL with its own environment for the result parser. The other settings are those of 8_eval_town13_val.sh."""
+    run_dir = make_run(site["inside"])
+    shell = {"HOME": site["outside"], "PARSER_PY": "/somewhere/else/bin/python"}
+    result = run_site_script(site, "9_eval_town13_1_0.sh", RUN_DIR=run_dir, **shell)
+    assert "REACHED eval_longest6_v2.sh" in result.stdout, result.stdout + result.stderr
+    town13_1_0 = reported(result)
+    town13_val = reported(run_site_script(site, "8_eval_town13_val.sh", RUN_DIR=run_dir, HOME=site["outside"]))
+    for name, value, of_town13_val in (
+        ("BENCHMARK", "town13_1_0", "town13_val"),
+        ("PY", f"{REAL_HOME}/miniconda3/envs/carla1/bin/python", f"{REAL_HOME}/miniconda3/envs/carl/bin/python"),
+        ("PARSER_PY", f"{REAL_HOME}/miniconda3/envs/carl/bin/python", "<unset>"),
+        ("CARLA_ROOT", f"{REAL_HOME}/CARLA_1.0", f"{REAL_HOME}/CARLA_0.9.15"),
+        ("BENCHMARKING_DIR", f"{REAL_HOME}/benchmarking", "<unset>"),
+    ):
+        assert town13_1_0.pop(name) == value and town13_val.pop(name) == of_town13_val, name
+    assert town13_1_0["CARL_WORK_DIR"] == f"{REAL_HOME}/CaRL/CARLA"
+    assert town13_1_0 == town13_val
 
 
 def test_alpasim_reads_alpasim_the_scenes_and_the_tools_where_they_are(site):
@@ -584,7 +614,7 @@ def test_an_evaluation_that_names_no_result_folder_is_not_reported_and_fails_the
     assert report_calls(record) == []
 
 
-@pytest.mark.parametrize("script", ["5_eval_longest6_v1.sh", "6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+@pytest.mark.parametrize("script", ["5_eval_longest6_v1.sh", "6_eval_longest6_v2.sh", "8_eval_town13_val.sh", "9_eval_town13_1_0.sh"])
 def test_a_carla_job_of_a_part_of_the_benchmark_cannot_report(site, script):
     """A run's CARLA number on wandb is the whole benchmark's: a job with other seeds, more repetitions, without the
     scenarios or with some of the routes that would report is refused before it starts (a one-seed try-out's result
@@ -598,7 +628,7 @@ def test_a_carla_job_of_a_part_of_the_benchmark_cannot_report(site, script):
     assert report_calls(record) == []
 
 
-@pytest.mark.parametrize("script", ["5_eval_longest6_v1.sh", "6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+@pytest.mark.parametrize("script", ["5_eval_longest6_v1.sh", "6_eval_longest6_v2.sh", "8_eval_town13_val.sh", "9_eval_town13_1_0.sh"])
 def test_a_carla_job_with_other_settings_of_the_car_or_the_harness_can_report(site, script):
     """What the policy is told of its car is the caller's choice: k_0162_1000's numbers on wandb are, as planned, those of
     its jobs told 6.1 m/s^2 of acceleration (15031 and 15032)."""

@@ -41,4 +41,44 @@ PlantDrive plant_hold_drive(const PlantHold &hold, double plant_speed_mps, doubl
     return {hold_standstill, reverse && !hold_standstill, target_accel_mps2};
 }
 
+PlantHoldReading plant_hold_read_rolling(PlantHold &hold, double plant_speed_mps, double model_speed_mps,
+                                         double intent_accel_mps2, bool pedal_reverse) {
+    const double backward_standstill_mps =
+        pedal_reverse ? kPlantStandstillSpeedMps : std::numeric_limits<double>::infinity();
+    hold.standing = -backward_standstill_mps < plant_speed_mps && plant_speed_mps < kPlantStandstillSpeedMps;
+    if (!hold.standing) {
+        hold.held = false;
+        hold.moving_direction = std::copysign(1.0, plant_speed_mps);
+        return {intent_accel_mps2, false, plant_speed_mps};
+    }
+    if (!hold.held) {
+        // a start goes on; a car that slows down, or whose start the policy gives up, is braked to a stop, from where the
+        // jerk model's acceleration starts again from zero
+        if (intent_accel_mps2 * hold.moving_direction > 0.0) return {intent_accel_mps2, false, plant_speed_mps};
+        hold.held = true;
+        return {0.0, true, 0.0};
+    }
+    if (!pedal_reverse && (intent_accel_mps2 < 0.0 || model_speed_mps < 0.0)) return {0.0, true, 0.0};
+    return {intent_accel_mps2, true, model_speed_mps};
+}
+
+PlantDrive plant_hold_drive_rolling(PlantHold &hold, double plant_speed_mps, double model_speed_after_mps,
+                                    double accel_after_mps2, double rolling_speed_mps, double start_accel_mps2,
+                                    bool pedal_reverse, double max_backward_speed_mps, double dt) {
+    if (hold.held) {
+        const double direction = std::copysign(1.0, model_speed_after_mps != 0.0 ? model_speed_after_mps : accel_after_mps2);
+        const bool rolls = std::fabs(model_speed_after_mps) >= rolling_speed_mps ||
+                           accel_after_mps2 * direction >= start_accel_mps2;
+        if (!rolls || (direction < 0.0 && !pedal_reverse)) return {true, false, accel_after_mps2};
+        hold.held = false;
+        hold.moving_direction = direction;
+    }
+    const bool reverse = pedal_reverse && (hold.standing ? hold.moving_direction < 0.0 : plant_speed_mps < 0.0);
+    double target_accel_mps2 = accel_after_mps2;
+    // the jerk model's car comes to its stop within this step, where its acceleration is 0 again: CARLA's stops with it
+    if (!hold.standing && model_speed_after_mps == 0.0) target_accel_mps2 = -plant_speed_mps / dt;
+    if (reverse) target_accel_mps2 = std::max(target_accel_mps2, (max_backward_speed_mps - plant_speed_mps) / dt);
+    return {false, reverse, target_accel_mps2};
+}
+
 }  // namespace spc

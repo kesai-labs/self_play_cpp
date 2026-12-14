@@ -59,6 +59,12 @@ that number:
   eval one that is automatically queued at the end of training (or executed in parallel)". It is the last of
   `default_evaluations.sh`: a training job with `EVALUATE=1` runs it after AlpaSim, `submit_run_evals.sh` submits it
   with the others (section 2).
+- **Town 13 1.0 is a second Town13 benchmark, to replace the first** (2026-12-14, to the analysis of the benchmarking repository's
+  CARLA 1.0 and Leaderboard 2.1): "add this as a second town 13 benchmark, which we call Town 13 1.0 for now. In the future
+  we will remove the original one once we successfully transistioned to the new one. Do the Car calibrations." Two proposals of the
+  analysis went in with it, not objected to: the policy is shown Town13's stop signs, from the map, although the new leaderboard
+  can book none; and our own job drives the benchmark's evaluator, routes and scoring as they are. What the policy is told and
+  shown is what is decided for the first one (`eval/README.md`, "Town 13 1.0", which also lists what goes with the original).
 - **A benchmark is driven as it is** (2026-12-09, to a Town13 result from routes without their 8 ParkingExit
   scenarios, which the policy does not get out of): "No we definetly don't drop scenarios or hack the benchmark in any other way. Fix this. If there is an issue with parking we work on
   the harness or policy". So no scenario is dropped and no route, scenario or scoring rule of a benchmark is changed;
@@ -230,10 +236,13 @@ that number:
   never trained with: asked what it was for and told that `k_0169_2000` reaches 98 % of such gates without it, the user said "yes remove
   it". It is in commit c18e039; with a later fix (rolling goals) in `experiments/scratch/gate_goals/selfplay_turn_gates.patch` on
   `jaeger-home`.
-- **Not sending distant parked cars on Town13 is a policy-specific hack of the evaluation, and is documented as one** (2026-12-14, asked
-  how the agent tells parked cars: "how do you identify parked cars? This is a policy specific eval hack you should note that down for
-  future documentation"). What it is, what it rests on and what follows for scores with it: `eval/README.md`, "Parked cars beside the car
-  that blocks a turn". Whether it becomes Town13's default is open.
+- **Town13 is driven with the goals' lanes corrected, turn gates of 2 m, and without parked vehicles that the ego cannot be at within 3 s**
+  (2026-12-14, to the results of the first versions: "Ok make it the default and try to see if you can improve it with your careful version.
+  But make sure you use principled solutions /heuristic not benchmark specific hacks."; earlier that day, on the third: "how do you
+  identify parked cars? This is a policy specific eval hack you should note that down for future documentation"). So a goal's lane is
+  changed only where it is none of the route's, and a parked vehicle is known by how it stands and left out by the ego's reach, not by
+  CARLA's label and a distance. The third stays documented as an adjustment to today's policies, with what follows for scores that have it:
+  `eval/README.md`, "Goal lanes and turn gates" and "Parked vehicles out of the ego's reach are not sent".
 - **In the co-simulations the told lateral limit is the car's on the road** (2026-12-14, to a reviewer's note on the limit: "Do you
   agree that this is a bug we should fix?", then, to the answer that one line of it was wrong and how seldom that acted: "ok fix
   it"). Each shadow env knows how its simulator's car understeers behind the commands (`src/cosim/README.md`, "What a run with the

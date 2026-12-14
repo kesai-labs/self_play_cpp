@@ -173,6 +173,8 @@ TEST_CASE(each_eval_type_adds_one_line_and_merges_the_summary) {
          {{"final_eval/longest6_v2_DS", 61.5}}},
         {spc::WandbEvalType::town13_val, "eval/carla_town13_val_x/results.csv", "Avg. driving score,42.25\n", 1,
          {{"final_eval/town13_val_DS", 42.25}}},
+        {spc::WandbEvalType::town13_1_0, "eval/carla_town13_1_0_x/results.csv", "Avg. driving score,13.5\n", 1,
+         {{"final_eval/town13_1_0_DS", 13.5}}},
         {spc::WandbEvalType::alpasim, "eval/alpasim_x/results.txt",
          "official_score 0.7832  scenes 4  failed 0\navg_dist_between_incidents_at_fault    6.4502 km  (0.1550 incidents/km)\n", 4,
          {{"final_eval/alpasim_score", 0.7832}, {"final_eval/alpasim_km_per_at_fault_incident", 6.4502}}},
@@ -188,7 +190,7 @@ TEST_CASE(each_eval_type_adds_one_line_and_merges_the_summary) {
             write((std::filesystem::path(result).parent_path() / "scenarios.csv").string(), "scenario,log_name,score\ntoken0,log,1.0\n");
         }
         if (item.type == spc::WandbEvalType::longest6_v1 || item.type == spc::WandbEvalType::longest6_v2 ||
-            item.type == spc::WandbEvalType::town13_val) {
+            item.type == spc::WandbEvalType::town13_val || item.type == spc::WandbEvalType::town13_1_0) {
             write((std::filesystem::path(result).parent_path() / "s0/route.json").string(),
                   std::format("{{\"_checkpoint\": {{\"records\": [{{\"scores\": {{\"score_composed\": {}}}}}]}}}}",
                               spc::wandb_number_text(item.metrics[0].second)));

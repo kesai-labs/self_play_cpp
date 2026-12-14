@@ -194,6 +194,13 @@ std::expected<CosimSnapshot, std::string> cosim_snapshot_from_json(const JsonVal
     COSIM_TRY(gear_json, member(json, "ego_gear", "snapshot"));
     COSIM_TRY(gear, integer(*gear_json, "snapshot.ego_gear"));
     snapshot.ego_gear = static_cast<int>(gear);
+    if (json_find(json, "ego_road_slope") != nullptr) {  // not in the reference's message: CARLA 1.0's agent sends it
+        COSIM_TRY(slope, number_member(json, "ego_road_slope", "snapshot"));
+        if (!(slope >= -1.0 && slope <= 1.0)) {
+            return std::unexpected(std::format("snapshot.ego_road_slope: {} is not a sine", slope));
+        }
+        snapshot.ego_road_slope_sin = slope;
+    }
     COSIM_TRY(partners_json, member(json, "partners", "snapshot"));
     COSIM_TRY(partners, rows<17>(*partners_json, "snapshot.partners"));
     snapshot.partners = std::move(partners);

@@ -5,9 +5,10 @@
 //   client -> server  {"type": "init", "route": CosimRoute}                    -> {"type": "ready"}
 //   client -> server  {"type": "tick", "snapshot": CosimSnapshot, "ground_truth": LeaderboardOneObservation or null}
 //                                           -> {"type": "control", "control": [steer, throttle, brake], "reverse": bool}
-//     ("reverse": carla.VehicleControl.reverse, true only with COSIM_PEDAL_REVERSE=1; not in the reference's protocol)
+//     ("reverse": carla.VehicleControl.reverse, true only with COSIM_PEDAL_REVERSE=1; not in the reference's protocol;
+//      nor is the snapshot's "ego_road_slope", which Leaderboard 2.1's agent sends and CARLA 1.0's car needs)
 //   client -> server  {"type": "finish"}                                        -> {"type": "done"}
-// Leaderboard 1.0's agent sends ground-truth observations (the telemetry's carla_* columns are computed here,
+// The agents of Leaderboard 1.0 and 2.1 send ground-truth observations (the telemetry's carla_* columns are computed here,
 // LeaderboardOneGroundTruth); the Leaderboard 2.0 agent computes its flags with CaRL's criteria itself and sends them
 // as "carla_flags": {"collision", "offroad", "red_light", "stop_sign"} (not in the reference: there that agent ran
 // the shadow env in its own process).

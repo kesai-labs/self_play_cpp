@@ -14,6 +14,14 @@
 // that is asked for a negative acceleration stays held, and a car that rolls backwards is stopped like a standing
 // one. With reverse a negative acceleration launches the standing car backwards, a car faster than the standstill
 // speed backwards counts as moving, and stopping from there holds the car as stopping from forward does.
+//
+// CARLA 1.0's car (PedalGains::squared_throttle; not in the reference) has functions of its own at the end. It stops
+// smoothly, stays where it stands and follows small accelerations from a walking pace of 0.05 m/s on, but a standing one
+// moves only with 0.34 m/s^2 and more. Released at every small request, as the car above is, it would start at that and
+// be braked again all the time. A policy at a red light asks for such accelerations on most ticks: in the jerk model
+// they move its car by millimetres. So while CARLA's car is held, the jerk model's own car goes on in its place: the
+// shadow env is told the speed that car has reached. Once that is a speed CARLA's car can roll at, or the policy asks for
+// what moves it anyway, CARLA's car is released.
 #pragma once
 
 namespace spc {
@@ -31,6 +39,7 @@ struct PlantHold {
 struct PlantHoldReading {
     double intent_accel_mps2;  // the jerk integrator's acceleration to go on from (0 after a stop)
     bool reads_stopped;        // the car's velocity is written as exactly 0
+    double told_speed_mps = 0.0;  // plant_hold_read_rolling only: the speed along the car's axis to write instead
 };
 
 // One tick's car before the shadow env's step. plant_speed_mps: CARLA's speed along the car's forward axis (negative
@@ -56,5 +65,20 @@ struct PlantDrive {
 // max(acceleration, (floor - speed) / dt): the policy's own far from the floor, zero at it, a braking beyond it.
 PlantDrive plant_hold_drive(const PlantHold &hold, double plant_speed_mps, double accel_after_mps2, bool pedal_reverse,
                             double max_backward_speed_mps, double dt);
+
+// ---- CARLA 1.0's car
+
+// plant_hold_read for it. model_speed_mps: the jerk model's speed after the last step, which a held car is told
+// (reads_stopped then says that the car is held: its measured motion is the jerk model's).
+PlantHoldReading plant_hold_read_rolling(PlantHold &hold, double plant_speed_mps, double model_speed_mps,
+                                         double intent_accel_mps2, bool pedal_reverse);
+
+// plant_hold_drive for it. model_speed_after_mps and accel_after_mps2: the jerk model's after this step. The car is
+// released at rolling_speed_mps, or at an acceleration of start_accel_mps2 in the direction it has started in
+// (SquaredThrottleDrive). A moving car whose jerk model comes to a stop in this step (speed 0, and the acceleration with
+// it) is asked for what stops it too: it would roll on with what speed it has left. Updates hold.
+PlantDrive plant_hold_drive_rolling(PlantHold &hold, double plant_speed_mps, double model_speed_after_mps,
+                                    double accel_after_mps2, double rolling_speed_mps, double start_accel_mps2,
+                                    bool pedal_reverse, double max_backward_speed_mps, double dt);
 
 }  // namespace spc

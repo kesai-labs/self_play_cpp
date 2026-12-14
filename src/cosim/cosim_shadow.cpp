@@ -620,18 +620,26 @@ std::array<double, 8> ShadowEgo::plant_state(const CarlaBinState &state) {
     controller_->observe(plant_speed_mps_, -state.yaw_rate, tick_dt_);
     // a standing car is held on the brake and reads exactly stopped, its acceleration starts again from zero; it
     // backs up only with settings_.pedal_reverse (cosim_plant_hold.hpp)
+    const bool rolling_car = controller_->gains().squared_throttle.has_value();  // CARLA 1.0's
     const PlantHoldReading reading =
-        plant_hold_read(hold_, plant_speed_mps_, intent_accel_mps2_, settings_.pedal_reverse);
+        rolling_car ? plant_hold_read_rolling(hold_, plant_speed_mps_, target_speed_mps_, intent_accel_mps2_,
+                                              settings_.pedal_reverse)
+                    : plant_hold_read(hold_, plant_speed_mps_, intent_accel_mps2_, settings_.pedal_reverse);
     intent_accel_mps2_ = reading.intent_accel_mps2;
     if (reading.reads_stopped) {
         vx = 0.0;
         vy = 0.0;
     }
+    if (reading.reads_stopped && reading.told_speed_mps != 0.0) {  // a held rolling car: the jerk model's in its place
+        vx = reading.told_speed_mps * std::cos(state.heading);
+        vy = reading.told_speed_mps * std::sin(state.heading);
+    }
     measure_motion(state.yaw_rate, reading.reads_stopped);
+    if (rolling_car && reading.reads_stopped) measured_accel_mps2_ = intent_accel_mps2_;
     if (env_setup_.env.rear_axle_random_max_ratio.has_value) {
         // ours: the run's own cars turn about their rear axle, with a velocity along their heading
         told_heading_rad_ = state.heading;
-        const double speed_mps = reading.reads_stopped ? 0.0 : plant_speed_mps_;
+        const double speed_mps = reading.reads_stopped ? reading.told_speed_mps : plant_speed_mps_;
         return {state.x, state.y, state.z, state.heading, speed_mps * std::cos(state.heading),
                 speed_mps * std::sin(state.heading), state.yaw_rate, intent_accel_mps2_};
     }
@@ -668,6 +676,10 @@ std::expected<void, std::string> ShadowEgo::sync(const CosimSnapshot &snapshot) 
     const CarlaActorState &ego_state = snapshot.ego;
     ego_speed_carla_ = carla_ego_speed(ego_state);
     plant_gear_ = snapshot.ego_gear;
+    if (controller_->gains().squared_throttle && !snapshot.ego_road_slope_sin) {
+        return std::unexpected("a tick without ego_road_slope, which the pedal map of CARLA 1.0's car needs");
+    }
+    road_slope_sin_ = snapshot.ego_road_slope_sin.value_or(0.0);
 
     // _sync_ego: agent 0 from the simulator's ground truth, with the jerk integrator's acceleration and steering
     const CarlaBinState bin = transform_.state_to_bin(ego_state[kX], ego_state[kY], ego_state[kZ], ego_state[kYawDeg],
@@ -878,12 +890,17 @@ std::expected<CosimStepResult, std::string> ShadowEgo::integrate(const std::arra
     const double wheelbase_m = kDriveWheelbasePerLength * 2.0 * ego_extent_[0];
     // the bin frame is y-mirrored: its left-positive curvature is a negative CARLA steer
     const double curvature_per_m = -std::tan(intent_steering_rad_) / wheelbase_m;
-    const PlantDrive drive = plant_hold_drive(hold_, plant_speed_mps_, intent_accel_mps2_, settings_.pedal_reverse,
-                                              constants_.max_backward_speed, dt_);
+    const std::optional<SquaredThrottleDrive> &rolling_car = controller_->gains().squared_throttle;
+    const PlantDrive drive =
+        rolling_car ? plant_hold_drive_rolling(hold_, plant_speed_mps_, target_speed_mps_, intent_accel_mps2_,
+                                               rolling_car->rolling_speed_mps, rolling_car->start_accel_mps2,
+                                               settings_.pedal_reverse, constants_.max_backward_speed, dt_)
+                    : plant_hold_drive(hold_, plant_speed_mps_, intent_accel_mps2_, settings_.pedal_reverse,
+                                       constants_.max_backward_speed, dt_);
     try {
         const std::array<double, 3> control =
             controller_->step(drive.target_accel_mps2, curvature_per_m, plant_speed_mps_, plant_gear_,
-                              drive.hold_standstill, drive.reverse);
+                              drive.hold_standstill, drive.reverse, road_slope_sin_);
         return CosimStepResult{action, control, drive.reverse, std::nullopt};
     } catch (const std::exception &failure) {
         return std::unexpected(failure.what());

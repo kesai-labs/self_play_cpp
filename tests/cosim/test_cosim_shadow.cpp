@@ -26,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <limits>
 #include <numbers>
@@ -2142,6 +2143,191 @@ TEST_CASE(without_pedal_reverse_the_same_requests_leave_the_ego_on_the_brake) {
     REQUIRE(rows.size() == static_cast<size_t>(kScriptTicks) + 1);
     CHECK(rows[0].ends_with(",carla_infr_stop"));
     CHECK_EQ(std::ranges::count(rows[1], ','), 15);
+}
+
+namespace {
+
+// CARLA 1.0's car as it was measured (SquaredThrottleDrive, eval/cosim/README.md "CARLA 1.0's car"): the drive, the drag,
+// the brake and the steer of its map, what the map leaves out (a standing car moves only for 0.32 m/s^2, a rolling one
+// comes to rest below 0.05 m/s without gas) and a gearbox that reports 0 while it stands.
+struct StandInCar10 {
+    spc::SquaredThrottleDrive drive;
+    double slope_sin = 0.0;  // of the road along +x; it pulls by the share of the speed, and not where the car stands
+    double x = 0.0, y = 0.0, z = 0.0, yaw_deg = 0.0;
+    double speed_mps = 0.0;
+    double yaw_rate_deg_s = 0.0;
+    int gear = 0;
+
+    void apply(const std::array<double, 3> &control, bool reverse, double dt) {
+        const double direction = reverse ? -1.0 : 1.0, ratio = reverse ? drive.reverse_ratio : drive.gear_ratios[0];
+        const double pace = std::fabs(speed_mps);
+        const double gas = ratio * spc::py::interp(ratio * pace, drive.engine_speeds_mps, drive.engine_accel_mps2) *
+                           control[1] * control[1];
+        const double rolling = spc::py::interp(pace, drive.drag_speeds_mps, drive.drag_mps2) + drive.brake_mps2 * control[2];
+        if (pace == 0.0) {
+            if (control[2] == 0.0 && gas > 0.32) speed_mps = direction * (gas - rolling) * dt;
+        } else {
+            const double way = std::copysign(1.0, speed_mps);
+            const double pull = 9.81 * slope_sin * std::min(pace / drive.road_pull_whole_speed_mps, 1.0);
+            const double next = speed_mps + (direction * gas - way * rolling - pull) * dt;
+            speed_mps = next * way <= 0.0 || (std::fabs(next) < 0.05 && gas < 0.01) ? 0.0 : next;
+        }
+        const double angle_rad = control[0] * spc::py::interp(std::fabs(speed_mps), drive.steer_speeds_mps, drive.wheel_angle_per_steer_rad);
+        const double yaw_rate_radps = speed_mps * std::tan(angle_rad) / drive.wheelbase_m;
+        yaw_rate_deg_s = yaw_rate_radps * 180.0 / std::numbers::pi;
+        yaw_deg += yaw_rate_deg_s * dt;
+        const double yaw_rad = yaw_deg * std::numbers::pi / 180.0;
+        x += speed_mps * std::cos(yaw_rad) * dt;
+        y += speed_mps * std::sin(yaw_rad) * dt;
+        gear = reverse ? spc::kReverseGear : speed_mps == 0.0 ? 0 : 1;
+    }
+
+    spc::CarlaActorState state() const {
+        const double yaw_rad = yaw_deg * std::numbers::pi / 180.0;
+        return {x, y, z, yaw_deg, speed_mps * std::cos(yaw_rad), speed_mps * std::sin(yaw_rad), 0.0, yaw_rate_deg_s, 0.0, 0.0};
+    }
+};
+
+struct Drive10 {
+    std::vector<double> car_speed_mps;     // before each tick
+    std::vector<double> model_speed_mps;   // the jerk model's after it
+    std::vector<std::array<double, 3>> control;
+    std::vector<bool> reverse, held;
+    std::string error;  // of a refused tick
+};
+
+// The golden route's start with CARLA 1.0's car and a policy that gives `action(tick)`.
+Drive10 drive_carla_1_0(const std::function<std::array<float, 2>(int)> &action, int ticks, double slope_sin,
+                        const std::string &folder, bool send_slope = true) {
+    const std::vector<spc::JsonValue> messages = stream_messages();
+    spc::CosimSettings settings = settings_in(folder);
+    settings.obs_html_dir.clear();
+    settings.world_log_dir.clear();
+    settings.telemetry_dir.clear();
+    settings.pedal_reverse = true;
+    settings.standstill_jerk_deadband_mps3 = 0.0;  // as the Town13 benchmarks have it
+    auto tick_index = std::make_shared<int>(0);
+    auto created = spc::ShadowEgo::create(kModel, "route_carla_1_0", settings, [tick_index, action](std::span<const float>, bool) {
+        spc::CosimPolicyStep step;
+        step.action = action((*tick_index)++);
+        step.action_index = 0;
+        return step;
+    });
+    REQUIRE(created.has_value());
+    spc::ShadowEgo &shadow = **created;
+    auto route = spc::cosim_route_from_json(*spc::json_find(messages[0], "route"));
+    REQUIRE(route.has_value());
+    route->ego.blueprint = "vehicle.lincoln.mkz";
+    REQUIRE(shadow.init_route(*route).has_value());
+    auto first = spc::cosim_snapshot_from_json(*spc::json_find(messages[1], "snapshot"));
+    REQUIRE(first.has_value());
+    CHECK(!first->ego_road_slope_sin.has_value());  // the older agents' messages have none
+    StandInCar10 car{.drive = *shadow.controller().gains().squared_throttle, .slope_sin = slope_sin, .x = first->ego[0],
+                     .y = first->ego[1], .z = first->ego[2], .yaw_deg = first->ego[3]};
+    Drive10 drive;
+    for (int tick = 0; tick < ticks; ++tick) {
+        spc::CosimSnapshot snapshot = *first;
+        snapshot.partners.clear();
+        snapshot.ego = car.state();
+        snapshot.ego_gear = car.gear;
+        if (send_slope) snapshot.ego_road_slope_sin = slope_sin;
+        auto result = shadow.step(snapshot);
+        if (!result) {
+            drive.error = result.error();
+            break;
+        }
+        drive.car_speed_mps.push_back(car.speed_mps);
+        drive.model_speed_mps.push_back(shadow.target_speed_mps());
+        drive.control.push_back(result->control);
+        drive.reverse.push_back(result->reverse);
+        drive.held.push_back(shadow.held());
+        car.apply(result->control, result->reverse, route->tick_dt);
+    }
+    drive.car_speed_mps.push_back(car.speed_mps);
+    REQUIRE(shadow.finish().has_value());
+    return drive;
+}
+
+}  // namespace
+
+TEST_CASE(carla_1_0s_car_stands_still_for_a_policy_that_dithers) {
+    // what a policy at a red light asks for: a little gas, a little brake, nothing, a second in all (up to 0.16 m/s^2),
+    // which in the jerk model move a car by millimetres and leave it where it was. CARLA 1.0's, released for each of
+    // them, would start with 0.34 m/s^2 every time
+    const auto dither = [](int tick) {
+        const int in_second = tick % 20;
+        return std::array<float, 2>{in_second < 4 ? 0.2f : in_second < 12 ? -0.05f : 0.0f, 0.0f};
+    };
+    const Drive10 drive = drive_carla_1_0(dither, 200, 0.0, kOutput + "/carla_1_0_dither");
+    REQUIRE(drive.control.size() == 200);
+    double largest_model_speed = 0.0;
+    for (size_t tick = 0; tick < drive.control.size(); ++tick) {
+        CHECK_EQ(drive.car_speed_mps[tick], 0.0);
+        CHECK_EQ(drive.control[tick][1], 0.0);
+        CHECK_EQ(drive.control[tick][2], 1.0);
+        largest_model_speed = std::max(largest_model_speed, std::fabs(drive.model_speed_mps[tick]));
+    }
+    CHECK(largest_model_speed > 0.01);  // the jerk model's car did move
+    CHECK(largest_model_speed < 0.05);
+}
+
+TEST_CASE(carla_1_0s_car_follows_the_jerk_model_from_a_creep_to_a_stop_and_backwards) {
+    // creep off with 0.1 m/s^2, drive on, brake to a stop, wait, back up, on a level road and on a slope of 3 %
+    const auto script = [](int tick) -> std::array<float, 2> {
+        if (tick < 10) return {0.0f, 0.0f};
+        if (tick < 12) return {0.25f, 0.0f};                  // 1 m/s^3 for 0.1 s, then the acceleration is kept
+        if (tick < 60) return {0.0f, 0.0f};
+        if (tick < 70) return {0.8f, 0.1f};                   // on to a driving speed, with a bit of steering
+        if (tick < 110) return {0.0f, 0.0f};
+        if (tick < 120) return {-0.6f, 0.0f};                 // the brake, until it stands
+        if (tick < 190) return {0.0f, 0.0f};
+        if (tick < 193) return {-0.15f, 0.0f};                // backwards
+        return {0.0f, 0.0f};
+    };
+    for (double slope_sin : {0.0, 0.03}) {
+        const Drive10 drive = drive_carla_1_0(script, 260, slope_sin, kOutput + "/carla_1_0_script");
+        CHECK(drive.error.empty());
+        REQUIRE(drive.control.size() == 260);
+        double largest_gap = 0.0, top_speed = 0.0, lowest_speed = 0.0;
+        int released_at = -1, stopped_at = -1;
+        for (size_t tick = 0; tick < 260; ++tick) {
+            const double speed_mps = drive.car_speed_mps[tick];
+            top_speed = std::max(top_speed, speed_mps);
+            lowest_speed = std::min(lowest_speed, speed_mps);
+            if (released_at < 0 && !drive.held[tick]) released_at = static_cast<int>(tick);
+            if (top_speed > 1.0 && stopped_at < 0 && speed_mps == 0.0) stopped_at = static_cast<int>(tick);
+            // the speed the jerk model wanted after this tick against the car's after it; not during the three ticks of a start
+            const double next_mps = drive.car_speed_mps[tick + 1];
+            if (std::fabs(next_mps) > 0.1) largest_gap = std::max(largest_gap, std::fabs(next_mps - drive.model_speed_mps[tick]));
+        }
+        CHECK(released_at > 12 && released_at < 30);  // once the jerk model's car rolls at 0.05 m/s
+        CHECK(top_speed > 1.5);
+        CHECK(stopped_at > 110 && stopped_at < 190);
+        CHECK_EQ(drive.car_speed_mps[188], 0.0);      // and it stands until it is asked to back up
+        CHECK(lowest_speed < -0.2 && drive.reverse[250]);
+        CHECK(largest_gap < 0.012);
+        CHECK(std::ranges::count(drive.reverse, true) > 20);
+        for (size_t tick = 0; tick < 190; ++tick) CHECK(!drive.reverse[tick]);
+    }
+}
+
+TEST_CASE(a_tick_without_the_roads_slope_is_refused_for_carla_1_0s_car) {
+    const Drive10 drive = drive_carla_1_0([](int) { return std::array<float, 2>{0.0f, 0.0f}; }, 3, 0.0, kOutput + "/carla_1_0_no_slope", false);
+    CHECK(drive.control.empty());
+    CHECK(drive.error.find("ego_road_slope") != std::string::npos);
+    // the message's field: a sine or nothing
+    auto snapshot = stream_messages()[1];
+    spc::JsonValue *tick = const_cast<spc::JsonValue *>(spc::json_find(snapshot, "snapshot"));
+    spc::json_object_set(*tick, "ego_road_slope", spc::json_number(0.02));
+    auto parsed = spc::cosim_snapshot_from_json(*tick);
+    REQUIRE(parsed.has_value());
+    CHECK_EQ(parsed->ego_road_slope_sin.value_or(9.0), 0.02);
+    for (double wrong : {1.5, -2.0}) {
+        spc::json_object_set(*tick, "ego_road_slope", spc::json_number(wrong));
+        auto refused = spc::cosim_snapshot_from_json(*tick);
+        REQUIRE(!refused.has_value());
+        CHECK(refused.error().find("ego_road_slope") != std::string::npos);
+    }
 }
 
 namespace {
