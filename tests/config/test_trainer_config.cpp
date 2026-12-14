@@ -166,9 +166,11 @@ TEST_CASE(the_defaults_are_the_best_configuration_and_the_reference_design_is_se
 // Since 2026-12-14 with run k_0168_1000's car without env.swerve_jerk_mps3 (the user: "Ok make 168 the default + 163", then
 // "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that
 // we remove this feature in the future."): nine of the ten car's options, keeping the original 12-action space by default.
-// config_set_reference_data gives the reference's, self-play with its red-light check, cars and wrecks: fourteen keys away,
-// and valid. The simulator's own defaults stay the reference's.
-TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_the_references_is_fourteen_keys_away) {
+// Since the same day a truncation pays at most a value of 30 (extensions.truncation_value_max; the user: "ok add this as default
+// to run 170").
+// config_set_reference_data gives the reference's, self-play with its red-light check, cars and wrecks, and the critic's whole
+// value at a truncation: fifteen keys away, and valid. The simulator's own defaults stay the reference's.
+TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_the_references_is_fifteen_keys_away) {
     TrainerConfig config;
     for (const auto &[key, value] : {std::pair{config.env.steer_limit_random_max_rad, 0.85},
                                      std::pair{config.env.lateral_limit_random_max_mps2, 8.0},
@@ -200,12 +202,14 @@ TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_th
     CHECK_EQ(config.extensions.log_replay_min_goal_spacing, std::optional<double>(35.0));
     CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(350.0));
     CHECK(config.extensions.red_light_rule == RedLightRule::lanes);
+    CHECK_EQ(config.extensions.truncation_value_max, std::optional<double>(30.0));
     TrainerConfig reference = config;
     reference.env.swerve_jerk_mps3 = {true, 15.0};
     config_set_reference_data(reference);
     CHECK(!reference.env.swerve_jerk_mps3.has_value);
     CHECK(!reference.extensions.log_replay);
     CHECK(reference.extensions.red_light_rule == RedLightRule::lines);
+    CHECK(!reference.extensions.truncation_value_max.has_value());
     ConfigResult valid = config_validate(reference);
     if (!valid) test::note(valid.error());
     CHECK(valid.has_value());
@@ -214,7 +218,7 @@ TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_th
         "env.grip_circle",                "env.lateral_limit_random_max_mps2", "env.obs_measured_motion",
         "env.rear_axle_random_max_ratio", "env.steer_lag_random_max_s",      "env.steer_limit_random_max_rad",
         "env.steer_offset_random_max_rad", "env.understeer_random_max_s2pm2", "env.wreck_clear_share",
-        "extensions.log_replay",          "extensions.red_light_rule"};
+        "extensions.log_replay",          "extensions.red_light_rule",       "extensions.truncation_value_max"};
     CHECK(differing_keys(config, reference) == expected);
     // and those twelve env keys are all that a training's env section has beside the simulator's defaults
     reference.env = simulator;
@@ -391,6 +395,25 @@ TEST_CASE(three_in_four_wrecks_leave_by_default_and_the_share_is_written_into_bo
     if (!valid) test::note(valid.error());
     CHECK(valid.has_value());
     CHECK(config_to_yaml(config, true).find("  wreck_clear_share: 0.0\n") != std::string::npos);
+}
+
+// The comfort term without gas (env.comfort_ignores_gas, ours, 2026-12-14; sim/README.md "Gas and the comfort term"): an
+// ablation, off by default for the simulator and for a training; either value is written into both of a run's files.
+TEST_CASE(the_comfort_term_counts_gas_by_default_and_the_key_is_written_into_both_files) {
+    TrainerConfig config;
+    CHECK(!config.env.comfort_ignores_gas && !SimEnvConfig{}.comfort_ignores_gas);
+    CHECK(config_to_yaml(config, true).find("  comfort_ignores_gas: false\n") != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("  comfort_ignores_gas: false\n") != std::string::npos);
+    const TrainerConfig defaults = config;
+    REQUIRE(config_apply_override(config, "env.comfort_ignores_gas=true").has_value());
+    CHECK(config.env.comfort_ignores_gas);
+    ConfigResult valid = config_validate(config);
+    if (!valid) test::note(valid.error());
+    CHECK(valid.has_value());
+    CHECK(differing_keys(config, defaults) == std::vector<std::string>{"env.comfort_ignores_gas"});
+    CHECK(config_to_yaml(config, true).find("  comfort_ignores_gas: true\n") != std::string::npos);
+    CHECK(config_to_yaml(config, false).find("  comfort_ignores_gas: true\n") != std::string::npos);
+    CHECK(!config_apply_override(config, "env.comfort_ignores_gas=gas").has_value());
 }
 
 // Log-replay training (extensions.log_replay, user 2026-12-04) is on by default since 2026-12-07 and has ten settings
@@ -1073,19 +1096,27 @@ TEST_CASE(muon_is_the_optimizer_with_three_settings_and_the_optimizer_setting_is
 }
 
 // extensions.truncation_value_max (ours; user, 2026-12-09, after run k_0154_1000, where a replay scene's value ran
-// away through the value its log's end pays): the most of the critic's value that a truncated step pays. Off by
-// default, a key of this trainer's section, above 0, and of no use without train.use_value_bootstrapping. The number
+// away through the value its log's end pays): the most of the critic's value that a truncated step pays. 30 by default
+// since 2026-12-14 (the user: "ok add this as default to run 170"), null pays all of it, as the reference does; a key of
+// this trainer's section, above 0, and without train.use_value_bootstrapping nothing it could bound. The number
 // is in units of reward: the line a run prints about it warns when the rewards' size, the reward mode or the discount
 // are not the ones 30 was chosen for (the user: "that number would need to be changed potentially as we change the
 // reward in the future so note down this warning").
-TEST_CASE(the_bound_on_the_value_paid_at_a_truncation_is_off_by_default_and_warns_when_the_rewards_change) {
+TEST_CASE(the_bound_on_the_value_paid_at_a_truncation_is_30_by_default_and_warns_when_the_rewards_change) {
     TrainerConfig config = small_valid_config();
-    CHECK(!config.extensions.truncation_value_max.has_value());
-    CHECK(config_truncation_value_max_text(config).empty());
-    CHECK(config_to_yaml(config, true).find("  red_light_rule: lanes\n  truncation_value_max: null\nruntime:\n")
+    CHECK_EQ(config.extensions.truncation_value_max, std::optional<double>(30.0));
+    CHECK(config_to_yaml(config, true).find("  red_light_rule: lanes\n  truncation_value_max: 30.0\nruntime:\n")
           != std::string::npos);
     CHECK(config_to_yaml(config, false).find("truncation_value_max") == std::string::npos);
+    TrainerConfig whole_value = config;
+    REQUIRE(config_apply_override(whole_value, "extensions.truncation_value_max=null").has_value());
+    CHECK(!whole_value.extensions.truncation_value_max.has_value());
+    CHECK(config_validate(whole_value).has_value());
+    CHECK(config_truncation_value_max_text(whole_value).empty());
+    CHECK(config_to_yaml(whole_value, true).find("  truncation_value_max: null\n") != std::string::npos);
 
+    REQUIRE(config_apply_override(config, "extensions.truncation_value_max=25").has_value());
+    CHECK_EQ(config.extensions.truncation_value_max, std::optional<double>(25.0));
     REQUIRE(config_apply_override(config, "extensions.truncation_value_max=30").has_value());
     CHECK_EQ(config.extensions.truncation_value_max, std::optional<double>(30.0));
     ConfigResult valid = config_validate(config);
@@ -1094,23 +1125,26 @@ TEST_CASE(the_bound_on_the_value_paid_at_a_truncation_is_off_by_default_and_warn
     CHECK_EQ(config_truncation_value_max_text(config),
              std::string("truncations: a truncated step pays at most a value of 30 (extensions.truncation_value_max, "
                          "a number in units of reward)"));
-    const std::string full_yaml = config_to_yaml(config, true);
-    CHECK(full_yaml.find("  truncation_value_max: 30.0\n") != std::string::npos);
+    // a config file's null is read as null, not as the default
     TrainerConfig reloaded;
-    REQUIRE(config_load_yaml_text(reloaded, full_yaml, "round trip").has_value());
-    CHECK_EQ(reloaded.extensions.truncation_value_max, std::optional<double>(30.0));
-    REQUIRE(config_apply_override(reloaded, "extensions.truncation_value_max=null").has_value());
+    REQUIRE(config_load_yaml_text(reloaded, config_to_yaml(whole_value, true), "round trip").has_value());
     CHECK(!reloaded.extensions.truncation_value_max.has_value());
+    REQUIRE(config_load_yaml_text(reloaded, config_to_yaml(config, true), "round trip").has_value());
+    CHECK_EQ(reloaded.extensions.truncation_value_max, std::optional<double>(30.0));
 
     for (double bad_value : {0.0, -1.0}) {
         TrainerConfig bad = config;
         bad.extensions.truncation_value_max = bad_value;
         CHECK(error_mentions(config_validate(bad), "extensions.truncation_value_max"));
     }
+    // with no value paid at a truncation the default is no reason to refuse the run, and the run says nothing about it
     TrainerConfig no_value_paid = config;
     no_value_paid.train.use_value_bootstrapping = false;
-    CHECK(error_mentions(config_validate(no_value_paid),
-                         "extensions.truncation_value_max: needs train.use_value_bootstrapping=true"));
+    no_value_paid.extensions.log_replay_truncate_at_route_end = false;
+    ConfigResult unpaid = config_validate(no_value_paid);
+    if (!unpaid) test::note(unpaid.error());
+    CHECK(unpaid.has_value());
+    CHECK(config_truncation_value_max_text(no_value_paid).empty());
 
     // the warning names every setting that is not the one the number was chosen for
     auto text_with = [&](auto change) {
@@ -1306,6 +1340,14 @@ TEST_CASE(a_runs_settings_read_as_what_it_trained) {
     CHECK(read("config_full.yaml").extensions.log_replay_top_speed_covers_log);
     write("config_full.yaml", log_replay_run + "  log_replay_top_speed_covers_log: false\n");
     CHECK(!read("config_full.yaml").extensions.log_replay_top_speed_covers_log);
+    // the bound on what a truncation pays, 30 by default since 2026-12-14: k_0151_1000's file has no such key,
+    // k_0163_1000's names null, and both trained without one; k_0155_1000's names 30
+    write("config_full.yaml", log_replay_run);
+    CHECK(!read("config_full.yaml").extensions.truncation_value_max.has_value());
+    write("config_full.yaml", log_replay_run + "  truncation_value_max: null\n");
+    CHECK(!read("config_full.yaml").extensions.truncation_value_max.has_value());
+    write("config_full.yaml", log_replay_run + "  truncation_value_max: 30.0\n");
+    CHECK_EQ(read("config_full.yaml").extensions.truncation_value_max, std::optional<double>(30.0));
 
     // the cars and the wrecks of the training's world (config_default_env): the defaults since 2026-12-13, but a file
     // without a key is a run's from before it. k_0151_1000's has none of the three, k_0161_1000's the braking limit,
@@ -1347,6 +1389,10 @@ TEST_CASE(a_runs_settings_read_as_what_it_trained) {
     with_new_car.env = new_car;
     with_new_car.env.num_agents = defaults.env.num_agents;  // the file names its own count
     CHECK(differing_keys(with_new_car, defaults).empty());
+    // the comfort term without gas (2026-12-14): a file from before the key is a run's that counted the gas
+    CHECK(!read_car(default_car_yaml).comfort_ignores_gas);
+    CHECK(!read_car(default_car_yaml + "  comfort_ignores_gas: false\n").comfort_ignores_gas);
+    CHECK(read_car(default_car_yaml + "  comfort_ignores_gas: true\n").comfort_ignores_gas);
     const SimEnvConfig swerve_car = read_car(default_car_yaml + "  swerve_jerk_mps3: 15.0\n");
     CHECK(swerve_car.swerve_jerk_mps3.has_value);
     CHECK_EQ(swerve_car.swerve_jerk_mps3.value, 15.0);

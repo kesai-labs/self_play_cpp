@@ -25,7 +25,9 @@ new topic, a line for it in the table below.
 | `muon_study.md` | Muon against AdamW, point by point, with "Fewer than 500 B samples" and the evaluations (section 1.6 keeps the verdict) | 2026-11-26 to 12-03 |
 | `carl_reward.md` | The CaRL-style reward's four runs and the lane-centre rate under it (section 1.3 keeps the verdict) | 2026-11-28 to 12-01 |
 | `vehicle_dynamics.md` | The vehicle model compared with nuPlan's and AlpaSim's, what is randomized in it, PufferDrive's earlier attempts, the proposal (rear axle, understeer, lag, limits), the five runs with it and their results, the crash of `spc_alpasim`, and the lateral limit in the co-simulations | 2026-12-13 |
-| `launch_accel.md` | Why a car that is told a stronger engine launches slower (the comfort term's 3 m/s² and the evaluations' finer step), and another model's plan for 3.5 to 6 m/s² launches checked point by point | 2026-12-14 |
+| `launch_accel.md` | Why a car that is told a stronger engine launches slower (the comfort term's 3 m/s² and the evaluations' finer step), another model's plan for 3.5 to 6 m/s² launches checked point by point, and the option that came of it, `env.comfort_ignores_gas` | 2026-12-14 |
+| `advantage_filter.md` | The advantage filter with self-play and log replay in one update: another model's plan to split it, checked against the logs and five models; what starves the filter | 2026-12-14 |
+| `carla_1_0.md` | Town13 validation on CARLA 1.0 and the `benchmarking` repository's leaderboard: what carries over, what breaks, the new car measured, our agent driven on it, the work in order | 2026-12-14 |
 
 The first seven files were section 12 of `AGENTS.md` until 2026-12-09 and came here unchanged, in this order.
 `approvals.md` to `carl_reward.md` came out of its sections 9.2, 1.5, 1.6 and 1.3 the same day, also unchanged. The development log of the port

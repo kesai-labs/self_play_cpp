@@ -169,7 +169,8 @@ at full throttle from 5 to 15 m/s and today's family cars 3 to 5 (`eval/cosim/RE
   C_throttle, so 7.5 m/s² is 1.9 s away. Without `reward_randomization` (the evaluations) C_acc is
   `conditioning_accel_scale`, 1 unless a co-simulation names another, which `sim_vec_env_create_cosim` accepts up to the
   key (up to 1.5 without it); the CARLA server's `COSIM_ACCEL_LIMIT_MPS2` names it in m/s² (`src/cosim/README.md`).
-- **Not touched.** The comfort term still counts every step above 3 m/s² (nuPlan allows 2.40, `docs/decisions.md`), IDM
+- **Not touched.** The comfort term still counts every step above 3 m/s² (nuPlan allows 2.40, `docs/decisions.md`), which keeps
+  nearly every launch below it whatever the cap (the next section has the option that does not), IDM
   and PDM keep their own limits, and log replay's ego draws C_acc as self-play's agents do (its start: the section above).
 
 Tests: `c_tests/test_drive_dynamics.c` (the reference's draw value for value without the key; with it the lower half and the
@@ -179,6 +180,36 @@ co-simulation may name with and without the key), `tests/env/test_fast_observati
 float32 and float16), `tests/config/test_trainer_config.cpp` (default, override, both files),
 `tests/env/test_env_config.cpp` (refused values: the env section's checks, which the trainer runs at its start),
 `tests/cosim/test_cosim_shadow.cpp` (`COSIM_ACCEL_LIMIT_MPS2` up to 7.5 m/s² for a run trained with 3.0).
+
+## Gas and the comfort term
+
+GigaFlow's comfort term costs an agent its coefficient (drawn from [0, 0.1]) for each part that a step violates: longitudinal
+acceleration beyond 3 m/s² either way, lateral beyond 3, jerk beyond 5 m/s³. With engines of up to 7.5 m/s² (the section above)
+the first part, not the told cap, decides how a car launches: at the evaluations' coefficient of 0.05 one step above 3 m/s² costs
+what 3.4 s of driving earn. Told more than 4 m/s², `k_0162_1000` and `k_0169_2000` stop pushing at the last gas step below 3 in 96
+to 100 % of their launches (with the smallest gas steps one push earlier), whatever the coefficient, and at 1.7 m/s² with CARLA's
+finer step (`docs/history/launch_accel.md`).
+`env.comfort_ignores_gas` (ours, 2026-12-14; false, the default of the simulator and of a training, is the reference) takes the gas
+out of that part. User: "Implement this as an ablation turned off by default." No run has trained with it yet.
+- **The rule** (`accel_long_is_uncomfortable`, `drive/drive.h`). The longitudinal acceleration counts only below -3 m/s², so the told
+  cap alone limits the gas. Braking, cornering and the jerk count as before: a gas step (4 m/s³ times C_throttle) is never beyond the
+  jerk's 5, but dropping more than 1.5 m/s² of gas with the hard brake in one step of 0.3 s is. It goes by the sign of the
+  acceleration, also while a car reverses. In the CaRL reward mode the first comfort part is the same test.
+- **Whose reward changes.** Only that of a car told more than 3 m/s² (C_acc above 1.2): 45 % of a training's agents with
+  `accel_scale_random_max=3.0`. No other car gets there, so its reward is the same number in every step. The standard evaluations
+  tell 2.3 (nuPlan) to 2.6 m/s² (CARLA).
+- **What does not change.** The observation, the network, the dynamics and the random streams: the same actions give the same drive to
+  the bit. The policy is not told the rule, so a model trained without the key continues with it.
+- **The comfort numbers.** A training's `comfort_violation_count` and `reward_components/comfort` follow its own rule, so they do not
+  compare between a run with the key and one without. The evaluations count the gas whatever a run trained with
+  (`src/eval/benchmark.yaml`; `kCleanEvalOverrides`, `src/cosim/cosim_env.cpp`): the self-play benchmark's comfort score and the
+  pages' comfort metric compare.
+
+Tests: `c_tests/test_drive_metrics.c` (16 steps at and beyond every bound: the count, the CaRL parts and the penalty with and without
+the key), `tests/env/test_drive_worker.cpp` (two workers on the same drives: the same observations to the bit, and a reward larger by
+the agent's coefficient exactly where it speeds up by more than 3 m/s²), `tests/env/test_fast_observations.cpp` (the fast `c_step`
+against `drive.h`'s), `tests/config/test_trainer_config.cpp` (default, override, both files, older files),
+`tests/eval/test_eval_config.cpp` and `tests/cosim/test_cosim_shadow.cpp` (the evaluations count the gas).
 
 ## The car's options
 
@@ -327,7 +358,7 @@ that wrecks do leave a crowded road), `tests/env/test_env_config.cpp`, `tests/si
     lane-alignment penalty; overspeed (speed - limit) / 2.23 m/s, at most 1 (CaRL: full at 8 km/h over); reverse 1
     while reversing.
   - Comfort: `compute_metrics`' three tests (longitudinal acceleration above 3 m/s^2, lateral above 3, jerk above 5
-    m/s^3), each part once per ride; factor 1 - strength x parts / 3.
+    m/s^3; with `comfort_ignores_gas` the first counts braking alone), each part once per ride; factor 1 - strength x parts / 3.
   - Hard infractions end the agent's episode (the infraction behaviours) and subtract `carl_terminal_penalty` at a
     collision or a red-light violation (CaRL's choice). Default 0, the user's decision: early in training a random
     driver earns about 0.002 per episode before it crashes, so a larger penalty makes standing still the better

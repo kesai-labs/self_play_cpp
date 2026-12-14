@@ -33,6 +33,7 @@ constexpr std::pair<std::string_view, std::string_view> kCleanEvalOverrides[] = 
     {"reward_goal", "1.0"},
     {"reward_overspeed", "0.1"},
     {"reward_comfort", "0.05"},
+    {"comfort_ignores_gas", "false"},  // ours: the pages' comfort metric is the reference's, whatever a run trained with
     {"reward_velocity", "0.0025"},
     {"reward_lane_align", "0.025"},
     {"reward_lane_center", "0.0075"},

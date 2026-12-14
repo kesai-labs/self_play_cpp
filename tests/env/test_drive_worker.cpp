@@ -216,6 +216,53 @@ SimEnvConfig throttle_config() {
     return config;
 }
 
+// env.comfort_ignores_gas (ours; sim/README.md "Gas and the comfort term") through a worker: the drives are the same to the
+// bit, and a step's reward is larger by the agent's comfort coefficient where it speeds up by more than 3 m/s^2, and nowhere
+// else. Agents with engines of up to 7.5 m/s^2 speed up, corner and brake in turns.
+TEST_CASE(without_gas_the_comfort_term_excuses_speeding_up_and_nothing_else) {
+    SimEnvConfig config = throttle_config();
+    config.accel_scale_random_max = SimOptionalDouble{true, 3.0};
+    SimEnvConfig gas_ignored = config;
+    gas_ignored.comfort_ignores_gas = true;
+    Buffers counted(config), excused(gas_ignored);
+    spc::DriveWorker *reference = spc::drive_worker_create(config, carla_maps(), 5, std::nullopt, counted.view());
+    spc::DriveWorker *option = spc::drive_worker_create(gas_ignored, carla_maps(), 5, std::nullopt, excused.view());
+    spc::drive_worker_reset(*reference, 5);
+    spc::drive_worker_reset(*option, 5);
+    const size_t row_floats = static_cast<size_t>(spc::observation_layout(config).row_float_count);
+    int gas = 0, braking = 0, cornering = 0, wrong = 0;
+    double hardest = 0.0;
+    SimLogValues log;
+    for (int step = 0; step < 200; ++step) {
+        const int phase = step % 20;
+        for (size_t row = 0; row < 256; ++row) {
+            counted.actions[2 * row] = excused.actions[2 * row] = phase < 12 ? 1.0f : phase < 16 ? -1.0f : 0.0f;
+            counted.actions[2 * row + 1] = excused.actions[2 * row + 1] = phase >= 10 && phase < 14 ? 1.0f : 0.0f;
+        }
+        spc::drive_worker_step(*reference, &log);
+        spc::drive_worker_step(*option, &log);
+        REQUIRE(counted.observations == excused.observations);
+        REQUIRE(counted.terminals == excused.terminals && counted.truncations == excused.truncations);
+        for (size_t row = 0; row < 256; ++row) {
+            if (counted.terminals[row] || counted.truncations[row]) continue;  // the row may show another state than the paid one
+            const float *ego = &counted.observations[row * row_floats];
+            const double along = 5.0 * static_cast<double>(ego[4]), across = std::fabs(4.0 * static_cast<double>(ego[5]));
+            // the agent's coefficient, drawn from [0, 0.1], as the observation shows it (column 11 + 4, in [-1, 1])
+            const double coefficient = 0.05 * (static_cast<double>(ego[15]) + 1.0);
+            const double difference = static_cast<double>(excused.rewards[row]) - static_cast<double>(counted.rewards[row]);
+            if (std::fabs(along - 3.0) > 1e-4) wrong += std::fabs(difference - (along > 3.0 ? coefficient : 0.0)) > 1e-5;
+            gas += along > 3.0, braking += along < -3.0, cornering += across > 3.0;
+            hardest = std::max(hardest, along);
+        }
+    }
+    CHECK_EQ(wrong, 0);
+    test::note(std::format("steps that speed up by more than 3 m/s^2 {} (at most {:.2f}), that brake so {}, that corner so {}", gas,
+                           hardest, braking, cornering));
+    CHECK(gas > 500 && braking > 50 && cornering > 50 && hardest > 6.0);
+    spc::drive_worker_destroy(reference);
+    spc::drive_worker_destroy(option);
+}
+
 // env.parking_goal_share in self-play: the goal-speed column (11 + 1, 0 to 20 m/s as -1 to 1) shows every agent whether the last
 // goal of its set is a parking goal (-1) or counts at any speed (1), drawn for each new set: it changes only where an agent
 // reaches a goal or an episode starts. Without the setting it shows goal_speed. Goals a few metres apart on the agents' lanes;

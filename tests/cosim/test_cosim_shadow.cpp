@@ -1177,6 +1177,27 @@ TEST_CASE(the_cars_limits_reach_the_shadow_envs_only_for_runs_that_were_told_the
     CHECK_EQ(spc::cosim_alpasim_env_setup(config, alpasim)->cosim.steer_limit_rad, 0.0);
 }
 
+TEST_CASE(the_shadow_envs_comfort_metric_counts_gas_whatever_the_run_trained_with) {
+    // env.comfort_ignores_gas (ours; sim/README.md "Gas and the comfort term"): the replay pages show the reference's metric
+    auto run = spc::config_load_run_settings(kGolden + "/run_reference");
+    REQUIRE(run.has_value());
+    spc::TrainerConfig config = run->config;
+    spc::CosimCarlaSettings carla;
+    carla.town_bin = "unused.bin";
+    const spc::CosimNuplanSettings nuplan{
+        .city_bin = "unused.bin", .dt = 0.1, .iterations = 149, .num_agents = 64, .env_overrides = {}};
+    spc::CosimAlpasimSettings alpasim;
+    alpasim.scene_bin = "unused.bin";
+    for (const bool ignored : {false, true}) {
+        config.env.comfort_ignores_gas = ignored;
+        for (const auto &setup : {spc::cosim_carla_env_setup(config, carla), spc::cosim_nuplan_env_setup(config, nuplan),
+                                  spc::cosim_alpasim_env_setup(config, alpasim)}) {
+            REQUIRE(setup.has_value());
+            CHECK(!setup->env.comfort_ignores_gas);
+        }
+    }
+}
+
 TEST_CASE(a_shadow_env_knows_how_its_simulators_car_understeers_behind_the_commands) {
     // sim/README.md "The car's options" (ours): CARLA's car drives what the pedal map is given and nuPlan's is kinematic;
     // AlpaSim's understeers where the driver sends the commands as they are. Only a run trained with understeering cars

@@ -380,17 +380,22 @@ driven (user, 2026-12-12: "more robust to the exponential nature of collisions")
   | Goals (beside the jobs' defaults) | longest6 v2, `k_0163_1000` | longest6 v2, `k_0169_2000` | Town13, `k_0163_1000` | Town13, `k_0169_2000` |
   |---|---|---|---|---|
   | 5 m, the runs' standard jobs | 95.0 %, DS 70.2 (15153) | 85.8 %, 66.9 (15250) | 56.0 %, 7.9, NDS 16.3 (15154) | 48.9 %, 5.4, 10.5 (15251) |
-  | the same from the arms' own tree | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | running (15352) | running (15351) |
-  | 5 m, goal lanes | 96.7 %, 71.9 (15306) | 91.5 %, 72.7 (15314) | running (15308) | running (15350) |
+  | the same from the arms' own tree | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | running (15352) | 49.9 %, 8.1, 13.2 with 58 runs done (15351) |
+  | 5 m, goal lanes | 96.7 %, 71.9 (15306) | 91.5 %, 72.7 (15314) | 47.1 %, 6.5, 12.1 (15308) | 46.2 %, 4.3, 8.1 (15350) |
   | 10 m, goal lanes | 96.6 %, 72.8 (15307) | 92.1 %, 72.5 (15313) | | |
-  | 10 m, goal lanes, gates of 2 m | 97.4 %, 69.6 (15305) | 94.5 %, 75.6 (15309) | 52.9 %, 6.9, 13.5 (15304) | running (15343) |
-  | 5 m, goal lanes, gates of 2 m, parked cars within 12 m | | | running (15346) | running (15347) |
+  | 10 m, goal lanes, gates of 2 m | 97.4 %, 69.6 (15305) | 94.5 %, 75.6 (15309) | 52.9 %, 6.9, 13.5 (15304) | 41.4 %, 4.2, 7.2 (15343) |
+  | 5 m, goal lanes, gates of 2 m, parked cars within 12 m | | | **69.0 %, 9.7, 23.2** (15346) | **54.3 %, 6.4, 11.7** with 58 runs done (15347) |
 
   Over both models on longest6 v2, with the standard error over the routes: the three arms with the goals' lanes against the mean of the
   standard job and the control +4.2 +- 1.7 points of route completion and +3.5 +- 1.7 DS (the control itself against the standard job
   +0.4 +- 0.5 and +0.9 +- 0.9); 10 m against 5 m, both with the lanes, +0.3 +- 1.6 and +0.4 +- 2.2; the gates at 10 m +1.6 +- 1.0 and
   -0.1 +- 1.6. So the route completion that 5 m cost there (above) goes with the goals' lanes, not with the radius, and the gates
-  change nothing that shows there. On Town13 10 m with gates gains nothing as long as all parked cars are sent: -3.2 +- 4.1 points.
+  change nothing that shows there. On Town13 neither the lanes alone (-8.9 +- 4.4 and -2.5 +- 4.1
+  points of route completion against the standard jobs) nor 10 m with gates (-3.2 +- 4.1, -7.5 +- 5.6) gain anything as long as all
+  parked cars are sent. All of it together gains +12.9 +- 6.2 with `k_0163_1000`. With
+  `k_0169_2000` it is +6.6 +- 7.9 in route completion and nothing in the driving scores, which lie between those of its two standard runs: it
+  gains 12 points on the four routes of the junctions (0, 10, 9, 19) and loses 8 at two forks (routes 3, 13, 8, 18) that the model misses with
+  the goals' lanes corrected. One parked car was hit in 909 km.
 - **Parked cars beside the car that blocks a turn make the ego leave the route** (2026-12-14). BlockedIntersection parks a car in the
   street a turn leads into and takes it away 10 s after the ego has come near. `k_0163_1000` and `k_0169_2000`, trained with wrecks
   that leave once someone waits, get past it in 241 of 244 meetings at the 32 junctions without parked cars, whatever lane they come
@@ -399,8 +404,16 @@ driven (user, 2026-12-12: "more robust to the exponential nature of collisions")
   in 10 of 10 drives, from either lane (with them sent 0 of 7). At the other two the goals count too. Turns taken in a test of the three
   junctions alone, with the goals' lanes corrected, gates of 2 m, 5 m for every other goal and parked cars sent only within 12 m (6 a
   junction): `k_0163_1000` 6, 6 and 5, `k_0169_2000` 6, 6 and 0 at 884, 1,720 and 1,812, against 0, 4 and 0 and none at all in the
-  standard jobs; with the same goals and all parked cars sent 1 and 0 of 18. Without the gates `k_0163_1000` takes none at 1,812. The whole benchmark with these settings is running (jobs 15346 and
-  15347). Nothing is changed yet: the 12 m are a probe's (`experiments/scratch/gate_goals/cluster/probe_agent.patch`).
+  standard jobs; with the same goals and all parked cars sent 1 and 0 of 18. Without the gates `k_0163_1000` takes none at 1,812. The whole benchmark with these settings is the last row of the table
+  above. Nothing is changed yet: the 12 m are a probe's (`experiments/scratch/gate_goals/cluster/probe_agent.patch`).
+  **Sending parked cars only within 12 m is a hack of the evaluation for these policies** (user, 2026-12-14: "This is a policy specific
+  eval hack you should note that down for future documentation"). The agent knows a parked car by CARLA's actor type alone, not by how
+  it stands: Leaderboard 2.0 spawns its parked cars as props (`static.prop.mesh` with one of eight car meshes), the cars of its scenarios
+  and its traffic as `vehicle.*`, which are always sent, the blocking car among them. So it withholds cars that are there, by a label
+  that no perception and no other benchmark has, because these two policies turn away from a street full of standing cars; why they do is
+  not shown (self-play has no parked cars, so such a street may look like a jam that never clears). Therefore: a score with it says
+  so and is compared only with scores that have it; another policy is first driven without it, since it may not need it; and the fix it
+  stands in for is the training's (parked cars in self-play), after which it goes. It changes no route, scenario or scoring rule.
   `docs/history/town13_val.md`, "Turn gates, the goals' lanes, and the parked cars beside a blocked turn".
 - **Static props and parked cars are sent by default on Town13** (user, 2026-12-11, on two collisions of route 13
   seed 0 of job 14799 with what the policy was not shown: "I thought we had fixed this kind of issues already but

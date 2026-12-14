@@ -201,10 +201,6 @@ void collect_cross_field_violations(const TrainerConfig &config, std::vector<std
             "train.use_value_bootstrapping: false needs extensions.log_replay_truncate_at_route_end=false in a training "
             "with log replay (the goal at a route's end is then paid, with a terminal: "
             "extensions.log_replay_retire_at_route_end)");
-    // the bound is on the value a truncation pays: with no value paid it would bound nothing
-    require(violations, !config.extensions.truncation_value_max || train.use_value_bootstrapping,
-            "extensions.truncation_value_max: needs train.use_value_bootstrapping=true (without it no truncation pays "
-            "a value)");
     // only a log-replay ego has a logged pose: without replay workers the reward pays nobody
     require(violations, config.extensions.log_replay || !(config.env.human_pose_reward > 0.0),
             "env.human_pose_reward: above 0 needs extensions.log_replay=true (self-play has no logged pose to pay "
@@ -368,6 +364,7 @@ void config_set_reference_design(TrainerConfig &config) {
 void config_set_reference_data(TrainerConfig &config) {
     config.extensions.log_replay = false;
     config.extensions.red_light_rule = RedLightRule::lines;
+    config.extensions.truncation_value_max.reset();
     const SimEnvConfig reference;
     config.env.brake_limit_random_max_mps2 = reference.brake_limit_random_max_mps2;
     config.env.accel_scale_random_max = reference.accel_scale_random_max;
@@ -417,7 +414,7 @@ ConfigResult config_validate(const TrainerConfig &config) {
 }
 
 std::string config_truncation_value_max_text(const TrainerConfig &config) {
-    if (!config.extensions.truncation_value_max) return {};
+    if (!config.extensions.truncation_value_max || !config.train.use_value_bootstrapping) return {};
     std::string text = std::format("truncations: a truncated step pays at most a value of {} "
                                    "(extensions.truncation_value_max, a number in units of reward)",
                                    *config.extensions.truncation_value_max);

@@ -187,10 +187,10 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   steps, so a budget on the command line means a quarter more training there): before queueing, check that `spc_train
   --print-config` prints `shared_network: true`, `total_timesteps: 375000000000`, `log_replay: true`,
   `red_light_rule: lanes`, `brake_limit_random_max_mps2: 11.0`, `accel_scale_random_max: 3.0`,
-  `wreck_clear_share: 0.75`, `swerve_jerk_mps3: null` and `obs_measured_motion: true` and no `optimizer` key. The seven settings
-  of section 4.3 with `train.total_timesteps=1000000000000 extensions.log_replay=false extensions.red_light_rule=lines`
-  and the twelve `env` keys of that section at the reference's values give the reference
-  design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
+  `wreck_clear_share: 0.75`, `swerve_jerk_mps3: null`, `obs_measured_motion: true` and `truncation_value_max: 30.0` and no
+  `optimizer` key. The seven settings of section 4.3 with `train.total_timesteps=1000000000000 extensions.log_replay=false
+  extensions.red_light_rule=lines extensions.truncation_value_max=null` and the twelve `env` keys of that section at the
+  reference's values give the reference design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
   jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
   "invalid tag") and the run would train without its upload, so the trainer refuses such a tag at the start.
 - **Run names** (user, 2026-11-26): new model runs are numbered as the reference's runs were (`k_scaled_0085_1000`):
@@ -307,22 +307,26 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **`k_0170_2000`: today's defaults, `k_0169_2000` with 12 actions** (user, 2026-12-14; f6bd5a7). Queued: check 15353, training 15354
-  behind two Town13 jobs on `rtx-07`, longest6 v2, Town13, AlpaSim 15355 to 15357. `README.md`'s numbers follow it. Open from
+- **`k_0170_2000`: today's defaults, `k_0169_2000` with 12 actions and the truncation cap of 30** (user, 2026-12-14; f6bd5a7). Running:
+  training 15365, then longest6 v2, Town13, AlpaSim 15366 to 15368. `README.md`'s numbers follow it. Open from
   `k_0169_2000`, level with both its parents: cars jam in self-play, in Town02 perhaps through the wreck rule
   (`docs/history/selfplay_loss.md`, the last item). `docs/history/vehicle_dynamics.md`, the last section.
 
 Open, the newest first:
 
+- **Town13 on CARLA 1.0**: analysed, not built. `docs/history/carla_1_0.md`.
+- **`env.comfort_ignores_gas`, the comfort term without gas: built, off, no run yet** (user, 2026-12-14: "Implement this as an ablation
+  turned off by default."). Meant to let a car told more than 3 m/s² launch at its cap. The run would be `k_0170_2000`'s command with
+  the key, from a commit that has it: the user's word. `sim/README.md`, "Gas and the comfort term".
 - **Remove `env.swerve_jerk_mps3` (16-action swerve classes) once existing policies no longer need loading** (user, 2026-12-14:
   "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that we
   remove this feature in the future."). Default reverted to `null` (12 actions); option kept temporarily for `k_0167_1000`–`k_0169_2000`.
 
-- **Town13's turns that a car blocks beside parked cars** (2026-12-14) end 14 and 18 of `k_0163_1000`'s and `k_0169_2000`'s 60 runs, at
-  three junctions. With the goals' lanes right, gates, 5 m and parked cars shown only within 12 m they take 17 and 12 of 18. Running: the
-  whole benchmark so (jobs 15346, 15347), a probe of the agent. `docs/history/town13_val.md`, "Turn gates, the goals' lanes, ...".
-- **The goals' lanes and turn gates on CARLA, off** (user, 2026-12-14; their self-play half is removed). longest6: the lanes gain 3.5 +- 1.7 DS, the
-  gates nothing. Running: Town13, jobs 15308, 15343, 15350 to 15352. Then the user's: the defaults; trees `gate_goals`, `gate_exit` to delete. `eval/README.md`, "Goal lanes and turn gates".
+- **Town13's turns that a car blocks beside parked cars** (2026-12-14) ended 14 and 18 of `k_0163_1000`'s and `k_0169_2000`'s 60 runs.
+  With the goals' lanes right, gates of 2 m, 5 m and parked cars sent only within 12 m route completion is 69.0 and 54.3 % (56.0, 48.9).
+  The user's: that as Town13's default; the 12 m, a hack for these policies, are a probe's yet. `docs/history/town13_val.md`, "Turn gates, ...".
+- **The goals' lanes and turn gates on CARLA, off** (user, 2026-12-14). longest6: the lanes gain 3.5 +- 1.7 DS, the gates nothing.
+  Running: jobs 15350 to 15352, 15363, 15364. The user's: the lanes as longest6's default; trees `gate_goals`, `gate_exit` to delete.
 - **Town13's stop signs: `COSIM_STOP_SIGN_LANE_LINES`, on by default** (user, 2026-12-11: "Fix it."; 110f846). With it
   0.062 signs run per km (job 15068) against 0.120; 13 of the 22 at two signs that book every normal stop. Open: in 5 the
   ego rolls through at 0.4 to 0.7 m/s. `docs/history/town13_val.md`, "Stop signs".
@@ -429,8 +433,6 @@ Open, the newest first:
   and every epoch had its four.
 - **The cluster's project folder became a git clone on 2026-12-01** (section 9.1). The whole suite passed there
   (section 9.3), but a real requeue by Slurm and two jobs building at the same time are untested in this layout.
-- **`tests/golden_large/`** (514 MB on the dev PC; the cluster's copy was deleted on 2026-12-01) is read by nothing
-  any more (section 2.2, commit 818d8ea); deleting the dev PC's is the user's call.
 - **`toolchain/python`** does not exist yet on either machine (`tools/setup_toolchain.sh python`; on the cluster
   `sbatch -w rtx-06 tools/cluster_setup_toolchain.sbatch`), so CTest skips `eval_python_tests`. On the dev PC an
   agent's attempt to install it was refused by the permission check (2026-11-26): the user runs it.
@@ -443,8 +445,6 @@ Open, the newest first:
   co-sims' `policy_*.safetensors`) are regenerable too (user, 2026-11-26: "Make them regenerable like everything
   else"); `policy_small_dense` and `policy_small_rms` went with the two test cases that only measured the network
   against PyTorch's module encoders and `torch.nn.RMSNorm`.
-- A stray folder `~/alpasim/outputs/2026-11-25` on the cluster, written by an AlpaSim try-out before its fix, is the
-  user's to delete.
 
 ## 13. History
 

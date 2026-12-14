@@ -2,8 +2,9 @@
 
 A log (`docs/history/README.md`). 2026-12-14, on `bernhard-jaeger-kesai`. The user pasted another model's plan for launches of 3.5 to
 6 m/s² ("I want my policy to be able to access the full action space of real cars in some sense") and asked: "Do you agree with the
-following analysis. If so what would you propose to improve things". No code was changed. Scripts, tables (`results.txt`) and how to run
-them: `experiments/scratch/launch_accel/README.md`.
+following analysis. If so what would you propose to improve things". Scripts, tables (`results.txt`) and how to run
+them: `experiments/scratch/launch_accel/README.md`. What was built of the proposal the same day is at the end: `env.comfort_ignores_gas`,
+off by default, no run yet.
 
 ## What was found
 
@@ -69,9 +70,9 @@ Not directly, and for the gas it is fine. From the recorded Val14 evaluations of
   `k_0147_1000`, whose nuPlan car itself was freed to brake and corner at 4.05, lost 0.005 +- 0.005 and 0.009 +- 0.006, with clearly more
   speeding (its speed limit score -0.005 +- 0.002 and -0.012 +- 0.003) and its comfort score within the noise (-0.002 and -0.006 +- 0.007).
 
-## Proposed, not approved
+## Proposed
 
-1. **The comfort term no longer counts gas** (an option; braking, cornering and jerk as they are). Then the told cap is the governor at every
+1. **The comfort term no longer counts gas** (built as an option, off: the next section; braking, cornering and jerk as they are). Then the told cap is the governor at every
    value, as it is below 3 today. No car with a cap up to 3 m/s² has another reward, which is every standard evaluation (nuPlan 2.3, AlpaSim
    and self-play 2.5, CARLA 2.6). First a continued training of 250 epochs on the dev PC with and without it, read with `launches.py`, and
    nuPlan's Val14 of both there; then a full run. Today's defaults (12 actions) have no run yet, so a pair with the same seed would compare
@@ -84,3 +85,33 @@ Not directly, and for the gas it is fine. From the recorded Val14 evaluations of
 
 What to expect: no higher score. Launches twice as slow (told 6.1 instead of 2.5) cost 2.2 +- 2.6 DS on longest6 v2. With step 1 a car told 6.1 uses it in
 every launch; a calm car that keeps it in reserve would need the threshold itself drawn and told.
+
+## Built: `env.comfort_ignores_gas`, off by default
+
+The user, to the answer on nuPlan above, which ended with two questions, whether the gas may leave the comfort term although that goes
+beyond the decision of 2026-12-11 and whether the check on the dev PC should run: "Implement this as an ablation turned off by default."
+Read as: the option, off. Neither the check nor a run is ordered.
+
+- **What it is:** `sim/README.md`, "Gas and the comfort term". The agent's choices: a switch and not a second bound, because the told cap
+  already is one; by the sign of the acceleration; in both reward modes; not told to the policy, so the network keeps its inputs; and the
+  evaluations count the gas whatever a run trained with, so that their comfort scores compare.
+- **What the reward asks for with it** (`optimal_launch.py`, the rows "no positive part"): at a cap of 6 m/s² the best launch peaks at 4.8
+  to 6.0 m/s² and takes 2.1 to 2.9 s from 0 to 8 m/s at every coefficient. Without it, from a coefficient of 0.01 on: 2.4 m/s², 3.6 to 3.8 s.
+- **Checked** (`experiments/scratch/comfort_ignores_gas/`): the whole suite passes on the dev PC (113 tests; `eval_python_tests` skipped for
+  want of `toolchain/python`), and eleven copies of the code with one line broken each fail at least one of the new tests. Four epochs of
+  training with log replay give the old programs' model to the byte with the key off; with it on, the first epoch, which the same policy
+  drives, differs in the comfort numbers and what follows from the rewards alone; and a state trained without the key continues with it.
+  The simulator executes 1.3 instructions more per agent step (0.008 %; the key is one more field read), too little for a timing to show.
+- **Its run** would be `k_0170_2000`'s command (seed 2000, 7 ranks; as it runs since the evening of 2026-12-14, job 15365, with
+  `extensions.truncation_value_max=30`: `submit_truncation_max30.sh` in the cluster's `experiments/scratch/twelve_actions/`) with
+  `env.comfort_ignores_gas=true`, from a commit that has the key: the one difference between the two. The continued training of point 1 is
+  no longer proposed as a first step. If launches stayed slow there it would prove nothing (the critic that learned the penalty), and if
+  they got faster the same full run would follow.
+- **What to expect of it** (user: "we would expect the model to learn how to accelerate harder or drive fasteR?"): harder launches of cars
+  told more than 3 m/s², and no higher speed. Below 3, where every car uses its cap in full, a stronger engine does not make a car of the
+  training faster: told 2.4 to 3.0 m/s² it drives 5.96 +- 0.10 m/s on average (`k_0162_1000`) and 5.80 +- 0.13 (`k_0169_2000`), told 1.7 to
+  2.0 6.14 +- 0.08 and 5.89 +- 0.09 (`speed_by_cap.py`). What did make the cars faster was freeing braking and cornering, which the key
+  leaves as they are: `k_0147_1000` 7.60 against 7.04 m/s in self-play, with twice the infractions.
+- **To read it:** launches by told cap in the training's world (`launches.py`); nuPlan against `k_0170_2000`'s (a change below 0.01 is
+  noise); and CARLA once more told more than 3 m/s², because the standard evaluations tell 2.6 and would not show a stronger launch:
+  4.2 m/s² is what the Lincoln gives up to 18 m/s (point 2).

@@ -16,9 +16,10 @@ replay), the reference's 1 T, which `config_set_reference_design` leaves alone; 
 `k_0129_1000`'s log replay and red-light rule (below), since 2026-12-13 run `k_0163_1000`'s cars and wrecks and since 2026-12-14
 run `k_0168_1000`'s car without `env.swerve_jerk_mps3` (`config_default_env`: `env.brake_limit_random_max_mps2=11`,
 `env.accel_scale_random_max=3.0`, `env.wreck_clear_share=0.75` and nine of the ten keys of the car's options, below;
-`SimEnvConfig` by itself keeps the reference's, which the simulator's tests start from). `config_set_reference_data` sets
-those fourteen and `env.swerve_jerk_mps3` back to the reference's (`log_replay=false`, `red_light_rule=lines`, the `env`
-keys to `null`, `false` and `0`). The golden files of `tests/golden/config/` pin every default. Parameters that exist only here
+`SimEnvConfig` by itself keeps the reference's, which the simulator's tests start from), and with
+`extensions.truncation_value_max=30` (below). `config_set_reference_data` sets those fifteen and `env.swerve_jerk_mps3` back to
+the reference's (`log_replay=false`, `red_light_rule=lines`, `truncation_value_max=null`, the `env` keys to `null`, `false`
+and `0`). The golden files of `tests/golden/config/` pin every default. Parameters that exist only here
 go into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
 what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
@@ -76,6 +77,10 @@ acceleration cap of 2.5 m/s², instead of 1.5, and of the range its observation 
 range of the acceleration limit"); a value must be above 1.5 and at most 4, checked in the same two places
 (`tests/env/test_env_config.cpp`). A file without it reads as null.
 
+`env.comfort_ignores_gas` (false, the reference; 2026-12-14, an ablation that no run has trained with yet) takes speeding up out of
+the comfort term, which then counts a longitudinal acceleration beyond 3 m/s² only when the car brakes (`sim/README.md`, "Gas and the
+comfort term"). A file without it reads as false, and the evaluations count the gas whatever the run's file says.
+
 The ten keys of the car's options (2026-12-13, nine on by default since 2026-12-14; null or false, the reference; `sim/README.md`, "The
 car's options"), each with its default and its range: `env.steer_limit_random_max_rad` (0.85; above 0.55, at most 1.2),
 `env.lateral_limit_random_max_mps2` (8; 4 to 12), `env.swerve_jerk_mps3` (null, reverted to the original 12-action space on
@@ -95,9 +100,10 @@ human's pose in log replay") needs `extensions.log_replay=true`: without replay 
 CaRL reward mode does: the value head's own columns exist for the shared network only; `none` and a reward of 0 ask
 for nothing.
 
-`extensions.truncation_value_max` (null, off; 2026-12-09, after run `k_0154_1000`) is the most of the critic's value that
-a truncated step pays (`gamma x min(V, the bound)`; `src/ppo/README.md`, "Rollout"). It must be above 0 and needs
-`train.use_value_bootstrapping=true` (`config_validate`). The number is in units of reward: 30, run `k_0155_1000`'s, was
+`extensions.truncation_value_max` (30 by default since 2026-12-14; 2026-12-09, after run `k_0154_1000`) is the most of the
+critic's value that a truncated step pays (`gamma x min(V, the bound)`; `src/ppo/README.md`, "Rollout"); `null` pays all of it,
+as the reference does, and a run's file without the key reads as `null`. It must be above 0; with
+`train.use_value_bootstrapping=false` no truncation pays a value and it does nothing. The number is in units of reward: 30, run `k_0155_1000`'s, was
 chosen for `env.reward_goal=1`, `env.reward_mode=gigaflow`, no `train.normalize_rewards` and `train.gamma=0.999`, and has
 to be chosen anew when the rewards' size, the discount or how often a goal comes change (`docs/training.md`, section 4.2).
 `config_truncation_value_max_text` is the line a run prints at its start: the bound, and a warning that names each of those

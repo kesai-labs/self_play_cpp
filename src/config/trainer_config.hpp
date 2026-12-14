@@ -7,8 +7,9 @@
 // heads, one shared network, native FP8 and Muon; since 2026-12-04 with 300 B samples instead of 1 T, run
 // k_0117_3000's; since 2026-12-07 with log replay on the nuPlan train split and red lights counted by lane, run
 // k_0127_1000's (the user: "make k_0127_1000 the new default values"); since 2026-12-13 with run k_0163_1000's cars and
-// wrecks, since 2026-12-14 also with the car of run k_0168_1000 (config_default_env). config_set_reference_design() gives
-// the reference's model and config_set_reference_data() its training data and world; the reference's recipe also needs
+// wrecks, since 2026-12-14 also with the car of run k_0168_1000 (config_default_env) and with at most a value of 30 paid
+// at a truncation (extensions.truncation_value_max). config_set_reference_design() gives the reference's model and
+// config_set_reference_data() its training data and world; the reference's recipe also needs
 // train.total_timesteps=1000000000000. The golden files of tests/golden/config pin every default.
 //
 // Parameters the reference has but this trainer cannot honour are still declared, so reference config files load;
@@ -352,12 +353,14 @@ struct ExtensionConfig {
     // lane past its line instead (k_0126_3000; AGENTS.md section 12). The evaluations keep the reference's.
     RedLightRule red_light_rule = RedLightRule::lanes;
     // The most of the critic's value that a truncated step pays: its reward gets gamma * min(V(last observation),
-    // this) instead of gamma * V (train.use_value_bootstrapping, which it needs). null (the default): all of it, as
-    // in the reference. Ours, after run k_0154_1000 (user, 2026-12-09; AGENTS.md section 4.2): a log-replay episode
-    // ends by truncation after about 66 steps, so 94 % of its first value is the value paid at its end, the critic's
-    // own. In a scene whose passes earn next to nothing that value has no other source; there it ran away to 600, and
-    // its advantages starved the advantage filter of every rank. A bound stops that. It does not make the scene's
-    // value right: it then sits at the bound.
+    // this) instead of gamma * V. null: all of it, as in the reference. Ours, after run k_0154_1000 (user, 2026-12-09;
+    // AGENTS.md section 4.2): a log-replay episode ends by truncation after about 66 steps, so 94 % of its first value
+    // is the value paid at its end, the critic's own. In a scene whose passes earn next to nothing that value has no
+    // other source; there it ran away to 600, and its advantages starved the advantage filter of every rank. A bound
+    // stops that. It does not make the scene's value right: it then sits at the bound. 30 by default since 2026-12-14
+    // (user: "ok add this as default to run 170"): 12 of the 16 full runs without it had such values, none of the 5
+    // with it, and it changes no bit until a value passes it (docs/history/advantage_filter.md). Without
+    // train.use_value_bootstrapping no truncation pays a value, and it does nothing.
     // WARNING: the number is in units of reward. 30, run k_0155_1000's, was chosen for the default rewards
     // (env.reward_goal 1, env.reward_mode gigaflow, no train.normalize_rewards) and train.gamma 0.999, with the default
     // goal spacings: there a healthy run's largest value is 16 to 19 in self-play and 28 to 30 in log replay
@@ -365,7 +368,7 @@ struct ExtensionConfig {
     // it anew: too low and it cuts values that are real, too high and it bounds nothing.
     // config_truncation_value_max_text() is the line a run prints about it at its start, with a warning when those
     // settings are not the ones the number was chosen for.
-    [[=cfg::positive]] std::optional<double> truncation_value_max;
+    [[=cfg::positive]] std::optional<double> truncation_value_max = 30.0;
 };
 
 // Settings of this C++ trainer that the reference does not have. They change speed and memory use, never the
@@ -550,8 +553,9 @@ void config_set_reference_design(TrainerConfig &config);
 
 // Sets the training data and world to the reference's, which the defaults are not since 2026-12-07: self-play only
 // (extensions.log_replay=false) with the reference's red-light check (extensions.red_light_rule=lines), its cars and its
-// wrecks, which stay (the twelve env keys of config_default_env and env.swerve_jerk_mps3: null, false and 0). The other
-// log-replay settings stay as they are; without log replay they are not read.
+// wrecks, which stay (the twelve env keys of config_default_env and env.swerve_jerk_mps3: null, false and 0), and the
+// critic's whole value paid at a truncation (extensions.truncation_value_max=null). The other log-replay settings stay
+// as they are; without log replay they are not read.
 void config_set_reference_data(TrainerConfig &config);
 
 // The settings of a finished run, for the programs that evaluate its models (spc_eval, the co-simulations' policy
@@ -560,7 +564,8 @@ void config_set_reference_data(TrainerConfig &config);
 // so that every file reads as what its run trained: a file lacks the keys that did not exist when it was written (the
 // reference's config.yaml lacks all of `extensions`; run 1's config_full.yaml has no `extensions` design keys either).
 // Those keys are the design's and the training data's and world's (config_set_reference_design,
-// config_set_reference_data: the runs before k_0161_1000 have none of the twelve env keys of config_default_env),
+// config_set_reference_data: the runs before k_0161_1000 have none of the twelve env keys of config_default_env, those
+// before k_0155_1000 no extensions.truncation_value_max, which reads as null),
 // extensions.log_replay_retire_at_route_end (false before 2026-12-05, as k_0123_1000 trained),
 // extensions.log_replay_min_goal_spacing and _max_goal_spacing (null, env's, before 2026-12-06) and
 // extensions.log_replay_valid_starts_only and _truncate_at_route_end (false before 2026-12-07) and
@@ -577,10 +582,11 @@ std::expected<RunSettings, std::string> config_load_run_settings(const std::stri
 // this trainer. The error text lists every violation, one per line.
 ConfigResult config_validate(const TrainerConfig &config);
 
-// What a run says at its start about extensions.truncation_value_max; empty without the setting. The bound is a
-// number in units of reward (ExtensionConfig::truncation_value_max): the text ends with a warning that names every
-// setting among env.reward_goal, env.reward_mode, train.normalize_rewards and train.gamma that is not the one the
-// value 30 was chosen for (TRUNCATION_VALUE_MAX_CHOSEN_FOR_*).
+// What a run says at its start about extensions.truncation_value_max; empty with null and when no truncation pays a
+// value (train.use_value_bootstrapping=false). The bound is a number in units of reward
+// (ExtensionConfig::truncation_value_max): the text ends with a warning that names every setting among
+// env.reward_goal, env.reward_mode, train.normalize_rewards and train.gamma that is not the one the value 30 was
+// chosen for (TRUNCATION_VALUE_MAX_CHOSEN_FOR_*).
 inline constexpr double TRUNCATION_VALUE_MAX_CHOSEN_FOR_REWARD_GOAL = 1.0;
 inline constexpr double TRUNCATION_VALUE_MAX_CHOSEN_FOR_GAMMA = 0.999;
 std::string config_truncation_value_max_text(const TrainerConfig &config);

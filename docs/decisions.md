@@ -163,6 +163,11 @@ that number:
   longitudinal jerk, below training's 3.0 and 5.0 already, so those stay (`eval/cosim/README.md`, "The comfort
   thresholds against nuPlan's comfort limits"). The training ablation of the higher limit is based on `k_0161_1000`
   (user: "base should be 161").
+- **The comfort term may leave the gas out, as an ablation that is off by default** (2026-12-14, to the finding that the term and not
+  the told cap holds launches below 3 m/s², after asking "Would that reduce nuPlan scores or is the jerk limit through the action
+  space already fine?", and told that it goes beyond the item above: "Implement this as an ablation turned off by default.").
+  `env.comfort_ignores_gas` (`sim/README.md`, "Gas and the comfort term"). By default the item above holds as it stands. nuPlan's car is
+  told 2.30 m/s², so its reward is the same with and without the key (`docs/history/launch_accel.md`). No run with it is ordered yet.
 - **No hyperparameter sweep over sample budgets** (rungs of 1 B to 1 T samples, the training return as the target): reviewed,
   and the user declined the proposal: "too much compute for too little potential gain". Section 1.4 holds what the review
   measured. (In AGENTS.md section 12 until 2026-12-13.)
@@ -206,6 +211,13 @@ that number:
   remove this feature in the future."). `config_default_env` leaves `env.swerve_jerk_mps3` at `null` (12 logits); the option stays in
   the simulator, policy, evaluations and config loader only so existing 16-action checkpoints (`k_0167_1000`, `k_0168_1000`,
   `k_0169_2000`) continue to load, and is noted in `AGENTS.md` section 12 for future removal.
+- **A truncation pays at most a value of 30 by default, and `k_0170_2000` trains with it** (2026-12-14, to the finding that replay
+  values which run away are what starves the advantage filter, that every run since `k_0161_1000` had trained without the bound, and to
+  the question whether to make 30 the default and to resubmit the queued run with it: "ok add this as default to run 170").
+  `extensions.truncation_value_max=30` (`docs/training.md` sections 4.2 and 4.3); `null` pays all of it, and the runs from before read as
+  they trained. It is a backstop and no cure: a scene that runs away then sits at 30, and the number has to be chosen anew when the
+  rewards change. With it goes the demand for `train.use_value_bootstrapping`: a default must not refuse a run that pays no value at a
+  truncation. Not done, and not asked for: a filter split by source (`docs/history/advantage_filter.md`).
 - **Goals that count only in the route's lane, in front of turns, exist as options on CARLA, not in self-play** (2026-12-14: "Instead of
   shrinking COSIM_GOAL_RADIUS_M=5 everywhere (which broke longest6_v2 obstacle bypassing), keep 10 m on straight multi-lane cruising
   segments and place a tighter (3–4 m) pre-junction gate goal on the mandatory turn-connector entry lane whenever the route changes
@@ -217,6 +229,10 @@ that number:
   never trained with: asked what it was for and told that `k_0169_2000` reaches 98 % of such gates without it, the user said "yes remove
   it". It is in commit c18e039; with a later fix (rolling goals) in `experiments/scratch/gate_goals/selfplay_turn_gates.patch` on
   `jaeger-home`.
+- **Not sending distant parked cars on Town13 is a policy-specific hack of the evaluation, and is documented as one** (2026-12-14, asked
+  how the agent tells parked cars: "how do you identify parked cars? This is a policy specific eval hack you should note that down for
+  future documentation"). What it is, what it rests on and what follows for scores with it: `eval/README.md`, "Parked cars beside the car
+  that blocks a turn". Whether it becomes Town13's default is open.
 - **In the co-simulations the told lateral limit is the car's on the road** (2026-12-14, to a reviewer's note on the limit: "Do you
   agree that this is a bug we should fix?", then, to the answer that one line of it was wrong and how seldom that acted: "ok fix
   it"). Each shadow env knows how its simulator's car understeers behind the commands (`src/cosim/README.md`, "What a run with the
@@ -320,7 +336,7 @@ that number:
   it does). In log replay, whose recorded cars do not react, the share is 0 (the agent's proposal; user: "0% is ok I
   think"; `extensions.log_replay_parking_goal_share`).
 - **No cap on the critic's value at a log's end** (2026-12-08): "I don't think your cap is a good idea thats a hack that will bite us down
-  the line."
+  the line." Superseded: an option since 2026-12-09, the default since 2026-12-14 ("A truncation pays at most a value of 30 by default").
 - **What follows a replay episode** (2026-12-08): "Ok try your idea." (another scene follows: `extensions.log_replay_end_value`,
   off by default), and, as a second idea to explore, finite episodes: "Couldn't we just generally terminate instead of truncate when
   either the time limit is exceeded or the final goal is reached. As in the total amount of reward that could be obtained is always
@@ -397,7 +413,7 @@ that number:
   Built as `extensions.truncation_value_max` (section 4.2, which has the warning; it is also at the setting, at the
   env section's rewards in `sim/sim_env_config.h`, and in the line a run prints). The agent read "turn it on" as on
   in the run and left the default null, as every option before its run's result; the run is `k_0155_1000` (section
-  9.2). Making 30 the default is the user's word after that run.
+  9.2). Making 30 the default was left to the user's word after that run; it came on 2026-12-14 (above).
 - **The strength of the human-pose reward is studied in three full runs** (2026-12-09): "I would like to train a couple
   of ablations where we systematically increase the strength of the human reward (to the point where its reasonable)
   to study the effect. Can you queue three runs maybe at 10x, 100x and 1000x (if 1000x does not eceed the goal rewards
@@ -423,7 +439,7 @@ that number:
   we have more data and benchmarks that can measure the improvements. (so keep the feature but turn it off. 151
   should remain the default)". So `env.human_pose_reward` keeps its default 0 and is not removed, although its runs
   showed no benefit (unlike the options of "Options removed" above); the defaults stay `k_0151_1000`'s
-  configuration. The agent's reading: `extensions.truncation_value_max` stays null by default as well, and the
+  configuration. The agent's reading: `extensions.truncation_value_max` stays null by default as well (30 since 2026-12-14), and the
   configuration to come back to is `k_0159_1000`'s, `env.human_pose_reward=0.05
   extensions.truncation_value_max=30` (section 4.2). Do not propose further strengths or variants of the reward
   before there is more replay data or a benchmark that scores closeness to the human.

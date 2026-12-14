@@ -72,7 +72,7 @@ Port of `opengigaflow/rl.py` (`PPOTrainer`, `train`).
   This changes timing only. A profiled epoch does not receive ahead, so its stage times add up.
 - What a truncation pays (`spc_rollout_step`, `gpu/kernels/ppo.cu`): a step that is truncated and not terminal shows
   the episode's last observation, and its reward gets `gamma x V` of it (`train.use_value_bootstrapping`). With
-  `extensions.truncation_value_max` (`RolloutSettings::truncation_value_max`, 0 without) it gets
+  `extensions.truncation_value_max` (30 by default; `RolloutSettings::truncation_value_max`, 0 for `null`) it gets
   `gamma x min(V, the bound)`; the stored value stays the critic's (the row is a terminal for the advantages and has
   mask 0). The bound is a number in units of reward (`src/config/README.md`; `docs/training.md`, section 4.2: the
   warning on changing the rewards).

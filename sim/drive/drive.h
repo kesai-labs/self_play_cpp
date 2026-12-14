@@ -227,6 +227,9 @@ struct Drive {
     float reward_collision;
     float reward_offroad;
     float reward_comfort;
+    // Ours (env.comfort_ignores_gas; sim/README.md "Gas and the comfort term"). 0: the reference, the comfort term counts a
+    // longitudinal acceleration beyond its bound either way; 1: braking alone (accel_long_is_uncomfortable)
+    int comfort_ignores_gas;
     float reward_lane_align;
     float reward_vel_align;
     float reward_lane_center;
@@ -4502,6 +4505,14 @@ static void subsample_road_observation_rows(Rng *rng_state, int *row_order, int 
     }
 }
 
+// The comfort term's test of the longitudinal acceleration, the same in both reward modes (compute_metrics,
+// carl_comfort_parts): the reference counts a step beyond the bound either way, env.comfort_ignores_gas (ours) only a
+// negative acceleration, by its sign, so also while the car reverses.
+static inline bool accel_long_is_uncomfortable(const Drive *env, const Agent *agent) {
+    return agent->accel_long < -COMFORT_ACCEL_THRESHOLD_MPS2
+        || (agent->accel_long > COMFORT_ACCEL_THRESHOLD_MPS2 && !env->comfort_ignores_gas);
+}
+
 static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
     Agent *agent = &env->agents[agent_idx];
     Log *agent_log = &env->logs[log_idx];
@@ -4568,7 +4579,7 @@ static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
 
     // an understeering car (ours; else the divisor is 1) has less of the lateral acceleration and jerk than it asks for
     float understeer = understeer_divisor(env, agent, agent->sim_speed);
-    int accel_violation = (fabsf(agent->accel_long) > COMFORT_ACCEL_THRESHOLD_MPS2)
+    int accel_violation = accel_long_is_uncomfortable(env, agent)
         + (fabsf(agent->accel_lat) > COMFORT_ACCEL_THRESHOLD_MPS2 * understeer);
     int jerk_violation = fabsf(agent->jerk_long) > COMFORT_JERK_THRESHOLD_MPS3
         || fabsf(agent->jerk_lat) > COMFORT_JERK_THRESHOLD_MPS3 * understeer;
@@ -4774,7 +4785,7 @@ static void carl_state_severities(const Drive *env, const Agent *agent, float se
 static int carl_comfort_parts(const Drive *env, const Agent *agent) {
     float understeer = understeer_divisor(env, agent, agent->sim_speed);
     int parts = 0;
-    if (fabsf(agent->accel_long) > COMFORT_ACCEL_THRESHOLD_MPS2) parts |= 1;
+    if (accel_long_is_uncomfortable(env, agent)) parts |= 1;
     if (fabsf(agent->accel_lat) > COMFORT_ACCEL_THRESHOLD_MPS2 * understeer) parts |= 2;
     if (fabsf(agent->jerk_long) > COMFORT_JERK_THRESHOLD_MPS3
         || fabsf(agent->jerk_lat) > COMFORT_JERK_THRESHOLD_MPS3 * understeer) {

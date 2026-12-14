@@ -264,8 +264,53 @@ static int test_metric_non_mutual_collision_counts_per_agent(void) {
     return 0;
 }
 
+// The comfort parts of a step (bit 0 the longitudinal acceleration, 1 the lateral one, 2 the jerk) as the reference counts
+// them and with env.comfort_ignores_gas (ours): then a positive longitudinal acceleration is no part, and nothing else
+// changes. compute_metrics' count, the CaRL reward mode's bits and GigaFlow's penalty agree on it.
+static int test_metric_comfort_ignores_gas(void) {
+    srand(13);
+    Drive env = drive_test_make_env(drive_carla_map(), SIMULATION_MODE_GIGAFLOW, 1, 0);
+    int agent_idx = env.active_agent_indices[0];
+    Agent *agent = &env.agents[agent_idx];
+    EXPECT_EQ_INT(env.comfort_ignores_gas, 0);
+    const struct {
+        float accel_long, accel_lat, jerk_long, jerk_lat;
+        int reference, gas_ignored;
+    } cases[] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 0, 0},    {3.0f, 3.0f, 5.0f, -5.0f, 0, 0},    {-3.0f, -3.0f, -5.0f, 5.0f, 0, 0},
+        {3.1f, 0.0f, 4.0f, 0.0f, 1, 0},    {7.5f, 0.0f, 5.0f, 0.0f, 1, 0},     {-3.1f, 0.0f, 0.0f, 0.0f, 1, 1},
+        {-11.0f, 0.0f, 0.0f, 0.0f, 1, 1},  {0.0f, 3.1f, 0.0f, 0.0f, 2, 2},     {2.4f, -3.1f, 0.0f, 0.0f, 2, 2},
+        {4.0f, 3.1f, 0.0f, 0.0f, 3, 2},    {-4.0f, 3.1f, 0.0f, 0.0f, 3, 3},    {0.0f, 0.0f, 5.1f, 0.0f, 4, 4},
+        {4.5f, 0.0f, -15.0f, 0.0f, 5, 4},  {-4.5f, 0.0f, -15.0f, 0.0f, 5, 5},  {6.0f, -4.0f, 0.0f, 5.1f, 7, 6},
+        {-6.0f, -4.0f, 0.0f, 5.1f, 7, 7},
+    };
+    agent->reward_coefs[REWARD_COEF_COMFORT] = 0.5f;
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        float reward[2];
+        for (int ignored = 0; ignored < 2; ignored++) {
+            const int parts = ignored ? cases[c].gas_ignored : cases[c].reference;
+            env.comfort_ignores_gas = ignored;
+            agent->accel_long = cases[c].accel_long;
+            agent->accel_lat = cases[c].accel_lat;
+            agent->jerk_long = cases[c].jerk_long;
+            agent->jerk_lat = cases[c].jerk_lat;
+            compute_metrics(&env, agent_idx, 0);
+            EXPECT_EQ_INT((int) agent->metrics_array[COMFORT_VIOLATION_IDX], __builtin_popcount((unsigned) parts));
+            EXPECT_EQ_INT(carl_comfort_parts(&env, agent), parts);
+            env.rewards[0] = 0.0f;
+            compute_rewards(&env, 0);
+            reward[ignored] = env.rewards[0];
+        }
+        const int excused = cases[c].reference != cases[c].gas_ignored;
+        EXPECT_NEAR(reward[1] - reward[0], excused ? 0.5f : 0.0f, 1e-6f);
+    }
+    free_allocated(&env);
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
+    RUN_TEST(test_metric_comfort_ignores_gas);
     RUN_TEST(test_metric_offroad_outside_grid);
     RUN_TEST(test_metric_overspeed_flag_fires_above_the_lane_limit);
     RUN_TEST(test_metric_invalid_position_resets);

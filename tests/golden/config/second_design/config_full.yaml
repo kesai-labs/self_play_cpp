@@ -99,6 +99,7 @@ env:
   reward_reverse: 0.005
   reward_timestep: 2.5e-05
   reward_overspeed: 0.005
+  comfort_ignores_gas: false
   reward_mode: gigaflow
   carl_lane_center_strength: 0.5
   carl_wrong_way_strength: 0.5
@@ -246,7 +247,7 @@ extensions:
   log_replay_min_goal_spacing: 35.0
   log_replay_max_goal_spacing: 350.0
   red_light_rule: lanes
-  truncation_value_max: null
+  truncation_value_max: 30.0
 runtime:
   update_chunk_rows: auto
   pin_workers: auto

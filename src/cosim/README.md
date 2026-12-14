@@ -159,6 +159,9 @@ the lane that the dense route drives on 5 m past it (the nearest of a few places
 | Town13 validation, 20 routes | 2,592 | 2,226 | 2,582, and 10 on another branch of the same approach | 76 and 0 of 838 |
 | longest6, 36 routes | 1,401 | 1,155 | 1,368, and 26 on another branch | 36 and 0 of 546 |
 
+It changes more goals than it repairs: 1,358 on Town13 and 871 on longest6, of which 1,006 and 647 had one of the route's lanes already
+(the one that ends at the goal) and now have the next (`docs/history/town13_val.md`, "Two forks where `k_0169_2000` takes the wrong branch").
+
 **Turn gates** (`COSIM_GATE_GOAL_RADIUS_M`). A goal counts as reached within one radius, whatever lane the ego is in, and lanes are
 2.75 to 3.5 m apart. A gate is a route goal where the route leaves the lane beside it: a lane of the route's direction runs beside it
 at the goal, and no way on along that lane stays with the route for the next 40 m (`route_goal_gates`). It counts only within the

@@ -58,7 +58,7 @@ constexpr const char *REFERENCE_OVERRIDES[] = {
     "env.steer_limit_random_max_rad=null", "env.lateral_limit_random_max_mps2=null",
     "env.grip_circle=false", "env.rear_axle_random_max_ratio=null", "env.understeer_random_max_s2pm2=null",
     "env.steer_lag_random_max_s=null", "env.accel_lag_random_max_s=null", "env.steer_offset_random_max_rad=null",
-    "env.obs_measured_motion=false",
+    "env.obs_measured_motion=false", "extensions.truncation_value_max=null",
 };
 
 // The store of the tests above the simulator: four NuRec scenes (dataset nurec) and two synthetic scenarios

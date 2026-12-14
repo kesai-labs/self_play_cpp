@@ -202,6 +202,30 @@ TEST_CASE(a_run_with_parking_goals_is_evaluated_without_one) {
     }
 }
 
+// A run whose comfort term left the gas out (env.comfort_ignores_gas) is scored as every other run: the benchmark file counts
+// it. The command line can still ask for the run's own rule.
+TEST_CASE(a_run_trained_without_gas_in_the_comfort_term_is_scored_with_it) {
+    const BenchmarkFile file = reference_benchmark_file();
+    golden::use_eval_resources();
+    const std::string run_dir = make_default_run_dir("comfort_ignores_gas");
+    TrainerConfig run;
+    run.env.comfort_ignores_gas = true;
+    std::ofstream(run_dir + "/config_full.yaml") << config_to_yaml(run, true);
+    for (const bool asked : {false, true}) {
+        std::vector<std::string> command = {"load_model_path=" + run_dir + "/final_model.safetensors"};
+        if (asked) command.push_back("env.comfort_ignores_gas=true");
+        auto arguments = eval_parse_arguments(command);
+        REQUIRE(arguments.has_value());
+        for (const char *benchmark : {"selfplay", "selfplay_fast"}) {
+            auto setup = eval_setup(*arguments, benchmark, file, std::nullopt, std::nullopt);
+            if (!setup) std::print(stderr, "  {}\n", setup.error());
+            REQUIRE(setup.has_value());
+            CHECK(setup->run_config.env.comfort_ignores_gas);
+            CHECK_EQ(setup->env.comfort_ignores_gas, asked);
+        }
+    }
+}
+
 TEST_CASE(what_spc_eval_does_not_do_is_refused) {
     const std::string run_dir = make_default_run_dir("refusals");
     const BenchmarkFile file = reference_benchmark_file();

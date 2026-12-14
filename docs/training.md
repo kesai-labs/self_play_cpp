@@ -35,6 +35,9 @@ that number:
 - **What the filter does to speed:** it keeps about 0.9 of the transitions in the first epochs and 0.24 to 0.29 at the
   end. Early epochs are therefore mostly update, SPS climbs over the first epochs, and a late epoch of the fastest
   configuration has 10 whole minibatches per pass, 30 optimizer steps.
+- **What the kept fraction does to learning:** nothing that shows between about 0.10 and 0.40; at 0.02 self-play's return falls by
+  0.4 (2026-12-14, `docs/history/advantage_filter.md`). With log replay it collapses when a replay scene's value runs away, which
+  `extensions.truncation_value_max` (section 4.2) prevents: 12 of 16 full runs without it had such rows, none of 5 with it.
 - The mapping to the reference's files and lines is in the module READMEs.
 
 ### 4.2 Options
@@ -102,6 +105,17 @@ the braking limit are unchanged. In the evaluations C_acc is 1 unless a co-simul
 to 0.86 throttle from 2.6 to 17 m/s. Its full run is `k_0162_1000` (3.0 on `k_0161_1000`'s settings): as good as
 `k_0161_1000` (`docs/results.md`), but told 6.1 m/s² on CARLA it accelerates less than told 2.5, as `k_0161_1000` does
 told 3.75 (`eval/cosim/README.md`, "A higher cap makes the car slower").
+
+`env.comfort_ignores_gas=true` (ours; user, 2026-12-14: "Implement this as an ablation turned off by default."; off by default, no
+run yet; `sim/README.md`, "Gas and the comfort term") is meant to make a car use the stronger engine it is told: the comfort term
+then counts a longitudinal acceleration beyond 3 m/s² only when the car brakes. Why: the term holds nearly every launch below 3 m/s²
+whatever the told cap, and the reward asks for that: the best launch at a cap of 6 m/s² peaks at 2.4 and takes 3.6 to 3.8 s from 0
+to 8 m/s for every coefficient from 0.01 on, with the key at 4.8 to 6.0 and 2.1 to 2.9 s (dynamic programming in the jerk model,
+`docs/history/launch_accel.md`). It changes the reward of the cars told more than 3 m/s² alone (45 % of a training's agents), not
+the model, the observation or the dynamics. Every standard evaluation tells less (2.3 to 2.6), so what it can change there is what
+the policy learns among cars that launch harder. Its full run would be `k_0170_2000`'s command with this key, the same seed; not
+started. To read it: launches by told cap in the training's world (`experiments/scratch/launch_accel/run_world.sh` and
+`launches.py`), CARLA told more than 3 m/s², and nuPlan, whose comfort the user asked about.
 
 The car's options (ours; user, 2026-12-13, to the plan of the vehicle dynamics report: "Ok implement it and execute the plan
 doing the 4 ablations individually and a 5th one combining all"; nine of the ten on by default since 2026-12-14, section 4.3;
@@ -192,18 +206,21 @@ to self-play and CARLA (AlpaSim's held-out scenes: distance to the recorded path
 corridor in 9.8 % against 19.5 %; share 0.41 in training's scenes); its price today is the 1.9 points in nuPlan.
 Not built: a reward for the human's path alone, without its timing.
 
-`extensions.truncation_value_max=<value>` (ours; user, 2026-12-09; default null, off; `ExtensionConfig` in
-`src/config/trainer_config.hpp`) bounds what a truncated step pays: its reward gets `gamma x min(V, the bound)` in
-place of `gamma x V` of the last observation (`spc_rollout_step`; `train.use_value_bootstrapping`, which it needs). The
+`extensions.truncation_value_max=<value>` (ours; user, 2026-12-09; 30 by default since 2026-12-14, section 4.3; `null`
+is the reference, which pays all of it; `ExtensionConfig` in `src/config/trainer_config.hpp`) bounds what a truncated
+step pays: its reward gets `gamma x min(V, the bound)` in place of `gamma x V` of the last observation
+(`spc_rollout_step`; with `train.use_value_bootstrapping=false` nothing is paid there and it does nothing). The
 stored value and every other row are unchanged, and a bound that no value reaches changes no bit. It is there for log
 replay: an episode of about 66 steps ends by truncation, so 94 % of its first value is the value its end pays, the
 critic's own. In a scene whose passes earn next to nothing that value has no other source; in run `k_0154_1000` one ran
 away to 600, and its advantages starved the advantage filter of every rank (`docs/history/human_pose_reward.md`, the
-item on the dip; nine earlier log-replay runs show the same signature, smaller). A bound stops the damage, not the
-error: such a scene's value then sits at the bound.
+item on the dip; nine earlier log-replay runs show the same signature, smaller). Of the 16 full runs with NuRec's
+scenes and without the bound 12 had such values, `k_0162_1000` and `k_0163_1000` among them; none of the 5 with it
+(`docs/history/advantage_filter.md`). A bound stops the damage, not the error: such a scene's value then sits at the bound.
 **Warning: the number is in units of reward.** 30, run `k_0155_1000`'s, was chosen for the default rewards
 (`env.reward_goal=1`, `env.reward_mode=gigaflow`, no `train.normalize_rewards`), `train.gamma=0.999` and the default
-goal spacings. With those a healthy run's largest value is 16 to 19 in self-play and 28 to 30 in log replay, and the
+goal spacings. With those a healthy run's largest value is 16 to 19 in self-play and 28 to 30 in log replay (26 in
+`k_0169_2000`, with the cars and wrecks of the defaults of 2026-12-14), and the
 filter's largest advantage about 18 (`k_0151_1000`'s final model): 30 almost never binds there, and what it lets
 through costs the filter little (single rows of 75 to 150 cost `k_0154_1000` a tenth of its kept fraction, rows of
 200 and more nine tenths). After a change to the size of the rewards, to the discount or to how often a goal comes
@@ -301,7 +318,8 @@ before 2026-12-09 holds it in self-play steps, and one that is not finished is r
 (90 %) and NuRec's train scenes (10 %) beside self-play (75 B replay steps beside the 300 B of self-play: the 375 B
 of `train.total_timesteps`), and red lights
 counted by lane; since 2026-12-08 with a replay ego whose top speed covers its log, which made them run `k_0151_1000`'s
-(section 11). `config_set_reference_data` sets the first and the last back, and the twelve settings of the training's world
+(section 11); and since 2026-12-14 with at most a value of 30 paid at a truncation (user: "ok add this as default to run 170").
+`config_set_reference_data` sets the first and the last two back, and the twelve settings of the training's world
 below (plus `env.swerve_jerk_mps3`), which makes it self-play as the reference trains it:
 
 | Default here | The reference's value | What differs |
@@ -313,6 +331,7 @@ below (plus `env.swerve_jerk_mps3`), which makes it self-play as the reference t
 | `extensions.log_replay_valid_starts_only=true` | `false` | no replay episode starts off the road or right at its edge: 1.5 % of the nuPlan scenarios are not played (`docs/history/log_replay.md`, "Starts off the road") |
 | `extensions.log_replay_top_speed_covers_log=true` | `false` (the reference draws the replay ego's top speed like a self-play agent's) | the replay ego's top speed is at least 1.1 times its log's fastest speed, so its first step no longer brakes it in front of recorded cars (`sim/README.md`, "`top_speed_covers_log`"; `docs/history/log_replay.md`, "The slow car on the highway") |
 | `extensions.red_light_rule=lanes` | `lines` | which red lights count, in self-play and replay (`sim/README.md`, "Red lights by lane"); on the CARLA maps nearly as `lines`, in the nuPlan scenes only the lights of the ego's own way (0.9 % of the logged drivers violate one, by line 17 %); the evaluations keep the reference's check |
+| `extensions.truncation_value_max=30` | `null`: the critic's whole value | the most that a truncated step pays, so that a replay scene's value cannot run away through what its own end pays (section 4.2, with the warning to choose it anew when the rewards change); no bit differs until a value passes 30 |
 
 **The training's world.** Since 2026-12-13 the defaults have run `k_0163_1000`'s configuration (user: "ok add the 163 to the
 default then so that future runs all use this setting", section 11), which is `k_0151_1000`'s with three settings of the `env`

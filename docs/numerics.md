@@ -19,7 +19,9 @@ that number:
   the 8 domains of a 2-rank cluster job. `deterministic_trains_the_model_of_unpinned_workers` computes which it is.)
   For checks that compare models set `runtime.deterministic=true` (pinned, 3 % slower) or
   `runtime.pin_workers=false`: both give the same model on any CPUs. Neither covers the number of ranks, which always
-  changes the model.
+  changes the model. On a GPU that other programs use too, name `runtime.update_chunk_rows` as well: `auto` fits the chunks into the
+  memory that is free at the start, and their size changes last bits (2026-12-14: 32,768 rows beside another job and 65,536
+  alone gave two models).
 - These change last bits and nothing else: the env batch size and the update chunk size (rounding);
   `runtime.overlap_gradient_allreduce` (NCCL sums a buffer in an order that depends on how it is split into calls);
   `runtime.inference_head_on_tensor_cores`.

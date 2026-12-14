@@ -243,6 +243,11 @@ typedef struct SimEnvConfig {
     double reward_reverse SIM_DEFAULT(0.005);
     double reward_timestep SIM_DEFAULT(2.5e-05);
     double reward_overspeed SIM_DEFAULT(0.005);
+    /* Ours, not the reference's (user, 2026-12-14; sim/README.md "Gas and the comfort term"). false: the reference, the
+       comfort term counts a step whose longitudinal acceleration is beyond 3 m/s^2 either way. true: only one that brakes
+       so, and how hard a car speeds up is limited by its told cap alone (accel_scale_random_max). Cornering and the jerk
+       count as before, in both reward modes. The evaluations set it to false, so their comfort scores compare. */
+    bool comfort_ignores_gas SIM_DEFAULT(false);
     /* Ours, not the reference's (sim/README.md "CaRL reward mode"). carl: the reward_* keys above except reward_goal
        are not used (with carl_gigaflow_penalties and without reward_randomization reward_collision, reward_offroad
        and reward_stop_line are); the observation's reward coefficients are the carl_* strengths. */

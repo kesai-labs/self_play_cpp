@@ -539,6 +539,9 @@ TEST_CASE(the_c_acc_column_over_the_wider_range_equals_the_references) {
     config.accel_scale_random_max = {true, 3.0};
     check_identical(config, 13, 300, "range of the acceleration limit");
     CHECK_EQ(differing_steps_with_float16_transport(config, 14, 200), 0);
+    // and the comfort term that leaves such cars' gas out (ours; "Gas and the comfort term"): a part of the rewards
+    config.comfort_ignores_gas = true;
+    check_identical(config, 13, 200, "the comfort term without gas");
 }
 
 TEST_CASE(the_cars_options_equal_the_references) {

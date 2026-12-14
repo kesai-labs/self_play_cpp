@@ -46,15 +46,15 @@ constexpr const char *REFERENCE_DESIGN_OVERRIDES[] = {
     "extensions.fp8_kernels=emulated",
 };
 
-// The reference's training data and world as overrides: config_set_reference_data's fourteen keys, self-play only, red
-// lights by the reference's check, its cars and its wrecks. The defaults train with log replay since 2026-12-07, which
+// The reference's training data and world as overrides: config_set_reference_data's fifteen keys, self-play only, red
+// lights by the reference's check, its cars and its wrecks, the critic's whole value at a truncation. The defaults train with log replay since 2026-12-07, which
 // needs a scenario store: test_trainer_log_replay.cpp trains them with one.
 constexpr const char *REFERENCE_DATA_OVERRIDES[] = {
     "extensions.log_replay=false",            "extensions.red_light_rule=lines",      "env.brake_limit_random_max_mps2=null",
     "env.accel_scale_random_max=null",        "env.wreck_clear_share=0",              "env.steer_limit_random_max_rad=null",
     "env.lateral_limit_random_max_mps2=null", "env.grip_circle=false",                "env.rear_axle_random_max_ratio=null",
     "env.understeer_random_max_s2pm2=null",   "env.steer_lag_random_max_s=null",      "env.accel_lag_random_max_s=null",
-    "env.steer_offset_random_max_rad=null",   "env.obs_measured_motion=false",
+    "env.steer_offset_random_max_rad=null",   "env.obs_measured_motion=false",        "extensions.truncation_value_max=null",
 };
 
 // The tiny configuration with the reference's design and training data (and Muon, the trainer's only optimizer).
@@ -1167,19 +1167,20 @@ TEST_CASE(a_bound_on_the_value_paid_at_a_truncation_reaches_the_rollout) {
 }
 
 #ifdef SPC_TRAIN_BINARY
-// A run with the bound says so at its start, with the warning when the rewards are not the ones 30 was chosen for.
+// A run says at its start what a truncation pays at most, 30 by default (since 2026-12-14), with the warning when the rewards
+// are not the ones 30 was chosen for. With null it pays the critic's whole value and says nothing.
 TEST_CASE(a_run_says_its_bound_on_the_value_paid_at_a_truncation) {
     const char *bound_text = "truncations: a truncated step pays at most a value of 30 (extensions.truncation_value_max, "
                              "a number in units of reward)";
-    const BinaryRun plain = run_trainer_binary(fresh_dir("trainer_says_no_bound"), "");
+    const BinaryRun plain = run_trainer_binary(fresh_dir("trainer_says_no_bound"), "");  // the reference's settings: null
+    if (plain.exit_code != 0) test::note(plain.output);
     REQUIRE(plain.exit_code == 0);
     CHECK(plain.output.find("truncations:") == std::string::npos);
-    const BinaryRun bounded = run_trainer_binary(fresh_dir("trainer_says_bound"), "extensions.truncation_value_max=30");
+    const BinaryRun bounded = run_trainer_binary(fresh_dir("trainer_says_bound"), "", false);  // the defaults
     if (bounded.exit_code != 0) test::note(bounded.output);
     REQUIRE(bounded.exit_code == 0);
     CHECK(bounded.output.find(std::string(bound_text) + "\n") != std::string::npos);
-    const BinaryRun scaled = run_trainer_binary(fresh_dir("trainer_says_bound_warning"),
-                                                "extensions.truncation_value_max=30 env.reward_goal=3");
+    const BinaryRun scaled = run_trainer_binary(fresh_dir("trainer_says_bound_warning"), "env.reward_goal=3", false);
     if (scaled.exit_code != 0) test::note(scaled.output);
     REQUIRE(scaled.exit_code == 0);
     CHECK(scaled.output.find(std::string(bound_text) + "; WARNING: 30 was chosen for env.reward_goal=1,") != std::string::npos);

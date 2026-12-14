@@ -236,7 +236,8 @@ model in your plan even though it is so cheap. Why?"
 - **The trainings were sound.** 2,555 epochs each, no run-away values, the settings differ from `k_0162_1000`'s in the named keys
   alone. `k_0162_1000` itself is the odd one: in its second half its value loss jumps to 4.1 and its critic's gradient norm to
   280 (at most 0.7 and 46 in the others), and in its last 455 epochs its advantage filter keeps 13 % of the rows (22 to 27 % in the
-  six later runs), so its epochs end at 3.5 s against 4.2 to 4.7.
+  six later runs), so its epochs end at 3.5 s against 4.2 to 4.7. The cause is a replay value that ran away, found on 2026-12-14
+  (`advantage_filter.md`); `k_0166_1000` and `k_0167_1000` had small ones.
 - **What happened to the jobs.** `k_0165_1000` and `k_0167_1000` were preempted in `low` once and three times and went on.
   `k_0167_1000` was evaluated on nuPlan twice that way: the same scores to the last digit in all 1,118 scenarios. Job 15193
   (`k_0168_1000` on AlpaSim, commands as they are) crashed (below); its repeat 15244 waited for a whole node and was replaced
@@ -362,17 +363,27 @@ total setting so we need another training."
 User, 2026-12-14: "Now queue a training run with the fixes we made today based on 169. I think the main one was the smaller action
 space."
 
-- **What differs from `k_0169_2000`.** In the settings it records `env.swerve_jerk_mps3` alone, null in place of 15: 12 actions, not
-  16, and 4 m/s³ of lateral jerk at most. In the code since 6f81515 that a training runs, one thing: a replay ego starts with its
+- **What differs from `k_0169_2000`.** In the settings it records two things, so a difference between the two runs is not the action
+  space's alone: `env.swerve_jerk_mps3`, null in place of 15 (12 actions, not 16, and 4 m/s³ of lateral jerk at most), and
+  `extensions.truncation_value_max`, 30 in place of null (below). The second changes no bit until a replay value passes 30, which in
+  `k_0169_2000` it did: 7 epochs had a row that only such a value gives (`advantage_filter.md`). In the code since 6f81515 that a
+  training runs, one thing: a replay ego starts with its
   log's acceleration clipped at its own car's limits, no longer at -5 and 2.5 m/s² (`sim/README.md`, "The braking limit per agent"),
   which is another value in few starts. Seed 2000, 7 ranks and the rest of the command are the same.
 - **What differs in its evaluations:** the co-simulations hold the policy to the lateral limit it is told, `k_0169_2000`'s did not
   ("The lateral limit in the co-simulations" above). nuPlan's score does not move with that; CARLA's and AlpaSim's were not measured.
-- **The jobs** (scripts in `experiments/scratch/twelve_actions/`): from the clone at f6bd5a7, which the user had pulled, with no scratch
-  tree. The check 15353 on `rtx-01` builds it, puts its programs aside for the run and its evaluations, trains three epochs, compares
-  the recorded settings with `k_0169_2000`'s, and drives `k_0163_1000` and `k_0169_2000` (16 actions) in 6f81515's evaluation program and
-  the new one. Behind it the training 15354 with nuPlan and self-play, which also waits for two Town13 jobs of ours on `rtx-07`, and
-  behind that longest6 v2 15355, Town13 15356 and AlpaSim 15357.
+- **The jobs** (scripts in `experiments/scratch/twelve_actions/`): all from `experiments/scratch/trees/k_0170`, a `git archive` copy of
+  f6bd5a7. The check 15358 on `rtx-06`, without a GPU, builds it, runs the CPU tests, compares what the trainer would record with
+  `k_0169_2000`'s settings, and lets CARLA's policy server read a model with 12 and one with 16 actions. The GPU tests passed on this
+  commit on the dev PC. Behind the check the training 15359 with nuPlan and self-play, which also waits for two Town13 jobs of ours on
+  `rtx-07`, and behind that longest6 v2 15360, Town13 15361 and AlpaSim 15362. The check passed (3 min 32 s: no warning,
+  90 of 90 CPU tests, the swerves the only setting that differs). A first submission (15353 to 15357) was to run from the clone and
+  failed: its check waited 47 minutes for room on `rtx-01`, and by then the clone had moved on to the next commit.
+- **Submitted once more with the truncation cap** (user, the same evening: "ok add this as default to run 170"; the default of the trainer
+  since then, `docs/decisions.md`). 15359 had started at 18:30 and was cancelled after its first epoch, 15360 to 15362 with it; its folder
+  is `twelve_actions/k_0170_2000_15359_no_cap`. The run is 15365 (18:34, `rtx-07`), its evaluations 15366 to 15368, from the same tree and
+  programs. `submit_truncation_max30.sh` compared what the trainer would record with what check 15358 had passed: the cap alone, beside
+  the tag. wandb goes on with the run `k_0170_2000` that 15359 had opened.
 - **What to read in it:** whether anything is lost without the swerves (the runs that had them hardly used them: "The wider limits are
   hardly used" above), and the jams in self-play (21.8 % slow episodes in Town07 and 15.8 % in Town02 with `k_0169_2000`). It is one
   training: `k_0169_2000` and its parents lie 2 to 3 DS apart on longest6 v2 and 3 to 7 points of Town13's route completion, and no
