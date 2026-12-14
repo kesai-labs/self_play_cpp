@@ -307,10 +307,10 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **`k_0169_2000`: `k_0163_1000`'s wrecks with `k_0168_1000`'s car** (user, 2026-12-14; the code of 6f81515, so with
-  `swerve_jerk_mps3: 15.0`). Done but for AlpaSim (job 15252, waits for an 8-GPU node): level with both, fewest self-play infractions.
-  Open: its cars jam in self-play, in Town02 perhaps through the wreck rule (`docs/history/selfplay_loss.md`, the last item).
-  `docs/history/vehicle_dynamics.md`, the last section. `README.md`'s numbers follow AlpaSim's.
+- **`k_0170_2000`: today's defaults, `k_0169_2000` with 12 actions** (user, 2026-12-14; f6bd5a7). Queued: check 15353, training 15354
+  behind two Town13 jobs on `rtx-07`, longest6 v2, Town13, AlpaSim 15355 to 15357. `README.md`'s numbers follow it. Open from
+  `k_0169_2000`, level with both its parents: cars jam in self-play, in Town02 perhaps through the wreck rule
+  (`docs/history/selfplay_loss.md`, the last item). `docs/history/vehicle_dynamics.md`, the last section.
 
 Open, the newest first:
 

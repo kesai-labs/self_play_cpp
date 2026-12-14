@@ -322,8 +322,8 @@ total setting so we need another training."
 - **What to read in it:** AlpaSim's km per at-fault incident (33 with the rear axle, 13 without), Town13's narrow roads
   (`k_0164_1000` failed there, `k_0168_1000` did not) and its cars behind a turn (`k_0163_1000` passed 91 %), self-play's agents
   that leave the road (`k_0168_1000` had 31 in a million, the others 6 to 13).
-- **What came of it** (2026-12-14: training, nuPlan and self-play in job 15249, 3 h 48 min on `rtx-01`; longest6 v2 15250, Town13 15251;
-  AlpaSim, 15252, was still waiting for a whole node). One training, with another seed than the two it combines, so every
+- **What came of it** (2026-12-14: training, nuPlan and self-play in job 15249, 3 h 48 min on `rtx-01`; longest6 v2 15250, Town13 15251,
+  AlpaSim 15252). One training, with another seed than the two it combines, so every
   difference holds the seed too. The training was sound: value loss at most 0.34, the critic's gradient norm at most 16, final
   return 5.86 (`k_0163_1000` 6.29, `k_0168_1000` 4.92). Scripts: `experiments/scratch/run_0169/` on `bernhard-jaeger-kesai`.
 
@@ -337,6 +337,7 @@ total setting so we need another training."
   | Town13 runs completed, off the route | 19, 39 | 13, 45 | 22, 31 | 18, 40 |
   | Town13's blocking cars passed | 98 of 118, 83 % | 83 of 100, 83 % | 147 of 162, 91 % | 60 of 77, 78 % |
   | Town13 ends on narrow roads, the other seven's rates give | 8, 14.4 | 9, 11.4 | 12, 20.3 | 6, 11.3 |
+  | AlpaSim with the corrected steering, km per at-fault incident | 0.9424, 20.2 | 0.9613, 27.4 | 0.9369, 13.6 | 0.9629, 11.8 |
 
   - *No benchmark tells it from its two parents:* against `k_0163_1000` and `k_0168_1000` -0.001 and +0.000 +- 0.004 on nuPlan reactive,
     +0.000 +- 0.006 and +0.010 +- 0.006 non-reactive, -3.4 +- 3.6 and +1.6 +- 4.2 DS on longest6 v2, -7 +- 12 and +3 +- 9 points of
@@ -355,3 +356,24 @@ total setting so we need another training."
   keeps the other nine keys of `k_0168_1000`'s car and leaves `env.swerve_jerk_mps3` at `null` (12 actions); the option remains
   temporarily so `k_0167_1000`, `k_0168_1000` and `k_0169_2000` still load, and is marked for removal (`AGENTS.md` section 12,
   `docs/decisions.md`).
+
+## The defaults without the swerves and their run, `k_0170_2000`
+
+User, 2026-12-14: "Now queue a training run with the fixes we made today based on 169. I think the main one was the smaller action
+space."
+
+- **What differs from `k_0169_2000`.** In the settings it records `env.swerve_jerk_mps3` alone, null in place of 15: 12 actions, not
+  16, and 4 m/s³ of lateral jerk at most. In the code since 6f81515 that a training runs, one thing: a replay ego starts with its
+  log's acceleration clipped at its own car's limits, no longer at -5 and 2.5 m/s² (`sim/README.md`, "The braking limit per agent"),
+  which is another value in few starts. Seed 2000, 7 ranks and the rest of the command are the same.
+- **What differs in its evaluations:** the co-simulations hold the policy to the lateral limit it is told, `k_0169_2000`'s did not
+  ("The lateral limit in the co-simulations" above). nuPlan's score does not move with that; CARLA's and AlpaSim's were not measured.
+- **The jobs** (scripts in `experiments/scratch/twelve_actions/`): from the clone at f6bd5a7, which the user had pulled, with no scratch
+  tree. The check 15353 on `rtx-01` builds it, puts its programs aside for the run and its evaluations, trains three epochs, compares
+  the recorded settings with `k_0169_2000`'s, and drives `k_0163_1000` and `k_0169_2000` (16 actions) in 6f81515's evaluation program and
+  the new one. Behind it the training 15354 with nuPlan and self-play, which also waits for two Town13 jobs of ours on `rtx-07`, and
+  behind that longest6 v2 15355, Town13 15356 and AlpaSim 15357.
+- **What to read in it:** whether anything is lost without the swerves (the runs that had them hardly used them: "The wider limits are
+  hardly used" above), and the jams in self-play (21.8 % slow episodes in Town07 and 15.8 % in Town02 with `k_0169_2000`). It is one
+  training: `k_0169_2000` and its parents lie 2 to 3 DS apart on longest6 v2 and 3 to 7 points of Town13's route completion, and no
+  benchmark tells them apart.

@@ -229,6 +229,12 @@ approval of exactly this:
   `rtx-06` alone while `rtx-04` and `rtx-07` stood idle: "lets them run on any node is that they finiish faster") those evaluations of
   `k_0163_1000` and `k_0169_2000` on any node, CPU only, in `low`, where every `dev` job goes first, not on `rtx-03`: jobs 15326 to
   15328, 15335 to 15352 (`docs/history/town13_val.md`, "Turn gates, the goals' lanes, ...");
+- (user, 2026-12-14: "Now queue a training run with the fixes we made today based on 169. I think the main one was the smaller action
+  space.", and "I pulled on the cluster") the full run `k_0170_2000`: the defaults of the clone's f6bd5a7 with no setting named, and
+  `k_0169_2000`'s command (seed 2000, 7 ranks in `dev` on any node but `rtx-03`, nuPlan and self-play in the job), behind its check
+  job on `rtx-01`, and its evaluations, all reporting. The check puts that commit's programs aside for all of them, so the clone can
+  move on (`experiments/scratch/twelve_actions/`: `check.sbatch`, `submit.sh`). Jobs 15353 (check), 15354 (run, which also waits for two
+  Town13 jobs of ours to leave `rtx-07`), 15355 to 15357 (longest6 v2, Town13, AlpaSim);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
