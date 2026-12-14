@@ -27,6 +27,11 @@ Environment variables (the server reads the shadow env's COSIM_* itself, src/cos
                                route of Town12 and Town13, static.prop.mesh; without dirt debris) go to the policy
                                as standing partners: the policy's maps hold a parking lane as road, so what stands
                                there stands on its road. Default 0 (eval/README.md, "CARLA Town13 validation")
+  COSIM_PARKED_HORIZON_S       seconds: a parked vehicle goes to the policy only when the ego could be at it within
+                               this time, from its speed and with its strongest acceleration (_parked_reach_m).
+                               Parked is what stands and touches no driving lane (_is_parked), whatever CARLA calls
+                               it. Unset or empty (default): at any distance (eval/README.md, "Parked vehicles out of
+                               the ego's reach are not sent")
   COSIM_OPEN_DOORS             Leaderboard 2.0 only. 1 (default): the open door of a vehicle (the scenario
                                VehicleOpensDoorTwoWays opens one of a parked car beside the ego's lane) goes to the
                                policy as a standing partner of its own beside the vehicle, with CaRL's box of a door.
@@ -39,8 +44,8 @@ Environment variables (the server reads the shadow env's COSIM_* itself, src/cos
   COSIM_DEBUG_CARLA_VIEW=/dir  a CARLA chase-camera mp4 per route
 
 Not in the reference (eval/README.md): its two agents in one file (their messages: tests/cosim/test_carla_agent.py),
-COSIM_STATIC_PROPS, COSIM_PARKED_CARS and COSIM_OPEN_DOORS; the CARLA readouts are the reference's carla_bridge.py
-functions, kept as they were.
+COSIM_STATIC_PROPS, COSIM_PARKED_CARS, COSIM_PARKED_HORIZON_S and COSIM_OPEN_DOORS; the CARLA readouts are the
+reference's carla_bridge.py functions, kept as they were.
 """
 
 import math
@@ -103,6 +108,11 @@ PARKED_MESH_HALF_SIZES_M = {
     "SM_ChargerParked": (2.504, 1.049),
     "SM_VolkswagenT2_2021_Parked": (2.221, 0.939),
 }
+PARKED_HORIZON_VARIABLE = "COSIM_PARKED_HORIZON_S"
+PARKED_MAX_SPEED_MPS = 0.1  # a vehicle slower than this stands
+PARKED_CACHE_TURN_DEG = 1.0  # a vehicle that turned by more is tested against the lanes again
+ACCEL_LIMIT_VARIABLE = "COSIM_ACCEL_LIMIT_MPS2"  # the policy server's: the ego's strongest acceleration
+DEFAULT_ACCEL_LIMIT_MPS2 = 2.5  # the server's without it
 OPEN_DOORS_VARIABLE = "COSIM_OPEN_DOORS"
 # CARLA has no query for a door's state. CaRL's scenario_runner therefore keeps, in its CarlaDataProvider, which door
 # its scenarios opened: {vehicle id: carla.VehicleDoor}, written by the behaviour OpenVehicleDoor and never taken
@@ -235,7 +245,7 @@ def static_prop_box(actor):
     return tf.transform(offset), yaw_deg, half_length, half_width, box.extent.z
 
 
-def static_prop_on_lane(center, yaw_deg, half_length, half_width, carla_map, lane_type):
+def box_on_lane(center, yaw_deg, half_length, half_width, carla_map, lane_type):
     """True when the box's centre or one of its corners lies on a lane of the carla.LaneType."""
     yaw = math.radians(yaw_deg)
     cos, sin = math.cos(yaw), math.sin(yaw)
@@ -484,6 +494,17 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
             )
         self.parked_cars = parked_cars == "1"
         self._static_prop_on_lane = {}  # actor id -> (x, y of the test, on a lane whose props are sent)
+        parked_horizon = os.environ.get(PARKED_HORIZON_VARIABLE, "")
+        self.parked_horizon_s = None  # parked vehicles are sent at any distance
+        if parked_horizon:
+            try:
+                self.parked_horizon_s = float(parked_horizon)
+            except ValueError:
+                self.parked_horizon_s = math.nan
+            if not (math.isfinite(self.parked_horizon_s) and self.parked_horizon_s > 0.0):
+                raise RuntimeError(f"{PARKED_HORIZON_VARIABLE}={parked_horizon!r}: set it to a positive number of seconds")
+        self.accel_limit_mps2 = float(os.environ.get(ACCEL_LIMIT_VARIABLE) or DEFAULT_ACCEL_LIMIT_MPS2)
+        self._off_driving_lanes = {}  # actor id -> (x, y, yaw of the test, its box touches no driving lane)
         open_doors = os.environ.get(OPEN_DOORS_VARIABLE, "1")
         if open_doors not in ("0", "1"):
             raise RuntimeError(f"{OPEN_DOORS_VARIABLE}={open_doors!r}: set it to 1 (open doors are sent) or 0")
@@ -570,7 +591,9 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
     def _nearby_partner_rows(self):
         """PARTNER_ROWs of the vehicles and walkers nearest to the ego; among them, each by its own distance, the
         open doors of vehicles (COSIM_OPEN_DOORS, on unless 0), with COSIM_STATIC_PROPS=1 the static props on a
-        driving lane and with COSIM_PARKED_CARS=1 those on a parking lane; at most the server's partner slots."""
+        driving lane and with COSIM_PARKED_CARS=1 those on a parking lane; at most the server's partner slots. With
+        COSIM_PARKED_HORIZON_S a parked vehicle out of the ego's reach is left out; one with an open door is none, since
+        somebody is at it."""
         ego_loc = self.vehicle.get_location()
         open_doors = self._open_door_names()
         candidates = []  # (distance to the ego, PARTNER_KIND_*, actor)
@@ -579,6 +602,8 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
                 continue
             is_prop = (self.static_props or self.parked_cars) and a.type_id.startswith(STATIC_PROP_TYPE)
             if not (is_prop or "vehicle" in a.type_id or "walker.pedestrian" in a.type_id):
+                continue
+            if is_prop and STATIC_PROP_SKIPPED_TYPE in a.type_id:
                 continue
             loc = a.get_location()
             # scenario_runner parks pending scenario actors 50-500 m underground at the ego's own waypoint
@@ -589,10 +614,13 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
                 door_distance = open_door_center(a, open_doors[a.id]).distance(ego_loc)
                 candidates.append((door_distance, PARTNER_KIND_DOOR, a))
         candidates.sort(key=lambda item: item[0])
+        parked_reach_m = self._parked_reach_m()
         rows = []
-        for _, kind, a in candidates:
+        for distance, kind, a in candidates:
             if len(rows) == self.partner_slots:
                 break
+            if distance > parked_reach_m and a.id not in open_doors and self._is_parked(a, kind):
+                continue
             if kind == PARTNER_KIND_ACTOR:
                 rows.append(partner_row(a))
             elif kind == PARTNER_KIND_DOOR:
@@ -603,6 +631,39 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
                     rows.append(row)
         return rows
 
+    def _parked_reach_m(self):
+        """How far the ego could get within COSIM_PARKED_HORIZON_S; any distance without it."""
+        if self.parked_horizon_s is None:
+            return math.inf
+        v = self.vehicle.get_velocity()
+        return (math.hypot(v.x, v.y) + 0.5 * self.accel_limit_mps2 * self.parked_horizon_s) * self.parked_horizon_s
+
+    def _is_parked(self, actor, kind):
+        """Whether a vehicle, or a prop that is sent as one, stands with its whole box beside the driving lanes: on a
+        parking lane, a shoulder or off the road. Nobody who keeps to the lanes meets it. A walker never is. The lane test
+        is kept per actor until it moves or turns."""
+        if "walker.pedestrian" in actor.type_id:
+            return False
+        v = actor.get_velocity()
+        if math.hypot(v.x, v.y) > PARKED_MAX_SPEED_MPS:
+            return False
+        if kind == PARTNER_KIND_PROP:
+            box = static_prop_box(actor)
+            if box is None:
+                return False
+            center, yaw_deg, half_length, half_width, _ = box
+        else:
+            tf, extent = actor.get_transform(), actor.bounding_box.extent
+            center, yaw_deg = tf.transform(actor.bounding_box.location), tf.rotation.yaw
+            half_length, half_width = extent.x, extent.y
+        cached = self._off_driving_lanes.get(actor.id)
+        moved = cached is None or math.hypot(center.x - cached[0], center.y - cached[1]) > STATIC_PROP_LANE_CACHE_MOVE_M
+        if moved or abs(yaw_deg - cached[2]) > PARKED_CACHE_TURN_DEG:
+            on_lane = box_on_lane(center, yaw_deg, half_length, half_width, self.cmap, carla.LaneType.Driving)
+            cached = (center.x, center.y, yaw_deg, not on_lane)
+            self._off_driving_lanes[actor.id] = cached
+        return cached[3]
+
     def _open_door_names(self):
         """{vehicle id: name of its open door (a carla.VehicleDoor's: FL, FR, RL, RR)} of the leaderboard's record;
         empty with COSIM_OPEN_DOORS=0 and where no scenario opens a door. An entry outlives its vehicle."""
@@ -611,12 +672,9 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
         return {vehicle_id: door.name for vehicle_id, door in getattr(CarlaDataProvider, OPEN_DOOR_REGISTRY).items()}
 
     def _static_prop_row(self, actor):
-        """The prop's PARTNER_ROW, or None for dirt, a prop without a box and a prop off the lanes whose props are
-        sent (COSIM_STATIC_PROPS: driving lanes, COSIM_PARKED_CARS: parking lanes). The lane test is kept per actor
-        until the prop moves (a scenario lifts its props from underground into place, and a prop that was hit rolls
-        away)."""
-        if STATIC_PROP_SKIPPED_TYPE in actor.type_id:
-            return None
+        """The prop's PARTNER_ROW, or None for a prop without a box and a prop off the lanes whose props are sent
+        (COSIM_STATIC_PROPS: driving lanes, COSIM_PARKED_CARS: parking lanes). The lane test is kept per actor until the
+        prop moves (a scenario lifts its props from underground into place, and a prop that was hit rolls away)."""
         box = static_prop_box(actor)
         if box is None:
             return None
@@ -629,7 +687,7 @@ class CosimAgent(autonomous_agent.AutonomousAgent):
             if self.parked_cars:
                 lane_types.append(carla.LaneType.Parking)
             on_lane = any(
-                static_prop_on_lane(center, yaw_deg, half_length, half_width, self.cmap, kind) for kind in lane_types
+                box_on_lane(center, yaw_deg, half_length, half_width, self.cmap, kind) for kind in lane_types
             )
             cached = (center.x, center.y, on_lane)
             self._static_prop_on_lane[actor.id] = cached

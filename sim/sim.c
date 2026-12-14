@@ -2388,6 +2388,18 @@ int sim_cosim_set_agent_goals(SimVecEnv *vec, int agent_idx, int count, const fl
     return 0;
 }
 
+int sim_cosim_find_goal_lane(SimVecEnv *vec, float gx, float gy, float gdir_x, float gdir_y) {
+    Drive *env = sim_cosim_env(vec);
+    if (!isfinite(gx) || !isfinite(gy)) {
+        return -1;
+    }
+    float snap_x, snap_y;
+    sim_enter(vec, 0);
+    int lane = find_goal_lane(env, gx - env->world_mean_x, gy - env->world_mean_y, gdir_x, gdir_y, &snap_x, &snap_y);
+    sim_leave();
+    return lane;
+}
+
 int sim_cosim_set_agent_goal_lanes(SimVecEnv *vec, int agent_idx, int count, const int *lanes, char *error,
                                    size_t error_capacity) {
     Drive *env = sim_cosim_env(vec);

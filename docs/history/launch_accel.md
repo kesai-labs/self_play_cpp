@@ -4,7 +4,7 @@ A log (`docs/history/README.md`). 2026-12-14, on `bernhard-jaeger-kesai`. The us
 6 m/s² ("I want my policy to be able to access the full action space of real cars in some sense") and asked: "Do you agree with the
 following analysis. If so what would you propose to improve things". Scripts, tables (`results.txt`) and how to run
 them: `experiments/scratch/launch_accel/README.md`. What was built of the proposal the same day is at the end: `env.comfort_ignores_gas`,
-off by default, no run yet.
+off by default, and its run, `k_0171_2000`.
 
 ## What was found
 
@@ -90,7 +90,8 @@ every launch; a calm car that keeps it in reserve would need the threshold itsel
 
 The user, to the answer on nuPlan above, which ended with two questions, whether the gas may leave the comfort term although that goes
 beyond the decision of 2026-12-11 and whether the check on the dev PC should run: "Implement this as an ablation turned off by default."
-Read as: the option, off. Neither the check nor a run is ordered.
+Read as: the option, off. The run came with the user's next word: "I pulled on the cluster. Can you queue 171 ablation with the comfort
+ignores gas ablation?"
 
 - **What it is:** `sim/README.md`, "Gas and the comfort term". The agent's choices: a switch and not a second bound, because the told cap
   already is one; by the sign of the acceleration; in both reward modes; not told to the policy, so the network keeps its inputs; and the
@@ -102,10 +103,15 @@ Read as: the option, off. Neither the check nor a run is ordered.
   training with log replay give the old programs' model to the byte with the key off; with it on, the first epoch, which the same policy
   drives, differs in the comfort numbers and what follows from the rewards alone; and a state trained without the key continues with it.
   The simulator executes 1.3 instructions more per agent step (0.008 %; the key is one more field read), too little for a timing to show.
-- **Its run** would be `k_0170_2000`'s command (seed 2000, 7 ranks; as it runs since the evening of 2026-12-14, job 15365, with
-  `extensions.truncation_value_max=30`: `submit_truncation_max30.sh` in the cluster's `experiments/scratch/twelve_actions/`) with
-  `env.comfort_ignores_gas=true`, from a commit that has the key: the one difference between the two. The continued training of point 1 is
-  no longer proposed as a first step. If launches stayed slow there it would prove nothing (the critic that learned the penalty), and if
+- **Its run, `k_0171_2000`** (queued 2026-12-14): `k_0170_2000`'s command (seed 2000, 7 ranks; as it runs since that evening, job 15365,
+  with `extensions.truncation_value_max=30`: `submit_truncation_max30.sh` in the cluster's `experiments/scratch/twelve_actions/`) with
+  `env.comfort_ignores_gas=true`, the one difference between the two: `k_0170_2000` runs f6bd5a7, this one a copy of bd523ca, and of what a
+  training runs only this key and the default of 30 differ between them. Jobs 15369 (check: build, CPU tests, the recorded settings
+  against `k_0170_2000`'s), 15370 (training, nuPlan, self-play), 15371 to 15373 (longest6 v2, Town13, AlpaSim) and 15374 (longest6 v2 told
+  4.2 m/s², no report). It trains on `rtx-04` since 18:59. Its first epoch has every logged value of `k_0170_2000`'s but the comfort
+  numbers and what is computed from the rewards, so the pair differs in the key alone at full scale too. Scripts:
+  `experiments/scratch/comfort_ignores_gas/` there, `.../cluster/` here. The continued training of point 1 was
+  not run first. If launches stayed slow there it would prove nothing (the critic that learned the penalty), and if
   they got faster the same full run would follow.
 - **What to expect of it** (user: "we would expect the model to learn how to accelerate harder or drive fasteR?"): harder launches of cars
   told more than 3 m/s², and no higher speed. Below 3, where every car uses its cap in full, a stronger engine does not make a car of the

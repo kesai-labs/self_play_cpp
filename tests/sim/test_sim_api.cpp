@@ -993,6 +993,68 @@ TEST_CASE(a_cosim_schedules_the_first_light_states_only_and_keeps_those_it_is_se
     CHECK_EQ(sim_map_cache_live_count(), 0);
 }
 
+// The lane a co-simulation asks for before it sends a route's goals (cosim_route_lanes.hpp corrects it) is the one the
+// simulator gives them, and asking changes nothing.
+TEST_CASE(the_lane_found_for_a_goal_is_the_one_the_goal_gets) {
+    SimEnvConfig config = small_config(1);
+    config.num_maps = 1;
+    const std::vector<std::string> maps = {reference_map("opendrive__Town01.bin")};
+    const SimCosimSettings carla{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 1.0,
+                                 .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0,
+                                 .understeer_s2pm2 = 0.0};
+    std::string error;
+    Buffers buffers(config);
+    SimVecEnv *vec = create_cosim_vec_env(config, maps, 3, carla, buffers, &error);
+    REQUIRE(vec != nullptr);
+    sim_vec_env_reset(vec, nullptr);
+    float x = 0.0f, y = 0.0f, z = 0.0f, heading = 0.0f, length = 0.0f, width = 0.0f;
+    int id = 0;
+    sim_cosim_active_agent_states(vec, &x, &y, &z, &heading, &id, &length, &width);
+    // at the ego, 4 m to either side of it and off every road; along its heading, against it, across it and without one
+    const float ahead_x = std::cos(heading), ahead_y = std::sin(heading);
+    std::vector<float> gx, gy, gdir_x, gdir_y;
+    for (float left : {0.0f, 4.0f, -4.0f, 300.0f}) {
+        for (const auto &[along, across] : {std::pair{1.0f, 0.0f}, std::pair{-1.0f, 0.0f}, std::pair{0.0f, 1.0f}, std::pair{0.0f, 0.0f}}) {
+            gx.push_back(x - left * ahead_y);
+            gy.push_back(y + left * ahead_x);
+            gdir_x.push_back(along * ahead_x - across * ahead_y);
+            gdir_y.push_back(along * ahead_y + across * ahead_x);
+        }
+    }
+    const int count = static_cast<int>(gx.size());
+    REQUIRE(count <= SIM_TEST_GOAL_CAPACITY);
+    const std::vector<float> gz(gx.size(), z);
+    char message[SIM_ERROR_CAPACITY] = {};
+    REQUIRE(sim_cosim_set_agent_goals(vec, 0, count, gx.data(), gy.data(), gz.data(), gdir_x.data(), gdir_y.data(), message,
+                                      sizeof message)
+            == 0);
+    SimTestAgentGoals before{}, after{};
+    sim_test_agent_goals(vec, 0, 0, &before);
+    std::set<int> lanes;
+    for (int g = 0; g < count; ++g) {
+        const size_t at = static_cast<size_t>(g);
+        CHECK_EQ(sim_cosim_find_goal_lane(vec, gx[at], gy[at], gdir_x[at], gdir_y[at]), before.lane[g]);
+        lanes.insert(before.lane[g]);
+    }
+    CHECK(lanes.size() > 2 && lanes.contains(-1));  // the two directions of the road, and none
+    CHECK_EQ(sim_cosim_find_goal_lane(vec, NAN, gy[0], 1.0f, 0.0f), -1);
+    sim_test_agent_goals(vec, 0, 0, &after);
+    CHECK(std::memcmp(&before, &after, sizeof before) == 0);
+    // what set_agent_goal_lanes is given replaces it, but for -1
+    std::vector<int> given(gx.size(), -1);
+    given[0] = before.lane[1];
+    REQUIRE(sim_cosim_set_agent_goal_lanes(vec, 0, count, given.data(), message, sizeof message) == 0);
+    sim_test_agent_goals(vec, 0, 0, &after);
+    CHECK_EQ(after.lane[0], before.lane[1]);
+    for (int g = 1; g < count; ++g) CHECK_EQ(after.lane[g], before.lane[g]);
+    CHECK_EQ(sim_cosim_set_agent_goal_lanes(vec, 0, count - 1, given.data(), message, sizeof message), -1);
+    given[0] = 1 << 30;
+    CHECK_EQ(sim_cosim_set_agent_goal_lanes(vec, 0, count, given.data(), message, sizeof message), -1);
+    CHECK(contains(message, "is no drivable lane"));
+    sim_vec_env_destroy(vec);
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}
+
 // The constants the co-sims read through the binding (env_binding.h module constants): constants.h's floats as
 // doubles.
 TEST_CASE(the_cosim_constants_are_the_bindings) {

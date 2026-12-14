@@ -10,8 +10,9 @@ route and tick messages to the server, the same controls back to the leaderboard
 leaderboard plain, and with telemetry and the camera. Plus: the leaderboard must be named, and the agent and its link
 import nothing beyond CARLA's API, numpy and the standard library, in Python 3.7's grammar (carla_garage's env).
 
-Not in the replaced agents: COSIM_STATIC_PROPS=1 adds the static props on a driving lane to a tick's partners, and on
-Leaderboard 2.0 the open door of a vehicle is a partner of its own unless COSIM_OPEN_DOORS=0. And one difference in
+Not in the replaced agents: COSIM_STATIC_PROPS=1 adds the static props on a driving lane to a tick's partners,
+COSIM_PARKED_CARS=1 those on a parking lane, COSIM_PARKED_HORIZON_S leaves out parked vehicles that the ego cannot soon be
+at, and on Leaderboard 2.0 the open door of a vehicle is a partner of its own unless COSIM_OPEN_DOORS=0. And one difference in
 the golden cases themselves (2026-12-10, written by the golden update mode): the route message leaves out the stop
 waypoints the leaderboard cannot score, 3 of the stand-in world's 5 (light_stop_waypoints).
 """
@@ -393,6 +394,110 @@ def test_leaderboard_2_needs_the_record_of_open_doors():
 def test_the_open_doors_setting_must_be_0_or_1(value):
     with pytest.raises(RuntimeError, match="COSIM_OPEN_DOORS"):
         carla_stub.drive(AGENT, 2, environment={"COSIM_LEADERBOARD": "2", "COSIM_OPEN_DOORS": value})
+
+
+def parked_tick_partners(monkeypatch, horizon, ego_speed=1.0, ticks=2, open_doors=None, prepare=None, accel_limit=None):
+    """Per tick {actor id: row} with COSIM_PARKED_HORIZON_S and both prop settings, for an ego that comes from x = 92, in a
+    world where the parked car's mesh stands at x = 98, 6 and then 5 m from an ego at 1 m/s, and these at x = 132 to 135:
+    STANDING["off"], a car beside the road; "touching", one whose box reaches 0.3 m into lane 1; "in lane", one in lane 1;
+    "walker", beside the road. The stub's other actors move."""
+    monkeypatch.setitem(carla_stub.SERVER_CONFIG, "partner_slots", 20)
+
+    def stand(actor):
+        actor.get_velocity = lambda: carla_stub.Vector3D(0.0, 0.0, 0.0)
+
+    def prepare_world(world):
+        for actor_id, type_id, y in STANDING.values():
+            world.actors.append(carla_stub.Actor(world, actor_id, type_id, 132.0 + actor_id % 10, y, wheels=4))
+            stand(world.actors[-1])
+        stand(next(actor for actor in world.actors if actor.id == PARKED_CAR))
+        world.ego.speed = ego_speed
+        if prepare is not None:
+            prepare(world)
+
+    environment = {"COSIM_LEADERBOARD": "2", "COSIM_STATIC_PROPS": "1", "COSIM_PARKED_CARS": "1"}
+    if horizon is not None:
+        environment["COSIM_PARKED_HORIZON_S"] = horizon
+    if accel_limit is not None:
+        environment["COSIM_ACCEL_LIMIT_MPS2"] = accel_limit
+    record = carla_stub.drive(
+        AGENT, 2, ticks=ticks, environment=environment, open_doors=open_doors, prepare_world=prepare_world
+    )
+    sent = [r["message"]["snapshot"]["partners"] for r in record["requests"] if r["message"]["type"] == "tick"]
+    assert len(sent) == ticks
+    return [{int(row[-1]): row for row in partners} for partners in sent]
+
+
+STANDING = {  # name -> (actor id, type, y): lane 1 reaches from y = 0 to 3.5
+    "off": (170, "vehicle.seat.leon", 6.0), "touching": (171, "vehicle.seat.leon", 4.2),
+    "in lane": (172, "vehicle.seat.leon", 1.75), "walker": (173, "walker.pedestrian.0003", 8.0),
+}
+
+
+@pytest.mark.parametrize("horizon", [None, ""])
+def test_parked_vehicles_are_sent_at_any_distance_unless_a_horizon_is_set(monkeypatch, horizon):
+    for partners in parked_tick_partners(monkeypatch, horizon):
+        assert {PARKED_CAR} | {actor_id for actor_id, *_ in STANDING.values()} <= set(partners)
+
+
+def test_a_parked_vehicle_is_sent_when_the_ego_could_soon_be_at_it_and_everything_else_always(monkeypatch):
+    """COSIM_PARKED_HORIZON_S: a vehicle, or a prop that is sent as one, that stands and touches no driving lane goes to the
+    server only within what the ego covers in that time, at 1 m/s and then 2.5 m/s^2 faster every second: 14 m in 3 s,
+    2 m in 1 s, 51 m in 6 s. One that stands in a lane or reaches into it, one that moves, and a walker always go, and their
+    rows are what they are without the setting."""
+    everything = parked_tick_partners(monkeypatch, None)
+    for horizon, hidden in (("3", {170}), ("1", {170, PARKED_CAR}), ("6", set())):
+        for tick, partners in enumerate(parked_tick_partners(monkeypatch, horizon)):
+            assert set(everything[tick]) - set(partners) == hidden
+            assert all(everything[tick][actor_id] == row for actor_id, row in partners.items())
+
+
+def test_the_reach_grows_with_the_ego_s_speed_and_its_strongest_acceleration(monkeypatch):
+    """In 2 s the ego covers 25 m from 10 m/s, at x = 102 and with the car 30 m ahead, and 35 m from 15 m/s, at x = 107 and
+    with the car 25 m ahead; in 5 s 36 m from 1 m/s, or 52 m with the 3.75 m/s^2 that the server can be told."""
+    for speed, sent in ((10.0, False), (15.0, True)):
+        partners = parked_tick_partners(monkeypatch, "2", ego_speed=speed, ticks=1)[0]
+        assert (170 in partners) == sent
+        assert PARKED_CAR in partners  # just passed, 5 and 10 m away
+    assert 170 not in parked_tick_partners(monkeypatch, "5", ticks=1)[0]
+    assert 170 not in parked_tick_partners(monkeypatch, "5", ticks=1, accel_limit="")[0]
+    assert 170 in parked_tick_partners(monkeypatch, "5", ticks=1, accel_limit="3.75")[0]
+
+
+def test_a_vehicle_with_an_open_door_is_not_parked(monkeypatch):
+    partners = parked_tick_partners(monkeypatch, "3", open_doors={170: "FL"})
+    assert all({170, -170} <= set(rows) for rows in partners)
+
+
+def test_a_parked_vehicle_that_drives_off_or_is_moved_is_looked_at_again(monkeypatch):
+    """The lane test is kept while the vehicle stands where it stood and as it stood."""
+
+    def prepare(world):
+        by_id = {actor.id: actor for actor in world.actors}
+        starts, moved, turned = by_id[170], by_id[171], by_id[172]
+        starts.get_velocity = lambda: carla_stub.Vector3D(0.5 if world.tick_count >= 2 else 0.0, 0.0, 0.0)  # in its place
+        here, there = carla_stub.Location(140.0, 1.75, 0.0), carla_stub.Location(140.0, 6.0, 0.0)
+        moved.get_location = lambda: there if world.tick_count >= 2 else here  # out of the lane
+        # 4.8 x 2.0 m, its centre 2.3 m from the lane's edge: across the road it reaches into the lane
+        turned.get_transform = lambda: carla_stub.Transform(
+            carla_stub.Location(142.0, 5.8, 0.0), carla_stub.Rotation(yaw=90.0 if world.tick_count >= 2 else 0.0)
+        )
+
+    first, second = parked_tick_partners(monkeypatch, "3", prepare=prepare)
+    assert {170, 171, 172} & set(first) == {171}
+    assert {170, 171, 172} & set(second) == {170, 172}
+
+
+def test_dirt_out_of_the_ego_s_reach_has_no_box_to_ask_for(monkeypatch):
+    """The dirt on lane 1 (152) is never sent, and its box was not measured: the parked test must not ask for it."""
+    for partners in parked_tick_partners(monkeypatch, "0.5", ego_speed=0.0):
+        assert 152 not in partners
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "nan", "inf", "3 s"])
+def test_the_parked_horizon_must_be_a_positive_number(monkeypatch, value):
+    with pytest.raises(RuntimeError, match="COSIM_PARKED_HORIZON_S"):
+        parked_tick_partners(monkeypatch, value)
 
 
 def test_an_open_door_without_a_box_is_refused():

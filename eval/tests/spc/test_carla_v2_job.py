@@ -22,7 +22,7 @@ NOT_INHERITED = {
     "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
     "COSIM_SLIP_FORWARD_ONLY", "COSIM_STOP_SIGN_LANE_LINES", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2",
     "COSIM_GOAL_RADIUS_M", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_STEER_LIMIT_RAD", "COSIM_LATERAL_LIMIT_MPS2",
-    "COSIM_ROUTE_GOAL_LANES", "COSIM_GATE_GOAL_RADIUS_M",
+    "COSIM_ROUTE_GOAL_LANES", "COSIM_GATE_GOAL_RADIUS_M", "COSIM_PARKED_HORIZON_S",
     "COSIM_VRU_SIZE_PAD_M",
     "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
     "RESULT_FOLDER_FILE",
@@ -178,6 +178,7 @@ def carla_v2_job(tmp_path):
         "            f\"cuda={os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>')}|\"\n"
         "            f\"props={os.environ.get('COSIM_STATIC_PROPS', '<unset>')}|\"\n"
         "            f\"parked={os.environ.get('COSIM_PARKED_CARS', '<unset>')}|\"\n"
+        "            f\"parked_horizon={os.environ.get('COSIM_PARKED_HORIZON_S', '<unset>')}|\"\n"
         "            f\"doors={os.environ.get('COSIM_OPEN_DOORS', '<unset>')}|\"\n"
         "            f\"reverse={os.environ.get('COSIM_PEDAL_REVERSE', '<unset>')}|\"\n"
         "            f\"slip={os.environ.get('COSIM_SLIP_FORWARD_ONLY', '<unset>')}|\"\n"
@@ -1238,41 +1239,51 @@ def test_a_goal_radius_reaches_the_server_and_names_the_results_folder(
         assert call_fields(call)["radius"] == reaches_server, call
 
 
+GOALS_AND_PARKED = ("COSIM_ROUTE_GOAL_LANES", "COSIM_GATE_GOAL_RADIUS_M", "COSIM_PARKED_HORIZON_S")
+
+
 @pytest.mark.parametrize(
-    ("settings", "goal_lanes", "gate", "tag"),
-    [
-        ({}, "0", None, None),
-        ({"COSIM_GATE_GOAL_RADIUS_M": ""}, "0", None, None),
-        ({"COSIM_ROUTE_GOAL_LANES": "1"}, "1", None, "_routelanes_2"),
-        ({"COSIM_ROUTE_GOAL_LANES": "1", "COSIM_GOAL_RADIUS_M": "10", "COSIM_GATE_GOAL_RADIUS_M": "2"}, "1", "2",
-         "_goalradius10_routelanes_gate2_2"),
-        ({"COSIM_GATE_GOAL_RADIUS_M": "2.5"}, "0", "2.5", "_gate2.5_2"),
+    ("benchmark", "folder", "settings", "driven", "tag"),
+    [  # driven: the goals' lanes, the gates' radius and the parked vehicles' horizon, None where there is none
+        ("town13_val", "carla_town13_val", {}, ("1", "2", "3"), None),
+        ("town13_val", "carla_town13_val", ("1", "2", "3"), ("1", "2", "3"), None),  # the default, named
+        ("town13_val", "carla_town13_val", ("0", "", ""), ("0", None, None), "_noroutelanes_nogates_parkedall_2"),
+        ("town13_val", "carla_town13_val", {"COSIM_GATE_GOAL_RADIUS_M": ""}, ("1", None, "3"), "_nogates_2"),
+        ("town13_val", "carla_town13_val", {"COSIM_PARKED_HORIZON_S": ""}, ("1", "2", None), "_parkedall_2"),
+        ("town13_val", "carla_town13_val", {"COSIM_ROUTE_GOAL_LANES": ""}, ("1", "2", "3"), None),
+        ("town13_val", "carla_town13_val", ("1", "2.5", "4.5"), ("1", "2.5", "4.5"), "_gate2.5_parkedhorizon4.5_2"),
+        ("longest6", "carla_longest6_v2", {}, ("0", None, None), None),
+        ("longest6", "carla_longest6_v2", ("0", "", ""), ("0", None, None), None),
+        ("longest6", "carla_longest6_v2", ("1", "2", "3"), ("1", "2", "3"), "_routelanes_gate2_parkedhorizon3_2"),
     ],
 )
-def test_the_goals_lanes_and_turn_gates_reach_the_server_and_name_the_results_folder(
-    carla_v2_job, settings, goal_lanes, gate, tag
+def test_the_goals_lanes_the_gates_and_the_parked_horizon_are_the_benchmarks_unless_set(
+    carla_v2_job, benchmark, folder, settings, driven, tag
 ):
-    """COSIM_ROUTE_GOAL_LANES and COSIM_GATE_GOAL_RADIUS_M (the policy server's options, not in the reference: the lane a
-    route goal belongs to, and the radius of the goals where the route leaves the lane beside it) reach every evaluator
-    as the caller set them, are off when the caller sets none, and run_info.txt and the results folder's name say what
-    was driven."""
-    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    """COSIM_ROUTE_GOAL_LANES and COSIM_GATE_GOAL_RADIUS_M (the policy server's: the lane a route goal belongs to, and the
+    radius of the goals where the route leaves the lane beside it) and COSIM_PARKED_HORIZON_S (the agent's: how soon the ego
+    could be at a parked vehicle for it to be sent), none of them the reference's. Town13 drives with all three (user, 2026-12-14:
+    "Ok make it the default"), longest6 without. Empty text for one of the last two means none, and the results folder
+    of a run that differs from its benchmark's default says so in its name."""
+    if isinstance(settings, tuple):
+        settings = dict(zip(GOALS_AND_PARKED, settings))
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", **settings)
     assert res.returncode == 0, res.stdout + res.stderr
-    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888"))
     assert len(out_dirs) == 1
     if tag is None:
-        assert "_routelanes" not in out_dirs[0].name
-        assert "_gate" not in out_dirs[0].name
+        assert not any(part in out_dirs[0].name for part in ("routelanes", "gate", "parked"))
     else:
         assert tag in out_dirs[0].name
     run_info = (out_dirs[0] / "run_info.txt").read_text().splitlines()
-    assert f"route_goal_lanes {goal_lanes}" in run_info
-    assert f"gate_goal_radius_m {gate or ''}" in run_info
+    assert f"route_goal_lanes {driven[0]}" in run_info
+    assert f"gate_goal_radius_m {driven[1] or ''}" in run_info
+    assert f"parked_horizon_s {driven[2] or ''}" in run_info
     calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
     assert calls
     for call in calls:
-        assert call_fields(call)["goal_lanes"] == goal_lanes, call
-        assert call_fields(call)["gate"] == (gate or "<unset>"), call
+        fields = call_fields(call)
+        assert [fields[name] for name in ("goal_lanes", "gate", "parked_horizon")] == [v or "<unset>" for v in driven], call
 
 
 @pytest.mark.parametrize(
@@ -1282,9 +1293,11 @@ def test_the_goals_lanes_and_turn_gates_reach_the_server_and_name_the_results_fo
         ({"COSIM_GATE_GOAL_RADIUS_M": "abc"}, 'COSIM_GATE_GOAL_RADIUS_M="abc" must be a positive number of metres'),
         ({"COSIM_GATE_GOAL_RADIUS_M": "0"}, 'COSIM_GATE_GOAL_RADIUS_M="0" must be a positive number of metres'),
         ({"COSIM_GATE_GOAL_RADIUS_M": "-2"}, 'COSIM_GATE_GOAL_RADIUS_M="-2" must be a positive number of metres'),
+        ({"COSIM_PARKED_HORIZON_S": "soon"}, 'COSIM_PARKED_HORIZON_S="soon" must be a positive number of seconds'),
+        ({"COSIM_PARKED_HORIZON_S": "0.0"}, 'COSIM_PARKED_HORIZON_S="0.0" must be a positive number of seconds'),
     ],
 )
-def test_a_malformed_goal_lane_or_gate_setting_is_refused(carla_v2_job, settings, message):
+def test_a_malformed_goal_lane_gate_or_parked_setting_is_refused(carla_v2_job, settings, message):
     """It stops the job before a results folder or a CARLA server exists."""
     res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
     assert res.returncode != 0

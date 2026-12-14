@@ -61,10 +61,12 @@ The 0.9.10 egg links `libtiff.so.5`, which newer distros no longer ship (Ubuntu 
 `conda install -n garage "libtiff<4.5"` and the env's `lib/` on `LD_LIBRARY_PATH`, or a link
 `libtiff.so.5 -> /usr/lib/x86_64-linux-gnu/libtiff.so.6` in a folder on it (`eval_longest6_v1.sh` does either).
 The agent's variables are in `carla_agent.py`'s docstring, the server's (`COSIM_*`: telemetry, world log, replay)
-in `src/cosim/README.md`. Three of the agent's change what the policy is shown (`../README.md`, "CARLA Town13
+in `src/cosim/README.md`. Four of the agent's change what the policy is shown (`../README.md`, "CARLA Town13
 validation"): `COSIM_STATIC_PROPS=1` adds the static props on a driving lane (a construction site's warning sign and
 cones) to the partners it sends (the agent's default 0; the Town13 validation job sets 1), `COSIM_PARKED_CARS=1`
-those on a parking lane (Leaderboard 2.0's parked cars; 0, and 1 in the Town13 job), and `COSIM_OPEN_DOORS=0` leaves out the open door of a vehicle, which on
+those on a parking lane (Leaderboard 2.0's parked cars; 0, and 1 in the Town13 job), `COSIM_PARKED_HORIZON_S=<s>` leaves out
+parked vehicles that the ego could not be at within that time (unset: sent at any distance; the Town13 job sets 3), and
+`COSIM_OPEN_DOORS=0` leaves out the open door of a vehicle, which on
 Leaderboard 2.0 is otherwise a partner of its own beside the vehicle (default 1; the scenario
 VehicleOpensDoorTwoWays, which CARLA's bounding boxes do not show). One of the server's does too:
 `COSIM_BRAKE_LIMIT_MPS2` (not in the reference; unset: its 5 m/s^2; the jobs set 7 for such a run) tells a run trained with
@@ -301,7 +303,7 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   m/s². The cause is the comfort term, which counts a step above 3.0 m/s² (shown on 2026-12-14 without CARLA, in the world
   the policies train in: a launch stops at the last gas step below 3, whatever that step's size and the comfort weight, and
   at 1.7 with the mean action every 0.05 s; `docs/history/launch_accel.md`; `env.comfort_ignores_gas` trains without that
-  count, off by default and without a run yet, `sim/README.md`, "Gas and the comfort term"). A cap of 2.5 keeps the car below
+  count, off by default, run `k_0171_2000`, `sim/README.md`, "Gas and the comfort term"). A cap of 2.5 keeps the car below
   it whatever the policy asks; above it the policy has to keep away itself, and one training step of full jerk adds 1.2
   m/s² (4 m/s³ over 0.3 s), so from 1.8 on another push would cross it. The highest cap that cannot cross it is 3.0
   itself: the test is a strict > 3.0f, and 3.0 told gives a cap of exactly 3.0f (2.5f × 1.2f). The measured switch lies

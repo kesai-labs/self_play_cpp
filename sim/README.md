@@ -190,7 +190,7 @@ what 3.4 s of driving earn. Told more than 4 m/s², `k_0162_1000` and `k_0169_20
 to 100 % of their launches (with the smallest gas steps one push earlier), whatever the coefficient, and at 1.7 m/s² with CARLA's
 finer step (`docs/history/launch_accel.md`).
 `env.comfort_ignores_gas` (ours, 2026-12-14; false, the default of the simulator and of a training, is the reference) takes the gas
-out of that part. User: "Implement this as an ablation turned off by default." No run has trained with it yet.
+out of that part. User: "Implement this as an ablation turned off by default." Its run is `k_0171_2000`.
 - **The rule** (`accel_long_is_uncomfortable`, `drive/drive.h`). The longitudinal acceleration counts only below -3 m/s², so the told
   cap alone limits the gas. Braking, cornering and the jerk count as before: a gas step (4 m/s³ times C_throttle) is never beyond the
   jerk's 5, but dropping more than 1.5 m/s² of gas with the hard brake in one step of 0.3 s is. It goes by the sign of the

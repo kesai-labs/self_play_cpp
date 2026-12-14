@@ -89,9 +89,9 @@ refuses to start; `eval/cosim/README.md`, "What CARLA 0.9.15's vehicles accelera
 and the Town13 job set 5; the distance at
 which the ego's goal counts as reached, `env.goal_radius`, which the policy is told as its goal-radius coefficient;
 within the [2, 12] m every run draws it from, else the server refuses to start; `eval/README.md`),
-`COSIM_ROUTE_GOAL_LANES` (0; not the reference's; 1: a route goal belongs to the lane the route drives on just past it) and
-`COSIM_GATE_GOAL_RADIUS_M` (not the reference's; unset or empty: no gates; the radius of the goals where the route leaves the lane
-beside it, from 2 m to the other goals'; for both "Goal lanes and turn gates" below),
+`COSIM_ROUTE_GOAL_LANES` (0; not the reference's; 1: a route goal whose lane is none that the route drives on gets the route's; the
+Town13 job sets 1) and `COSIM_GATE_GOAL_RADIUS_M` (not the reference's; unset or empty: no gates; the radius of the goals where the
+route leaves the lane beside it, from 2 m to the other goals'; the Town13 job sets 2; for both "Goal lanes and turn gates" below),
 `COSIM_PERCEIVED_SIZE_MARGIN_M` and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3` (not the reference's as settings; unset or
 empty: its `COSIM_EVAL_OVERRIDES`, 0.2 m and 1.5 m/s^3, `kCosimPerceivedSizeMarginM` and
 `kCosimStandstillJerkDeadbandMps3` in `cosim_env.hpp`, which nuPlan and AlpaSim keep: the metres added on each side to
@@ -143,24 +143,33 @@ drive the two simulators' own car models with a policy that steers ever more: th
 
 Two settings of ours for CARLA's route goals (user, 2026-12-14: "keep 10 m on straight multi-lane cruising segments and place a
 tighter (3–4 m) pre-junction gate goal on the mandatory turn-connector entry lane"; `cosim_route_lanes.hpp`,
-`RouteGoalWindow::set_goal_lanes` and `set_turn_gates`), both off by default. The goals, their order and their places stay the
-leaderboard's target points. What they do to the scores: `eval/README.md`, "Goal lanes and turn gates".
+`RouteGoalWindow::set_goal_lanes` and `set_turn_gates`), both off in the server unless it is told otherwise, as the Town13 job does. The
+goals, their order and their places stay the leaderboard's target points. What they do to the scores: `eval/README.md`, "Goal lanes and
+turn gates".
 
 **Goal lanes** (`COSIM_ROUTE_GOAL_LANES`). The policy finds its lane by the lanes' distances to the current goal's lane, two columns
 of every lane row. The reference names that lane by the goal's position and the step between the two points of the dense route there.
 At a junction's entry and exit, where most goals are, this goes wrong in two ways. The route holds the end of one stretch and the
 start of the next at the same place, 0.5 mm apart by rounding, so the direction is noise and the goal gets a crossing lane or none:
-then the columns are zero and no lane leads anywhere. And several lanes begin or end in that point, so a goal behind a junction may
-get another approach's connector, which the ego's own lane reaches only by a detour of kilometres. With the setting a goal belongs to
-the lane that the dense route drives on 5 m past it (the nearest of a few places where it is on one). On the routes of both benchmarks:
+then the columns are zero and no lane leads anywhere. And several lanes begin or end in that point, so a goal there may get another
+approach's connector, which the ego's own lane reaches only by a detour of kilometres, or the one that goes straight on where the route
+turns. With the setting the dense route is matched to the map's lanes first (`route_stretches`): along a lane to its end and on along the
+one that the route stays on the longest from there, 60 m ahead, or to where the route changes lanes. Then (`route_goal_lanes`)
 
-| | Goals | on the route's lane, as before | with the setting | junction entries without their lane, before and after |
+- a goal keeps its lane where the route drives on it, be it up to the goal or from there on;
+- it gets the lane the route goes on along where the route is on another one at the goal;
+- where the route is changing lanes at the goal it is on none: the goal keeps its lane, and one without any gets the next lane.
+
+So only what is wrong is changed, 444 of Town13's goals and 254 of longest6's:
+
+| | Goals | keep their lane | had a lane that is none of the route's | had none |
 |---|---|---|---|---|
-| Town13 validation, 20 routes | 2,592 | 2,226 | 2,582, and 10 on another branch of the same approach | 76 and 0 of 838 |
-| longest6, 36 routes | 1,401 | 1,155 | 1,368, and 26 on another branch | 36 and 0 of 546 |
+| Town13 validation, 20 routes | 2,592 | 2,148 | 400 | 44 |
+| longest6, 36 routes | 1,401 | 1,147 | 219 | 35 |
 
-It changes more goals than it repairs: 1,358 on Town13 and 871 on longest6, of which 1,006 and 647 had one of the route's lanes already
-(the one that ends at the goal) and now have the next (`docs/history/town13_val.md`, "Two forks where `k_0169_2000` takes the wrong branch").
+In the first version of 2026-12-14 every goal got the lane that the route drives on 5 m past it: 1,358 and 871 goals changed, two thirds of
+them from one of the route's lanes to the next without need (`docs/history/town13_val.md`, "Two forks where `k_0169_2000` takes the wrong
+branch").
 
 **Turn gates** (`COSIM_GATE_GOAL_RADIUS_M`). A goal counts as reached within one radius, whatever lane the ego is in, and lanes are
 2.75 to 3.5 m apart. A gate is a route goal where the route leaves the lane beside it: a lane of the route's direction runs beside it
@@ -218,10 +227,15 @@ gets hit), with two small runs (the reference design; the second design with bf1
   and the refusal of a sign without a lane width (`test_cosim_bridge`); on the golden route the shadow env runs on
   them, and the ego that runs the first sign at tick 76 on the reference's line runs it on the moved one a tick later
   at most (`test_cosim_shadow`).
-- **Goal lanes and turn gates** (with both off the golden route's goals and lanes are the reference's bit for bit): the lane and the
-  gate of goals at a hand-made junction and on a longest6 route's stretch through Town05, a route that drives a loop twice, coinciding
-  points (`test_cosim_route_lanes`); the window's radius per goal and when it lets go of a gate (`test_cosim_goals`); a whole route at Town05's junction, whose goal gets the
-  wrong lane without the setting, the radius the simulator counts by and the policy is told, the refused values (`test_cosim_shadow`).
+- **Goal lanes and turn gates** (with both off the golden route's goals and lanes are the reference's bit for bit): the lanes a route
+  drives on at a hand-made junction, through a turn that the map does not join, lanes of 0.1 m and changes of lanes, which goals keep
+  their lane and what the others get, the gates, a route that drives a loop twice, coinciding points (`test_cosim_route_lanes`); the
+  window's radius per goal and when it lets go of a gate (`test_cosim_goals`); the lane asked for is the one the simulator gives a goal
+  (`test_sim_api`); a whole route at Town05's junction, whose goal gets the wrong lane without the setting, the radius the simulator
+  counts by and the policy is told, the refused values (`test_cosim_shadow`). All 56 routes of the two benchmarks were judged from the
+  map alone (`experiments/scratch/gate_goals/lane_follow_check.py`, 2026-12-14): the route lies on the corrected goals' lanes for 4 m on
+  Town13 and 6 m on longest6 (medians) before the correction and for 14 and 26 m after it, and for less only where another approach's
+  connector runs alongside for longer than the short piece of road behind the junction.
 - **The network is the reference's up to float32 rounding:** against PyTorch's CPU outputs, logits within 1.6e-6, the
   action, value, entropy and probabilities within 2e-5 relative, pool winners equal (`test_cosim_policy`). With the
   network in place, the pedals over the golden route are the reference's within 1e-7, in process and through the

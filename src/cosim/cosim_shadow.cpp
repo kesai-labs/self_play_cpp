@@ -414,10 +414,16 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
         const RoutePath path = route_path(dense_route_bin_xy);
         const std::vector<double> goal_arcs_m = route_goal_arcs(path, route_goals_);
         if (settings_.route_goal_lanes) {
-            std::vector<int> lanes = route_goal_lanes(path, goal_arcs_m, *town_map);
-            std::println("[opengigaflow_agent] route_goal_lanes=1: {} of {} route goals belong to the lane the route drives "
-                         "on past them, the others to the one nearest to them",
-                         lanes.size() - static_cast<size_t>(std::count(lanes.begin(), lanes.end(), -1)), lanes.size());
+            std::vector<int> found_lanes;  // what the simulator gives each goal by its place
+            for (const RouteGoal &goal : route_goals_) {
+                found_lanes.push_back(sim_cosim_find_goal_lane(worker_->vec_env, goal[0], goal[1], goal[3], goal[4]));
+            }
+            std::vector<int> lanes = route_goal_lanes(route_stretches(path, *town_map), goal_arcs_m, found_lanes);
+            int corrected_count = 0;
+            for (size_t g = 0; g < lanes.size(); ++g) corrected_count += lanes[g] != found_lanes[g] ? 1 : 0;
+            std::println("[opengigaflow_agent] route_goal_lanes=1: {} of {} route goals had a lane that is none of the route's, "
+                         "or no lane, and got the one the route drives on next",
+                         corrected_count, lanes.size());
             goal_window_->set_goal_lanes(std::move(lanes));
         }
         if (settings_.gate_goal_radius_m) {

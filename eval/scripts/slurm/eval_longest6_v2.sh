@@ -156,16 +156,29 @@
 #                              beside the route's. Within the [2, 12] every run draws it from: the policy server refuses
 #                              the rest before a CARLA server starts. Another value than the default names the results
 #                              folder: _goalradius<value>. run_info.txt: goal_radius_m
-#   COSIM_ROUTE_GOAL_LANES (0) 1 = each route goal belongs to the lane the route drives on just past it, 0 = to the lane
-#                              the simulator finds nearest to it, the reference's way, which names a wrong lane or none for
-#                              one goal in seven on Town13 (src/cosim/README.md, "Goal lanes and turn gates"). 1 names the
-#                              results folder: _routelanes. run_info.txt: route_goal_lanes
-#   COSIM_GATE_GOAL_RADIUS_M   (empty: no gates) the distance in m at which a turn gate counts as reached, told to the
-#                              policy while the gate is its goal: the route goal where the route leaves the lane beside it,
-#                              so that only the route's lane follows the route (src/cosim/README.md, "Goal lanes and turn
-#                              gates"). COSIM_GOAL_RADIUS_M then holds for the other goals. From 2, the smallest trained
-#                              radius, to COSIM_GOAL_RADIUS_M: the policy server refuses the rest. It names the results
-#                              folder: _gate<value>. run_info.txt: gate_goal_radius_m
+#   COSIM_ROUTE_GOAL_LANES (longest6: 0; town13_val: 1)
+#                              0 = a route goal belongs to the lane the simulator finds nearest to it, the reference's way,
+#                              which names a lane that is none of the route's, or none, for one goal in six on Town13; 1 =
+#                              such a goal gets the lane that the route drives on there, the others keep theirs
+#                              (src/cosim/README.md, "Goal lanes and turn gates"). A value that is not the benchmark's
+#                              default names the results folder: _routelanes (with 1), _noroutelanes (with 0).
+#                              run_info.txt: route_goal_lanes
+#   COSIM_GATE_GOAL_RADIUS_M (longest6: empty, no gates; town13_val: 2)
+#                              the distance in m at which a turn gate counts as reached, told to the policy while the gate
+#                              is its goal: the route goal where the route leaves the lane beside it, so that only the
+#                              route's lane follows the route (src/cosim/README.md, "Goal lanes and turn gates").
+#                              COSIM_GOAL_RADIUS_M then holds for the other goals. From 2, the smallest trained radius, to
+#                              COSIM_GOAL_RADIUS_M: the policy server refuses the rest. Set to empty text: no gates. A value
+#                              that is not the benchmark's default names the results folder: _gate<value>, _nogates.
+#                              run_info.txt: gate_goal_radius_m
+#   COSIM_PARKED_HORIZON_S (longest6: empty, any distance; town13_val: 3)
+#                              a parked vehicle, one that stands and touches no driving lane, is sent only when the ego could
+#                              be at it within this many seconds, from its speed and with its strongest acceleration:
+#                              11.7 m at a standstill, 53 m at 50 km/h (cosim/carla_agent.py). An adjustment of the
+#                              evaluation to today's policies, which leave the route before a street full of parked cars
+#                              (eval/README.md, "Parked vehicles out of the ego's reach are not sent"). Set to empty text:
+#                              any distance. A value that is not the benchmark's default names the results folder:
+#                              _parkedhorizon<value>, _parkedall. run_info.txt: parked_horizon_s
 #   COSIM_STATIC_PROPS (longest6: 0; town13_val: 1)
 #                              1 = the agent also sends the static props on a driving lane (a construction site's
 #                              warning sign and cones) as standing partners (not in the reference; cosim/carla_agent.py).
@@ -213,7 +226,9 @@ SCENARIOS=${SCENARIOS:-1}
 # DEFAULT_SLIP_FORWARD_ONLY: its COSIM_STATIC_PROPS, COSIM_PARKED_CARS, COSIM_PEDAL_REVERSE and COSIM_SLIP_FORWARD_ONLY
 # when the caller sets none. DEFAULT_PERCEIVED_SIZE_MARGIN_M, DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3: its
 # COSIM_PERCEIVED_SIZE_MARGIN_M and COSIM_STANDSTILL_JERK_DEADBAND_MPS3 when the caller sets none (empty: the server's,
-# the reference's 0.2 m and 1.5 m/s^3). The same on both benchmarks: DEFAULT_STOP_SIGN_LANE_LINES,
+# the reference's 0.2 m and 1.5 m/s^3). DEFAULT_ROUTE_GOAL_LANES, DEFAULT_GATE_GOAL_RADIUS_M, DEFAULT_PARKED_HORIZON_S: its
+# COSIM_ROUTE_GOAL_LANES, COSIM_GATE_GOAL_RADIUS_M and COSIM_PARKED_HORIZON_S when the caller sets none (empty: no gates,
+# parked vehicles at any distance). The same on both benchmarks: DEFAULT_STOP_SIGN_LANE_LINES,
 # DEFAULT_ACCEL_LIMIT_MPS2 and DEFAULT_GOAL_RADIUS_M, for COSIM_STOP_SIGN_LANE_LINES, COSIM_ACCEL_LIMIT_MPS2 and
 # COSIM_GOAL_RADIUS_M.
 REQUIRED_TOWN_BIN=
@@ -224,6 +239,9 @@ DEFAULT_PEDAL_REVERSE=0
 DEFAULT_SLIP_FORWARD_ONLY=0
 DEFAULT_PERCEIVED_SIZE_MARGIN_M=
 DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3=
+DEFAULT_ROUTE_GOAL_LANES=0
+DEFAULT_GATE_GOAL_RADIUS_M=
+DEFAULT_PARKED_HORIZON_S=
 # user, 2026-12-11: "In the town 13 evaluations the model still gets stop sign infractions. This is likely due to stop
 # signs not being correctly put into the map of the policy. Fix it." CARLA reports Town13's stop sign trigger volumes
 # turned by the road's direction, so the reference's lines were 0.02 to 3.4 m wide; on those of 0.15 and 0.21 m the ego
@@ -266,6 +284,12 @@ case "$BENCHMARK" in
         # maneuvering. I want to keep this setting as default for now"
         DEFAULT_PERCEIVED_SIZE_MARGIN_M=0
         DEFAULT_STANDSTILL_JERK_DEADBAND_MPS3=0
+        # user, 2026-12-14, on the runs of k_0163_1000 and k_0169_2000 with the three together (route completion 69.0 and
+        # 54.3 % for 56.0 and 48.9 %): "Ok make it the default and try to see if you can improve it with your careful
+        # version. But make sure you use principled solutions /heuristic not benchmark specific hacks."
+        DEFAULT_ROUTE_GOAL_LANES=1
+        DEFAULT_GATE_GOAL_RADIUS_M=2
+        DEFAULT_PARKED_HORIZON_S=3
         [ "$SCENARIOS" = "1" ] || { echo "SCENARIOS=$SCENARIOS: BENCHMARK=town13_val has no routes without scenarios"; exit 1; }
         # The benchmark is this file as it is (header, ROUTES): a result named town13_val never comes from another.
         BENCHMARK_ROUTES=$CARL_WORK_DIR/original_leaderboard/leaderboard/data/routes_validation.xml
@@ -355,15 +379,21 @@ if ! [[ "$COSIM_GOAL_RADIUS_M" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$COSIM_GOAL_RAD
     echo "COSIM_GOAL_RADIUS_M=\"$COSIM_GOAL_RADIUS_M\" must be a positive number of metres (unset: $DEFAULT_GOAL_RADIUS_M)"
     exit 1
 fi
-COSIM_ROUTE_GOAL_LANES=${COSIM_ROUTE_GOAL_LANES:-0}
+COSIM_ROUTE_GOAL_LANES=${COSIM_ROUTE_GOAL_LANES:-$DEFAULT_ROUTE_GOAL_LANES}
 case "$COSIM_ROUTE_GOAL_LANES" in 0|1) ;; *) echo "COSIM_ROUTE_GOAL_LANES=\"$COSIM_ROUTE_GOAL_LANES\" must be 0 or 1"; exit 1 ;; esac
-# empty: unset, no gates; the server checks a value against the trained radii and COSIM_GOAL_RADIUS_M
-if [ -z "${COSIM_GATE_GOAL_RADIUS_M:-}" ]; then
-    unset COSIM_GATE_GOAL_RADIUS_M
-elif ! [[ "$COSIM_GATE_GOAL_RADIUS_M" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$COSIM_GATE_GOAL_RADIUS_M" =~ ^0+([.]0+)?$ ]]; then
-    echo "COSIM_GATE_GOAL_RADIUS_M=\"$COSIM_GATE_GOAL_RADIUS_M\" must be a positive number of metres (unset: no turn gates)"
-    exit 1
-fi
+# the benchmark's when the caller sets none; empty text is the caller's word for none: no gates, parked vehicles at any
+# distance. The server checks a gate's radius against the trained ones and COSIM_GOAL_RADIUS_M
+COSIM_GATE_GOAL_RADIUS_M=${COSIM_GATE_GOAL_RADIUS_M-$DEFAULT_GATE_GOAL_RADIUS_M}
+COSIM_PARKED_HORIZON_S=${COSIM_PARKED_HORIZON_S-$DEFAULT_PARKED_HORIZON_S}
+for setting in "COSIM_GATE_GOAL_RADIUS_M metres no turn gates" "COSIM_PARKED_HORIZON_S seconds parked vehicles at any distance"; do
+    read -r name unit without <<< "$setting"
+    if [ -z "${!name}" ]; then
+        unset "$name"
+    elif ! [[ "${!name}" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "${!name}" =~ ^0+([.]0+)?$ ]]; then
+        echo "$name=\"${!name}\" must be a positive number of $unit (empty: $without)"
+        exit 1
+    fi
+done
 OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; all: every route run; 0: none
 case "$OBS_HTML" in 1) OBS_HTML=failures ;; 0|failures|all) ;; *) echo "OBS_HTML=\"$OBS_HTML\" must be 0, 1, failures or all"; exit 1 ;; esac
 REPORT=${REPORT:-0}
@@ -452,8 +482,12 @@ TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}${COSIM_STEER_LI
 TAG=$TAG${COSIM_LATERAL_LIMIT_MPS2:+_lateral$COSIM_LATERAL_LIMIT_MPS2}
 [ "$COSIM_ACCEL_LIMIT_MPS2" = "$DEFAULT_ACCEL_LIMIT_MPS2" ] || TAG=${TAG}_accel$COSIM_ACCEL_LIMIT_MPS2
 [ "$COSIM_GOAL_RADIUS_M" = "$DEFAULT_GOAL_RADIUS_M" ] || TAG=${TAG}_goalradius$COSIM_GOAL_RADIUS_M
-[ "$COSIM_ROUTE_GOAL_LANES" = "0" ] || TAG=${TAG}_routelanes
-TAG=$TAG${COSIM_GATE_GOAL_RADIUS_M:+_gate$COSIM_GATE_GOAL_RADIUS_M}
+[ "$COSIM_ROUTE_GOAL_LANES" = "$DEFAULT_ROUTE_GOAL_LANES" ] \
+    || TAG=${TAG}_$([ "$COSIM_ROUTE_GOAL_LANES" = "1" ] || echo no)routelanes
+[ "${COSIM_GATE_GOAL_RADIUS_M:-}" = "$DEFAULT_GATE_GOAL_RADIUS_M" ] \
+    || TAG=${TAG}_${COSIM_GATE_GOAL_RADIUS_M+gate}${COSIM_GATE_GOAL_RADIUS_M-nogates}
+[ "${COSIM_PARKED_HORIZON_S:-}" = "$DEFAULT_PARKED_HORIZON_S" ] \
+    || TAG=${TAG}_${COSIM_PARKED_HORIZON_S+parkedhorizon}${COSIM_PARKED_HORIZON_S-parkedall}
 [ "$COSIM_STATIC_PROPS" = "$DEFAULT_STATIC_PROPS" ] || TAG=${TAG}_$([ "$COSIM_STATIC_PROPS" = "1" ] || echo no)staticprops
 [ "$COSIM_PARKED_CARS" = "$DEFAULT_PARKED_CARS" ] || TAG=${TAG}_$([ "$COSIM_PARKED_CARS" = "1" ] || echo no)parkedcars
 [ "$COSIM_OPEN_DOORS" = "0" ] && TAG=${TAG}_nodoors
@@ -467,6 +501,7 @@ mkdir -p "$OUT/routes" "$OUT/aggregate"
     echo "dynamics_source carla_pedals"
     echo "static_props $COSIM_STATIC_PROPS"
     echo "parked_cars $COSIM_PARKED_CARS"
+    echo "parked_horizon_s ${COSIM_PARKED_HORIZON_S:-}"
     echo "open_doors $COSIM_OPEN_DOORS"
     echo "policy_server cpp"
     echo "git $(git -C "$PD" rev-parse --short HEAD 2>/dev/null) $(git -C "$PD" diff --quiet 2>/dev/null || echo dirty)"

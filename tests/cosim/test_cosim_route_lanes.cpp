@@ -55,19 +55,20 @@ int add_lane(spc::TownMap &town, const std::vector<Point> &points, std::vector<i
 // only straight on, or, with dual_turn, also turn right into the second lane of the road down.
 struct Junction {
     spc::TownMap town;
-    int right = -1, left = -1, turn = -1, straight_on = -1, down = -1;
+    int right = -1, left = -1, turn = -1, straight_on = -1, down = -1, on_right = -1, left_straight_on = -1;
     std::vector<Point> route;
 };
 
 Junction junction(bool with_left_lane, bool dual_turn) {
     Junction j;
     j.down = add_lane(j.town, straight({112.0, -12.0}, {112.0, -120.0}));
-    const int on_right = add_lane(j.town, straight({125.0, 0.0}, {240.0, 0.0}));
+    j.on_right = add_lane(j.town, straight({125.0, 0.0}, {240.0, 0.0}));
     j.turn = add_lane(j.town, quarter({100.0, 0.0}, 12.0, true), {j.down});
-    j.straight_on = add_lane(j.town, straight({100.0, 0.0}, {125.0, 0.0}), {on_right});
+    j.straight_on = add_lane(j.town, straight({100.0, 0.0}, {125.0, 0.0}), {j.on_right});
     if (with_left_lane) {
         const int on_left = add_lane(j.town, straight({125.0, 3.5}, {240.0, 3.5}));
-        std::vector<int> exits{add_lane(j.town, straight({100.0, 3.5}, {125.0, 3.5}), {on_left})};
+        j.left_straight_on = add_lane(j.town, straight({100.0, 3.5}, {125.0, 3.5}), {on_left});
+        std::vector<int> exits{j.left_straight_on};
         if (dual_turn) {
             const int down_second = add_lane(j.town, straight({115.5, -12.0}, {115.5, -120.0}));
             exits.push_back(add_lane(j.town, quarter({100.0, 3.5}, 15.5, true), {down_second}));
@@ -92,6 +93,17 @@ std::vector<spc::RouteGoal> goals_at(const std::vector<Point> &points) {
 
 const std::vector<Point> kGoals{{40.0, 0.0}, {100.0, 0.0}, {112.0, -12.0}, {112.0, -70.0}, {112.0, -120.0}};
 
+std::vector<int> stretch_lanes(const std::vector<Point> &route, const spc::TownMap &town) {
+    std::vector<int> lanes;
+    double before_m = 0.0;
+    for (const spc::RouteStretch &stretch : spc::route_stretches(spc::route_path(route), town)) {
+        CHECK(stretch.from_m >= before_m && stretch.to_m >= stretch.from_m);
+        before_m = stretch.to_m;
+        lanes.push_back(stretch.lane);
+    }
+    return lanes;
+}
+
 }  // namespace
 
 TEST_CASE(coinciding_route_points_are_one_place_with_a_direction) {
@@ -115,18 +127,84 @@ TEST_CASE(coinciding_route_points_are_one_place_with_a_direction) {
     CHECK(std::abs(goals[0][4]) > std::abs(goals[0][3]));  // across the lane it lies on
 }
 
-TEST_CASE(a_goal_belongs_to_the_lane_the_route_drives_on_behind_it) {
+TEST_CASE(the_route_is_followed_along_the_lanes_it_drives_on) {
     const Junction j = junction(true, false);
+    // at the entry two lanes begin, and for four metres the route is as near to the one that goes straight on
+    CHECK(stretch_lanes(j.route, j.town) == (std::vector<int>{j.right, j.turn, j.down}));
     const spc::RoutePath path = spc::route_path(j.route);
-    const std::vector<double> arcs = spc::route_goal_arcs(path, goals_at(kGoals));
-    // mid-road: its lane; at the entry the connector that turns, not the one that starts there too and goes on; behind
-    // the junction the road down, not a connector that ends there; the route's end: the lane it ends on
-    CHECK(spc::route_goal_lanes(path, arcs, j.town) == (std::vector<int>{j.right, j.turn, j.down, j.down, j.down}));
-    // a route off every lane keeps the lanes the simulator finds
-    std::vector<Point> aside = j.route;
-    for (Point &p : aside) p[0] += 500.0;
-    const spc::RoutePath off = spc::route_path(aside);
-    CHECK(spc::route_goal_lanes(off, arcs, j.town) == std::vector<int>(5, -1));
+    const std::vector<spc::RouteStretch> stretches = spc::route_stretches(path, j.town);
+    const double turn_m = 12.0 * std::numbers::pi / 2.0;
+    const double from_m[] = {0.0, 100.0, 100.0 + turn_m}, to_m[] = {100.0, 100.0 + turn_m, 208.0 + turn_m};
+    for (size_t k = 0; k < stretches.size(); ++k) {
+        CHECK_NEAR(stretches[k].from_m, from_m[k], 0.3);
+        CHECK_NEAR(stretches[k].to_m, to_m[k], 0.3);
+    }
+    CHECK(stretch_lanes(straight({0.0, 0.0}, {240.0, 0.0}), j.town) == (std::vector<int>{j.right, j.straight_on, j.on_right}));
+    // the turn's exit goes unnamed, as at some of Town13's junctions: the lane the route stays on is found by its place
+    Junction unnamed = junction(true, false);
+    unnamed.town.roads[static_cast<size_t>(unnamed.right)].exits = {unnamed.straight_on};
+    CHECK(stretch_lanes(unnamed.route, unnamed.town) == (std::vector<int>{unnamed.right, unnamed.turn, unnamed.down}));
+    // the other way round, against the lanes, the route is on none
+    std::vector<Point> back(j.route.rbegin(), j.route.rend());
+    CHECK(stretch_lanes(back, j.town).empty());
+}
+
+TEST_CASE(a_route_that_leaves_its_lane_is_on_none_until_it_reaches_the_next) {
+    // from the right lane to the left one between 40 and 50 m, as a lane change of the leaderboard's routes: a jump
+    const Junction j = junction(true, false);
+    std::vector<Point> route = straight({0.0, 0.0}, {40.0, 0.0});
+    for (const Point &p : straight({50.0, 3.5}, {140.0, 3.5})) route.push_back(p);
+    const std::vector<spc::RouteStretch> stretches = spc::route_stretches(spc::route_path(route), j.town);
+    REQUIRE(stretches.size() >= 2);
+    CHECK_EQ(stretches[0].lane, j.right);
+    CHECK(stretches[0].to_m >= 40.0 && stretches[0].to_m < 43.0);
+    CHECK_EQ(stretches[1].lane, j.left);
+    CHECK(stretches[1].from_m > 47.0 && stretches[1].from_m < 52.0);
+    CHECK_EQ(stretches[2].lane, j.left_straight_on);
+}
+
+TEST_CASE(lanes_shorter_than_a_step_are_passed_through) {
+    // a road that the map cuts into pieces of 0.1 and 2 m in front of the junction, as Town03 and Town13 do
+    spc::TownMap town;
+    const int end = add_lane(town, straight({52.1, 0.0}, {120.0, 0.0}));
+    const int aside = add_lane(town, quarter({52.1, 0.0}, 20.0, false));
+    const int two_metres = add_lane(town, straight({50.1, 0.0}, {52.1, 0.0}), {aside, end});
+    const int tenth = add_lane(town, {{50.0, 0.0}, {50.1, 0.0}}, {two_metres});
+    const int start = add_lane(town, straight({0.0, 0.0}, {50.0, 0.0}), {tenth});
+    CHECK(stretch_lanes(straight({0.0, 0.0}, {120.0, 0.0}), town) == (std::vector<int>{start, tenth, two_metres, end}));
+}
+
+TEST_CASE(a_goal_keeps_the_lane_found_for_it_where_the_route_drives_on_it) {
+    const Junction j = junction(true, false);
+    const auto lanes_for = [&](const std::vector<int> &found) {
+        const spc::RoutePath path = spc::route_path(j.route);
+        return spc::route_goal_lanes(spc::route_stretches(path, j.town), spc::route_goal_arcs(path, goals_at(kGoals)), found);
+    };
+    // at the entry the lane that ends there and the one that turns are both the route's, at the exit the turn and the road down
+    CHECK(lanes_for({j.right, j.right, j.turn, j.down, j.down}) == (std::vector<int>{j.right, j.right, j.turn, j.down, j.down}));
+    CHECK(lanes_for({j.right, j.turn, j.down, j.down, j.down}) == (std::vector<int>{j.right, j.turn, j.down, j.down, j.down}));
+    // one that only begins at the entry too, the lane beside, one far off, and none: the lane the route goes on along
+    CHECK(lanes_for({j.left, j.straight_on, j.straight_on, j.right, -1}) == (std::vector<int>{j.right, j.turn, j.down, j.down, j.down}));
+    CHECK(lanes_for({-1, -1, -1, -1, -1}) == (std::vector<int>{j.right, j.turn, j.down, j.down, j.down}));
+}
+
+TEST_CASE(a_goal_where_the_route_changes_lanes_keeps_its_lane) {
+    // three lanes side by side; the route goes over two of them at once, with a goal on the one in the middle
+    spc::TownMap town;
+    const int a = add_lane(town, straight({0.0, 0.0}, {200.0, 0.0})), b = add_lane(town, straight({0.0, 3.5}, {200.0, 3.5})),
+              c = add_lane(town, straight({0.0, 7.0}, {200.0, 7.0}));
+    std::vector<Point> route = straight({0.0, 0.0}, {60.0, 0.0});
+    route.push_back({66.0, 3.5});
+    for (const Point &p : straight({72.0, 7.0}, {200.0, 7.0})) route.push_back(p);
+    const spc::RoutePath path = spc::route_path(route);
+    const std::vector<spc::RouteStretch> stretches = spc::route_stretches(path, town);
+    const std::vector<double> arcs = spc::route_goal_arcs(path, goals_at({{30.0, 0.0}, {66.0, 3.5}, {66.0, 3.5}, {150.0, 7.0}}));
+    CHECK(spc::route_goal_lanes(stretches, arcs, std::vector<int>{a, b, -1, b}) == (std::vector<int>{a, b, c, c}));
+    // off every lane for longer than a change of lanes takes: nothing is known, and the found lane stays
+    const std::vector<spc::RouteStretch> far_on{{.lane = c, .from_m = 100.0, .to_m = 200.0}};
+    CHECK(spc::route_goal_lanes(far_on, std::vector<double>{65.0, 65.0, 75.0}, std::vector<int>{b, -1, -1})
+          == (std::vector<int>{b, -1, c}));
+    CHECK(spc::route_goal_lanes({}, std::vector<double>{65.0, 65.0}, std::vector<int>{b, -1}) == (std::vector<int>{b, -1}));
 }
 
 TEST_CASE(a_turn_gate_is_where_the_route_leaves_the_lane_beside_it) {
@@ -153,7 +231,8 @@ TEST_CASE(a_route_that_changes_lanes_in_front_of_the_junction_has_its_gate) {
     for (size_t k = 101; k < j.route.size(); ++k) route.push_back(j.route[k]);
     const spc::RoutePath path = spc::route_path(route);
     const std::vector<double> arcs = spc::route_goal_arcs(path, goals_at({{40.0, 3.5}, {92.0, 3.5}, {100.0, 0.0}, {112.0, -70.0}}));
-    CHECK(spc::route_goal_lanes(path, arcs, j.town) == (std::vector<int>{j.left, j.right, j.turn, j.down}));
+    const std::vector<int> none(4, -1);
+    CHECK(spc::route_goal_lanes(spc::route_stretches(path, j.town), arcs, none) == (std::vector<int>{j.left, j.left, j.turn, j.down}));
     const std::vector<spc::RouteGateDirection> gates = spc::route_goal_gates(path, arcs, j.town);
     CHECK_NEAR(gates[2][0], 1.0, 0.02);  // the approach's direction, not the lane change's
     CHECK(gates[0] == (spc::RouteGateDirection{0.0, 0.0}) && gates[3] == (spc::RouteGateDirection{0.0, 0.0}));
@@ -192,7 +271,8 @@ TEST_CASE(a_route_without_a_length_has_neither_lanes_nor_gates) {
     const spc::RoutePath path = spc::route_path({{10.0, 0.0}, {10.0, 0.0}});
     const std::vector<double> arcs = spc::route_goal_arcs(path, goals_at({{10.0, 0.0}}));
     CHECK(arcs == std::vector<double>{0.0});
-    CHECK(spc::route_goal_lanes(path, arcs, j.town) == std::vector<int>{-1});
+    CHECK(spc::route_stretches(path, j.town).empty());
+    CHECK(spc::route_stretches(spc::route_path({}), j.town).empty());
     CHECK(spc::route_goal_gates(path, arcs, j.town) == (std::vector<spc::RouteGateDirection>{{0.0, 0.0}}));
     CHECK(spc::route_goal_arcs(spc::route_path({}), goals_at({{10.0, 0.0}})).empty());
 }

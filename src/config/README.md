@@ -77,7 +77,7 @@ acceleration cap of 2.5 m/s², instead of 1.5, and of the range its observation 
 range of the acceleration limit"); a value must be above 1.5 and at most 4, checked in the same two places
 (`tests/env/test_env_config.cpp`). A file without it reads as null.
 
-`env.comfort_ignores_gas` (false, the reference; 2026-12-14, an ablation that no run has trained with yet) takes speeding up out of
+`env.comfort_ignores_gas` (false, the reference; 2026-12-14, an ablation, run `k_0171_2000`) takes speeding up out of
 the comfort term, which then counts a longitudinal acceleration beyond 3 m/s² only when the car brakes (`sim/README.md`, "Gas and the
 comfort term"). A file without it reads as false, and the evaluations count the gas whatever the run's file says.
 

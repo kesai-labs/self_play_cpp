@@ -734,6 +734,9 @@ int sim_cosim_set_traffic_light_lines(SimVecEnv *vec, int count, const int *indi
 int sim_cosim_set_agent_goals(SimVecEnv *vec, int agent_idx, int count, const float *gx, const float *gy,
                               const float *gz, const float *gdir_x, const float *gdir_y, char *error,
                               size_t error_capacity);
+/* Ours: the lane that sim_cosim_set_agent_goals gives a goal at this place with this route direction, as a road element's
+ * index; -1 when it finds none. Changes nothing. */
+int sim_cosim_find_goal_lane(SimVecEnv *vec, float gx, float gy, float gdir_x, float gdir_y);
 /* Ours: the lanes of the goals that sim_cosim_set_agent_goals gave the agent last, in place of the ones it found by
  * position (count: all of them; a road element's index, -1 keeps the goal's lane). The lane-distance columns of the
  * observation lead to the current goal's lane. Refuses an index that is no drivable lane. */

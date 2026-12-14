@@ -606,7 +606,8 @@ def patched(modules, environment):
     sys.modules.update(modules)
     for name in (
         "COSIM_TELEMETRY", "COSIM_DEBUG_CARLA_VIEW", "CARL_WORK_DIR", "COSIM_LEADERBOARD", "COSIM_STATIC_PROPS",
-        "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS",
+        "COSIM_OPEN_DOORS", "COSIM_PARKED_CARS", "COSIM_PARKED_HORIZON_S",
+        "COSIM_ACCEL_LIMIT_MPS2",
     ):
         os.environ.pop(name, None)
     os.environ.update(environment)

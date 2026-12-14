@@ -167,7 +167,8 @@ that number:
   the told cap holds launches below 3 m/s², after asking "Would that reduce nuPlan scores or is the jerk limit through the action
   space already fine?", and told that it goes beyond the item above: "Implement this as an ablation turned off by default.").
   `env.comfort_ignores_gas` (`sim/README.md`, "Gas and the comfort term"). By default the item above holds as it stands. nuPlan's car is
-  told 2.30 m/s², so its reward is the same with and without the key (`docs/history/launch_accel.md`). No run with it is ordered yet.
+  told 2.30 m/s², so its reward is the same with and without the key (`docs/history/launch_accel.md`). Its run is `k_0171_2000` (the same
+  evening: "Can you queue 171 ablation with the comfort ignores gas ablation?"), `k_0170_2000` with the key and nothing else changed.
 - **No hyperparameter sweep over sample budgets** (rungs of 1 B to 1 T samples, the training return as the target): reviewed,
   and the user declined the proposal: "too much compute for too little potential gain". Section 1.4 holds what the review
   measured. (In AGENTS.md section 12 until 2026-12-13.)

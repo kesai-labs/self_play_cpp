@@ -106,16 +106,17 @@ to 0.86 throttle from 2.6 to 17 m/s. Its full run is `k_0162_1000` (3.0 on `k_01
 `k_0161_1000` (`docs/results.md`), but told 6.1 m/s² on CARLA it accelerates less than told 2.5, as `k_0161_1000` does
 told 3.75 (`eval/cosim/README.md`, "A higher cap makes the car slower").
 
-`env.comfort_ignores_gas=true` (ours; user, 2026-12-14: "Implement this as an ablation turned off by default."; off by default, no
-run yet; `sim/README.md`, "Gas and the comfort term") is meant to make a car use the stronger engine it is told: the comfort term
-then counts a longitudinal acceleration beyond 3 m/s² only when the car brakes. Why: the term holds nearly every launch below 3 m/s²
-whatever the told cap, and the reward asks for that: the best launch at a cap of 6 m/s² peaks at 2.4 and takes 3.6 to 3.8 s from 0
-to 8 m/s for every coefficient from 0.01 on, with the key at 4.8 to 6.0 and 2.1 to 2.9 s (dynamic programming in the jerk model,
+`env.comfort_ignores_gas=true` (ours; user, 2026-12-14: "Implement this as an ablation turned off by default."; off by default;
+`sim/README.md`, "Gas and the comfort term") is meant to make a car use the stronger engine it is told: the comfort term then counts
+a longitudinal acceleration beyond 3 m/s² only when the car brakes. Why: the term holds nearly every launch below 3 m/s² whatever
+the told cap, and the reward asks for that: the best launch at a cap of 6 m/s² peaks at 2.4 and takes 3.6 to 3.8 s from 0 to 8 m/s
+for every coefficient from 0.01 on, with the key at 4.8 to 6.0 and 2.1 to 2.9 s (dynamic programming in the jerk model,
 `docs/history/launch_accel.md`). It changes the reward of the cars told more than 3 m/s² alone (45 % of a training's agents), not
 the model, the observation or the dynamics. Every standard evaluation tells less (2.3 to 2.6), so what it can change there is what
-the policy learns among cars that launch harder. Its full run would be `k_0170_2000`'s command with this key, the same seed; not
-started. To read it: launches by told cap in the training's world (`experiments/scratch/launch_accel/run_world.sh` and
-`launches.py`), CARLA told more than 3 m/s², and nuPlan, whose comfort the user asked about.
+the policy learns among cars that launch harder. Its full run is `k_0171_2000`, `k_0170_2000`'s command with this key and nothing
+else changed (queued 2026-12-14). To read it: launches by told cap in the training's world
+(`experiments/scratch/launch_accel/run_world.sh` and `launches.py`), CARLA told more than 3 m/s², and nuPlan, whose comfort the user
+asked about.
 
 The car's options (ours; user, 2026-12-13, to the plan of the vehicle dynamics report: "Ok implement it and execute the plan
 doing the 4 ablations individually and a 5th one combining all"; nine of the ten on by default since 2026-12-14, section 4.3;

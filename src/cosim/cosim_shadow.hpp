@@ -105,11 +105,12 @@ struct CosimSettings {
     // which the policy is told as the goal-radius coefficient that every run's agents draw from [2, 12]; unset or
     // empty: the reference's 10. At 10 a goal on the route's lane is reached from the lane beside it.
     std::optional<double> goal_radius_m;
-    // COSIM_ROUTE_GOAL_LANES (ours, not in the reference; README.md "Goal lanes and turn gates"): a route goal belongs to
-    // the lane the dense route drives on just past it (cosim_route_lanes.hpp), which the policy's lane distances lead to.
-    // false: the reference's, the map's lane nearest to the goal along the step between the two dense route points there.
-    // At a junction's entry these two are often one place, the direction is rounding noise and the goal gets a crossing
-    // lane or none; behind a junction it can get another approach's connector. Of Town13's goals 14 % have a wrong lane.
+    // COSIM_ROUTE_GOAL_LANES (ours, not in the reference; README.md "Goal lanes and turn gates"): a route goal whose lane,
+    // which the policy's lane distances lead to, is none that the dense route drives on at the goal gets the route's
+    // (cosim_route_lanes.hpp). false: the reference's, the map's lane nearest to the goal along the step between the two
+    // dense route points there. At a junction's entry these two are often one place, the direction is rounding noise and
+    // the goal gets a crossing lane or none; several lanes begin and end there, and it can get another approach's or the
+    // one that goes on where the route turns. Of Town13's goals 17 % have a wrong lane or none.
     bool route_goal_lanes = false;
     // COSIM_GATE_GOAL_RADIUS_M (ours, not in the reference): the distance at which a turn gate counts as reached, m: a
     // route goal where the route leaves the lane beside it (route_goal_gates). The policy is told it while the gate is

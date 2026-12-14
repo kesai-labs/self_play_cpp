@@ -311,13 +311,13 @@ Running:
   training 15365, then longest6 v2, Town13, AlpaSim 15366 to 15368. `README.md`'s numbers follow it. Open from
   `k_0169_2000`, level with both its parents: cars jam in self-play, in Town02 perhaps through the wreck rule
   (`docs/history/selfplay_loss.md`, the last item). `docs/history/vehicle_dynamics.md`, the last section.
+- **`k_0171_2000`: `k_0170_2000` with `env.comfort_ignores_gas=true`** (user, 2026-12-14; bd523ca). Running: training 15370, then
+  longest6 v2, Town13, AlpaSim 15371 to 15373 and longest6 v2 told 4.2 m/s² 15374. Should launch harder where it is told more than 3 m/s²,
+  and score as `k_0170_2000` elsewhere. `docs/history/launch_accel.md`, the last section.
 
 Open, the newest first:
 
 - **Town13 on CARLA 1.0**: analysed, not built. `docs/history/carla_1_0.md`.
-- **`env.comfort_ignores_gas`, the comfort term without gas: built, off, no run yet** (user, 2026-12-14: "Implement this as an ablation
-  turned off by default."). Meant to let a car told more than 3 m/s² launch at its cap. The run would be `k_0170_2000`'s command with
-  the key, from a commit that has it: the user's word. `sim/README.md`, "Gas and the comfort term".
 - **Remove `env.swerve_jerk_mps3` (16-action swerve classes) once existing policies no longer need loading** (user, 2026-12-14:
   "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that we
   remove this feature in the future."). Default reverted to `null` (12 actions); option kept temporarily for `k_0167_1000`–`k_0169_2000`.

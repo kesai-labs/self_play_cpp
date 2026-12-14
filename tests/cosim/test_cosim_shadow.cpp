@@ -1597,6 +1597,17 @@ TEST_CASE(a_goal_at_a_junctions_entry_leads_to_the_lane_that_takes_the_turn) {
     // the simulator takes the lanes of the goals it is given and nothing else
     REQUIRE(reference.shadow->finish().has_value());
     REQUIRE(fixed.shadow->finish().has_value());
+
+    // a target point about a metre short of the entry: the simulator finds the lane that ends there, and it stays
+    Town05Turn short_of_it = turn;
+    std::vector<std::array<double, 3>> &plan = short_of_it.route.dense_plan, &targets = short_of_it.route.sparse_plan;
+    auto point = std::ranges::find(plan, targets[1]);
+    REQUIRE(point != plan.end());
+    while (std::hypot((*point)[0] - targets[1][0], (*point)[1] - targets[1][1]) < 0.6) --point;
+    CHECK(std::hypot((*point)[0] - targets[1][0], (*point)[1] - targets[1][1]) < 1.7);
+    targets[1] = *point;
+    TurnDrive kept(short_of_it, settings, "turn_lanes_kept");
+    CHECK(kept.shadow->goal_window().goal_lanes() == (std::vector<int>{kApproachLane, kExitLane, kExitLane}));
 }
 
 // COSIM_GATE_GOAL_RADIUS_M (ours): the entry of a turn that the route's lane alone takes counts only from that lane

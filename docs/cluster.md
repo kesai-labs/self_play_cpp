@@ -240,6 +240,13 @@ approval of exactly this:
   to run 170", to the question whether to cancel the training and its three evaluations and resubmit them with the cap): 15359 was
   cancelled after its first epoch and 15360 to 15362 with it; jobs 15365 (run) and 15366 to 15368 (longest6 v2, Town13, AlpaSim), the same
   tree and programs, `twelve_actions/submit_truncation_max30.sh`;
+- (user, 2026-12-14: "I pulled on the cluster. Can you queue 171 ablation with the comfort ignores gas ablation?", to the proposal of
+  `k_0170_2000`'s command plus the option, the usual evaluations and one extra longest6 v2 told 4.2 m/s²) the full run `k_0171_2000`:
+  `k_0170_2000`'s command as it runs in job 15365 (seed 2000, 7 ranks in `dev`, `extensions.truncation_value_max=30`, nuPlan and
+  self-play in the job) with `env.comfort_ignores_gas=true`, from `experiments/scratch/trees/k_0171`, a copy of the clone's bd523ca, behind a
+  check job on `rtx-01`, and its evaluations: longest6 v2, Town13 and AlpaSim, reporting, and longest6 v2 once more with
+  `COSIM_ACCEL_LIMIT_MPS2=4.2` without a report (`experiments/scratch/comfort_ignores_gas/`: `tree.sh`, `settings.sh`, `check.sbatch`,
+  `submit.sh`). Jobs 15369 (check), 15370 (run), 15371 to 15374 (longest6 v2, Town13, AlpaSim, longest6 v2 at 4.2);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

@@ -33,6 +33,10 @@
 # The generic job shows the ego its own true box and zeroes no small jerk of a standing ego on this benchmark
 # (COSIM_PERCEIVED_SIZE_MARGIN_M 0, COSIM_STANDSTILL_JERK_DEADBAND_MPS3 0; user, 2026-12-11: "I want to keep this
 # setting as default for now"); longest6 keeps the server's, the reference's 0.2 m and 1.5 m/s^3.
+# The generic job gives the route's goals the lanes the route drives on, counts those where the route leaves the lane
+# beside it as reached at 2 m, and sends no parked vehicle that the ego could not be at within 3 s on this benchmark
+# (COSIM_ROUTE_GOAL_LANES 1, COSIM_GATE_GOAL_RADIUS_M 2, COSIM_PARKED_HORIZON_S 3; user, 2026-12-14: "Ok make it the
+# default"); longest6 keeps the lanes the simulator finds, has no gates and is sent every vehicle.
 # On longest6 as here, the generic job draws stop lines across their lanes, counts a goal as reached at 5 m and caps the
 # ego's acceleration at 2.6 m/s^2 (COSIM_STOP_SIGN_LANE_LINES 1, COSIM_GOAL_RADIUS_M 5, COSIM_ACCEL_LIMIT_MPS2 2.6; user,
 # 2026-12-12: "Also make those the default values."), where the server's defaults are the reference's.
