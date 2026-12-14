@@ -321,7 +321,7 @@ Open, the newest first:
 - **Town13's turns that a car blocks beside parked cars** (2026-12-14) end 14 and 18 of `k_0163_1000`'s and `k_0169_2000`'s 60 runs, at
   three junctions. With the goals' lanes right, gates, 5 m and parked cars shown only within 12 m they take 17 and 12 of 18. Running: the
   whole benchmark so (jobs 15346, 15347), a probe of the agent. `docs/history/town13_val.md`, "Turn gates, the goals' lanes, ...".
-- **The goals' lanes and turn gates on CARLA and `env.turn_gate_share`, all off** (user, 2026-12-14). longest6: the lanes gain 3.5 +- 1.7 DS, the
+- **The goals' lanes and turn gates on CARLA, off** (user, 2026-12-14; their self-play half is removed). longest6: the lanes gain 3.5 +- 1.7 DS, the
   gates nothing. Running: Town13, jobs 15308, 15343, 15350 to 15352. Then the user's: the defaults; trees `gate_goals`, `gate_exit` to delete. `eval/README.md`, "Goal lanes and turn gates".
 - **Town13's stop signs: `COSIM_STOP_SIGN_LANE_LINES`, on by default** (user, 2026-12-11: "Fix it."; 110f846). With it
   0.062 signs run per km (job 15068) against 0.120; 13 of the 22 at two signs that book every normal stop. Open: in 5 the

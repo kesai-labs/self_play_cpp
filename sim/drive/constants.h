@@ -307,16 +307,6 @@ static const int ROAD_OFFSETS[ROAD_QUERY_CELL_COUNT][2]
 #define GOAL_LANE_ALIGN_COS_MIN 0.0f      // cos(90 deg): reject lanes not generally co-directional
 #define LANE_GRAPH_DISTANCE_NORM_M 500.0f // normalization for the GPS lane-distance feature
 
-// Turn gates (ours, env.turn_gate_share; sim/README.md "Turn gates"): what counts as a turn that one lane alone takes
-#define TURN_GATE_MIN_TURN_RAD 0.5236f     // 30 deg between the connector's two ends
-#define TURN_GATE_BESIDE_MIN_M 2.0f        // a lane beside ends at this distance from the lane's end, across it
-#define TURN_GATE_BESIDE_MAX_M 5.0f
-#define TURN_GATE_BESIDE_MAX_RAD 0.5f
-#define TURN_GATE_SAME_TURN_M 6.0f         // an exit of it that ends this near to the connector's end, in its direction,
-#define TURN_GATE_SAME_TURN_RAD 0.6f       // takes the same turn
-#define TURN_GATE_MISSED_LATERAL_M 8.0f    // passed within this of the gate: missed (the CARLA co-sim's ROUTE_MAX_LATERAL_M)
-#define TURN_GATE_MISSED_MIN_COS 0.5f      // by an agent within 60 deg of the lane's direction
-
 #define TL_DEFAULT_RED_DURATION 2.0f
 #define TL_DEFAULT_YELLOW_DURATION 3.0f
 #define TL_DEFAULT_GREEN_DURATION 10.0f

@@ -49,12 +49,35 @@ It named the comfort threshold as a cause, rightly, and its table of throttle ag
   cornering; the gas kept its 3 m/s².
 - *`extensions.truncation_value_max` from 20 to 30.* Its default is null, and it was null in `k_0162_1000`.
 
+## Would it cost nuPlan anything?
+
+The user, the same day, to point 1 below: "Would that reduce nuPlan scores or is the jerk limit through the action space already fine?"
+Not directly, and for the gas it is fine. From the recorded Val14 evaluations of `k_0161_1000`, `k_0162_1000`, `k_0163_1000`, `k_0166_1000`,
+`k_0168_1000` and `k_0169_2000`, 13,416 scenes (`nuplan_comfort.py`, `nuplan_edges.py`, `gas_above3.py`):
+
+- **The nuPlan car's reward does not change.** It is told 2.304 m/s² and the term starts at 3. In the training world no car told up to 3 m/s²
+  had its gas above 3 in 2.2 M steps, and no car's gas ever counted as jerk (at most 4 m/s³ × 1.25, the test is > 5).
+- **The cap and the gas step keep the gas inside nuPlan's limits.** Acceleration (limit 2.40): one scene above it, at its last sample. Jerk
+  (limit 4.13): a gas step is 4.0 there, 2.0 in the first 1.5 s; nuPlan takes the slope over 1.5 s, where the gas alone reads at most
+  2.20, half the limit. The 40 scenes in which the gas alone breaks it do so at their first (7) or last sample (33), where the filter extrapolates.
+  The car already reaches the cap in 36 to 53 % of the scenes.
+- **Most of the lost comfort score is braking**, and the action space does not limit that (-15 m/s³, -5 m/s²). `k_0169_2000`, reactive and
+  non-reactive: 66 and 48 of 1,118 scenes uncomfortable, 43 and 28 of them below -4.05 m/s²; the score loses 0.0061 and 0.0044, of it at most
+  0.0021 and 0.0013 in scenes that need the gas to break a limit (19 and 16, most of them swings between gas and brake).
+- **Open: the traffic of the training.** 45 % of its cars are told more than 3 m/s² and would launch harder. What that does to the nuPlan car
+  only a training shows; two trainings differ by 0.004 to 0.007 (paired standard error), so only a change above 0.01 would be seen.
+  `k_0147_1000`, whose nuPlan car itself was freed to brake and corner at 4.05, lost 0.005 +- 0.005 and 0.009 +- 0.006, with clearly more
+  speeding (its speed limit score -0.005 +- 0.002 and -0.012 +- 0.003) and its comfort score within the noise (-0.002 and -0.006 +- 0.007).
+
 ## Proposed, not approved
 
 1. **The comfort term no longer counts gas** (an option; braking, cornering and jerk as they are). Then the told cap is the governor at every
    value, as it is below 3 today. No car with a cap up to 3 m/s² has another reward, which is every standard evaluation (nuPlan 2.3, AlpaSim
-   and self-play 2.5, CARLA 2.6). First a continued training of 250 epochs on the dev PC with and without it, read with `launches.py`;
-   then a full run. Today's defaults (12 actions) have no run yet, so a pair with the same seed would compare cleanly.
+   and self-play 2.5, CARLA 2.6). First a continued training of 250 epochs on the dev PC with and without it, read with `launches.py`, and
+   nuPlan's Val14 of both there; then a full run. Today's defaults (12 actions) have no run yet, so a pair with the same seed would compare
+   cleanly. The continued model brings a critic that learned the penalty, so a launch that stays slow there says nothing about a training
+   from scratch. The change goes beyond the user's decision of 2026-12-11 that the thresholds are raised only within nuPlan's limits (`docs/decisions.md`;
+   the gas's 2.40 is below today's 3 already), so it needs their word.
 2. Then the cap by power, min(2.5 × C_acc, P / v), drawn and told, as an ablation of its own (user, 2026-12-11). Until then 4.2 m/s² is true for
    CARLA's Lincoln up to 18 m/s, 6.1 up to 12.
 3. The immediate release only if cars that do launch at 4 to 6 m/s² are seen to brake late.

@@ -88,6 +88,10 @@
 #                              run here: the defaults that eval_longest6_v2.sh has for them are Town13's and longest6 v2's
 #                              (docs/decisions.md, "The CARLA jobs drive with a goal radius of 5 m"). Set, the results
 #                              folder's name gets _brake, _steer, _lateral, _accel and _goalradius with the value
+#   COSIM_ROUTE_GOAL_LANES (0), COSIM_GATE_GOAL_RADIUS_M (unset: no gates)  1 = a route goal belongs to the lane the route
+#                              drives on just past it, and the distance in m at which a turn gate counts as reached
+#                              (src/cosim/README.md, "Goal lanes and turn gates"; eval_longest6_v2.sh). The results folder's
+#                              name gets _routelanes (with 1) and _gate<value>
 #   COSIM_TOWN_BIN_DIR        folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
 #                              trained on another map version than the repository's maps/carla (empty: that folder)
 #   COMPLETE_RUN               an existing $OUT: reruns in place its route runs without a valid record with the settings
@@ -223,6 +227,8 @@ TAG=$TAG${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:+_deadband$COSIM_STANDSTILL_JERK_D
 TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}${COSIM_STEER_LIMIT_RAD:+_steer$COSIM_STEER_LIMIT_RAD}
 TAG=$TAG${COSIM_LATERAL_LIMIT_MPS2:+_lateral$COSIM_LATERAL_LIMIT_MPS2}${COSIM_ACCEL_LIMIT_MPS2:+_accel$COSIM_ACCEL_LIMIT_MPS2}
 TAG=$TAG${COSIM_GOAL_RADIUS_M:+_goalradius$COSIM_GOAL_RADIUS_M}
+[ "${COSIM_ROUTE_GOAL_LANES:-}" = "1" ] && TAG=${TAG}_routelanes
+TAG=$TAG${COSIM_GATE_GOAL_RADIUS_M:+_gate$COSIM_GATE_GOAL_RADIUS_M}
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=${COMPLETE_RUN:-$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}

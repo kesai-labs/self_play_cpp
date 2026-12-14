@@ -89,11 +89,6 @@ same two places. A file without them reads as the reference's car.
 are taken off the road once another agent has waited for them (`sim/README.md`, "Wrecks that are cleared"); a value must be
 in [0, 1], checked in the same two places. Training's self-play alone reads it. A file without it reads as 0.
 
-`env.turn_gate_share` (0, the reference; 2026-12-14) is the share of the turns that one lane alone takes, on the way to a map goal, that
-get a goal of their own at the end of that lane, with a radius of U(2, `env.turn_gate_radius_max`) m (2.5; `sim/README.md`, "Turn
-gates"). The share must be in [0, 1], the radius in [2, 12], and a share above 0 needs `env.num_goals` of 2 or more, checked in the
-same two places. Training's self-play alone reads them. A file without them reads as 0 and 2.5.
-
 `env.human_pose_reward` above 0 (2026-12-09; the reward of a replay ego at the human's logged pose, `sim/README.md`, "The
 human's pose in log replay") needs `extensions.log_replay=true`: without replay workers it would pay nobody
 (`config_validate`). Its `env.human_pose_critic_inputs` `flag` and `pose` need `extensions.shared_network=true`, as the
@@ -111,9 +106,11 @@ four settings that differs (`TRUNCATION_VALUE_MAX_CHOSEN_FOR_*`).
 A removed parameter goes into `REMOVED_SETTINGS` (`trainer_config.cpp`) with a note: config files and overrides that
 name it are refused with that note, and `config_load_run_settings` reads past it. So far: `extensions.optimizer`
 (`adamw` or `muon`, removed on 2026-12-01; every run steps with Muon), thirteen settings on 2026-12-08 (root `AGENTS.md`
-section 11, "Options removed") and four on 2026-12-09, the work on what a replay log's end is worth, which run
+section 11, "Options removed"), four on 2026-12-09, the work on what a replay log's end is worth, which run
 `k_0153_1000`'s file holds: `extensions.log_replay_end_value`, `extensions.log_replay_route_ends_with_log`,
-`env.critic_time_left` and `env.time_limit_terminal` (`docs/history/highway_130.md`, "What a log's end is worth").
+`env.critic_time_left` and `env.time_limit_terminal` (`docs/history/highway_130.md`, "What a log's end is worth"), and two on
+2026-12-14, self-play's turn gates, never trained with but written into every run's files by commit c18e039:
+`env.turn_gate_share` and `env.turn_gate_radius_max` (`docs/decisions.md`, "Goals that count only in the route's lane").
 `config_load_run_settings` is how the
 evaluation programs read a finished run's settings (`config_full.yaml`, else `config.yaml`): a key the file lacks
 (written before the key existed, or the reference's own `config.yaml`) reads as the behaviour before it, for the keys

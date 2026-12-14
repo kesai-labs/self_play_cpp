@@ -2418,8 +2418,8 @@ User: "Instead of shrinking COSIM_GOAL_RADIUS_M=5 everywhere (which broke longes
 multi-lane cruising segments and place a tighter (3–4 m) pre-junction gate goal on the mandatory turn-connector entry lane whenever
 the route changes road/heading at an upcoming junction (both in CARLA route generation and in self-play route-goal sampling). This
 sounds like a good idea. Can you implement it and test it?" Built as options that are off: `COSIM_ROUTE_GOAL_LANES` and
-`COSIM_GATE_GOAL_RADIUS_M` (`src/cosim/README.md`, "Goal lanes and turn gates", with the lanes by radius), `env.turn_gate_share`
-(`sim/README.md`, "Turn gates"). Scripts and data: `experiments/scratch/gate_goals/` on `jaeger-home` and on the cluster, where the
+`COSIM_GATE_GOAL_RADIUS_M` (`src/cosim/README.md`, "Goal lanes and turn gates", with the lanes by radius), and `env.turn_gate_share` for
+self-play, which was removed the same day (below). Scripts and data: `experiments/scratch/gate_goals/` on `jaeger-home` and on the cluster, where the
 trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `cluster/gate_goals.patch`) and `gate_exit` (with
 `cluster/gate_exit.patch`); checks 15303 and 15319, 91 of 91 CPU tests each.
 
@@ -2505,9 +2505,12 @@ trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `clus
   `cluster/gate_exit.patch`). At 10 m that goal counts as reached a second after the gate, so nothing holds the ego to the turn. At
   2 m it took the turn at metre 884 in 0 of 3 drives (without 1 of 3, the same seeds): it reaches the exit behind the standing car and
   leaves from there. `k_0162_1000`, told 2 m for every goal, took the one at metre 1,720 from its lane 0 of 5 times.
-- **Self-play.** `k_0169_2000`, trained without gates, reaches 98.0 +- 0.4 % of 1,467 gates in self-play and the goal behind them in
-  99.4 %, so a training with them has little to teach. None was run. Checked: twelve epochs with a share of 1 on the dev PC
-  (explained variance 0.98).
+- **Self-play, built and removed.** `env.turn_gate_share` put a goal with a radius of U(2, 2.5) m at the end of the lane that a map goal's
+  walk turns from, for that share of the turns which one lane alone takes (226 of the 924 turns of the eight towns): at a share of 1
+  9.2 % of the goals, 2.11 goals a set instead of 2.00. `k_0169_2000`, trained without, reached 98.0 +- 0.4 % of 1,467 such gates and the
+  goal behind them in 99.4 %, so a training with them had little to teach, and none was run but twelve epochs as a check. User,
+  asked: "yes remove it". The code: commit c18e039, and with the fix of the review that followed (a rolling window brought the goal
+  behind a skipped gate back, which paid twice) `experiments/scratch/gate_goals/selfplay_turn_gates.patch`.
 - **Corrected in "Blocked turns" above:** "The lane decides with it" compares different junctions, and "The told goal radius does not
   change the lane it comes in" counted the three junctions above, whose goals had no lane of their own: at turns whose goal has its
   lane 8 % come in another lane at 2 m and 59 % at 10 m.

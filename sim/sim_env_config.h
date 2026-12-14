@@ -224,13 +224,6 @@ typedef struct SimEnvConfig {
     double min_goal_spacing SIM_DEFAULT(20.0);     /* waypoint spacing range, m */
     double max_goal_spacing SIM_DEFAULT(200.0);
     double goal_heading_max_deg SIM_DEFAULT(60.0); /* map goals: max lane heading change between waypoints, deg */
-    /* Ours, not the reference's (sim/README.md "Turn gates"). 0: the reference's map goals. Above 0, at most 1: this share
-       of the turns on the way to a map goal that one lane alone takes, while a lane beside it leads elsewhere, get a goal
-       of their own at the end of that lane, the gate, which counts only within U(2, turn_gate_radius_max) m, so from no
-       other lane. The policy sees the radius of its current goal, as ever. In training's self-play alone: the evaluations,
-       the co-simulations (COSIM_GATE_GOAL_RADIUS_M is CARLA's) and log replay are unchanged. */
-    double turn_gate_share SIM_DEFAULT(0.0);
-    double turn_gate_radius_max SIM_DEFAULT(2.5); /* the widest gate, m; narrower than the lanes are apart (3.1 to 3.5) */
     /* --- Rewards --- */
     /* The trainer's extensions.truncation_value_max (src/config/trainer_config.hpp) is a number in units of these
        rewards, chosen for the defaults below: after a change to their size, to reward_mode or to how often a goal

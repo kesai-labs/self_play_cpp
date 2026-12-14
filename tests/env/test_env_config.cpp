@@ -194,10 +194,6 @@ TEST_CASE(schema_rules_of_the_env_section) {
         {[](SimEnvConfig &c) { c.wreck_clear_share = -0.1; }, "env.wreck_clear_share: must be in [0, 1]"},
         {[](SimEnvConfig &c) { c.wreck_clear_share = 1.1; }, "env.wreck_clear_share: must be in [0, 1]"},
         {[](SimEnvConfig &c) { c.wreck_clear_share = std::nan(""); }, "env.wreck_clear_share: must be in [0, 1]"},
-        // ours (sim/README.md "Turn gates"): a share of the turns
-        {[](SimEnvConfig &c) { c.turn_gate_share = 1.1; }, "env.turn_gate_share: must be in [0, 1]"},
-        {[](SimEnvConfig &c) { c.turn_gate_share = std::nan(""); }, "env.turn_gate_share: must be in [0, 1]"},
-        {[](SimEnvConfig &c) { c.turn_gate_radius_max = -2.0; }, "env.turn_gate_radius_max"},
     };
     for (const Case &test_case : cases) {
         SimEnvConfig config{};

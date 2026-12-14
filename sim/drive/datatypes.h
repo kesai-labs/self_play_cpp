@@ -80,12 +80,6 @@ struct Agent {
     float current_goal_z;          // alias = list_goal_z[current_goal_idx]
     int current_goal_idx;          // index of next goal to reach (0..N-1)
     int goal_count;                // number of active goals (<= num_goals)
-    // Turn gates (ours, env.turn_gate_share): the slots of the set's goals that are gates, bit k for slot k, the radius
-    // within which they count, and the radius the agent drew for its other goals (REWARD_COEF_GOAL_RADIUS holds the
-    // current goal's, set_current_goal). turn_gate_radius_m 0: no gates, the coefficient stays what was drawn.
-    unsigned int turn_gate_slots;
-    float turn_gate_radius_m;
-    float own_goal_radius_m;
     float gt_goal_x;               // Last valid ground-truth goal position x
     float gt_goal_y;               // Last valid ground-truth goal position y
     float gt_goal_z;               // Last valid ground-truth goal position z

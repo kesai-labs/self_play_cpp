@@ -426,18 +426,6 @@ int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t erro
         return sim_fail(error, error_capacity, "goal_heading_max_deg must be in [0, 180]. Got: %d",
                         (int) goal_heading_max_deg);
     }
-    if (!(c->turn_gate_share >= 0.0 && c->turn_gate_share <= 1.0)) {
-        return sim_fail(error, error_capacity, "turn_gate_share must be in [0, 1]");
-    }
-    if (!(c->turn_gate_radius_max >= REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].min_val
-          && c->turn_gate_radius_max <= REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].max_val)) {
-        return sim_fail(error, error_capacity, "turn_gate_radius_max must be in [%g, %g]",
-                        (double) REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].min_val,
-                        (double) REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].max_val);
-    }
-    if (c->turn_gate_share > 0.0 && c->num_goals < 2) {
-        return sim_fail(error, error_capacity, "turn_gate_share needs num_goals >= 2: a gate and the goal behind it");
-    }
     if (c->num_goals < 1 || c->num_goals > MAX_GOALS) {
         return sim_fail(error, error_capacity, "num_goals must be in [1, %d]. Got: %d", MAX_GOALS, c->num_goals);
     }
@@ -651,8 +639,6 @@ static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCos
     env->min_goal_spacing = (float) c->min_goal_spacing;
     env->max_goal_spacing = (float) c->max_goal_spacing;
     env->goal_heading_max_deg = (float) c->goal_heading_max_deg;
-    env->turn_gate_share = (float) c->turn_gate_share;
-    env->turn_gate_radius_max = (float) c->turn_gate_radius_max;
     env->num_goals = c->num_goals;
     env->goal_regen_mode = (int) c->goal_regen_mode;
     env->goal_source = (int) c->goal_source;
@@ -1516,7 +1502,6 @@ void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimT
     memset(goals, 0, sizeof *goals);
     goals->goal_count = agent->goal_count;
     goals->current_goal_idx = agent->current_goal_idx;
-    goals->turn_gate_slots = agent->turn_gate_radius_m > 0.0f ? agent->turn_gate_slots : 0u;
     for (int slot = 0; slot < MAX_GOALS; slot++) {
         goals->x[slot] = agent->list_goal_x[slot];
         goals->y[slot] = agent->list_goal_y[slot];

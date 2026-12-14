@@ -141,13 +141,6 @@ stands in its turn, which holds 55 % of the route that is not driven (`docs/hist
 run is `k_0163_1000` (0.75 on `k_0162_1000`'s settings): Town13 56.0 % route completion and NDS 16.26 against 44.0 % and 10.05,
 longest6 v2, nuPlan and self-play as good, AlpaSim 0.9369 against 0.9629 (`docs/results.md`); one seed.
 
-`env.turn_gate_share=<share>` with `env.turn_gate_radius_max=<m>` (ours; user, 2026-12-14; 0 and 2.5 by default, 0 is the
-reference; `sim/README.md`, "Turn gates") puts a goal with a radius of U(2, 2.5) m at the end of the lane that a map goal's walk turns
-from, where a lane beside it leads elsewhere, for this share of such turns: the gate goals that CARLA's harness has with
-`COSIM_GATE_GOAL_RADIUS_M`. It changes the goals alone, 9.2 % of which are gates at a share of 1, and no evaluation; the model keeps
-its inputs. Not trained with in a full run. Little is to be expected for the lane: a policy trained without reaches 98 % of such
-gates in self-play already.
-
 `env.human_pose_reward=<per second>` (ours; user, 2026-12-09; default 0, off; `sim/README.md`, "The human's pose in log
 replay") pays a log-replay ego for being where the human of its log is at the same step: the rate at the logged pose,
 falling linearly to 0 at `env.human_pose_reward_radius_m` across the human's heading and

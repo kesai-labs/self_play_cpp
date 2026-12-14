@@ -312,42 +312,6 @@ next reset), `tests/env/test_fast_observations.cpp` (the fast `c_step` against `
 that wrecks do leave a crowded road), `tests/env/test_env_config.cpp`, `tests/sim/test_sim_api.cpp` and
 `tests/config/test_trainer_config.cpp` (refused values, the default, both files).
 
-## Turn gates
-
-Self-play's goals are one to three points on a random lane walk, 20 to 200 m apart, each counting within the agent's goal radius,
-drawn from 2 to 12 m for the episode. 69 % of the walks are thrown away because the lane's heading changes by more than
-`goal_heading_max_deg`, so a goal rarely lies in front of a turn with the next one behind it, as the goals of CARLA's routes do at
-every junction. `env.turn_gate_share` (ours, 2026-12-14; 0, the default, is the reference) puts them there; `src/cosim/README.md`,
-"Goal lanes and turn gates", has CARLA's half. User: "keep 10 m on straight multi-lane cruising segments and place a tighter (3–4 m)
-pre-junction gate goal on the mandatory turn-connector entry lane whenever the route changes road/heading at an upcoming junction
-(both in CARLA route generation and in self-play route-goal sampling). [...] Can you implement it and test it?"
-- **The gate** (`chain_gated_goals`, `turn_needs_its_lane`, `drive/drive.h`). For the given share of the turns on the way to a goal
-  that one lane alone takes, the end of that lane becomes a goal of its own in front of it. One lane alone takes a turn when its
-  connector turns by 30 degrees or more, a lane of the same direction ends 2 to 5 m beside it, and no exit of that lane ends
-  beside the connector's end in its direction (`TURN_GATE_*`, `drive/constants.h`): 226 of the 924 such turns of the eight towns. A
-  turn without a lane beside it has no gate, as the radius changes nothing there (`src/cosim/README.md`).
-- **Its radius** is drawn for every set of goals from U(2, `turn_gate_radius_max`) m, 2.5 by default, and never above the agent's own.
-  Not the 3 to 4 m of the proposal: the lanes of the maps are 3.1 to 3.5 m apart, so from 3 m on a gate is reached from the lane
-  beside. The goal-radius coefficient holds the radius of the current goal (`set_current_goal`), so the reach test and the
-  observation's column, which the network has as ever, follow it.
-- **The walk** may turn by more than `goal_heading_max_deg` when it has a gate. A set still has at most `num_goals` goals, gates
-  included, and never ends with a gate, as the last goal has rules of its own. A gate pays `reward_goal`.
-- **A gate that the agent passes on another lane** (`missed_turn_gate`: in this step its radius fell behind the agent, at most 8 m
-  beside it and driving within 60 degrees of its lane) is skipped without a reward, as CARLA's harness skips a passed goal: an
-  agent does not turn back for it.
-- **What it changes** at a share of 1 over the eight towns: 9.2 % of the goals are gates (8.6 % of longest6's, 3.6 % of Town13's),
-  17.7 % of the sets have one, 2.11 goals a set instead of 2.00, 75 m between goals instead of 80. Town01 and Town02, whose roads have
-  one lane a direction, have none. It costs 0.13 µs per set of goals. Only training's self-play has it: evaluations, the
-  co-simulations and log replay draw the reference's goals, and without the option nothing is drawn or computed differently.
-- **What to expect of it**: little for the choice of lane. `k_0169_2000`, trained without, reaches 98.0 +- 0.4 % of the gates it is given
-  in this world and the goal behind them in 99.4 % (1,467 gates, `experiments/scratch/gate_goals/probe/gate_watch.cpp`). No full run has
-  been trained with it.
-
-Tests: `c_tests/test_drive_turn_gates.c` (which turns need their lane, against a search through all lanes of three towns; the
-recorded walk against the reference's; where gates lie and what follows them; the share; the radius after a reset; a gate reached from
-its lane, skipped from the lane beside, and kept by an agent that comes towards it; the reference's goals and draws without the
-option and in eval mode), `test_sim_api.cpp` and `test_env_config.cpp` (refused values).
-
 ## CaRL reward mode
 
 `env.reward_mode: carl` (ours, 2026-11-27; the user's design after CaRL, arXiv 2504.17838, for the on-policy study of
@@ -853,8 +817,7 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
 - `tests/sim/`: the simulator's 16 C tests (`c_tests/`: the reference's `tests/drive/*.c`, copied on 2026-11-25
   without the five cases that needed a nuPlan scenario map; they compile `drive/drive.h` by itself, without the fast
   paths, and read `maps/carla`) and ours, `test_drive_carl_reward.c` (the CaRL reward mode),
-  `test_drive_human_pose.c` (`human_pose_reward`), `test_drive_wrecks.c` (`wreck_clear_share`) and
-  `test_drive_turn_gates.c` (`turn_gate_share`), `test_sim_api.cpp` (SimEnvConfig vs the YAML via reflection, enum
+  `test_drive_human_pose.c` (`human_pose_reward`) and `test_drive_wrecks.c` (`wreck_clear_share`), `test_sim_api.cpp` (SimEnvConfig vs the YAML via reflection, enum
   naming, layout, action tables, validation, partition, map cache, map-load failures).
 - Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`); they
   run the fast paths on every machine of this project.

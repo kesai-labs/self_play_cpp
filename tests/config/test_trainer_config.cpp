@@ -1194,6 +1194,28 @@ TEST_CASE(the_settings_removed_on_december_9_are_errors_for_a_training_and_dropp
     CHECK(key_values_of(settings->config) == key_values_of(config));
 }
 
+// The two settings of self-play's turn gates were removed on 2026-12-14, the day they were built (user: "yes remove it"). No
+// run was trained with gates, but commit c18e039 writes both keys into the files of every run: those still load.
+TEST_CASE(the_settings_removed_on_december_14_are_errors_for_a_training_and_dropped_from_a_runs_file) {
+    TrainerConfig config = small_valid_config();
+    const std::string dir = scratch_dir("config_removed_settings_december_14");
+    std::string run_file = config_to_yaml(config, true);
+    for (const char *line : {"turn_gate_share: 0.0", "turn_gate_radius_max: 2.5"}) {
+        const std::string name = std::string(line).substr(0, std::string(line).find(':'));
+        const std::string message = std::format("the setting 'env.{}' was removed on 2026-12-14", name);
+        CHECK(error_mentions(config_apply_override(config, std::format("env.{}=1", name)), message));
+        CHECK(error_mentions(config_load_yaml_text(config, std::format("env:\n  {}\n", line), "f.yaml"),
+                             "f.yaml: line 2: " + message));
+        REQUIRE(run_file.find("\nenv:\n") != std::string::npos);
+        run_file.insert(run_file.find("\nenv:\n") + 6, std::format("  {}\n", line));
+    }
+    std::ofstream(dir + "/config_full.yaml") << run_file;
+    const auto settings = config_load_run_settings(dir);
+    if (!settings) test::note(settings.error());
+    REQUIRE(settings.has_value());
+    CHECK(key_values_of(settings->config) == key_values_of(config));
+}
+
 // config_load_run_settings: what the evaluation programs read of a finished run. config_full.yaml comes first; a key
 // the file lacks takes the value of the behaviour before the key existed (the reference's design and training data,
 // and of log replay no retirement at the route's end and env's goal spacing: what its run trained), any other its

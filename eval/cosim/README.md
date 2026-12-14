@@ -342,7 +342,10 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   acceleration above 3.0 m/s², |jerk| above 5.0 m/s³. Positive acceleration and jerk are already above nuPlan's limits,
   so neither can be raised within them (user, 2026-12-11: "If not we keep them"; `docs/decisions.md`); braking (4.05)
   and lateral acceleration (4.89) could be, with the threshold split by sign. The nuPlan evaluation caps the ego at
-  2.30 m/s² itself (C_acc 0.9216, `kNuplanEgoAccelCapMps2`).
+  2.30 m/s² itself (C_acc 0.9216, `kNuplanEgoAccelCapMps2`), so training's term never counts that car's gas, and the cap and
+  the gas step (4 m/s³) keep it inside nuPlan's limits: in 13,416 recorded scenes one passed 2.40, and the gas alone broke the jerk
+  limit only at a scene's first or last sample (40). nuPlan's comfort (0.93 to 0.96) is lost mostly in braking, below -4.05 or in jerk
+  (2026-12-14; `docs/history/launch_accel.md`, "Would it cost nuPlan anything?").
 - **What real cars accelerate at** (published numbers, collected 2026-12-11; the user: "did our past research into the
   distribution for real cars give a hint on the maximum acceleration limit for different types of cars? If not look up
   the numbers and document some". It had not: the sweeps above are CARLA's vehicles only.)

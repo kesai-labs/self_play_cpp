@@ -133,8 +133,8 @@ the model; git history).
   place outside the project folder they are given (also through a link), take the real home from the user
   database, copy the city bins, `7_` does not run, and the two submit scripts call `sbatch` from this folder with
   the right dependencies (against a stand-in for `sbatch`). On the cluster these tests run against the real project
-  folder. `test_carla_v1_job.py`: the longest6 v1 job's folder names and, against the list in
-  `src/app/cosim_server_main.cpp`, that `COMPLETE_RUN` restores every setting `spc_cosim_server --print-settings` prints.
+  folder. `test_carla_v1_job.py`: that every setting `spc_cosim_server --print-settings` prints (the list in
+  `src/app/cosim_server_main.cpp`) names the longest6 v1 job's results folder and is restored by `COMPLETE_RUN`.
 
 ## CARLA Town13 validation
 

@@ -131,8 +131,6 @@ std::string field_constraint_error(const SimEnvConfig &c) {
         nonnegative_number("goal_speed", c.goal_speed),
         c.parking_goal_share.has_value ? probability("parking_goal_share", c.parking_goal_share.value) : std::string(),
         positive_int("num_goals", c.num_goals),
-        probability("turn_gate_share", c.turn_gate_share),
-        positive_number("turn_gate_radius_max", c.turn_gate_radius_max),
         nonnegative_number("min_goal_spacing", c.min_goal_spacing),
         positive_number("max_goal_spacing", c.max_goal_spacing),
         nonnegative_number("goal_heading_max_deg", c.goal_heading_max_deg),

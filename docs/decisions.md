@@ -206,14 +206,17 @@ that number:
   remove this feature in the future."). `config_default_env` leaves `env.swerve_jerk_mps3` at `null` (12 logits); the option stays in
   the simulator, policy, evaluations and config loader only so existing 16-action checkpoints (`k_0167_1000`, `k_0168_1000`,
   `k_0169_2000`) continue to load, and is noted in `AGENTS.md` section 12 for future removal.
-- **Goals that count only in the route's lane, in front of turns, exist as options** (2026-12-14: "Instead of shrinking
-  COSIM_GOAL_RADIUS_M=5 everywhere (which broke longest6_v2 obstacle bypassing), keep 10 m on straight multi-lane cruising
+- **Goals that count only in the route's lane, in front of turns, exist as options on CARLA, not in self-play** (2026-12-14: "Instead of
+  shrinking COSIM_GOAL_RADIUS_M=5 everywhere (which broke longest6_v2 obstacle bypassing), keep 10 m on straight multi-lane cruising
   segments and place a tighter (3–4 m) pre-junction gate goal on the mandatory turn-connector entry lane whenever the route changes
   road/heading at an upcoming junction (both in CARLA route generation and in self-play route-goal sampling). This sounds like a good
-  idea. Can you implement it and test it?"). `COSIM_GATE_GOAL_RADIUS_M` and `COSIM_ROUTE_GOAL_LANES` on CARLA, `env.turn_gate_share`
-  in self-play, all off. The agent's readings: a radius of 2 m, as 3 to 4 m are still reached from the lane beside; a gate only where
-  a lane beside the route's leads elsewhere; the goals' lanes corrected on the way, as an option of its own. No run was trained with
-  gates. Open, the user's: which of them become defaults (`eval/README.md`, "Goal lanes and turn gates").
+  idea. Can you implement it and test it?"). `COSIM_GATE_GOAL_RADIUS_M` and `COSIM_ROUTE_GOAL_LANES`, both off. The agent's readings: a
+  radius of 2 m, as 3 to 4 m are still reached from the lane beside; a gate only where a lane beside the route's leads elsewhere; the
+  goals' lanes corrected on the way, as an option of its own. Open, the user's: which of them become defaults (`eval/README.md`, "Goal
+  lanes and turn gates"). The self-play half (`env.turn_gate_share`, `env.turn_gate_radius_max`) was built and removed the same day,
+  never trained with: asked what it was for and told that `k_0169_2000` reaches 98 % of such gates without it, the user said "yes remove
+  it". It is in commit c18e039; with a later fix (rolling goals) in `experiments/scratch/gate_goals/selfplay_turn_gates.patch` on
+  `jaeger-home`.
 - **In the co-simulations the told lateral limit is the car's on the road** (2026-12-14, to a reviewer's note on the limit: "Do you
   agree that this is a bug we should fix?", then, to the answer that one line of it was wrong and how seldom that acted: "ok fix
   it"). Each shadow env knows how its simulator's car understeers behind the commands (`src/cosim/README.md`, "What a run with the

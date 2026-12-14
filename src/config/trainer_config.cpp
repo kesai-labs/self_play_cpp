@@ -34,7 +34,10 @@ constexpr std::string_view LOG_END_NOTE =
     "was removed on 2026-12-09: an experiment on what the end of a replay log is worth that brought nothing; run k_0153_1000 "
     "with finite episodes held the human's speed on highways and lost score in nuPlan and self-play (AGENTS.md section 12, "
     "\"What a log's end is worth\")";
-constexpr std::array<RemovedSetting, 18> REMOVED_SETTINGS = {{
+constexpr std::string_view TURN_GATES_NOTE =
+    "was removed on 2026-12-14, the day it was built: goals in front of the turns that one lane alone takes; policies trained "
+    "without them reach 98 % of them in self-play (docs/decisions.md, \"Goals that count only in the route's lane\")";
+constexpr std::array<RemovedSetting, 20> REMOVED_SETTINGS = {{
     {"extensions.optimizer",
      "was removed on 2026-12-01: every run steps the hidden layers' weight matrices with Muon and the other parameters "
      "with AdamW (extensions.muon_*, train.adam_*; AGENTS.md section 4.2)"},
@@ -59,6 +62,8 @@ constexpr std::array<RemovedSetting, 18> REMOVED_SETTINGS = {{
     {"extensions.log_replay_route_ends_with_log", LOG_END_NOTE},
     {"env.critic_time_left", LOG_END_NOTE},
     {"env.time_limit_terminal", LOG_END_NOTE},
+    {"env.turn_gate_share", TURN_GATES_NOTE},
+    {"env.turn_gate_radius_max", TURN_GATES_NOTE},
 }};
 
 const RemovedSetting *removed_setting(std::string_view path) {

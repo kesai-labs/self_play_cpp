@@ -273,7 +273,6 @@ typedef struct SimTestAgentGoals {
     int goal_count, current_goal_idx;
     float x[SIM_TEST_GOAL_CAPACITY], y[SIM_TEST_GOAL_CAPACITY], z[SIM_TEST_GOAL_CAPACITY];
     int lane[SIM_TEST_GOAL_CAPACITY];
-    unsigned int turn_gate_slots; /* bit k: slot k holds a turn gate (SimEnvConfig.turn_gate_share) */
 } SimTestAgentGoals;
 void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentGoals *goals);
 /* Measurement hook (tests/env/replay_audit.cpp, mode redlights): a sub-environment's traffic controls as its current

@@ -2,10 +2,9 @@
 
 The job runs for real in a stand-in checkout, with stand-ins for CARLA 0.9.10 (a server that only says it is up, and the
 egg's client that asks it), for carla_garage (the evaluator writes a route record, the parser a results.csv), for
-nvidia-smi and for spc_cosim_server, which prints the settings the real one prints. What is checked: each limit of the
-ego that the policy is told names the results folder, as the other settings do; COMPLETE_RUN drives with every setting
-that the run's run_info.txt records, unless the caller names another; and the job names its folder for its report, a new
-one and a completed one.
+nvidia-smi and for spc_cosim_server, which prints the settings the real one prints. What is checked: every setting of the
+server names the results folder; COMPLETE_RUN drives with every setting that the run's run_info.txt records, unless the
+caller names another; and the job names its folder for its report, a new one and a completed one.
 """
 
 import json
@@ -20,7 +19,7 @@ import pytest
 
 EVAL_ROOT = Path(__file__).resolve().parents[2]
 # the settings that spc_cosim_server --print-settings prints into run_info.txt, read where it prints them: one that is new
-# there and that the job does not know fails the test of COMPLETE_RUN
+# there and that the job does not know fails the tests of the folder's name and of COMPLETE_RUN
 SERVER_MAIN = EVAL_ROOT.parent / "src" / "app" / "cosim_server_main.cpp"
 PRINTED_SETTINGS = [name.lower() for name in re.findall(r'\{"COSIM_([A-Z0-9_]+)",', SERVER_MAIN.read_text())]
 STAMP = r"\d{8}_\d{6}"
@@ -123,6 +122,7 @@ def run_v1(job, **settings):
 
 LIMITS = {"COSIM_BRAKE_LIMIT_MPS2": "7", "COSIM_STEER_LIMIT_RAD": "0.83", "COSIM_LATERAL_LIMIT_MPS2": "7",
           "COSIM_ACCEL_LIMIT_MPS2": "2.6", "COSIM_GOAL_RADIUS_M": "5"}  # fmt: skip
+GOALS = {"COSIM_ROUTE_GOAL_LANES": "1", "COSIM_GATE_GOAL_RADIUS_M": "2"}
 
 
 @pytest.mark.parametrize(
@@ -131,12 +131,15 @@ LIMITS = {"COSIM_BRAKE_LIMIT_MPS2": "7", "COSIM_STEER_LIMIT_RAD": "0.83", "COSIM
         ({}, ""),  # no limit of its own, also not for a run trained with wider ones: the server's
         ({"COSIM_BRAKE_LIMIT_MPS2": "7"}, "_brake7"),
         ({"COSIM_GOAL_RADIUS_M": "5", "COSIM_ACCEL_LIMIT_MPS2": ""}, "_goalradius5"),  # empty text: unset
+        ({"COSIM_ROUTE_GOAL_LANES": "0", "COSIM_GATE_GOAL_RADIUS_M": ""}, ""),  # the server's defaults, named
         # the order of eval_longest6_v2.sh's names
-        ({"COSIM_PERCEIVED_SIZE_MARGIN_M": "0", **LIMITS}, "_sizemargin0_brake7_steer0.83_lateral7_accel2.6_goalradius5"),
+        ({"COSIM_PERCEIVED_SIZE_MARGIN_M": "0", **LIMITS, **GOALS},
+         "_sizemargin0_brake7_steer0.83_lateral7_accel2.6_goalradius5_routelanes_gate2"),
     ],
-)
-def test_what_the_policy_is_told_of_its_car_names_the_results_folder(job, settings, tag):
-    """A folder without a tag is a standard evaluation. Until 2026-12-14 the five limits were missing from the name."""
+)  # fmt: skip
+def test_what_the_policy_is_told_of_its_car_and_its_goals_names_the_results_folder(job, settings, tag):
+    """A folder without a tag is a standard evaluation. Until 2026-12-14 the five limits and the goals' two settings were
+    missing from the name."""
     (job["run_dir"] / "config_full.yaml").write_text("env:\n  brake_limit_random_max_mps2: 11.0\n")
     _, folder = run_v1(job, **settings)
     assert folder.parent == (job["run_dir"] / "eval").resolve()
@@ -145,9 +148,22 @@ def test_what_the_policy_is_told_of_its_car_names_the_results_folder(job, settin
     # the agent, which starts the policy server of a route, has them too, and run_info.txt records them
     environment = json.loads((job["records"] / "evaluator_environment.json").read_text())
     run_info = (folder / "run_info.txt").read_text().splitlines()
-    for name in LIMITS:
+    for name in (*LIMITS, *GOALS):
         assert environment.get(name, "") == settings.get(name, "")
         assert f"{name[len('COSIM_'):].lower()} {settings.get(name, 'the_servers_default')}" in run_info
+
+
+# a value of each setting that is not the server's default (src/app/cosim_server_main.cpp): 3 for the numbers
+OTHER_VALUES = {"zero_partner_stopped_time": "0", "pedal_yellow_margin": "0", "pedal_reverse": "1", "slip_forward_only": "1",
+                "stop_sign_lane_lines": "1", "route_goal_lanes": "1", "town_bin_dir": "/other/maps"}  # fmt: skip
+
+
+@pytest.mark.parametrize("setting", PRINTED_SETTINGS)
+def test_every_setting_of_the_server_names_the_results_folder(job, setting):
+    """scripts/kesai/report_run_evals.sh tells evaluations with different settings apart by their folders' names alone: one
+    whose setting the name leaves out would be reported as the run's number."""
+    _, folder = run_v1(job, **{f"COSIM_{setting.upper()}": OTHER_VALUES.get(setting, "3")})
+    assert re.fullmatch(rf"carla_longest6_v1_seeds0_.+_{STAMP}_9999", folder.name), folder.name
 
 
 def test_a_completed_run_is_driven_with_every_setting_it_recorded(job):
