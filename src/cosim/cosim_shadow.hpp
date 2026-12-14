@@ -105,6 +105,18 @@ struct CosimSettings {
     // which the policy is told as the goal-radius coefficient that every run's agents draw from [2, 12]; unset or
     // empty: the reference's 10. At 10 a goal on the route's lane is reached from the lane beside it.
     std::optional<double> goal_radius_m;
+    // COSIM_ROUTE_GOAL_LANES (ours, not in the reference; README.md "Goal lanes and turn gates"): a route goal belongs to
+    // the lane the dense route drives on just past it (cosim_route_lanes.hpp), which the policy's lane distances lead to.
+    // false: the reference's, the map's lane nearest to the goal along the step between the two dense route points there.
+    // At a junction's entry these two are often one place, the direction is rounding noise and the goal gets a crossing
+    // lane or none; behind a junction it can get another approach's connector. Of Town13's goals 14 % have a wrong lane.
+    bool route_goal_lanes = false;
+    // COSIM_GATE_GOAL_RADIUS_M (ours, not in the reference): the distance at which a turn gate counts as reached, m: a
+    // route goal where the route leaves the lane beside it (route_goal_gates). The policy is told it while the gate is
+    // its current goal, and goal_radius_m's (or the reference's 10 m) otherwise. Within the trained [2, 12] and at most
+    // the other goals' radius; from about the lanes' spacing on, 2.75 to 3.5 m, a gate is reached from the lane beside it
+    // again. unset or empty: no gates.
+    std::optional<double> gate_goal_radius_m;
     // COSIM_PERCEIVED_SIZE_MARGIN_M (ours, not in the reference): metres added on each side to the length and the
     // width of the ego's own box in its observation (eval_perceived_size_margin_m); unset or empty: the reference's
     // kCosimPerceivedSizeMarginM, 0.2. Training shows the true box. 0 on Town13 validation (user, 2026-12-11).
@@ -262,6 +274,7 @@ class ShadowEgo {
     std::vector<std::array<double, 2>> dense_plan_xy_;  // CARLA frame
     std::vector<RouteGoal> route_goals_;
     std::unique_ptr<RouteGoalWindow> goal_window_;
+    std::vector<float> goal_radii_m_;  // of each route goal; empty without CosimSettings::gate_goal_radius_m
     std::vector<std::pair<double, double>> stop_line_centers_;  // bin elements' line centres (moved lines updated)
     std::vector<std::vector<int>> light_map_;
     CarlaLineOverrides line_overrides_;

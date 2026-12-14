@@ -69,6 +69,8 @@ num_goals int 3
 min_goal_spacing float 0x1.4000000000000p+4
 max_goal_spacing float 0x1.9000000000000p+7
 goal_heading_max_deg float 0x1.e000000000000p+5
+turn_gate_share float 0x0.0p+0
+turn_gate_radius_max float 0x1.4000000000000p+1
 reward_conditioning bool true
 reward_randomization bool true
 reward_goal float 0x1.0000000000000p+0

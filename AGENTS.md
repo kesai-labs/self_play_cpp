@@ -187,9 +187,9 @@ sbatch -p dev --ntasks=8 --gres=gpu:8 --cpus-per-task=60 --mem=320G --time=3-00:
   steps, so a budget on the command line means a quarter more training there): before queueing, check that `spc_train
   --print-config` prints `shared_network: true`, `total_timesteps: 375000000000`, `log_replay: true`,
   `red_light_rule: lanes`, `brake_limit_random_max_mps2: 11.0`, `accel_scale_random_max: 3.0`,
-  `wreck_clear_share: 0.75`, `swerve_jerk_mps3: 15.0` and `obs_measured_motion: true` and no `optimizer` key. The seven settings
+  `wreck_clear_share: 0.75`, `swerve_jerk_mps3: null` and `obs_measured_motion: true` and no `optimizer` key. The seven settings
   of section 4.3 with `train.total_timesteps=1000000000000 extensions.log_replay=false extensions.red_light_rule=lines`
-  and the thirteen `env` keys of that section at the reference's values give the reference
+  and the twelve `env` keys of that section at the reference's values give the reference
   design with run 0085's recipe (and Muon). `wandb=true` makes the run upload itself; there are no wandb
   jobs. A wandb tag has 1 to 64 characters: the server refuses any other (HTTP 400,
   "invalid tag") and the run would train without its upload, so the trainer refuses such a tag at the start.
@@ -307,15 +307,22 @@ into `docs/history/` (search the folder for the title).
 
 Running:
 
-- **`k_0169_2000`, the first run of the new defaults** (user, 2026-12-14: "Ok make 168 the default + 163"): `k_0163_1000`'s wrecks
-  and cars with `k_0168_1000`'s car, the code of 6f81515. Its check passed (job 15248); queued since 2026-12-14: 15249 and, behind
-  it, 15250 to 15252 (longest6 v2, Town13, AlpaSim).
-  What to read: `docs/history/vehicle_dynamics.md`, its last section. `README.md`'s numbers follow the run.
+- **`k_0169_2000`: `k_0163_1000`'s wrecks with `k_0168_1000`'s car** (user, 2026-12-14; the code of 6f81515, so with
+  `swerve_jerk_mps3: 15.0`). Done but for AlpaSim (job 15252, waits for an 8-GPU node): level with both, fewest self-play infractions.
+  Open: its cars jam in self-play, in Town02 perhaps through the wreck rule (`docs/history/selfplay_loss.md`, the last item).
+  `docs/history/vehicle_dynamics.md`, the last section. `README.md`'s numbers follow AlpaSim's.
 
 Open, the newest first:
 
-- **Town13's junctions entered in the wrong lane** end 18 of `k_0163_1000`'s 38 unfinished runs; no goals by lane for now
-  (user, 2026-12-13). `docs/history/town13_val.md`, "Blocked turns".
+- **Remove `env.swerve_jerk_mps3` (16-action swerve classes) once existing policies no longer need loading** (user, 2026-12-14:
+  "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that we
+  remove this feature in the future."). Default reverted to `null` (12 actions); option kept temporarily for `k_0167_1000`–`k_0169_2000`.
+
+- **Town13's turns that a car blocks beside parked cars** (2026-12-14) end 14 and 18 of `k_0163_1000`'s and `k_0169_2000`'s 60 runs, at
+  three junctions. With the goals' lanes right, gates, 5 m and parked cars shown only within 12 m they take 17 and 12 of 18. Running: the
+  whole benchmark so (jobs 15346, 15347), a probe of the agent. `docs/history/town13_val.md`, "Turn gates, the goals' lanes, ...".
+- **The goals' lanes and turn gates on CARLA and `env.turn_gate_share`, all off** (user, 2026-12-14). longest6: the lanes gain 3.5 +- 1.7 DS, the
+  gates nothing. Running: Town13, jobs 15308, 15343, 15350 to 15352. Then the user's: the defaults; trees `gate_goals`, `gate_exit` to delete. `eval/README.md`, "Goal lanes and turn gates".
 - **Town13's stop signs: `COSIM_STOP_SIGN_LANE_LINES`, on by default** (user, 2026-12-11: "Fix it."; 110f846). With it
   0.062 signs run per km (job 15068) against 0.120; 13 of the 22 at two signs that book every normal stop. Open: in 5 the
   ego rolls through at 0.4 to 0.7 m/s. `docs/history/town13_val.md`, "Stop signs".
@@ -330,11 +337,6 @@ Open, the newest first:
   Seed 0 against the same code with the reference's values (jobs 15017, 15018): RC 15.00 against 8.59 %, blocked 0
   against 6, vehicle collisions 23 against 5. Open: route 7 misses its last right turn at its true size too; routes 4
   and 14 leave at their first junction. `docs/history/town13_val.md`, "The last right turn of route 7 seed 0 ...".
-- **Backing up on CARLA: the heading shown turned against the steer; fixed on 2026-12-11** (user: "Can you fix
-  it?"). `COSIM_SLIP_FORWARD_ONLY=1`, Town13's default: CARLA's yaw while standing or backing up, the slip only
-  forwards. On the dev PC (route 7 s0, 4,100 ticks) the shown heading turned against the steer on 0.8 % of reverse
-  ticks (43.5 % without) and back-ups turned 2.6° (median) instead of 20.3°. Next: the whole Town13 benchmark with it,
-  after the user's commit and pull. `docs/history/town13_val.md`, "Backing up: the heading the policy is shown ...".
 - **Town13's InvadingTurn: the ego stands in front of oncoming cars that invade its lane** (user,
   2026-12-11, route 7 s0 of job 14998). On 2.75 m lanes with `offset` 0.4 to 0.6 the cars leave the 1.84 m ego 0.42 to
   0.75 m to the shoulder's edge (no off-road), but 0.02 to 0.35 m to the 2.24 m it is told (the size margin); it
@@ -354,11 +356,8 @@ Open, the newest first:
   begins. The cars are there 0.3 s later. One step of 66 in NuRec's rows, 0.03 % of a training's. Nothing is changed:
   NuRec's tapes from log frame 2 (a new store) or a fixed conversion is the user's call. `docs/history/highway_130.md`, the item on
   `nurec_1_random_12_scene-22ab49c5`; `src/replay/README.md`, "Measured".
-- **CARLA's Town13 validation: DS 7.00 with the harness of commit 0b528ac** (job 14998, `k_0151_1000`; job 14799
-  before: 3.18). 52 of 60 runs end "deviated from the route": 27 at right turns (18 from the lane beside the route's),
-  13 at left turns across traffic, 12 backed up 30 m along the route (the leaderboard's rule). A goal radius of 2 m
-  instead of 10 got 4 of 12 such runs past their place (try-out 15014). Open, the user's: the
-  guardrail inside the road edge, the standstill deadband (routes 5, 15). `eval/README.md`, "The score with the harness of 2026-12-11".
+- **A guardrail stands inside the policy's road on Town13** (user, 2026-12-11): nothing is changed, the user's call.
+  `eval/README.md`, "CARLA Town13 validation".
 - **The human-pose reward waits, off, for more data and a benchmark that scores closeness to the human** (user,
   2026-12-10, section 11). It helped in no evaluation and cost nuPlan progress from 0.05 on (sections 1.2 and 4.2).
   To come back to: `env.human_pose_reward=0.05 extensions.truncation_value_max=30` (`k_0159_1000`).

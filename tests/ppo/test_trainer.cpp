@@ -46,15 +46,15 @@ constexpr const char *REFERENCE_DESIGN_OVERRIDES[] = {
     "extensions.fp8_kernels=emulated",
 };
 
-// The reference's training data and world as overrides: config_set_reference_data's fifteen keys, self-play only, red
+// The reference's training data and world as overrides: config_set_reference_data's fourteen keys, self-play only, red
 // lights by the reference's check, its cars and its wrecks. The defaults train with log replay since 2026-12-07, which
 // needs a scenario store: test_trainer_log_replay.cpp trains them with one.
 constexpr const char *REFERENCE_DATA_OVERRIDES[] = {
-    "extensions.log_replay=false",          "extensions.red_light_rule=lines",      "env.brake_limit_random_max_mps2=null",
-    "env.accel_scale_random_max=null",      "env.wreck_clear_share=0",              "env.steer_limit_random_max_rad=null",
-    "env.lateral_limit_random_max_mps2=null", "env.swerve_jerk_mps3=null",          "env.grip_circle=false",
-    "env.rear_axle_random_max_ratio=null",  "env.understeer_random_max_s2pm2=null", "env.steer_lag_random_max_s=null",
-    "env.accel_lag_random_max_s=null",      "env.steer_offset_random_max_rad=null", "env.obs_measured_motion=false",
+    "extensions.log_replay=false",            "extensions.red_light_rule=lines",      "env.brake_limit_random_max_mps2=null",
+    "env.accel_scale_random_max=null",        "env.wreck_clear_share=0",              "env.steer_limit_random_max_rad=null",
+    "env.lateral_limit_random_max_mps2=null", "env.grip_circle=false",                "env.rear_axle_random_max_ratio=null",
+    "env.understeer_random_max_s2pm2=null",   "env.steer_lag_random_max_s=null",      "env.accel_lag_random_max_s=null",
+    "env.steer_offset_random_max_rad=null",   "env.obs_measured_motion=false",
 };
 
 // The tiny configuration with the reference's design and training data (and Muon, the trainer's only optimizer).

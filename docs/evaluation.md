@@ -119,7 +119,10 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   were equal to the last digit in all five, the others differ from one evaluation to the next (in the first three:
   13 of Town03's 18 route runs, 12 of Town05's, 8 of Town04's, none of Town01's). So one evaluation gives a model's v2
   score to about 1 DS, and two models' scores less than 3 DS apart are not told apart by one evaluation each.
-- **nuPlan:** deterministic for a model; the reference's ten runs span 0.013 in the reactive score.
+- **nuPlan:** deterministic for a model; the reference's ten runs span 0.013 in the reactive score. The whole of Val14 also runs on
+  `bernhard-jaeger-kesai` (6 to 13 minutes a mode with 14 to 16 workers, `experiments/scratch/understeer_limit/run_nuplan.sh`) and gives
+  the cluster's rows to the last digit, so what a change of the harness does to the score can be read there, scenario by scenario
+  (`nuplan_compare.py` beside it).
 - **nuPlan's sequential worker scores differently from its parallel ones.** `Simulation.__reduce__` of nuplan-devkit
   hands on a history duration that already holds one step more, so a simulation that was pickled on its way into a
   worker gives the planner 22 samples of history where the sequential worker's gives 21 (at the 0.1 s interval). On
@@ -152,6 +155,12 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   the way driven over the scenes that touched the road edge or collided at fault. Leaving the corridor is no incident but costs
   the scene's score, so the two can part. The 400 scenes are about 82 km and held 2 to 10 such scenes in the runs since
   `k_0151_1000`, so one run's number is good to a factor of about 1.5: compare counts, over more than one run.
+- **nuPlan, CARLA and AlpaSim hold a run with `env.understeer_random_max_s2pm2` to its told lateral limit since 2026-12-14.**
+  Before, its commands could go 1 + 0.002 v² times as far, on CARLA up to the grip circle's 8 m/s². `k_0166_1000`, `k_0168_1000` and
+  `k_0169_2000` were evaluated that way; in the recorded drives of their standard evaluations 0.01 to 0.6 % of the moving steps used it,
+  by 1 m/s² at most. nuPlan's scores stay (`k_0169_2000`: reactive 0.9339 both ways, non-reactive 0.9278 in place of 0.9274); CARLA's and
+  AlpaSim's are not measured. Other runs' evaluations are the same bits. (`docs/history/vehicle_dynamics.md`, "The lateral limit in
+  the co-simulations".)
 - **An AlpaSim evaluation with code from before 6f81515 (2026-12-14) can die of a segmentation fault** when AlpaSim's renderer
   fails on a scene's first frame (2 of 45 full evaluations, jobs 14696 and 15193). It says nothing about the model: submit it
   again, or evaluate with newer code (`docs/history/vehicle_dynamics.md`, "The crash of `spc_alpasim`").

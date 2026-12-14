@@ -51,8 +51,8 @@ CORRECT_COMMANDS=${CORRECT_COMMANDS:-$([ "$PROTOCOL" = 405 ] && echo 1 || echo 0
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 set +a
 require_inside_project "$RUN_DIR" RUN_DIR || exit 1
-# a run's AlpaSim number on wandb is protocol 405's with the corrected steering (report_run_evals.sh reports the newest
-# alpasim_corrected_<date>_<job>)
+# a run's AlpaSim number on wandb is protocol 405's with the corrected steering (report_run_evals.sh takes no other folder
+# than an alpasim_corrected_<date>_<job>)
 if { [ "$PROTOCOL" != 405 ] || [ "$CORRECT_COMMANDS" != 1 ]; } && [ "$REPORT_TO_WANDB" = 1 ]; then
     echo "7_eval_alpasim.sh: PROTOCOL=$PROTOCOL CORRECT_COMMANDS=$CORRECT_COMMANDS is not what a run's AlpaSim number on wandb means; submit it with REPORT_TO_WANDB=0" >&2
     exit 1

@@ -12,8 +12,8 @@
  *     share a word). Enumerator values equal the simulator's #defines; sim.c asserts that at compile time.
  *
  * Defaults exist only in C++ (default member initialisers); C code always receives a filled struct from C++. They are
- * the simulator's: a training starts from them with thirteen keys of its own (src/config/trainer_config.hpp,
- * config_default_env: brake_limit_random_max_mps2, accel_scale_random_max, wreck_clear_share and the car's options).
+ * the simulator's: a training starts from them with twelve keys of its own (src/config/trainer_config.hpp,
+ * config_default_env: brake_limit_random_max_mps2, accel_scale_random_max, wreck_clear_share and nine of the car's options).
  * Floats are doubles so that values derived in Python (drive.py) can be derived bit-identically; the simulator
  * converts to float exactly where the reference binding does.
  * Keys of the reference Drive constructor that the YAML does not set (eval_mode, cosim_partner_slots, starting_map,
@@ -142,7 +142,8 @@ typedef struct SimEnvConfig {
        4); above 4, at most 12 */
     SimOptionalDouble lateral_limit_random_max_mps2 SIM_DEFAULT({false, 0.0});
     /* four discrete actions more, a lateral jerk of this many m/s^3 to either side while the acceleration is held or
-       falls by 15 m/s^3: the policy has 16 logits; above 4, at most 40 */
+       falls by 15 m/s^3: the policy has 16 logits; above 4, at most 40. Off (null) by default in training too; kept only
+       so existing 16-action checkpoints (k_0167_1000 to k_0169_2000) load, to be removed in the future */
     SimOptionalDouble swerve_jerk_mps3 SIM_DEFAULT({false, 0.0});
     /* true: braking, driving and cornering share the tyres' grip, a circle whose radius is the car's strongest braking
        (needs brake_limit_random_max_mps2; evaluation 8 m/s^2 at least); a demand beyond it is cut back along its own
@@ -151,8 +152,8 @@ typedef struct SimEnvConfig {
     /* the car turns about its rear axle, ~ U(0.25, value) of its length behind the box centre, in place of the centre;
        hidden (evaluation 0.28); above 0.28, at most 0.5 */
     SimOptionalDouble rear_axle_random_max_ratio SIM_DEFAULT({false, 0.0});
-    /* understeer k ~ U(0, value) s^2/m^2: the car turns 1 / (1 + k v^2) as tightly as it steers; hidden (evaluation 0);
-       above 0, at most 0.01 */
+    /* understeer k ~ U(0, value) s^2/m^2: the car turns 1 / (1 + k v^2) as tightly as it steers; hidden (evaluation 0, or
+       what a co-simulation's car does behind its commands, SimCosimSettings); above 0, at most 0.01 */
     SimOptionalDouble understeer_random_max_s2pm2 SIM_DEFAULT({false, 0.0});
     /* first-order lags of the steering and of the longitudinal acceleration, time constants ~ U(0, value) s; hidden
        (evaluation 0); above 0, at most 1 */
@@ -223,6 +224,13 @@ typedef struct SimEnvConfig {
     double min_goal_spacing SIM_DEFAULT(20.0);     /* waypoint spacing range, m */
     double max_goal_spacing SIM_DEFAULT(200.0);
     double goal_heading_max_deg SIM_DEFAULT(60.0); /* map goals: max lane heading change between waypoints, deg */
+    /* Ours, not the reference's (sim/README.md "Turn gates"). 0: the reference's map goals. Above 0, at most 1: this share
+       of the turns on the way to a map goal that one lane alone takes, while a lane beside it leads elsewhere, get a goal
+       of their own at the end of that lane, the gate, which counts only within U(2, turn_gate_radius_max) m, so from no
+       other lane. The policy sees the radius of its current goal, as ever. In training's self-play alone: the evaluations,
+       the co-simulations (COSIM_GATE_GOAL_RADIUS_M is CARLA's) and log replay are unchanged. */
+    double turn_gate_share SIM_DEFAULT(0.0);
+    double turn_gate_radius_max SIM_DEFAULT(2.5); /* the widest gate, m; narrower than the lanes are apart (3.1 to 3.5) */
     /* --- Rewards --- */
     /* The trainer's extensions.truncation_value_max (src/config/trainer_config.hpp) is a number in units of these
        rewards, chosen for the defaults below: after a change to their size, to reward_mode or to how often a goal

@@ -16,6 +16,7 @@ struct TownRoad {
     int id = 0;
     int type = 0;                // 0..9: lanes (mirror_map_bin._is_lane); others are edges and lines
     std::vector<float> x, y, z;  // the polyline, S points
+    std::vector<int> exits{};    // lanes only: the road ids of the lanes it leads into
 };
 
 struct TownTrafficControl {

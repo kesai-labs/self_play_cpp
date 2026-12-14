@@ -117,7 +117,7 @@ std::expected<TownMap, std::string> town_map_read(const std::string &path, bool 
         reader.f32_array(points);  // headings
         if (0 <= road.type && road.type <= 9) {
             reader.i32_list();  // entry lanes
-            reader.i32_list();  // exit lanes
+            road.exits = reader.i32_list();
             reader.f32();       // speed limit
             reader.f32();       // length
             reader.f32_array(points);  // cumulative lengths

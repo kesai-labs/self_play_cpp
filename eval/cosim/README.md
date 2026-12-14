@@ -298,7 +298,9 @@ the gear every tick, while acceleration and steering angle stay the jerk integra
   The launches are those without a touch of the brake; the shares are of the ticks asking for more than 0.2 m/s² at 6
   to 9.5 m/s, where second gear's gain turns the throttle back into the request (exact against the integrated actions
   at 2.5). Not the harness: the throttle follows the policy's actions tick by tick, and these go to 0 at 1.5 to 1.7
-  m/s². The likely cause, not proven: the comfort term counts a step above 3.0 m/s². A cap of 2.5 keeps the car below
+  m/s². The cause is the comfort term, which counts a step above 3.0 m/s² (shown on 2026-12-14 without CARLA, in the world
+  the policies train in: a launch stops at the last gas step below 3, whatever that step's size and the comfort weight, and
+  at 1.7 with the mean action every 0.05 s; `docs/history/launch_accel.md`). A cap of 2.5 keeps the car below
   it whatever the policy asks; above it the policy has to keep away itself, and one training step of full jerk adds 1.2
   m/s² (4 m/s³ over 0.3 s), so from 1.8 on another push would cross it. The highest cap that cannot cross it is 3.0
   itself: the test is a strict > 3.0f, and 3.0 told gives a cap of exactly 3.0f (2.5f × 1.2f). The measured switch lies

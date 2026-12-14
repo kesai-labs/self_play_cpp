@@ -31,12 +31,12 @@ struct RunResult {
 constexpr const char *REFERENCE_DESIGN =
     "policy.backbone_activation=gelu policy.fp32_heads=true train.tf32=false extensions.encoder_norm=layer_norm "
     "extensions.shared_network=false extensions.fp8_emulation=disabled extensions.fp8_kernels=emulated";
-// The reference's training data and world (config_set_reference_data's fifteen settings), self-play only: the defaults
+// The reference's training data and world (config_set_reference_data's fourteen settings), self-play only: the defaults
 // train with log replay since 2026-12-07, which test_trainer_log_replay.cpp runs on two ranks.
 constexpr const char *REFERENCE_DATA =
     "extensions.log_replay=false extensions.red_light_rule=lines env.brake_limit_random_max_mps2=null "
     "env.accel_scale_random_max=null env.wreck_clear_share=0 env.steer_limit_random_max_rad=null "
-    "env.lateral_limit_random_max_mps2=null env.swerve_jerk_mps3=null env.grip_circle=false "
+    "env.lateral_limit_random_max_mps2=null env.grip_circle=false "
     "env.rear_axle_random_max_ratio=null env.understeer_random_max_s2pm2=null env.steer_lag_random_max_s=null "
     "env.accel_lag_random_max_s=null env.steer_offset_random_max_rad=null env.obs_measured_motion=false";
 

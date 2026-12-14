@@ -476,14 +476,17 @@ struct RuntimeConfig {
 };
 
 // The env section's defaults of a training. The simulator's own (sim/sim_env_config.h) stay the reference's, which its
-// tests compare with bit for bit; a training differs from them in thirteen keys:
+// tests compare with bit for bit; a training differs from them in twelve keys:
 // - three since 2026-12-13, run k_0163_1000's (the user: "add the 163 to the default then so that future runs all use this
 //   setting"): every agent's strongest braking is drawn up to 11 m/s^2 and shown to the policy (k_0161_1000), C_acc is
 //   drawn up to 3.0, 7.5 m/s^2 (k_0162_1000), and three in four wrecks leave once another agent has waited for them;
-// - the ten car's options since 2026-12-14, run k_0168_1000's (the user: "Ok make 168 the default + 163"; sim/README.md, "The
-//   car's options"): the largest steering angle and lateral acceleration are drawn and shown, four more actions swerve
-//   (16 logits), braking and cornering share the grip, the car turns about its rear axle, understeers, answers late and
-//   now and then steers off by itself, all hidden, and the policy sees the car's measured motion.
+// - nine of the ten car's options since 2026-12-14, run k_0168_1000's without env.swerve_jerk_mps3 (the user: "Ok make 168
+//   the default + 163", then "Ok revert to the original action space. I guess only by default for now to not brake existing
+//   policies but make a note that we remove this feature in the future."; sim/README.md, "The car's options"): the largest
+//   steering angle and lateral acceleration are drawn and shown, braking and cornering share the grip, the car turns about
+//   its rear axle, understeers, answers late and now and then steers off by itself, all hidden, and the policy sees the
+//   car's measured motion. env.swerve_jerk_mps3 stays null (the reference's 12 actions) and is kept only for existing
+//   16-action policies (k_0167_1000 to k_0169_2000), to be removed in the future.
 // config_set_reference_data() sets them back, and a run's saved settings without one of them read as the reference's
 // (config_load_run_settings).
 inline SimEnvConfig config_default_env() {
@@ -493,7 +496,6 @@ inline SimEnvConfig config_default_env() {
     env.wreck_clear_share = 0.75;
     env.steer_limit_random_max_rad = {true, 0.85};
     env.lateral_limit_random_max_mps2 = {true, 8.0};
-    env.swerve_jerk_mps3 = {true, 15.0};
     env.grip_circle = true;
     env.rear_axle_random_max_ratio = {true, 0.34};
     env.understeer_random_max_s2pm2 = {true, 0.002};
@@ -548,8 +550,8 @@ void config_set_reference_design(TrainerConfig &config);
 
 // Sets the training data and world to the reference's, which the defaults are not since 2026-12-07: self-play only
 // (extensions.log_replay=false) with the reference's red-light check (extensions.red_light_rule=lines), its cars and its
-// wrecks, which stay (the thirteen env keys of config_default_env: null, false and 0). The other log-replay settings stay
-// as they are; without log replay they are not read.
+// wrecks, which stay (the twelve env keys of config_default_env and env.swerve_jerk_mps3: null, false and 0). The other
+// log-replay settings stay as they are; without log replay they are not read.
 void config_set_reference_data(TrainerConfig &config);
 
 // The settings of a finished run, for the programs that evaluate its models (spc_eval, the co-simulations' policy
@@ -558,7 +560,7 @@ void config_set_reference_data(TrainerConfig &config);
 // so that every file reads as what its run trained: a file lacks the keys that did not exist when it was written (the
 // reference's config.yaml lacks all of `extensions`; run 1's config_full.yaml has no `extensions` design keys either).
 // Those keys are the design's and the training data's and world's (config_set_reference_design,
-// config_set_reference_data: the runs before k_0161_1000 have none of the thirteen env keys of config_default_env),
+// config_set_reference_data: the runs before k_0161_1000 have none of the twelve env keys of config_default_env),
 // extensions.log_replay_retire_at_route_end (false before 2026-12-05, as k_0123_1000 trained),
 // extensions.log_replay_min_goal_spacing and _max_goal_spacing (null, env's, before 2026-12-06) and
 // extensions.log_replay_valid_starts_only and _truncate_at_route_end (false before 2026-12-07) and

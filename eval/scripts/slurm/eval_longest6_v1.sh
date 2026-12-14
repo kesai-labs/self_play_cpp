@@ -81,6 +81,13 @@
 #                              own box in its observation, and the m/s^3 below which a standing ego's jerk is zeroed;
 #                              unset or empty: the server's, the reference's 0.2 and 1.5 (src/cosim/cosim_shadow.hpp).
 #                              Set, the results folder's name gets _sizemargin<value> and _deadband<value>
+#   COSIM_BRAKE_LIMIT_MPS2, COSIM_STEER_LIMIT_RAD, COSIM_LATERAL_LIMIT_MPS2, COSIM_ACCEL_LIMIT_MPS2 (unset)  the ego's
+#                              limits that the policy is told and the shadow env allows, and COSIM_GOAL_RADIUS_M (unset)
+#                              the distance at which its goal counts as reached (src/cosim/README.md); unset or empty: the
+#                              server's, the reference's 5 m/s^2, 0.55 rad, 4 m/s^2, 2.5 m/s^2 and 10 m. That holds for every
+#                              run here: the defaults that eval_longest6_v2.sh has for them are Town13's and longest6 v2's
+#                              (docs/decisions.md, "The CARLA jobs drive with a goal radius of 5 m"). Set, the results
+#                              folder's name gets _brake, _steer, _lateral, _accel and _goalradius with the value
 #   COSIM_TOWN_BIN_DIR        folder of the town maps (opendrive__<Town>.bin) the shadow env loads: set it for a checkpoint
 #                              trained on another map version than the repository's maps/carla (empty: that folder)
 #   COMPLETE_RUN               an existing $OUT: reruns in place its route runs without a valid record with the settings
@@ -133,7 +140,11 @@ if [ -n "$COMPLETE_RUN" ]; then
     # the run's own shadow-env settings unless set here; one the run did not record keeps the server's default
     # (pedal_reverse: a run of the reference's own reverse, removed there before this port, was driven by its Python
     # server and is refused above)
-    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m two_wheeler_size_pad_m obs_slots_partners_n pedal_yellow_margin pedal_reverse slip_forward_only stop_sign_lane_lines brake_limit_mps2 steer_limit_rad lateral_limit_mps2 accel_limit_mps2 goal_radius_m town_bin_dir; do
+    # every setting that spc_cosim_server --print-settings prints (tests/spc/test_carla_v1_job.py)
+    for setting in max_speed_mps zero_partner_stopped_time vru_size_pad_m two_wheeler_size_pad_m obs_slots_partners_n \
+            pedal_yellow_margin pedal_reverse slip_forward_only stop_sign_lane_lines brake_limit_mps2 steer_limit_rad \
+            lateral_limit_mps2 accel_limit_mps2 goal_radius_m route_goal_lanes gate_goal_radius_m perceived_size_margin_m \
+            standstill_jerk_deadband_mps3 town_bin_dir; do
         setting_name=COSIM_${setting^^}
         [ -z "${!setting_name+x}" ] && grep -Eq "^$setting( |\$)" "$COMPLETE_RUN/run_info.txt" && export "$setting_name=$(run_info_value "$setting")"
     done
@@ -209,6 +220,9 @@ TAG=$TAG${COSIM_VRU_SIZE_PAD_M+_vrupad$COSIM_VRU_SIZE_PAD_M}${COSIM_OBS_SLOTS_PA
 [[ "${COSIM_TWO_WHEELER_SIZE_PAD_M:-0}" =~ ^0+([.]0+)?$ ]] || TAG=${TAG}_twowheelerpad$COSIM_TWO_WHEELER_SIZE_PAD_M
 TAG=$TAG${COSIM_PERCEIVED_SIZE_MARGIN_M:+_sizemargin$COSIM_PERCEIVED_SIZE_MARGIN_M}
 TAG=$TAG${COSIM_STANDSTILL_JERK_DEADBAND_MPS3:+_deadband$COSIM_STANDSTILL_JERK_DEADBAND_MPS3}
+TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}${COSIM_STEER_LIMIT_RAD:+_steer$COSIM_STEER_LIMIT_RAD}
+TAG=$TAG${COSIM_LATERAL_LIMIT_MPS2:+_lateral$COSIM_LATERAL_LIMIT_MPS2}${COSIM_ACCEL_LIMIT_MPS2:+_accel$COSIM_ACCEL_LIMIT_MPS2}
+TAG=$TAG${COSIM_GOAL_RADIUS_M:+_goalradius$COSIM_GOAL_RADIUS_M}
 case "${COSIM_TOWN_BIN_DIR:-}" in ""|"$(dirname "$PD")/maps/carla") ;; *) TAG=${TAG}_bins$(basename "$COSIM_TOWN_BIN_DIR") ;; esac
 # results live in the model's own eval folder, next to the OpenGigaFlow benchmark evals
 OUT=${COMPLETE_RUN:-$RUN_DIR/eval/carla_${TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}
@@ -233,6 +247,7 @@ else
         || echo "WARNING: the run used git '$PREVIOUS_GIT', this checkout is '$GIT_STATE' (PD=<checkout of that commit> keeps the routes comparable)"
 fi
 echo "Results -> $OUT"
+name_result_folder "$OUT"
 
 carla_imports() { PYTHONPATH="$CARLA_EGG" "$GARAGE_PY" -c "import carla" >/dev/null 2>&1; }
 # the 0.9.10 egg links libtiff.so.5, which newer distros no longer ship

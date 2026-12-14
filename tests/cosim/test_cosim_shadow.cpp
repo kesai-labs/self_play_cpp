@@ -801,7 +801,8 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     for (const char *name : {"COSIM_MAX_SPEED_MPS", "COSIM_ZERO_PARTNER_STOPPED_TIME", "COSIM_VRU_SIZE_PAD_M",
                              "COSIM_OBS_SLOTS_PARTNERS_N", "COSIM_PEDAL_YELLOW_MARGIN", "COSIM_PEDAL_REVERSE",
                              "COSIM_SLIP_FORWARD_ONLY", "COSIM_STOP_SIGN_LANE_LINES", "COSIM_BRAKE_LIMIT_MPS2",
-                             "COSIM_STEER_LIMIT_RAD", "COSIM_LATERAL_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2", "COSIM_GOAL_RADIUS_M", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_PERCEIVED_SIZE_MARGIN_M",
+                             "COSIM_STEER_LIMIT_RAD", "COSIM_LATERAL_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2", "COSIM_GOAL_RADIUS_M", "COSIM_ROUTE_GOAL_LANES",
+                             "COSIM_GATE_GOAL_RADIUS_M", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_PERCEIVED_SIZE_MARGIN_M",
                              "COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "COSIM_TOWN_BIN_DIR",
                              "COSIM_TELEMETRY", "COSIM_OBS_HTML", "COSIM_OBS_HTML_RENDER", "COSIM_OBS_HTML_MAX_STEPS",
                              "COSIM_OBS_HTML_MAX_PARTS", "COSIM_OBS_HTML_COMPACT", "COSIM_WORLD_LOG", "COSIM_DEVICE"}) {
@@ -825,6 +826,8 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
     CHECK(!defaults->lateral_limit_mps2);       // the reference: 4 m/s^2
     CHECK(!defaults->accel_limit_mps2);         // the reference: C_acc 1, a positive cap of 2.5 m/s^2
     CHECK(!defaults->goal_radius_m);            // the reference: 10 m
+    CHECK(!defaults->route_goal_lanes);         // the reference: the lane nearest to each goal
+    CHECK(!defaults->gate_goal_radius_m);       // the reference: one radius for every goal
     CHECK_EQ(defaults->perceived_size_margin_m, 0.2);         // the reference's COSIM_EVAL_OVERRIDES
     CHECK_EQ(defaults->standstill_jerk_deadband_mps3, 1.5);
     CHECK(defaults->telemetry_dir.empty() && defaults->obs_html_dir.empty() && defaults->world_log_dir.empty());
@@ -970,6 +973,27 @@ TEST_CASE(the_settings_come_from_the_environment_with_the_reference_checks) {
         CHECK(refused_settings.error().starts_with("COSIM_GOAL_RADIUS_M"));
     }
     ::unsetenv("COSIM_GOAL_RADIUS_M");
+    ::setenv("COSIM_ROUTE_GOAL_LANES", "1", 1);
+    ::setenv("COSIM_GATE_GOAL_RADIUS_M", "2.5", 1);
+    auto with_gates = spc::cosim_settings_from_environment(towns);
+    REQUIRE(with_gates.has_value());
+    CHECK(with_gates->route_goal_lanes);
+    REQUIRE(with_gates->gate_goal_radius_m.has_value());
+    CHECK_EQ(*with_gates->gate_goal_radius_m, 2.5);
+    ::setenv("COSIM_GATE_GOAL_RADIUS_M", "", 1);  // empty text: no gates, as unset
+    auto empty_gate = spc::cosim_settings_from_environment(towns);
+    REQUIRE(empty_gate.has_value());
+    CHECK(!empty_gate->gate_goal_radius_m);
+    for (const char *refused_gate : {"abc", "0", "-1", "inf", "nan"}) {
+        ::setenv("COSIM_GATE_GOAL_RADIUS_M", refused_gate, 1);
+        auto refused_settings = spc::cosim_settings_from_environment(towns);
+        REQUIRE(!refused_settings.has_value());
+        CHECK(refused_settings.error().starts_with("COSIM_GATE_GOAL_RADIUS_M"));
+    }
+    ::unsetenv("COSIM_GATE_GOAL_RADIUS_M");
+    ::setenv("COSIM_ROUTE_GOAL_LANES", "yes", 1);
+    CHECK(!spc::cosim_settings_from_environment(towns).has_value());
+    ::unsetenv("COSIM_ROUTE_GOAL_LANES");
     ::setenv("COSIM_PERCEIVED_SIZE_MARGIN_M", "0", 1);  // Town13 validation's (user, 2026-12-11)
     ::setenv("COSIM_STANDSTILL_JERK_DEADBAND_MPS3", "0", 1);
     auto true_size = spc::cosim_settings_from_environment(towns);
@@ -1153,6 +1177,30 @@ TEST_CASE(the_cars_limits_reach_the_shadow_envs_only_for_runs_that_were_told_the
     CHECK_EQ(spc::cosim_alpasim_env_setup(config, alpasim)->cosim.steer_limit_rad, 0.0);
 }
 
+TEST_CASE(a_shadow_env_knows_how_its_simulators_car_understeers_behind_the_commands) {
+    // sim/README.md "The car's options" (ours): CARLA's car drives what the pedal map is given and nuPlan's is kinematic;
+    // AlpaSim's understeers where the driver sends the commands as they are. Only a run trained with understeering cars
+    // gets it, and no more than training drew
+    auto run = spc::config_load_run_settings(kGolden + "/run_reference");
+    REQUIRE(run.has_value());
+    spc::TrainerConfig config = run->config;
+    spc::CosimCarlaSettings carla;
+    carla.town_bin = "unused.bin";
+    const spc::CosimNuplanSettings nuplan{
+        .city_bin = "unused.bin", .dt = 0.1, .iterations = 149, .num_agents = 64, .env_overrides = {}};
+    spc::CosimAlpasimSettings corrected, plain;
+    corrected.scene_bin = plain.scene_bin = "unused.bin";
+    plain.understeer_s2pm2 = 0.00122;
+    CHECK_EQ(spc::cosim_alpasim_env_setup(config, plain)->cosim.understeer_s2pm2, 0.0);  // trained without the key
+    for (const auto &[key, expected] : {std::pair{0.002, 0.00122}, std::pair{0.001, 0.001}}) {
+        config.env.understeer_random_max_s2pm2 = {true, key};
+        CHECK_EQ(spc::cosim_carla_env_setup(config, carla)->cosim.understeer_s2pm2, 0.0);
+        CHECK_EQ(spc::cosim_nuplan_env_setup(config, nuplan)->cosim.understeer_s2pm2, 0.0);
+        CHECK_EQ(spc::cosim_alpasim_env_setup(config, corrected)->cosim.understeer_s2pm2, 0.0);
+        CHECK_EQ(spc::cosim_alpasim_env_setup(config, plain)->cosim.understeer_s2pm2, expected);
+    }
+}
+
 TEST_CASE(a_run_with_the_cars_options_is_told_carlas_yaw_its_limits_and_what_the_car_does) {
     // The whole shadow ego on three ticks of the golden route for a copy of the golden run that says it trained with the
     // car's options: the car speeds up by 2 m/s^2 and turns by 10 degrees a second, its centre swinging sideways
@@ -1232,6 +1280,16 @@ TEST_CASE(a_run_with_the_cars_options_is_told_carlas_yaw_its_limits_and_what_the
     CHECK_NEAR(row[ego_columns - 1] * 4.0, 8.3 * 10.0 * std::numbers::pi / 180.0, 1e-4);
     CHECK_NEAR(row[ego_columns + 18], 2.0 * 0.33 / 0.35 - 1.0, 1e-5);  // no braking limit's column in this run
     CHECK_NEAR(row[ego_columns + 19], 0.5, 1e-6);
+
+    // At 25 m/s the policy, which steers ever more, commands the 7 m/s^2 of cornering it is told and no more: CARLA's car
+    // drives what the pedal map is given, however much training's cars understeered (a car with k = 0.002 would need 15.75)
+    for (int tick = 0; tick < 60; ++tick) {
+        snapshot->ego[4] = 25.0 * std::cos(yaw_rad);
+        snapshot->ego[5] = 25.0 * std::sin(yaw_rad);
+        REQUIRE(shadow.step(*snapshot).has_value());
+    }
+    CHECK_NEAR(rows->back()[0] * env.obs_norm_speed_mps, 25.0, 1e-4);
+    CHECK_NEAR(rows->back()[5] * 4.0, 7.0, 0.1);  // the steering for it at the step's end, 0.125 m/s faster
     REQUIRE(shadow.finish().has_value());
 }
 
@@ -1348,6 +1406,266 @@ TEST_CASE(the_policy_is_told_the_acceleration_cap_and_the_goal_radius) {
     CHECK_NEAR(told_coefficient(16, 3.75, unset, "accel_top"), 1.0, 1e-6);  // C_acc 1.5, the top of the trained range
     CHECK_NEAR(told_coefficient(0, unset, unset, "radius_unset"), 2.0 * (10.0 - 2.0) / 10.0 - 1.0, 1e-6);
     CHECK_NEAR(told_coefficient(0, unset, 4.0, "radius_4"), 2.0 * (4.0 - 2.0) / 10.0 - 1.0, 1e-6);
+}
+
+namespace {
+
+// A CARLA route through Town05, made from the bin's own lanes: along the right one of two lanes (99, 134 m), the right turn
+// that this lane alone takes (380) and the road behind it (271); beside it runs lane 98, which leads elsewhere. The plan is
+// as the leaderboard's: a point a metre, both ends of every stretch, so that the junction's entry and exit are two points a
+// rounding error apart, here across the road; the target points are the start, the entry, the exit and the end.
+constexpr int kApproachLane = 99, kBesideLane = 98, kTurnLane = 380, kExitLane = 271;
+
+struct Town05Turn {
+    spc::TownMap town;
+    spc::CarlaTransform transform;
+    spc::CosimRoute route;
+    double approach_m = 0.0;  // the approach lane's length: the arc length of the junction's entry
+
+    // the ego's state (CARLA frame) along_m on the approach lane, left_m beside its middle, driving on at speed_mps
+    spc::CarlaActorState ego_at(double along_m, double left_m, double speed_mps) const {
+        const spc::TownRoad &lane = town.roads[kApproachLane];
+        double left = along_m;
+        size_t p = 0;
+        double length = 0.0;
+        for (;; ++p) {
+            length = std::hypot(lane.x[p + 1] - lane.x[p], lane.y[p + 1] - lane.y[p]);
+            if (left <= length || p + 2 == lane.x.size()) break;
+            left -= length;
+        }
+        const double ux = (lane.x[p + 1] - lane.x[p]) / length, uy = (lane.y[p + 1] - lane.y[p]) / length;
+        const double x = lane.x[p] + left * ux - left_m * uy, y = lane.y[p] + left * uy + left_m * ux;
+        return {x - transform.tx, transform.ty - y, lane.z[p], -std::atan2(uy, ux) * 180.0 / std::numbers::pi,
+                speed_mps * ux, -speed_mps * uy, 0.0, 0.0, 0.0, 0.0};
+    }
+};
+
+Town05Turn town05_turn() {
+    Town05Turn turn;
+    auto town = spc::town_map_read(std::string(SPC_REPO_ROOT) + "/maps/carla/opendrive__Town05.bin");
+    REQUIRE(town.has_value());
+    turn.town = std::move(*town);
+    turn.transform = *spc::carla_town_offset("Town05");
+    const auto carla = [&](double x, double y, double z) {
+        return std::array<double, 3>{x - turn.transform.tx, turn.transform.ty - y, z};
+    };
+    spc::CosimRoute &route = turn.route;
+    route.town = "Town05";
+    route.tick_dt = 0.05;
+    for (int id : {kApproachLane, kTurnLane, kExitLane}) {
+        const spc::TownRoad &lane = turn.town.roads[static_cast<size_t>(id)];
+        const size_t stretch_start = route.dense_plan.size();
+        double walked = 0.0;
+        for (size_t p = 0; p + 1 < lane.x.size(); ++p) {
+            const double dx = lane.x[p + 1] - lane.x[p], dy = lane.y[p + 1] - lane.y[p], length = std::hypot(dx, dy);
+            for (double s = 0.0; s < length; s += 1.0) {
+                double x = lane.x[p] + s / length * dx, y = lane.y[p] + s / length * dy;
+                if (p == 0 && s == 0.0 && id != kApproachLane) {  // the rounding error, across the road
+                    x += 0.0005 * dy / length;
+                    y -= 0.0005 * dx / length;
+                }
+                route.dense_plan.push_back(carla(x, y, lane.z[p]));
+            }
+            walked += length;
+        }
+        route.dense_plan.push_back(carla(lane.x.back(), lane.y.back(), lane.z.back()));
+        route.sparse_plan.push_back(route.dense_plan[stretch_start]);  // the new stretch's first point, as the leaderboard
+        if (id == kApproachLane) turn.approach_m = walked;
+        if (id == kExitLane) route.sparse_plan.push_back(carla(lane.x.back(), lane.y.back(), lane.z.back()));
+    }
+    // CARLA's driving waypoints, for the calibration of the bin's offset: the bin's lanes, so it finds none
+    for (const spc::TownRoad &road : turn.town.roads) {
+        if (road.type < 0 || road.type > 9) continue;
+        const double dx = road.x[1] - road.x[0], dy = road.y[1] - road.y[0], length = std::hypot(dx, dy);
+        const auto at = carla(0.5 * (road.x[0] + road.x[1]), 0.5 * (road.y[0] + road.y[1]), 0.5 * (road.z[0] + road.z[1]));
+        route.driving_waypoints.push_back({at[0], at[1], at[2], dy / length, dx / length});
+    }
+    route.ego.extent = {2.45, 0.92, 0.75};
+    route.ego.box_z = 0.75;
+    route.ego.blueprint = "vehicle.lincoln.mkz_2020";
+    route.ego.state = turn.ego_at(1.0, 0.0, 0.0);
+    return turn;
+}
+
+// The shadow ego on that route; what the policy was shown in each step.
+struct TurnDrive {
+    std::unique_ptr<spc::ShadowEgo> shadow;
+    std::shared_ptr<std::vector<std::vector<float>>> rows = std::make_shared<std::vector<std::vector<float>>>();
+
+    TurnDrive(const Town05Turn &turn, spc::CosimSettings settings, const std::string &tag) {
+        auto created = spc::ShadowEgo::create(kModel, tag, settings, [kept = rows](std::span<const float> row, bool) {
+            kept->emplace_back(row.begin(), row.end());
+            spc::CosimPolicyStep step;
+            step.action = {0.0f, 0.0f};
+            step.action_index = 0;
+            return step;
+        });
+        if (!created) std::printf("ShadowEgo::create: %s\n", created.error().c_str());
+        REQUIRE(created.has_value());
+        shadow = std::move(*created);
+        auto initialized = shadow->init_route(turn.route);
+        if (!initialized) std::printf("init_route: %s\n", initialized.error().c_str());
+        REQUIRE(initialized.has_value());
+    }
+    void step(const spc::CarlaActorState &ego) {
+        spc::CosimSnapshot snapshot;
+        snapshot.ego = ego;
+        snapshot.ego_gear = 2;
+        auto stepped = shadow->step(snapshot);
+        if (!stepped) std::printf("step: %s\n", stepped.error().c_str());
+        REQUIRE(stepped.has_value());
+    }
+    double told_radius_m() const {  // reward coefficient 0 after the ego features, [2, 12] m as [-1, 1]
+        const spc::ObservationLayout layout = spc::observation_layout(shadow->env_config());
+        return 2.0 + 5.0 * (static_cast<double>(rows->back()[static_cast<size_t>(layout.ego_feature_count)]) + 1.0);
+    }
+    // the distance to the goal's lane that the rows of the road's lanes show (column 7, of 500 m), least and most over the
+    // lane segments beside the ego in its direction whose middle lies left_low to left_high m to its left
+    std::pair<double, double> told_lane_distance(double left_low, double left_high) const {
+        const spc::ObservationLayout layout = spc::observation_layout(shadow->env_config());
+        const double norm_m = shadow->env_config().obs_norm_xy_offset_m;
+        std::pair<double, double> range{1e9, -1e9};
+        for (int slot = 0; slot < layout.lane_slot_count; ++slot) {
+            const size_t at = static_cast<size_t>(layout.ego_feature_count + layout.context_feature_count
+                                                  + layout.partner_slot_count * layout.partner_feature_count
+                                                  + slot * layout.lane_feature_count);
+            const float *row = rows->back().data() + at;
+            const double ahead = row[0] * norm_m, left = row[1] * norm_m;
+            if (row[4] < 0.98f || std::abs(ahead) > 12.0 || left < left_low || left > left_high) continue;
+            range = {std::min(range.first, static_cast<double>(row[7])), std::max(range.second, static_cast<double>(row[7]))};
+        }
+        return range;
+    }
+};
+
+spc::CosimSettings turn_settings(const std::string &tag) {
+    spc::CosimSettings settings = settings_in(kOutput + "/" + tag);
+    settings.obs_html_dir.clear();
+    settings.world_log_dir = kOutput + "/" + tag + "/world_log";
+    return settings;
+}
+
+}  // namespace
+
+// COSIM_ROUTE_GOAL_LANES (ours): the goal at a junction's entry lies on two plan points a rounding error apart, so the
+// reference gives it no lane, or one that crosses, and the policy is not shown which lane leads to the turn. Seen on
+// Town13's route 0, where every run came to its third junction in the lane beside the route's and left the route there.
+TEST_CASE(a_goal_at_a_junctions_entry_leads_to_the_lane_that_takes_the_turn) {
+    const Town05Turn turn = town05_turn();
+    const double gate_m = turn.approach_m;
+    TurnDrive reference(turn, turn_settings("turn_reference"), "turn_reference");
+    const std::vector<spc::RouteGoal> &goals = reference.shadow->goal_window().goals();
+    REQUIRE(goals.size() == 3);  // the start is under the ego
+    CHECK(std::hypot(goals[0][3], goals[0][4]) < 0.01);
+    CHECK(reference.shadow->goal_window().goal_lanes().empty());
+    reference.step(turn.ego_at(gate_m - 50.0, 3.5, 8.0));  // in the lane beside the route's
+    // the route's lane, to the ego's right, is not the one the distances lead to
+    CHECK(!(reference.told_lane_distance(-4.5, -2.5).first > 0.2 && reference.told_lane_distance(-4.5, -2.5).second < 0.35));
+
+    spc::CosimSettings settings = turn_settings("turn_lanes");
+    settings.route_goal_lanes = true;
+    TurnDrive fixed(turn, settings, "turn_lanes");
+    CHECK(fixed.shadow->goal_window().goal_lanes() == (std::vector<int>{kTurnLane, kExitLane, kExitLane}));
+    CHECK(fixed.shadow->goal_window().goals() == goals);  // the goals themselves stay where the leaderboard has them
+    fixed.step(turn.ego_at(gate_m - 50.0, 3.5, 8.0));
+    const auto [route_least, route_most] = fixed.told_lane_distance(-4.5, -2.5);
+    CHECK_NEAR(route_least, turn.approach_m / 500.0, 0.02);  // the lane graph's distance from the approach lane's start
+    CHECK_NEAR(route_most, turn.approach_m / 500.0, 0.02);
+    CHECK_EQ(fixed.told_lane_distance(-1.0, 1.0).first, 1.0);  // the ego's own lane: 500 m and more
+    CHECK_NEAR(fixed.told_radius_m(), 10.0, 1e-5);
+    // the simulator takes the lanes of the goals it is given and nothing else
+    REQUIRE(reference.shadow->finish().has_value());
+    REQUIRE(fixed.shadow->finish().has_value());
+}
+
+// COSIM_GATE_GOAL_RADIUS_M (ours): the entry of a turn that the route's lane alone takes counts only from that lane
+TEST_CASE(a_turn_gate_has_its_own_radius_which_the_policy_is_told_while_it_is_the_goal) {
+    const Town05Turn turn = town05_turn();
+    const double gate_m = turn.approach_m;
+    // without gates 10 m reach it from the lane beside
+    spc::CosimSettings settings = turn_settings("turn_no_gates");
+    settings.route_goal_lanes = true;
+    {
+        TurnDrive plain(turn, settings, "turn_no_gates");
+        plain.step(turn.ego_at(gate_m - 14.0, 3.5, 8.0));
+        CHECK_EQ(plain.shadow->goal_window().current_index(), 0);
+        plain.step(turn.ego_at(gate_m - 8.0, 3.5, 8.0));  // consumed by this step, seen by the next
+        plain.step(turn.ego_at(gate_m - 7.6, 3.5, 8.0));
+        CHECK_EQ(plain.shadow->goal_window().current_index(), 1);
+        CHECK_NEAR(plain.told_radius_m(), 10.0, 1e-5);
+        for (const spc::NpyArray &array : plain.shadow->world_log_arrays()) CHECK(array.name != "goal_radii");
+    }
+    settings.gate_goal_radius_m = 2.0;
+    const auto gated = [&](const std::string &tag) { return TurnDrive(turn, settings, tag); };
+    {  // in the lane beside it: not reached, and behind it the route goes on with the next goal
+        TurnDrive drive = gated("turn_gate_beside");
+        const spc::RouteGoalWindow &window = drive.shadow->goal_window();
+        CHECK_EQ(window.goal_radius(0), 2.0);
+        CHECK_EQ(window.goal_radius(1), 10.0);
+        CHECK_EQ(window.goal_radius(2), 10.0);
+        for (double before : {60.0, 14.0, 8.0, 3.0, 0.5, 0.0}) {
+            drive.step(turn.ego_at(gate_m - before, 3.5, 8.0));
+            CHECK_EQ(window.current_index(), 0);
+            CHECK_NEAR(drive.told_radius_m(), 2.0, 1e-5);
+        }
+        const auto behind = [&](double past_m, double left_m) {
+            spc::CarlaActorState ego = turn.ego_at(gate_m, left_m, 8.0);
+            const double yaw = ego[3] * std::numbers::pi / 180.0;
+            ego[0] += past_m * std::cos(yaw);
+            ego[1] += past_m * std::sin(yaw);
+            return ego;
+        };
+        drive.step(behind(1.8, 3.5));
+        CHECK_EQ(window.current_index(), 0);
+        drive.step(behind(2.3, 3.5));  // straight on
+        CHECK_EQ(window.current_index(), 1);
+        CHECK_NEAR(drive.told_radius_m(), 10.0, 1e-5);
+        TurnDrive far_side = gated("turn_gate_two_lanes_beside");
+        far_side.step(behind(1.0, 7.0));
+        CHECK_EQ(far_side.shadow->goal_window().current_index(), 0);
+        far_side.step(behind(2.3, 7.0));
+        CHECK_EQ(far_side.shadow->goal_window().current_index(), 1);
+    }
+    {  // in its lane: reached within 2 m, and the next goal has the others' radius again
+        TurnDrive drive = gated("turn_gate_lane");
+        const spc::RouteGoalWindow &window = drive.shadow->goal_window();
+        drive.step(turn.ego_at(gate_m - 5.0, 0.3, 8.0));
+        drive.step(turn.ego_at(gate_m - 4.6, 0.3, 8.0));
+        CHECK_EQ(window.current_index(), 0);
+        CHECK_NEAR(drive.told_radius_m(), 2.0, 1e-5);
+        drive.step(turn.ego_at(gate_m - 1.5, 0.3, 8.0));
+        drive.step(turn.ego_at(gate_m - 1.1, 0.3, 8.0));
+        CHECK_EQ(window.current_index(), 1);
+        CHECK_NEAR(drive.told_radius_m(), 10.0, 1e-5);
+        // the world log records each goal's radius
+        bool recorded = false;
+        for (const spc::NpyArray &array : drive.shadow->world_log_arrays()) {
+            if (array.name != "goal_radii") continue;
+            recorded = true;
+            REQUIRE(array.shape == std::vector<int64_t>{3});
+            float radii[3];
+            REQUIRE(array.bytes.size() == sizeof radii);
+            std::memcpy(radii, array.bytes.data(), sizeof radii);
+            CHECK(radii[0] == 2.0f && radii[1] == 10.0f && radii[2] == 10.0f);
+        }
+        CHECK(recorded);
+    }
+}
+
+TEST_CASE(the_gates_radius_lies_between_the_smallest_trained_one_and_the_other_goals) {
+    spc::CosimSettings settings = settings_in(kOutput + "/gate_range");
+    for (const auto &[gate_m, others_m] : {std::pair{2.0, 10.0}, std::pair{3.5, 5.0}, std::pair{4.0, 4.0}}) {
+        settings.gate_goal_radius_m = gate_m;
+        settings.goal_radius_m = others_m;
+        CHECK(spc::ShadowEgo::create(kModel, "route", settings).has_value());
+    }
+    for (const auto &[gate_m, others_m] : {std::pair{1.9, 10.0}, std::pair{5.5, 5.0}}) {
+        settings.gate_goal_radius_m = gate_m;
+        settings.goal_radius_m = others_m;
+        auto refused = spc::ShadowEgo::create(kModel, "route", settings);
+        REQUIRE(!refused.has_value());
+        CHECK(refused.error().starts_with(std::format("COSIM_GATE_GOAL_RADIUS_M={} must be from 2 m", gate_m)));
+    }
 }
 
 namespace {

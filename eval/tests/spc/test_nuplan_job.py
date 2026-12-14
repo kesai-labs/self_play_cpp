@@ -27,7 +27,8 @@ NOT_INHERITED = {"PD", "SLURM_SUBMIT_DIR", "SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON
                  "NUPLAN_VAL_DB_DIR", "CITY_BIN_DIR", "CHALLENGES", "SPLIT", "THREADS_PER_NODE", "WORKER",
                  "LIMIT_TOTAL_SCENARIOS", "SCENARIO_TOKENS", "COSIM_OBS_HTML", "CALLBACKS", "TIDY", "WANDB_REPORT",
                  "EVAL_TAG", "EXTRA_HYDRA", "SPC_NUPLAN_SERVER", "SPC_COSIM_PAGES", "NUPLAN_SERVER_BINARY",
-                 "JOB_ENV_PRINTED_FOR", "PYTHONPATH", "STAGE_DIR", "SIMULATED_SCENARIOS", "REGISTERED_ORIGIN"}
+                 "JOB_ENV_PRINTED_FOR", "PYTHONPATH", "STAGE_DIR", "SIMULATED_SCENARIOS", "REGISTERED_ORIGIN",
+                 "RESULT_FOLDER_FILE"}
 
 # The nuPlan environment's Python: the import check's answer; for the simulation a record of its command line, of
 # its environment and of the files under the places it is told to read, and a scenario table of SIMULATED_SCENARIOS rows
@@ -166,6 +167,14 @@ def test_the_other_challenge_names_its_results_folder(job):
     assert "+simulation=closed_loop_nonreactive_agents_opengigaflow" in arguments
     (group,) = [argument for argument in arguments if argument.startswith("group=")]
     assert group.startswith(f"group={job['run_dir']}/eval/nuplan_val14_nonreactive_")
+
+
+def test_the_job_names_its_results_folder_for_its_report(job):
+    """Into the file of scripts/kesai/eval_then_report.sh, which reports that folder to wandb."""
+    folder_file = job["tmp"] / "result_folder"
+    result = run_job(job, RESULT_FOLDER_FILE=folder_file)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert folder_file.read_text() == f"{Path(simulation_argument(job, 'group')).resolve()}\n"
 
 
 @pytest.mark.parametrize(

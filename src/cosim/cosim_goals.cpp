@@ -12,6 +12,8 @@ namespace spc {
 namespace {
 
 constexpr double kRouteMaxLateralM = 8.0;  // goals.py ROUTE_MAX_LATERAL_M: farther off the route no goal is skipped
+// A turn gate is passed only this near behind it: a route may come to it later from elsewhere
+constexpr double kGatePassedMaxM = 15.0;
 
 }  // namespace
 
@@ -91,6 +93,29 @@ RouteGoalWindow::RouteGoalWindow(std::vector<RouteGoal> goals, int num_goals, do
     }
 }
 
+void RouteGoalWindow::set_goal_lanes(std::vector<int> lanes) {
+    if (pushed_ || lanes.size() != goals_.size()) {
+        throw std::invalid_argument("RouteGoalWindow::set_goal_lanes: one lane for each goal, before the first push");
+    }
+    goal_lanes_ = std::move(lanes);
+}
+
+void RouteGoalWindow::set_turn_gates(std::vector<RouteGateDirection> directions, double gate_radius_m) {
+    if (pushed_ || directions.size() != goals_.size()) {
+        throw std::invalid_argument("RouteGoalWindow::set_turn_gates: one direction for each goal, before the first push");
+    }
+    gate_directions_ = std::move(directions);
+    gate_radius_m_ = gate_radius_m;
+}
+
+bool RouteGoalWindow::passed_turn_gate(int goal, double ego_x, double ego_y) const {
+    if (!is_turn_gate(goal)) return false;
+    const RouteGateDirection &direction = gate_directions_[static_cast<size_t>(goal)];
+    const double dx = ego_x - goals_[static_cast<size_t>(goal)][0], dy = ego_y - goals_[static_cast<size_t>(goal)][1];
+    const double past = dx * direction[0] + dy * direction[1], aside = dy * direction[0] - dx * direction[1];
+    return past > gate_radius_m_ && past < kGatePassedMaxM && std::abs(aside) <= kRouteMaxLateralM;
+}
+
 std::pair<double, double> RouteGoalWindow::route_progress(double ego_x, double ego_y, int first_goal,
                                                           int last_goal) const {
     const int last = std::min(last_goal, static_cast<int>(goals_.size()) - 1);
@@ -127,9 +152,18 @@ std::expected<bool, std::string> RouteGoalWindow::sync(SimVecEnv *vec, double eg
         }
     }
     const std::optional<int> start = next_window_start(current_goal_idx, goal_count, ego_x, ego_y);
-    if (!start) return false;
-    if (auto pushed = push(vec, *start); !pushed) return std::unexpected(pushed.error());
-    return true;
+    if (start) {
+        if (auto pushed = push(vec, *start); !pushed) return std::unexpected(pushed.error());
+    }
+    if (!gate_directions_.empty()) {
+        char error[SIM_ERROR_CAPACITY] = {};
+        if (sim_cosim_set_agent_goal_radius(vec, agent_idx_, static_cast<float>(goal_radius(current_index_)), error,
+                                            sizeof error)
+            != 0) {
+            return std::unexpected(std::string(error));
+        }
+    }
+    return start.has_value();
 }
 
 std::optional<int> RouteGoalWindow::next_window_start(int current_goal_idx, int goal_count, double ego_x,
@@ -143,11 +177,13 @@ std::optional<int> RouteGoalWindow::next_window_start(int current_goal_idx, int 
         const auto [progress, lateral] =
             route_progress(ego_x, ego_y, std::max(current_index_ - 1, 0), current_index_ + num_goals_);
         const bool passed =
-            lateral <= kRouteMaxLateralM && progress > arc_length_[static_cast<size_t>(current_index_)] + goal_radius_;
+            lateral <= kRouteMaxLateralM
+            && progress > arc_length_[static_cast<size_t>(current_index_)] + goal_radius(current_index_);
         next_start = passed ? static_cast<int>(std::upper_bound(arc_length_.begin(), arc_length_.end(), progress)
                                                - arc_length_.begin())
                             : window_start_;
         if (sliding_ && !passed) next_start = current_index_;
+        if (!passed && passed_turn_gate(current_index_, ego_x, ego_y)) next_start = current_index_ + 1;
     }
     // window still live, or route exhausted: the last window stays saturated
     if (next_start == window_start_ || next_start >= static_cast<int>(goals_.size())) return std::nullopt;
@@ -178,6 +214,12 @@ std::expected<void, std::string> RouteGoalWindow::push(SimVecEnv *vec, int start
     if (sim_cosim_set_agent_goals(vec, agent_idx_, static_cast<int>(gx.size()), gx.data(), gy.data(), gz.data(),
                                   gdx.data(), gdy.data(), error, sizeof error)
         != 0) {
+        return std::unexpected(std::string(error));
+    }
+    if (!goal_lanes_.empty()
+        && sim_cosim_set_agent_goal_lanes(vec, agent_idx_, static_cast<int>(gx.size()), goal_lanes_.data() + start, error,
+                                          sizeof error)
+               != 0) {
         return std::unexpected(std::string(error));
     }
     window_pushed(start);

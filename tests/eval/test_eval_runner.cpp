@@ -364,6 +364,7 @@ TEST_CASE(failure_reruns_repeat_their_episodes_and_write_pages) {
 // the policy computes with bf16 products, as the Python evaluations do (src/ppo/policy_config.hpp).
 TEST_CASE(a_run_trained_with_the_fp8_emulation_is_evaluated_without_it) {
     const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/run_fp8";
+    std::filesystem::remove_all(run_dir);
     std::filesystem::create_directories(run_dir);
     TrainerConfig config;
     config_set_reference_design(config);  // then the ReLU trunk and bf16 heads, which the emulation needs
@@ -398,6 +399,7 @@ TEST_CASE(a_run_trained_with_the_fp8_emulation_is_evaluated_without_it) {
 // the benchmark's scenarios, and each reports the evaluation's keys and the four CaRL shares.
 TEST_CASE(a_run_trained_with_the_carl_reward_is_evaluated) {
     const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/run_carl";
+    std::filesystem::remove_all(run_dir);
     std::filesystem::create_directories(run_dir);
     TrainerConfig config;
     config.policy.backbone_activation = Activation::relu;
@@ -460,6 +462,7 @@ TEST_CASE(a_run_trained_with_the_carl_reward_is_evaluated) {
 // are "no metric" in every episode, and the results are written all the same.
 TEST_CASE(a_run_trained_with_the_human_pose_reward_is_evaluated) {
     const std::string run_dir = std::string(SPC_TEST_OUTPUT_DIR) + "/run_human_pose";
+    std::filesystem::remove_all(run_dir);
     std::filesystem::create_directories(run_dir);
     TrainerConfig config;
     config.policy.backbone_activation = Activation::relu;

@@ -4,7 +4,8 @@ Not in the reference: scripts/kesai/report_run_evals.sh, which an evaluation job
 (scripts/kesai/eval_then_report.sh): it brings the run up to date on wandb with the repository's `spc_wandb upload`
 and reports the job's evaluation with `spc_wandb report`, under a lock, because the evaluation jobs of a run end
 side by side. The script runs here in a stand-in checkout whose spc_wandb only records how it was called; no
-request is made and no key exists.
+request is made and no key exists. Which result is reported: the folder the job wrote, whatever else lies in the run's
+eval/; a call by hand that names none gets the newest one only where the folders' names leave no choice.
 """
 
 import fcntl
@@ -53,8 +54,12 @@ exit 0
 NOT_INHERITED = {
     "RUN_DIR", "PD", "PROJECT_ROOT", "EXTERNAL_HOME", "FORCE", "CARLA_CACHE_SOURCE", "SLURM_SUBMIT_DIR",
     "WANDB_API_KEY", "WANDB_API_KEY_FILE", "WANDB_PROJECT", "WANDB_ENTITY", "WANDB_BASE_URL",
-    "SPC_WANDB_BINARY", "UPLOADER_EXIT_CODE",
+    "SPC_WANDB_BINARY", "UPLOADER_EXIT_CODE", "REPORT_TO_WANDB", "RESULT_FOLDER_FILE", "WORKERS", "SLURM_MEM_PER_NODE",
+    "SEEDS", "REPETITIONS", "SCENARIOS", "ROUTE_SUBSET",
 }  # fmt: skip
+WHOLE_BENCHMARK = "seeds 0 1 2\nrepetitions 1\n"  # run_info.txt of a CARLA evaluation whose number may be reported
+# what a standard CARLA evaluation of a run with today's defaults has in its folder's name (eval_longest6_v2.sh)
+TOLD_THE_CARLA_CAR = "brake7_steer0.83_lateral7"
 
 
 @pytest.fixture
@@ -116,9 +121,9 @@ def add_all_results(site):
     return {
         "nuplan_reactive": add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv"),
         "nuplan_nonreactive": add_result(site, "nuplan_val14_nonreactive_20261122_004122_6825", "overview.csv"),
-        "longest6_v2": add_result(site, "carla_longest6_v2_20261122_005726_6826", "results.csv", "seeds 0 1 2\nrepetitions 1\n"),
-        "longest6_v1": add_result(site, "carla_longest6_v1_20261122_012205_6827", "aggregate/results.csv", "seeds 0 1 2\nrepetitions 1\n"),
-        "town13_val": add_result(site, "carla_town13_val_20261209_120000_7001", "results.csv", "seeds 0 1 2\nrepetitions 1\n"),
+        "longest6_v2": add_result(site, "carla_longest6_v2_20261122_005726_6826", "results.csv", WHOLE_BENCHMARK),
+        "longest6_v1": add_result(site, "carla_longest6_v1_20261122_012205_6827", "aggregate/results.csv", WHOLE_BENCHMARK),
+        "town13_val": add_result(site, "carla_town13_val_20261209_120000_7001", "results.csv", WHOLE_BENCHMARK),
         "selfplay": add_result(site, "selfplay_cpp_run/20261122_021500", "evaluation_summary.json"),
         "alpasim": add_result(site, "alpasim_corrected_20261122_030000_6829", "results.txt", "checkpoint x\nscenes 405\nn_scenes 0\n"),
     }  # fmt: skip
@@ -158,6 +163,12 @@ def run_report(site, working_directory=None, arguments=(), **settings):
 
 def calls(site):
     return site["record"].read_text().splitlines() if site["record"].exists() else []
+
+
+def reported_results(site):
+    """The result files of the reports so far, as paths in the run's eval/."""
+    eval_dir = site["run_dir"] / "eval"
+    return [str(Path(line.split()[3]).relative_to(eval_dir)) for line in calls(site) if line.startswith("spc_wandb report ")]
 
 
 def test_every_finished_evaluation_is_reported_once(site):
@@ -213,18 +224,22 @@ def test_the_checkout_is_the_scripts_own_whatever_job_calls_it(site):
 
 
 def test_only_what_has_a_result_is_reported_and_the_newest_of_it(site):
-    # nuPlan reactive twice (the second job is the newer one), longest6 v2 with two seeds and two repetitions
+    # nuPlan reactive and self-play twice (the second is the newer one), longest6 v2 twice with the same told limits
     add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
     newer = add_result(site, "nuplan_val14_20261123_101500_6990", "overview.csv")
     (site["run_dir"] / "eval" / "nuplan_val14_20261124_000000_7000" / "simulation").mkdir(parents=True)  # cut off
-    longest6 = add_result(site, "carla_longest6_v2_20261122_005726_6826", "results.csv", "seeds 0 1\nrepetitions 2\n")
+    add_result(site, "carla_longest6_v2_brake7_20261122_005726_6826", "results.csv", WHOLE_BENCHMARK)
+    longest6 = add_result(site, "carla_longest6_v2_brake7_20261122_140000_6900", "aggregate/results.csv", WHOLE_BENCHMARK)
+    add_result(site, "selfplay_cpp_run/20261122-021500", "evaluation_summary.json")
+    selfplay = add_result(site, "selfplay_cpp_run/20261123-021500", "evaluation_summary.json")
     result = run_report(site)
     assert result.returncode == 0, result.stdout + result.stderr
     recorded = calls(site)
-    assert len(recorded) == 2
+    assert len(recorded) == 3
     assert f"nuplan_reactive {newer} " in recorded[0]
-    assert f"longest6_v2 {longest6} " in recorded[1] and "--expected-episode-count 144 " in recorded[1]
-    for missing in ("nuplan_nonreactive", "longest6_v1", "town13_val", "selfplay"):
+    assert f"longest6_v2 {longest6} " in recorded[1] and "--expected-episode-count 108 " in recorded[1]
+    assert f"selfplay {selfplay} " in recorded[2]
+    for missing in ("nuplan_nonreactive", "longest6_v1", "town13_val", "alpasim"):
         assert f"{missing}: no finished result in" in result.stdout
 
 
@@ -487,3 +502,194 @@ def test_an_alpasim_subset_or_an_ablation_is_not_reported(site):
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls(site) == []
     assert f"alpasim: {subset} is a subset of the scenes" in result.stdout
+
+
+# ---- which result is reported (until 2026-12-14: the folder whose name sorts last, of whatever date and settings)
+
+
+def test_a_named_folder_is_reported_whatever_else_lies_in_eval(site):
+    """Ablations before and after it in date and in name, and an evaluation with the same settings that started later
+    (two jobs of one run side by side): the folder a call names is the one that is reported."""
+    for other in (
+        "carla_town13_val_20261214_090000_16000", f"carla_town13_val_sizemargin0.2_{TOLD_THE_CARLA_CAR}_20261214_100000_16001",
+        f"carla_town13_val_{TOLD_THE_CARLA_CAR}_accel6.1_20261214_110000_16002",
+        f"carla_town13_val_{TOLD_THE_CARLA_CAR}_goalradius10_20261216_110000_16200",
+        f"carla_town13_val_{TOLD_THE_CARLA_CAR}_20261215_120019_16101",
+    ):  # fmt: skip
+        add_result(site, other, "results.csv", WHOLE_BENCHMARK)
+    own = add_result(site, f"carla_town13_val_{TOLD_THE_CARLA_CAR}_20261215_120000_16100", "results.csv", WHOLE_BENCHMARK)
+    # by its path, as a job names it
+    result = run_report(site, arguments=[f"town13_val={own.parent}"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(calls(site)) == 1 and f" town13_val {own} " in calls(site)[0] and "--expected-episode-count 60 " in calls(site)[0]
+    assert (own.parent / ".reported_to_wandb").exists()
+    # by its name in eval/, by a path through a link, and with another evaluation in the same call
+    link = site["outside"] / "linked_run"
+    link.symlink_to(site["run_dir"])
+    selfplay = add_result(site, "selfplay_cpp_run/20261122-021500", "evaluation_summary.json")
+    for folder in (own.parent.name, f"{link}/eval/{own.parent.name}/"):
+        site["record"].unlink()
+        arguments = ["selfplay=selfplay_cpp_run/20261122-021500", f"town13_val={folder}"]
+        assert run_report(site, arguments=arguments, FORCE=1).returncode == 0
+        assert [line.split()[3] for line in calls(site)] == [str(own), str(selfplay)]
+
+
+@pytest.mark.parametrize(
+    "named, message",
+    [
+        # the job's own folder without a result: the older finished one is not taken in its place
+        ("town13_val=carla_town13_val_brake7_20261215_120000_16100", "has no finished result"),
+        ("town13_val=carla_town13_val_brake7_20261215_999999_99999", "has no finished result"),  # no such folder
+        ("town13_val=carla_town13_val_seeds0_brake7_20261214_100000_16001", "is not the whole benchmark"),
+        ("longest6_v2=carla_town13_val_brake7_20261214_090000_16000", "is not a result of longest6_v2"),
+        ("town13_val=../../another_run/eval/carla_town13_val_brake7_20261214_090000_16000", "is not a result of town13_val"),
+        ("town13_val=", "is not a result of town13_val"),
+        ("nuplan_nonreactive=nuplan_val14_nonreactive_margin0.2_20261214_100000_16002", "is not a result of nuplan_nonreactive"),
+        ("alpasim=alpasim_r6_corrected_20261214_100000_16003", "is not a result of alpasim"),
+        ("alpasim=alpasim_corrected_20261214_110000_16004", "is a subset of the scenes"),
+        ("selfplay=selfplay_fast_cpp_run/20261214-100000", "is not a result of selfplay"),
+    ],
+)  # fmt: skip
+def test_a_named_folder_that_cannot_be_reported_ends_the_call(site, named, message):
+    """Before anything is uploaded or reported, also what else the call names."""
+    add_metrics(site)
+    add_result(site, "carla_town13_val_brake7_20261214_090000_16000", "results.csv", WHOLE_BENCHMARK)
+    (site["run_dir"] / "eval" / "carla_town13_val_brake7_20261215_120000_16100" / "routes").mkdir(parents=True)
+    add_result(site, "carla_town13_val_seeds0_brake7_20261214_100000_16001", "results.csv", "seeds 0\nrepetitions 1\n")
+    another_run = site["run_dir"].parent / "another_run" / "eval" / "carla_town13_val_brake7_20261214_090000_16000"
+    another_run.mkdir(parents=True)
+    (another_run / "results.csv").write_text("a result\n")
+    (another_run / "run_info.txt").write_text(WHOLE_BENCHMARK)
+    add_result(site, "nuplan_val14_nonreactive_margin0.2_20261214_100000_16002", "overview.csv")
+    add_result(site, "alpasim_r6_corrected_20261214_100000_16003", "results.txt", "scenes 405\nn_scenes 0\n")
+    add_result(site, "alpasim_corrected_20261214_110000_16004", "results.txt", "scenes 2\nn_scenes 2\n")
+    add_result(site, "selfplay_fast_cpp_run/20261214-100000", "evaluation_summary.json")
+    add_result(site, "nuplan_val14_20261214_090000_16005", "overview.csv")
+    result = run_report(site, arguments=["nuplan_reactive", named])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert message in result.stderr
+    assert calls(site) == []
+
+
+def test_an_evaluation_named_twice_is_refused(site):
+    add_all_results(site)
+    result = run_report(site, arguments=["town13_val", "town13_val=carla_town13_val_20261209_120000_7001"])
+    assert result.returncode == 2 and "town13_val is named twice" in result.stderr
+    assert calls(site) == []
+
+
+def test_results_with_different_settings_are_listed_and_the_caller_chooses(site):
+    """Which of them is the run's number the script cannot tell: the standard evaluation's name has tags too. Once one of
+    them is on wandb the others may stay what they are, ablations, and the call has nothing left to do."""
+    names = (
+        f"carla_town13_val_{TOLD_THE_CARLA_CAR}_20261214_100000_16001",  # an older one of the same settings as the next
+        f"carla_town13_val_{TOLD_THE_CARLA_CAR}_20261215_120000_16100",
+        f"carla_town13_val_{TOLD_THE_CARLA_CAR}_accel6.1_20261214_110000_16002",
+        "carla_town13_val_20261214_090000_16000",
+    )  # fmt: skip
+    for name in names:
+        add_result(site, name, "results.csv", WHOLE_BENCHMARK)
+    nuplan = add_result(site, "nuplan_val14_20261122_002343_6824", "overview.csv")
+    result = run_report(site)
+    assert result.returncode == 1 and "1 report(s) failed" in result.stderr
+    assert "name the one to report, town13_val=<folder>:" in result.stdout
+    listed = [line.strip() for line in result.stdout.splitlines() if line.startswith("    carla_")]
+    assert listed == sorted(names[1:])  # the newest of each settings
+    assert reported_results(site) == ["nuplan_val14_20261122_002343_6824/overview.csv"]  # what is clear is reported
+    assert (nuplan.parent / ".reported_to_wandb").exists()
+
+    site["record"].unlink()
+    assert run_report(site, arguments=[f"town13_val={names[2]}"]).returncode == 0
+    assert reported_results(site) == [f"{names[2]}/results.csv"]
+    site["record"].unlink()
+    left = run_report(site)
+    assert left.returncode == 0, left.stdout + left.stderr
+    assert calls(site) == []
+    assert f"    {names[2]}  already reported (bern_jaeger-ke-sai/self_play_cpp, " in left.stdout
+    # FORCE=1 reports again, but not a result nobody named
+    forced = run_report(site, arguments=["town13_val"], FORCE=1)
+    assert forced.returncode == 1 and calls(site) == []
+
+
+@pytest.mark.parametrize(
+    "run_info",
+    [
+        "seeds 0\nrepetitions 1\n",
+        "seeds 3 4 5\nrepetitions 1\n",
+        "seeds 0\nrepetitions 3\n",  # as many route runs as the benchmark has
+        "seeds 0 1 2\nrepetitions 2\n",
+        "routes /eval/cosim/longest6_no_scenarios.xml\nseeds 0 1 2\nrepetitions 1\n",  # eval_longest6_v2.sh, SCENARIOS=0
+        "scenarios /data/scenarios/no_scenarios.json\nseeds 0 1 2\nrepetitions 1\n",  # eval_longest6_v1.sh, SCENARIOS=0
+    ],
+)
+def test_a_part_of_a_carla_benchmark_is_never_a_runs_number(site, run_info):
+    """The benchmark is every route with its scenarios, once for each of the seeds 0, 1 and 2. Until 2026-12-14 the
+    count of route runs came from the folder's own seeds, so a one-seed try-out was a complete evaluation."""
+    part = add_result(site, "carla_longest6_v2_part_20261215_120000_16100", "results.csv", run_info)
+    alone = run_report(site, arguments=["longest6_v2"])
+    assert alone.returncode == 0, alone.stdout + alone.stderr
+    assert f"longest6_v2: {part} is not the whole benchmark" in alone.stdout
+    assert "longest6_v2: no finished result in" in alone.stdout and calls(site) == []
+    # beside the whole benchmark's result it leaves no question open
+    whole = add_result(site, "carla_longest6_v2_20261214_100000_16000", "results.csv", WHOLE_BENCHMARK)
+    both = run_report(site, arguments=["longest6_v2"])
+    assert both.returncode == 0, both.stdout + both.stderr
+    assert len(calls(site)) == 1 and f" longest6_v2 {whole} " in calls(site)[0]
+
+
+def test_an_ablation_of_nuplan_is_not_its_result(site):
+    """nuPlan's standard evaluations have no tag in their names, reactive and non-reactive."""
+    for tagged in ("nuplan_val14_margin0.2_20261215_120000_16100", "nuplan_val14_nonreactive_margin0.2_20261215_120000_16100"):
+        add_result(site, tagged, "overview.csv")
+    result = run_report(site)
+    assert result.returncode == 0 and calls(site) == []
+    add_result(site, "nuplan_val14_20261214_100000_16000", "overview.csv")
+    add_result(site, "nuplan_val14_nonreactive_20261214_100000_16001", "overview.csv")
+    assert run_report(site).returncode == 0
+    assert reported_results(site) == [
+        "nuplan_val14_20261214_100000_16000/overview.csv", "nuplan_val14_nonreactive_20261214_100000_16001/overview.csv",
+    ]  # fmt: skip
+
+
+# A generic CARLA job as far as the report sees it: its folder, named after JOB_TAG and JOB_STAMP, with its result
+# (NO_RESULT=1: a job whose parser failed, which ends with exit code 0 all the same)
+CARLA_JOB_STAND_IN = """#!/bin/bash
+source scripts/slurm/job_env.sh || exit 1
+OUT=$RUN_DIR/eval/carla_town13_val${JOB_TAG:-}_${JOB_STAMP}_$SLURM_JOB_ID
+mkdir -p "$OUT"
+name_result_folder "$OUT"
+printf 'seeds 0 1 2\\nrepetitions 1\\n' > "$OUT/run_info.txt"
+[ "${NO_RESULT:-0}" = 1 ] || echo "a result" > "$OUT/results.csv"
+echo "Done -> $OUT"
+"""
+
+
+def run_town13_job(site, job_id, stamp, **settings):
+    """The site script of Town13 validation as a Slurm job runs it, with the report on and the real report script."""
+    (site["root"] / "scripts" / "slurm" / "eval_longest6_v2.sh").write_text(CARLA_JOB_STAND_IN)
+    _, working_directory, environment = report_command(
+        site, None, [], {"REPORT_TO_WANDB": 1, "SLURM_JOB_ID": job_id, "JOB_STAMP": stamp, **settings}
+    )
+    command = ["bash", "scripts/kesai/8_eval_town13_val.sh"]
+    return subprocess.run(command, cwd=working_directory, env=environment, capture_output=True, text=True)
+
+
+def test_two_evaluations_of_a_run_each_report_their_own_result(site):
+    """k_0161_1000's Town13 jobs of 2026-12-11: 15024 (told 7 m/s^2, so its folder is tagged _brake7) and 15025, which
+    started later without the tag. 15025's report found 15024's folder, said "already reported" and ended with 0."""
+    first = run_town13_job(site, 15024, "20261211_212634", JOB_TAG="_brake7")
+    assert first.returncode == 0, first.stdout + first.stderr
+    second = run_town13_job(site, 15025, "20261211_230228")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "already reported" not in second.stdout
+    assert reported_results(site) == [
+        "carla_town13_val_brake7_20261211_212634_15024/results.csv", "carla_town13_val_20261211_230228_15025/results.csv",
+    ]  # fmt: skip
+
+
+def test_a_job_without_a_result_fails_and_reports_no_other(site):
+    earlier = add_result(site, "carla_town13_val_20261211_212634_15024", "results.csv", WHOLE_BENCHMARK)
+    result = run_town13_job(site, 15025, "20261211_230228", NO_RESULT=1)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "carla_town13_val_20261211_230228_15025 has no finished result" in result.stderr
+    assert calls(site) == [] and not (earlier.parent / ".reported_to_wandb").exists()

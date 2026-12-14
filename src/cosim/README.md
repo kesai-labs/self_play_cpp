@@ -27,6 +27,7 @@ shadow env once (the jerk integrator) and turns its acceleration and steering in
 | `cosim_segment_grid.{hpp,cpp}` | not in the reference (numpy scans every lane segment of the town) | a grid over a town's lane segments for the bridge's two lane searches, which finds exactly what the scans find ("Town13" below) |
 | `cosim_bridge.{hpp,cpp}` | `carla_bridge.py` (its numeric part) | CARLA frame <-> bin frame (a town's offset, with a height for Town13), the offset calibration against CARLA's lanes, lights mapped onto bin elements (junction outliers dropped), light stop lines moved onto the leaderboard's, CARLA's stop-sign trigger volumes as stop lines (or, ours, `carla_stop_sign_lane_lines`: lines across the lane where the leaderboard counts the stop), light states and timers |
 | `cosim_goals.{hpp,cpp}` | `goals.py`, `light_timing.py` | route goals from the leaderboard's target points, the sliding goal window, the yellow countdown |
+| `cosim_route_lanes.{hpp,cpp}` | not in the reference | which lane a route goal belongs to, and which goals are turn gates, read off the dense route ("Goal lanes and turn gates" below) |
 | `cosim_pedals.{hpp,cpp}` | `carla/controller.py` | `PedalMap`: acceleration and curvature -> throttle, brake, steer per blueprint and gear, the reverse gear included |
 | `cosim_plant_hold.{hpp,cpp}` | `carla/shadow_ego.py` `_plant_state` and the standstill part of `_integrate`, with the reverse gear of the reference's commit 73ffdcbb | when CARLA's car counts as standing and as held on the brake, which gear drives it next (`COSIM_PEDAL_REVERSE`), and the speed floor backwards |
 | `cosim_ground_truth.{hpp,cpp}` | `carla/lb1/ground_truth.py` | the Leaderboard 1.0 criteria for the telemetry's carla_* columns |
@@ -88,6 +89,9 @@ refuses to start; `eval/cosim/README.md`, "What CARLA 0.9.15's vehicles accelera
 and the Town13 job set 5; the distance at
 which the ego's goal counts as reached, `env.goal_radius`, which the policy is told as its goal-radius coefficient;
 within the [2, 12] m every run draws it from, else the server refuses to start; `eval/README.md`),
+`COSIM_ROUTE_GOAL_LANES` (0; not the reference's; 1: a route goal belongs to the lane the route drives on just past it) and
+`COSIM_GATE_GOAL_RADIUS_M` (not the reference's; unset or empty: no gates; the radius of the goals where the route leaves the lane
+beside it, from 2 m to the other goals'; for both "Goal lanes and turn gates" below),
 `COSIM_PERCEIVED_SIZE_MARGIN_M` and `COSIM_STANDSTILL_JERK_DEADBAND_MPS3` (not the reference's as settings; unset or
 empty: its `COSIM_EVAL_OVERRIDES`, 0.2 m and 1.5 m/s^3, `kCosimPerceivedSizeMarginM` and
 `kCosimStandstillJerkDeadbandMps3` in `cosim_env.hpp`, which nuPlan and AlpaSim keep: the metres added on each side to
@@ -123,9 +127,61 @@ of this touches any other run. `cosim_*_env_setup`, the limits; `ShadowEgo::plan
 | `env.lateral_limit_random_max_mps2` | `COSIM_LATERAL_LIMIT_MPS2`, else 4; the jobs set 7 (what the Lincoln can do sideways was not measured) | 4 (its comfort bound is 4.89) | 4 |
 | `env.rear_axle_random_max_ratio` | the heading is CARLA's yaw, without the slip that other runs' is turned by, and the speed the one along it | as for every run: nuPlan's heading, the rear axle's speed | the speed along the heading, without the swing of the box centre |
 | `env.obs_measured_motion` | CARLA's yaw rate, and the change of the speed over the last 0.1 s | nuPlan's yaw rate and the acceleration behind its lag | AlpaSim's yaw rate, and the change of the speed since the last tick (at the takeover the motion of the past poses) |
-| `env.understeer_random_max_s2pm2` | the shadow env lets the policy ask for as much lateral acceleration as the key's most understeering car needs | the same | the same; `CORRECT_COMMANDS` as for any run |
+| `env.understeer_random_max_s2pm2` | none behind the commands: the pedal map takes the car's out of the steering | none: its car is kinematic | none with the corrected commands; with the commands as they are (`CORRECT_COMMANDS=0`) the car's own, k = 0.00122 |
 
 A car that stands is told no motion, as a training car that has stopped. The policy's own steering and acceleration stay the commands.
+
+The understeer is not told (`SimCosimSettings.understeer_s2pm2`). It says how much of a command the car has on the road, which is
+what the lateral limit, the grip circle and the comfort thresholds count: where there is none the policy may command the told limit
+itself, else 1 + k v² times it. On the recorded drives of `k_0166_1000`, `k_0168_1000` and `k_0169_2000` the car's own lateral
+acceleration in steady turns is 1.00 to 1.03 of the commanded one on CARLA (up to 30 m/s), nuPlan (12) and AlpaSim with the correction (40), and 0.94
+at 5 m/s to 0.55 at 27 without it. Until 2026-12-14 every shadow env allowed what k = 0.002, the key's value, would need
+(`docs/history/vehicle_dynamics.md`, "The lateral limit in the co-simulations"). `test_nuplan_planner` and `test_alpasim_driver`
+drive the two simulators' own car models with a policy that steers ever more: they corner at the told 4 m/s² at every speed.
+
+### Goal lanes and turn gates
+
+Two settings of ours for CARLA's route goals (user, 2026-12-14: "keep 10 m on straight multi-lane cruising segments and place a
+tighter (3–4 m) pre-junction gate goal on the mandatory turn-connector entry lane"; `cosim_route_lanes.hpp`,
+`RouteGoalWindow::set_goal_lanes` and `set_turn_gates`), both off by default. The goals, their order and their places stay the
+leaderboard's target points. What they do to the scores: `eval/README.md`, "Goal lanes and turn gates".
+
+**Goal lanes** (`COSIM_ROUTE_GOAL_LANES`). The policy finds its lane by the lanes' distances to the current goal's lane, two columns
+of every lane row. The reference names that lane by the goal's position and the step between the two points of the dense route there.
+At a junction's entry and exit, where most goals are, this goes wrong in two ways. The route holds the end of one stretch and the
+start of the next at the same place, 0.5 mm apart by rounding, so the direction is noise and the goal gets a crossing lane or none:
+then the columns are zero and no lane leads anywhere. And several lanes begin or end in that point, so a goal behind a junction may
+get another approach's connector, which the ego's own lane reaches only by a detour of kilometres. With the setting a goal belongs to
+the lane that the dense route drives on 5 m past it (the nearest of a few places where it is on one). On the routes of both benchmarks:
+
+| | Goals | on the route's lane, as before | with the setting | junction entries without their lane, before and after |
+|---|---|---|---|---|
+| Town13 validation, 20 routes | 2,592 | 2,226 | 2,582, and 10 on another branch of the same approach | 76 and 0 of 838 |
+| longest6, 36 routes | 1,401 | 1,155 | 1,368, and 26 on another branch | 36 and 0 of 546 |
+
+**Turn gates** (`COSIM_GATE_GOAL_RADIUS_M`). A goal counts as reached within one radius, whatever lane the ego is in, and lanes are
+2.75 to 3.5 m apart. A gate is a route goal where the route leaves the lane beside it: a lane of the route's direction runs beside it
+at the goal, and no way on along that lane stays with the route for the next 40 m (`route_goal_gates`). It counts only within the
+gate's radius, which the policy is told while the gate is its goal; every other goal keeps `COSIM_GOAL_RADIUS_M`. A turn that the lane
+beside takes as well is no gate, nor is one without a lane beside it: there the radius changes nothing (12,590 turns of
+`k_0162_1000`'s runs told 2 to 10 m, taken in 95 to 99 % at every radius). 94 of Town13's 2,592 goals are gates and 120 of longest6's
+1,401; every turn of Town13's routes of 30 degrees or more with a lane beside it has one. A gate that the ego passes on another lane is
+skipped once its radius lies behind the ego, up to 8 m beside it, also when the ego goes on straight: the reference's rule for a passed
+goal measures along the line to the next goal and may never let go of it.
+
+**What radius.** The share of `k_0162_1000`'s approaches that were in another lane 10 m before such a turn, by the radius told for
+every goal (3,911 approaches in the 33 CARLA jobs of 2026-12-12):
+
+| Radius | Town13, the goal on its lane | Town13, the goal without it | longest6 v2 |
+|---|---|---|---|
+| 2 m | 8 % | 75 % | 4 % |
+| 3 m | 31 % | 75 % | 11 % |
+| 4 to 5 m | 37 % | 93 % | 24 % |
+| 6 to 9 m | 47 % | 98 % | 39 % |
+| 10 m | 59 % | 97 % | 39 % |
+
+So a gate of 2 m, the smallest trained radius, keeps to the lane, one of 3 m does so in part, and one of 4 m is reached from the lane
+beside.
 
 ## What holds (tests in `tests/cosim/`, `eval/tests/cosim/`)
 
@@ -159,6 +215,10 @@ gets hit), with two small runs (the reference design; the second design with bf1
   and the refusal of a sign without a lane width (`test_cosim_bridge`); on the golden route the shadow env runs on
   them, and the ego that runs the first sign at tick 76 on the reference's line runs it on the moved one a tick later
   at most (`test_cosim_shadow`).
+- **Goal lanes and turn gates** (with both off the golden route's goals and lanes are the reference's bit for bit): the lane and the
+  gate of goals at a hand-made junction and on a longest6 route's stretch through Town05, a route that drives a loop twice, coinciding
+  points (`test_cosim_route_lanes`); the window's radius per goal and when it lets go of a gate (`test_cosim_goals`); a whole route at Town05's junction, whose goal gets the
+  wrong lane without the setting, the radius the simulator counts by and the policy is told, the refused values (`test_cosim_shadow`).
 - **The network is the reference's up to float32 rounding:** against PyTorch's CPU outputs, logits within 1.6e-6, the
   action, value, entropy and probabilities within 2e-5 relative, pool winners equal (`test_cosim_policy`). With the
   network in place, the pedals over the golden route are the reference's within 1e-7, in process and through the

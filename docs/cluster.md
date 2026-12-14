@@ -225,6 +225,10 @@ approval of exactly this:
   training.") the full run `k_0169_2000`: the defaults since that day with no setting named, seed 2000, 7 ranks in `dev` on any node
   but `rtx-03`, from the scratch tree `experiments/scratch/trees/default_168`, behind its check job on `rtx-01`, and its evaluations,
   all reporting. Jobs 15248 (check), 15249 (run), 15250 to 15252 (longest6 v2, Town13, AlpaSim);
+- (user, 2026-12-14, to the pending CARLA evaluations of the goals' lanes, turn gates and parked cars, which asked for `rtx-01` and
+  `rtx-06` alone while `rtx-04` and `rtx-07` stood idle: "lets them run on any node is that they finiish faster") those evaluations of
+  `k_0163_1000` and `k_0169_2000` on any node, CPU only, in `low`, where every `dev` job goes first, not on `rtx-03`: jobs 15326 to
+  15328, 15335 to 15352 (`docs/history/town13_val.md`, "Turn gates, the goals' lanes, ...");
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

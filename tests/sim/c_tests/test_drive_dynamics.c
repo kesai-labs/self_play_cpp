@@ -244,6 +244,77 @@ static int test_accel_scale_range(void) {
     return 0;
 }
 
+// A replay start (init_dynamics_state_from_log) has the log's acceleration within the limits that the car drives with
+// (ours): its own braking limit with env.brake_limit_random_max_mps2, its own cap with env.accel_scale_random_max, so
+// that its first step goes on from there. Without a key that end is the reference's constant, which leaves C_acc out.
+static int test_replay_start_within_the_cars_limits(void) {
+    srand(41);
+    Drive env = drive_test_make_env(drive_carla_map(), SIMULATION_MODE_GIGAFLOW, 1, 0);
+    env.dt = env.log_dt = 0.3f;
+    env.obs_measured_motion = 1;
+    Agent *agent = &env.agents[env.active_agent_indices[0]];
+    const Agent spawned = *agent;
+    const struct {
+        float brake_key_mps2, accel_key, brake_limit_mps2, c_acc, log_accel_mps2, start_accel_mps2;
+    } cases[] = {
+        {0.0f, 0.0f, 9.0f, 2.0f, -7.0f, -5.0f}, // no key: the reference's, whatever the agent's fields hold
+        {0.0f, 0.0f, 9.0f, 1.4f, 3.0f, 2.5f},
+        {0.0f, 0.0f, 9.0f, 0.7f, 2.2f, 2.2f},
+        {11.0f, 0.0f, 9.0f, 1.4f, -7.0f, -7.0f}, // the braking limit's key alone
+        {11.0f, 0.0f, 6.0f, 1.4f, -7.0f, -6.0f},
+        {11.0f, 0.0f, 9.0f, 1.4f, 3.0f, 2.5f},
+        {0.0f, 3.0f, 9.0f, 2.0f, 4.0f, 4.0f}, // the cap's key alone
+        {0.0f, 3.0f, 9.0f, 1.2f, 4.0f, 3.0f},
+        {0.0f, 3.0f, 9.0f, 0.7f, 2.2f, 1.75f},
+        {0.0f, 3.0f, 9.0f, 2.0f, -7.0f, -5.0f},
+        {11.0f, 3.0f, 9.0f, 2.0f, -7.0f, -7.0f}, // both, as a training draws them
+        {11.0f, 3.0f, 9.0f, 0.7f, 2.2f, 1.75f},
+        {11.0f, 3.0f, 5.0f, 1.0f, -7.0f, -5.0f}, // both, with an evaluation's limits: the reference's constants
+        {11.0f, 3.0f, 5.0f, 1.0f, 4.0f, 2.5f},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        env.brake_limit_random_max_mps2 = cases[i].brake_key_mps2;
+        env.accel_scale_random_max = cases[i].accel_key;
+        float log_heading[2] = {0.0f, 0.0f}, log_vy[2] = {0.0f, 0.0f};
+        float log_vx[2] = {10.0f, 10.0f + cases[i].log_accel_mps2 * env.log_dt};
+        int log_valid[2] = {1, 1};
+        *agent = spawned;
+        agent->trajectory_size = 2;
+        agent->log_heading = log_heading;
+        agent->log_velocity_x = log_vx;
+        agent->log_velocity_y = log_vy;
+        agent->log_valid = log_valid;
+        agent->sim_heading = agent->sin_heading = agent->sim_vy = 0.0f;
+        agent->cos_heading = 1.0f;
+        agent->sim_vx = log_vx[0];
+        update_agent_speed(agent);
+        agent->is_phantom_braker = 0;
+        agent->brake_limit_mps2 = cases[i].brake_limit_mps2;
+        agent->reward_coefs[REWARD_COEF_THROTTLE] = agent->reward_coefs[REWARD_COEF_STEER] = 1.0f;
+        agent->reward_coefs[REWARD_COEF_SPEED] = 2.0f;
+        agent->reward_coefs[REWARD_COEF_ACC] = cases[i].c_acc;
+
+        init_dynamics_state_from_log(&env, agent);
+        EXPECT_NEAR(agent->accel_long, cases[i].start_accel_mps2, 1e-4f);
+        EXPECT_TRUE(agent->real_accel_long_mps2 == agent->accel_long);
+        // the policy sees it, as the command and as the measured motion
+        float obs[EGO_FEATURES + MEASURED_MOTION_OBS_FEATURES] = {0};
+        EXPECT_EQ_INT(write_ego_obs(&env, agent, obs, 0), EGO_FEATURES + MEASURED_MOTION_OBS_FEATURES);
+        EXPECT_NEAR(obs[4], cases[i].start_accel_mps2 / 5.0f, 1e-4f);
+        EXPECT_NEAR(obs[EGO_FEATURES + 1], cases[i].start_accel_mps2 / 5.0f, 1e-4f);
+        if (cases[i].accel_key > 0.0f) { // within the car's limits: a step that holds the acceleration cuts nothing off
+            const float start = agent->accel_long;
+            float (*actions)[2] = (float (*)[2]) env.actions;
+            actions[0][0] = actions[0][1] = 0.0f;
+            move_dynamics(&env, 0, env.active_agent_indices[0]);
+            EXPECT_TRUE(agent->accel_long == start);
+        }
+    }
+    *agent = spawned; // the log's arrays are this function's
+    free_allocated(&env);
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
     RUN_TEST(test_jerk_action_clipping);
@@ -252,5 +323,6 @@ int main(void) {
     RUN_TEST(test_jerk_stop_reset_keeps_driver_jerk);
     RUN_TEST(test_brake_limit_per_agent);
     RUN_TEST(test_accel_scale_range);
+    RUN_TEST(test_replay_start_within_the_cars_limits);
     return test_summary(failures);
 }

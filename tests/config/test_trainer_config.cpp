@@ -163,14 +163,15 @@ TEST_CASE(the_defaults_are_the_best_configuration_and_the_reference_design_is_se
 // Since 2026-12-08 with a replay ego whose top speed covers its log, which is run k_0151_1000's data, and since 2026-12-13
 // in run k_0163_1000's world (the user: "add the 163 to the default then so that future runs all use this setting"): cars
 // that brake at up to 11 m/s^2 and accelerate at up to 7.5 (C_acc 3.0), and three in four wrecks that leave once waited for.
-// Since 2026-12-14 with run k_0168_1000's car too (the user: "Ok make 168 the default + 163"): the ten car's options.
-// config_set_reference_data gives the reference's, self-play with its red-light check, cars and wrecks: fifteen keys away,
+// Since 2026-12-14 with run k_0168_1000's car without env.swerve_jerk_mps3 (the user: "Ok make 168 the default + 163", then
+// "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that
+// we remove this feature in the future."): nine of the ten car's options, keeping the original 12-action space by default.
+// config_set_reference_data gives the reference's, self-play with its red-light check, cars and wrecks: fourteen keys away,
 // and valid. The simulator's own defaults stay the reference's.
-TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_the_references_is_fifteen_keys_away) {
+TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_the_references_is_fourteen_keys_away) {
     TrainerConfig config;
     for (const auto &[key, value] : {std::pair{config.env.steer_limit_random_max_rad, 0.85},
                                      std::pair{config.env.lateral_limit_random_max_mps2, 8.0},
-                                     std::pair{config.env.swerve_jerk_mps3, 15.0},
                                      std::pair{config.env.rear_axle_random_max_ratio, 0.34},
                                      std::pair{config.env.understeer_random_max_s2pm2, 0.002},
                                      std::pair{config.env.steer_lag_random_max_s, 0.3},
@@ -179,6 +180,7 @@ TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_th
         CHECK(key.has_value);
         CHECK_EQ(key.value, value);
     }
+    CHECK(!config.env.swerve_jerk_mps3.has_value);
     CHECK(config.env.grip_circle && config.env.obs_measured_motion);
     CHECK(config.env.brake_limit_random_max_mps2.has_value);
     CHECK_EQ(config.env.brake_limit_random_max_mps2.value, 11.0);
@@ -199,7 +201,9 @@ TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_th
     CHECK_EQ(config.extensions.log_replay_max_goal_spacing, std::optional<double>(350.0));
     CHECK(config.extensions.red_light_rule == RedLightRule::lanes);
     TrainerConfig reference = config;
+    reference.env.swerve_jerk_mps3 = {true, 15.0};
     config_set_reference_data(reference);
+    CHECK(!reference.env.swerve_jerk_mps3.has_value);
     CHECK(!reference.extensions.log_replay);
     CHECK(reference.extensions.red_light_rule == RedLightRule::lines);
     ConfigResult valid = config_validate(reference);
@@ -209,10 +213,10 @@ TEST_CASE(the_default_training_data_is_k_0163_1000s_with_k_0168_1000s_car_and_th
         "env.accel_lag_random_max_s",     "env.accel_scale_random_max",      "env.brake_limit_random_max_mps2",
         "env.grip_circle",                "env.lateral_limit_random_max_mps2", "env.obs_measured_motion",
         "env.rear_axle_random_max_ratio", "env.steer_lag_random_max_s",      "env.steer_limit_random_max_rad",
-        "env.steer_offset_random_max_rad", "env.swerve_jerk_mps3",           "env.understeer_random_max_s2pm2",
-        "env.wreck_clear_share",          "extensions.log_replay",           "extensions.red_light_rule"};
+        "env.steer_offset_random_max_rad", "env.understeer_random_max_s2pm2", "env.wreck_clear_share",
+        "extensions.log_replay",          "extensions.red_light_rule"};
     CHECK(differing_keys(config, reference) == expected);
-    // and those thirteen env keys are all that a training's env section has beside the simulator's defaults
+    // and those twelve env keys are all that a training's env section has beside the simulator's defaults
     reference.env = simulator;
     CHECK(differing_keys(config, reference) == expected);
 }
@@ -1299,7 +1303,8 @@ TEST_CASE(a_runs_settings_read_as_what_it_trained) {
     check_world(world_run += "  accel_scale_random_max: 3.0\n", 11.0, 3.0, 0.0);
     check_world(world_run += "  wreck_clear_share: 0.75\n", 11.0, 3.0, 0.75);
     check_world(world_run + "  brake_limit_random_max_mps2: null\n", 0.0, 3.0, 0.75);
-    // the car's options (the defaults since 2026-12-14): k_0163_1000's file has none of the ten, k_0168_1000's all of them
+    // the car's options (nine on by default since 2026-12-14, swerve_jerk_mps3 null by default and kept for k_0167 to k_0169):
+    // k_0163_1000's file has none of the ten, k_0168_1000's all ten including swerve_jerk_mps3
     auto read_car = [&](const std::string &text) {
         write("config_full.yaml", text);
         return read("config_full.yaml").env;
@@ -1310,15 +1315,19 @@ TEST_CASE(a_runs_settings_read_as_what_it_trained) {
     CHECK(!old_car.rear_axle_random_max_ratio.has_value && !old_car.understeer_random_max_s2pm2.has_value);
     CHECK(!old_car.steer_lag_random_max_s.has_value && !old_car.accel_lag_random_max_s.has_value);
     CHECK(!old_car.steer_offset_random_max_rad.has_value);
-    const SimEnvConfig new_car = read_car(
-        world_run + "  steer_limit_random_max_rad: 0.85\n  lateral_limit_random_max_mps2: 8.0\n  swerve_jerk_mps3: 15.0\n"
+    const std::string default_car_yaml =
+        world_run + "  steer_limit_random_max_rad: 0.85\n  lateral_limit_random_max_mps2: 8.0\n"
                     "  grip_circle: true\n  rear_axle_random_max_ratio: 0.34\n  understeer_random_max_s2pm2: 0.002\n"
                     "  steer_lag_random_max_s: 0.3\n  accel_lag_random_max_s: 0.3\n  steer_offset_random_max_rad: 0.07\n"
-                    "  obs_measured_motion: true\n");
+                    "  obs_measured_motion: true\n";
+    const SimEnvConfig new_car = read_car(default_car_yaml);
     TrainerConfig with_new_car, defaults;
     with_new_car.env = new_car;
     with_new_car.env.num_agents = defaults.env.num_agents;  // the file names its own count
     CHECK(differing_keys(with_new_car, defaults).empty());
+    const SimEnvConfig swerve_car = read_car(default_car_yaml + "  swerve_jerk_mps3: 15.0\n");
+    CHECK(swerve_car.swerve_jerk_mps3.has_value);
+    CHECK_EQ(swerve_car.swerve_jerk_mps3.value, 15.0);
 
     // the reference's own run: only config.yaml, with no extensions section at all
     std::filesystem::remove(dir + "/config_full.yaml");

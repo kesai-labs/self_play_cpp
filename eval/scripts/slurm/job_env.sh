@@ -1,7 +1,7 @@
 # Environment of the scripts/slurm jobs, sourced after the #SBATCH block by a job submitted from the checkout root:
 #   source scripts/slurm/job_env.sh || exit 1
 # Sets PD (this checkout) and SLURM_CPUS_PER_TASK (the node's CPUs: the jobs take whole nodes), raises the open-file limit
-# and defines numa_pin_for_gpu, pick_port_base and claim_port_base.
+# and defines numa_pin_for_gpu, pick_port_base, claim_port_base and name_result_folder.
 # Every Python step of a job names its interpreter itself (the conda environments of CARLA and nuPlan, AlpaSim's own
 # .venv); the reference's VENV (its .venv, then on the cluster the reference checkout's) went on 2026-11-25.
 PD=${PD:-${SLURM_SUBMIT_DIR:-$PWD}}
@@ -85,4 +85,11 @@ claim_port_base() {
         for fd in "${fds[@]}"; do exec {fd}>&-; done
     done
     return 1
+}
+
+# Tells the script that started this job which folder the job's results go to: writes the folder's path into the file
+# that RESULT_FOLDER_FILE names (scripts/kesai/eval_then_report.sh, which reports that folder to wandb); does nothing
+# without one. Every generic job calls it. Not in the reference, whose jobs report their own folder themselves.
+name_result_folder() {  # $1 the folder; it need not exist yet
+    [ -z "${RESULT_FOLDER_FILE:-}" ] || realpath -m "$1" > "$RESULT_FOLDER_FILE"
 }

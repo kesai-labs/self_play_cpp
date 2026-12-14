@@ -82,6 +82,9 @@ echo "run $RUN_DIR  maps ${MAP_DIR:-benchmark default}  output dir ${EVAL_OUTPUT
 echo "$GPUS_PER_NODE ranks of $CPUS_PER_RANK CPUs, $WORKERS_PER_GPU env workers each, program $SPC_EVAL"
 cd "$PD" || exit 1  # the benchmark file and its map folder are relative to the checkout
 for attempt in 1 2 3; do
+    # the results folder's stamp, spc_eval's own unless given: a new one for each attempt, since one that failed may have
+    # left its folder
+    STAMP=$(date +%Y%m%d-%H%M%S)
     # one task per GPU; each binds itself to its GPU's socket (spc_eval, as spc_train), hence --cpu-bind=none
     srun --mpi=pmix --cpu-bind=none --nodes=1 -n "$GPUS_PER_NODE" --cpus-per-task="$CPUS_PER_RANK" \
         --gres=gpu:"$GPUS_PER_NODE" \
@@ -96,11 +99,13 @@ for attempt in 1 2 3; do
         ${RENDER_FILTER:+eval.render_filter="$RENDER_FILTER"} \
         ${MAX_RENDERED_FAILURES:+eval.max_rendered_failures="$MAX_RENDERED_FAILURES"} \
         eval.capture_observations="$CAPTURE_OBSERVATIONS" \
-        eval.output_name="$(basename "$RUN_DIR")"
+        eval.output_name="$(basename "$RUN_DIR")" \
+        eval.output_subdir="$STAMP"
     EVAL_STATUS=$?
     [ "$EVAL_STATUS" -eq 75 ] || break  # spc_eval's exit code when MPI does not start in time (src/comm/README.md)
     echo "== attempt $attempt: MPI start-up timed out (exit code 75), retrying"
 done
+name_result_folder "$RUN_DIR/${EVAL_OUTPUT_DIR_NAME:-eval}/${BENCHMARK:-selfplay}_$(basename "$RUN_DIR")/$STAMP"
 
 end=$(date +%s)
 echo "END TIME: $(date)"

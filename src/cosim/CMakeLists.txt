@@ -23,6 +23,7 @@ spc_add_library(spc_cosim
         cosim_pedals.cpp
         cosim_plant_hold.cpp
         cosim_policy.cpp
+        cosim_route_lanes.cpp
         cosim_segment_grid.cpp
         cosim_server.cpp
         cosim_shadow.cpp

@@ -257,6 +257,11 @@ struct Drive {
     float min_goal_spacing;
     float max_goal_spacing;
     float goal_heading_max_deg;     // 0 disables the successive-waypoint heading constraint
+    // Ours (env.turn_gate_share, env.turn_gate_radius_max; sim/README.md "Turn gates"). 0: the reference's map goals.
+    // Above 0, in training's self-play: the share of the turns on a set's walk which one lane alone takes that get a goal
+    // of their own at the end of that lane, with a radius of U(2 m, turn_gate_radius_max) (chain_gated_goals)
+    float turn_gate_share;
+    float turn_gate_radius_max;
     float conditioning_accel_scale; // eval C_acc: scales the positive accel cap (ACCEL_LONG_LIMIT[1]); 1.0 = paper eval
     float conditioning_speed_scale; // training C_vel ~ X(a): speed cap = base_max_speed_mps * [1/a, a]; 1.5 = paper
     // Ours (env.brake_limit_random_max_mps2; sim/README.md "The braking limit per agent"). 0: the reference, every agent
@@ -283,6 +288,7 @@ struct Drive {
     int grip_circle;        // 1: the accelerations stay within a circle of the agent's braking limit
     float rear_axle_random_max_ratio;
     float understeer_random_max_s2pm2;
+    float understeer_eval_s2pm2; // every agent's without reward_randomization: 0, or a co-simulation's car's
     float steer_lag_random_max_s;
     float accel_lag_random_max_s;
     float steer_offset_random_max_rad;
@@ -670,13 +676,9 @@ static inline float understeer_divisor(const Drive *env, const Agent *agent, flo
 }
 
 // The largest lateral acceleration an agent may ask for (accel_lat, its steering's on a car without understeer), so that
-// the car really has at most its limit: an understeering one has to ask for more. A co-simulation does not know how its
-// car understeers: there it is the most that training drew
+// the car really has at most its limit: an understeering one has to ask for more
 static inline float lateral_command_limit_mps2(const Drive *env, const Agent *agent) {
-    float divisor = env->cosim_eval_semantics
-        ? 1.0f + env->understeer_random_max_s2pm2 * agent->sim_speed * agent->sim_speed
-        : understeer_divisor(env, agent, agent->sim_speed);
-    return lateral_limit_mps2(env, agent) * divisor;
+    return lateral_limit_mps2(env, agent) * understeer_divisor(env, agent, agent->sim_speed);
 }
 
 // Whether the car may turn otherwise than the reference's, whose path has the curvature of the commanded angle
@@ -696,6 +698,12 @@ static float real_curvature(const Drive *env, const Agent *agent, float wheel_an
     return tanf(wheel_angle_rad) / turn_length_m;
 }
 
+// The braking limit per agent (ours). The floor of the longitudinal acceleration: the reference's constant unless the
+// limit is drawn per agent.
+static inline float accel_long_floor(const Drive *env, const Agent *agent) {
+    return env->brake_limit_random_max_mps2 > 0.0f ? -agent->brake_limit_mps2 : ACCEL_LONG_LIMIT[0];
+}
+
 static void init_dynamics_state_from_log(Drive *env, Agent *agent) {
     // a mid-motion spawn starts from the logged accel and steering; log frames are log_dt apart, not dt
     int step = env->init_step;
@@ -712,7 +720,11 @@ static void init_dynamics_state_from_log(Drive *env, Agent *agent) {
         float speed_now = agent->log_velocity_x[step] * cos_heading + agent->log_velocity_y[step] * sin_heading;
         float speed_next
             = agent->log_velocity_x[next_step] * cos_heading + agent->log_velocity_y[next_step] * sin_heading;
-        agent->accel_long = clip((speed_next - speed_now) / env->log_dt, ACCEL_LONG_LIMIT[0], ACCEL_LONG_LIMIT[1]);
+        // ours: where the car's limits are drawn it starts within its own; the reference's constants leave C_acc out
+        float accel_max = env->accel_scale_random_max > 0.0f
+            ? ACCEL_LONG_LIMIT[1] * agent->reward_coefs[REWARD_COEF_ACC]
+            : ACCEL_LONG_LIMIT[1];
+        agent->accel_long = clip((speed_next - speed_now) / env->log_dt, accel_long_floor(env, agent), accel_max);
     }
     float log_yaw_rate = compute_log_yaw_rate(agent, step, env->log_dt);
     // the log's path is what the car really drives, so an understeering one steers for more (ours; else the divisor is 1)
@@ -1078,11 +1090,22 @@ static int chain_goals(
     return requested_goal_count;
 }
 
+// Turn gates (ours): the radius of the agent's current goal, which its coefficient holds and the policy is shown. Nothing
+// without them.
+static inline void apply_turn_gate_radius(Agent *agent) {
+    if (agent->turn_gate_radius_m > 0.0f) {
+        agent->reward_coefs[REWARD_COEF_GOAL_RADIUS] = (agent->turn_gate_slots >> agent->current_goal_idx) & 1u
+            ? fminf(agent->turn_gate_radius_m, agent->own_goal_radius_m)
+            : agent->own_goal_radius_m;
+    }
+}
+
 static inline void set_current_goal(Agent *agent, int goal_idx) {
     agent->current_goal_idx = goal_idx;
     agent->current_goal_x = agent->list_goal_x[goal_idx];
     agent->current_goal_y = agent->list_goal_y[goal_idx];
     agent->current_goal_z = agent->list_goal_z[goal_idx];
+    apply_turn_gate_radius(agent);
 }
 
 // Parking goals (ours, sim/README.md "Parking goals"), drawn for every new set of goals: is its last goal a parking goal, which
@@ -1394,6 +1417,179 @@ static bool generate_new_goals_from_route(Drive *env, Agent *agent) {
     return true;
 }
 
+// Whether a lane's turn into an exit can be taken from that lane alone: the exit turns, a lane of the same direction ends
+// beside the lane's end, and none of the exits of such lanes takes the same turn (turn gates, ours)
+static bool turn_needs_its_lane(Drive *env, int lane_idx, int exit_idx) {
+    const RoadMapElement *lane = &env->road_elements[lane_idx];
+    const RoadMapElement *exit = &env->road_elements[exit_idx];
+    int lane_end = lane->segment_size - 1;
+    int exit_end = exit->segment_size - 1;
+    if (lane_end < 1 || exit_end < 1) {
+        return false;
+    }
+    float exit_heading = exit->headings[exit_end - 1];
+    if (fabsf(normalize_heading(exit_heading - exit->headings[0])) < TURN_GATE_MIN_TURN_RAD) {
+        return false;
+    }
+    float heading = lane->headings[lane_end - 1];
+    float cos_heading = cosf(heading);
+    float sin_heading = sinf(heading);
+    GridMapEntity entity_list[ROAD_QUERY_ENTITY_COUNT];
+    int list_size = get_neighbors_entities(
+        env,
+        lane->x[lane_end],
+        lane->y[lane_end],
+        entity_list,
+        ROAD_QUERY_ENTITY_COUNT,
+        ROAD_OFFSETS,
+        ROAD_QUERY_CELL_COUNT);
+    bool has_lane_beside = false;
+    for (int i = 0; i < list_size; i++) {
+        int beside_idx = entity_list[i].entity_idx;
+        const RoadMapElement *beside = &env->road_elements[beside_idx];
+        // every lane once, by its last segment
+        if (beside_idx == lane_idx || !is_drivable_road_lane(beside->type)
+            || entity_list[i].geometry_idx != beside->segment_size - 2) {
+            continue;
+        }
+        int beside_end = beside->segment_size - 1;
+        float dx = beside->x[beside_end] - lane->x[lane_end];
+        float dy = beside->y[beside_end] - lane->y[lane_end];
+        if (dx * dx + dy * dy > TURN_GATE_BESIDE_MAX_M * TURN_GATE_BESIDE_MAX_M
+            || fabsf(-sin_heading * dx + cos_heading * dy) < TURN_GATE_BESIDE_MIN_M
+            || fabsf(beside->z[beside_end] - lane->z[lane_end]) > Z_BUFFER
+            || fabsf(normalize_heading(beside->headings[beside_end - 1] - heading)) > TURN_GATE_BESIDE_MAX_RAD) {
+            continue;
+        }
+        has_lane_beside = true;
+        for (int e = 0; e < beside->num_exits; e++) {
+            if (beside->exit_lanes[e] == -1) {
+                continue;
+            }
+            const RoadMapElement *other = &env->road_elements[beside->exit_lanes[e]];
+            int other_end = other->segment_size - 1;
+            float end_dx = other->x[other_end] - exit->x[exit_end];
+            float end_dy = other->y[other_end] - exit->y[exit_end];
+            if (other_end >= 1 && end_dx * end_dx + end_dy * end_dy < TURN_GATE_SAME_TURN_M * TURN_GATE_SAME_TURN_M
+                && fabsf(normalize_heading(other->headings[other_end - 1] - exit_heading)) < TURN_GATE_SAME_TURN_RAD) {
+                return false;
+            }
+        }
+    }
+    return has_lane_beside;
+}
+
+// route_point_at_distance's random walk with the lanes it passes: path[0] is the start lane, the return value their
+// count, 0 at a dead end or beyond MAX_ROUTE_LENGTH lanes. The same draws in the same order.
+static int random_walk_path(Drive *env, int start_lane_idx, float start_s_on_lane, float distance_meters, int *path) {
+    int lane_idx = start_lane_idx;
+    float remaining_meters = distance_meters;
+    float s_on_lane = start_s_on_lane;
+    for (int lane_count = 1; lane_count <= MAX_ROUTE_LENGTH; lane_count++) {
+        path[lane_count - 1] = lane_idx;
+        float lane_remaining_meters = env->road_elements[lane_idx].length - s_on_lane;
+        if (remaining_meters <= lane_remaining_meters) {
+            return lane_count;
+        }
+        remaining_meters -= lane_remaining_meters;
+        s_on_lane = 0.0f;
+        lane_idx = pick_random_exit_lane(&env->rng_state, env->road_elements, lane_idx, NULL, 0);
+        if (lane_idx == -1) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// chain_goals for map goals with turn gates (ours): the same random walk, and in front of a goal a gate for a share of the
+// turns on the way to it that one lane alone takes (turn_needs_its_lane), at the end of that lane. A walk with a gate
+// may turn by more than goal_heading_max_deg, as its gate says where. The set ends when its slots are full; a gate is
+// never its last goal, which has rules of its own. Returns how many goals were placed, gates in *gate_slots.
+static int chain_gated_goals(
+    Drive *env,
+    int start_lane_idx,
+    float start_s_on_lane,
+    float start_heading,
+    int requested_goal_count,
+    float *out_goal_x,
+    float *out_goal_y,
+    float *out_goal_z,
+    int *out_goal_lane,
+    unsigned int *gate_slots) {
+    int lane_idx = start_lane_idx;
+    float s_on_lane = start_s_on_lane;
+    float heading = start_heading;
+    float max_heading_delta_rad
+        = env->goal_heading_max_deg > 0.0f ? env->goal_heading_max_deg * (float) M_PI / 180.0f : INFINITY;
+    int placed_count = 0;
+    *gate_slots = 0;
+    for (int goal_idx = 0; goal_idx < requested_goal_count && placed_count < env->num_goals; goal_idx++) {
+        int path[MAX_ROUTE_LENGTH];
+        int path_length = 0;
+        int gates[MAX_GOALS]; // the lanes of this walk's gates
+        int gate_count = 0;
+        float goal_x = 0.0f, goal_y = 0.0f, goal_z = 0.0f, goal_s_on_lane = 0.0f, goal_heading = 0.0f;
+        for (int attempt_idx = 0; attempt_idx < GOAL_HEADING_MAX_ATTEMPTS; attempt_idx++) {
+            float spacing_meters = sample_uniform(&env->rng_state, env->min_goal_spacing, env->max_goal_spacing);
+            path_length = random_walk_path(env, lane_idx, s_on_lane, spacing_meters, path);
+            if (path_length == 0) {
+                break;
+            }
+            gate_count = 0;
+            int free_slots = env->num_goals - placed_count - 1; // the last is the goal's own
+            for (int hop = 0; hop + 1 < path_length && gate_count < free_slots; hop++) {
+                if (turn_needs_its_lane(env, path[hop], path[hop + 1])
+                    && rng_uniform_f32(&env->rng_state) < env->turn_gate_share) {
+                    gates[gate_count++] = path[hop];
+                }
+            }
+            int goal_lane_idx, cursor_idx;
+            // the walk's lanes are fixed now: the goal lies on the path as on a route
+            if (!route_point_at_distance(
+                    env,
+                    path,
+                    path_length,
+                    0,
+                    s_on_lane,
+                    spacing_meters,
+                    &goal_x,
+                    &goal_y,
+                    &goal_z,
+                    &goal_lane_idx,
+                    &cursor_idx,
+                    &goal_s_on_lane,
+                    &goal_heading)) {
+                path_length = 0;
+                break;
+            }
+            if (gate_count > 0 || fabsf(normalize_heading(goal_heading - heading)) <= max_heading_delta_rad) {
+                break;
+            }
+        }
+        if (path_length == 0) {
+            break;
+        }
+        for (int gate_idx = 0; gate_idx < gate_count; gate_idx++) {
+            const RoadMapElement *gate_lane = &env->road_elements[gates[gate_idx]];
+            out_goal_x[placed_count] = gate_lane->x[gate_lane->segment_size - 1];
+            out_goal_y[placed_count] = gate_lane->y[gate_lane->segment_size - 1];
+            out_goal_z[placed_count] = gate_lane->z[gate_lane->segment_size - 1];
+            out_goal_lane[placed_count] = gates[gate_idx];
+            *gate_slots |= 1u << placed_count;
+            placed_count++;
+        }
+        lane_idx = path[path_length - 1];
+        s_on_lane = goal_s_on_lane;
+        heading = goal_heading;
+        out_goal_x[placed_count] = goal_x;
+        out_goal_y[placed_count] = goal_y;
+        out_goal_z[placed_count] = goal_z;
+        out_goal_lane[placed_count] = lane_idx;
+        placed_count++;
+    }
+    return placed_count;
+}
+
 static bool generate_new_goals_from_map(Drive *env, Agent *agent) {
     // 1..num_goals goals on a random lane walk from a uniform map lane; no route is stored
     int drivable_cell_list_idx = rng_below(&env->rng_state, env->grid_map->num_drivable_grid_cell);
@@ -1420,6 +1616,30 @@ static bool generate_new_goals_from_map(Drive *env, Agent *agent) {
         = compute_lane_progress(seed_lane, seed_x, seed_y, cosf(seed_heading), sinf(seed_heading), true, NULL);
 
     int requested_goal_count = 1 + rng_below(&env->rng_state, env->num_goals);
+    if (env->turn_gate_share > 0.0f && !env->eval_mode) { // ours: evaluations drive the reference's goals
+        float gated_x[MAX_GOALS], gated_y[MAX_GOALS], gated_z[MAX_GOALS];
+        int gated_lane[MAX_GOALS];
+        unsigned int gate_slots;
+        int gated_count = chain_gated_goals(
+            env,
+            seed_lane_idx,
+            seed_s_on_lane,
+            seed_heading,
+            requested_goal_count,
+            gated_x,
+            gated_y,
+            gated_z,
+            gated_lane,
+            &gate_slots);
+        if (gated_count == 0) {
+            return false;
+        }
+        agent->turn_gate_slots = gate_slots;
+        agent->turn_gate_radius_m = sample_uniform(
+            &env->rng_state, REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].min_val, env->turn_gate_radius_max);
+        commit_goals(env, agent, gated_x, gated_y, gated_z, gated_lane, gated_count, 0);
+        return true;
+    }
     float goal_spacings_meters[MAX_GOALS];
     for (int goal_idx = 0; goal_idx < requested_goal_count; goal_idx++) {
         goal_spacings_meters[goal_idx] = sample_uniform(&env->rng_state, env->min_goal_spacing, env->max_goal_spacing);
@@ -1512,6 +1732,7 @@ static int roll_goals(Drive *env, Agent *agent) {
         agent->list_goal_z[goal_idx] = agent->list_goal_z[goal_idx + 1];
         agent->list_goal_lane[goal_idx] = agent->list_goal_lane[goal_idx + 1];
     }
+    agent->turn_gate_slots >>= 1; // turn gates (ours): the appended goal is none
     agent->list_goal_x[last_goal_idx] = next_x;
     agent->list_goal_y[last_goal_idx] = next_y;
     agent->list_goal_z[last_goal_idx] = next_z;
@@ -2328,12 +2549,6 @@ static inline void sample_erratic_flags(Drive *env, Agent *agent) {
     agent->partner_blindness_counter = 0;
 }
 
-// The braking limit per agent (ours). The floor of the longitudinal acceleration: the reference's constant unless the
-// limit is drawn per agent.
-static inline float accel_long_floor(const Drive *env, const Agent *agent) {
-    return env->brake_limit_random_max_mps2 > 0.0f ? -agent->brake_limit_mps2 : ACCEL_LONG_LIMIT[0];
-}
-
 // A drawn limit's observation column: -1 at the low end of its draw, 1 at the high one (as write_reward_target_obs
 // normalizes a coefficient between its bounds)
 static inline float limit_obs(float limit, float lo, float hi) {
@@ -2404,7 +2619,8 @@ static void draw_car(Drive *env, Agent *agent) {
             : REAR_AXLE_RATIO_EVAL;
     }
     if (env->understeer_random_max_s2pm2 > 0.0f) {
-        agent->understeer_s2pm2 = draws ? sample_uniform(rng, 0.0f, env->understeer_random_max_s2pm2) : 0.0f;
+        agent->understeer_s2pm2
+            = draws ? sample_uniform(rng, 0.0f, env->understeer_random_max_s2pm2) : env->understeer_eval_s2pm2;
     }
     if (env->steer_lag_random_max_s > 0.0f) {
         agent->steer_lag_s = draws ? sample_uniform(rng, 0.0f, env->steer_lag_random_max_s) : 0.0f;
@@ -2480,6 +2696,7 @@ static void generate_reward_coefs(Drive *env, Agent *agent) {
         agent->reward_coefs[REWARD_COEF_ACC] = env->conditioning_accel_scale;
         agent->reward_coefs[REWARD_COEF_SPEED] = env->max_speed_mps / env->base_max_speed_mps;
     }
+    agent->own_goal_radius_m = agent->reward_coefs[REWARD_COEF_GOAL_RADIUS]; // turn gates (ours): of all other goals
     draw_brake_limit(env, agent);
     draw_car(env, agent);
     if (env->reward_mode == REWARD_MODE_CARL) {
@@ -4500,6 +4717,29 @@ static void subsample_road_observation_rows(Rng *rng_state, int *row_order, int 
     }
 }
 
+// Whether the agent has just driven past its current goal, a turn gate, on another lane (ours): in this step it left the
+// gate's radius behind along the gate's lane. The set goes on with the goal behind the turn and the gate pays nothing, as
+// the CARLA co-sim skips a route goal that the ego has passed (src/cosim RouteGoalWindow): an agent does not turn back.
+static bool missed_turn_gate(const Drive *env, const Agent *agent) {
+    if (agent->current_goal_idx + 1 >= agent->goal_count || !((agent->turn_gate_slots >> agent->current_goal_idx) & 1u)) {
+        return false;
+    }
+    const RoadMapElement *lane = &env->road_elements[agent->list_goal_lane[agent->current_goal_idx]];
+    float heading = lane->headings[lane->segment_size - 2];
+    float cos_heading = cosf(heading);
+    float sin_heading = sinf(heading);
+    float dx = agent->sim_x - agent->current_goal_x;
+    float dy = agent->sim_y - agent->current_goal_y;
+    float past = dx * cos_heading + dy * sin_heading;
+    float past_before
+        = (agent->prev_x - agent->current_goal_x) * cos_heading + (agent->prev_y - agent->current_goal_y) * sin_heading;
+    float radius = agent->reward_coefs[REWARD_COEF_GOAL_RADIUS];
+    return past_before <= radius && past > radius
+        && fabsf(-sin_heading * dx + cos_heading * dy) <= TURN_GATE_MISSED_LATERAL_M
+        && agent->cos_heading * cos_heading + agent->sin_heading * sin_heading >= TURN_GATE_MISSED_MIN_COS
+        && fabsf(agent->sim_z - agent->current_goal_z) < Z_BUFFER;
+}
+
 static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
     Agent *agent = &env->agents[agent_idx];
     Log *agent_log = &env->logs[log_idx];
@@ -4627,6 +4867,8 @@ static void compute_metrics(Drive *env, int agent_idx, int log_idx) {
         if (agent->current_goal_idx < agent->goal_count) {
             set_current_goal(agent, agent->current_goal_idx);
         }
+    } else if (agent->turn_gate_radius_m > 0.0f && missed_turn_gate(env, agent)) {
+        set_current_goal(agent, agent->current_goal_idx + 1); // a gate is never the last goal
     }
 }
 
@@ -5878,6 +6120,7 @@ void c_reset(Drive *env) {
             reset_agent_state(agent);
             sample_erratic_flags(env, agent);
             generate_reward_coefs(env, agent);
+            apply_turn_gate_radius(agent); // spawn_agent made the goals before the radius was drawn
             compute_metrics(env, agent_idx, x);
             restore_goal_reached_at_reset(agent, &env->logs[x]);
         }

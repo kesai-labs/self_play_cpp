@@ -62,7 +62,10 @@ struct CosimCarlaSettings {
 
 struct CosimEnvSetup {
     SimEnvConfig env;          // Drive(**arch): the run's settings with the overrides above
-    SimCosimSettings cosim;    // cosim_partner_slots = max_agents_per_env - 1, cosim_eval_semantics = 1
+    // cosim_partner_slots = max_agents_per_env - 1, cosim_eval_semantics = 1. understeer_s2pm2 is 0 on CARLA, whose pedal map
+    // takes the car's understeer out of the steering (cosim_pedals.cpp, curvature_per_steer_per_mps), and on nuPlan, whose
+    // car is kinematic
+    SimCosimSettings cosim;
     int agent_slots = 0;       // ShadowEgo.num_agents: max_agents_per_env, the ego and the partner slots
 };
 
@@ -125,6 +128,10 @@ struct CosimAlpasimSettings {
     // turns the jerk model's car of this length as tightly as AlpaSim's car turns at its limit (alpasim_steering), within
     // its trained range; 0: the reference's 0.55 rad
     double ego_length_m = 0.0;
+    // How AlpaSim's car understeers behind the commands it gets, s^2/m^2 (SimCosimSettings.understeer_s2pm2): 0 where the
+    // driver corrects them, else kAlpasimUndersteerS2pm2 (alpasim_driver.hpp). It counts for a run trained with
+    // env.understeer_random_max_s2pm2, up to the key's value
+    double understeer_s2pm2 = 0.0;
 };
 // shadow_scene.py teacher_max_speed_mps: base_max_speed_mps * conditioning_speed_scale of the run's env settings.
 double cosim_alpasim_max_speed_mps(const TrainerConfig &run);

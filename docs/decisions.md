@@ -176,8 +176,8 @@ that number:
   of wheelbase, and the lateral limit and the comfort thresholds are the road's, so for an understeering car more of its command
   (the thresholds themselves stay, the item above). No tyre model is among them; the user asked why ("I do not see any plan
   to use a tyre model in your plan even though it is so cheap. Why?"), and a sixth run with one is not decided; the agent
-  advises against it since the results (`docs/history/vehicle_dynamics.md`, "What came of the five runs"). All ten are
-  defaults since 2026-12-14 (the item after the next).
+  advises against it since the results (`docs/history/vehicle_dynamics.md`, "What came of the five runs"). Nine of the ten are
+  defaults since 2026-12-14 (`env.swerve_jerk_mps3` was reverted to `null` the same day and is slated for removal, below).
 - **Training's wrecks may leave, as an option, and one run tries it** (2026-12-13, to the finding that the vehicles that
   stand for long in training are wrecks, which never move, and that the policy drives around them: "Implement that and
   queue a training run as an ablation."). `env.wreck_clear_share` (`sim/README.md`, "Wrecks that are
@@ -185,7 +185,7 @@ that number:
   suggestions the user had been given; the numbers (three in four, 3 to 20 s, within 10 m) are the agent's. The other
   three are not built: scripted standing cars behind junctions, a price on leaving the route, goals that count only in
   their own lane (proposed again as the next run: "That was a change you proposed that we didn't test yet? No we don't do
-  that for now", 2026-12-13).
+  that for now", 2026-12-13; for turns it came a day later, "Goals that count only in the route's lane" below).
 - **`k_0163_1000`'s configuration is the default** (2026-12-13, to its results: "ok add the 163 to the default then so that
   future runs all use this setting"). Read as everything that run had beside the defaults of before: braking limits drawn up
   to 11 m/s², C_acc up to 3.0 and three in four wrecks that leave (`docs/training.md` section 4.3, "The training's world");
@@ -196,10 +196,30 @@ that number:
   168 or 164 for the new default. I am concerned why 164 was bad on Town 13.", then, to the reason
   (`docs/history/vehicle_dynamics.md`, "Why `k_0164_1000` is weak on Town13") and the proposal to train 168's options on the
   defaults with a new seed first: "Ok make 168 the default + 163. Afterwards queue a new run since this is a new total setting so
-  we need another training."). All ten of the car's options have `k_0168_1000`'s values by default (`docs/training.md` section
-  4.3), and the CARLA jobs tell a run trained up to them the Lincoln's 0.83 rad and 7 m/s² of cornering, as `k_0168_1000` was told
-  by name (`eval/README.md`, "The car's steering and lateral limits"). The run is `k_0169_2000`. What spoke for 168: on AlpaSim the
+  we need another training."). Nine of the ten car's options stay at `k_0168_1000`'s values by default (`docs/training.md` section
+  4.3; `env.swerve_jerk_mps3` was reverted to `null` later the same day, next item), and the CARLA jobs tell a run trained up to them the Lincoln's 0.83 rad and 7 m/s² of cornering, as `k_0168_1000` was told
+  by name (`eval/README.md`, "The car's steering and lateral limits"). The run queued at `6f81515` (before `env.swerve_jerk_mps3` was reverted) is `k_0169_2000`. What spoke for 168: on AlpaSim the
   two runs with the rear axle had 33 km per at-fault incident, the others 13, and `k_0164_1000` gets stuck on Town13's narrow roads.
+- **The action space reverts to the original 12 actions by default, and `env.swerve_jerk_mps3` will be removed in the future**
+  (2026-12-14: "About the action space I do not remember approving a change in action space this must have slipped through.", then
+  "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that we
+  remove this feature in the future."). `config_default_env` leaves `env.swerve_jerk_mps3` at `null` (12 logits); the option stays in
+  the simulator, policy, evaluations and config loader only so existing 16-action checkpoints (`k_0167_1000`, `k_0168_1000`,
+  `k_0169_2000`) continue to load, and is noted in `AGENTS.md` section 12 for future removal.
+- **Goals that count only in the route's lane, in front of turns, exist as options** (2026-12-14: "Instead of shrinking
+  COSIM_GOAL_RADIUS_M=5 everywhere (which broke longest6_v2 obstacle bypassing), keep 10 m on straight multi-lane cruising
+  segments and place a tighter (3–4 m) pre-junction gate goal on the mandatory turn-connector entry lane whenever the route changes
+  road/heading at an upcoming junction (both in CARLA route generation and in self-play route-goal sampling). This sounds like a good
+  idea. Can you implement it and test it?"). `COSIM_GATE_GOAL_RADIUS_M` and `COSIM_ROUTE_GOAL_LANES` on CARLA, `env.turn_gate_share`
+  in self-play, all off. The agent's readings: a radius of 2 m, as 3 to 4 m are still reached from the lane beside; a gate only where
+  a lane beside the route's leads elsewhere; the goals' lanes corrected on the way, as an option of its own. No run was trained with
+  gates. Open, the user's: which of them become defaults (`eval/README.md`, "Goal lanes and turn gates").
+- **In the co-simulations the told lateral limit is the car's on the road** (2026-12-14, to a reviewer's note on the limit: "Do you
+  agree that this is a bug we should fix?", then, to the answer that one line of it was wrong and how seldom that acted: "ok fix
+  it"). Each shadow env knows how its simulator's car understeers behind the commands (`src/cosim/README.md`, "What a run with the
+  car's options is told") and allows no more than that takes; before, it allowed what training's most understeering car would need.
+  There is no option for the old limit. Which evaluations are from before, and what it does to a score: `docs/evaluation.md`
+  section 8.3.
 - **The longest6 v2 job asks for what it uses** (2026-12-09, after the Town13 try-outs had shown 0 MiB on the GPUs
   and the user had seen a pending longest6 v2 job wait for 8 of them: "I see that longest6 v2 eval still requests 8
   GPUs why is that?"; to the measurement without a GPU: "ok so update the longest6 eval script for future runs so
@@ -279,9 +299,15 @@ that number:
 - **AlpaSim's corrected steering is off by default and on in our evaluations** (2026-12-08): "Off by default but on in our evals",
   "The alpasim score in our evals should include it"; earlier that day "keep this an option. i want to investigste solutions
   later that dont assume knowledge of the vehicle model". So the driver and the generic job keep `CORRECT_COMMANDS` 0, our site
-  script (`eval/scripts/kesai/7_eval_alpasim.sh`) sets 1 for protocol 405, and a run's AlpaSim number on wandb is the newest
-  `alpasim_corrected_*`. The runs before it have the number without the correction there, 0.016 and 0.019 lower in the two
+  script (`eval/scripts/kesai/7_eval_alpasim.sh`) sets 1 for protocol 405, and a run's AlpaSim number on wandb is an
+  `alpasim_corrected_*`'s. The runs before it have the number without the correction there, 0.016 and 0.019 lower in the two
   runs that have both (`k_0129_1000`, `k_0146_1000`).
+- **An evaluation job reports the folder it wrote, and a run's CARLA number on wandb is the whole benchmark's** (2026-12-14, "Ok
+  fix it", to the finding that the report took the result folder whose name sorted last and that a one-seed run passed its check,
+  and to the fix proposed): a report by hand lists results with different settings and asks for one; a CARLA job with other seeds
+  or repetitions, without the scenarios or with some of the routes cannot report, one with other `COSIM_*` settings can when it is
+  submitted to (`eval/README.md`, "Results on wandb"). longest6 v1's folder names say what its policy is told of the car, but its
+  defaults stay the server's: the car's limits, the goal radius and the stop lines of Town13 and longest6 v2 are not v1's.
 - **Every collision of the replay ego counts** (2026-12-08): hits from behind are no longer excused, "Yes since it gave no benefit.
   Couting all collisions seems intuitively better to me."
 - **Parking goals in place of the stop at every last goal** (2026-12-08): "Make an option where the policy gets some sort of flag

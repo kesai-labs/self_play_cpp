@@ -36,12 +36,29 @@ std::vector<RouteGoal> route_goals_from_xy(const std::vector<std::array<double, 
                                            std::optional<std::array<double, 2>> origin_xy,
                                            std::span<const double> goals_z = {});
 
+// A route goal as a turn gate (ours, cosim_route_lanes.hpp): the direction of the route's lane in front of it, a unit
+// vector; {0, 0} for a goal that is none.
+using RouteGateDirection = std::array<double, 2>;
+
 // RouteGoalWindow: keeps the next num_goals route goals in the shadow env's goal slots of one agent.
 class RouteGoalWindow {
   public:
     // sliding: refill to num_goals goals ahead after every consumed goal (the CARLA co-sims), instead of once the
     // window is exhausted. num_goals and goal_radius are the env's.
     RouteGoalWindow(std::vector<RouteGoal> goals, int num_goals, double goal_radius, bool sliding, int agent_idx = 0);
+
+    // Ours (cosim_route_lanes.hpp), for a window that has pushed nothing yet, one value for each route goal:
+    // the lane of each, in place of the one the simulator finds at its position (-1 keeps that one);
+    void set_goal_lanes(std::vector<int> lanes);
+    // the turn gates among them, which count as reached at gate_radius_m, the others at goal_radius. sync tells the
+    // simulator the current goal's radius, which is what the policy is shown; without gates it keeps the one it has. A gate
+    // that the ego passes on another lane, up to 8 m beside it, is skipped once its radius lies behind the ego, whatever
+    // way the ego takes from there: a goal that stays behind makes these policies back up or turn round.
+    void set_turn_gates(std::vector<RouteGateDirection> directions, double gate_radius_m);
+    bool is_turn_gate(int goal) const {
+        return !gate_directions_.empty() && gate_directions_[static_cast<size_t>(goal)] != RouteGateDirection{0.0, 0.0};
+    }
+    double goal_radius(int goal) const { return is_turn_gate(goal) ? gate_radius_m_ : goal_radius_; }
 
     // sync: pushes the next window when the current one is exhausted (sliding: when a goal was consumed) or the ego
     // has passed its current goal along the route; off the route (more than 8 m away) it keeps the window. Returns
@@ -60,15 +77,21 @@ class RouteGoalWindow {
     // (arc length, lateral distance) of the ego on the goal polyline between two goal indices.
     std::pair<double, double> route_progress(double ego_x, double ego_y, int first_goal, int last_goal) const;
 
+    const std::vector<int> &goal_lanes() const { return goal_lanes_; }  // empty without set_goal_lanes
+
     int current_index() const { return current_index_; }
     int window_start() const { return window_start_; }
     const std::vector<RouteGoal> &goals() const { return goals_; }
 
   private:
     std::expected<void, std::string> push(SimVecEnv *vec, int start);
+    bool passed_turn_gate(int goal, double ego_x, double ego_y) const;
 
     std::vector<RouteGoal> goals_;
     std::vector<double> arc_length_;  // route progress of each goal (float32 sums, as goals.py computes them)
+    std::vector<int> goal_lanes_;     // set_goal_lanes; empty: the simulator's
+    std::vector<RouteGateDirection> gate_directions_;  // set_turn_gates; empty: no gates, the radius is never set
+    double gate_radius_m_ = 0.0;
     int num_goals_;
     double goal_radius_;
     bool sliding_;

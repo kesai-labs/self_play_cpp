@@ -22,8 +22,10 @@ NOT_INHERITED = {
     "COSIM_OBS_HTML_COMPACT", "COSIM_OBS_HTML_MAX_STEPS", "COSIM_OBS_HTML_MAX_PARTS", "COSIM_PEDAL_REVERSE",
     "COSIM_SLIP_FORWARD_ONLY", "COSIM_STOP_SIGN_LANE_LINES", "COSIM_BRAKE_LIMIT_MPS2", "COSIM_ACCEL_LIMIT_MPS2",
     "COSIM_GOAL_RADIUS_M", "COSIM_TWO_WHEELER_SIZE_PAD_M", "COSIM_STEER_LIMIT_RAD", "COSIM_LATERAL_LIMIT_MPS2",
+    "COSIM_ROUTE_GOAL_LANES", "COSIM_GATE_GOAL_RADIUS_M",
     "COSIM_VRU_SIZE_PAD_M",
     "COSIM_PERCEIVED_SIZE_MARGIN_M", "COSIM_STANDSTILL_JERK_DEADBAND_MPS3",
+    "RESULT_FOLDER_FILE",
 }
 
 ROUTES_XML = """<routes>
@@ -185,6 +187,8 @@ def carla_v2_job(tmp_path):
         "            f\"lateral={os.environ.get('COSIM_LATERAL_LIMIT_MPS2', '<unset>')}|\"\n"
         "            f\"accel={os.environ.get('COSIM_ACCEL_LIMIT_MPS2', '<unset>')}|\"\n"
         "            f\"radius={os.environ.get('COSIM_GOAL_RADIUS_M', '<unset>')}|\"\n"
+        "            f\"goal_lanes={os.environ.get('COSIM_ROUTE_GOAL_LANES', '<unset>')}|\"\n"
+        "            f\"gate={os.environ.get('COSIM_GATE_GOAL_RADIUS_M', '<unset>')}|\"\n"
         "            f\"two_wheeler_pad={os.environ.get('COSIM_TWO_WHEELER_SIZE_PAD_M', '<unset>')}|\"\n"
         "            f\"size_margin={os.environ.get('COSIM_PERCEIVED_SIZE_MARGIN_M', '<unset>')}|\"\n"
         "            f\"deadband={os.environ.get('COSIM_STANDSTILL_JERK_DEADBAND_MPS3', '<unset>')}|\"\n"
@@ -234,6 +238,8 @@ def carla_v2_job(tmp_path):
         'echo "lateral_limit_mps2 ${COSIM_LATERAL_LIMIT_MPS2-}"\n'
         'echo "accel_limit_mps2 ${COSIM_ACCEL_LIMIT_MPS2-}"\n'
         'echo "goal_radius_m ${COSIM_GOAL_RADIUS_M-10}"\n'
+        'echo "route_goal_lanes ${COSIM_ROUTE_GOAL_LANES-0}"\n'
+        'echo "gate_goal_radius_m ${COSIM_GATE_GOAL_RADIUS_M-}"\n'
         'echo "two_wheeler_size_pad_m ${COSIM_TWO_WHEELER_SIZE_PAD_M-0}"\n'
         'echo "perceived_size_margin_m ${COSIM_PERCEIVED_SIZE_MARGIN_M-0.2}"\n'
         'echo "standstill_jerk_deadband_mps3 ${COSIM_STANDSTILL_JERK_DEADBAND_MPS3-1.5}"\n',
@@ -1232,6 +1238,61 @@ def test_a_goal_radius_reaches_the_server_and_names_the_results_folder(
         assert call_fields(call)["radius"] == reaches_server, call
 
 
+@pytest.mark.parametrize(
+    ("settings", "goal_lanes", "gate", "tag"),
+    [
+        ({}, "0", None, None),
+        ({"COSIM_GATE_GOAL_RADIUS_M": ""}, "0", None, None),
+        ({"COSIM_ROUTE_GOAL_LANES": "1"}, "1", None, "_routelanes_2"),
+        ({"COSIM_ROUTE_GOAL_LANES": "1", "COSIM_GOAL_RADIUS_M": "10", "COSIM_GATE_GOAL_RADIUS_M": "2"}, "1", "2",
+         "_goalradius10_routelanes_gate2_2"),
+        ({"COSIM_GATE_GOAL_RADIUS_M": "2.5"}, "0", "2.5", "_gate2.5_2"),
+    ],
+)
+def test_the_goals_lanes_and_turn_gates_reach_the_server_and_name_the_results_folder(
+    carla_v2_job, settings, goal_lanes, gate, tag
+):
+    """COSIM_ROUTE_GOAL_LANES and COSIM_GATE_GOAL_RADIUS_M (the policy server's options, not in the reference: the lane a
+    route goal belongs to, and the radius of the goals where the route leaves the lane beside it) reach every evaluator
+    as the caller set them, are off when the caller sets none, and run_info.txt and the results folder's name say what
+    was driven."""
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    assert res.returncode == 0, res.stdout + res.stderr
+    out_dirs = list((carla_v2_job["run_dir"] / "eval").glob("carla_town13_val_*_8888"))
+    assert len(out_dirs) == 1
+    if tag is None:
+        assert "_routelanes" not in out_dirs[0].name
+        assert "_gate" not in out_dirs[0].name
+    else:
+        assert tag in out_dirs[0].name
+    run_info = (out_dirs[0] / "run_info.txt").read_text().splitlines()
+    assert f"route_goal_lanes {goal_lanes}" in run_info
+    assert f"gate_goal_radius_m {gate or ''}" in run_info
+    calls = carla_v2_job["evaluator_calls"].read_text().splitlines()
+    assert calls
+    for call in calls:
+        assert call_fields(call)["goal_lanes"] == goal_lanes, call
+        assert call_fields(call)["gate"] == (gate or "<unset>"), call
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"COSIM_ROUTE_GOAL_LANES": "yes"}, 'COSIM_ROUTE_GOAL_LANES="yes" must be 0 or 1'),
+        ({"COSIM_GATE_GOAL_RADIUS_M": "abc"}, 'COSIM_GATE_GOAL_RADIUS_M="abc" must be a positive number of metres'),
+        ({"COSIM_GATE_GOAL_RADIUS_M": "0"}, 'COSIM_GATE_GOAL_RADIUS_M="0" must be a positive number of metres'),
+        ({"COSIM_GATE_GOAL_RADIUS_M": "-2"}, 'COSIM_GATE_GOAL_RADIUS_M="-2" must be a positive number of metres'),
+    ],
+)
+def test_a_malformed_goal_lane_or_gate_setting_is_refused(carla_v2_job, settings, message):
+    """It stops the job before a results folder or a CARLA server exists."""
+    res = run_v2(carla_v2_job, BENCHMARK="town13_val", SEEDS="0", **settings)
+    assert res.returncode != 0
+    assert message in res.stdout + res.stderr
+    assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
+    assert not carla_v2_job["server_starts"].exists()
+
+
 @pytest.mark.parametrize("value", ["abc", "0", "0.0", "-1", "4,5", "1e1"])
 def test_a_goal_radius_that_is_not_a_positive_number_is_refused(carla_v2_job, value):
     """A value that is not a positive decimal number stops the job before a results folder or a CARLA server exists
@@ -1241,3 +1302,13 @@ def test_a_goal_radius_that_is_not_a_positive_number_is_refused(carla_v2_job, va
     assert f'COSIM_GOAL_RADIUS_M="{value}" must be a positive number of metres' in res.stdout + res.stderr
     assert list((carla_v2_job["run_dir"] / "eval").glob("carla_*")) == []
     assert not carla_v2_job["server_starts"].exists()
+
+
+@pytest.mark.parametrize("benchmark, folder", [("longest6", "carla_longest6_v2"), ("town13_val", "carla_town13_val")])
+def test_the_job_names_its_results_folder_for_its_report(carla_v2_job, tmp_path, benchmark, folder):
+    """Into the file of scripts/kesai/eval_then_report.sh, which reports that folder to wandb."""
+    folder_file = tmp_path / "result_folder"
+    res = run_v2(carla_v2_job, BENCHMARK=benchmark, SEEDS="0", ROUTE_SUBSET="0", RESULT_FOLDER_FILE=folder_file)
+    assert res.returncode == 0, res.stdout + res.stderr
+    (out,) = (carla_v2_job["run_dir"] / "eval").glob(f"{folder}_*_8888")
+    assert folder_file.read_text() == f"{out.resolve()}\n" and (out / "results.csv").is_file()

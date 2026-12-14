@@ -38,7 +38,7 @@ NOT_INHERITED = {"PD", "SLURM_SUBMIT_DIR", "SLURM_CPUS_PER_TASK", "SLURM_JOB_ID"
                  "SCENE_CHECKS", "N_SCENES", "TOPOLOGY", "GOAL_MODE", "GOAL_RADIUS_M", "VRU_SIZE_PAD_M",
                  "PARTNER_SPLIT_LENGTH_M", "CORRECT_COMMANDS", "OBS_REPLAY", "RENDERER", "CAM_W", "CAM_H", "STAGE_DIR",
                  "SIM_TIMEOUT_S", "ALPASIM_LOG_LEVEL", "PROMETHEUS", "KEEP_ROLLOUT_LOGS", "SPC_ALPASIM", "SPC_COSIM_PAGES",
-                 "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "JOB_ENV_PRINTED_FOR"}
+                 "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "JOB_ENV_PRINTED_FOR", "RESULT_FOLDER_FILE"}
 
 # AlpaSim's interpreter: the wizard serves a stand-in runtime; everything else (the tidy) runs in this Python
 ALPASIM_PYTHON = f"""#!/bin/bash
@@ -280,6 +280,14 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
         assert snapshot(job[name]) == before, name
 
 
+def test_the_job_names_its_results_folder_for_its_report(job, tmp_path):
+    """Into the file of scripts/kesai/eval_then_report.sh, which reports that folder to wandb."""
+    folder_file = tmp_path / "result_folder"
+    result = run_job(job, RESULT_FOLDER_FILE=folder_file)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert folder_file.read_text() == f"{output_folder(job).resolve()}\n"
+
+
 def test_without_the_renderer_the_rollouts_are_headless_in_a_tagged_folder(job):
     """RENDERER=0: no NRE and no camera (a skipped renderer offers none, and AlpaSim refuses a rollout that declares
     one), the topology's settings for the freed GPU, a folder that is never a run's wandb number."""
@@ -307,7 +315,7 @@ def test_without_the_renderer_the_rollouts_are_headless_in_a_tagged_folder(job):
 def test_a_protocol_sets_the_scenes_the_checks_the_teacher_and_the_folder(job, protocol, checks, goal_mode, folder):
     """Without SCENE_LIST, SCENE_CHECKS and GOAL_MODE the protocol decides: 405 (also without PROTOCOL) is this
     repository's evaluation, whose folder has no tag but that of the corrected steering, which our site script switches on
-    (scripts/kesai/report_run_evals.sh reads a run's wandb number from the newest alpasim_corrected_<date>); 441 is the
+    (scripts/kesai/report_run_evals.sh reads a run's wandb number from an alpasim_corrected_<date> alone); 441 is the
     released weights' evaluation."""
     result = run_job(job, PROTOCOL=protocol, SCENE_LIST=None)
     assert result.returncode == 0, result.stdout + result.stderr

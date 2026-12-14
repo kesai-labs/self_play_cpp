@@ -209,7 +209,8 @@ directly with them: `k_0162_1000` has 67.43 with the new ones (job 15126) and 71
 | `k_0162_1000` with hidden understeer, lags and steering offsets, and the measured motion shown (`k_0166_1000`) | 0.9357 | 0.9288 | 70.25 | | 44 (94,321) | 0.821 | 0.9468 (corrected steering; 9.0 km; 0.9423 and 8.0 km without) |
 | `k_0162_1000` with the lateral limit drawn up to 8 m/s² and told, swerves of 15 m/s³ and the grip circle (`k_0167_1000`; CARLA told 7 m/s² of cornering) | **0.9391** | 0.9281 | 66.71 | | 43 (100,946) | 0.828 | 0.9559 (corrected steering; 20.6 km) |
 | `k_0162_1000` with the options of all four, which are defaults since 2026-12-14 (`k_0168_1000`; CARLA told 0.83 rad and 7 m/s² of cornering) | 0.9336 | 0.9174 | 65.23 | | 82 (51,201) | 0.820 | 0.9613 (corrected steering; 27.4 km; 0.9516 and 13.6 km without) |
-| `k_0132_1000` with the comfort bounds at 4.05 m/s² (`k_0147_1000`, 100 B) | 0.9261 | 0.9211 | 57.15 | | 145 (31,456) | 0.820 | 0.9316 (corrected steering; `k_0132_1000` 0.9248) |
+| `k_0168_1000`'s car with `k_0163_1000`'s wrecks, seed 2000 (`k_0169_2000`, 300 B: the defaults of 2026-12-14 as they were until the swerves left them that day; CARLA told 0.83 rad and 7 m/s² of cornering; `docs/history/vehicle_dynamics.md`, its last section) | 0.9339 | 0.9274 | 66.85 | | 30 (141,056) | 0.820 | (job 15252) |
+| `k_0132_1000` with the comfort bounds for braking and cornering at 4.05 m/s² (`k_0147_1000`, 100 B) | 0.9261 | 0.9211 | 57.15 | | 145 (31,456) | 0.820 | 0.9316 (corrected steering; `k_0132_1000` 0.9248) |
 
 - The runs down to the shared backbone were evaluated with the reference's Python pipeline; the two `spc_eval` numbers
   are the C++ self-play evaluation of the same checkpoints. From the FP8 emulation run on, self-play is `spc_eval`.
@@ -241,8 +242,8 @@ directly with them: `k_0162_1000` has 67.43 with the new ones (job 15126) and 71
   `k_0162_1000` has DS 4.88, 44.0 % and NDS 10.05 (job 15125), and `k_0163_1000`, the same training with wrecks that leave
   once someone waits for them, DS 7.93, 56.0 % and NDS 16.26 (job 15154). Five more trainings of `k_0162_1000`'s settings with
   other changes lie at 20.0, 32.1, 29.8, 27.4 and 45.5 % and an NDS of 6.35, 10.31, 7.07, 9.36 and 12.19 (`k_0164_1000` to
-  `k_0168_1000`, the car's options; jobs 15174, 15178, 15182, 15187 and 15191), so one training says little about a change of ten
-  points (`docs/history/town13_val.md`, "Blocked turns").
+  `k_0168_1000`, the car's options; jobs 15174, 15178, 15182, 15187 and 15191), and `k_0169_2000`, the wrecks and all the car's
+  options together, has DS 5.42, 48.9 % and NDS 10.51 (job 15251), so one training says little about a change of ten points (`docs/history/town13_val.md`, "Blocked turns").
 - AlpaSim (official score, 400 scenes): the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) 0.7901,
   with the reference's pipeline (the user's job 6823) and with `spc_alpasim`; since 2026-11-29 in every evaluation
   suite (user). Job 10770's run 0.7427 (5.83 km per at-fault incident, a collision in 11.5 % of the scenes) and

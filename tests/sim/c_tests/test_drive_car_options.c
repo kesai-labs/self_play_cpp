@@ -137,6 +137,10 @@ static int test_draws(void) {
     EXPECT_TRUE(car->steer_limit_rad == 0.7f && car->lateral_limit_mps2 == 7.0f);
     EXPECT_TRUE(car->rear_axle_ratio == REAR_AXLE_RATIO_EVAL && car->understeer_s2pm2 == 0.0f);
     EXPECT_TRUE(car->steer_lag_s == 0.0f && car->accel_lag_s == 0.0f);
+    env.understeer_eval_s2pm2 = 0.0012f; // a co-simulation's car that understeers
+    draw_car(&env, car);
+    EXPECT_TRUE(memcmp(&expected, &env.rng_state, sizeof expected) == 0);
+    EXPECT_TRUE(car->understeer_s2pm2 == 0.0012f);
     free_allocated(&env);
     return 0;
 }
@@ -515,8 +519,7 @@ static int test_understeer_and_the_measured_motion(void) {
 }
 
 // The lateral limit and the comfort thresholds are the car's real lateral acceleration and jerk: an understeering car may
-// ask for more, up to the same 4 m/s^2 on the road; a co-simulation, which does not know its car, for what the most
-// understeering car of the training needs
+// ask for more, up to the same 4 m/s^2 on the road
 static int test_an_understeering_car_reaches_its_lateral_limit(void) {
     srand(63);
     Drive env = make_car_env(0.3f);
@@ -566,15 +569,66 @@ static int test_an_understeering_car_reaches_its_lateral_limit(void) {
     EXPECT_NEAR(command_lat, 9.0f, 1e-5f);
     env.brake_limit_random_max_mps2 = 0.0f;
 
-    // a car without understeer in training keeps its limit; in a co-simulation it may ask for what the key allows
+    // a car without understeer keeps its limit, and without the key the agent's understeer is not read
     *car = start;
-    car->understeer_s2pm2 = 0.0f;
     set_speed(car, 25.0f);
-    EXPECT_NEAR(lateral_command_limit_mps2(&env, car), 4.0f, 1e-6f);
-    env.cosim_eval_semantics = 1;
-    EXPECT_NEAR(lateral_command_limit_mps2(&env, car), 9.0f, 1e-4f);
-    env.understeer_random_max_s2pm2 = 0.0f;
+    car->understeer_s2pm2 = 0.0f;
     EXPECT_TRUE(lateral_command_limit_mps2(&env, car) == ACCEL_LAT_LIMIT[1]);
+    env.understeer_random_max_s2pm2 = 0.0f;
+    car->understeer_s2pm2 = 0.002f;
+    EXPECT_TRUE(lateral_command_limit_mps2(&env, car) == ACCEL_LAT_LIMIT[1]);
+    free_allocated(&env);
+    return 0;
+}
+
+// A co-simulation's car (cosim_eval_semantics, no reward_randomization) has at most the told limit on the road, whatever
+// the training drew: one that drives what is commanded (nuPlan's, CARLA's behind its pedal map, AlpaSim's with corrected
+// commands) may ask for the limit itself at any speed, one that understeers for what its own understeer takes. The limit,
+// the grip circle and the comfort thresholds count the same lateral acceleration
+static int test_a_cosims_car_keeps_to_the_told_limit_on_the_road(void) {
+    srand(64);
+    Drive env = make_car_env(0.1f);
+    set_all_options(&env);
+    env.reward_randomization = 0;
+    env.cosim_eval_semantics = 1;
+    env.brake_limit_eval_mps2 = 5.0f;
+    env.steer_limit_eval_rad = 0.83f;
+    env.lateral_limit_eval_mps2 = 4.0f;
+    Agent *car = car_of(&env);
+    const Agent start = *car;
+    const int agent_idx = env.active_agent_indices[0];
+    const float understeer[2] = {0.0f, 0.00122f}; // AlpaSim's car with the commands as they are
+    const float speeds[4] = {5.0f, 15.0f, 21.0f, 30.0f};
+    for (int k = 0; k < 2; k++) {
+        env.understeer_eval_s2pm2 = understeer[k];
+        for (int s = 0; s < 4; s++) {
+            *car = start;
+            generate_reward_coefs(&env, car);
+            car->reward_coefs[REWARD_COEF_SPEED] = 2.0f;
+            set_speed(car, speeds[s]);
+            const float divisor = 1.0f + understeer[k] * speeds[s] * speeds[s];
+            for (int step = 0; step < 80; step++) {
+                drive(&env, 0.0f, 15.0f); // the policy asks for more and more
+            }
+            EXPECT_NEAR(car->sim_speed, speeds[s], 1e-3f);
+            EXPECT_NEAR(car->accel_lat, 4.0f * divisor, 1e-3f);
+            EXPECT_NEAR(car->sim_speed * car->real_yaw_rate_radps, 4.0f, 2e-3f);
+            // the circle of 8 m/s^2 leaves 5 of braking beside the 4 on the road, as it does for the reference's car
+            float accel_long = -5.0f, command_lat = 4.0f * divisor;
+            cut_to_grip(&env, car, &accel_long, &command_lat);
+            EXPECT_TRUE(accel_long == -5.0f && command_lat == 4.0f * divisor);
+            // and comfort's 3 m/s^2 are the road's
+            car->sim_x = start.sim_x; // back on the map
+            car->sim_y = start.sim_y;
+            copy_pose_to_prev(car);
+            car->accel_long = car->jerk_long = car->jerk_lat = 0.0f;
+            for (int over = 0; over < 2; over++) {
+                car->accel_lat = (over ? 3.1f : 2.9f) * divisor;
+                compute_metrics(&env, agent_idx, 0);
+                EXPECT_EQ_INT((int) car->metrics_array[COMFORT_VIOLATION_IDX], over);
+            }
+        }
+    }
     free_allocated(&env);
     return 0;
 }
@@ -669,6 +723,7 @@ int main(void) {
     RUN_TEST(test_a_replay_start_drives_the_logs_path);
     RUN_TEST(test_understeer_and_the_measured_motion);
     RUN_TEST(test_an_understeering_car_reaches_its_lateral_limit);
+    RUN_TEST(test_a_cosims_car_keeps_to_the_told_limit_on_the_road);
     RUN_TEST(test_steer_offset);
     RUN_TEST(test_limit_columns);
     return test_summary(failures);

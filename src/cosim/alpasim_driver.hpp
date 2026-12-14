@@ -110,6 +110,20 @@ struct AlpasimCommand {
     double accel_mps2 = 0.0;    // longitudinal acceleration
 };
 
+// AlpaSim's vehicle model (VehicleModel.Parameters at b04a6ad) and its understeer. In a steady turn its steering angle is
+// curvature * (wheelbase + kAlpasimUndersteerRadPerMps2 * speed^2), so a car that gets the policy's commands as they are
+// turns 1 / (1 + kAlpasimUndersteerS2pm2 * speed^2) as tightly as steered; below kAlpasimSlipFromSpeed the model is
+// kinematic
+inline constexpr double kAlpasimRearAxleToCgM = 1.59, kAlpasimMassKg = 2014.4;
+inline constexpr double kAlpasimFrontStiffness = 2.0 * 93534.5, kAlpasimRearStiffness = 2.0 * 176162.1;  // N/rad an axle
+inline constexpr double kAlpasimSlipFromSpeed = 5.0;  // m/s
+inline constexpr double kAlpasimUndersteerRadPerMps2  // 0.00348
+    = kAlpasimMassKg
+      * (kAlpasimRearAxleToCgM * kAlpasimRearStiffness
+         - (kAlpasimWheelbaseM - kAlpasimRearAxleToCgM) * kAlpasimFrontStiffness)
+      / (kAlpasimWheelbaseM * kAlpasimFrontStiffness * kAlpasimRearStiffness);
+inline constexpr double kAlpasimUndersteerS2pm2 = kAlpasimUndersteerRadPerMps2 / kAlpasimWheelbaseM;  // 0.00122
+
 // What AlpaSim's car applies at the moment: the states of its vehicle model's two first-order lags.
 struct AlpasimAppliedCommand {
     double steering_rad = 0.0;

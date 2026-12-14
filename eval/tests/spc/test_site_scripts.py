@@ -27,11 +27,13 @@ REPORTED_SETTINGS = (
     "RUN_DIR PY CITY_BIN_DIR NUPLAN_EXP_ROOT HOME EXTERNAL_HOME PROJECT_ROOT EVAL_TAG CHALLENGES STAGE_DIR "
     "GIT_CEILING_DIRECTORIES PYTHONDONTWRITEBYTECODE EVAL_OUTPUT_DIR_NAME "
     "ALPASIM_ROOT BINS USDZ_DIR SQSH_DIR FUSE_DIR CONTAINER_RUNTIME PROTOCOL USDZ_LINKS CORRECT_COMMANDS BENCHMARK "
-    "PORT_LOCK_DIR WORKERS"
+    "PORT_LOCK_DIR WORKERS RESULT_FOLDER_FILE"
 )
 GENERIC_JOB_STAND_IN = f"""#!/bin/bash
 echo "REACHED $(basename "$0")"
 for name in {REPORTED_SETTINGS}; do echo "SETTING $name=${{!name-<unset>}}"; done
+# the folder of this job's results, as the real jobs name it (name_result_folder, job_env.sh)
+[ -z "${{RESULT_FOLDER_FILE:-}}" ] || echo "${{RESULT_FOLDER-$RUN_DIR/eval/results_of_this_job}}" > "$RESULT_FOLDER_FILE"
 exit "${{GENERIC_JOB_EXIT_CODE:-0}}"
 """
 # The stand-in for scripts/kesai/report_run_evals.sh in the tests of eval_then_report.sh: one line per call.
@@ -45,6 +47,7 @@ NOT_INHERITED |= {"CARLA_CACHE_SOURCE", "AFTER_JOB", "EVALUATIONS"}
 NOT_INHERITED |= {"REPORT_TO_WANDB", "REPORT_KIND", "GENERIC_JOB_EXIT_CODE", "REPORT_RECORD", "REPORT_EXIT_CODE", "WANDB_REPORT"}
 NOT_INHERITED |= {"SELFPLAY_IMPLEMENTATION", "WORKERS_PER_BATCH", "SPC_EVAL"}
 NOT_INHERITED |= {"SLURM_MEM_PER_NODE"}  # the tests may run inside a Slurm job
+NOT_INHERITED |= {"RESULT_FOLDER_FILE", "RESULT_FOLDER", "SEEDS", "REPETITIONS", "SCENARIOS", "ROUTE_SUBSET"}
 NOT_INHERITED -= {"HOME", "PYTHONDONTWRITEBYTECODE"}
 SITE_SCRIPTS_WITH_A_RUN = (
     "2_eval_selfplay.sh",
@@ -506,6 +509,11 @@ def report_calls(record):
     return record.read_text().splitlines() if record.exists() else []
 
 
+def report_call(script, run_dir):
+    """The report of a site script's job, as the stand-in records it: its evaluation with the folder the job named."""
+    return f"{REPORT_KINDS[script]}={run_dir}/eval/results_of_this_job | RUN_DIR={run_dir}"
+
+
 @pytest.mark.parametrize("script", SITE_SCRIPTS_WITH_A_RUN)
 def test_a_job_reports_its_own_evaluation_at_its_end_when_asked(site, script):
     run_dir = make_run(site["inside"])
@@ -514,11 +522,15 @@ def test_a_job_reports_its_own_evaluation_at_its_end_when_asked(site, script):
         site, script, RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, **own_city_bins(site)
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    # one report, for this job's evaluation alone (the run's other evaluations report themselves), after the job
-    assert report_calls(record) == [f"{REPORT_KINDS[script]} | RUN_DIR={run_dir}"]
+    # one report, for this job's evaluation alone (the run's other evaluations report themselves), after the job, and
+    # of the folder the job wrote: nothing is looked for in the run's eval/
+    assert report_calls(record) == [report_call(script, run_dir)]
     assert result.stdout.index("REACHED") < result.stdout.index(f"reporting {REPORT_KINDS[script]} to wandb")
     # the generic job's own report, which wants the key in the job's environment, stays off
     assert "WANDB_REPORT=1" not in result.stdout
+    # the file the folder's name came in is gone
+    folder_file = Path(reported(result)["RESULT_FOLDER_FILE"])
+    assert folder_file.is_absolute() and not folder_file.exists()
 
 
 @pytest.mark.parametrize("script", SITE_SCRIPTS_WITH_A_RUN)
@@ -527,8 +539,9 @@ def test_a_job_does_not_report_unless_asked(site, script, setting):
     """A job submitted by hand (a try-out on part of a node, fewer scenarios) leaves the run's wandb page alone."""
     run_dir = make_run(site["inside"])
     record = put_report_stand_in(site)
-    result = run_site_script(site, script, RUN_DIR=run_dir, REPORT_RECORD=record, **setting, **own_city_bins(site))
-    assert result.returncode == 0 and "REACHED" in result.stdout, result.stdout + result.stderr
+    result = run_site_script(site, script, RUN_DIR=run_dir, REPORT_RECORD=record, RESULT_FOLDER_FILE=site["inside"] / "not_ours",
+                             **setting, **own_city_bins(site))
+    assert reported(result)["RESULT_FOLDER_FILE"] == "<unset>"  # nothing asks the job for its folder, whatever the shell had
     assert report_calls(record) == []
 
 
@@ -555,8 +568,47 @@ def test_a_report_that_fails_fails_the_job_whose_evaluation_went_through(site):
         site, "2_eval_selfplay.sh", RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, REPORT_EXIT_CODE=5
     )
     assert result.returncode == 5 and "REACHED" in result.stdout, result.stdout + result.stderr
-    assert report_calls(record) == [f"selfplay | RUN_DIR={run_dir}"]
+    assert report_calls(record) == [report_call("2_eval_selfplay.sh", run_dir)]
     assert "the report ended with exit code 5" in result.stdout
+
+
+def test_an_evaluation_that_names_no_result_folder_is_not_reported_and_fails_the_job(site):
+    """Nothing is looked for in its place: that would report another evaluation's result as this one's."""
+    run_dir = make_run(site["inside"])
+    record = put_report_stand_in(site)
+    result = run_site_script(
+        site, "8_eval_town13_val.sh", RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, RESULT_FOLDER=""
+    )
+    assert result.returncode == 1 and "REACHED" in result.stdout, result.stdout + result.stderr
+    assert "eval_longest6_v2.sh named no result folder" in result.stderr
+    assert report_calls(record) == []
+
+
+@pytest.mark.parametrize("script", ["5_eval_longest6_v1.sh", "6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+def test_a_carla_job_of_a_part_of_the_benchmark_cannot_report(site, script):
+    """A run's CARLA number on wandb is the whole benchmark's: a job with other seeds, more repetitions, without the
+    scenarios or with some of the routes that would report is refused before it starts (a one-seed try-out's result
+    passed the report's own check until 2026-12-14); without the report it runs."""
+    run_dir = make_run(site["inside"])
+    record = put_report_stand_in(site)
+    for settings in ({"SEEDS": "0"}, {"SEEDS": "3 4 5"}, {"SEEDS": ""}, {"REPETITIONS": 3}, {"SCENARIOS": 0}, {"ROUTE_SUBSET": "0 5"}):
+        result = run_site_script(site, script, RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, **settings)
+        assert_refused(result, f"is not what a run's {REPORT_KINDS[script]} number on wandb means")
+        reported(run_site_script(site, script, RUN_DIR=run_dir, REPORT_RECORD=record, **settings))
+    assert report_calls(record) == []
+
+
+@pytest.mark.parametrize("script", ["5_eval_longest6_v1.sh", "6_eval_longest6_v2.sh", "8_eval_town13_val.sh"])
+def test_a_carla_job_with_other_settings_of_the_car_or_the_harness_can_report(site, script):
+    """What the policy is told of its car is the caller's choice: k_0162_1000's numbers on wandb are, as planned, those of
+    its jobs told 6.1 m/s^2 of acceleration (15031 and 15032)."""
+    run_dir = make_run(site["inside"])
+    record = put_report_stand_in(site)
+    reported(run_site_script(
+        site, script, RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record, COSIM_ACCEL_LIMIT_MPS2=6.1,
+        SEEDS="0 1 2", REPETITIONS=1, SCENARIOS=1, ROUTE_SUBSET="",
+    ))  # fmt: skip
+    assert report_calls(record) == [report_call(script, run_dir)]
 
 
 def test_the_step_refuses_to_report_an_evaluation_without_a_name(site):
@@ -708,7 +760,7 @@ def test_a_training_job_runs_the_evaluations_of_its_run_one_after_the_other(site
     result, reports = run_evals_in_job(site, RUN_DIR=run_dir, **own_city_bins(site))
     assert result.returncode == 0, result.stdout + result.stderr
     # every evaluation of the default list, in its order, each reporting its own result at its end
-    assert reports == [f"{REPORT_KINDS[script]} | RUN_DIR={run_dir}" for script in DEFAULT_EVALUATIONS]
+    assert reports == [report_call(script, run_dir) for script in DEFAULT_EVALUATIONS]
     started = [line.split()[3].rstrip(",") for line in result.stdout.splitlines() if ", log " in line]
     assert started == list(DEFAULT_EVALUATIONS)
     for script in DEFAULT_EVALUATIONS:
@@ -733,9 +785,7 @@ def test_the_evaluations_after_a_failed_one_still_run_and_the_job_fails(site):
     assert "failed: 2_eval_selfplay.sh" in result.stderr
     assert "2_eval_selfplay.sh ended with exit code 3" in result.stdout
     # the failed evaluation reports nothing, the ones before and after it report theirs
-    assert reports == [
-        f"{REPORT_KINDS[script]} | RUN_DIR={run_dir}" for script in DEFAULT_EVALUATIONS if script != "2_eval_selfplay.sh"
-    ]
+    assert reports == [report_call(script, run_dir) for script in DEFAULT_EVALUATIONS if script != "2_eval_selfplay.sh"]
     assert "broken" in job_log(site, "2_eval_selfplay.sh", ".err")
 
 

@@ -3,11 +3,11 @@
 # evaluation becomes final_eval/<name> there, with `spc_wandb report` of the repository (src/wandb/eval_report.hpp:
 # the reference's report, opengigaflow/ocean/evaluation_utils/eval_wandb_report.py, in C++; no Python and no wandb
 # library are needed).
-#   RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh [evaluation ...]
+#   RUN_DIR=<absolute run directory> bash scripts/kesai/report_run_evals.sh [evaluation[=<result folder>] ...]
 # evaluation: nuplan_reactive, nuplan_nonreactive, longest6_v2, longest6_v1, town13_val, selfplay, alpasim; none =
-# all seven.
+# all seven. <result folder>: the result to report, as a full path or by its name in $RUN_DIR/eval.
 #
-# Who calls it: every evaluation job of a run, as its last step and for its own evaluation
+# Who calls it: every evaluation job of a run, as its last step and with the folder it has just written
 # (scripts/kesai/eval_then_report.sh, with REPORT_TO_WANDB=1, which submit_run_evals.sh sets). wandb work is never
 # a Slurm job of its own (user, 2026-11-23): a small extra job takes CPUs of a node and keeps whole-node jobs off
 # it. To report what is left of a run by hand, call it without arguments at the end of, or as a step inside, a job
@@ -31,11 +31,16 @@
 # The evaluation jobs of a run end at different times on different nodes, so the whole step holds a lock in the
 # run directory (.wandb_report.lock): two of them never upload or report at the same time.
 #
-# What is reported: for each named evaluation the newest result folder in $RUN_DIR/eval that has its result file
-# (a folder of a job that was cut off has none). The report itself refuses an evaluation that is not complete (too
-# few scenarios or route runs) and a run that is still running on wandb. A reported result gets the file
-# .reported_to_wandb next to it and is not reported again (FORCE=1 does; the summary value is then replaced and the
-# run gets one more history line).
+# What is reported: the result folder the call names, or an error when that folder holds no finished result of the
+# whole evaluation (check_result). For an evaluation without a folder: the newest finished result in $RUN_DIR/eval, as
+# long as all of them were driven with the same settings, which the folders' names say (choose_result). With more than
+# one set of settings the script cannot know which of them is the run's number: it lists them and reports none. Until
+# 2026-12-14 every call took the folder whose name sorted last, which puts almost any ablation before the standard
+# evaluation, whatever their dates: job 15025's result of k_0161_1000 never reached wandb, because the older folder of
+# job 15024 has a tag (_brake7).
+# The report itself refuses an evaluation that is not complete (too few scenarios or route runs) and a run that is
+# still running on wandb. A reported result gets the file .reported_to_wandb next to it and is not reported again
+# (FORCE=1 does; the summary value is then replaced and the run gets one more history line).
 #
 # Where the run is: WANDB_BASE_URL, WANDB_ENTITY and WANDB_PROJECT, by default this project's place (the same as
 # tools/wandb_env.sh of the repository). WANDB_PROJECT also overrides the wandb_project of the run's config.yaml,
@@ -66,49 +71,125 @@ fi
 # spc_wandb reads the key file itself; a key that is given in the environment stays there for it
 [ -n "${WANDB_API_KEY:-}" ] || export WANDB_API_KEY_FILE=$KEY_FILE
 
+# The evaluations in the order they are reported, the names of their result folders in $RUN_DIR/eval, and where the result
+# file can lie in one. A nuPlan or AlpaSim folder with a tag is an ablation and not the evaluation's result; of AlpaSim the
+# result is the one with the corrected steering (user, 2026-12-08: "The alpasim score in our evals should include it").
+# The CARLA jobs also tag what a standard evaluation tells the policy of its car (_brake7_steer0.83_lateral7), so there
+# the name alone does not tell an ablation.
+EVALUATIONS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 town13_val selfplay alpasim"
+declare -A FOLDER_NAMES=(
+    [nuplan_reactive]='nuplan_val14_[0-9]*' [nuplan_nonreactive]='nuplan_val14_nonreactive_[0-9]*'
+    [longest6_v2]='carla_longest6_v2_*' [longest6_v1]='carla_longest6_v1_*' [town13_val]='carla_town13_val_*'
+    [selfplay]="selfplay_$(basename "$RUN_DIR")/*" [alpasim]='alpasim_corrected_2[0-9]*'
+)
+declare -A RESULT_FILES=(
+    [nuplan_reactive]=overview.csv [nuplan_nonreactive]=overview.csv [longest6_v2]="results.csv aggregate/results.csv"
+    [longest6_v1]="results.csv aggregate/results.csv" [town13_val]="results.csv aggregate/results.csv"
+    [selfplay]=evaluation_summary.json [alpasim]=results.txt
+)
 VAL14_SCENARIO_COUNT=1118  # scripts/slurm/eval_nuplan.sh
-LONGEST6_ROUTE_COUNT=36    # routes of longest6; a complete evaluation has one run per route, seed and repetition
-TOWN13_VAL_ROUTE_COUNT=20  # routes of Leaderboard 2.0's routes_validation.xml (Town13), counted the same way
+LONGEST6_RUN_COUNT=108     # 36 routes, once for each of the traffic-manager seeds 0, 1 and 2
+TOWN13_VAL_RUN_COUNT=60    # the 20 routes of Leaderboard 2.0's routes_validation.xml (Town13), with the same seeds
 
-# The result file of the newest folder that has one. $1: a pattern of result folders in $RUN_DIR/eval (their names
-# end with the time they were made, so the last in sorting order is the newest); $2...: where the result file can
-# be in such a folder. Prints nothing when no folder has one.
-newest_result() {
-    local folder file
-    while IFS= read -r folder; do
-        for file in "${@:2}"; do
-            if [ -f "$folder/$file" ]; then
-                echo "$folder/$file"
-                return 0
+# Whether the folder $2 holds a finished result of the whole evaluation $1. When it does, RESULT is its result file and
+# COUNT the episodes of a complete evaluation, which the report checks (none for self-play, whose summary carries them).
+# When it does not, PROBLEM says why and the status is 1; it is 2 for a result whose settings cannot be told.
+check_result() {
+    local evaluation=$1 folder=$2 file seeds repetitions info=$2/run_info.txt
+    RESULT="" COUNT="" PROBLEM=""
+    for file in ${RESULT_FILES[$evaluation]}; do
+        [ -f "$folder/$file" ] && { RESULT=$folder/$file; break; }
+    done
+    [ -n "$RESULT" ] || { PROBLEM="has no finished result (${RESULT_FILES[$evaluation]})"; return 1; }
+    case "$evaluation" in
+        nuplan_*) COUNT=$VAL14_SCENARIO_COUNT ;;
+        longest6_* | town13_val)
+            seeds=$(sed -n 's/^seeds //p' "$info" 2>/dev/null)
+            repetitions=$(sed -n 's/^repetitions //p' "$info" 2>/dev/null)
+            if [ -z "$seeds" ] || [ -z "$repetitions" ]; then
+                PROBLEM="has no usable run_info.txt (seeds, repetitions)"
+                return 2
             fi
-        done
-    done < <(compgen -G "$RUN_DIR/eval/$1" | sort -r)
+            # longest6 without its scenarios: v2's routes file is longest6_no_scenarios.xml, v1's scenario file no_scenarios.json
+            if [ "$seeds" != "0 1 2" ] || [ "$repetitions" != 1 ] || grep -qE '^(routes|scenarios) .*no_scenarios' "$info"; then
+                PROBLEM="is not the whole benchmark, with its scenarios and once for each of the seeds 0 1 2 (run_info.txt)"
+                return 1
+            fi
+            [ "$evaluation" = town13_val ] && COUNT=$TOWN13_VAL_RUN_COUNT || COUNT=$LONGEST6_RUN_COUNT
+            ;;
+        alpasim)  # only a complete one: the reference reported neither a subset nor a run with failed scenes
+            COUNT=$(awk '$1 == "n_scenes" && $2 != "0" {subset = 1} $1 == "scenes" {count = $2} END {if (!subset) print count}' "$info" 2>/dev/null)
+            [ -n "$COUNT" ] || { PROBLEM="is a subset of the scenes or has no usable run_info.txt"; return 1; }
+            ;;
+    esac
     return 0
 }
 
-# Route runs of a complete CARLA evaluation, from the run_info.txt of its result folder ($1: the result file, $2: the
-# benchmark's routes).
-carla_run_count() {
-    local folder=$1 routes=$2 seeds repetitions
-    while [ "$folder" != "/" ] && [ ! -f "$folder/run_info.txt" ]; do folder=$(dirname "$folder"); done
-    seeds=$(sed -n 's/^seeds //p' "$folder/run_info.txt" 2>/dev/null | wc -w)
-    repetitions=$(sed -n 's/^repetitions //p' "$folder/run_info.txt" 2>/dev/null)
-    [ "$seeds" -gt 0 ] && [[ "$repetitions" =~ ^[0-9]+$ ]] || return 1
-    echo $((routes * seeds * repetitions))
+# The result to report of the evaluation $1 when the call names none, checked as check_result does: the newest finished one
+# when the run has them with one set of settings. RESULT is empty when there is nothing to report; the reason is printed.
+# The settings are the folder's name without the _<date>_<time>_<job> it ends with (self-play: the folder of the stamps).
+choose_result() {
+    local evaluation=$1 folder name settings listed marker reported=0
+    local -A newest=()  # the settings -> their newest folder
+    while IFS= read -r folder; do
+        check_result "$evaluation" "$folder"
+        case $? in
+            1) [ -z "$RESULT" ] || echo "$evaluation: $RESULT $PROBLEM: not reported"; continue ;;
+            2) echo "$evaluation: $RESULT $PROBLEM next to it"; failures=$((failures + 1)); continue ;;
+        esac
+        name=${folder#"$RUN_DIR/eval/"}
+        [[ "$name" =~ ^(.*)_[0-9]{8}_[0-9]{6}_[^_/]+$ ]] && settings=${BASH_REMATCH[1]} || settings=${name%/*}
+        newest[$settings]=$folder
+    done < <(compgen -G "$RUN_DIR/eval/${FOLDER_NAMES[$evaluation]}" | LC_ALL=C sort)  # within one set by date
+    RESULT=""
+    case ${#newest[@]} in
+        0) echo "$evaluation: no finished result in $RUN_DIR/eval" ;;
+        1) check_result "$evaluation" "${newest[@]}" ;;
+        *)
+            listed=$(printf '%s\n' "${newest[@]}" | LC_ALL=C sort)
+            echo "$evaluation: $RUN_DIR/eval has results with different settings; name the one to report, $evaluation=<folder>:"
+            while IFS= read -r folder; do
+                check_result "$evaluation" "$folder"
+                marker=$(dirname "$RESULT")/.reported_to_wandb
+                [ -f "$marker" ] && reported=1
+                echo "    ${folder#"$RUN_DIR/eval/"}$([ -f "$marker" ] && echo "  already reported ($(cat "$marker"))")"
+            done <<< "$listed"
+            RESULT=""
+            # one of them is on wandb: nothing has to be left, the others may be ablations
+            [ "$reported" = 1 ] && [ "${FORCE:-0}" != 1 ] || failures=$((failures + 1))
+            ;;
+    esac
 }
 
-# The evaluations to report: the arguments, or all of them.
-KINDS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 town13_val selfplay alpasim"
-if [ $# -gt 0 ]; then
-    for kind in "$@"; do
-        case " $KINDS " in
-            *" $kind "*) ;;
-            *) echo "report_run_evals.sh: unknown evaluation '$kind' (one of: $KINDS)" >&2; exit 2 ;;
-        esac
-    done
-    KINDS="$*"
-fi
-wanted() { case " $KINDS " in *" $1 "*) return 0 ;; esac; return 1; }
+# The evaluations to report, the arguments or all of them, each with the folder that is named for it ("": none). A folder
+# that cannot be reported ends the call here, before anything is uploaded.
+declare -A NAMED_FOLDER=()
+[ $# -gt 0 ] || set -- $EVALUATIONS
+for argument in "$@"; do
+    evaluation=${argument%%=*}
+    case " $EVALUATIONS " in
+        *" $evaluation "*) ;;
+        *) echo "report_run_evals.sh: unknown evaluation '$evaluation' (one of: $EVALUATIONS)" >&2; exit 2 ;;
+    esac
+    [ -z "${NAMED_FOLDER[$evaluation]+set}" ] || { echo "report_run_evals.sh: $evaluation is named twice" >&2; exit 2; }
+    NAMED_FOLDER[$evaluation]=""
+    [ "$argument" != "$evaluation" ] || continue
+    folder=${argument#*=}
+    case "$folder" in /*) ;; *) folder=$RUN_DIR/eval/$folder ;; esac
+    # its name in $RUN_DIR/eval, whatever path it was given by; of a folder outside, the whole path, which fits no pattern
+    name=$(realpath -m "$folder")
+    name=${name#"$(realpath -m "$RUN_DIR/eval")"/}
+    case "$name" in
+        ${FOLDER_NAMES[$evaluation]}) ;;  # unquoted: a pattern
+        *)
+            echo "report_run_evals.sh: $folder is not a result of $evaluation: those are named ${FOLDER_NAMES[$evaluation]} and lie in $RUN_DIR/eval" >&2
+            exit 1
+            ;;
+    esac
+    NAMED_FOLDER[$evaluation]=$RUN_DIR/eval/$name
+    check_result "$evaluation" "$RUN_DIR/eval/$name" \
+        || { echo "report_run_evals.sh: $RUN_DIR/eval/$name $PROBLEM: not reported" >&2; exit 1; }
+done
 
 # The program that uploads and reports (header). Whether a program can report: one built before `spc_wandb report`
 # existed answers the command without arguments with "unknown command 'report'"; a newer one with its usage (both
@@ -139,7 +220,7 @@ else
     fi
 fi
 
-echo "wandb: $WANDB_BASE_URL, $WANDB_ENTITY/$WANDB_PROJECT, run directory $RUN_DIR, evaluations: $KINDS, program $spc_wandb"
+echo "wandb: $WANDB_BASE_URL, $WANDB_ENTITY/$WANDB_PROJECT, run directory $RUN_DIR, evaluations: $*, program $spc_wandb"
 
 # One upload or report of a run at a time: the run's evaluation jobs end on different nodes at their own times.
 exec 8> "$RUN_DIR/.wandb_report.lock" || exit 1
@@ -159,61 +240,29 @@ else
 fi
 
 failures=0
-# $1 the evaluation's name for the report, $2 its result file ("" when there is none), $3 the size of the complete
-# evaluation ("" for self-play, whose summary carries it)
-report() {
-    local type=$1 result=$2 count=$3 marker
-    if [ -z "$result" ]; then
-        echo "$type: no finished result in $RUN_DIR/eval"
-        return 0
-    fi
+report() {  # $1 the evaluation, $2 its result file, $3 the episodes of a complete evaluation ("" for self-play)
+    local evaluation=$1 result=$2 count=$3 marker
     marker=$(dirname "$result")/.reported_to_wandb
     if [ -f "$marker" ] && [ "${FORCE:-0}" != "1" ]; then
-        echo "$type: already reported ($(cat "$marker")); FORCE=1 reports it again"
+        echo "$evaluation: already reported ($(cat "$marker")); FORCE=1 reports it again"
         return 0
     fi
-    if "$spc_wandb" report "$type" "$result" --run-dir "$RUN_DIR" --project "$WANDB_PROJECT" \
+    if "$spc_wandb" report "$evaluation" "$result" --run-dir "$RUN_DIR" --project "$WANDB_PROJECT" \
         ${count:+--expected-episode-count "$count"}; then
         echo "$WANDB_ENTITY/$WANDB_PROJECT, $(date '+%F %T')" > "$marker"
     else
-        echo "$type: the report failed ($result)"
+        echo "$evaluation: the report failed ($result)"
         failures=$((failures + 1))
     fi
 }
 
-wanted nuplan_reactive && report nuplan_reactive "$(newest_result 'nuplan_val14_[0-9]*' overview.csv)" "$VAL14_SCENARIO_COUNT"
-wanted nuplan_nonreactive && report nuplan_nonreactive "$(newest_result 'nuplan_val14_nonreactive_*' overview.csv)" "$VAL14_SCENARIO_COUNT"
-# The CARLA evaluations: the newest result folder of each (carla_<kind>_*), with the benchmark's routes for the count
-# of a complete evaluation.
-for carla_kind in longest6_v2:$LONGEST6_ROUTE_COUNT longest6_v1:$LONGEST6_ROUTE_COUNT town13_val:$TOWN13_VAL_ROUTE_COUNT; do
-    kind=${carla_kind%%:*}
-    wanted "$kind" || continue
-    result=$(newest_result "carla_${kind}_*" results.csv aggregate/results.csv)
-    count=""
-    if [ -n "$result" ] && ! count=$(carla_run_count "$result" "${carla_kind##*:}"); then
-        echo "$kind: $result has no usable run_info.txt (seeds, repetitions) next to it"
-        failures=$((failures + 1))
-        continue
-    fi
-    report "$kind" "$result" "$count"
-done
-wanted selfplay && report selfplay "$(newest_result 'selfplay_*/*' evaluation_summary.json)" ""
-# AlpaSim: the newest evaluation with the corrected steering and no other setting changed (alpasim_corrected_<date>_<job>;
-# user, 2026-12-08: "The alpasim score in our evals should include it"; until then the one without it,
-# alpasim_<date>_<job>), only a complete one (the reference reported neither a subset nor a run with failed scenes): its
-# scene count from its run_info.txt
-if wanted alpasim; then
-    result=$(newest_result 'alpasim_corrected_2[0-9]*' results.txt)
-    if [ -n "$result" ]; then
-        info=$(dirname "$result")/run_info.txt
-        count=$(awk '$1 == "n_scenes" && $2 != "0" {subset = 1} $1 == "scenes" {count = $2} END {if (!subset) print count}' "$info" 2>/dev/null)
-        if [ -z "$count" ]; then
-            echo "alpasim: $result is a subset of the scenes or has no usable run_info.txt: not reported"
-        else
-            report alpasim "$result" "$count"
-        fi
+for evaluation in $EVALUATIONS; do
+    [ -n "${NAMED_FOLDER[$evaluation]+set}" ] || continue
+    if [ -n "${NAMED_FOLDER[$evaluation]}" ]; then
+        check_result "$evaluation" "${NAMED_FOLDER[$evaluation]}"
     else
-        report alpasim "" ""
+        choose_result "$evaluation"
     fi
-fi
+    [ -z "$RESULT" ] || report "$evaluation" "$RESULT" "$COUNT"
+done
 [ "$failures" -eq 0 ] || { echo "report_run_evals.sh: $failures report(s) failed" >&2; exit 1; }

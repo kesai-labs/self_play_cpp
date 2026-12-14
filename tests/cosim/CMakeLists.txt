@@ -13,6 +13,7 @@ target_compile_definitions(test_cosim_shadow PRIVATE SPC_TEST_OUTPUT_DIR="${CMAK
 spc_add_test(test_cosim_pages SOURCES test_cosim_pages.cpp LIBS spc_cosim spc_comm_single LABELS cpu parity golden)
 target_compile_definitions(test_cosim_pages PRIVATE SPC_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_cosim_pages_output")
 spc_add_test(test_cosim_goals SOURCES test_cosim_goals.cpp LIBS spc_cosim spc_comm_single LABELS cpu parity)
+spc_add_test(test_cosim_route_lanes SOURCES test_cosim_route_lanes.cpp LIBS spc_cosim spc_comm_single LABELS cpu)
 spc_add_test(test_cosim_pedals SOURCES test_cosim_pedals.cpp LIBS spc_cosim spc_comm_single LABELS cpu parity)
 spc_add_test(test_cosim_bridge SOURCES test_cosim_bridge.cpp LIBS spc_cosim spc_comm_single LABELS cpu parity)
 spc_add_test(test_cosim_segment_grid SOURCES test_cosim_segment_grid.cpp LIBS spc_cosim spc_comm_single LABELS cpu parity)

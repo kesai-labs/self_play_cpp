@@ -6,7 +6,9 @@
 #include "tests/harness/test_harness.hpp"
 
 #include <bit>
+#include <cmath>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <set>
 #include <string>
@@ -356,6 +358,11 @@ TEST_CASE(validation_rejects_what_the_reference_rejects) {
         {[](SimEnvConfig &c) { c.min_agents_per_env = 200; }, "min_agents_per_env must be <= max_agents_per_env"},
         {[](SimEnvConfig &c) { c.num_agents = 0; }, "num_agents must be >= min_agents_per_env"},
         {[](SimEnvConfig &c) { c.num_goals = 21; }, "num_goals"},
+        {[](SimEnvConfig &c) { c.turn_gate_share = -0.1; }, "turn_gate_share must be in [0, 1]"},
+        {[](SimEnvConfig &c) { c.turn_gate_share = 1.1; }, "turn_gate_share must be in [0, 1]"},
+        {[](SimEnvConfig &c) { c.turn_gate_radius_max = 1.9; }, "turn_gate_radius_max must be in [2, 12]"},
+        {[](SimEnvConfig &c) { c.turn_gate_radius_max = 12.5; }, "turn_gate_radius_max must be in [2, 12]"},
+        {[](SimEnvConfig &c) { c.turn_gate_share = 1.0; c.num_goals = 1; }, "turn_gate_share needs num_goals >= 2"},
         {[](SimEnvConfig &c) { c.goal_heading_max_deg = 200.0; }, "goal_heading_max_deg"},
         {[](SimEnvConfig &c) { c.partner_blindness_prob_min = 0.5; }, "partner_blindness_prob_min"},
         {[](SimEnvConfig &c) { c.max_speed_mps = SimOptionalDouble{true, -1.0}; }, "max_speed_mps"},
@@ -579,7 +586,8 @@ TEST_CASE(the_cosim_accel_scale_is_every_agents_c_acc_within_the_trained_range) 
 
     Buffers cosim_buffers(config);
     const SimCosimSettings nuplan{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 2.304 / 2.5,
-                                  .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0};
+                                  .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0,
+                                  .understeer_s2pm2 = 0.0};
     SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, nuplan, cosim_buffers, &error);
     REQUIRE(cosim != nullptr);
     sim_vec_env_reset(cosim, nullptr);
@@ -590,7 +598,8 @@ TEST_CASE(the_cosim_accel_scale_is_every_agents_c_acc_within_the_trained_range) 
 
     Buffers refused_buffers(config);
     const SimCosimSettings outside{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 0.5,
-                                   .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0};
+                                   .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0,
+                                   .understeer_s2pm2 = 0.0};
     CHECK(create_cosim_vec_env(config, maps, 3, outside, refused_buffers, &error) == nullptr);
     CHECK(contains(error, "conditioning_accel_scale must be within the trained C_acc range"));
     CHECK_EQ(sim_map_cache_live_count(), 0);
@@ -625,7 +634,8 @@ TEST_CASE(the_range_of_the_acceleration_limit_reaches_the_training_draw_and_the_
     config.reward_randomization = false;
     Buffers cosim_buffers(config);
     const SimCosimSettings carla{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 6.1 / 2.5,
-                                 .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0};
+                                 .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0,
+                                 .understeer_s2pm2 = 0.0};
     SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, carla, cosim_buffers, &error);
     REQUIRE(cosim != nullptr);
     sim_vec_env_reset(cosim, nullptr);
@@ -719,7 +729,8 @@ TEST_CASE(the_brake_limit_is_drawn_per_agent_observed_and_set_by_a_cosim) {
 
     Buffers cosim_buffers(config);
     const SimCosimSettings carla{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 1.0,
-                                 .brake_limit_mps2 = 7.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0};
+                                 .brake_limit_mps2 = 7.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0,
+                                 .understeer_s2pm2 = 0.0};
     SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, carla, cosim_buffers, &error);
     REQUIRE(cosim != nullptr);
     sim_vec_env_reset(cosim, nullptr);
@@ -833,7 +844,8 @@ TEST_CASE(the_told_limits_and_the_measured_motion_reach_the_observation) {
 
     Buffers cosim_buffers(config);
     const SimCosimSettings carla{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 1.0,
-                                 .brake_limit_mps2 = 7.0, .steer_limit_rad = 0.83, .lateral_limit_mps2 = 7.0};
+                                 .brake_limit_mps2 = 7.0, .steer_limit_rad = 0.83, .lateral_limit_mps2 = 7.0,
+                                 .understeer_s2pm2 = 0.0};
     SimVecEnv *cosim = create_cosim_vec_env(config, maps, 3, carla, cosim_buffers, &error);
     REQUIRE(cosim != nullptr);
     sim_vec_env_reset(cosim, nullptr);
@@ -866,6 +878,75 @@ TEST_CASE(the_told_limits_and_the_measured_motion_reach_the_observation) {
     CHECK_EQ(sim_map_cache_live_count(), 0);
 }
 
+// The understeer that a co-simulation names (SimCosimSettings.understeer_s2pm2) is its car's, not the training's: driven as
+// the shadow envs drive it, with the other simulator's state written before every step and the commands read back, the policy
+// may ask for the told lateral limit itself where the car drives what is commanded, and for 1 + k v^2 times that where it
+// understeers. Any value lies within the trained range and needs a run trained with the key.
+TEST_CASE(a_cosim_may_command_what_its_own_cars_understeer_takes) {
+    SimEnvConfig config = with_car_options(small_config(1));
+    config.min_agents_per_env = 1;
+    config.num_maps = 1;
+    config.reward_randomization = false;
+    config.scripted_pedestrian_ratio = 0.0;
+    config.dt = 0.1;
+    config.max_speed_mps = {true, 40.0};
+    config.scenario_length = 200;  // no episode ends within the steps below, whatever the car runs into
+    config.stagger_first_episode = false;
+    config.termination_mode = false;
+    config.collision_behavior = config.offroad_behavior = config.traffic_light_behavior = config.stop_sign_behavior
+        = SIM_INFRACTION_BEHAVIOR_IGNORE;
+    const std::vector<std::string> maps = {reference_map("opendrive__Town01.bin")};
+    SimCosimConstants constants{};
+    sim_cosim_constants(&constants);
+    SimCosimSettings settings{.partner_slots = 0, .eval_semantics = 1, .conditioning_accel_scale = 1.0,
+                              .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0,
+                              .understeer_s2pm2 = 0.0};
+    std::string error;
+    char message[SIM_ERROR_CAPACITY] = {};
+    for (const double understeer : {0.0, 0.00122}) {  // AlpaSim's car with the commands as they are has the second
+        settings.understeer_s2pm2 = understeer;
+        for (const float speed : {10.0f, 21.0f, 30.0f}) {
+            Buffers buffers(config);
+            SimVecEnv *vec = create_cosim_vec_env(config, maps, 3, settings, buffers, &error);
+            REQUIRE(vec != nullptr);
+            sim_vec_env_reset(vec, nullptr);
+            float x = 0.0f, y = 0.0f, z = 0.0f, heading = 0.0f, length = 0.0f, width = 0.0f;
+            int id = 0;
+            sim_cosim_active_agent_states(vec, &x, &y, &z, &heading, &id, &length, &width);
+            const int ego = 0;
+            const float vx = speed * std::cos(heading), vy = speed * std::sin(heading), none = 0.0f;
+            float steering = 0.0f, accel_lat = 0.0f;
+            for (int step = 0; step < 40; ++step) {
+                REQUIRE(sim_cosim_set_agent_states(vec, 1, &ego, &x, &y, &z, &heading, &vx, &vy, &none, &none, nullptr,
+                                                   &steering, message, sizeof message) == 0);
+                buffers.view.actions[0] = 0.0f;
+                buffers.view.actions[1] = 1.0f;  // ever more to the left
+                sim_vec_env_step(vec);
+                steering = static_cast<float>(buffers.observations[3] * constants.steering_limit);
+                accel_lat = static_cast<float>(buffers.observations[5] * constants.accel_lat_norm);
+            }
+            const double told = 4.0, allowed = told * (1.0 + understeer * static_cast<double>(speed) * speed);
+            if (!CHECK(std::fabs(accel_lat - allowed) < 2e-3)) {
+                test::note(std::format("k {} at {} m/s: commanded {} m/s^2, allowed {}", understeer, speed, accel_lat, allowed));
+            }
+            sim_vec_env_destroy(vec);
+        }
+    }
+
+    Buffers refused_buffers(config);
+    for (const double outside : {0.0021, -0.0001, std::nan("")}) {
+        settings.understeer_s2pm2 = outside;
+        CHECK(create_cosim_vec_env(config, maps, 3, settings, refused_buffers, &error) == nullptr);
+        CHECK(contains(error, "understeer_s2pm2 must be within the trained range [0, 0.002]"));
+    }
+    settings.understeer_s2pm2 = 0.00122;
+    config.understeer_random_max_s2pm2 = {false, 0.0};
+    Buffers untrained_buffers(config);
+    CHECK(create_cosim_vec_env(config, maps, 3, settings, untrained_buffers, &error) == nullptr);
+    CHECK(contains(error, "understeer_s2pm2 needs a run trained with env.understeer_random_max_s2pm2"));
+    CHECK_EQ(sim_map_cache_live_count(), 0);
+}
+
 // A co-simulation sends the light states of every step (c_set_traffic_light_states), so its schedule ends after
 // COSIM_TRAFFIC_LIGHT_SCHEDULE_STEPS = 1,024 steps and the rest takes no memory (constants.h); a training's covers the
 // episode. Past the schedule a co-simulation reads what it was sent, and holds it for the step that follows.
@@ -881,7 +962,8 @@ TEST_CASE(a_cosim_schedules_the_first_light_states_only_and_keeps_those_it_is_se
     config.stagger_first_episode = false;               // no episode ends, and so schedules anew, within the steps below
     const std::vector<std::string> maps = {reference_map("opendrive__Town01.bin")};
     const SimCosimSettings carla{.partner_slots = 4, .eval_semantics = 1, .conditioning_accel_scale = 1.0,
-                                 .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0};
+                                 .brake_limit_mps2 = 0.0, .steer_limit_rad = 0.0, .lateral_limit_mps2 = 0.0,
+                                 .understeer_s2pm2 = 0.0};
     std::string error;
     Buffers training_buffers(config), alone_buffers(config), sent_buffers(config);
     SimVecEnv *training = create_vec_env(config, maps, 3, training_buffers, &error);

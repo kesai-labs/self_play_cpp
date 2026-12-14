@@ -11,6 +11,7 @@ stand-in for it here) and starts nothing when that fails.
 """
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -30,7 +31,7 @@ exit "${codes[$index]}"
 NOT_INHERITED = {"PD", "SLURM_SUBMIT_DIR", "SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE", "RUN_DIR", "GPUS_PER_NODE",
                  "WORKERS_PER_GPU", "WORKERS_PER_BATCH", "BENCHMARK", "MAP_DIR", "TOTAL_SCENARIOS", "SCENARIO_LENGTH",
                  "EVAL_OUTPUT_DIR_NAME", "SPC_EVAL", "SRUN_EXIT_CODES", "JOB_ENV_PRINTED_FOR", "RENDER_FILTER",
-                 "CAPTURE_OBSERVATIONS", "MAX_RENDERED_FAILURES", "WANDB_REPORT"}
+                 "CAPTURE_OBSERVATIONS", "MAX_RENDERED_FAILURES", "WANDB_REPORT", "RESULT_FOLDER_FILE"}
 
 
 def make_executable(path, text):
@@ -78,10 +79,17 @@ def run_job(job, **settings):
     return result, [call[len("SRUN ") :].split() for call in calls]
 
 
+def split_stamp(call):
+    """A call without its last setting, which gives the results folder its time stamp, and that stamp."""
+    stamp = re.fullmatch(r"eval\.output_subdir=(\d{8}-\d{6})", call[-1])
+    assert stamp, call
+    return call[:-1], stamp[1]
+
+
 def test_one_rank_per_gpu_and_the_settings_reach_spc_eval(job):
     result, calls = run_job(job)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls == [[
+    assert [split_stamp(call)[0] for call in calls] == [[
         "--mpi=pmix", "--cpu-bind=none", "--nodes=1", "-n", "8", "--cpus-per-task=60", "--gres=gpu:8",
         str(job["program"]), "selfplay",
         f"load_model_path={job['run_dir']}/final_model.safetensors",
@@ -100,7 +108,7 @@ def test_every_optional_setting_reaches_spc_eval(job, tmp_path):
         MAX_RENDERED_FAILURES=5, CAPTURE_OBSERVATIONS="false",
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls == [[
+    assert [split_stamp(call)[0] for call in calls] == [[
         "--mpi=pmix", "--cpu-bind=none", "--nodes=1", "-n", "2", "--cpus-per-task=240", "--gres=gpu:2",
         str(job["program"]), "selfplay_fast",
         f"load_model_path={job['run_dir']}/final_model.safetensors",
@@ -147,6 +155,24 @@ def test_an_mpi_start_up_that_timed_out_is_retried(job, codes, expected_calls, e
     result, calls = run_job(job, SRUN_EXIT_CODES=codes)
     assert result.returncode == expected_exit, result.stdout + result.stderr
     assert len(calls) == expected_calls
+
+
+@pytest.mark.parametrize(
+    "settings, folder",
+    [
+        ({}, "eval/selfplay_a_run"),
+        ({"BENCHMARK": "selfplay_fast", "EVAL_OUTPUT_DIR_NAME": "eval_cpp"}, "eval_cpp/selfplay_fast_a_run"),
+        ({"SRUN_EXIT_CODES": "75 0"}, "eval/selfplay_a_run"),  # the folder of the attempt that ran
+    ],
+)
+def test_the_job_names_its_results_folder_for_its_report(job, tmp_path, settings, folder):
+    """Into the file of scripts/kesai/eval_then_report.sh, which reports that folder to wandb. spc_eval makes the folder
+    (src/app/eval_main.cpp: <run>/<eval.output_dir_name>/<benchmark>_<eval.output_name>/<eval.output_subdir>); the job
+    knows its name because it gives the stamp."""
+    folder_file = tmp_path / "result_folder"
+    result, calls = run_job(job, RESULT_FOLDER_FILE=folder_file, **settings)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert folder_file.read_text() == f"{job['run_dir'].resolve()}/{folder}/{split_stamp(calls[-1])[1]}\n"
 
 
 def test_without_a_program_the_job_needs_the_repositorys_toolchain(job):

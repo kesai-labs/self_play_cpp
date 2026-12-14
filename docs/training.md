@@ -23,8 +23,8 @@ that number:
   forward and 68.77 M forward plus backward with every slot valid, as section 5 counts them (the reference's own
   count has 112.15 M).
 - **Policy (the defaults since 2026-12-01, section 4.3):** the reference design with a ReLU trunk, RMSNorm encoders,
-  bf16 heads and one backbone for actor and critic, 4,070,925 parameters (4,072,721 with the six inputs and the four
-  swerves, 16 logits, of the defaults since 2026-12-14), 19.36 M matmul FLOPs per transition
+  bf16 heads and one backbone for actor and critic, 4,070,925 parameters (4,071,693 with the six inputs of the defaults
+  since 2026-12-14; 4,072,721 in runs with `env.swerve_jerk_mps3`, 16 logits), 19.36 M matmul FLOPs per transition
   forward and 35.97 M forward plus backward (57.66 M in the reference's count); the backbone's products run on FP8
   operands (section 4.2).
 - **PPO:** GAE (gamma 0.999, lambda 0.95), an advantage filter that keeps `|advantage| >= 0.01 x` an EMA of the batch
@@ -104,7 +104,7 @@ to 0.86 throttle from 2.6 to 17 m/s. Its full run is `k_0162_1000` (3.0 on `k_01
 told 3.75 (`eval/cosim/README.md`, "A higher cap makes the car slower").
 
 The car's options (ours; user, 2026-12-13, to the plan of the vehicle dynamics report: "Ok implement it and execute the plan
-doing the 4 ablations individually and a 5th one combining all"; all on by default since 2026-12-14, section 4.3;
+doing the 4 ablations individually and a 5th one combining all"; nine of the ten on by default since 2026-12-14, section 4.3;
 `sim/README.md`, "The car's options") make the training car more like the evaluations' cars. Four groups, each a full run on
 `k_0162_1000`'s settings, and all of them in `k_0168_1000`:
 - `env.rear_axle_random_max_ratio=0.34`: the car turns about its rear axle, 0.25 to 0.34 of its length behind the box centre,
@@ -122,8 +122,9 @@ doing the 4 ablations individually and a 5th one combining all"; all on by defau
   grip that the told braking limit stands for (`k_0167_1000`). Why: a dodge of 2 m takes 1.3 s with the reference's 4 m/s³ and
   4 m/s², 0.8 s with these.
 What came of them (`docs/history/vehicle_dynamics.md`, "What came of the five runs"; one seed each): no group moves a
-benchmark's score by more than two trainings differ anyway. The user made all of them, `k_0168_1000`'s car, defaults
-(section 4.3). The hidden answer has the clearest effect: nuPlan's comfort +2.4 and +2.6 points, 1.6 less progress. It
+benchmark's score by more than two trainings differ anyway. Nine of the ten are defaults (section 4.3); `env.swerve_jerk_mps3`
+was reverted to `null` (the original 12-action space) by default on 2026-12-14 and is kept only so existing 16-action policies
+(`k_0167_1000` to `k_0169_2000`) load, to be removed in the future (section 11). The hidden answer has the clearest effect: nuPlan's comfort +2.4 and +2.6 points, 1.6 less progress. It
 does not replace the correction on AlpaSim: 0.9423 without it against 0.9468 with it, `k_0168_1000` 0.9516 against 0.9613.
 The rear axle passes the five tight turns and has 33 km per at-fault incident on AlpaSim, the runs without it 13. On
 Town13 a car with the wider limits corners above 5 m/s² for about a second an hour.
@@ -139,6 +140,13 @@ alone: the same model, observation and rewards, and no evaluation. Why: on Town1
 stands in its turn, which holds 55 % of the route that is not driven (`docs/history/town13_val.md`, "Blocked turns"). Its full
 run is `k_0163_1000` (0.75 on `k_0162_1000`'s settings): Town13 56.0 % route completion and NDS 16.26 against 44.0 % and 10.05,
 longest6 v2, nuPlan and self-play as good, AlpaSim 0.9369 against 0.9629 (`docs/results.md`); one seed.
+
+`env.turn_gate_share=<share>` with `env.turn_gate_radius_max=<m>` (ours; user, 2026-12-14; 0 and 2.5 by default, 0 is the
+reference; `sim/README.md`, "Turn gates") puts a goal with a radius of U(2, 2.5) m at the end of the lane that a map goal's walk turns
+from, where a lane beside it leads elsewhere, for this share of such turns: the gate goals that CARLA's harness has with
+`COSIM_GATE_GOAL_RADIUS_M`. It changes the goals alone, 9.2 % of which are gates at a share of 1, and no evaluation; the model keeps
+its inputs. Not trained with in a full run. Little is to be expected for the lane: a policy trained without reaches 98 % of such
+gates in self-play already.
 
 `env.human_pose_reward=<per second>` (ours; user, 2026-12-09; default 0, off; `sim/README.md`, "The human's pose in log
 replay") pays a log-replay ego for being where the human of its log is at the same step: the rate at the logged pose,
@@ -300,8 +308,8 @@ before 2026-12-09 holds it in self-play steps, and one that is not finished is r
 (90 %) and NuRec's train scenes (10 %) beside self-play (75 B replay steps beside the 300 B of self-play: the 375 B
 of `train.total_timesteps`), and red lights
 counted by lane; since 2026-12-08 with a replay ego whose top speed covers its log, which made them run `k_0151_1000`'s
-(section 11). `config_set_reference_data` sets the first and the last back, and the thirteen settings of the training's world
-below, which makes it self-play as the reference trains it:
+(section 11). `config_set_reference_data` sets the first and the last back, and the twelve settings of the training's world
+below (plus `env.swerve_jerk_mps3`), which makes it self-play as the reference trains it:
 
 | Default here | The reference's value | What differs |
 |---|---|---|
@@ -315,8 +323,10 @@ below, which makes it self-play as the reference trains it:
 
 **The training's world.** Since 2026-12-13 the defaults have run `k_0163_1000`'s configuration (user: "ok add the 163 to the
 default then so that future runs all use this setting", section 11), which is `k_0151_1000`'s with three settings of the `env`
-section (section 4.2), and since 2026-12-14 the car of run `k_0168_1000` too (user: "Ok make 168 the default + 163"), the ten keys of
-the car's options. No run before `k_0169_2000` has trained both. They are the trainer's defaults (`config_default_env`,
+section (section 4.2), and since 2026-12-14 the car of run `k_0168_1000` without `env.swerve_jerk_mps3` (user: "Ok make 168 the
+default + 163", then "Ok revert to the original action space. I guess only by default for now to not brake existing policies but
+make a note that we remove this feature in the future."), nine of the ten keys of the car's options (`k_0169_2000`, queued at
+commit `6f81515`, still trained with `env.swerve_jerk_mps3=15`). They are the trainer's defaults (`config_default_env`,
 `src/config/trainer_config.hpp`); the simulator's own (`sim/sim_env_config.h`) stay the reference's, which its exactness tests
 compare with:
 
@@ -326,7 +336,7 @@ compare with:
 | `env.accel_scale_random_max=3.0` | `null`: C_acc up to 1.5, 3.75 m/s² | cars that accelerate at up to 7.5 m/s² (run `k_0162_1000`) |
 | `env.wreck_clear_share=0.75` | `0`: a wreck stands to the episode's end | three in four wrecks leave once another agent has waited for them (run `k_0163_1000`) |
 | `env.steer_limit_random_max_rad=0.85`, `env.lateral_limit_random_max_mps2=8` | `null`: 0.55 rad and 4 m/s² for every agent, not told | each agent's largest steering angle (0.5 to 0.85 rad) and lateral acceleration (4 to 8 m/s²) are drawn and are two more inputs; the CARLA jobs tell such a run its car's 0.83 and 7 (`eval/README.md`) |
-| `env.swerve_jerk_mps3=15`, `env.grip_circle=true` | `null`, `false` | four more actions swerve with 15 m/s³, 16 logits in place of 12; braking and cornering share the grip that the told braking limit stands for |
+| `env.grip_circle=true` | `false` | braking and cornering share the grip that the told braking limit stands for (`env.swerve_jerk_mps3` stays `null`, 12 logits, kept only for existing policies and to be removed) |
 | `env.rear_axle_random_max_ratio=0.34` | `null`: the car turns about its box centre | it turns about its rear axle, 0.25 to 0.34 of its length behind the centre, hidden |
 | `env.understeer_random_max_s2pm2=0.002`, `env.steer_lag_random_max_s=0.3`, `env.accel_lag_random_max_s=0.3`, `env.steer_offset_random_max_rad=0.07` | `null`: the car does at once and exactly what it is told | it turns less the faster it drives, answers up to 0.3 s late and now and then steers off by itself, hidden |
 | `env.obs_measured_motion=true` | `false` | the policy sees its real yaw rate and accelerations beside its commands, three more inputs |

@@ -131,15 +131,22 @@ inference time to match the CARLA cars physical limits."
   `reward_coefficient_count` is 19 and the context encoder has 28 inputs (`coefficient_obs_count`, `sim_observation_layout`).
   The ego's acceleration column keeps its scale (m/s² over 5), so it reaches -2.2 at 11 m/s². An agent does not see another
   agent's limit: against a car ahead it has to assume a hard one.
-- **Not touched.** The log-replay agents' recorded acceleration is still clipped at the constant where it is derived
-  (`init_dynamics_state_from_log`; no observation holds it), IDM and PDM keep their own limits, and the replay frame's
-  coefficients stay 18 (the page shows the limit as the observation's column "brake limit").
+- **A replay ego starts within its own limits** (2026-12-14; user: "If you think it side effect free fix it then.").
+  `init_dynamics_state_from_log` clips the log's acceleration at the car's own floor and, with `env.accel_scale_random_max`,
+  at its own cap of 2.5 m/s² × C_acc; without a key that end is the reference's constant, which leaves C_acc out. Until then
+  both ends were the constants, so a car that may brake at 9 m/s² started, and saw itself, at 5 at most. Few starts differ:
+  NuRec's 1,739 lie between -2.5 and 3.3 m/s², 5 of them above 2.5; in 337 h of nuPlan's training logs (without Las Vegas)
+  0.0001 % of the moments are below -5 and 0.025 % above 2.5. No evaluation differs: where one starts from a log, its
+  limits are 5 and 2.5.
+- **Not touched.** IDM and PDM keep their own limits, and the replay frame's coefficients stay 18 (the page shows the limit
+  as the observation's column "brake limit").
 
 Tests: `c_tests/test_drive_dynamics.c` (the floor with and without the key, the same jerk, the draw's range and that there is
-none without the key or without `reward_randomization`, the column's values), `tests/sim/test_sim_api.cpp` (the layout, the
-column per agent in training, evaluation and co-simulation, what a co-simulation is refused), `tests/env/test_fast_observations.cpp`
-(the fast path's rows with the key, float32 and float16). Checked on the dev PC (2026-12-11): a training of 12 M steps with the
-key at 11 runs on the FP8 kernels, and `spc_eval` plays and renders its model (`experiments/scratch/brake_limit_check`).
+none without the key or without `reward_randomization`, the column's values, a replay ego's start with and without the two
+keys), `tests/sim/test_sim_api.cpp` (the layout, the column per agent in training, evaluation and co-simulation, what a
+co-simulation is refused), `tests/env/test_fast_observations.cpp` (the fast path's rows with the key, float32 and float16).
+Checked on the dev PC (2026-12-11): a training of 12 M steps with the key at 11 runs on the FP8 kernels, and `spc_eval`
+plays and renders its model (`experiments/scratch/brake_limit_check`).
 
 ## The range of the acceleration limit
 
@@ -163,7 +170,7 @@ at full throttle from 5 to 15 m/s and today's family cars 3 to 5 (`eval/cosim/RE
   `conditioning_accel_scale`, 1 unless a co-simulation names another, which `sim_vec_env_create_cosim` accepts up to the
   key (up to 1.5 without it); the CARLA server's `COSIM_ACCEL_LIMIT_MPS2` names it in m/s² (`src/cosim/README.md`).
 - **Not touched.** The comfort term still counts every step above 3 m/s² (nuPlan allows 2.40, `docs/decisions.md`), IDM
-  and PDM keep their own limits, and log replay's ego draws C_acc as self-play's agents do.
+  and PDM keep their own limits, and log replay's ego draws C_acc as self-play's agents do (its start: the section above).
 
 Tests: `c_tests/test_drive_dynamics.c` (the reference's draw value for value without the key; with it the lower half and the
 generator's state unchanged, the range, the shares below 1 and above 1.5, the observation's bounds, full throttle reaching
@@ -181,7 +188,9 @@ evaluations do not: they turn about the rear axle, turn tighter, answer 0.05 to 
 the faster they drive (`docs/history/vehicle_dynamics.md`). Ten keys (ours, 2026-12-13; user, to the plan of the vehicle
 dynamics report: "Ok implement it and execute the plan doing the 4 ablations individually and a 5th one combining all") make the
 training car more like them. All are off by default here; then nothing is drawn and `move_dynamics` computes the reference's
-bits. A training has all ten on by default since 2026-12-14, with the values of run `k_0168_1000` (`docs/training.md` section 4.3).
+bits. A training has nine of the ten on by default since 2026-12-14, with the values of run `k_0168_1000` without
+`env.swerve_jerk_mps3`, which stays `null` (12 actions) and is kept only for existing 16-action policies, to be removed in
+the future (`docs/training.md` section 4.3).
 What a car *can do* is drawn per agent and episode and told; how it *answers* is drawn and hidden. The draws are
 `draw_car`'s, one per key that is on, behind the braking limit's in `generate_reward_coefs`; without `reward_randomization`
 (the evaluations) the value in the last column holds.
@@ -190,10 +199,10 @@ What a car *can do* is drawn per agent and episode and told; how it *answers* is
 |---|---|---|---|---|
 | `steer_limit_random_max_rad` | its largest steering angle, in place of 0.55 rad | U(0.5, key) | one column | 0.55; a co-simulation's `steer_limit_rad` |
 | `lateral_limit_random_max_mps2` | its largest lateral acceleration, in place of 4 m/s² | U(4, key) | one column | 4; a co-simulation's `lateral_limit_mps2` |
-| `swerve_jerk_mps3` | four actions more: this lateral jerk to either side while the acceleration is held or falls by 15 m/s³ | | its own actions | the same |
+| `swerve_jerk_mps3` | four actions more: this lateral jerk to either side while the acceleration is held or falls by 15 m/s³ (`null` by default; deprecated, kept for `k_0167`–`k_0169`, to be removed) | | its own actions | the same |
 | `grip_circle` | braking, driving and cornering share a circle whose radius is its strongest braking (`brake_limit_random_max_mps2`, which the key needs) | | by the braking limit | 8 m/s² at least |
 | `rear_axle_random_max_ratio` | turns about its rear axle, this share of its length behind the box centre | U(0.25, key) | no | 0.28 |
-| `understeer_random_max_s2pm2` | drives tan(steering) / (wheelbase (1 + k v²)) | k ~ U(0, key) | no | 0 |
+| `understeer_random_max_s2pm2` | drives tan(steering) / (wheelbase (1 + k v²)) | k ~ U(0, key) | no | 0; a co-simulation's `understeer_s2pm2` |
 | `steer_lag_random_max_s` | its wheels follow the steering by a first-order lag | U(0, key) | no | 0 |
 | `accel_lag_random_max_s` | its acceleration follows the command by a first-order lag | U(0, key) | no | 0 |
 | `steer_offset_random_max_rad` | once a minute on average its wheels stand off the steering for 0.3 to 0.6 s | U(-key, key) | no | never |
@@ -205,23 +214,42 @@ What a car *can do* is drawn per agent and episode and told; how it *answers* is
   nuPlan's and AlpaSim's cars (0.28) and the classes from small car to truck of a PufferDrive fork (0.30 to 0.34).
 - **The steering limit** replaces `MAX_STEERING_ANGLE_RAD`; the rate of 0.6 rad/s stays. `c_set_agent_states` lets a
   co-simulation's car stand at a limit above `STEERING_LIMIT`.
-- **The swerves** are the classes 12 to 15 behind the reference's 12 (`sim_discrete_action_jerks`), so the policy has 16 logits, as many
+- **The swerves** (`env.swerve_jerk_mps3`, off by default since 2026-12-14 and slated for removal once the 16-action policies
+  `k_0167_1000` to `k_0169_2000` no longer need loading) are the classes 12 to 15 behind the reference's 12 (`sim_discrete_action_jerks`), so the policy has 16 logits, as many
   as the bf16 heads and the evaluation's action kernel take; a full product of five lateral jerks would have 20. A lateral
   action of 1 is then the key's jerk (`sim_jerk_lat_scale`). C_steer scales them as every lateral jerk.
+  *No (-4, ±15) is missed* (2026-12-14, to a reviewer's note; `experiments/scratch/swerve_classes/`). The classes are jerks:
+  under (0, ±15) a car that brakes gently goes on doing so. The evaluations drive the mean over the classes, which reaches
+  every pair between (-15, ±15) and (0, ±15): on longest6 v2, above 3 m/s, a fifth of the steps in which `k_0168_1000` and
+  `k_0169_2000` steer with more than 4 m/s³ brake with 1 to 8 m/s³. In training, one class per step, the pair would lengthen
+  a dodge of about 2.4 m in 1.5 s by 0.5 to 4.4 cm on average. The scale changes no motion: table and `move_dynamics` use the same
+  one, and the recorded drives have 15.0 m/s³ per unit of lateral action.
 - **The grip circle** (`cut_to_grip`) cuts a demand beyond it back along its own direction, after the limits of each axis. So a
   told braking limit is met when the car brakes straight, and less is left in a corner. This is what tyres do once they slide:
   the car runs wide and does not spin, as one with stability control. It has no draw of its own: the braking limit's 5 to 11
   m/s² are a wet and a dry road. In the evaluations the radius is 8 m/s² at least (`GRIP_EVAL_MPS2`): the 5 m/s² that the
   reference's car brakes with there is a choice and not its tyres, and as a radius it would keep the car from braking and
   cornering at once as the reference's does.
+  *The lateral limit and the circle hold the command, not the motion* (2026-12-14, to a reviewer's note;
+  `experiments/scratch/lateral_recompute/`). Behind them `move_dynamics` sets `accel_lat` anew, as the reference does: the speed at
+  the step's end squared times the curvature of the angle that the wheels have reached, and they turn back by 0.6 rad/s at most. So a
+  car that accelerates hard out of the full lock can go beyond both: a 4.5 m car with the strongest engine up to 1.5 times its
+  lateral limit (1.7 with the swerves), for three steps at most, at 4 to 9 m/s; the evaluations' cars 1 % at most in such a launch.
+  The policies do not do it: `k_0168_1000` and `k_0169_2000` in training's self-play (171 million moving steps) were over the
+  lateral limit for this reason in 1 step and over the circle in 110, and in none of 1.9 million starts from below 1 m/s. An
+  understeering car that brakes in a corner is up to 8 % over the lateral limit, which is the one at the step's first speed
+  (0.0008 % of the steps). A clip behind the recomputation would not hold the car: the path of such a launch stays the same to
+  1 cm, and a policy that steers back would read 0 while the car still corners at 4.6 m/s².
 - **The lags** are solved exactly over a step (`lag_behind_ramp` for the acceleration, whose command the reference integrates as a
   straight line; `lag_behind_constant` for the steering, which the reference applies for the whole step), so a lag shorter than
   the step of 0.3 s counts too. A car that stops has no acceleration left to catch up with.
 - **Understeer** is per metre of wheelbase, so that a short car answers as a long one: AlpaSim's car has k = 0.00122, CARLA's
   0.00025 to 0.00065. `accel_lat` stays the command, what the steering would give without understeer. The lateral limit, the
   comfort thresholds and the grip circle are the road's: an understeering car may ask for 1 + k v² times as much
-  (`lateral_command_limit_mps2`), or it could not follow a motorway's curve at 30 m/s. A co-simulation does not know how its car
-  understeers and allows what the key's value would need.
+  (`lateral_command_limit_mps2`), or it could not follow a motorway's curve at 30 m/s. A co-simulation names how its car
+  understeers behind the commands it gets (`SimCosimSettings.understeer_s2pm2`): 0 but for AlpaSim with the commands as they are
+  (`src/cosim/README.md`). Until 2026-12-14 the limit alone allowed a co-simulation what the key's value would need
+  (`docs/history/vehicle_dynamics.md`, "The lateral limit in the co-simulations").
 - **The steering offset** is CARLA's ControlLoss scenario, which adds up to 3.4 degrees to the steering near three patches. Its
   effect is at most 3 m/s² (`STEER_OFFSET_MAX_ACCEL_MPS2`): the angle that nudges a car in town would throw it off a motorway.
 - **The measured motion** (`write_ego_obs`): yaw rate in rad/s, longitudinal acceleration over 5 and speed × yaw rate over 4 m/s²,
@@ -239,9 +267,10 @@ its end the grip circle (`docs/history/vehicle_dynamics.md`).
 Tests: `c_tests/test_drive_car_options.c` (without the keys nothing is drawn and nothing read; each draw's range and the
 generator's state; a car drawn without lag, understeer and offset drives the reference's path bit for bit; the rear axle's path is
 the reference's centre's; the limits, the swerve, the circle; the lags against 30,000 Euler steps; a steady turn; a replay
-start; the offset's rate, length and worth; the columns), `tests/sim/test_sim_api.cpp` (refused values, the layout, the action
-table, what a co-simulation may name), `tests/env/test_fast_observations.cpp` (the fast paths with every key on, float32 and
-float16), `tests/cosim/` (what each co-simulation tells and measures). Breaking the C code in 29 places, one at a time, fails the
+start; a co-simulation's car at its told limit on the road; the offset's rate, length and worth; the columns),
+`tests/sim/test_sim_api.cpp` (refused values, the layout, the action table, what a co-simulation may name and command),
+`tests/env/test_fast_observations.cpp` (the fast paths with every key on, float32 and
+float16), `tests/cosim/` (what each co-simulation tells and measures; nuPlan's and AlpaSim's own cars driven to the told limit). Breaking the C code in 29 places, one at a time, fails the
 first of them every time (2026-12-13).
 
 ## Wrecks that are cleared
@@ -266,6 +295,12 @@ that and queue a training run as an ablation."
   says nothing about whether it will leave, and how long the agent itself has waited, which it sees, does.
 - **Why 10 m.** The car of CARLA's BlockedIntersection leaves 10 s after the ego has come within 13 m, centre to centre. A
   policy that learns to wait within a longer distance could stop too far away there.
+- **Why from centre to centre, and no test for the lane** (measured 2026-12-14, `experiments/scratch/wreck_waits/`). Training's
+  vehicles are 0.8 to 7 m long, so even the longest two are 9.5 m apart at a gap of 2.5 m; wrecks of 5.5 to 7 m left as often
+  (52 %) as those under 4 m (46 %). On Town13 the ego waits before it has finished its turn: the car stood outside a corridor of
+  half the two widths + 0.5 m in 58 of `k_0163_1000`'s 99 waits within the 13 m, and in 25 of 44 of `k_0162_1000`'s, trained
+  without the rule. The price: in about half of the time that runs nobody stands behind the wreck in its lane, and in 19 % only
+  agents that stand for a light, a stop sign or another vehicle or are erratic (`k_0163_1000`'s policy, 556 wrecks).
 - **What does not change.** The observation, the network and the rewards; the wreck's own agent stays out of the episode
   (mask 0, terminal), counts as inactive (`inactive_agent_threshold`) and does not come back. Only training's self-play has
   it: the function returns at once in eval mode, in a co-simulation and in log replay, so a run's evaluations are the same
@@ -276,6 +311,42 @@ and in replay mode; the time's range and mean, the share, who counts as waiting,
 next reset), `tests/env/test_fast_observations.cpp` (the fast `c_step` against `drive.h`'s with the setting, both transports, and
 that wrecks do leave a crowded road), `tests/env/test_env_config.cpp`, `tests/sim/test_sim_api.cpp` and
 `tests/config/test_trainer_config.cpp` (refused values, the default, both files).
+
+## Turn gates
+
+Self-play's goals are one to three points on a random lane walk, 20 to 200 m apart, each counting within the agent's goal radius,
+drawn from 2 to 12 m for the episode. 69 % of the walks are thrown away because the lane's heading changes by more than
+`goal_heading_max_deg`, so a goal rarely lies in front of a turn with the next one behind it, as the goals of CARLA's routes do at
+every junction. `env.turn_gate_share` (ours, 2026-12-14; 0, the default, is the reference) puts them there; `src/cosim/README.md`,
+"Goal lanes and turn gates", has CARLA's half. User: "keep 10 m on straight multi-lane cruising segments and place a tighter (3–4 m)
+pre-junction gate goal on the mandatory turn-connector entry lane whenever the route changes road/heading at an upcoming junction
+(both in CARLA route generation and in self-play route-goal sampling). [...] Can you implement it and test it?"
+- **The gate** (`chain_gated_goals`, `turn_needs_its_lane`, `drive/drive.h`). For the given share of the turns on the way to a goal
+  that one lane alone takes, the end of that lane becomes a goal of its own in front of it. One lane alone takes a turn when its
+  connector turns by 30 degrees or more, a lane of the same direction ends 2 to 5 m beside it, and no exit of that lane ends
+  beside the connector's end in its direction (`TURN_GATE_*`, `drive/constants.h`): 226 of the 924 such turns of the eight towns. A
+  turn without a lane beside it has no gate, as the radius changes nothing there (`src/cosim/README.md`).
+- **Its radius** is drawn for every set of goals from U(2, `turn_gate_radius_max`) m, 2.5 by default, and never above the agent's own.
+  Not the 3 to 4 m of the proposal: the lanes of the maps are 3.1 to 3.5 m apart, so from 3 m on a gate is reached from the lane
+  beside. The goal-radius coefficient holds the radius of the current goal (`set_current_goal`), so the reach test and the
+  observation's column, which the network has as ever, follow it.
+- **The walk** may turn by more than `goal_heading_max_deg` when it has a gate. A set still has at most `num_goals` goals, gates
+  included, and never ends with a gate, as the last goal has rules of its own. A gate pays `reward_goal`.
+- **A gate that the agent passes on another lane** (`missed_turn_gate`: in this step its radius fell behind the agent, at most 8 m
+  beside it and driving within 60 degrees of its lane) is skipped without a reward, as CARLA's harness skips a passed goal: an
+  agent does not turn back for it.
+- **What it changes** at a share of 1 over the eight towns: 9.2 % of the goals are gates (8.6 % of longest6's, 3.6 % of Town13's),
+  17.7 % of the sets have one, 2.11 goals a set instead of 2.00, 75 m between goals instead of 80. Town01 and Town02, whose roads have
+  one lane a direction, have none. It costs 0.13 µs per set of goals. Only training's self-play has it: evaluations, the
+  co-simulations and log replay draw the reference's goals, and without the option nothing is drawn or computed differently.
+- **What to expect of it**: little for the choice of lane. `k_0169_2000`, trained without, reaches 98.0 +- 0.4 % of the gates it is given
+  in this world and the goal behind them in 99.4 % (1,467 gates, `experiments/scratch/gate_goals/probe/gate_watch.cpp`). No full run has
+  been trained with it.
+
+Tests: `c_tests/test_drive_turn_gates.c` (which turns need their lane, against a search through all lanes of three towns; the
+recorded walk against the reference's; where gates lie and what follows them; the share; the radius after a reset; a gate reached from
+its lane, skipped from the lane beside, and kept by an agent that comes towards it; the reference's goals and draws without the
+option and in eval mode), `test_sim_api.cpp` and `test_env_config.cpp` (refused values).
 
 ## CaRL reward mode
 
@@ -782,7 +853,8 @@ top-level `CMakeLists.txt` also empties `CMAKE_C_IMPLICIT_LINK_DIRECTORIES`, so 
 - `tests/sim/`: the simulator's 16 C tests (`c_tests/`: the reference's `tests/drive/*.c`, copied on 2026-11-25
   without the five cases that needed a nuPlan scenario map; they compile `drive/drive.h` by itself, without the fast
   paths, and read `maps/carla`) and ours, `test_drive_carl_reward.c` (the CaRL reward mode),
-  `test_drive_human_pose.c` (`human_pose_reward`) and `test_drive_wrecks.c` (`wreck_clear_share`), `test_sim_api.cpp` (SimEnvConfig vs the YAML via reflection, enum
+  `test_drive_human_pose.c` (`human_pose_reward`), `test_drive_wrecks.c` (`wreck_clear_share`) and
+  `test_drive_turn_gates.c` (`turn_gate_share`), `test_sim_api.cpp` (SimEnvConfig vs the YAML via reflection, enum
   naming, layout, action tables, validation, partition, map cache, map-load failures).
 - Bitwise parity with the Python reference: `tests/env/test_env_trace_parity*.cpp` (see `src/env/README.md`); they
   run the fast paths on every machine of this project.

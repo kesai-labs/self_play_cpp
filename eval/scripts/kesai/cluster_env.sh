@@ -2,7 +2,7 @@
 #   source scripts/kesai/cluster_env.sh || exit 1
 # Sets CLUSTER (kesai | scaleway | local), HOME_BASE (other users' homes: $HOME_BASE/<user>) and SHARED_DATA (nuplan,
 # nurec, ...), then everything job_env.sh sets (PD, SLURM_CPUS_PER_TASK, numa_pin_for_gpu, pick_port_base,
-# claim_port_base).
+# claim_port_base, name_result_folder).
 # Not in the reference (this repository's rules for its evaluation jobs, eval/README.md "On the cluster"):
 #   EXTERNAL_HOME   the user's real home, from the user database (never from $HOME, which this file replaces, nor
 #                   from the environment): it holds what the evaluations use and never change, the conda

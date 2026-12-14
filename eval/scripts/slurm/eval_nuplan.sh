@@ -197,6 +197,7 @@ for override in SLIDING_GOAL_WINDOW:slide:sliding_goal_window STARTUP_JERK_CAP_S
 done
 # results: the model's own eval folder, next to the OpenGigaFlow benchmark evals (overview.csv, scenarios.csv, obs_html/, simulation_log/, details/)
 GROUP=$RUN_DIR/eval/nuplan_val14${CHALLENGE_TAG}${ABLATION_TAG}${EVAL_TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}
+name_result_folder "$GROUP"
 EXTRA_ARGS+=("$PLANNER_KEY.city_bin_dir=$CITY_BIN_DIR")
 [ "$OBS_HTML" != "0" ] && EXTRA_ARGS+=("$PLANNER_KEY.obs_html_dir=$GROUP/obs_html" "$PLANNER_KEY.obs_html_render=false")
 # the workers name their worker count differently, and the sequential one has none

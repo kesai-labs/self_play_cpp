@@ -517,6 +517,68 @@ TEST_CASE(a_run_with_measured_motion_is_shown_what_nuplans_car_does) {
     (*planner)->finish();
 }
 
+// The told lateral limit holds on the road (ours, sim/README.md "The car's options"): nuPlan's car is kinematic, so a run
+// trained with understeering cars may command the limit itself and no more. The planner drives the devkit's
+// KinematicBicycleModel, written again from its source, in closed loop with a policy that steers ever more to the left.
+TEST_CASE(nuplans_car_corners_at_the_told_limit_at_most) {
+    const GoldenIndex index = load_index();
+    const GoldenScenario &scenario = index.scenarios.front();
+    const std::string folder = std::format("{}/{}_limit", kOutput, scenario.token);
+    fs::remove_all(folder);
+    const std::vector<spc::JsonValue> messages = scenario_messages(scenario.token, folder, index);
+    auto settings = spc::nuplan_settings_from_json(member(messages[0], "settings"));
+    REQUIRE(settings.has_value());
+    settings->obs_html_dir.clear();
+    for (const auto &[key, value] :
+         {std::pair{"brake_limit_random_max_mps2", "11.0"}, std::pair{"lateral_limit_random_max_mps2", "8.0"},
+          std::pair{"grip_circle", "true"}, std::pair{"rear_axle_random_max_ratio", "0.34"},
+          std::pair{"understeer_random_max_s2pm2", "0.002"}, std::pair{"obs_measured_motion", "true"}}) {
+        settings->env_overrides.emplace_back(key, value);
+    }
+    auto scenario_setup = spc::nuplan_scenario_from_json(member(messages[0], "scenario"));
+    auto init = spc::nuplan_init_from_json(messages[1]);
+    auto input = spc::nuplan_step_from_json(messages[2]);
+    REQUIRE(scenario_setup.has_value() && init.has_value() && input.has_value());
+    input->objects.clear();
+    const double dt = scenario_setup->database_interval, wheel_base_m = scenario_setup->wheel_base_m;
+    for (const double speed_mps : {8.0, 14.0, 19.0}) {
+        auto planner = spc::NuplanPlanner::create(kModel, *settings, [](std::span<const float>, bool) {
+            return spc::CosimPolicyStep{.action = {0.0f, 1.0f}, .action_index = 0, .probs = {}, .pools = {}};
+        });
+        REQUIRE(planner.has_value());
+        REQUIRE((*planner)->setup(*scenario_setup).has_value());
+        REQUIRE((*planner)->init(*init).has_value());
+        spc::NuplanStepInput now = *input;
+        spc::NuplanEgoState &ego = now.ego;
+        ego.rear_axle_speed_mps = speed_mps;
+        ego.rear_axle_accel_mps2 = ego.yaw_rate_radps = ego.tire_steering_rad = 0.0;
+        double largest_mps2 = 0.0, last_mps2 = 0.0;
+        for (int step = 0; step < 80; ++step) {
+            auto command = (*planner)->step(now);
+            if (!command) test::note(command.error());
+            REQUIRE(command.has_value());
+            const double steering = ego.tire_steering_rad, speed = ego.rear_axle_speed_mps;
+            ego.x += speed * std::cos(ego.heading) * dt;
+            ego.y += speed * std::sin(ego.heading) * dt;
+            ego.heading += speed * std::tan(steering) / wheel_base_m * dt;
+            ego.rear_axle_accel_mps2 += dt / (dt + 0.2) * (command->accel_mps2 - ego.rear_axle_accel_mps2);
+            ego.rear_axle_speed_mps += ego.rear_axle_accel_mps2 * dt;
+            ego.tire_steering_rad += dt / (dt + 0.05) * command->steering_rate_radps * dt;
+            ego.yaw_rate_radps = ego.rear_axle_speed_mps * std::tan(ego.tire_steering_rad) / wheel_base_m;
+            ego.time_us += std::llround(dt * 1e6);
+            now.iteration += 1;
+            last_mps2 = ego.rear_axle_speed_mps * ego.yaw_rate_radps;
+            largest_mps2 = std::max(largest_mps2, last_mps2);
+        }
+        test::note(std::format("at {:.1f} m/s nuPlan's car corners at {:.3f} m/s^2, at most {:.3f}", ego.rear_axle_speed_mps,
+                               last_mps2, largest_mps2));
+        // the jerk model's wheelbase for this car, 0.6 x 5.176 m, is half a percent longer than nuPlan's 3.089 m
+        CHECK(last_mps2 > 3.95);
+        CHECK(largest_mps2 < 4.05);
+        (*planner)->finish();
+    }
+}
+
 TEST_CASE(the_network_drives_the_scenarios_like_the_reference) {
     const GoldenIndex index = load_index();
     for (const GoldenScenario &scenario : index.scenarios) {

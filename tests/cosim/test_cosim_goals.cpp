@@ -110,6 +110,44 @@ TEST_CASE(a_sliding_window_skips_ahead_when_a_goal_is_passed_without_being_consu
     CHECK(env.pushed.back() == (Window{{40.0f, 0.0f}, {60.0f, 0.0f}, {80.0f, 0.0f}}));
 }
 
+// Turn gates (ours, RouteGoalWindow::set_turn_gates): the second goal is one, where the route turns left out of a road
+// along +x
+TEST_CASE(a_turn_gate_passed_on_another_lane_is_skipped_and_the_others_keep_their_rule) {
+    const auto window_at_the_gate = [](std::vector<spc::RouteGateDirection> gates) {
+        spc::RouteGoalWindow window(spc::route_goals_from_xy({{20.0, 0.0}, {60.0, 0.0}, {72.0, 12.0}, {72.0, 60.0}}, std::nullopt),
+                                    kNumGoals, kGoalRadiusM, true);
+        if (!gates.empty()) window.set_turn_gates(std::move(gates), 2.0);
+        window.window_pushed(1);
+        return window;
+    };
+    const std::vector<spc::RouteGateDirection> gates{{0.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+    spc::RouteGoalWindow gated = window_at_the_gate(gates);
+    CHECK(!gated.is_turn_gate(0) && gated.is_turn_gate(1) && !gated.is_turn_gate(2));
+    CHECK_EQ(gated.goal_radius(0), kGoalRadiusM);
+    CHECK_EQ(gated.goal_radius(1), 2.0);
+    // up to its radius behind it, in the lane to the right, the gate stays the goal; then the turn's exit is
+    CHECK(gated.next_window_start(0, 3, 50.0, -3.5) == std::nullopt);
+    CHECK(gated.next_window_start(0, 3, 61.9, -3.5) == std::nullopt);
+    CHECK(gated.next_window_start(0, 3, 62.1, -3.5) == std::optional<int>(2));
+    CHECK(gated.next_window_start(0, 3, 62.1, -7.0) == std::optional<int>(2));  // two lanes beside it
+    CHECK(gated.next_window_start(0, 3, 62.1, -9.0) == std::nullopt);           // another road
+    CHECK(gated.next_window_start(0, 3, 90.0, -3.5) == std::nullopt);           // a route that comes to it later
+    // reached: the simulator's count, as for every goal
+    CHECK(gated.next_window_start(1, 3, 59.0, 0.0) == std::optional<int>(2));
+    // without gates the reference's rule: 10 m farther along the route's goals
+    spc::RouteGoalWindow plain = window_at_the_gate({});
+    CHECK(!plain.is_turn_gate(1));
+    CHECK_EQ(plain.goal_radius(1), kGoalRadiusM);
+    CHECK(plain.next_window_start(0, 3, 62.1, -3.5) == std::nullopt);
+    bool refused = false;
+    try {
+        plain.set_turn_gates(gates, 2.0);  // it has pushed a window already
+    } catch (const std::invalid_argument &) {
+        refused = true;
+    }
+    CHECK(refused);
+}
+
 TEST_CASE(the_yellow_countdown_runs_from_onset_and_floors_at_one_step) {
     spc::YellowCountdown countdown(2.0, 0.1);
     CHECK((countdown.tick({7}, 10.0) == std::map<int64_t, double>{{7, 2.0}}));

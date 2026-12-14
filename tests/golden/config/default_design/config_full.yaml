@@ -26,7 +26,7 @@ env:
   accel_scale_random_max: 3.0
   steer_limit_random_max_rad: 0.85
   lateral_limit_random_max_mps2: 8.0
-  swerve_jerk_mps3: 15.0
+  swerve_jerk_mps3: null
   grip_circle: true
   rear_axle_random_max_ratio: 0.34
   understeer_random_max_s2pm2: 0.002
@@ -84,6 +84,8 @@ env:
   min_goal_spacing: 20.0
   max_goal_spacing: 200.0
   goal_heading_max_deg: 60.0
+  turn_gate_share: 0.0
+  turn_gate_radius_max: 2.5
   reward_conditioning: true
   reward_randomization: true
   reward_goal: 1.0

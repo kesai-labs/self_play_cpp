@@ -98,3 +98,25 @@ the order they had. Add to the log as the work goes on.
   - *For a new run.* The share of slow episodes costs nothing (`scripts/town_table.py` reads the evaluation's `episode_metrics.csv`)
     and resolves what the infractions of one evaluation cannot: 50 to 430 slow Town07 episodes against 3 to 16 failed ones. The
     direct measure takes 4 minutes of the dev PC for a model (`run_pages.sh`, `scripts/spells_run.sh`, `scripts/standing_table.py`).
+- **The wreck rule and the jams** (2026-12-14, with `k_0169_2000`). That run has the most slow episodes of all sound runs of 300 B:
+  21.8 % in Town07 (the most before was `k_0130_1000`'s 17.4 %) and 15.8 % in Town02, almost all of them without an infraction. Yet
+  it has the fewest infractions of any run with log replay (30, 141,056 km each): the jams cost speed, not safety so far.
+  - *Town02 follows `env.wreck_clear_share`:* 13.4 % (`k_0163_1000`) and 15.8 % (`k_0169_2000`) in the two runs trained with it at 0.75, at
+    most 10.8 % (`k_0148_1000`) in the sound 300 B runs without it. *Town07 does not:* 7.6 and 21.8 % with it, 8.1 and 11.4 % in the
+    two runs that differ from them in it (and, for `k_0169_2000`, in the seed).
+  - *The same 90 scenarios with four models and one program* (6f81515's; Town02 and Town07, seeds 42 to 44, 45 episodes a town;
+    `experiments/scratch/run_0169/` on `bernhard-jaeger-kesai`). Agent-seconds standing per episode, with a free road; behind another car:
+
+    | | wreck rule | car's options | Town02 | Town07 |
+    |---|---|---|---|---|
+    | `k_0162_1000` | no | no | 9; 31 | 141; 285 |
+    | `k_0163_1000` | yes | no | 72; 316 | 44; 123 |
+    | `k_0168_1000` | no | yes | 24; 108 | 234; 184 |
+    | `k_0169_2000` | yes | yes | 146; 447 | 312; 632 |
+
+    Both kinds together, the rule's difference over the 45 scenarios: Town02 +349 +- 146 without and +461 +- 205 with the car's options,
+    Town07 -259 +- 166 and +527 +- 282. The three worst episodes hold about half of each sum.
+  - *Why it may be so, not shown:* with the rule three in four wrecks leave once an agent has waited within 10 m of them, so waiting
+    beside a standing car pays in training. In the evaluation the rule is off and the standing car is mostly another agent that
+    waits as well. One training for each combination; what would tell is `k_0169_2000` trained on for a while with the rule off and,
+    as the control, with it on, and then the 90 scenarios again.

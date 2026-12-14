@@ -99,6 +99,8 @@ int main(int argc, char **argv) {
             {"COSIM_LATERAL_LIMIT_MPS2", ""},    // ours; empty: the reference's 4 m/s^2
             {"COSIM_ACCEL_LIMIT_MPS2", ""},      // ours; empty: the reference's C_acc 1, 2.5 m/s^2
             {"COSIM_GOAL_RADIUS_M", "10"},       // ours; unset: the reference's (cosim_env.cpp kCleanEvalOverrides)
+            {"COSIM_ROUTE_GOAL_LANES", "0"},     // ours; 0: the reference's lane nearest to each route goal
+            {"COSIM_GATE_GOAL_RADIUS_M", ""},    // ours; empty: no turn gates, as in the reference
             {"COSIM_TWO_WHEELER_SIZE_PAD_M", "0"},  // ours; the reference pads a two-wheeler as a walker (0.8)
             // ours; unset: the reference's (cosim_env.hpp)
             {"COSIM_PERCEIVED_SIZE_MARGIN_M", std::format("{:g}", spc::kCosimPerceivedSizeMarginM)},

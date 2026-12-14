@@ -507,6 +507,62 @@ TEST_CASE(corrected_commands_make_alpasims_car_drive_what_the_policys_car_would)
     CHECK_EQ(spc::alpasim_applied_at_handover(0.2, 0.2).steering_rad, 0.0);
 }
 
+// The told lateral limit holds on the road (ours, sim/README.md "The car's options"), with the corrected commands and with
+// the commands as they are: the driver knows that AlpaSim's car does not understeer behind the first and does behind the
+// second, and lets a run that was trained with understeering cars command just what 4 m/s^2 take. AlpaSim's vehicle model
+// in closed loop with a policy that steers ever more to the left.
+TEST_CASE(alpasims_car_corners_at_the_told_limit_with_and_without_the_correction) {
+    spc::TrainerConfig run = golden_run();
+    run.env.brake_limit_random_max_mps2 = {true, 11.0};
+    run.env.lateral_limit_random_max_mps2 = {true, 8.0};
+    run.env.grip_circle = true;
+    run.env.rear_axle_random_max_ratio = {true, 0.34};
+    run.env.understeer_random_max_s2pm2 = {true, 0.002};
+    run.env.obs_measured_motion = true;
+    auto manifest = spc::alpasim_manifest_read(kGolden);
+    REQUIRE(manifest.has_value());
+    const auto scenes = golden_scenes();
+    const auto &[scene_id, bin_name] = scenes.front();
+    auto mode = spc::alpasim_goal_mode_parse("gt_time:5");
+    REQUIRE(mode.has_value());
+    const spc::AlpasimTick first = tick_from_json(gzip_lines(kGolden + "/" + scene_id + ".inputs.jsonl.gz").front());
+    for (const bool correct : {true, false}) {
+        for (const double speed : {10.0, 21.0, 30.0}) {
+            spc::AlpasimDriverSettings settings;
+            settings.goal_mode = *mode;
+            settings.init_step = 17;
+            settings.correct_commands = correct;
+            auto driver = spc::AlpasimDriver::create(
+                run, kGolden + "/" + bin_name, manifest->at(bin_name), settings, [](std::span<const float>, bool) {
+                    return spc::CosimPolicyStep{.action = {0.0f, 1.0f}, .action_index = 0, .probs = {}, .pools = {}};
+                });
+            if (!driver) test::note(driver.error());
+            REQUIRE(driver.has_value());
+            AlpasimCar car{.state = {0.0, speed, 0.0, 0.0, 0.0, 0.0}};
+            spc::AlpasimTick tick = first;
+            tick.actors.clear();
+            double largest = 0.0, last = 0.0;
+            for (int step = 0; step < 120; ++step) {
+                const double yaw = car.state[0];
+                tick.ego.quaternion_wxyz = {std::cos(0.5 * yaw), 0.0, 0.0, std::sin(0.5 * yaw)};
+                tick.ego.velocity_xy_rig = {car.state[1], car.state[2] - 1.59 * car.state[3]};  // the rig: the rear axle
+                tick.ego.yaw_rate = car.state[3];
+                auto command = (*driver)->step(tick);
+                if (!command) test::note(command.error());
+                REQUIRE(command.has_value());
+                car.step(*command);
+                tick.time_now_us += 100'000;
+                last = car.state[1] * car.state[3];
+                largest = std::max(largest, last);
+            }
+            test::note(std::format("{} commands at {:.0f} m/s: AlpaSim's car corners at {:.3f} m/s^2, at most {:.3f}",
+                                   correct ? "corrected" : "plain", car.state[1], last, largest));
+            CHECK(std::fabs(last - 4.0) < 0.05);
+            CHECK(largest < 4.2);
+        }
+    }
+}
+
 TEST_CASE(the_driver_refuses_what_the_teacher_refuses) {
     const spc::TrainerConfig run = golden_run();
     auto manifest = spc::alpasim_manifest_read(kGolden);

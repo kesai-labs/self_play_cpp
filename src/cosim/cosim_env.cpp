@@ -103,6 +103,13 @@ double told_steer_limit_rad(const TrainerConfig &run, double car_limit_rad) {
     return std::clamp(car_limit_rad, constants.steer_limit_random_min_rad, run.env.steer_limit_random_max_rad.value);
 }
 
+// The understeer of a co-simulation's car behind its commands, as a run that was trained with understeering cars gets it
+// (ours): within what training drew; 0 for a run without env.understeer_random_max_s2pm2
+double shadow_understeer_s2pm2(const TrainerConfig &run, double car_understeer_s2pm2) {
+    if (!run.env.understeer_random_max_s2pm2.has_value) return 0.0;
+    return std::min(car_understeer_s2pm2, run.env.understeer_random_max_s2pm2.value);
+}
+
 }  // namespace
 
 std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerConfig &run,
@@ -245,7 +252,8 @@ std::expected<CosimEnvSetup, std::string> cosim_carla_env_setup(const TrainerCon
                                    .conditioning_accel_scale = accel_scale,
                                    .brake_limit_mps2 = settings.brake_limit_mps2.value_or(0.0),
                                    .steer_limit_rad = settings.steer_limit_rad.value_or(0.0),
-                                   .lateral_limit_mps2 = settings.lateral_limit_mps2.value_or(0.0)};
+                                   .lateral_limit_mps2 = settings.lateral_limit_mps2.value_or(0.0),
+                                   .understeer_s2pm2 = 0.0};  // the pedal map's steering takes it out
     setup.agent_slots = agent_slots;
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
@@ -308,7 +316,8 @@ std::expected<CosimEnvSetup, std::string> cosim_nuplan_env_setup(const TrainerCo
                                    .conditioning_accel_scale = kNuplanEgoAccelCapMps2 / constants.accel_long_max,
                                    .brake_limit_mps2 = 0.0,
                                    .steer_limit_rad = told_steer_limit_rad(run, kNuplanMaxSteeringRad),
-                                   .lateral_limit_mps2 = 0.0};
+                                   .lateral_limit_mps2 = 0.0,
+                                   .understeer_s2pm2 = 0.0};  // nuPlan's car is kinematic
     setup.agent_slots = settings.num_agents;
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
@@ -381,7 +390,8 @@ std::expected<CosimEnvSetup, std::string> cosim_alpasim_env_setup(const TrainerC
                                    .conditioning_accel_scale = 1.0,
                                    .brake_limit_mps2 = 0.0,
                                    .steer_limit_rad = told_steer_limit_rad(run, car_limit_rad),
-                                   .lateral_limit_mps2 = 0.0};
+                                   .lateral_limit_mps2 = 0.0,
+                                   .understeer_s2pm2 = shadow_understeer_s2pm2(run, settings.understeer_s2pm2)};
     char error[SIM_ERROR_CAPACITY] = {};
     if (sim_validate_env_config(&setup.env, error, sizeof error) != 0) {
         return std::unexpected(std::format("shadow env settings: {}", error));

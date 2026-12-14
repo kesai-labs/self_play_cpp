@@ -14,10 +14,11 @@ values; the sample budget: `train.total_timesteps` is 375 B since 2026-12-09, ev
 steps, run `k_0117_3000`'s budget and the default since 2026-12-04, and the 75 B replay rows of the default log
 replay), the reference's 1 T, which `config_set_reference_design` leaves alone; and the training data and world: since 2026-12-07 run
 `k_0129_1000`'s log replay and red-light rule (below), since 2026-12-13 run `k_0163_1000`'s cars and wrecks and since 2026-12-14
-run `k_0168_1000`'s car (`config_default_env`: `env.brake_limit_random_max_mps2=11`, `env.accel_scale_random_max=3.0`,
-`env.wreck_clear_share=0.75` and the ten keys of the car's options, below; `SimEnvConfig` by itself keeps the reference's, which
-the simulator's tests start from). `config_set_reference_data` sets all fifteen back to the reference's (`log_replay=false`,
-`red_light_rule=lines`, the `env` keys to `null`, `false` and `0`). The golden files of `tests/golden/config/` pin every default. Parameters that exist only here
+run `k_0168_1000`'s car without `env.swerve_jerk_mps3` (`config_default_env`: `env.brake_limit_random_max_mps2=11`,
+`env.accel_scale_random_max=3.0`, `env.wreck_clear_share=0.75` and nine of the ten keys of the car's options, below;
+`SimEnvConfig` by itself keeps the reference's, which the simulator's tests start from). `config_set_reference_data` sets
+those fourteen and `env.swerve_jerk_mps3` back to the reference's (`log_replay=false`, `red_light_rule=lines`, the `env`
+keys to `null`, `false` and `0`). The golden files of `tests/golden/config/` pin every default. Parameters that exist only here
 go into one of this trainer's own two sections: `RuntimeConfig` (`runtime`) when they change speed or memory and never
 what is trained, `ExtensionConfig` (`extensions`) when they change the model (`extensions.encoder_norm` and
 `extensions.shared_network`) or what the training computes (`extensions.fp8_emulation`,
@@ -75,10 +76,11 @@ acceleration cap of 2.5 m/s², instead of 1.5, and of the range its observation 
 range of the acceleration limit"); a value must be above 1.5 and at most 4, checked in the same two places
 (`tests/env/test_env_config.cpp`). A file without it reads as null.
 
-The ten keys of the car's options (2026-12-13, on by default since 2026-12-14; null or false, the reference; `sim/README.md`, "The
+The ten keys of the car's options (2026-12-13, nine on by default since 2026-12-14; null or false, the reference; `sim/README.md`, "The
 car's options"), each with its default and its range: `env.steer_limit_random_max_rad` (0.85; above 0.55, at most 1.2),
-`env.lateral_limit_random_max_mps2` (8; 4 to 12), `env.swerve_jerk_mps3` (15; 4 to 40; a policy with 16 logits), `env.grip_circle`
-(true; needs `env.brake_limit_random_max_mps2`), `env.rear_axle_random_max_ratio` (0.34; 0.28 to 0.5),
+`env.lateral_limit_random_max_mps2` (8; 4 to 12), `env.swerve_jerk_mps3` (null, reverted to the original 12-action space on
+2026-12-14, kept only for existing 16-action policies and to be removed in the future; 4 to 40; a policy with 16 logits),
+`env.grip_circle` (true; needs `env.brake_limit_random_max_mps2`), `env.rear_axle_random_max_ratio` (0.34; 0.28 to 0.5),
 `env.understeer_random_max_s2pm2` (0.002; 0 to 0.01), `env.steer_lag_random_max_s` and `env.accel_lag_random_max_s` (0.3; 0 to 1),
 `env.steer_offset_random_max_rad` (0.07; 0 to 0.3) and `env.obs_measured_motion` (true); the low end is excluded, checked in the
 same two places. A file without them reads as the reference's car.
@@ -86,6 +88,11 @@ same two places. A file without them reads as the reference's car.
 `env.wreck_clear_share` (0.75; 0, the reference; 2026-12-13) is the share of the wrecks, agents that an infraction stopped, that
 are taken off the road once another agent has waited for them (`sim/README.md`, "Wrecks that are cleared"); a value must be
 in [0, 1], checked in the same two places. Training's self-play alone reads it. A file without it reads as 0.
+
+`env.turn_gate_share` (0, the reference; 2026-12-14) is the share of the turns that one lane alone takes, on the way to a map goal, that
+get a goal of their own at the end of that lane, with a radius of U(2, `env.turn_gate_radius_max`) m (2.5; `sim/README.md`, "Turn
+gates"). The share must be in [0, 1], the radius in [2, 12], and a share above 0 needs `env.num_goals` of 2 or more, checked in the
+same two places. Training's self-play alone reads them. A file without them reads as 0 and 2.5.
 
 `env.human_pose_reward` above 0 (2026-12-09; the reward of a replay ego at the human's logged pose, `sim/README.md`, "The
 human's pose in log replay") needs `extensions.log_replay=true`: without replay workers it would pay nobody

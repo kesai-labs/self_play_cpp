@@ -258,6 +258,41 @@ model in your plan even though it is so cheap. Why?"
     sends six calls at once. Now 8 per rollout. No evaluation shows a refused call (49 logs). Job 15247 passed the whole suite
     on the committed code with this patch (111 tests, and `eval_python_tests` skipped for want of a Python there).
 
+## The lateral limit in the co-simulations
+
+2026-12-14, to a reviewer's note that the user asked about ("Do you agree that this is a bug we should fix?", then "ok fix it").
+Scripts and tables on `bernhard-jaeger-kesai`: `experiments/scratch/understeer_limit/` (`results.txt`).
+
+- **The defect.** In a co-simulation `lateral_command_limit_mps2` allowed told limit x (1 + 0.002 v²), because "a co-simulation does
+  not know how its car understeers". Each of them does: in steady turns the car's own lateral acceleration is 1.00 to 1.03 of the
+  commanded one at every speed there is data for, on nuPlan (a kinematic car; up to 12 m/s), CARLA (the pedal map takes the
+  understeer out; up to 30) and AlpaSim with corrected commands (up to 40). Only AlpaSim with the commands as they are has less,
+  0.94 at 5 m/s to 0.55 at 27 (k = 0.00122). So in the four standard evaluations a run trained with the key could corner harder
+  than it is told, which a training car does only while a steering offset lasts. Runs without the key and every training were not
+  touched. `cut_to_grip` and the comfort metric counted the command as the road's there, which is right: the limit was wrong, not
+  the circle (the note had asked for the circle to follow the limit).
+- **How much.** Commands above the told limit, of the moving ticks in the pages that exist (AlpaSim and nuPlan keep failed scenes
+  only): AlpaSim corrected 0.04 to 0.42 %, at most 4.6 m/s² (told 4); nuPlan 0.28 to 0.56 %, at most 4.9; CARLA 0.009 % on Town13
+  and 0.030 % on longest6 v2, at most 8.0 (told 7), where the circle ends it. The circle took longitudinal command because of it
+  on 120 ticks of 17.7 h on CARLA (median 0.1, at most 0.6 m/s²) and never on AlpaSim or nuPlan. The eight reactive nuPlan
+  scenarios concerned score 0 for `k_0162_1000` too, which has no such headroom. nuPlan's own lateral bound (4.89) does not see
+  it: for a simulated ego the metric reads about 0. On CARLA 66 of longest6 v2's 90 such ticks are within 2 s after a crash.
+- **The fix:** the shadow env is told its car's understeer as it is told its limits (`SimCosimSettings.understeer_s2pm2`): 0 for
+  CARLA, nuPlan and AlpaSim with corrected commands, 0.00122 for AlpaSim without; the special branch is gone, so limit, circle and
+  comfort use one number. The tests drive nuPlan's and AlpaSim's own car models with a policy that steers ever more: 4.02 and 4.00
+  m/s² on the road at every speed, with and without the correction (told 4). 13 copies of the code broken on purpose, the old rule
+  among them, each fail a test (`mutate.py`).
+- **What it does to nuPlan's score:** nothing. `k_0169_2000` on all of Val14 with the fix (on `bernhard-jaeger-kesai`, `run_nuplan.sh`: the
+  databases, maps and city bins are there, 6 to 13 minutes a mode) against the cluster's evaluation without it: reactive 0.9339
+  and 0.9339, 1,113 of 1,118 scenarios equal to the last digit; non-reactive 0.9278 and 0.9274, 1,115 equal, one scenario 0.5 to
+  0.875. No command went over 4.000 m/s²; the limit held one back on 0.04 and 0.02 % of the moving steps, in 9 and 7 scenarios.
+- **CARLA and AlpaSim are not measured.** Route runs of `k_0168_1000` on longest6 v2, driven here with the fixed and the old server
+  (`run_route.sh`), are the same bits until the limit first acts, right after a crash, and then part: 18 against 57 DS on route 28
+  (it left the route a minute later, at walking speed) and 37 against 47 on route 25. That says nothing: on route 24 the limit acted in
+  neither drive and they ended at 16 and 58.
+- **Which numbers are from before:** every evaluation of `k_0166_1000`, `k_0168_1000` and `k_0169_2000` on the cluster, the jobs 15250
+  to 15252 included.
+
 ## The new default and its run, `k_0169_2000`
 
 User, 2026-12-14, after the two sections above: "Ok make 168 the default + 163. Afterwards queue a new run since this is a new
@@ -287,3 +322,36 @@ total setting so we need another training."
 - **What to read in it:** AlpaSim's km per at-fault incident (33 with the rear axle, 13 without), Town13's narrow roads
   (`k_0164_1000` failed there, `k_0168_1000` did not) and its cars behind a turn (`k_0163_1000` passed 91 %), self-play's agents
   that leave the road (`k_0168_1000` had 31 in a million, the others 6 to 13).
+- **What came of it** (2026-12-14: training, nuPlan and self-play in job 15249, 3 h 48 min on `rtx-01`; longest6 v2 15250, Town13 15251;
+  AlpaSim, 15252, was still waiting for a whole node). One training, with another seed than the two it combines, so every
+  difference holds the seed too. The training was sound: value loss at most 0.34, the critic's gradient norm at most 16, final
+  return 5.86 (`k_0163_1000` 6.29, `k_0168_1000` 4.92). Scripts: `experiments/scratch/run_0169/` on `bernhard-jaeger-kesai`.
+
+  | | `k_0169_2000` | `k_0168_1000` | `k_0163_1000` | `k_0162_1000` |
+  |---|---|---|---|---|
+  | nuPlan reactive, non-reactive | 0.9339, 0.9274 | 0.9336, 0.9174 | 0.9349, 0.9273 | 0.9300, 0.9180 |
+  | self-play: infractions (km each), agents off the road | 30 (141,056), 2 | 82 (51,201), 31 | 71 (61,712), 13 | 60 (71,492), 6 |
+  | slow self-play episodes, Town07 and Town02 | 21.8 and 15.8 % | 11.4 and 6.5 % | 7.6 and 13.4 % | 8.1 and 3.8 % |
+  | longest6 v2 DS, route completion | 66.85, 85.8 % | 65.23, 79.1 % | 70.21, 95.0 % | 67.43, 85.8 % |
+  | Town13 route completion, DS, NDS | 48.9 %, 5.42, 10.51 | 45.5 %, 6.49, 12.19 | 56.0 %, 7.93, 16.26 | 44.0 %, 4.88, 10.05 |
+  | Town13 runs completed, off the route | 19, 39 | 13, 45 | 22, 31 | 18, 40 |
+  | Town13's blocking cars passed | 98 of 118, 83 % | 83 of 100, 83 % | 147 of 162, 91 % | 60 of 77, 78 % |
+  | Town13 ends on narrow roads, the other seven's rates give | 8, 14.4 | 9, 11.4 | 12, 20.3 | 6, 11.3 |
+
+  - *No benchmark tells it from its two parents:* against `k_0163_1000` and `k_0168_1000` -0.001 and +0.000 +- 0.004 on nuPlan reactive,
+    +0.000 +- 0.006 and +0.010 +- 0.006 non-reactive, -3.4 +- 3.6 and +1.6 +- 4.2 DS on longest6 v2, -7 +- 12 and +3 +- 9 points of
+    Town13's route completion (ten roads).
+  - *`k_0164_1000`'s weakness on narrow roads is not in it* (`town13/narrow.py`: the scenario types of the item above; a run that ends
+    within 150 m of the trigger fails there. The same count gives `k_0164_1000` 17 against 3.7.)
+  - *Cars behind a turn:* 98 of 118 passed where the rates of the six trainings without the wreck rule give 90.6 at the same places
+    (`k_0163_1000` 138 of 153 against 121). Of the two places that `k_0163_1000` had gained one came again: road 2 at metre 2,955, 5
+    of 5 (5 of 6; the six without the rule 5 of 29), but not road 9 at metre 1,668, 0 of 6 (4 of 6; 1 of 30).
+  - *Self-play:* the fewest infractions of any run with log replay, though `k_0165_1000`'s 37 are within the counting error, and
+    `k_0168_1000`'s agents off the road were that training's. But its cars jam more than any sound 300 B run's: `selfplay_loss.md`,
+    "The wreck rule and the jams".
+- **`env.swerve_jerk_mps3` reverted to `null` by default later on 2026-12-14** (user: "About the action space I do not remember
+  approving a change in action space this must have slipped through.", then "Ok revert to the original action space. I guess only
+  by default for now to not brake existing policies but make a note that we remove this feature in the future."). `config_default_env`
+  keeps the other nine keys of `k_0168_1000`'s car and leaves `env.swerve_jerk_mps3` at `null` (12 actions); the option remains
+  temporarily so `k_0167_1000`, `k_0168_1000` and `k_0169_2000` still load, and is marked for removal (`AGENTS.md` section 12,
+  `docs/decisions.md`).

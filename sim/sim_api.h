@@ -273,6 +273,7 @@ typedef struct SimTestAgentGoals {
     int goal_count, current_goal_idx;
     float x[SIM_TEST_GOAL_CAPACITY], y[SIM_TEST_GOAL_CAPACITY], z[SIM_TEST_GOAL_CAPACITY];
     int lane[SIM_TEST_GOAL_CAPACITY];
+    unsigned int turn_gate_slots; /* bit k: slot k holds a turn gate (SimEnvConfig.turn_gate_share) */
 } SimTestAgentGoals;
 void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimTestAgentGoals *goals);
 /* Measurement hook (tests/env/replay_audit.cpp, mode redlights): a sub-environment's traffic controls as its current
@@ -672,6 +673,12 @@ typedef struct SimCosimSettings {
      * env.lateral_limit_random_max_mps2 one from 4 up to the key's */
     double steer_limit_rad;
     double lateral_limit_mps2;
+    /* understeer_s2pm2 (ours): how the other simulator's car understeers behind the commands it gets, k in s^2/m^2: it
+     * turns 1 / (1 + k v^2) as tightly as commanded. The policy is not told; the lateral limit, the grip circle and the
+     * comfort thresholds count what the car has on the road, so a command may be 1 + k v^2 times as large. 0: the car
+     * drives what is commanded, the only value without env.understeer_random_max_s2pm2; with that key a value up to the
+     * key's */
+    double understeer_s2pm2;
 } SimCosimSettings;
 /* sim_vec_env_create with co-sim settings (checked like drive.py:189-194 and 282-294). The simulator allocates the
  * partner slots when it creates a sub-environment (init -> set_active_agents), so they cannot be set afterwards. */
@@ -728,6 +735,14 @@ int sim_cosim_set_traffic_light_lines(SimVecEnv *vec, int count, const int *indi
 int sim_cosim_set_agent_goals(SimVecEnv *vec, int agent_idx, int count, const float *gx, const float *gy,
                               const float *gz, const float *gdir_x, const float *gdir_y, char *error,
                               size_t error_capacity);
+/* Ours: the lanes of the goals that sim_cosim_set_agent_goals gave the agent last, in place of the ones it found by
+ * position (count: all of them; a road element's index, -1 keeps the goal's lane). The lane-distance columns of the
+ * observation lead to the current goal's lane. Refuses an index that is no drivable lane. */
+int sim_cosim_set_agent_goal_lanes(SimVecEnv *vec, int agent_idx, int count, const int *lanes, char *error,
+                                   size_t error_capacity);
+/* Ours: the distance at which the agent's goals count as reached from now on, m, which its observation shows as the
+ * goal-radius coefficient; within [goal_radius_min, goal_radius_max] of SimCosimConstants. A reset draws it anew. */
+int sim_cosim_set_agent_goal_radius(SimVecEnv *vec, int agent_idx, float radius_m, char *error, size_t error_capacity);
 /* vec_get_agent_goal_progress: the goal an agent heads for and its goal count (equal: the window is consumed). */
 int sim_cosim_agent_goal_progress(const SimVecEnv *vec, int agent_idx, int *current_goal_idx, int *goal_count,
                                   char *error, size_t error_capacity);

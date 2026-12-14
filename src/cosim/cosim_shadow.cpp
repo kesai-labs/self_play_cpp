@@ -2,6 +2,7 @@
 
 #include "cosim/cosim_npz.hpp"
 #include "cosim/cosim_numeric.hpp"
+#include "cosim/cosim_route_lanes.hpp"
 #include "env/env_config.hpp"
 #include "eval/eval_config.hpp"
 #include "eval/eval_report.hpp"
@@ -173,6 +174,19 @@ std::expected<CosimSettings, std::string> cosim_settings_from_environment(const 
         }
         settings.goal_radius_m = *value;
     }
+    auto route_goal_lanes = env_flag("COSIM_ROUTE_GOAL_LANES", "0");
+    if (!route_goal_lanes) return std::unexpected(route_goal_lanes.error());
+    settings.route_goal_lanes = *route_goal_lanes;
+    // not in the reference: unset or empty is no gates (ShadowEgo::create checks the range)
+    if (const std::string radius = environment("COSIM_GATE_GOAL_RADIUS_M").value_or(""); !radius.empty()) {
+        auto value = python_float(radius);
+        if (!value) return std::unexpected(std::format("COSIM_GATE_GOAL_RADIUS_M: {}", value.error()));
+        if (!(std::isfinite(*value) && *value > 0.0)) {
+            return std::unexpected(
+                std::format("COSIM_GATE_GOAL_RADIUS_M must be a positive number of metres, got '{}'", radius));
+        }
+        settings.gate_goal_radius_m = *value;
+    }
     auto pad = python_float(environment("COSIM_VRU_SIZE_PAD_M").value_or("0.8"));
     if (!pad) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M: {}", pad.error()));
     if (!(*pad >= 0.0)) return std::unexpected(std::format("COSIM_VRU_SIZE_PAD_M must be >= 0, got {}", *pad));
@@ -276,11 +290,18 @@ std::expected<std::unique_ptr<ShadowEgo>, std::string> ShadowEgo::create(const s
                              .goal_radius_m = settings.goal_radius_m,
                              .perceived_size_margin_m = settings.perceived_size_margin_m,
                              .standstill_jerk_deadband_mps3 = settings.standstill_jerk_deadband_mps3};
-    if (auto checked = cosim_carla_env_setup(shadow->run_config_, check); !checked) {
-        return std::unexpected(checked.error());
-    }
+    auto checked = cosim_carla_env_setup(shadow->run_config_, check);
+    if (!checked) return std::unexpected(checked.error());
     shadow->agent_slots_ = shadow->run_config_.env.max_agents_per_env;  // ShadowEgo.num_agents
     sim_cosim_constants(&shadow->constants_);
+    if (settings.gate_goal_radius_m) {
+        const double gate_m = *settings.gate_goal_radius_m, others_m = checked->env.goal_radius;
+        if (gate_m < shadow->constants_.goal_radius_min || gate_m > others_m) {
+            return std::unexpected(std::format(
+                "COSIM_GATE_GOAL_RADIUS_M={} must be from {:g} m, the smallest trained goal radius, to the other goals' {:g} m",
+                python_float_repr(gate_m), shadow->constants_.goal_radius_min, others_m));
+        }
+    }
     if (policy) shadow->policy_ = std::move(*policy);
     return shadow;
 }
@@ -388,6 +409,30 @@ std::expected<void, std::string> ShadowEgo::init_route(const CosimRoute &route) 
     for (const auto &point : dense_plan_xy_) {
         const auto [bx, by] = transform_.loc_to_bin(point[0], point[1]);
         dense_route_bin_xy.push_back({bx, by});
+    }
+    if (settings_.route_goal_lanes || settings_.gate_goal_radius_m) {
+        const RoutePath path = route_path(dense_route_bin_xy);
+        const std::vector<double> goal_arcs_m = route_goal_arcs(path, route_goals_);
+        if (settings_.route_goal_lanes) {
+            std::vector<int> lanes = route_goal_lanes(path, goal_arcs_m, *town_map);
+            std::println("[opengigaflow_agent] route_goal_lanes=1: {} of {} route goals belong to the lane the route drives "
+                         "on past them, the others to the one nearest to them",
+                         lanes.size() - static_cast<size_t>(std::count(lanes.begin(), lanes.end(), -1)), lanes.size());
+            goal_window_->set_goal_lanes(std::move(lanes));
+        }
+        if (settings_.gate_goal_radius_m) {
+            goal_window_->set_turn_gates(route_goal_gates(path, goal_arcs_m, *town_map), *settings_.gate_goal_radius_m);
+            int gate_count = 0;
+            for (int g = 0; g < static_cast<int>(route_goals_.size()); ++g) {
+                gate_count += goal_window_->is_turn_gate(g) ? 1 : 0;
+                goal_radii_m_.push_back(static_cast<float>(goal_window_->goal_radius(g)));
+            }
+            std::println("[opengigaflow_agent] gate_goal_radius_m={}: {} of {} route goals are turn gates, where the route "
+                         "leaves the lane beside it; they count as reached at this distance, the others at {} m, and the "
+                         "policy is told the current goal's",
+                         python_float_repr(*settings_.gate_goal_radius_m), gate_count, route_goals_.size(),
+                         python_float_repr(goal_radius));
+        }
     }
     line_overrides_ = carla_light_stop_line_overrides(route.lights, light_map_, transform_, *town_map, dense_route_bin_xy);
     char error[SIM_ERROR_CAPACITY] = {};
@@ -953,6 +998,10 @@ std::vector<NpyArray> ShadowEgo::world_log_arrays() const {
     arrays.push_back(npy_array("stop_signs", "<f4",
                                {static_cast<int64_t>(stop_sign_lines_.headings.size()), 6}, stop_sign_lines_.lines));
     arrays.push_back(npy_array("dense_route", "<f4", {static_cast<int64_t>(dense_plan_xy_.size()), 2}, dense_route));
+    // ours, only with CosimSettings::gate_goal_radius_m: the distance at which each of route_goals counts as reached, m
+    if (!goal_radii_m_.empty()) {
+        arrays.push_back(npy_array("goal_radii", "<f4", {static_cast<int64_t>(goal_radii_m_.size())}, goal_radii_m_));
+    }
     return arrays;
 }
 

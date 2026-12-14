@@ -156,6 +156,16 @@
 #                              beside the route's. Within the [2, 12] every run draws it from: the policy server refuses
 #                              the rest before a CARLA server starts. Another value than the default names the results
 #                              folder: _goalradius<value>. run_info.txt: goal_radius_m
+#   COSIM_ROUTE_GOAL_LANES (0) 1 = each route goal belongs to the lane the route drives on just past it, 0 = to the lane
+#                              the simulator finds nearest to it, the reference's way, which names a wrong lane or none for
+#                              one goal in seven on Town13 (src/cosim/README.md, "Goal lanes and turn gates"). 1 names the
+#                              results folder: _routelanes. run_info.txt: route_goal_lanes
+#   COSIM_GATE_GOAL_RADIUS_M   (empty: no gates) the distance in m at which a turn gate counts as reached, told to the
+#                              policy while the gate is its goal: the route goal where the route leaves the lane beside it,
+#                              so that only the route's lane follows the route (src/cosim/README.md, "Goal lanes and turn
+#                              gates"). COSIM_GOAL_RADIUS_M then holds for the other goals. From 2, the smallest trained
+#                              radius, to COSIM_GOAL_RADIUS_M: the policy server refuses the rest. It names the results
+#                              folder: _gate<value>. run_info.txt: gate_goal_radius_m
 #   COSIM_STATIC_PROPS (longest6: 0; town13_val: 1)
 #                              1 = the agent also sends the static props on a driving lane (a construction site's
 #                              warning sign and cones) as standing partners (not in the reference; cosim/carla_agent.py).
@@ -345,6 +355,15 @@ if ! [[ "$COSIM_GOAL_RADIUS_M" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$COSIM_GOAL_RAD
     echo "COSIM_GOAL_RADIUS_M=\"$COSIM_GOAL_RADIUS_M\" must be a positive number of metres (unset: $DEFAULT_GOAL_RADIUS_M)"
     exit 1
 fi
+COSIM_ROUTE_GOAL_LANES=${COSIM_ROUTE_GOAL_LANES:-0}
+case "$COSIM_ROUTE_GOAL_LANES" in 0|1) ;; *) echo "COSIM_ROUTE_GOAL_LANES=\"$COSIM_ROUTE_GOAL_LANES\" must be 0 or 1"; exit 1 ;; esac
+# empty: unset, no gates; the server checks a value against the trained radii and COSIM_GOAL_RADIUS_M
+if [ -z "${COSIM_GATE_GOAL_RADIUS_M:-}" ]; then
+    unset COSIM_GATE_GOAL_RADIUS_M
+elif ! [[ "$COSIM_GATE_GOAL_RADIUS_M" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$COSIM_GATE_GOAL_RADIUS_M" =~ ^0+([.]0+)?$ ]]; then
+    echo "COSIM_GATE_GOAL_RADIUS_M=\"$COSIM_GATE_GOAL_RADIUS_M\" must be a positive number of metres (unset: no turn gates)"
+    exit 1
+fi
 OBS_HTML=${OBS_HTML:-1}   # 1|failures: replay pages of the failed route runs; all: every route run; 0: none
 case "$OBS_HTML" in 1) OBS_HTML=failures ;; 0|failures|all) ;; *) echo "OBS_HTML=\"$OBS_HTML\" must be 0, 1, failures or all"; exit 1 ;; esac
 REPORT=${REPORT:-0}
@@ -433,6 +452,8 @@ TAG=$TAG${COSIM_BRAKE_LIMIT_MPS2:+_brake$COSIM_BRAKE_LIMIT_MPS2}${COSIM_STEER_LI
 TAG=$TAG${COSIM_LATERAL_LIMIT_MPS2:+_lateral$COSIM_LATERAL_LIMIT_MPS2}
 [ "$COSIM_ACCEL_LIMIT_MPS2" = "$DEFAULT_ACCEL_LIMIT_MPS2" ] || TAG=${TAG}_accel$COSIM_ACCEL_LIMIT_MPS2
 [ "$COSIM_GOAL_RADIUS_M" = "$DEFAULT_GOAL_RADIUS_M" ] || TAG=${TAG}_goalradius$COSIM_GOAL_RADIUS_M
+[ "$COSIM_ROUTE_GOAL_LANES" = "0" ] || TAG=${TAG}_routelanes
+TAG=$TAG${COSIM_GATE_GOAL_RADIUS_M:+_gate$COSIM_GATE_GOAL_RADIUS_M}
 [ "$COSIM_STATIC_PROPS" = "$DEFAULT_STATIC_PROPS" ] || TAG=${TAG}_$([ "$COSIM_STATIC_PROPS" = "1" ] || echo no)staticprops
 [ "$COSIM_PARKED_CARS" = "$DEFAULT_PARKED_CARS" ] || TAG=${TAG}_$([ "$COSIM_PARKED_CARS" = "1" ] || echo no)parkedcars
 [ "$COSIM_OPEN_DOORS" = "0" ] && TAG=${TAG}_nodoors
@@ -452,6 +473,7 @@ mkdir -p "$OUT/routes" "$OUT/aggregate"
     echo "port_base $PORT_BASE"
 } > "$OUT/run_info.txt"
 echo "Results -> $OUT"
+name_result_folder "$OUT"
 
 export COSIM_SERVER_BINARY=$SPC_COSIM_SERVER
 export COSIM_LEADERBOARD=2  # the agent's Leaderboard 2.0 part

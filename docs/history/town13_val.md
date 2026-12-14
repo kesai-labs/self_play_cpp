@@ -2020,8 +2020,8 @@ afterward you can queue a third eval of that model."
     table come from the throttle alone. Scripts: the session's scratchpad.
   - On wandb the run's `final_eval/longest6_v2_DS` (69.04) and `final_eval/town13_val_DS` (5.97) are the jobs told 6.1,
     as designed; the ones at 2.5 (71.26, 5.40) are in the run's `eval/` only.
-  - Raising the training's comfort threshold instead was tried before: `k_0147_1000` (4.05 m/s², 100 B) drove faster
-    and half as safe (longest6 v2 57.15 against 73.62), and the setting was removed.
+  - Raising the training's comfort thresholds for braking and cornering was tried before: `k_0147_1000` (4.05 m/s², 100 B)
+    drove faster and half as safe (longest6 v2 57.15 against 73.62), and the settings were removed. The gas kept its 3 m/s².
 - **A cap of 2.95 m/s²** (user, 2026-12-12: "what is the higest limit where the policy would stay within the comfort
   limit automatically?", then "Ok start a run with that"): `k_0162_1000` on longest6 v2 (job 15088, rtx-06) and Town13
   (job 15089, rtx-00), submitted at 14:18 from the tree `accel_range` (its 40 files checked), so that against jobs 15034
@@ -2315,7 +2315,9 @@ behavior?" Scripts and data: `experiments/scratch/blocked_turns/` on `jaeger-hom
   the median; at the other 280 the run ended (the 255, 23 that backed up, 2 others). Six places hold 267 of the 280: routes 0
   and 10 at metre 851 (94 of 96 fail), 1 and 11 at 1,767 (45 of 45), 9 and 19 at 1,668 (52 of 53), 2 and 12 at 2,955 (30 of
   45) and at 569 (34 of 95), 4 and 14 at 899 (12 of 93).
-- **The lane decides with it** (`split.py`, `turns.py`): right turns are taken
+- **The lane decides with it** (`split.py`, `turns.py`; corrected on 2026-12-14: the two rows compare different junctions, and at the
+  three where nearly every run fails parked cars beside the blocking car decide; "Turn gates, the goals' lanes, ..." below): right
+  turns are taken
 
   | The ego comes in | street free | a vehicle stands in it |
   |---|---|---|
@@ -2409,3 +2411,103 @@ behavior?" Scripts and data: `experiments/scratch/blocked_turns/` on `jaeger-hom
   and one skipped there (`eval_python_tests`, run on the dev PC: 361 passed, 3 skipped); three epochs that name no setting
   record 11, 3 and 0.75 for the three `env` keys; `k_0151_1000`, whose settings lack them, drives the same 250 self-play
   episodes in the program of before and the new one.
+
+## Turn gates, the goals' lanes, and the parked cars beside a blocked turn (2026-12-14)
+
+User: "Instead of shrinking COSIM_GOAL_RADIUS_M=5 everywhere (which broke longest6_v2 obstacle bypassing), keep 10 m on straight
+multi-lane cruising segments and place a tighter (3–4 m) pre-junction gate goal on the mandatory turn-connector entry lane whenever
+the route changes road/heading at an upcoming junction (both in CARLA route generation and in self-play route-goal sampling). This
+sounds like a good idea. Can you implement it and test it?" Built as options that are off: `COSIM_ROUTE_GOAL_LANES` and
+`COSIM_GATE_GOAL_RADIUS_M` (`src/cosim/README.md`, "Goal lanes and turn gates", with the lanes by radius), `env.turn_gate_share`
+(`sim/README.md`, "Turn gates"). Scripts and data: `experiments/scratch/gate_goals/` on `jaeger-home` and on the cluster, where the
+trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `cluster/gate_goals.patch`) and `gate_exit` (with
+`cluster/gate_exit.patch`); checks 15303 and 15319, 91 of 91 CPU tests each.
+
+- **What came out.** The gates bring the ego into the route's lane and no score moves with them. On the way there the goals' lanes turned
+  out wrong at 76 of Town13's 838 junction entries and 36 of longest6's 546, and correcting them helps longest6. And the turns that the
+  wrong lane was blamed for fail for another reason: parked cars beside the blocking car.
+- **2 m, not 3 to 4:** told 3 m for every goal, 11 to 31 % of `k_0162_1000`'s approaches to such a turn were in another lane 10 m before
+  it, told 4 or 5 m 24 to 37 %, told 2 m 4 to 8 %.
+- **The arms:** all routes and three seeds each, everything else as the jobs set it; route completion, DS (and NDS) with the job:
+
+  | Goals (beside the jobs' defaults) | longest6 v2, `k_0163_1000` | longest6 v2, `k_0169_2000` | Town13, `k_0163_1000` | Town13, `k_0169_2000` |
+  |---|---|---|---|---|
+  | 5 m, the runs' standard jobs | 95.0 %, DS 70.2 (15153) | 85.8 %, 66.9 (15250) | 56.0 %, 7.9, NDS 16.3 (15154) | 48.9 %, 5.4, 10.5 (15251) |
+  | the same from the arms' own tree | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | running (15352) | running (15351) |
+  | 5 m, goal lanes | 96.7 %, 71.9 (15306) | 91.5 %, 72.7 (15314) | running (15308) | running (15350) |
+  | 10 m, goal lanes | 96.6 %, 72.8 (15307) | 92.1 %, 72.5 (15313) | | |
+  | 10 m, goal lanes, gates of 2 m | 97.4 %, 69.6 (15305) | 94.5 %, 75.6 (15309) | 52.9 %, 6.9, 13.5 (15304) | running (15343) |
+  | 5 m, goal lanes, gates of 2 m, parked cars within 12 m | | | running (15346) | running (15347) |
+
+  Over both models on longest6 v2, with the standard error over the routes: the three arms with the goals' lanes against the mean of the
+  standard job and the control +4.2 +- 1.7 points of route completion and +3.5 +- 1.7 DS (the control itself against the standard job
+  +0.4 +- 0.5 and +0.9 +- 0.9); 10 m against 5 m, both with the lanes, +0.3 +- 1.6 and +0.4 +- 2.2; the gates at 10 m +1.6 +- 1.0 and
+  -0.1 +- 1.6. So the route completion that 5 m cost there (above) goes with the goals' lanes, not with the radius, and the gates
+  change nothing that shows there. On Town13 10 m with gates gains nothing as long as all parked cars are sent: -3.2 +- 4.1 points.
+
+- **The three junctions that nearly every run fails have parked cars beside the blocking car** (user: "I thought the newest policy know
+  that cars can start moving once they get closer (or disappear rather) and therefore don't have a problem with a blocking car
+  anymore?"). It is so but there. All of BlockedIntersection's cars met in the standard Town13 jobs of eight models
+  (`parked_split.py`; a car counts as beside when it stands in the first 50 m of the street behind the turn, next to the route's
+  lane):
+
+  | | no parked cars beside it (32 junctions) | parked cars beside it (3 junctions) |
+  |---|---|---|
+  | `k_0163_1000` and `k_0169_2000`, from the route's lane | 224 of 226 passed | 0 of 3 |
+  | the same, from another lane | 17 of 18 | 4 of 33 |
+  | the six models without the rule for wrecks, from the route's lane | 310 of 327 | 0 of 4 |
+  | the same, from another lane | 49 of 82 | 1 of 81 |
+
+  The three are routes 0 and 10 at metre 884, 1 and 11 at 1,812 and 9 and 19 at 1,720 (the scenarios' triggers are at 851, 1,767
+  and 1,668). Their streets have parking lanes on both sides with 5 or 6 cars in the first 50 m, sent since 2026-12-11
+  (`COSIM_PARKED_CARS`). They are also entered in the wrong lane, which is why "Blocked turns" above took the lane for the reason.
+- **In closed loop** (dev PC, `k_0163_1000`, route 0 from its start past metre 884, seeds 0 to 2; `local/hide_test.sh`): with the 14
+  parked cars within 60 m of the street's beginning left in CARLA but not sent, the ego gets past in 3 of 3 drives with the gates and in 3 of 3
+  with the standard settings, where it comes in the lane beside: in four it stands 7 to 8 s, 6 to 7 m behind the car, until that is
+  gone, in two it drives around it. With them sent it was 0 of 7 with the standard settings and 3 of 10 with the gates: it turns in,
+  stands a few seconds or not at all, backs out and leaves. With them sent only within 12 m of the ego, 4 of 4 drives get past
+  (standard settings, seeds 0 to 3). No hidden car was hit.
+- **At the other two junctions the parked cars are not the only cause** (standard settings, seed 0; `local/hide_test2.sh`,
+  `near_test2.sh`): `k_0163_1000` on route 1 and `k_0169_2000` on route 9 got past with them not sent and failed with them sent only
+  within 12 m, and in the two that failed no parked car was in sight when the ego left (`local/seen.py`). `k_0169_2000` turned away from
+  the car in both drives and came back round in one. At metre 1,720 the goal at the turn's exit also gets another approach's connector,
+  which the lanes reach after 1.25 km; but so it does at five junctions that the two models pass (18 of 18; `site_table.py`). At
+  1,812 the goals' lanes are right. All three streets have parking lanes and a mouth of two 3 m lanes between kerb islands, in which
+  the car stands; no other of the 35 junctions has (`site_controls.py`, `draw.py`).
+- **The goals' lanes corrected, 12 m, and gates at 10 m** (`local/combo_test.sh`, seed 0): both failed, from the route's lane. A radius of
+  10 m counts the goal behind the turn as reached a second after the gate, when the ego decides; in the drive of route 1 that got past
+  it was still the goal. So the test of a tight radius there (two items below) was made where the parked cars decide. With 5 m for every
+  goal and no gates `k_0169_2000` took the turn at metre 1,720, and `k_0163_1000` came to 1,812 in the lane beside and left.
+- **The junctions alone, on the cluster** (`cluster/submit_junctions.sh`, `junction_result.py`; routes 0, 1, 9, 10, 11 and 19, three
+  seeds, 18 minutes a job, the goals' lanes corrected; jobs 15335 to 15340, 15348 and 15349). Turns taken of 6:
+
+  | Goals | Parked cars | Model | metre 884 | 1,720 | 1,812 |
+  |---|---|---|---|---|---|
+  | the standard jobs (5 m, lanes as they were) | all | `k_0163_1000`, `k_0169_2000` | 0, 0 | 4, 0 | 0, 0 |
+  | 5 m | within 12 m | the same | 6, 6 | 6, 6 | 0, 2 |
+  | 5 m, gates of 2 m | within 12 m | the same | 6, 6 | 6, 6 | 5, 0 |
+  | 10 m, gates of 2 m, 2 m for the goal behind one | within 12 m | the same | 6, 6 | 5 (one had not come there), 6 | 6, 0 |
+  | 5 m, gates of 2 m | all | the same | 1, 0 | 0, 0 | 0, 0 |
+
+  With the same goals the parked cars alone decide: 1 of 36 turns taken with all of them sent, 29 of 36 with those within 12 m. So with
+  the parked cars out of sight and the goals' lanes right both models take the turns at 884 and 1,720. At 1,812 `k_0163_1000`
+  needs the gate (11 of 12 against 0 of 6), and `k_0169_2000` drives on from the route's lane, with nothing but the car in sight
+  and without standing, 0 of 12 with the gate and 2 of 6 without. Locally 5 m with gates took 6 of 6 at 1,812 (`k_0163_1000`) and 1,720
+  (`k_0169_2000`), after 3 to 6 s behind the car. A radius of its own for the goal behind the gate is not needed when all have 5 m.
+  The whole benchmark with 5 m, gates, the lanes and 12 m: jobs 15346 and 15347. (15329 to 15334 were cancelled before they started;
+  15328, 15341, 15342, 15344 and 15345 ended at once, no CARLA port range being free on their node: it has four, and a Town13 job of 39
+  workers holds two.)
+- **Why parked cars do that is not measured.** In training the rule that lets wrecks leave holds in self-play alone, where nothing is
+  parked; in log replay, where streets have parked cars, a vehicle that stands in the lane stands as long as it did in the log.
+- **At those junctions the gates** bring the ego into the route's lane and it leaves from there: in job 15304 1 of 16 approaches took
+  the turn (30 runs done).
+- **Tried and dropped: a tight radius for the goal behind the gate,** the turn's exit (`COSIM_GATE_EXIT_RADIUS_M`,
+  `cluster/gate_exit.patch`). At 10 m that goal counts as reached a second after the gate, so nothing holds the ego to the turn. At
+  2 m it took the turn at metre 884 in 0 of 3 drives (without 1 of 3, the same seeds): it reaches the exit behind the standing car and
+  leaves from there. `k_0162_1000`, told 2 m for every goal, took the one at metre 1,720 from its lane 0 of 5 times.
+- **Self-play.** `k_0169_2000`, trained without gates, reaches 98.0 +- 0.4 % of 1,467 gates in self-play and the goal behind them in
+  99.4 %, so a training with them has little to teach. None was run. Checked: twelve epochs with a share of 1 on the dev PC
+  (explained variance 0.98).
+- **Corrected in "Blocked turns" above:** "The lane decides with it" compares different junctions, and "The told goal radius does not
+  change the lane it comes in" counted the three junctions above, whose goals had no lane of their own: at turns whose goal has its
+  lane 8 % come in another lane at 2 m and 59 % at 10 m.

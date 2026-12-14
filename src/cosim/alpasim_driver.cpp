@@ -193,7 +193,10 @@ std::expected<std::unique_ptr<AlpasimDriver>, std::string> AlpasimDriver::create
                                                                    .scenario_length = kAlpasimScenarioLength,
                                                                    .dt = kAlpasimControlDt,
                                                                    .partner_split_length_m = settings.partner_split_length_m,
-                                                                   .ego_length_m = driver->ego_length_});
+                                                                   .ego_length_m = driver->ego_length_,
+                                                                   .understeer_s2pm2 = settings.correct_commands
+                                                                                           ? 0.0
+                                                                                           : kAlpasimUndersteerS2pm2});
     if (!setup) return std::unexpected(setup.error());
     driver->env_setup_ = std::move(*setup);
     const ObservationLayout layout = observation_layout(driver->env_setup_.env);
@@ -467,16 +470,7 @@ std::expected<void, std::string> AlpasimDriver::advance(const std::array<float, 
 }
 
 namespace {
-// AlpaSim's vehicle model (VehicleModel.Parameters at b04a6ad)
-constexpr double kAlpasimWheelbase = 2.85, kAlpasimRearAxleToCg = 1.59, kAlpasimMass = 2014.4;
-constexpr double kAlpasimFrontStiffness = 2.0 * 93534.5, kAlpasimRearStiffness = 2.0 * 176162.1;  // N/rad an axle, two tyres
-constexpr double kAlpasimLagSeconds = 0.1, kAlpasimSubstep = 0.01;                               // ten substeps a control step
-constexpr double kAlpasimSlipFromSpeed = 5.0;  // m/s: below it the model is kinematic
-// steering angle = curvature * (wheelbase + this * speed^2) in a steady turn, s^2/m
-constexpr double kAlpasimUndersteer
-    = kAlpasimMass
-      * (kAlpasimRearAxleToCg * kAlpasimRearStiffness - (kAlpasimWheelbase - kAlpasimRearAxleToCg) * kAlpasimFrontStiffness)
-      / (kAlpasimWheelbase * kAlpasimFrontStiffness * kAlpasimRearStiffness);
+constexpr double kAlpasimLagSeconds = 0.1, kAlpasimSubstep = 0.01;  // its two lags, ten substeps a control step
 // The share of its way to the command that a lag goes in a control step: ten midpoint steps.
 constexpr double kAlpasimLagGain = [] {
     const double step = kAlpasimSubstep / kAlpasimLagSeconds;
@@ -488,13 +482,14 @@ constexpr double kAlpasimLagGain = [] {
 
 AlpasimAppliedCommand alpasim_applied_at_handover(double forward_speed, double yaw_rate) {
     if (forward_speed <= 0.25) return {};
-    return {.steering_rad = std::atan(yaw_rate / forward_speed * kAlpasimWheelbase), .accel_mps2 = 0.0};
+    return {.steering_rad = std::atan(yaw_rate / forward_speed * kAlpasimWheelbaseM), .accel_mps2 = 0.0};
 }
 
 AlpasimCommand alpasim_correct_command(const AlpasimCommand &wanted, double forward_speed, AlpasimAppliedCommand &applied) {
-    const double curvature = std::tan(wanted.steering_rad) / kAlpasimWheelbase;
-    const double slip = forward_speed >= kAlpasimSlipFromSpeed ? kAlpasimUndersteer * forward_speed * forward_speed : 0.0;
-    const double steering = curvature * (kAlpasimWheelbase + slip);
+    const double curvature = std::tan(wanted.steering_rad) / kAlpasimWheelbaseM;
+    const double slip =
+        forward_speed >= kAlpasimSlipFromSpeed ? kAlpasimUndersteerRadPerMps2 * forward_speed * forward_speed : 0.0;
+    const double steering = curvature * (kAlpasimWheelbaseM + slip);
     const AlpasimCommand command{
         .steering_rad = std::clamp(applied.steering_rad + (steering - applied.steering_rad) / kAlpasimLagGain, -0.78, 0.78),
         .accel_mps2 = std::clamp(applied.accel_mps2 + (wanted.accel_mps2 - applied.accel_mps2) / kAlpasimLagGain, -8.0, 6.0)};

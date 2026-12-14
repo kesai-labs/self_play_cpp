@@ -273,6 +273,7 @@ fi
     done
 } > "$OUT/run_info.txt"
 echo "Results -> $OUT"
+name_result_folder "$OUT"
 
 # own port window per job (100 ports; the 8-GPU topology takes 86), so evaluations sharing a node never meet, and one
 # whose every port binds: AlpaSim's own port test misses a port held on another address (scripts/eval/alpasim_port_window.py)

@@ -75,7 +75,7 @@ _Static_assert(sizeof(Log) % sizeof(float) == 0, "Log must hold only floats");
 #define SIM_USE_EXACT_EPISODE_SEED 0 /* eval_mode and eval_scenario_seeds only */
 /* cosim_partner_slots, cosim_eval_semantics and conditioning_accel_scale (drive.py defaults) of every environment but
  * a co-sim's; the limits behind them at the reference's values */
-static const SimCosimSettings SIM_NO_COSIM = {0, 0, SIM_CONDITIONING_ACCEL_SCALE, 0.0, 0.0, 0.0};
+static const SimCosimSettings SIM_NO_COSIM = {0, 0, SIM_CONDITIONING_ACCEL_SCALE, 0.0, 0.0, 0.0, 0.0};
 /* env.brake_limit_random_max_mps2 is above -ACCEL_LONG_LIMIT[0] and at most this (twice what a car's tyres give) */
 #define SIM_BRAKE_LIMIT_RANDOM_MAX_CEILING_MPS2 20.0
 /* env.accel_scale_random_max is above C_acc's reference top (REWARD_BOUNDS) and at most this: 4 x 2.5 m/s^2 = 10 m/s^2,
@@ -426,6 +426,18 @@ int sim_validate_env_config(const SimEnvConfig *config, char *error, size_t erro
         return sim_fail(error, error_capacity, "goal_heading_max_deg must be in [0, 180]. Got: %d",
                         (int) goal_heading_max_deg);
     }
+    if (!(c->turn_gate_share >= 0.0 && c->turn_gate_share <= 1.0)) {
+        return sim_fail(error, error_capacity, "turn_gate_share must be in [0, 1]");
+    }
+    if (!(c->turn_gate_radius_max >= REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].min_val
+          && c->turn_gate_radius_max <= REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].max_val)) {
+        return sim_fail(error, error_capacity, "turn_gate_radius_max must be in [%g, %g]",
+                        (double) REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].min_val,
+                        (double) REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].max_val);
+    }
+    if (c->turn_gate_share > 0.0 && c->num_goals < 2) {
+        return sim_fail(error, error_capacity, "turn_gate_share needs num_goals >= 2: a gate and the goal behind it");
+    }
     if (c->num_goals < 1 || c->num_goals > MAX_GOALS) {
         return sim_fail(error, error_capacity, "num_goals must be in [1, %d]. Got: %d", MAX_GOALS, c->num_goals);
     }
@@ -639,6 +651,8 @@ static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCos
     env->min_goal_spacing = (float) c->min_goal_spacing;
     env->max_goal_spacing = (float) c->max_goal_spacing;
     env->goal_heading_max_deg = (float) c->goal_heading_max_deg;
+    env->turn_gate_share = (float) c->turn_gate_share;
+    env->turn_gate_radius_max = (float) c->turn_gate_radius_max;
     env->num_goals = c->num_goals;
     env->goal_regen_mode = (int) c->goal_regen_mode;
     env->goal_source = (int) c->goal_source;
@@ -680,6 +694,7 @@ static int sim_fill_drive_config(Drive *env, const SimEnvConfig *c, const SimCos
     env->grip_circle = (int) c->grip_circle;
     env->rear_axle_random_max_ratio = sim_optional_f32(&c->rear_axle_random_max_ratio);
     env->understeer_random_max_s2pm2 = sim_optional_f32(&c->understeer_random_max_s2pm2);
+    env->understeer_eval_s2pm2 = (float) cosim->understeer_s2pm2;
     env->steer_lag_random_max_s = sim_optional_f32(&c->steer_lag_random_max_s);
     env->accel_lag_random_max_s = sim_optional_f32(&c->accel_lag_random_max_s);
     env->steer_offset_random_max_rad = sim_optional_f32(&c->steer_offset_random_max_rad);
@@ -1287,7 +1302,7 @@ SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSe
                  acc_max, cosim->conditioning_accel_scale);
         return NULL;
     }
-    /* ours: the car's limits that training draws and tells */
+    /* ours: the car's limits that training draws and tells, and the understeer that it draws and hides */
     const struct {
         const char *name, *key_name;
         double limit, trained_min;
@@ -1299,6 +1314,8 @@ SimVecEnv *sim_vec_env_create_cosim(const SimEnvConfig *config, const SimCosimSe
          &config->steer_limit_random_max_rad},
         {"lateral_limit_mps2", "lateral_limit_random_max_mps2", cosim->lateral_limit_mps2, (double) ACCEL_LAT_LIMIT[1],
          &config->lateral_limit_random_max_mps2},
+        {"understeer_s2pm2", "understeer_random_max_s2pm2", cosim->understeer_s2pm2, 0.0,
+         &config->understeer_random_max_s2pm2},
     };
     for (size_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
         if (limits[i].limit == 0.0) {
@@ -1499,6 +1516,7 @@ void sim_test_agent_goals(const SimVecEnv *vec, int env_idx, int agent_idx, SimT
     memset(goals, 0, sizeof *goals);
     goals->goal_count = agent->goal_count;
     goals->current_goal_idx = agent->current_goal_idx;
+    goals->turn_gate_slots = agent->turn_gate_radius_m > 0.0f ? agent->turn_gate_slots : 0u;
     for (int slot = 0; slot < MAX_GOALS; slot++) {
         goals->x[slot] = agent->list_goal_x[slot];
         goals->y[slot] = agent->list_goal_y[slot];
@@ -2381,6 +2399,43 @@ int sim_cosim_set_agent_goals(SimVecEnv *vec, int agent_idx, int count, const fl
                         "goal",
                         MAX_GOALS);
     }
+    return 0;
+}
+
+int sim_cosim_set_agent_goal_lanes(SimVecEnv *vec, int agent_idx, int count, const int *lanes, char *error,
+                                   size_t error_capacity) {
+    Drive *env = sim_cosim_env(vec);
+    if (agent_idx < 0 || agent_idx >= env->num_total_agents || count != env->agents[agent_idx].goal_count) {
+        return sim_fail(error, error_capacity,
+                        "set_agent_goal_lanes: agent index out of range or not one lane for each of the agent's goals");
+    }
+    for (int w = 0; w < count; w++) {
+        if (lanes[w] != -1
+            && (lanes[w] < 0 || lanes[w] >= env->num_road_elements
+                || !is_drivable_road_lane(env->road_elements[lanes[w]].type))) {
+            return sim_fail(error, error_capacity, "set_agent_goal_lanes: road element %d is no drivable lane", lanes[w]);
+        }
+    }
+    for (int w = 0; w < count; w++) {
+        if (lanes[w] != -1) {
+            env->agents[agent_idx].list_goal_lane[w] = lanes[w];
+        }
+    }
+    return 0;
+}
+
+int sim_cosim_set_agent_goal_radius(SimVecEnv *vec, int agent_idx, float radius_m, char *error, size_t error_capacity) {
+    Drive *env = sim_cosim_env(vec);
+    if (agent_idx < 0 || agent_idx >= env->num_total_agents) {
+        return sim_fail(error, error_capacity, "set_agent_goal_radius: agent index out of range");
+    }
+    if (!(radius_m >= REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].min_val
+          && radius_m <= REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].max_val)) {
+        return sim_fail(error, error_capacity, "set_agent_goal_radius: %g m is outside the trained radii [%g, %g] m",
+                        (double) radius_m, (double) REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].min_val,
+                        (double) REWARD_BOUNDS[REWARD_COEF_GOAL_RADIUS].max_val);
+    }
+    env->agents[agent_idx].reward_coefs[REWARD_COEF_GOAL_RADIUS] = radius_m;
     return 0;
 }
 
