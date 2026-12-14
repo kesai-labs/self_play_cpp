@@ -2565,6 +2565,8 @@ the model's two standard runs with its standard error over the routes, the route
 | 15412 to 15416 | Town13, `k_0169_2000`, the new default, one benchmark in five parts by routes: the line "final default (15412+..." | running since 20:34, expected by 23:30 |
 | 15399 | Town13, `k_0163_1000`, the new default | waits for 468 GB on `rtx-01`, which another user's `dev` jobs hold |
 | 15404, 15405 | Town13, both models, as the default but without the lane correction ("final n5g2t3") | behind 15399 |
+| 15418, 15419 | Town13, `k_0170_2000` and `k_0171_2000`, the new default (user, 2026-12-14, 23:46: "Queue them with the new settings as well then."); `careful_result.py` does not list these two models yet | running since 23:47 on `rtx-04` and `rtx-07` |
+| 15420, 15421 | longest6 v2, `k_0170_2000` and `k_0171_2000`, all three settings ("final c5g2t3"; user: "also queue the two longest6 v2 runs with the new eval settings") | running since 23:52 on `rtx-01` |
 | 15402, 15403 | longest6 v2, both models, the lane correction alone ("final c5a") | wait for `rtx-01` |
 | 15386, 15387 | the three junctions without gates ("c5h12") | behind 15403 |
 

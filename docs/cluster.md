@@ -248,6 +248,11 @@ approval of exactly this:
   check job on `rtx-01`, and its evaluations: longest6 v2, Town13 and AlpaSim, reporting, and longest6 v2 once more with
   `COSIM_ACCEL_LIMIT_MPS2=4.2` without a report (`experiments/scratch/comfort_ignores_gas/`: `tree.sh`, `settings.sh`, `check.sbatch`,
   `submit.sh`). Jobs 15369 (check), 15370 (run), 15371 to 15374 (longest6 v2, Town13, AlpaSim, longest6 v2 at 4.2);
+- (user, 2026-12-14, to the statement that the Town13 evaluations of `k_0170_2000` and `k_0171_2000` use the old goal settings: "Queue
+  them with the new settings as well then.") one more Town13 validation of each with the new default goal settings, from the tree
+  `careful_final`, CPU only, in `low`, without a report, not on `rtx-01` (job 15399 waits for it) or `rtx-03`: jobs 15418 and 15419.
+  And (user, a few minutes later: "also queue the two longest6 v2 runs with the new eval settings") one more longest6 v2 of each with
+  the same three settings (`c5g2t3`), the same tree, in `low`, without a report: jobs 15420 and 15421, on `rtx-01`;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
