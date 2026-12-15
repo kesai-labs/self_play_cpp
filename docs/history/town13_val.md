@@ -2536,11 +2536,31 @@ trees are `experiments/scratch/trees/gate_goals` (the clone's 6f81515 with `clus
   change the lane it comes in" counted the three junctions above, whose goals had no lane of their own: at turns whose goal has its
   lane 8 % come in another lane at 2 m and 59 % at 10 m.
 
-## The careful goal lanes, parked vehicles by the ego's reach, and Town13's defaults (2026-12-14, evening): not finished, read this to finish it
+## The careful goal lanes, parked vehicles by the ego's reach, and Town13's defaults (2026-12-14, evening; read out 2026-12-15)
 
 User, to the table of the section above, whose last row (5 m, goal lanes, gates of 2 m, parked cars within 12 m) was the best: "Ok make it
 the default and try to see if you can improve it with your careful version. But make sure you use principled solutions /heuristic not
-benchmark specific hacks." Later that evening: "this computer will be shut down soon", so the results below are still to be read out.
+benchmark specific hacks." Later that evening: "this computer will be shut down soon", so the results were read out the next day.
+
+**Result (2026-12-15).** Every job below has ended. Town13, all routes and three seeds each (route completion, DS, NDS):
+
+| Model | without the three (standard runs) | with the three, the default | gates and the parked rule, no lane correction |
+|---|---|---|---|
+| `k_0163_1000` | 56.0 and 50.2 %, 7.9 and 7.0, 16.3 and 14.2 (15154, 15352) | 65.7 %, 9.9, 22.7 (15399) | 66.2 %, 10.8, 22.4 (15405) |
+| `k_0169_2000` | 48.9 and 51.6 %, 5.4 and 7.8, 10.5 and 12.9 (15251, 15351) | 68.4 %, 4.0, 13.6 (15412 to 15416) | 67.4 %, 5.0, 15.1 (15404) |
+| `k_0170_2000` | 40.3 %, 5.7, 9.1 (15367, its own tree) | 52.4 %, 6.5, 13.9 (15418) | |
+| `k_0171_2000` | 28.5 %, 7.5, 7.7 (15372, its own tree) | 43.5 %, 7.6, 12.1 (15419) | |
+
+Over the four models, route by route against the mean of a model's runs without: +14.4 +- 4.0 points of route completion, +4.7 +- 1.4 NDS
+and +0.2 +- 0.7 DS: the ego goes further at about the same infractions per km, which the DS does not reward. The lane correction, with the
+gates and the parked rule on both sides (`k_0163_1000` and `k_0169_2000`): +0.3 +- 3.8 points, -0.9 +- 0.9 DS, -0.6 +- 1.5 NDS, so neither
+better nor worse; on `k_0169_2000` roads 1/11 gain with it (68.0 against 34.1 %) and 3/13 lose (33.8 against 69.8 %). longest6 v2 with the
+three against without, the same four models: +1.1 +- 1.3 points, -0.2 +- 1.3 DS, -1.1 +- 1.7 NDS (`k_0170_2000` 59.4 against 61.7 DS, jobs
+15420 and 15366; `k_0171_2000` 69.0 against 71.2, jobs 15421 and 15371). The user, to these numbers: "ok so the new setting is clearly better
+on Town 13. Make it the default on that benchmark if that is not yet the case". It was, since cb48f91, so no code changed, and longest6
+drives without the three as before. Of the points below: 1, the default stands; 2, the lane correction stays, being no worse; 3, longest6
+has its numbers (no gain) and stays as it is; 4 is done (`eval/README.md`, `docs/results.md`, `docs/evaluation.md` section 8.3,
+`docs/decisions.md`); 5 is the user's.
 
 **State.** The code is commit cb48f91 (the user's, 20:30), which the cluster's clone has: Town13's job sets `COSIM_ROUTE_GOAL_LANES=1`,
 `COSIM_GATE_GOAL_RADIUS_M=2` and `COSIM_PARKED_HORIZON_S=3`, longest6 none of them. The whole suite passed on it (90 CPU, 22 GPU tests; of the
@@ -2560,15 +2580,15 @@ The first prints every arm with its number of runs (Town13 60, longest6 108 when
 the model's two standard runs with its standard error over the routes, the route completion by road, and at the end both models together.
 `jobs.tsv` beside it names the arm of every job. Until an arm is complete its numbers are too low: the runs that fail early end first.
 
-| Jobs | What | State at 21:03 |
+| Jobs | What | State |
 |---|---|---|
-| 15412 to 15416 | Town13, `k_0169_2000`, the new default, one benchmark in five parts by routes: the line "final default (15412+..." | running since 20:34, expected by 23:30 |
-| 15399 | Town13, `k_0163_1000`, the new default | waits for 468 GB on `rtx-01`, which another user's `dev` jobs hold |
-| 15404, 15405 | Town13, both models, as the default but without the lane correction ("final n5g2t3") | behind 15399 |
-| 15418, 15419 | Town13, `k_0170_2000` and `k_0171_2000`, the new default (user, 2026-12-14, 23:46: "Queue them with the new settings as well then."); `careful_result.py` does not list these two models yet | running since 23:47 on `rtx-04` and `rtx-07` |
-| 15420, 15421 | longest6 v2, `k_0170_2000` and `k_0171_2000`, all three settings ("final c5g2t3"; user: "also queue the two longest6 v2 runs with the new eval settings") | running since 23:52 on `rtx-01` |
-| 15402, 15403 | longest6 v2, both models, the lane correction alone ("final c5a") | wait for `rtx-01` |
-| 15386, 15387 | the three junctions without gates ("c5h12") | behind 15403 |
+| 15412 to 15416 | Town13, `k_0169_2000`, the new default, one benchmark in five parts by routes: the line "final default (15412+..." | done (20:34 to 23:42; 15415 and 15416 ended out of memory, their routes' records complete) |
+| 15399 | Town13, `k_0163_1000`, the new default | done (2026-12-15, 00:30 to 03:14, on `rtx-04`, moved there from `rtx-01`; user: "start them now.") |
+| 15404, 15405 | Town13, both models, as the default but without the lane correction ("final n5g2t3") | done (2026-12-15, 00:30 to 03:02 and 03:07, on `rtx-07` and `rtx-01`, no longer behind 15399; 15405 with 456 GB, so 38 workers instead of 39) |
+| 15418, 15419 | Town13, `k_0170_2000` and `k_0171_2000`, the new default (user, 2026-12-14, 23:46: "Queue them with the new settings as well then."); `careful_result.py` does not list these two models | done (01:43 and 01:58) |
+| 15420, 15421 | longest6 v2, `k_0170_2000` and `k_0171_2000`, all three settings ("final c5g2t3"; user: "also queue the two longest6 v2 runs with the new eval settings") | done (00:03 and 00:07) |
+| 15402, 15403 | longest6 v2, both models, the lane correction alone ("final c5a") | done (21:28 and 21:39), not read out |
+| 15386, 15387 | the three junctions without gates ("c5h12") | ended by their time limit (TIMEOUT, 18 min each), not read out |
 
 All are ours, CPU only, in `low`. A preempted one starts again by itself and completes its folder. One that ended within seconds found no CARLA port
 range on its node (a node has four, a whole Town13 job holds two, any other one): submit it again. If 15399 never gets its memory, cancel it and drive

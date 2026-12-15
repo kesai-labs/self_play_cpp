@@ -141,6 +141,10 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   deviations: nuPlan 0.003 reactive and 0.007 non-reactive, AlpaSim 0.009 (0.9369 to 0.9629), longest6 v2 3.4 DS and 3.0 NDS,
   Town13 12.5 points of route completion (20.0 to 56.0 %) and 3.3 NDS, self-play 37 to 82 infractions. Two single runs differ by
   1.4 times that without a cause: on Town13 a change of 15 points needs more than one training each.
+- **Town13 before and after its goal settings of 2026-12-14** (commit cb48f91: the goals' lanes corrected, turn gates of 2 m, parked
+  vehicles sent only within the ego's reach of 3 s; `eval/README.md`, "Goal lanes and turn gates"). The same model goes 14.4 +- 4.0 points of
+  route completion further with them and its NDS is 4.7 +- 1.4 higher, its DS unchanged (four models). A Town13 result without
+  `route_goal_lanes 1` in its `run_info.txt` does not compare with one that has it; the seven trainings above are all without.
 - **Lane-centre rate in self-play:** seeds of one recipe differ by about 0.010. It rose from 0.809 to 0.830 over a
   run's last quarter and moves by up to 0.05 within 500 epochs of continued training: never set an unfinished
   checkpoint against finished runs.

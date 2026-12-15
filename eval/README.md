@@ -385,13 +385,17 @@ driven (user, 2026-12-12: "more robust to the exponential nature of collisions")
   | none of the three, the runs' standard jobs | 95.0 %, 70.2 (15153) | 85.8 %, 66.9 (15250) | 56.0 %, 7.9, 16.3 (15154) | 48.9 %, 5.4, 10.5 (15251) |
   | the same again | 94.7 %, 70.4 (15327) | 86.9 %, 68.5 (15326) | 50.2 %, 7.0, 14.2, 59 runs (15352) | 51.6 %, 7.8, 12.9 (15351) |
   | the first form of the three (every goal's lane set anew, parked cars by CARLA's label and 12 m) | | | 69.0 %, 9.7, 23.2 (15346) | 54.3 %, 6.4, 11.7, 58 runs (15347) |
-  | **Town13's default** | 94.7 %, 70.9 (15401) | 89.8 %, 70.6 (15400) | to be read out (15399) | to be read out (15412 to 15416) |
+  | **Town13's default** | 94.7 %, 70.9 (15401) | 89.8 %, 70.6 (15400) | 65.7 %, 9.9, 22.7 (15399) | 68.4 %, 4.0, 13.6 (15412 to 15416) |
+  | the default without the goals' lanes | | | 66.2 %, 10.8, 22.4 (15405) | 67.4 %, 5.0, 15.1 (15404) |
 
-  The last two are read with the command in `docs/history/town13_val.md`, "The careful goal lanes, ...", which also says what they decide. With the
-  standard error over the routes, both models together against the mean of their two standard runs: the first form +10.4 +- 5.3 points of route
-  completion on Town13, +1.0 +- 1.0 DS and +4.2 +- 2.1 NDS; the default on longest6 +1.6 +- 1.7 points and +1.8 +- 1.6 DS, so it costs nothing there
-  (whether longest6 takes it over is asked of the user). The goals' lanes alone, in the first form, -5.2 +- 2.7 points on Town13 and +3.4 +- 1.9 on
-  longest6.
+  With the standard error over the routes, against the mean of a model's runs without the three: the default on Town13 +15.2 +- 6.3 points of
+  route completion, -0.1 +- 0.8 DS and +4.7 +- 2.2 NDS for these two models, and +14.4 +- 4.0 points, +0.2 +- 0.7 DS and +4.7 +- 1.4 NDS over four
+  with `k_0170_2000` and `k_0171_2000` (52.4 against 40.3 % and 43.5 against 28.5 %; jobs 15418 and 15419 against 15367 and 15372): the ego
+  goes further at about the same infractions per km, which the DS does not reward. The goals' lanes add nothing to the other two (+0.3 +- 3.8
+  points, -0.9 +- 0.9 DS with them; the last row against the one above it). The first form +10.4 +- 5.3 points, +1.0 +- 1.0 DS and +4.2 +- 2.1 NDS.
+  On longest6 the three change nothing over the four models (+1.1 +- 1.3 points, -0.2 +- 1.3 DS), and longest6 drives without them (user,
+  2026-12-15: "ok so the new setting is clearly better on Town 13. Make it the default on that benchmark"). The goals' lanes alone, in the first
+  form, -5.2 +- 2.7 points on Town13 and +3.4 +- 1.9 on longest6. The runs: `docs/history/town13_val.md`, "The careful goal lanes, ...".
 - **Parked vehicles out of the ego's reach are not sent** (`COSIM_PARKED_HORIZON_S`, 3 by default on Town13 since 2026-12-14, the same words
   of the user; not in the reference; the agent's, `cosim/carla_agent.py`, `_is_parked` and `_parked_reach_m`). A vehicle, or a prop sent as
   one, that stands and touches no driving lane goes to the policy only when the ego could be at it within 3 s, from its speed and with its
@@ -705,7 +709,9 @@ defaults, the map and the replay pages. What is different:
   scenarios (`cosim/README.md`). The job script with real CARLA 1.0 servers and the real scoring, where a stand-in for the
   evaluator wrote the 60 route records of the 0.9.15 job 15251: `results.csv` has that job's numbers to the last digits, and the same
   records are DS 5.42 by Leaderboard 2.0's rules and 10.72 by 2.1's. The new evaluator with its scenarios on routes 0, 3 and 13, ended
-  by hand after 139, 193 and 192 s of game time: 5.3 to 6.4 % of the route, no infraction. **Not run yet: a whole route, the cluster.**
+  by hand after 139, 193 and 192 s of game time: 5.3 to 6.4 % of the route, no infraction. **On the cluster** (job 15417, 2026-12-14, the clone at
+  27cbce6): `k_0169_2000`, all 60 route runs in 2.6 h on 160 CPUs, route completion 49.6 %, DS 10.95 by Leaderboard 2.1's rule, NDS 10.76, 17
+  runs completed (its 0.9.15 runs: 48.9 and 51.6 %, NDS 10.5 and 12.9, without the goal settings of 2026-12-14).
 - **To remove the original one:** `8_eval_town13_val.sh`, the `town13_val` cases of `scripts/slurm/eval_longest6_v2.sh`, of
   `default_evaluations.sh`, `report_run_evals.sh` and `eval_then_report.sh` in `scripts/kesai/` and of `src/wandb/eval_result.cpp`,
   with their tests. The agent's part for Leaderboard 2.0 and the gains of 0.9.15's car stay: longest6 v2 drives with them.

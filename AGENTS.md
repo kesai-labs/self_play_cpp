@@ -305,28 +305,25 @@ settled. The test `test_agents_md_size` fails when this section grows beyond 15,
 logs were in this section: a citation of "AGENTS.md section 12" with a title in quotes or a run, in the code, points
 into `docs/history/` (search the folder for the title).
 
-Running:
-
-- **`k_0170_2000`: today's defaults, `k_0169_2000` with 12 actions and the truncation cap of 30** (user, 2026-12-14; f6bd5a7). Running:
-  training 15365, then longest6 v2, Town13, AlpaSim 15366 to 15368. `README.md`'s numbers follow it. Open from
-  `k_0169_2000`, level with both its parents: cars jam in self-play, in Town02 perhaps through the wreck rule
-  (`docs/history/selfplay_loss.md`, the last item). `docs/history/vehicle_dynamics.md`, the last section.
-- **`k_0171_2000`: `k_0170_2000` with `env.comfort_ignores_gas=true`** (user, 2026-12-14; bd523ca). Running: training 15370, then
-  longest6 v2, Town13, AlpaSim 15371 to 15373 and longest6 v2 told 4.2 m/s² 15374. Should launch harder where it is told more than 3 m/s²,
-  and score as `k_0170_2000` elsewhere. `docs/history/launch_accel.md`, the last section.
+Running (2026-12-15): Town 13 1.0 for `k_0170_2000` (job 15429) and `k_0163_1000` (job 15430); `docs/cluster.md` section 9.2.
 
 Open, the newest first:
 
-- **Town 13 1.0** (CARLA 1.0; user, 2026-12-14): built, three routes begun here. Open: a whole route, then the cluster.
-  `eval/README.md`, "Town 13 1.0".
+- **`k_0170_2000`: today's defaults, `k_0169_2000` with 12 actions and the truncation cap of 30** (user, 2026-12-14; f6bd5a7). Ended and
+  evaluated (training 15365, longest6 v2, Town13, AlpaSim 15366 to 15368; Town13 with its new goal settings 15418); the numbers are not yet in
+  `docs/results.md`. `README.md`'s numbers follow it. Open from
+  `k_0169_2000`, level with both its parents: cars jam in self-play, in Town02 perhaps through the wreck rule
+  (`docs/history/selfplay_loss.md`, the last item). `docs/history/vehicle_dynamics.md`, the last section.
+- **`k_0171_2000`: `k_0170_2000` with `env.comfort_ignores_gas=true`** (user, 2026-12-14; bd523ca). Ended and evaluated
+  (training 15370, longest6 v2, Town13, AlpaSim 15371 to 15373, longest6 v2 told 4.2 m/s² 15374; Town13 with the new goal settings 15419); the
+  numbers are not yet in `docs/results.md`. It was to launch harder where it is told more than 3 m/s² and score as `k_0170_2000` elsewhere.
+  `docs/history/launch_accel.md`, the last section.
+- **Town 13 1.0** (CARLA 1.0; user, 2026-12-14): the whole benchmark ran on the cluster for `k_0169_2000` (job 15417: 49.6 %, NDS 10.76)
+  and runs for `k_0170_2000` and `k_0163_1000` (15429, 15430). `eval/README.md`, "Town 13 1.0".
 - **Remove `env.swerve_jerk_mps3` (16-action swerve classes) once existing policies no longer need loading** (user, 2026-12-14:
   "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that we
   remove this feature in the future."). Default reverted to `null` (12 actions); option kept temporarily for `k_0167_1000`–`k_0169_2000`.
 
-- **Town13's new defaults, results to be read out** (user, 2026-12-14: "Ok make it the default"): the goals' lanes corrected, turn gates of 2 m,
-  parked vehicles sent only when the ego could be at them within 3 s. Committed (cb48f91). Cluster jobs 15412 to 15416, 15399 and 15402
-  to 15405 drive the benchmarks. `ssh kesai-00 'python3 -I /cephfs/home/bjaeger/self_play_cpp/experiments/scratch/gate_goals/careful_result.py t13'`
-  prints the result; what it decides, what is asked of the user and what to write where: `docs/history/town13_val.md`, the last section.
 - **Town13's stop signs: `COSIM_STOP_SIGN_LANE_LINES`, on by default** (user, 2026-12-11: "Fix it."; 110f846). With it
   0.062 signs run per km (job 15068) against 0.120; 13 of the 22 at two signs that book every normal stop. Open: in 5 the
   ego rolls through at 0.4 to 0.7 m/s. `docs/history/town13_val.md`, "Stop signs".

@@ -253,6 +253,11 @@ approval of exactly this:
   `careful_final`, CPU only, in `low`, without a report, not on `rtx-01` (job 15399 waits for it) or `rtx-03`: jobs 15418 and 15419.
   And (user, a few minutes later: "also queue the two longest6 v2 runs with the new eval settings") one more longest6 v2 of each with
   the same three settings (`c5g2t3`), the same tree, in `low`, without a report: jobs 15420 and 15421, on `rtx-01`;
+- (user, 2026-12-15: "Did we run 170 with the new settings on that? If not queue it", of Town 13 1.0) the Town 13 1.0 evaluation of
+  `k_0170_2000`, as `k_0169_2000`'s job 15417 ran: `9_eval_town13_1_0.sh` from the clone at 27cbce6, `dev`, not on `rtx-03`, without a
+  report: job 15429. And (user, the same day: "Also queue an eval on 163 on Town 13 1.0 with the new settings as that was the best model
+  for Town 13 so far I think") the same for `k_0163_1000`, with 456 GB instead of 480 (38 route runs at a time, the most any node had
+  free): job 15430;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 

@@ -231,8 +231,8 @@ that number:
   road/heading at an upcoming junction (both in CARLA route generation and in self-play route-goal sampling). This sounds like a good
   idea. Can you implement it and test it?"). `COSIM_GATE_GOAL_RADIUS_M` and `COSIM_ROUTE_GOAL_LANES`, both off. The agent's readings: a
   radius of 2 m, as 3 to 4 m are still reached from the lane beside; a gate only where a lane beside the route's leads elsewhere; the
-  goals' lanes corrected on the way, as an option of its own. Open, the user's: which of them become defaults (`eval/README.md`, "Goal
-  lanes and turn gates"). The self-play half (`env.turn_gate_share`, `env.turn_gate_radius_max`) was built and removed the same day,
+  goals' lanes corrected on the way, as an option of its own. Both are Town13's defaults since 2026-12-14 (the next entry; `eval/README.md`,
+  "Goal lanes and turn gates"). The self-play half (`env.turn_gate_share`, `env.turn_gate_radius_max`) was built and removed the same day,
   never trained with: asked what it was for and told that `k_0169_2000` reaches 98 % of such gates without it, the user said "yes remove
   it". It is in commit c18e039; with a later fix (rolling goals) in `experiments/scratch/gate_goals/selfplay_turn_gates.patch` on
   `jaeger-home`.
@@ -242,7 +242,10 @@ that number:
   identify parked cars? This is a policy specific eval hack you should note that down for future documentation"). So a goal's lane is
   changed only where it is none of the route's, and a parked vehicle is known by how it stands and left out by the ego's reach, not by
   CARLA's label and a distance. The third stays documented as an adjustment to today's policies, with what follows for scores that have it:
-  `eval/README.md`, "Goal lanes and turn gates" and "Parked vehicles out of the ego's reach are not sent".
+  `eval/README.md`, "Goal lanes and turn gates" and "Parked vehicles out of the ego's reach are not sent". Confirmed on 2026-12-15, to the
+  results of four models (route completion +14.4 +- 4.0 points, NDS +4.7 +- 1.4, the DS unchanged; the goals' lanes neither better nor worse):
+  "ok so the new setting is clearly better on Town 13. Make it the default on that benchmark if that is not yet the case". It was; longest6,
+  where the three change nothing, drives without them as before.
 - **In the co-simulations the told lateral limit is the car's on the road** (2026-12-14, to a reviewer's note on the limit: "Do you
   agree that this is a bug we should fix?", then, to the answer that one line of it was wrong and how seldom that acted: "ok fix
   it"). Each shadow env knows how its simulator's car understeers behind the commands (`src/cosim/README.md`, "What a run with the

@@ -244,6 +244,11 @@ directly with them: `k_0162_1000` has 67.43 with the new ones (job 15126) and 71
   other changes lie at 20.0, 32.1, 29.8, 27.4 and 45.5 % and an NDS of 6.35, 10.31, 7.07, 9.36 and 12.19 (`k_0164_1000` to
   `k_0168_1000`, the car's options; jobs 15174, 15178, 15182, 15187 and 15191), and `k_0169_2000`, the wrecks and all the car's
   options together, has DS 5.42, 48.9 % and NDS 10.51 (job 15251), so one training says little about a change of ten points (`docs/history/town13_val.md`, "Blocked turns").
+  All of these are without the goal settings that are Town13's defaults since commit cb48f91 (2026-12-14: the goals' lanes corrected, turn
+  gates of 2 m, parked vehicles sent only within the ego's reach of 3 s; section 11). With them: `k_0163_1000` DS 9.89, 65.7 %, NDS 22.74 (job
+  15399), `k_0169_2000` 4.0, 68.4 %, 13.6 (jobs 15412 to 15416), `k_0170_2000` 6.5, 52.4 %, 13.9 (15418; 5.75, 40.3 %, 9.09 without, 15367) and
+  `k_0171_2000` 7.6, 43.5 %, 12.1 (15419; 7.51, 28.5 %, 7.67 without, 15372): over the four +14.4 +- 4.0 points of route completion and +4.7
+  +- 1.4 NDS, the DS unchanged (`eval/README.md`, "Goal lanes and turn gates").
 - AlpaSim (official score, 400 scenes): the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) 0.7901,
   with the reference's pipeline (the user's job 6823) and with `spc_alpasim`; since 2026-11-29 in every evaluation
   suite (user). Job 10770's run 0.7427 (5.83 km per at-fault incident, a collision in 11.5 % of the scenes) and
