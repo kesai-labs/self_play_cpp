@@ -16,9 +16,10 @@
 # driver on localhost, the run's network on the CPU driving the ego in a shadow env of each scene's bin (the port of
 # alpasim-training's teacher, bit for bit: tests/cosim/test_alpasim_driver), submits the scenes in batches and has
 # AlpaSim's own aggregation score them, as alpasim-training's closed_loop_evaluation.py did.
-# Two protocols (PROTOCOL): 441, the AlpaSim challenge's validation split, which the released opengigaflow v1.0.0
-# weights were evaluated with (2026-12-04; the default since 2026-12-15), and 405, this repository's evaluations from
-# 2026-11-24 to 2026-12-14 (section 1.2's numbers).
+# The protocol (PROTOCOL): 441, the AlpaSim challenge's validation split, which the released opengigaflow v1.0.0 weights
+# were evaluated with (2026-12-04), this repository's evaluation since 2026-12-15. Protocol 405, the evaluation from
+# 2026-11-24 to 2026-12-14 (section 1.2's numbers), was removed on 2026-12-15 with the settings that made it, SCENE_CHECKS
+# and GOAL_MODE (user: "remove the old 405 setting we don't need it anymore"): all three are refused.
 # Results in $RUN_DIR/eval/alpasim<tags>_<date>_<job>: results.txt (the official score, AlpaSim's distance between
 # incidents, every metric's mean), run_info.txt, obs_html/ (replay pages), details/ (logs, per-scene scores and
 # metrics, after scripts/eval/tidy_alpasim_run.py).
@@ -27,17 +28,14 @@
 #   RUN_DIR                the training run (final_model.safetensors, config.yaml, config_full.yaml); required
 #   ALPASIM_ROOT           AlpaSim's checkout (the fork with the actor states and the direct control), its .venv
 #                          synced; only read
-#   PROTOCOL (441)         which evaluation; it sets the defaults of SCENE_LIST, SCENE_CHECKS and GOAL_MODE, and BINS
-#                          and USDZ_DIR must hold its scenes:
-#                          405  the held-out scenes of $PD/cosim/alpasim_eval_405.txt that passed the conversion
-#                               checks (400 with the eval405_130kmh_ndshoulders bins), the teacher of alpasim-training
-#                               3b8a0b0 with goals every 5 s of the logged drive (GOAL_MODE gt_time:5); results in
-#                               alpasim_<date>_<job>. The default until 2026-12-15
-#                          441  every scene of $PD/cosim/alpasim_eval_441.txt (the AlpaSim challenge's validation
-#                               split nurec_curated_val), the teacher of alpasim-training 2469b83, which takes its
-#                               goals from AlpaSim's route (GOAL_MODE alpasim_route), the bins built with stop marks
-#                               (bins_2202_130kmh_ndshoulders_stopmark); results in alpasim_p441_<date>_<job>. The
-#                               default since 2026-12-15
+#   PROTOCOL (441)         the evaluation, and the only one: every scene of $PD/cosim/alpasim_eval_441.txt (the
+#                          default of SCENE_LIST; the AlpaSim challenge's validation split nurec_curated_val), whatever
+#                          its conversion checks (12 of the 441 fail one and run all the same), the teacher of
+#                          alpasim-training 2469b83, which takes three goals from AlpaSim's route every tick (the
+#                          driver's only teacher since 2026-12-15; AlpaSim sends the route from 40 m ahead,
+#                          route_start_offset_m as the reference's wizard call since 2469b83, so that its first point is
+#                          the teacher's first goal), the bins built with stop marks, which BINS and USDZ_DIR must hold
+#                          (bins_2202_130kmh_ndshoulders_stopmark); results in alpasim_p441_<date>_<job>
 #   BINS                   the scenes' converted bins and scene_manifest.jsonl (alpasim-training's converter); read
 #   USDZ_DIR               the NuRec scenes; read
 #   USDZ_LINKS (refuse)    refuse: the scenes must be real files (a link dangles inside the renderer's container,
@@ -46,17 +44,12 @@
 #   CONTAINER_RUNTIME      enroot (containers in this job) | pyxis (job steps)
 #   SQSH_DIR, FUSE_DIR     the base and renderer images as .sqsh; the wizard's FUSE tools (enroot), a copy that the
 #                          wizard's own test calls complete (scripts/eval/alpasim_fuse_tools_ready.py); both read
-#   SCENE_LIST             the scenes to run, one id per line (the protocol's list; empty: the bins' manifest)
-#   SCENE_CHECKS           require: only scenes that passed the conversion checks, a listed scene that did not is
-#                          left out (protocol 405) | ignore: every scene, a listed scene without bin is an error
-#                          (protocol 441: the released weights' evaluation ran all 441, 12 of them fail a check)
+#   SCENE_LIST             the scenes to run, one id per line (the protocol's list; empty: the bins' manifest); a
+#                          listed scene without bin is an error
 #   N_SCENES (0)           only the first n scenes (0: all)
 #   TOPOLOGY               empty: from the job's GPUs (8 -> 8gpu_64rollouts, 2 -> 2gpu, 1 -> 1gpu)
-#   GOAL_MODE (the protocol's), GOAL_RADIUS_M (2), VRU_SIZE_PAD_M (0.8), PARTNER_SPLIT_LENGTH_M (7)
-#                          the driver's settings, the reference evaluations' (alpasim-training's teacher options).
-#                          With GOAL_MODE alpasim_route AlpaSim sends its route from 40 m ahead
-#                          (route_start_offset_m, as the reference's wizard call since 2469b83): the route's first
-#                          point is the teacher's first goal
+#   GOAL_RADIUS_M (2), VRU_SIZE_PAD_M (0.8), PARTNER_SPLIT_LENGTH_M (7)
+#                          the driver's settings, the reference evaluation's (alpasim-training's teacher options)
 #   CORRECT_COMMANDS (0)   1: the driver's commands cancel the understeer and the lags of AlpaSim's car, so that it drives
 #                          what the policy's car would (src/cosim/alpasim_driver.hpp, alpasim_correct_command); not in the
 #                          reference; result folder tagged _corrected. Our site script sets it (scripts/kesai/
@@ -102,12 +95,18 @@ case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
 ALPASIM_ROOT=${ALPASIM_ROOT:-/path/to/alpasim}
 PROTOCOL=${PROTOCOL:-441}
 case "$PROTOCOL" in
-    405) PROTOCOL_LIST=$PD/cosim/alpasim_eval_405.txt; PROTOCOL_CHECKS=require; PROTOCOL_GOAL_MODE=gt_time:5
-         PROTOCOL_BINS=/path/to/nurec/bins/eval405_130kmh_ndshoulders ;;
-    441) PROTOCOL_LIST=$PD/cosim/alpasim_eval_441.txt; PROTOCOL_CHECKS=ignore; PROTOCOL_GOAL_MODE=alpasim_route
+    441) PROTOCOL_LIST=$PD/cosim/alpasim_eval_441.txt
          PROTOCOL_BINS=/path/to/nurec/bins/bins_2202_130kmh_ndshoulders_stopmark ;;
-    *) echo "PROTOCOL must be 405 or 441, got $PROTOCOL"; exit 1 ;;
+    405) echo "PROTOCOL 405 was removed on 2026-12-15 (eval/README.md, \"AlpaSim's protocol\"); 441 is the evaluation"; exit 1 ;;
+    *) echo "PROTOCOL must be 441, got $PROTOCOL"; exit 1 ;;
 esac
+# protocol 405's settings, removed with it: refused and not ignored, so that an old command line runs no other
+# evaluation than it names
+for removed in SCENE_CHECKS GOAL_MODE; do
+    [ -z "${!removed+set}" ] || { echo "$removed was removed with protocol 405 on 2026-12-15 (eval/README.md, \"AlpaSim's protocol\")"; exit 1; }
+done
+SCENE_CHECKS=ignore      # every scene of the list, whatever its conversion checks (spc_alpasim select --checks)
+GOAL_MODE=alpasim_route  # for run_info.txt: the teacher's goals, three from AlpaSim's route every tick (the driver's only)
 BINS=${BINS:-$PROTOCOL_BINS}
 USDZ_DIR=${USDZ_DIR:-/path/to/nurec/usdz}
 USDZ_LINKS=${USDZ_LINKS:-refuse}
@@ -115,11 +114,9 @@ SQSH_DIR=${SQSH_DIR:-/path/to/nurec/sqsh}
 FUSE_DIR=${FUSE_DIR:-/path/to/alpasim-fuse-tools}
 CONTAINER_RUNTIME=${CONTAINER_RUNTIME:-enroot}
 SCENE_LIST=${SCENE_LIST-$PROTOCOL_LIST}
-SCENE_CHECKS=${SCENE_CHECKS:-$PROTOCOL_CHECKS}
 N_SCENES=${N_SCENES:-0}
 TOPOLOGY=${TOPOLOGY:-}
-GOAL_MODE=${GOAL_MODE:-$PROTOCOL_GOAL_MODE}
-GOAL_RADIUS_M=${GOAL_RADIUS_M:-2}             # the radius Damiano's reference evals use; the teacher's gt_time default is 6
+GOAL_RADIUS_M=${GOAL_RADIUS_M:-2}             # the route teacher's (alpasim-training 2469b83), the released weights' evaluation's
 VRU_SIZE_PAD_M=${VRU_SIZE_PAD_M:-0.8}         # added to the length and width of every pedestrian and two-wheeler box
 PARTNER_SPLIT_LENGTH_M=${PARTNER_SPLIT_LENGTH_M:-7}  # longer actors reach the driver as touching pieces (training max 7 m)
 CORRECT_COMMANDS=${CORRECT_COMMANDS:-0}       # 1: commands that make AlpaSim's car drive what the policy's car would
@@ -138,7 +135,6 @@ STARTUP_TIMEOUT_S=1200         # the wizard until its runtime answers
 
 CKPT=$RUN_DIR/final_model.safetensors
 case "$KEEP_ROLLOUT_LOGS" in all|imperfect|failed|none) ;; *) echo "KEEP_ROLLOUT_LOGS must be all, imperfect, failed or none, got $KEEP_ROLLOUT_LOGS"; exit 1 ;; esac
-case "$SCENE_CHECKS" in require|ignore) ;; *) echo "SCENE_CHECKS must be require or ignore, got $SCENE_CHECKS"; exit 1 ;; esac
 case "$USDZ_LINKS" in refuse|mounted) ;; *) echo "USDZ_LINKS must be refuse or mounted, got $USDZ_LINKS"; exit 1 ;; esac
 case "$RENDERER" in 0|1) ;; *) echo "RENDERER must be 0 or 1, got $RENDERER"; exit 1 ;; esac
 case "$OBS_REPLAY" in 1) OBS_REPLAY=imperfect ;; 0|imperfect|failed|all) ;; *) echo "OBS_REPLAY must be 0, 1, imperfect, failed or all, got $OBS_REPLAY"; exit 1 ;; esac
@@ -241,11 +237,9 @@ fi
 [ -x "$SPC_ALPASIM" ] || { echo "no program at SPC_ALPASIM=$SPC_ALPASIM"; exit 1; }
 echo "Evaluating checkpoint: $CKPT"
 
-# results in the model's own eval folder, alpasim_<date>_<job> plus a tag for every setting that differs from the
-# above: the protocol (405 has none, as while it was the default, so that a folder's name keeps saying what it holds;
-# 441's is _p441), then what differs from the protocol's
-FOLDER_TAG=$([ "$PROTOCOL" = 405 ] || echo "_p$PROTOCOL")
-FOLDER_TAG=$FOLDER_TAG$([ "$GOAL_MODE" = "$PROTOCOL_GOAL_MODE" ] || echo "_${GOAL_MODE//:/}")$([ "$GOAL_RADIUS_M" = "2" ] || echo "_r$GOAL_RADIUS_M")
+# results in the model's own eval folder, alpasim_p441_<date>_<job> with a tag for every setting that differs from the
+# above (the folders of protocol 405, until 2026-12-14, have no protocol tag: alpasim_<tags>_<date>_<job>)
+FOLDER_TAG=_p$PROTOCOL$([ "$GOAL_RADIUS_M" = "2" ] || echo "_r$GOAL_RADIUS_M")
 FOLDER_TAG=$FOLDER_TAG$([ "$VRU_SIZE_PAD_M" = "0.8" ] || echo "_vrupad$VRU_SIZE_PAD_M")$([ "$PARTNER_SPLIT_LENGTH_M" = "7" ] || echo "_split$PARTNER_SPLIT_LENGTH_M")
 FOLDER_TAG=$FOLDER_TAG$([ "$CORRECT_COMMANDS" = "0" ] || echo "_corrected")
 FOLDER_TAG=$FOLDER_TAG$([ "$RENDERER" = "1" ] || echo "_headless")
@@ -253,8 +247,7 @@ OUT=$RUN_DIR/eval/alpasim${FOLDER_TAG}_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-lo
 ALPAGYM=$OUT/alpagym          # the reference's layout (alpasim-training's run dir), which tidy_alpasim_run.py tidies
 WIZ=$ALPAGYM/alpasim/wizard_0
 mkdir -p "$WIZ/configs/cameras" "$ALPAGYM/logs" || exit 1
-# the scenes: the manifest's (those that passed its checks, with SCENE_CHECKS=require), of them the list's, the first
-# N_SCENES
+# the scenes: the manifest's, of them the list's, the first N_SCENES
 "$SPC_ALPASIM" select --bins "$BINS" ${SCENE_LIST:+--scene-list "$SCENE_LIST"} --n-scenes "$N_SCENES" \
     --checks "$SCENE_CHECKS" > "$OUT/scenes.txt" || { echo "scene selection failed"; exit 1; }
 mapfile -t SCENES < "$OUT/scenes.txt"
@@ -397,9 +390,8 @@ WIZARD_ARGS=(
     "defines.base_image=$BASE_TAG" "wizard.sqshcaches=[$EVAL_SQSH_DIR]" wizard.slurm_cpu_bind_none=true
 )
 # the route teacher's first goal is the first point of AlpaSim's route: 40 m ahead and further, as the reference's
-# wizard call asks for since alpasim-training 2469b83 (AlpaSim's default sends the route from the ego on); the other
-# goal modes never read the route
-[ "$GOAL_MODE" = alpasim_route ] && WIZARD_ARGS+=(runtime.simulation_config.route_start_offset_m=40.0)
+# wizard call asks for since alpasim-training 2469b83 (AlpaSim's default sends the route from the ego on)
+WIZARD_ARGS+=(runtime.simulation_config.route_start_offset_m=40.0)
 if [ "$RENDERER" = 0 ]; then
     WIZARD_ARGS+=(runtime.endpoints.renderer.skip=true "${TOPOLOGY_SKIP_ARGS[@]}")
     for service in physics controller trafficsim runtime prometheus; do
@@ -457,7 +449,7 @@ echo "AlpaSim runtime ready on port $RUNTIME_PORT"
 export OMP_NUM_THREADS=1
 "$EVAL_SPC_ALPASIM" evaluate --checkpoint "$EVAL_CKPT" --bins "$EVAL_BINS" --runtime "127.0.0.1:$RUNTIME_PORT" \
     --run-dir "$ALPAGYM" --wizard-dir "$WIZ" --scene-file "$OUT/scenes.txt" --parallel "$PARALLEL" \
-    --goal-mode "$GOAL_MODE" --goal-radius "$GOAL_RADIUS_M" --vru-size-pad-m "$VRU_SIZE_PAD_M" --correct-commands "$CORRECT_COMMANDS" \
+    --goal-radius "$GOAL_RADIUS_M" --vru-size-pad-m "$VRU_SIZE_PAD_M" --correct-commands "$CORRECT_COMMANDS" \
     --partner-split-length-m "$PARTNER_SPLIT_LENGTH_M" --init-step $((FORCE_GT_DURATION_US / CONTROL_TIMESTEP_US)) \
     $([ "$OBS_REPLAY" != 0 ] && echo --obs-replay-dir "$ALPAGYM/obs_replays") \
     --startup-timeout-s "$STARTUP_TIMEOUT_S" --simulation-timeout-s "$SIM_TIMEOUT_S" \

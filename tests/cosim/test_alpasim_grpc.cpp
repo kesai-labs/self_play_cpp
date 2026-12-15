@@ -1,21 +1,19 @@
 // AlpaSim's gRPC side (src/cosim/alpasim_grpc.hpp) on localhost, without AlpaSim. Built only with the toolchain's gRPC.
 //
-// The egodriver server under a gRPC client must answer as the service under it does for the same inputs: AlpaSim's
-// float32 fields read as doubles, an actor's yaw from its quaternion, the command sent as float32. A golden scene's
-// recorded inputs, rounded to float32 as AlpaSim's wire carries them, go through both, and the commands must agree bit
-// for bit (the service itself gives the reference teacher's commands bit for bit: test_alpasim_service.cpp). A
-// service error reaches the caller as UNKNOWN with the service's message. Calls that arrive at once are all answered.
-//
-// Goal mode alpasim_route (the teacher of alpasim-training 2469b83): a recorded rollout's messages
-// (tests/golden/alpasim_route/<scene>.trace.jsonl.gz), sent as AlpaSim's runtime sent them, give that teacher's
-// commands as float32 and its observation rows: the server hands on every pose and dynamic state of an ego motion
-// message, the route's waypoints with its NaN padding and its time.
+// A recorded rollout's messages (the teacher of alpasim-training 2469b83, tests/golden/alpasim_route/<scene>.trace.jsonl.gz),
+// sent as AlpaSim's runtime sent them, give that teacher's commands as float32 and its observation rows: the server
+// hands on every pose and dynamic state of an ego motion message, the route's waypoints with its NaN padding and its
+// time; AlpaSim's float32 fields are read as doubles, an actor's yaw from its quaternion, and the command goes back as
+// float32. The service's record of the session is the rollout's. A service error reaches the caller as UNKNOWN with
+// the service's message; a route of another time than the drive is the teacher's refusal. Calls that arrive at once are
+// all answered.
 //
 // alpasim_run_evaluation against a stand-in runtime, which drives every rollout through the driver its request names
-// as AlpaSim's runtime does: the scenes in the runtime's order, in batches of `parallel`, one fresh uuid4 session id
-// per rollout; AlpaSim's metrics by name and the driver's counts per scene; a failed rollout recorded and its open
-// session discarded; evaluation.yaml written. Refused: scenes the runtime does not have, more parallel scenes than it
-// runs. Ended: a batch of only failures, a runtime that does not answer. shut_down reaches the runtime.
+// as AlpaSim's runtime does (the first drives of each scene's recorded rollout): the scenes in the runtime's order, in
+// batches of `parallel`, one fresh uuid4 session id per rollout; AlpaSim's metrics by name and the driver's counts per
+// scene; a failed rollout recorded and its open session discarded; evaluation.yaml written. Refused: scenes the runtime
+// does not have, more parallel scenes than it runs. Ended: a batch of only failures, a runtime that does not answer.
+// shut_down reaches the runtime.
 //
 // spc_alpasim itself (src/app/alpasim_main.cpp): select and cameras give what the library gives
 // (tests/golden/alpasim/selection_expected.txt, camera_config.yaml), a wrong command line exits 1 with the reason.
@@ -65,16 +63,9 @@ const std::string kOutput = SPC_TEST_OUTPUT_DIR;
 constexpr std::string_view kStandInFailure = "the stand-in failed this rollout";
 
 spc::AlpasimServiceSettings service_settings() {
-    auto mode = spc::alpasim_goal_mode_parse("gt_time:5");
-    REQUIRE(mode.has_value());
     spc::AlpasimServiceSettings settings;
-    settings.bins_dir = kGolden;
-    settings.driver = spc::AlpasimDriverSettings{.goal_mode = *mode,
-                                                 .goal_radius = 2.0,
-                                                 .init_step = 17,
-                                                 .vru_size_pad_m = 0.8,
-                                                 .partner_split_length_m = 7.0,
-                                                 .obs_replay_dir = ""};
+    settings.bins_dir = kGoldenRoute;
+    settings.driver = route_driver_settings("");
     return settings;
 }
 
@@ -93,80 +84,6 @@ bool is_uuid4_hex(const std::string &uuid) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
     }
     return uuid[12] == '4' && std::string_view("89ab").find(uuid[16]) != std::string_view::npos;
-}
-
-// ---- A recorded tick as AlpaSim's wire carries it: every position, rotation, velocity and size a float32 field, an
-// actor's heading as the quaternion of a rotation about z.
-struct WireActor {
-    std::string id, label;
-    std::array<float, 3> position{}, size{};
-    std::array<float, 4> quaternion_wxyz{};
-};
-
-struct WireTick {
-    int64_t time_now_us = 0;
-    std::array<float, 3> position{};
-    std::array<float, 4> quaternion_wxyz{};
-    std::array<float, 2> velocity_xy{};
-    float yaw_rate = 0.0f;
-    std::vector<WireActor> actors;
-};
-
-WireTick wire_of(const spc::AlpasimTick &tick) {
-    auto f = [](double value) { return static_cast<float>(value); };
-    WireTick wire;
-    wire.time_now_us = tick.time_now_us;
-    wire.position = {f(tick.ego.position[0]), f(tick.ego.position[1]), f(tick.ego.position[2])};
-    wire.quaternion_wxyz = {f(tick.ego.quaternion_wxyz[0]), f(tick.ego.quaternion_wxyz[1]), f(tick.ego.quaternion_wxyz[2]),
-                            f(tick.ego.quaternion_wxyz[3])};
-    wire.velocity_xy = {f(tick.ego.velocity_xy_rig[0]), f(tick.ego.velocity_xy_rig[1])};
-    wire.yaw_rate = f(tick.ego.yaw_rate);
-    for (const spc::AlpasimActorObservation &actor : tick.actors) {
-        wire.actors.push_back(WireActor{.id = actor.actor_id,
-                                        .label = actor.label,
-                                        .position = {f(actor.x), f(actor.y), f(actor.z)},
-                                        .size = {f(actor.length), f(actor.width), f(actor.height)},
-                                        .quaternion_wxyz = {f(std::cos(0.5 * actor.yaw)), 0.0f, 0.0f, f(std::sin(0.5 * actor.yaw))}});
-    }
-    return wire;
-}
-
-std::vector<WireTick> wire_inputs(const std::string &scene_id, size_t max_ticks) {
-    std::vector<WireTick> ticks;
-    for (const std::string &line : gzip_lines(kGolden + "/" + scene_id + ".inputs.jsonl.gz")) {
-        if (ticks.size() == max_ticks) break;
-        ticks.push_back(wire_of(tick_from_json(line)));
-    }
-    return ticks;
-}
-
-// What the server must make of a wire tick: the service's inputs.
-std::vector<spc::AlpasimPose> poses_of(const WireTick &wire) {
-    const auto &p = wire.position;
-    const auto &q = wire.quaternion_wxyz;
-    return {spc::AlpasimPose{.timestamp_us = wire.time_now_us, .position = {p[0], p[1], p[2]}, .quaternion_wxyz = {q[0], q[1], q[2], q[3]}}};
-}
-
-std::vector<spc::AlpasimDynamicState> states_of(const WireTick &wire) {
-    return {spc::AlpasimDynamicState{.linear_velocity = {wire.velocity_xy[0], wire.velocity_xy[1], 0.0},
-                                     .angular_velocity = {0.0, 0.0, wire.yaw_rate}}};
-}
-
-std::vector<spc::AlpasimActorObservation> actors_of(const WireTick &wire) {
-    std::vector<spc::AlpasimActorObservation> actors;
-    for (const WireActor &actor : wire.actors) {
-        const auto &q = actor.quaternion_wxyz;
-        actors.push_back(spc::AlpasimActorObservation{.actor_id = actor.id,
-                                                      .x = actor.position[0],
-                                                      .y = actor.position[1],
-                                                      .z = actor.position[2],
-                                                      .yaw = spc::alpasim_quaternion_yaw(q[0], q[1], q[2], q[3]),
-                                                      .length = actor.size[0],
-                                                      .width = actor.size[1],
-                                                      .height = actor.size[2],
-                                                      .label = actor.label});
-    }
-    return actors;
 }
 
 // ---- AlpaSim's runtime toward a driver: one session's calls in the runtime's order.
@@ -274,75 +191,17 @@ struct DriverClient {
         return grpc::Status::OK;  // the session line and the logged driver's answer
     }
 
-    // One step: three camera images, the ego motion, the route (when `route`), the ground truth, then drive.
-    grpc::Status step(const std::string &session, const WireTick &wire, bool route, egodriver::DriveResponse *response) {
-        common::Empty empty;
-        for (const char *camera : {"camera_front_wide_120fov", "camera_cross_left_120fov", "camera_cross_right_120fov"}) {
-            grpc::ClientContext context;
-            egodriver::RolloutCameraImage image;
-            image.set_session_uuid(session);
-            image.mutable_camera_image()->set_logical_id(camera);
-            image.mutable_camera_image()->set_frame_end_us(static_cast<uint64_t>(wire.time_now_us));
-            if (grpc::Status status = stub->submit_image_observation(&context, image, &empty); !status.ok()) return status;
-        }
-        {
-            grpc::ClientContext context;
-            egodriver::RolloutEgoTrajectory egomotion;
-            egomotion.set_session_uuid(session);
-            common::PoseAtTime *pose = egomotion.mutable_trajectory()->add_poses();
-            pose->set_timestamp_us(static_cast<uint64_t>(wire.time_now_us));
-            set_pose(pose->mutable_pose(), wire.position, wire.quaternion_wxyz);
-            common::DynamicState *state = egomotion.add_dynamic_states();
-            state->mutable_linear_velocity()->set_x(wire.velocity_xy[0]);
-            state->mutable_linear_velocity()->set_y(wire.velocity_xy[1]);
-            state->mutable_angular_velocity()->set_z(wire.yaw_rate);
-            if (grpc::Status status = stub->submit_egomotion_observation(&context, egomotion, &empty); !status.ok()) {
-                return status;
-            }
-        }
-        if (route) {
-            grpc::ClientContext context;
-            egodriver::RouteRequest request;
-            request.set_session_uuid(session);
-            request.mutable_route()->set_timestamp_us(static_cast<uint64_t>(wire.time_now_us));
-            if (grpc::Status status = stub->submit_route(&context, request, &empty); !status.ok()) return status;
-        }
-        {
-            grpc::ClientContext context;
-            egodriver::GroundTruthRequest request;
-            request.set_session_uuid(session);
-            request.mutable_ground_truth()->set_timestamp_us(static_cast<uint64_t>(wire.time_now_us));
-            if (grpc::Status status = stub->submit_recording_ground_truth(&context, request, &empty); !status.ok()) {
-                return status;
-            }
-        }
-        grpc::ClientContext context;
-        egodriver::DriveRequest request;
-        request.set_session_uuid(session);
-        request.set_time_now_us(static_cast<uint64_t>(wire.time_now_us));
-        request.set_time_query_us(static_cast<uint64_t>(wire.time_now_us + 100'000));
-        for (const WireActor &actor : wire.actors) {
-            egodriver::DriveRequest::ActorState *state = request.add_actor_states();
-            state->set_actor_id(actor.id);
-            set_pose(state->mutable_pose_local_to_aabb(), actor.position, actor.quaternion_wxyz);
-            state->mutable_aabb()->set_size_x(actor.size[0]);
-            state->mutable_aabb()->set_size_y(actor.size[1]);
-            state->mutable_aabb()->set_size_z(actor.size[2]);
-            state->set_actor_label(actor.label);
-        }
-        return stub->drive(&context, request, response);
-    }
 };
 
 // ---- AlpaSim's runtime as alpasim_run_evaluation sees it: its scenes and capacity; simulate drives the rollouts of a
-// request at once through the driver the request names (`steps` steps of each scene's recorded inputs) and reports
-// them; a scene in `failing` is a failed rollout whose session the runtime never closes.
+// request at once through the driver the request names (each scene's recorded rollout up to its `steps`-th drive) and
+// reports them; a scene in `failing` is a failed rollout whose session the runtime never closes.
 class StandInRuntime final : public RuntimeService::Service {
   public:
     std::vector<std::string> scenes;
     uint32_t capacity = 2;
     size_t steps = 6;
-    std::map<std::string, std::vector<WireTick>> inputs;  // per scene, read before the runtime starts
+    std::map<std::string, std::vector<TraceMessage>> traces;  // per scene, read before the runtime starts
     std::set<std::string> failing;
     std::vector<SimulationRequest> requests;
     bool shut_down_called = false;
@@ -402,13 +261,15 @@ class StandInRuntime final : public RuntimeService::Service {
     std::string drive_rollout(DriverClient &client, const RolloutSpec &spec) const {
         const std::string &session = spec.session_uuids(0);
         if (grpc::Status status = client.start(session); !status.ok()) return "start_session: " + status.error_message();
-        const auto scene_inputs = inputs.find(spec.scenario_id());
-        if (scene_inputs == inputs.end()) return "the stand-in has no inputs for " + spec.scenario_id();
-        for (size_t k = 0; k < steps && k < scene_inputs->second.size(); ++k) {
+        const auto trace = traces.find(spec.scenario_id());
+        if (trace == traces.end()) return "the stand-in has no rollout of " + spec.scenario_id();
+        size_t drives = 0;
+        for (const TraceMessage &message : trace->second) {
             egodriver::DriveResponse response;
-            if (grpc::Status status = client.step(session, scene_inputs->second[k], k == 0, &response); !status.ok()) {
-                return std::format("step {}: {}", k, status.error_message());
+            if (grpc::Status status = client.send(session, message, &response); !status.ok()) {
+                return std::format("{} before drive {}: {}", message.kind, drives, status.error_message());
             }
+            if (message.kind == "drive" && ++drives == steps) break;
         }
         if (failing.contains(spec.scenario_id())) return std::string(kStandInFailure);  // its session stays open
         if (grpc::Status status = client.close(session); !status.ok()) return "close_session: " + status.error_message();
@@ -443,6 +304,18 @@ std::vector<std::string> golden_scene_ids() {
     return scenes;
 }
 
+// The poses a recorded rollout executes in its first `drives` drives: those of the ego motion before the last of them
+// (each pose once, by its time).
+int64_t executed_poses(const std::vector<TraceMessage> &trace, size_t drives) {
+    std::set<int64_t> times;
+    size_t driven = 0;
+    for (const TraceMessage &message : trace) {
+        if (message.kind == "drive" && ++driven == drives) break;
+        for (const spc::AlpasimPose &pose : message.poses) times.insert(pose.timestamp_us);
+    }
+    return static_cast<int64_t>(times.size());
+}
+
 spc::AlpasimEvaluationSettings evaluation_settings(const RunningRuntime &running, const std::string &run_dir) {
     std::filesystem::remove_all(run_dir);
     std::filesystem::create_directories(run_dir);
@@ -459,90 +332,13 @@ spc::CosimPolicyStep standing_policy(std::span<const float>, bool) { return spc:
 
 }  // namespace
 
-TEST_CASE(the_driver_server_answers_as_the_service_under_it) {
-    const std::vector<std::string> scenes = golden_scene_ids();
-    REQUIRE(!scenes.empty());
-    const std::string &scene_id = scenes.front();
-    const Expected expected = load_expected(scene_id);
-    auto manifest = spc::alpasim_manifest_read(kGolden);
-    REQUIRE(manifest.has_value());
-    // the reference's policy outputs on both sides, tick by tick (the rows are not the golden's: float32 inputs)
-    auto direct_policy = std::make_shared<RecordedPolicy>();
-    auto served_policy = std::make_shared<RecordedPolicy>();
-    direct_policy->expected = served_policy->expected = &expected;
-    spc::AlpasimService direct(golden_run(), *manifest, service_settings(),
-                               [direct_policy](std::span<const float> row, bool details) { return (*direct_policy)(row, details); });
-    spc::AlpasimService served(golden_run(), *manifest, service_settings(),
-                               [served_policy](std::span<const float> row, bool details) { return (*served_policy)(row, details); });
-    auto server = spc::AlpasimDriverServer::start(served, 1);
-    if (!server) test::note(server.error());
-    REQUIRE(server.has_value());
-    DriverClient client(std::format("localhost:{}", (*server)->port()));
-
-    const std::string session = "0123456789abcdef0123456789abcdef";
-    direct.assign_scene(session, scene_id);
-    served.assign_scene(session, scene_id);
-    REQUIRE(direct.start_session(session).has_value());
-    REQUIRE(client.start(session).ok());
-    const std::vector<WireTick> inputs = wire_inputs(scene_id, SIZE_MAX);
-    REQUIRE(inputs.size() == expected.ticks.size());
-    int mismatches = 0;
-    for (size_t k = 0; k < inputs.size(); ++k) {
-        const WireTick &wire = inputs[k];
-        const bool route = k % 7 == 0;  // the route stays from step to step
-        for (int camera = 0; camera < 3; ++camera) REQUIRE(direct.submit_image(session).has_value());
-        REQUIRE(direct.submit_egomotion(session, poses_of(wire), states_of(wire)).has_value());
-        if (route) REQUIRE(direct.submit_route(session, {}).has_value());
-        REQUIRE(direct.submit_ground_truth(session).has_value());
-        const auto command = direct.drive(session, wire.time_now_us, actors_of(wire));
-        if (!command) test::note(std::format("tick {}: {}", k, command.error()));
-        REQUIRE(command.has_value());
-        egodriver::DriveResponse response;
-        const grpc::Status status = client.step(session, wire, route, &response);
-        if (!status.ok()) test::note(std::format("tick {}: gRPC {} {}", k, static_cast<int>(status.error_code()), status.error_message()));
-        REQUIRE(status.ok());
-        REQUIRE(response.decision_case() == egodriver::DriveResponse::kDirectControl);
-        const controller::DirectControl &control = response.direct_control();
-        const bool same = std::bit_cast<uint32_t>(control.front_wheel_steering_angle_rad()) ==
-                              std::bit_cast<uint32_t>(static_cast<float>(command->steering_rad)) &&
-                          std::bit_cast<uint32_t>(control.longitudinal_acceleration_mps2()) ==
-                              std::bit_cast<uint32_t>(static_cast<float>(command->accel_mps2));
-        if (!same && mismatches == 0) {
-            test::note(std::format("tick {}: served {} {}, the service {} {}", k, control.front_wheel_steering_angle_rad(),
-                                   control.longitudinal_acceleration_mps2(), command->steering_rad, command->accel_mps2));
-        }
-        mismatches += !same;
-    }
-    CHECK_EQ(mismatches, 0);
-    CHECK_EQ(served_policy->tick, inputs.size());
-    CHECK_EQ(direct_policy->tick, inputs.size());
-
-    REQUIRE(client.close(session).ok());
-    REQUIRE(direct.close_session(session).has_value());
-    const auto served_record = served.pop_record(session);
-    REQUIRE(served_record.has_value());
-    CHECK_EQ(served_record->num_steps, static_cast<int64_t>(inputs.size()));
-    CHECK_EQ(served_record->num_executed_poses, static_cast<int64_t>(inputs.size()));
-    CHECK_EQ(served.active_sessions(), size_t{0});
-
-    // a service error reaches the caller as UNKNOWN with the service's message
-    egodriver::DriveResponse response;
-    const grpc::Status unknown = client.step("no-such-session", inputs[0], true, &response);
-    CHECK(unknown.error_code() == grpc::StatusCode::UNKNOWN);
-    CHECK(unknown.error_message() == "unknown session 'no-such-session'");
-    grpc::ClientContext context;
-    common::VersionId version;
-    REQUIRE(client.stub->get_version(&context, common::Empty(), &version).ok());
-    CHECK(version.version_id() == "spc-alpasim-egodriver");
-}
-
 TEST_CASE(calls_that_arrive_at_once_are_all_answered) {
     // gRPC's server refuses a call that finds no thread ("Server Threadpool Exhausted"), where the reference's pool lets it
     // wait. A rollout sends six calls at once: three images, the ego motion, the route and the ground truth. Here they
     // are calls that hold their thread while a scene loads.
     const std::vector<std::string> scenes = golden_scene_ids();
     REQUIRE(!scenes.empty());
-    auto manifest = spc::alpasim_manifest_read(kGolden);
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
     REQUIRE(manifest.has_value());
     spc::AlpasimService service(golden_run(), *manifest, service_settings(), standing_policy);
     auto server = spc::AlpasimDriverServer::start(service, 1);
@@ -568,7 +364,7 @@ TEST_CASE(calls_that_arrive_at_once_are_all_answered) {
 }
 
 TEST_CASE(an_evaluation_runs_the_runtimes_scenes_in_batches_through_the_driver) {
-    auto manifest = spc::alpasim_manifest_read(kGolden);
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
     REQUIRE(manifest.has_value());
     spc::AlpasimService service(golden_run(), *manifest, service_settings(), standing_policy);
     auto server = spc::AlpasimDriverServer::start(service, 2);
@@ -578,7 +374,7 @@ TEST_CASE(an_evaluation_runs_the_runtimes_scenes_in_batches_through_the_driver) 
     REQUIRE(scenes.size() == 4);
     std::ranges::reverse(scenes);  // the runtime's order is the evaluation's, not the bins'
     running.runtime.scenes = scenes;
-    for (const std::string &scene : scenes) running.runtime.inputs[scene] = wire_inputs(scene, running.runtime.steps);
+    for (const std::string &scene : scenes) running.runtime.traces[scene] = load_trace(scene);
     running.runtime.failing = {scenes[2]};
     spc::AlpasimEvaluationSettings settings = evaluation_settings(running, kOutput + "/evaluation");
     settings.parallel = 2;
@@ -616,7 +412,7 @@ TEST_CASE(an_evaluation_runs_the_runtimes_scenes_in_batches_through_the_driver) 
         const spc::AlpasimSceneSummary &scene = evaluation->scenes[k];
         CHECK(scene.scene_id == finished[k]);
         CHECK_EQ(scene.num_steps, static_cast<int64_t>(running.runtime.steps));
-        CHECK_EQ(scene.num_executed_poses, static_cast<int64_t>(running.runtime.steps));
+        CHECK_EQ(scene.num_executed_poses, executed_poses(running.runtime.traces.at(finished[k]), running.runtime.steps));
         REQUIRE(scene.metrics.size() == 2);
         CHECK(scene.metrics[0].first == "collision_any" && scene.metrics[0].second == 0.0);
         CHECK(scene.metrics[1].first == "progress" && scene.metrics[1].second == progress[k]);
@@ -631,7 +427,7 @@ TEST_CASE(an_evaluation_runs_the_runtimes_scenes_in_batches_through_the_driver) 
 }
 
 TEST_CASE(an_evaluation_refuses_and_stops_where_the_reference_did) {
-    auto manifest = spc::alpasim_manifest_read(kGolden);
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
     REQUIRE(manifest.has_value());
     spc::AlpasimService service(golden_run(), *manifest, service_settings(), standing_policy);
     auto server = spc::AlpasimDriverServer::start(service, 2);
@@ -640,7 +436,7 @@ TEST_CASE(an_evaluation_refuses_and_stops_where_the_reference_did) {
     const std::vector<std::string> scenes = golden_scene_ids();
     REQUIRE(scenes.size() >= 2);
     running.runtime.scenes = scenes;
-    for (const std::string &scene : scenes) running.runtime.inputs[scene] = wire_inputs(scene, running.runtime.steps);
+    for (const std::string &scene : scenes) running.runtime.traces[scene] = load_trace(scene);
     spc::AlpasimEvaluationSettings settings = evaluation_settings(running, kOutput + "/refusals");
     settings.parallel = 1;
 
@@ -739,6 +535,20 @@ TEST_CASE(a_recorded_rollout_over_grpc_gives_the_route_teachers_commands) {
     const auto record = served.pop_record(session);
     REQUIRE(record.has_value());
     CHECK_EQ(record->num_steps, static_cast<int64_t>(drives));
+    CHECK_EQ(record->num_executed_poses, executed_poses(trace, drives + 1));  // every pose before the last drive
+    CHECK_EQ(served.active_sessions(), size_t{0});
+
+    // a service error reaches the caller as UNKNOWN with the service's message
+    const auto first_drive = std::ranges::find(trace, std::string("drive"), &TraceMessage::kind);
+    REQUIRE(first_drive != trace.end());
+    egodriver::DriveResponse unanswered;
+    const grpc::Status unknown = client.send("no-such-session", *first_drive, &unanswered);
+    CHECK(unknown.error_code() == grpc::StatusCode::UNKNOWN);
+    CHECK(unknown.error_message() == "unknown session 'no-such-session'");
+    grpc::ClientContext context;
+    common::VersionId version;
+    REQUIRE(client.stub->get_version(&context, common::Empty(), &version).ok());
+    CHECK(version.version_id() == "spc-alpasim-egodriver");
 
     // the second step's drive without its route: the teacher's refusal reaches the runtime
     const std::string stale = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";

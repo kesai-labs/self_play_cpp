@@ -15,17 +15,13 @@
 // With an observation replay directory, every tick is captured and close() writes <scene id>.replay.zlib and .html
 // with the logged ego as the ghost (cosim_obs_replay.hpp).
 //
-// Two teachers, chosen by the goal mode (they differ in the goals and in the handover, nothing else):
-//   alpasim_route          alpasim-training's main at 2469b83, the teacher of the evaluations of the released weights
-//                          (441 scenes): every tick three goals from the route AlpaSim sends (its first point 42.1 m
-//                          ahead, its last 80 m ahead, a third 200 m beyond), written into the env at the ego's
-//                          height; at the session's first drive the jerk integrator starts from the ego's own
-//                          acceleration and turn, fitted to its poses of the last 0.5 s. Needs AlpaSim's
-//                          runtime.simulation_config.route_start_offset_m=40 and the tick's poses and route.
-//   gt_time:<s>, gt, route alpasim-training's main at 3b8a0b0, the teacher of the reference's own evaluation (405
-//                          scenes): goals from the scene's bin (a window of time goals along the logged drive, the
-//                          bin's gt_map goals then route goals ahead, or the simulator's rolling route goals); the
-//                          integrator starts from zero.
+// The teacher is alpasim-training's main at 2469b83, that of the evaluation of the released weights (441 scenes): every
+// tick three goals from the route AlpaSim sends (its first point 42.1 m ahead, its last 80 m ahead, a third 200 m
+// beyond), written into the env at the ego's height; at the session's first drive the jerk integrator starts from the
+// ego's own acceleration and turn, fitted to its poses of the last 0.5 s. It needs AlpaSim's
+// runtime.simulation_config.route_start_offset_m=40 and the tick's poses and route. The teacher of 3b8a0b0, whose goals
+// came from the scene's bin along the logged drive (the goal modes gt_time:<s>, gt and route) and whose integrator
+// started from zero, was the evaluation's protocol 405 and went with it on 2026-12-15 (git history).
 //
 // Not ported: the BEV stream of the reference's render_video (TeacherBEV) and teacher_handover's replay of a logged
 // student rollout (model_kind teacher_handover).
@@ -33,7 +29,6 @@
 #include "config/trainer_config.hpp"
 #include "cosim/alpasim_bridge.hpp"
 #include "cosim/cosim_env.hpp"
-#include "cosim/cosim_goals.hpp"
 #include "cosim/cosim_obs_replay.hpp"
 #include "cosim/cosim_policy.hpp"
 #include "cosim/cosim_town.hpp"
@@ -67,22 +62,8 @@ std::expected<std::map<std::string, AlpasimSceneRow>, std::string> alpasim_manif
 // bin_io.resolve_scene_bins for one scene id (with or without "clipgt-"): the one nurec__<uuid>__*.bin of bins_dir.
 std::expected<std::string, std::string> alpasim_scene_bin(const std::string &bins_dir, std::string_view scene_id);
 
-// The teacher's goal mode: "alpasim_route" (three goals from AlpaSim's route every tick, the handover continuing the
-// ego's motion), "gt" (the bin's gt_map goals, then route goals ahead), "gt_time:<s>" (a goal every <s> seconds of
-// the logged drive, then along the route) or "route" (the simulator's rolling route goals).
-struct AlpasimGoalMode {
-    bool route = false;
-    std::optional<double> time_spacing_s;
-    bool alpasim_route = false;
-};
-std::expected<AlpasimGoalMode, std::string> alpasim_goal_mode_parse(std::string_view text);
-// The goal radius a mode drives with when none is given: 2 m for alpasim_route (alpasim-training's GlobalConfig
-// since 2469b83), 6 m for the others (ShadowScene's default at 3b8a0b0).
-inline double alpasim_default_goal_radius(const AlpasimGoalMode &mode) { return mode.alpasim_route ? 2.0 : 6.0; }
-
 struct AlpasimDriverSettings {
-    AlpasimGoalMode goal_mode;
-    std::optional<double> goal_radius;    // meters; nullopt: alpasim_default_goal_radius
+    double goal_radius = 2.0;             // meters (alpasim-training's GlobalConfig since 2469b83)
     int init_step = 0;                    // AlpaSim's force_gt_duration_us / control_timestep_us
     double vru_size_pad_m = 0.0;          // added to pedestrian and two-wheeler boxes' length and width
     double partner_split_length_m = 0.0;  // obs_partner_split_length_m; 0: one box per actor
@@ -93,12 +74,11 @@ struct AlpasimDriverSettings {
 };
 
 // What one drive request gives the driver (alpagym_runtime PolicyInput: time_now_us, the last ego pose and dynamic
-// state, the actors; for alpasim_route also every ego pose since the drive before and the route).
+// state, the actors, every ego pose since the drive before and the route).
 struct AlpasimTick {
     int64_t time_now_us = 0;
     AlpasimEgoObservation ego;
     std::vector<AlpasimActorObservation> actors;
-    // read only by goal mode alpasim_route:
     std::vector<AlpasimPose> poses;                // the tick's ego poses in ascending time (the last is ego's); the
                                                    // session's first drive fits the ego's motion to them
     int64_t route_timestamp_us = 0;                // must be time_now_us
@@ -150,14 +130,14 @@ inline constexpr double kAlpasimControlDt = 0.1;
 
 // What one tick wrote into the shadow env, as the CRC32s the golden exporters record ("-": no such write): the agent
 // states (indices, x, y, z, heading, vx, vy, yaw rate, acceleration, seconds stopped, steering), the actors' sizes
-// (indices, length, width) and the goals written ("<agent>:<count>:<CRC of gx, gy, gz, dir x, dir y>": a pushed goal
-// window, or alpasim_route's three goals of every tick).
+// (indices, length, width) and the goals written ("<agent>:<count>:<CRC of gx, gy, gz, dir x, dir y>": the three goals
+// of every tick).
 struct AlpasimWriteLog {
     std::string states = "-", sizes = "-", goals = "-";
 };
 
-// alpasim_route's handover, kept for log lines and tests: the motion fitted to the ego's poses and the integrator
-// state the session started from.
+// The handover, kept for log lines and tests: the motion fitted to the ego's poses and the integrator state the session
+// started from.
 struct AlpasimTakeover {
     size_t poses = 0;  // the first drive's poses (all of them; the fit reads the last 0.5 s)
     AlpasimMotion motion;
@@ -183,8 +163,7 @@ class AlpasimDriver {
 
     // State for tests and log lines.
     std::span<const float> observation_row() const;
-    const RouteGoalWindow *goal_window() const { return goal_window_.get(); }
-    // alpasim_route: the handover (after the first step) and the last tick's goals in AlpaSim's scene-local frame.
+    // The handover (after the first step) and the last tick's goals in AlpaSim's scene-local frame.
     const std::optional<AlpasimTakeover> &takeover() const { return takeover_; }
     const std::optional<AlpasimGoalPoints> &route_goal_points() const { return route_goal_points_; }
     const std::map<std::string, int, std::less<>> &slots() const { return slots_; }
@@ -198,19 +177,16 @@ class AlpasimDriver {
 
   private:
     AlpasimDriver() = default;
-    // goals_bin: alpasim_route's three goals of this tick in the bin frame; nullptr in the other modes.
+    // goals_bin: this tick's three goals in the bin frame.
     std::expected<void, std::string> sync(const AlpasimEgoState &ego, std::vector<AlpasimActorState> actors,
-                                          const AlpasimGoalPoints *goals_bin);
+                                          const AlpasimGoalPoints &goals_bin);
     std::expected<void, std::string> advance(const std::array<float, 2> &action);
 
     // the scene and the settings
     AlpasimSceneRow row_;
     AlpasimDriverSettings settings_;
-    double goal_radius_ = 6.0;
     TownMap bin_;
-    AlpasimRoute route_;
-    bool gt_goals_ = false;  // goal_mode gt or gt_time: the route polyline is kept
-    AlpasimRouteGoals route_goals_;                       // goal_mode alpasim_route: the session's goals
+    AlpasimRouteGoals route_goals_;                       // the session's goals
     std::optional<AlpasimGoalPoints> route_goal_points_;  // its last tick's goals, scene-local
     std::optional<AlpasimTakeover> takeover_;
     std::optional<AlpasimRigConverter> converter_;
@@ -226,7 +202,6 @@ class AlpasimDriver {
     int slot_count_ = 0;  // the bin's agents: the ego and slot_count_ - 1 actor slots
     std::map<std::string, int, std::less<>> slots_;          // actor id -> slot, kept until reused
     std::map<std::string, double, std::less<>> stopped_s_;  // "EGO" and actor ids -> seconds at standstill
-    std::unique_ptr<RouteGoalWindow> goal_window_;
     // TeacherDriver's per-session state
     std::optional<int64_t> previous_time_now_us_;
     double previous_forward_speed_ = 0.0;  // at that tick, for the measured acceleration

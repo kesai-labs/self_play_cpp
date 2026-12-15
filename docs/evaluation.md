@@ -16,7 +16,7 @@ that number:
 | Self-play | `2_eval_selfplay.sh` | `spc_eval`, one MPI rank per GPU | about 12 min with 20,000 scenarios (estimated from job 12712: its loop took 36 min for 10,000 scenarios per GPU, the start, replay pages and wandb report 3.5 min); 40 to 49 min with the 80,000 before 2026-12-04 (the reference's Python job: 1 h 40 min to 2 h 13 min) |
 | nuPlan Val14, reactive and non-reactive | `3_`, `4_eval_nuplan_*.sh` | `spc_nuplan_server`, one per scenario, started by the planner class nuplan-devkit imports | about 2 min each (reactive 2 min 3 s, non-reactive 1 min 31 s through the site scripts beside another user's job, jobs 13007 and 13008; 1 min 54 s and 1 min 26 s on a whole node, jobs 12991 and 12993; 13 and 11 min until 2026-12-04, jobs 12709 and 12710); 320 GB of the node's memory at the peak, 89 GB of it the copies |
 | CARLA longest6, Leaderboard 1.0 and 2.0 | `5_`, `6_eval_longest6_v*.sh` | `spc_cosim_server`, one per route, started by `eval/cosim/carla_agent.py` | v1 about 1 h 5 min, v2 10 to 25 min. v2 as a job of its own asks for 128 CPUs and 160 GB, no GPU and not the whole node (user, 2026-12-09, section 11): 10 min 43 s so, 10 min 10 s on a whole 8-GPU node (jobs 14742 and 14614, `k_0151_1000`), about 12 min on a node that is otherwise full (jobs 14750 and 14751) |
-| AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | 34 min for protocol 405 (job 13030); protocol 441, the default since 2026-12-15 (section 8.3), not run on 8 GPUs yet (on one GPU about 2 h 15 min, jobs 13102 to 13104) |
+| AlpaSim | `7_eval_alpasim.sh` | `spc_alpasim` beside AlpaSim's own wizard and services | protocol 441, the only one since 2026-12-15 (section 8.3): 35 min (job 15432), on one GPU about 2 h 15 min (jobs 13102 to 13104); protocol 405, removed that day: 34 min (job 13030) |
 | CARLA Town13 validation (Leaderboard 2.0's 20 validation routes; since 2026-12-09, the last of a run's evaluations) | `8_eval_town13_val.sh` | as longest6 v2, one worker and CARLA server per route run, on the Town13 map of `experiments/carla_large_maps/` | as a job of its own on 160 CPUs and 480 GB without a GPU (its request since 2026-12-11) all 60 route runs in 50 min (job 14998); not run on an 8-GPU node yet; one seed of the 20 routes on 64 CPUs of `rtx-01` took 1 h 8 min (job 14731): as long as its slowest route, 13.5 km in 66 minutes of game time |
 | Town 13 1.0: the same 20 routes on CARLA 1.0 with Leaderboard 2.1 (since 2026-12-14, behind the one above, which it is to replace) | `9_eval_town13_1_0.sh` | as the one above, with the benchmarking repository's evaluator and the environment `carla1` (`eval/README.md`, "Town 13 1.0") | 60 route runs in 2.25 to 2.6 h on 40 workers of one node (jobs 15417, 15429) |
 
@@ -95,7 +95,8 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
 - **nuPlan planner:** bit for bit the reference's planner with the reference's policy outputs; Val14 on run 1's model
   gives reactive 0.912185 = 0.912185 and non-reactive 0.866985 against 0.867095 (one scenario's comfort bound).
 - **AlpaSim driver:** bit for bit the reference's teacher on the CPU; the full evaluation of the reference's run 86
-  model gives the same official score (0.7901), the same discrete metrics in every scene. The route teacher of
+  model gives the same official score (0.7901), the same discrete metrics in every scene (that teacher, of protocol
+  405, left the driver on 2026-12-15 with its goldens). The route teacher of
   protocol 441 (section 8.3) is bit for bit alpasim-training `2469b83`'s on four rollouts recorded in AlpaSim, and
   with the released seed 2000 weights its commands are within float32 rounding of the ones that evaluation's driver
   sent from a GPU (`src/cosim/README.md`, "What holds for `alpasim_route`").
@@ -185,12 +186,13 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   included: the topology changes nothing). Every AlpaSim score of section 1.2 is b52dbf2's: set a new evaluation
   against an older run only after evaluating that run again. A re-evaluation can re-run only a run's scenes that came
   4 m from the path (`SCENE_LIST`; 144 scenes on 1 GPU took 44 min) and keep the other scenes' scores.
-- **AlpaSim has two protocols since 2026-12-04, and their numbers do not compare** (`PROTOCOL` of the AlpaSim job;
-  `eval/README.md`, "AlpaSim's two protocols"; the teachers: `src/cosim/README.md`, "Two teachers"). Section 1.2's
-  column and every evaluation until 2026-12-14 are protocol 405: 400 of the 405 held-out scenes, goals every 5 s of the
-  logged drive. Since 2026-12-15 every evaluation suite, a training's own evaluations and wandb are protocol 441 with
-  the corrected steering (section 11: "Make it the default now"); on wandb, `final_eval/alpasim_score_source` names the
-  folder a run's number came from, `alpasim_p441_corrected_*` or, before, `alpasim_corrected_*`.
+- **AlpaSim's protocol is 441 since 2026-12-15; section 1.2's column is protocol 405's, and the two do not compare**
+  (`PROTOCOL` of the AlpaSim job; `eval/README.md`, "AlpaSim's protocol"; the teachers: `src/cosim/README.md`, "Two
+  teachers"). Section 1.2's column and every evaluation until 2026-12-14 are protocol 405: 400 of the 405 held-out
+  scenes, goals every 5 s of the logged drive. Since 2026-12-15 every evaluation suite, a training's own evaluations and
+  wandb are protocol 441 with the corrected steering (section 11: "Make it the default now"), and the job runs no other:
+  protocol 405 was removed the same day (section 11). On wandb, `final_eval/alpasim_score_source` names the folder a
+  run's number came from, `alpasim_p441_corrected_*` or, before, `alpasim_corrected_*`.
   Protocol 441 is the evaluation the released opengigaflow v1.0.0 weights were evaluated with by
   alpasim-training `2469b83` (user, section 11): the 441 scenes of the AlpaSim challenge's validation split (the 405
   and 36 more, 12 of the 441 fail the conversion's logged-replay check and run all the same), bins built with stop
@@ -204,7 +206,8 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   13104, one GPU each, no scene failed, without the correction, as that evaluation): seed 1000 0.8628 with 9.71 km per
   at-fault incident, seed 2000 0.8406 with 10.65 km, seed 3000 0.8232 with 6.18 km; seeds 2000 and 3000 are that
   evaluation's own numbers to the digit (84.06 and 10.65 km, 82.32 and 6.18 km), which has no run of seed 1000
-  (`docs/history/alpasim.md`). Protocol 441 has not run on the 8-GPU topology yet, which a training's own evaluations use.
+  (`docs/history/alpasim.md`). On the 8-GPU topology, which a training's own evaluations use, it first ran in job 15432
+  (2026-12-15, `k_0163_1000`: all 441 scenes in 35 min, none failed).
 - **The benchmark is not the training distribution:** time step 0.0667 s (training 0.3 s), the probability-weighted
   mean action, nominal reward coefficients at the upper end of their training range, all 70 lane, 50 boundary and 40
   partner slots filled, 9,000 steps. The comfort score falls from 0.99 at 0.3 s to 0.54 to 0.61 at the benchmark's

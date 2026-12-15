@@ -1,23 +1,16 @@
-// The AlpaSim driver (src/cosim/alpasim_driver.hpp) against the goldens of real NuRec scenes (tests/golden/alpasim/;
-// the committed ones are alpasim-training's teacher's, recorded by tools/export_alpasim_goldens.py until 2026-11-25, git
-// history; in the golden update mode the first test case writes <scene>.expected.txt): the reference's TeacherDriver
-// drove four scenes closed loop
-// through a stand-in AlpaSim with the reference evaluation's settings (gt_time:5 goals of radius 2 m, VRU pad 0.8 m,
-// partner split 7 m, init_step 17, an observation replay), and the export recorded every tick's input with what the
-// teacher computed. With the reference's policy outputs in the network's place, everything is the reference's bit for
-// bit: per tick the steering angle and acceleration it returns, the env action, the states, sizes and goal windows it
-// writes into the shadow env, the slots it gives the actors, the observation row the policy is given, the goal
-// window's position; once the time goals; at the end the replay file (header and every chunk, the logged ego as the
-// ghost). One scene gets more actors than the bin has slots (the nearest are kept, departed actors' slots reused).
-//
-// Goal mode alpasim_route (the teacher of alpasim-training 2469b83, tests/golden/alpasim_route/): the reference's
-// TeacherDriver replayed over what AlpaSim's runtime sent the driver in four real rollouts of the evaluation of the
-// released seed 2000 weights (tools/make_alpasim_route_goldens.py), with that evaluation's bins and settings. With
-// the reference's policy outputs in the network's place, per tick the command, the three goals from AlpaSim's route,
-// every state, size and goal write, the slots and the observation row are the reference's bit for bit, and so is the
-// replay file. The one exception is the handover's fit over the ego's poses (<scene>.takeover.txt, which no test
-// writes): numpy's least squares and this code's agree to numpy's rounding (alpasim_bridge.hpp), and every float32
-// the fit leads to is the reference's (the first tick's states).
+// The AlpaSim driver (src/cosim/alpasim_driver.hpp) against the goldens of real rollouts (tests/golden/alpasim_route/;
+// the committed ones are alpasim-training 2469b83's teacher's, from tools/make_alpasim_route_goldens.py; in the golden
+// update mode the first test case writes <scene>.expected.txt): the reference's TeacherDriver replayed over what
+// AlpaSim's runtime sent the driver in four real rollouts of the evaluation of the released seed 2000 weights, with
+// that evaluation's bins and settings (goal radius 2 m, VRU pad 0.8 m, partner split 7 m, init_step 17, an observation
+// replay). With the reference's policy outputs in the network's place, per tick the command, the three goals from
+// AlpaSim's route, every state, size and goal write, the slots and the observation row are the reference's bit for
+// bit, and so is the replay file (header and every chunk, the logged ego as the ghost). The one exception is the
+// handover's fit over the ego's poses (<scene>.takeover.txt, which no test writes): numpy's least squares and this
+// code's agree to numpy's rounding (alpasim_bridge.hpp), and every float32 the fit leads to is the reference's (the
+// first tick's states). No recorded rollout has more actors than its bin has slots: a case of its own gives a tick
+// that many (the nearest are kept, departed actors' slots reused). The goldens of 3b8a0b0's teacher, closed loop over
+// four scenes with goals along the logged drive, went with that teacher on 2026-12-15 (git history).
 #include "cosim/alpasim_driver.hpp"
 #include "tests/cosim/alpasim_golden.hpp"
 #include "tests/env/golden_text.hpp"
@@ -54,7 +47,7 @@ const std::string kOutput = SPC_TEST_OUTPUT_DIR;
 // header's scene bin as ${SCENE_BIN}), the page close() wrote, and two counts the test checks the scenes with.
 struct SceneRun {
     std::vector<std::string> lines;
-    std::string takeover;  // goal mode alpasim_route: the line of <scene>.takeover.txt
+    std::string takeover;  // the line of <scene>.takeover.txt
     std::string page;
     int ticks_over_capacity = 0;  // ticks with more actors than the bin has partner slots
     int goal_pushes = 0;          // ticks that wrote goals into the shadow env
@@ -93,72 +86,7 @@ std::vector<std::string> replay_file_lines(const std::string &replay_dir, const 
     return lines;
 }
 
-SceneRun run_scene(const spc::TrainerConfig &run, const spc::AlpasimSceneRow &row, const spc::AlpasimGoalMode &mode,
-                   const std::string &scene_id, const std::string &bin_name, const std::string &replay_dir) {
-    const Expected inputs = load_expected(scene_id);  // the recorded policy outputs
-    fs::remove_all(replay_dir);
-    fs::create_directories(replay_dir);
-    const spc::AlpasimDriverSettings settings{.goal_mode = mode,
-                                              .goal_radius = 2.0,
-                                              .init_step = 17,
-                                              .vru_size_pad_m = 0.8,
-                                              .partner_split_length_m = 7.0,
-                                              .obs_replay_dir = replay_dir};
-    auto recorded = std::make_shared<RecordedPolicy>();
-    recorded->expected = &inputs;
-    const std::string bin_path = kGolden + "/" + bin_name;
-    auto driver = spc::AlpasimDriver::create(
-        run, bin_path, row, settings,
-        [recorded](std::span<const float> policy_row, bool details) { return (*recorded)(policy_row, details); });
-    if (!driver) test::note(driver.error());
-    REQUIRE(driver.has_value());
-    (*driver)->log_writes(true);
-    auto hex = [](double value) { return golden::python_float_hex(value); };
-    auto bits = [](float value) { return std::format("{:08x}", std::bit_cast<uint32_t>(value)); };
-    SceneRun done;
-    done.lines.push_back(std::format("scene {} bin {} slots {} init_step {} num_goals {}", scene_id, bin_name,
-                                     (*driver)->slot_count(), settings.init_step, (*driver)->num_goals()));
-    REQUIRE((*driver)->goal_window() != nullptr);
-    const auto &goals = (*driver)->goal_window()->goals();
-    for (size_t k = 0; k < goals.size(); ++k) {
-        done.lines.push_back(std::format("goal {} {} {} {} {} {}", k, bits(goals[k][0]), bits(goals[k][1]),
-                                         bits(goals[k][2]), bits(goals[k][3]), bits(goals[k][4])));
-    }
-    const std::vector<std::string> tick_inputs = gzip_lines(kGolden + "/" + scene_id + ".inputs.jsonl.gz");
-    const auto actions = tensor<float>(inputs.tensors, "action", "F32");
-    const auto action_index = tensor<int32_t>(inputs.tensors, "action_index", "I32");
-    for (size_t k = 0; k < tick_inputs.size(); ++k) {
-        const spc::AlpasimTick tick = tick_from_json(tick_inputs[k]);
-        auto command = (*driver)->step(tick);
-        if (!command) test::note(std::format("tick {}: {}", k, command.error()));
-        REQUIRE(command.has_value());
-        REQUIRE(recorded->row_crcs.size() == k + 1);  // one policy row per tick
-        const spc::AlpasimWriteLog &writes = (*driver)->last_writes();
-        const spc::RouteGoalWindow *window = (*driver)->goal_window();
-        std::vector<int32_t> slot_values;
-        for (const auto &[id, slot] : (*driver)->slots()) slot_values.push_back(slot);
-        std::sort(slot_values.begin(), slot_values.end());
-        // the action, its index and the actor count are the tick's inputs, as the reference's export lists them
-        done.lines.push_back(std::format(
-            "tick {} time {} steering {} accel {} action {} {} index {} window {} {} states {} sizes {} goals {} obs {} "
-            "slots {} actors {}",
-            k, tick.time_now_us, hex(command->steering_rad), hex(command->accel_mps2), bits(actions[2 * k]),
-            bits(actions[2 * k + 1]), action_index[k], window->window_start(), window->current_index(), writes.states,
-            writes.sizes, writes.goals, recorded->row_crcs.back(),
-            crc_hex(slot_values.data(), slot_values.size() * sizeof(int32_t)), tick.actors.size()));
-        done.ticks_over_capacity += static_cast<int>(tick.actors.size()) > (*driver)->slot_count() - 1;
-        done.goal_pushes += writes.goals != "-";
-    }
-    auto written = (*driver)->close();
-    if (!written) test::note(written.error());
-    REQUIRE(written.has_value());
-    done.page = *written;
-    for (std::string &line : replay_file_lines(replay_dir, scene_id, bin_path)) done.lines.push_back(std::move(line));
-    return done;
-}
-
-// A scene of tests/golden/alpasim_route/ through the driver in goal mode alpasim_route, the reference's policy
-// outputs in the network's place: the lines of <scene>.expected.txt in the golden's order (per drive the command,
+// A scene of tests/golden/alpasim_route/ through the driver, the reference's policy outputs in the network's place: the lines of <scene>.expected.txt in the golden's order (per drive the command,
 // the route's finite waypoints and the three goals in AlpaSim's scene-local frame, the writes, the observation row,
 // the slots, the actor and pose counts; then the replay file) and the line of <scene>.takeover.txt (the handover's
 // fit over the first drive's poses and the integrator state from it).
@@ -183,7 +111,6 @@ SceneRun run_route_scene(const spc::TrainerConfig &run, const spc::AlpasimSceneR
     SceneRun done;
     done.lines.push_back(std::format("scene {} bin {} slots {} init_step {} num_goals {}", scene_id, bin_name,
                                      (*driver)->slot_count(), settings.init_step, (*driver)->num_goals()));
-    REQUIRE((*driver)->goal_window() == nullptr);  // no goals of the bin: AlpaSim's route gives them
     REQUIRE(!(*driver)->takeover().has_value());
     const std::vector<spc::AlpasimTick> ticks = ticks_of_trace(load_trace(scene_id));
     const auto actions = tensor<float>(inputs.tensors, "action", "F32");
@@ -262,49 +189,10 @@ std::vector<std::string> file_lines(const std::string &path) {
 }  // namespace
 
 // Golden update mode (SPC_UPDATE_GOLDENS=1, tools/regenerate_goldens.sh): each scene's expected.txt is written first
-// from such a run.
-TEST_CASE(the_driver_reproduces_the_reference_teacher_on_real_scenes) {
-    const spc::TrainerConfig run = golden_run();
-    auto manifest = spc::alpasim_manifest_read(kGolden);
-    REQUIRE(manifest.has_value());
-    auto mode = spc::alpasim_goal_mode_parse("gt_time:5");
-    REQUIRE(mode.has_value());
-    const auto scenes = golden_scenes();
-    REQUIRE(scenes.size() == 4);
-    int ticks_over_capacity = 0, goal_pushes = 0;
-    for (const auto &[scene_id, bin_name] : scenes) {
-        test::note(scene_id);
-        const std::string golden_path = kGolden + "/" + scene_id + ".expected.txt";
-        if (test::updating_goldens()) {
-            std::string text;
-            for (const std::string &line : run_scene(run, manifest->at(bin_name), *mode, scene_id, bin_name,
-                                                     kOutput + "/" + scene_id + "_update").lines) {
-                text += line + "\n";
-            }
-            test::write_golden_file(golden_path, text);
-        }
-        const std::string replay_dir = kOutput + "/" + scene_id;
-        const SceneRun done = run_scene(run, manifest->at(bin_name), *mode, scene_id, bin_name, replay_dir);
-        const std::vector<std::string> wanted = file_lines(golden_path);
-        CHECK_EQ(done.lines.size(), wanted.size());
-        int differing = 0;
-        for (size_t k = 0; k < std::min(done.lines.size(), wanted.size()); ++k) {
-            if (done.lines[k] == wanted[k]) continue;
-            if (++differing <= 5) test::note(std::format("line {}\n  want {}\n  got  {}", k + 1, wanted[k], done.lines[k]));
-        }
-        CHECK_EQ(differing, 0);
-        CHECK_EQ(done.page, replay_dir + "/" + scene_id + ".html");
-        ticks_over_capacity += done.ticks_over_capacity;
-        goal_pushes += done.goal_pushes;
-    }
-    CHECK(ticks_over_capacity > 0);  // the parked extras: more actors than slots
-    CHECK(goal_pushes > 4);          // the windows move along the time goals
-}
-
-// The same for goal mode alpasim_route: every line of <scene>.expected.txt is the reference's text. The handover's
-// seven numbers come from a least-squares fit, which numpy and this code round differently: they are compared as
-// numbers with the reference's (<scene>.takeover.txt; measured on these scenes: at most 1.9e-13 apart), and the
-// first tick's states, the float32 values the fit leads to, are the reference's bits.
+// from such a run. Every line of <scene>.expected.txt is the reference's text. The handover's seven numbers come from
+// a least-squares fit, which numpy and this code round differently: they are compared as numbers with the reference's
+// (<scene>.takeover.txt; measured on these scenes: at most 1.9e-13 apart), and the first tick's states, the float32
+// values the fit leads to, are the reference's bits.
 TEST_CASE(the_driver_reproduces_the_route_teacher_on_real_rollouts) {
     const spc::TrainerConfig run = golden_run();
     auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
@@ -348,6 +236,58 @@ TEST_CASE(the_driver_reproduces_the_route_teacher_on_real_rollouts) {
     CHECK(ticks > 700);  // four whole rollouts (181 or 182 drives each)
     CHECK_EQ(goal_writes, ticks);
     CHECK(worst_takeover < 1e-12);
+}
+
+// More actors than the bin has slots, which none of the recorded rollouts has (ShadowScene.sync): the nearest
+// slot_count - 1 get slots, by squared distance and then id, new ones in the order of their ids; a later tick's new
+// actors take the slots of departed ones, in the departed actors' id order, and departed actors keep theirs until then.
+TEST_CASE(more_actors_than_slots_keep_the_nearest_and_reuse_the_slots_of_departed_ones) {
+    const spc::TrainerConfig run = golden_run();
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
+    REQUIRE(manifest.has_value());
+    const auto scenes = golden_scenes(kGoldenRoute);
+    const auto &[scene_id, bin_name] = scenes.front();
+    const std::vector<spc::AlpasimTick> ticks = ticks_of_trace(load_trace(scene_id));
+    REQUIRE(ticks.size() > 2);
+    auto never = [](std::span<const float>, bool) { return spc::CosimPolicyStep{}; };
+    auto driver = spc::AlpasimDriver::create(run, kGoldenRoute + "/" + bin_name, manifest->at(bin_name),
+                                             route_driver_settings(""), never);
+    if (!driver) test::note(driver.error());
+    REQUIRE(driver.has_value());
+    const int free_slots = (*driver)->slot_count() - 1;
+    REQUIRE(free_slots >= 3);
+    // free_slots + 2 cars on a line ahead of the ego, every 10 m; their ids run against their distance, so that the
+    // nearest are not the first ids
+    const int cars = free_slots + 2;
+    auto id_of = [cars](int place) { return std::format("car{:03d}", cars - place); };
+    auto car = [](const spc::AlpasimTick &at, int place, const std::string &id) {
+        const auto &ego = at.ego.position;
+        return spc::AlpasimActorObservation{.actor_id = id, .x = ego[0] + 10.0 * (place + 1), .y = ego[1], .z = ego[2],
+                                            .yaw = 0.0, .length = 4.5, .width = 1.9, .height = 1.6, .label = "automobile"};
+    };
+    spc::AlpasimTick first = ticks[0];
+    first.actors.clear();
+    for (int place = 0; place < cars; ++place) first.actors.push_back(car(first, place, id_of(place)));
+    REQUIRE((*driver)->step(first).has_value());
+    const std::map<std::string, int, std::less<>> slots = (*driver)->slots();
+    REQUIRE(static_cast<int>(slots.size()) == free_slots);  // the two farthest are left out
+    for (int place = 0; place < free_slots; ++place) CHECK(slots.contains(id_of(place)));
+    int expected_slot = 1;  // the slots go to the new actors in the order of their ids
+    for (const auto &[id, slot] : slots) CHECK_EQ(slot, expected_slot++);
+    // the next tick: the two nearest leave and two others come, which take the departed ones' slots in those ids' order
+    // (id_of(1) before id_of(0))
+    spc::AlpasimTick second = ticks[1];
+    second.actors.clear();
+    for (int place = 2; place < free_slots; ++place) second.actors.push_back(car(second, place, id_of(place)));
+    second.actors.push_back(car(second, 0, "arrived_b"));
+    second.actors.push_back(car(second, 1, "arrived_a"));
+    REQUIRE((*driver)->step(second).has_value());
+    const std::map<std::string, int, std::less<>> &after = (*driver)->slots();
+    CHECK_EQ(after.size(), slots.size());
+    CHECK(!after.contains(id_of(0)) && !after.contains(id_of(1)));
+    CHECK_EQ(after.at("arrived_a"), slots.at(id_of(1)));
+    CHECK_EQ(after.at("arrived_b"), slots.at(id_of(0)));
+    for (int place = 2; place < free_slots; ++place) CHECK_EQ(after.at(id_of(place)), slots.at(id_of(place)));
 }
 
 // The car's options (ours, sim/README.md) on a real rollout, with a policy that brakes and steers: the policy is told the
@@ -519,21 +459,17 @@ TEST_CASE(alpasims_car_corners_at_the_told_limit_with_and_without_the_correction
     run.env.rear_axle_random_max_ratio = {true, 0.34};
     run.env.understeer_random_max_s2pm2 = {true, 0.002};
     run.env.obs_measured_motion = true;
-    auto manifest = spc::alpasim_manifest_read(kGolden);
+    auto manifest = spc::alpasim_manifest_read(kGoldenRoute);
     REQUIRE(manifest.has_value());
-    const auto scenes = golden_scenes();
+    const auto scenes = golden_scenes(kGoldenRoute);
     const auto &[scene_id, bin_name] = scenes.front();
-    auto mode = spc::alpasim_goal_mode_parse("gt_time:5");
-    REQUIRE(mode.has_value());
-    const spc::AlpasimTick first = tick_from_json(gzip_lines(kGolden + "/" + scene_id + ".inputs.jsonl.gz").front());
+    const spc::AlpasimTick first = ticks_of_trace(load_trace(scene_id)).front();
     for (const bool correct : {true, false}) {
         for (const double speed : {10.0, 21.0, 30.0}) {
-            spc::AlpasimDriverSettings settings;
-            settings.goal_mode = *mode;
-            settings.init_step = 17;
+            spc::AlpasimDriverSettings settings = route_driver_settings("");
             settings.correct_commands = correct;
             auto driver = spc::AlpasimDriver::create(
-                run, kGolden + "/" + bin_name, manifest->at(bin_name), settings, [](std::span<const float>, bool) {
+                run, kGoldenRoute + "/" + bin_name, manifest->at(bin_name), settings, [](std::span<const float>, bool) {
                     return spc::CosimPolicyStep{.action = {0.0f, 1.0f}, .action_index = 0, .probs = {}, .pools = {}};
                 });
             if (!driver) test::note(driver.error());
@@ -541,12 +477,25 @@ TEST_CASE(alpasims_car_corners_at_the_told_limit_with_and_without_the_correction
             AlpasimCar car{.state = {0.0, speed, 0.0, 0.0, 0.0, 0.0}};
             spc::AlpasimTick tick = first;
             tick.actors.clear();
+            // the first drive's poses: half a second straight ahead at the car's speed, so that the handover starts the
+            // integrator from a car that neither speeds up nor turns; later drives bring their own pose alone
+            tick.poses.clear();
+            for (int k = -5; k <= 0; ++k) {
+                spc::AlpasimPose pose{.timestamp_us = tick.time_now_us + 100'000 * k, .position = tick.ego.position};
+                pose.position[0] += speed * 0.1 * k;
+                tick.poses.push_back(pose);
+            }
             double largest = 0.0, last = 0.0;
             for (int step = 0; step < 120; ++step) {
                 const double yaw = car.state[0];
                 tick.ego.quaternion_wxyz = {std::cos(0.5 * yaw), 0.0, 0.0, std::sin(0.5 * yaw)};
                 tick.ego.velocity_xy_rig = {car.state[1], car.state[2] - 1.59 * car.state[3]};  // the rig: the rear axle
                 tick.ego.yaw_rate = car.state[3];
+                if (step > 0) {
+                    tick.poses = {spc::AlpasimPose{.timestamp_us = tick.time_now_us, .position = tick.ego.position,
+                                                   .quaternion_wxyz = tick.ego.quaternion_wxyz}};
+                }
+                tick.route_timestamp_us = tick.time_now_us;  // AlpaSim's route comes with every drive
                 auto command = (*driver)->step(tick);
                 if (!command) test::note(command.error());
                 REQUIRE(command.has_value());
@@ -589,6 +538,10 @@ TEST_CASE(the_driver_refuses_what_the_teacher_refuses) {
     spc::AlpasimTick tick;
     tick.time_now_us = 1'000'000;
     tick.ego.position = {row.centroid[0], row.centroid[1], row.centroid[2]};
+    for (int k = -2; k <= 0; ++k) {  // the handover's poses: an ego that stands
+        tick.poses.push_back(spc::AlpasimPose{.timestamp_us = tick.time_now_us + 100'000 * k, .position = tick.ego.position});
+    }
+    tick.route_timestamp_us = tick.time_now_us;
     tick.actors = {{"a", row.centroid[0] + 5.0, row.centroid[1], row.centroid[2], 0.0, 4.5, 1.9, 1.6, "automobile"},
                    {"a", row.centroid[0] + 9.0, row.centroid[1], row.centroid[2], 0.0, 4.5, 1.9, 1.6, "automobile"}};
     auto stepped = (*driver)->step(tick);

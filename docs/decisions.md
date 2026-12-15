@@ -286,6 +286,12 @@ that number:
   left open: the corrected steering stays on in our evaluations (the entry of 2026-12-08), wandb keeps its two keys, as
   when the corridor verdict changed (above), and the runs evaluated before keep their protocol-405 numbers until they
   are evaluated again, which is the user's call (section 12).
+- **AlpaSim's protocol 405 is removed** (2026-12-15, after queueing protocol 441 for `k_0163_1000`, `k_0170_2000` and
+  `k_0171_2000`): "Afterward remove the old 405 setting we don't need it anymore". The evaluation job refuses
+  `PROTOCOL=405` and the two settings that made it, `SCENE_CHECKS` and `GOAL_MODE`, and the protocol's scene list is
+  gone (`eval/README.md`, "AlpaSim's protocol"). Asked then whether `spc_alpasim`'s goal modes of that protocol's teacher
+  (alpasim-training `3b8a0b0`), which no job selected any more, should go too, with the tests and goldens that
+  reproduced it bit for bit: "yes". They went the same day (`src/cosim/README.md`, "The teacher before it, removed").
 - **CaRL's wrong-way and overspeed shares over a fixed 30 m** (2026-11-30), of two proposals (the other: GigaFlow's
   additive overspeed and lane-alignment terms in their place): "Keep CaRL's multiplicative form but count wrong-way and
   overspeed metres against a fixed 30 m instead of the ride's length ... Implement this." (`env.carl_share_length_m`,
@@ -339,7 +345,7 @@ that number:
 - **AlpaSim's corrected steering is off by default and on in our evaluations** (2026-12-08): "Off by default but on in our evals",
   "The alpasim score in our evals should include it"; earlier that day "keep this an option. i want to investigste solutions
   later that dont assume knowledge of the vehicle model". So the driver and the generic job keep `CORRECT_COMMANDS` 0, our site
-  script (`eval/scripts/kesai/7_eval_alpasim.sh`) sets 1 for protocol 405 (since 2026-12-15 for both protocols), and a run's
+  script (`eval/scripts/kesai/7_eval_alpasim.sh`) sets 1 for protocol 405 (since 2026-12-15 for 441, the only one), and a run's
   AlpaSim number on wandb is an `alpasim_corrected_*`'s (since 2026-12-15 an `alpasim_p441_corrected_*`'s: the entry on
   protocol 441 above). The runs before it have the number without the correction there, 0.016 and 0.019 lower in the two
   runs that have both (`k_0129_1000`, `k_0146_1000`).

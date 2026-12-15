@@ -1,5 +1,5 @@
-// Development tool: recorded AlpaSim rollouts through the C++ driver in goal mode alpasim_route with a run's own
-// network, open loop: the ego's poses, the actors and the routes are the logged run's, the driver's integrator state
+// Development tool: recorded AlpaSim rollouts through the C++ driver (the route teacher) with a run's own network,
+// open loop: the ego's poses, the actors and the routes are the logged run's, the driver's integrator state
 // follows its own commands. Per rollout it prints how far the commands are from the ones the logged driver sent (the
 // trace's "return" lines) and, where <scene>.expected.txt lies beside the trace, from the reference teacher's on the
 // CPU (tools/make_alpasim_route_goldens.py). With the logged run's weights and bins both are the networks' float32
@@ -87,10 +87,7 @@ int main(int argc, char **argv) {
     const spc::TrainerConfig &run = run_settings->config;
     auto manifest = spc::alpasim_manifest_read(bins);
     if (!manifest) return fail(manifest.error());
-    auto mode = spc::alpasim_goal_mode_parse("alpasim_route");
-    if (!mode) return fail(mode.error());
-    const spc::AlpasimDriverSettings settings{.goal_mode = *mode,
-                                              .goal_radius = 2.0,
+    const spc::AlpasimDriverSettings settings{.goal_radius = 2.0,
                                               .init_step = 17,
                                               .vru_size_pad_m = 0.8,
                                               .partner_split_length_m = 7.0,
@@ -108,7 +105,6 @@ int main(int argc, char **argv) {
         if (row == manifest->end()) return fail(std::format("{} is not in the bins' scene_manifest.jsonl", *bin_path));
         if (!network) {
             auto setup = spc::cosim_alpasim_env_setup(run, spc::CosimAlpasimSettings{.scene_bin = *bin_path,
-                                                                                     .route_goals = false,
                                                                                      .goal_radius = settings.goal_radius,
                                                                                      .init_step = settings.init_step,
                                                                                      .partner_split_length_m = settings.partner_split_length_m});

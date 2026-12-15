@@ -5,13 +5,13 @@
 // Frames: AlpaSim gives poses in the scene-local frame (the ego at its rig origin, actors at their box centres); the
 // scene bin and its shadow env are that frame recentred by the scene's centroid (scene_manifest.jsonl), with z at the
 // box bottom. Every value is computed in double in the reference's order (Python floats, numpy float64) and becomes
-// float32 only where the reference hands it to the simulator; CPython's math.hypot and numpy's arange and interp have
-// their own arithmetic (cosim_numeric.hpp), so the port computes the same bits.
+// float32 only where the reference hands it to the simulator; CPython's math.hypot and numpy's unwrap have their own
+// arithmetic (cosim_numeric.hpp), so the port computes the same bits.
 //
-// Two teachers are ported (alpasim_driver.hpp's goal modes): alpasim-training's main at 3b8a0b0 (goals along the
-// logged drive: the route, snap and time goal functions below) and at 2469b83 (three goals from AlpaSim's route every
-// tick and a handover that continues the ego's motion: AlpasimRouteGoals, alpasim_motion_from_poses,
-// alpasim_takeover_state at the end of this file; its route_goals.py and dynamics.py).
+// The teacher is alpasim-training's main at 2469b83 (alpasim_driver.hpp): three goals from AlpaSim's route every tick
+// and a handover that continues the ego's motion (AlpasimRouteGoals, alpasim_motion_from_poses, alpasim_takeover_state
+// at the end of this file; its route_goals.py and dynamics.py). The goal functions of 3b8a0b0's teacher, along the
+// logged drive (the route polyline, the lane snap, the time goals), went with it on 2026-12-15.
 #pragma once
 #include "cosim/cosim_town.hpp"
 
@@ -96,29 +96,6 @@ bool alpasim_is_vru_label(std::string_view label);
 inline constexpr double kAlpasimWheelbaseM = 2.85;
 inline constexpr double kAlpasimSteeringLimitRad = 0.667;
 double alpasim_steering(double steering, double wheelbase);
-
-// The ego's logged route as one polyline (bin frame, float64 of the bin's float32 points) and its arc length:
-// ShadowScene's _route_polyline (the points of the ego's route lanes in route order) and _route_arc.
-struct AlpasimRoute {
-    std::vector<std::array<double, 3>> points;
-    std::vector<double> arc;
-};
-AlpasimRoute alpasim_route(const TownMap &bin);
-
-// shadow_scene.py _snap_to_lane: the nearest point on a freeway or surface-street lane centreline within 6 m, on a
-// segment within 45 degrees of heading and not against it; nullopt when no lane qualifies.
-std::optional<std::array<double, 3>> alpasim_snap_to_lane(const TownMap &bin, double x, double y, double heading);
-
-// shadow_scene.py _time_goals: a goal every spacing_s of the logged ego drive after init_step, snapped to lane centres
-// and at least 20 m apart, then along the route past the log at the log-end speed (20-200 m apart). Rows: x, y, z,
-// dir_x, dir_y (bin frame, the local travel direction).
-std::vector<std::array<double, 5>> alpasim_time_goals(const TownMap &bin, int init_step, double spacing_s,
-                                                      double control_dt, const AlpasimRoute &route);
-
-// shadow_scene.py _route_goals_ahead: route points every 30 m of arc (and the last point) at least goal_radius + 5 m
-// ahead of the route point nearest the ego. Rows: x, y, z.
-std::vector<std::array<double, 3>> alpasim_route_goals_ahead(const AlpasimRoute &route, double ego_x, double ego_y,
-                                                             double goal_radius);
 
 // driver.py _logged_ego_boxes: the logged ego box [x, y, heading, length, width] (bin frame) at each captured tick's
 // time, interpolated between the bin's steps; next to an invalid step the previous box repeats, past the log the last.

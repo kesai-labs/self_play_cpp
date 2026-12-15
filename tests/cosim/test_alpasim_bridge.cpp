@@ -2,7 +2,7 @@
 // (src/cosim/cosim_numeric.hpp): CPython's math.hypot and math.dist and numpy's float arange against what Python 3.12
 // computed (tests/golden/alpasim/python_numeric.txt: fixed data from Python and numpy, recorded by
 // tools/export_alpasim_goldens.py until 2026-11-25, git history; never written by this code), the rig conversion, the labels,
-// the steering rescale, the goal mode, the scene manifest and the logged ego's ghost boxes. The route teacher's
+// the steering rescale, the scene manifest and the logged ego's ghost boxes. The route teacher's
 // numerics (alpasim-training 2469b83: numpy's unwrap, the three goals from AlpaSim's route, the goal write, the fit
 // of the ego's motion over its poses, the takeover state) against what the reference's own functions computed from
 // fixed inputs (tests/golden/alpasim_route/python_numeric.txt, written by tools/make_alpasim_route_goldens.py; never
@@ -187,37 +187,6 @@ TEST_CASE(steering_keeps_the_curvature_on_alpasims_wheelbase_and_clips) {
     CHECK_NEAR(std::tan(spc::alpasim_steering(steering, wheelbase)) / spc::kAlpasimWheelbaseM, std::tan(steering) / wheelbase, 1e-15);
     CHECK_EQ(spc::alpasim_steering(1.2, 2.0), spc::kAlpasimSteeringLimitRad);
     CHECK_EQ(spc::alpasim_steering(-1.2, 2.0), -spc::kAlpasimSteeringLimitRad);
-}
-
-TEST_CASE(goal_modes_parse_as_the_teacher_reads_them) {
-    auto mode = spc::alpasim_goal_mode_parse("gt_time:5");
-    REQUIRE(mode.has_value());
-    CHECK(!mode->route);
-    CHECK(!mode->alpasim_route);
-    CHECK_EQ(*mode->time_spacing_s, 5.0);
-    CHECK_EQ(spc::alpasim_default_goal_radius(*mode), 6.0);
-    mode = spc::alpasim_goal_mode_parse("gt");
-    REQUIRE(mode.has_value());
-    CHECK(!mode->time_spacing_s.has_value());
-    CHECK(!mode->alpasim_route);
-    mode = spc::alpasim_goal_mode_parse("route");
-    REQUIRE(mode.has_value());
-    CHECK(mode->route);
-    CHECK(!mode->alpasim_route);
-    CHECK_EQ(spc::alpasim_default_goal_radius(*mode), 6.0);
-    // the teacher of alpasim-training 2469b83: goals from AlpaSim's route, of that teacher's radius
-    mode = spc::alpasim_goal_mode_parse("alpasim_route");
-    REQUIRE(mode.has_value());
-    CHECK(mode->alpasim_route);
-    CHECK(!mode->route);
-    CHECK(!mode->time_spacing_s.has_value());
-    CHECK_EQ(spc::alpasim_default_goal_radius(*mode), 2.0);
-    auto refused = spc::alpasim_goal_mode_parse("map");
-    REQUIRE(!refused.has_value());
-    CHECK_EQ(refused.error(), std::string("goal_mode must be 'alpasim_route', 'gt', 'gt_time:<seconds>' or 'route'. Got: 'map'"));
-    CHECK(!spc::alpasim_goal_mode_parse("gt_time:").has_value());
-    CHECK(!spc::alpasim_goal_mode_parse("gt_time:5s").has_value());
-    CHECK(!spc::alpasim_goal_mode_parse("alpasim_route:5").has_value());
 }
 
 TEST_CASE(unwrap_computes_numpys_bits) {

@@ -258,6 +258,13 @@ approval of exactly this:
   report: job 15429. And (user, the same day: "Also queue an eval on 163 on Town 13 1.0 with the new settings as that was the best model
   for Town 13 so far I think") the same for `k_0163_1000`, with 456 GB instead of 480 (38 route runs at a time, the most any node had
   free): job 15430;
+- (user, 2026-12-15, after AlpaSim's protocol 441 became the default and they had pulled it on the cluster, 26b346f: "ok queue
+  Alpasim evals on the 441 setting for the policies 163, 170 and 171.") one AlpaSim evaluation each of `k_0163_1000`, `k_0170_2000`
+  and `k_0171_2000` with the clone's defaults (protocol 441 with the corrected steering), reporting: `EVALUATIONS=7_eval_alpasim.sh`
+  of `submit_run_evals.sh`, a whole 8-GPU node each in `dev`, not on `rtx-03` and not on `rtx-07`, where another user's `low` job had
+  run for 7 h 45 min (every GPU was taken; the `low` job on `rtx-04` had run for 2 h). Jobs 15432 (`k_0163_1000`, started on
+  `rtx-04` at 18:20, which requeued that `low` job, and ended after 35 min, reported), 15433 (`k_0170_2000`, on `rtx-04`
+  after it) and 15434 (`k_0171_2000`, waiting for an 8-GPU node);
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
@@ -442,8 +449,8 @@ What is left under `experiments/` there:
   `reference_runs/opengigaflow_v_1_0_0_seed_2000` and `..._seed_3000` (2026-12-04): the release's other two seeds
   (the reference's `k_scaled_0085_2000` and `_3000`, the same `final_model.pt` files), set up the same way.
 - `alpasim_eval441/` (2026-12-04): the scenes of AlpaSim's protocol 441, `bins/` (real copies, 644 MB) and `usdz/`
-  (links into `/cephfs/data/nurec/sample_set`), with `SOURCE.txt` (`eval/README.md`, "AlpaSim's two protocols"). Every
-  AlpaSim evaluation reads them since 2026-12-15, when protocol 441 became the default.
+  (links into `/cephfs/data/nurec/sample_set`), with `SOURCE.txt` (`eval/README.md`, "AlpaSim's protocol"). Every
+  AlpaSim evaluation reads them since 2026-12-15, when protocol 441 became the only one.
 - The runs of the tuned kernels (2026-12-02 and 03, sections 1.6 and 12), which came after that clean-up:
   `k_0120_3000` and `k_0117_3000` (500 and 300 B; their evaluations in `eval/`), `k_0118_3000` and `k_0119_3000`
   (200 and 100 B), each with `final_model.safetensors`, `best_models/`, `models/`, `metrics.jsonl`,

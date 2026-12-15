@@ -124,32 +124,6 @@ std::expected<std::string, std::string> alpasim_scene_bin(const std::string &bin
     return matches[0];
 }
 
-std::expected<AlpasimGoalMode, std::string> alpasim_goal_mode_parse(std::string_view text) {
-    AlpasimGoalMode mode;
-    std::string_view name = text;
-    constexpr std::string_view kTimePrefix = "gt_time:";
-    if (name.starts_with(kTimePrefix)) {
-        const std::string spacing(name.substr(kTimePrefix.size()));
-        char *end = nullptr;
-        const double value = std::strtod(spacing.c_str(), &end);
-        if (spacing.empty() || end != spacing.c_str() + spacing.size()) {
-            return std::unexpected(std::format("could not convert string to float: '{}'", spacing));
-        }
-        mode.time_spacing_s = value;
-        name = "gt";
-    }
-    if (name == "route") {
-        mode.route = true;
-    } else if (name == "alpasim_route") {
-        mode.alpasim_route = true;
-    } else if (name != "gt") {
-        return std::unexpected(std::format("goal_mode must be 'alpasim_route', 'gt', 'gt_time:<seconds>' or 'route'. "
-                                           "Got: '{}'",
-                                           name));
-    }
-    return mode;
-}
-
 std::expected<std::unique_ptr<AlpasimDriver>, std::string> AlpasimDriver::create(const TrainerConfig &run,
                                                                                   const std::string &bin_path,
                                                                                   const AlpasimSceneRow &row,
@@ -176,19 +150,10 @@ std::expected<std::unique_ptr<AlpasimDriver>, std::string> AlpasimDriver::create
     driver->bin_ = std::move(*bin);
     driver->slot_count_ = static_cast<int>(driver->bin_.agents.size());
     if (driver->slot_count_ < 1) return std::unexpected(std::format("{}: the bin has no agents (no ego)", bin_path));
-    // alpasim_route reads nothing of the bin's route: its goals come from AlpaSim (ShadowScene at 2469b83 keeps the
-    // gt_map goal source and overwrites the goals every tick)
-    driver->gt_goals_ = !settings.goal_mode.route && !settings.goal_mode.alpasim_route;
-    if (driver->gt_goals_) {
-        driver->route_ = alpasim_route(driver->bin_);
-        if (driver->route_.points.empty()) {
-            return std::unexpected(std::format("{}: the ego's route has no lane points", bin_path));
-        }
-    }
-    driver->goal_radius_ = settings.goal_radius.value_or(alpasim_default_goal_radius(settings.goal_mode));
+    // nothing of the bin's route is read: the goals come from AlpaSim (ShadowScene at 2469b83 keeps the gt_map goal
+    // source and overwrites the goals every tick)
     auto setup = cosim_alpasim_env_setup(run, CosimAlpasimSettings{.scene_bin = bin_path,
-                                                                   .route_goals = settings.goal_mode.route,
-                                                                   .goal_radius = driver->goal_radius_,
+                                                                   .goal_radius = settings.goal_radius,
                                                                    .init_step = settings.init_step,
                                                                    .scenario_length = kAlpasimScenarioLength,
                                                                    .dt = kAlpasimControlDt,
@@ -228,23 +193,6 @@ std::expected<std::unique_ptr<AlpasimDriver>, std::string> AlpasimDriver::create
         return std::unexpected(error);
     }
     driver->ego_wheelbase_ = kDriveWheelbasePerLength * driver->ego_length_;
-    if (settings.goal_mode.time_spacing_s) {
-        const std::vector<std::array<double, 5>> goals = alpasim_time_goals(
-            driver->bin_, settings.init_step, *settings.goal_mode.time_spacing_s, kAlpasimControlDt, driver->route_);
-        if (!goals.empty()) {
-            std::vector<RouteGoal> route_goals;
-            route_goals.reserve(goals.size());
-            for (const auto &goal : goals) {
-                route_goals.push_back({static_cast<float>(goal[0]), static_cast<float>(goal[1]), static_cast<float>(goal[2]),
-                                       static_cast<float>(goal[3]), static_cast<float>(goal[4])});
-            }
-            driver->goal_window_ = std::make_unique<RouteGoalWindow>(std::move(route_goals), driver->num_goals(),
-                                                                     driver->goal_radius_, /*sliding=*/true);
-        } else {
-            std::fprintf(stderr, "gt_time: no lane-snapped goal in %s; keeping the gt_map goals\n",
-                         fs::path(bin_path).filename().c_str());
-        }
-    }
     if (!settings.obs_replay_dir.empty()) {
         if (!row.rig_t0_us) {
             return std::unexpected(std::format("{}: manifest has no rig_t0_us to time the obs replay ghost",
@@ -264,7 +212,7 @@ std::span<const float> AlpasimDriver::observation_row() const {
 }
 
 std::expected<void, std::string> AlpasimDriver::sync(const AlpasimEgoState &ego, std::vector<AlpasimActorState> actors,
-                                                     const AlpasimGoalPoints *goals_bin) {
+                                                     const AlpasimGoalPoints &goals_bin) {
     last_writes_ = AlpasimWriteLog{};
     const int n = slot_count_;
     const size_t slots = static_cast<size_t>(n);
@@ -400,55 +348,18 @@ std::expected<void, std::string> AlpasimDriver::sync(const AlpasimEgoState &ego,
         last_writes_.states = crc_text(crc);
     }
 
-    if (goals_bin != nullptr) {  // alpasim_route: this tick's three goals, at the ego's height
-        const AlpasimGoalWrite write = alpasim_goal_write(*goals_bin, ego.x, ego.y, ego.z);
-        if (sim_cosim_set_agent_goals(vec, 0, static_cast<int>(write.x.size()), write.x.data(), write.y.data(),
-                                      write.z.data(), write.dir_x.data(), write.dir_y.data(), error, sizeof error) != 0) {
-            return std::unexpected(error);
-        }
-        if (log_writes_) {
-            uLong crc = crc32(0L, Z_NULL, 0);
-            for (const std::array<float, 3> *column : {&write.x, &write.y, &write.z, &write.dir_x, &write.dir_y}) {
-                crc = crc_chain(crc, std::span<const float>(*column));
-            }
-            last_writes_.goals = std::format("0:{}:{}", write.x.size(), crc_text(crc));
-        }
+    // this tick's three goals, at the ego's height
+    const AlpasimGoalWrite write = alpasim_goal_write(goals_bin, ego.x, ego.y, ego.z);
+    if (sim_cosim_set_agent_goals(vec, 0, static_cast<int>(write.x.size()), write.x.data(), write.y.data(), write.z.data(),
+                                  write.dir_x.data(), write.dir_y.data(), error, sizeof error) != 0) {
+        return std::unexpected(error);
     }
-    if (gt_goals_) {
-        if (!goal_window_) {  // gt: once the bin's gt_map goals are consumed, route goals ahead
-            int current_goal_idx = 0, goal_count = 0;
-            if (sim_cosim_agent_goal_progress(vec, 0, &current_goal_idx, &goal_count, error, sizeof error) != 0) {
-                return std::unexpected(error);
-            }
-            if (current_goal_idx >= goal_count) {
-                const std::vector<std::array<double, 3>> ahead =
-                    alpasim_route_goals_ahead(route_, ego.x, ego.y, goal_radius_);
-                if (!ahead.empty()) {
-                    std::vector<std::array<double, 2>> xy;
-                    std::vector<double> goal_z;
-                    for (const auto &point : ahead) {
-                        xy.push_back({point[0], point[1]});
-                        goal_z.push_back(point[2]);
-                    }
-                    goal_window_ = std::make_unique<RouteGoalWindow>(route_goals_from_xy(xy, std::nullopt, goal_z),
-                                                                     num_goals(), goal_radius_, /*sliding=*/false);
-                }
-            }
+    if (log_writes_) {
+        uLong crc = crc32(0L, Z_NULL, 0);
+        for (const std::array<float, 3> *column : {&write.x, &write.y, &write.z, &write.dir_x, &write.dir_y}) {
+            crc = crc_chain(crc, std::span<const float>(*column));
         }
-        if (goal_window_) {
-            auto pushed = goal_window_->sync(vec, ego.x, ego.y);
-            if (!pushed) return std::unexpected(pushed.error());
-            if (*pushed && log_writes_) {
-                const std::span<const RouteGoal> window = goal_window_->window(goal_window_->window_start());
-                std::array<std::vector<float>, 5> columns;
-                for (const RouteGoal &goal : window) {
-                    for (size_t c = 0; c < 5; ++c) columns[c].push_back(goal[c]);
-                }
-                uLong crc = crc32(0L, Z_NULL, 0);
-                for (const std::vector<float> &column : columns) crc = crc_chain(crc, column);
-                last_writes_.goals = std::format("0:{}:{}", window.size(), crc_text(crc));
-            }
-        }
+        last_writes_.goals = std::format("0:{}:{}", write.x.size(), crc_text(crc));
     }
     sim_cosim_recompute_observations(vec);
     return {};
@@ -501,8 +412,7 @@ AlpasimCommand alpasim_correct_command(const AlpasimCommand &wanted, double forw
 std::expected<AlpasimCommand, std::string> AlpasimDriver::step(const AlpasimTick &tick) {
     if (closed_ || worker_ == nullptr) return std::unexpected("the driver is closed");
     // TeacherDriver.step: sync the world, the policy's action, integrate, DirectControl
-    const bool alpasim_route = settings_.goal_mode.alpasim_route;
-    if (alpasim_route && !previous_time_now_us_) {
+    if (!previous_time_now_us_) {
         // The takeover continues the ego's acceleration and turn, read from its past poses.
         auto motion = alpasim_motion_from_poses(tick.poses);
         if (!motion) return std::unexpected(motion.error());
@@ -548,22 +458,19 @@ std::expected<AlpasimCommand, std::string> AlpasimDriver::step(const AlpasimTick
     }
     previous_forward_speed_ = std::max(0.0, tick.ego.velocity_xy_rig[0]);
     std::vector<AlpasimActorState> actors = converter_->actors(tick.actors, dt);
-    std::optional<AlpasimGoalPoints> goals_bin;
-    if (alpasim_route) {
-        if (tick.route_timestamp_us != tick.time_now_us) {
-            return std::unexpected(std::format("route timestamp does not match the drive timestep: {} != {}",
-                                               tick.route_timestamp_us, tick.time_now_us));
-        }
-        const auto &q = tick.ego.quaternion_wxyz;
-        route_goal_points_ = route_goals_.update(tick.route_xy, tick.ego.position[0], tick.ego.position[1],
-                                                 alpasim_quaternion_yaw(q[0], q[1], q[2], q[3]));
-        goals_bin = *route_goal_points_;  // goals - centroid[:2]
-        for (std::array<double, 2> &goal : *goals_bin) {
-            goal[0] -= row_.centroid[0];
-            goal[1] -= row_.centroid[1];
-        }
+    if (tick.route_timestamp_us != tick.time_now_us) {
+        return std::unexpected(std::format("route timestamp does not match the drive timestep: {} != {}",
+                                           tick.route_timestamp_us, tick.time_now_us));
     }
-    if (auto synced = sync(ego, std::move(actors), goals_bin ? &*goals_bin : nullptr); !synced) {
+    const auto &q = tick.ego.quaternion_wxyz;
+    route_goal_points_ = route_goals_.update(tick.route_xy, tick.ego.position[0], tick.ego.position[1],
+                                             alpasim_quaternion_yaw(q[0], q[1], q[2], q[3]));
+    AlpasimGoalPoints goals_bin = *route_goal_points_;  // goals - centroid[:2]
+    for (std::array<double, 2> &goal : goals_bin) {
+        goal[0] -= row_.centroid[0];
+        goal[1] -= row_.centroid[1];
+    }
+    if (auto synced = sync(ego, std::move(actors), goals_bin); !synced) {
         return std::unexpected(synced.error());
     }
 

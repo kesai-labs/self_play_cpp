@@ -77,8 +77,7 @@ Kinds of file:
 | `nuplan/` | `<token>.expected.txt` (3 scenarios) | written | `test_nuplan_planner` | `test_nuplan_planner` |
 | `nuplan/` | `<token>.messages.jsonl.gz`, `<token>.expected.safetensors`, the city bin, `scenarios.txt` | input (messages, recorded policy outputs, map) | `test_nuplan_planner` | — |
 | `nuplan/` | `pages_expected.txt`; `pages_input/obs_html/page_data.json` (the rest of `pages_input/`: input) | written | `test_nuplan_pages`; `eval/tests/spc/test_nuplan_page_data.py` | `test_nuplan_pages`; `eval_python_tests` (needs pyarrow) |
-| `alpasim/` | `<scene>.expected.txt` (4 scenes) | written | `test_alpasim_driver` | `test_alpasim_driver` |
-| `alpasim/` | `<scene>.inputs.jsonl.gz`, `<scene>.expected.safetensors`, NuRec bins, `run/`, `scene_manifest.jsonl`, `scenes.txt`, `camera_config.yaml`, `results_input.json`, `results_summary.json`, `selection_list.txt` | input | the AlpaSim tests | — |
+| `alpasim/` | NuRec bins, `run/`, `scene_manifest.jsonl`, `camera_config.yaml`, `results_input.json`, `results_summary.json`, `selection_list.txt` (the goldens of alpasim-training `3b8a0b0`'s teacher, `<scene>.inputs.jsonl.gz`, `.expected.safetensors` and `.expected.txt` and `scenes.txt`, went with that teacher on 2026-12-15) | input | the AlpaSim tests; the bins also `tests/replay` | — |
 | `alpasim/` | `results_expected.txt`, `selection_expected.txt`, the `official_score` line of `results_scalars.txt` | written | `test_alpasim_eval` | `test_alpasim_eval` |
 | `alpasim/` | the `yaml_float` lines of `results_scalars.txt`; `python_numeric.txt` | fixed reference (PyYAML; CPython's `math.hypot`, `math.dist`, numpy's `arange`) | `test_alpasim_eval`, `test_alpasim_bridge` | — |
 | `alpasim/` | `pages_expected.txt`; `pages_input/obs_html/page_data.json` (the rest of `pages_input/`: input) | written | `test_alpasim_pages`; `eval/tests/spc/test_alpasim_page_data.py` | `test_alpasim_pages`; `eval_python_tests` (needs pyarrow) |

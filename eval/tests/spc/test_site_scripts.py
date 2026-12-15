@@ -420,9 +420,9 @@ def test_town13_1_0_is_the_same_job_with_carla_1_0_and_the_benchmarking_checkout
 
 def test_alpasim_reads_alpasim_the_scenes_and_the_tools_where_they_are(site):
     """AlpaSim's checkout and the fuse tools come from the real home, the images from shared data, and the scenes of
-    protocol 441, the default since 2026-12-15, from the project folder's copy: its bins (built with stop marks) and its
-    scenes (links into shared data, which every container on our cluster mounts). The generic job only reads them
-    (alpasim-training is no longer used); enroot containers by default."""
+    protocol 441 from the project folder's copy: its bins (built with stop marks) and its scenes (links into shared
+    data, which every container on our cluster mounts). The generic job only reads them (alpasim-training is no longer
+    used); enroot containers by default."""
     settings = reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=make_run(site["inside"]),
                                         EXTERNAL_HOME=site["outside"], HOME=site["outside"]))
     assert settings["ALPASIM_ROOT"] == f"{REAL_HOME}/alpasim"
@@ -437,28 +437,18 @@ def test_alpasim_reads_alpasim_the_scenes_and_the_tools_where_they_are(site):
     assert not any(site["outside"].iterdir())
 
 
-def test_alpasims_protocol_405_reads_its_scenes_from_shared_data(site):
-    """The evaluation until 2026-12-14: its bins and its scenes in shared data, and the generic job's default for links
-    (the scenes must be real files). Named places win over either protocol's."""
-    run_dir = make_run(site["inside"])
-    settings = reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=405))
-    shared = "/cephfs/data" if ON_KESAI else ""
-    assert settings["PROTOCOL"] == "405" and settings["USDZ_LINKS"] == "<unset>"
-    assert settings["BINS"] == f"{shared}/nurec/bins/eval405_130kmh_ndshoulders"
-    assert settings["USDZ_DIR"] == f"{shared}/nurec/usdz"
-    assert settings["SQSH_DIR"] == f"{shared}/nurec/sqsh" and settings["ALPASIM_ROOT"] == f"{REAL_HOME}/alpasim"
-    for protocol in (405, 441):
-        named = reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, PROTOCOL=protocol,
-                                         BINS="/some/bins", USDZ_DIR="/some/usdz", USDZ_LINKS="refuse"))
-        assert (named["BINS"], named["USDZ_DIR"], named["USDZ_LINKS"]) == ("/some/bins", "/some/usdz", "refuse"), protocol
+def test_alpasims_named_places_win_over_the_protocols(site):
+    """BINS, USDZ_DIR and USDZ_LINKS that a caller names reach the generic job as named."""
+    named = reported(run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=make_run(site["inside"]), BINS="/some/bins",
+                                     USDZ_DIR="/some/usdz", USDZ_LINKS="refuse"))
+    assert (named["BINS"], named["USDZ_DIR"], named["USDZ_LINKS"]) == ("/some/bins", "/some/usdz", "refuse")
 
 
 def test_our_alpasim_evaluation_corrects_the_steering(site):
-    """On in our evaluations of either protocol (user, 2026-12-08), off by default in the generic job; off by name for
-    the evaluation the released weights' protocol-441 numbers come from. A named value wins."""
+    """On in our evaluations (user, 2026-12-08), off by default in the generic job; off by name for the evaluation the
+    released weights' protocol-441 numbers come from. A named value wins."""
     run_dir = make_run(site["inside"])
-    for settings, expected in (({}, "1"), ({"PROTOCOL": 441}, "1"), ({"PROTOCOL": 405}, "1"), ({"CORRECT_COMMANDS": 0}, "0"),
-                               ({"PROTOCOL": 405, "CORRECT_COMMANDS": 0}, "0")):
+    for settings, expected in (({}, "1"), ({"CORRECT_COMMANDS": 0}, "0"), ({"CORRECT_COMMANDS": 1}, "1")):
         result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, **settings)
         assert reported(result)["CORRECT_COMMANDS"] == expected, settings
 
@@ -466,11 +456,11 @@ def test_our_alpasim_evaluation_corrects_the_steering(site):
 def test_alpasim_reports_only_protocol_441_with_the_corrected_steering_to_wandb(site):
     """A run's AlpaSim number on wandb is protocol 441's with the corrected steering (since 2026-12-15; 405's before): a
     job of another protocol or without the correction that would report is refused before it starts; without the report
-    it runs. The default reports (test_a_job_reports_its_own_evaluation_at_its_end_when_asked)."""
+    it runs (the generic job then refuses another protocol itself). The default reports
+    (test_a_job_reports_its_own_evaluation_at_its_end_when_asked)."""
     run_dir = make_run(site["inside"])
     record = site["inside"] / "report_record.txt"
     for settings, message in (({"PROTOCOL": 405}, "PROTOCOL=405 CORRECT_COMMANDS=1"),
-                              ({"PROTOCOL": 405, "CORRECT_COMMANDS": 0}, "PROTOCOL=405 CORRECT_COMMANDS=0"),
                               ({"CORRECT_COMMANDS": 0}, "PROTOCOL=441 CORRECT_COMMANDS=0")):
         result = run_site_script(site, "7_eval_alpasim.sh", RUN_DIR=run_dir, REPORT_TO_WANDB=1, REPORT_RECORD=record,
                                  **settings)

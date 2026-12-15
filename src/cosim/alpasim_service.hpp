@@ -12,7 +12,7 @@
 // drive consumes the step's buffer first (a failing drive still uses up its step), needs ego motion and a route since
 // the last drive (the route stays from step to step), and gives the driver the latest pose (by timestamp, stable),
 // the last dynamic state to arrive, every pose of the step in time order and the latest route (its timestamp and
-// waypoints: the driver's goal mode alpasim_route drives to them). The session's record counts the driver's outputs
+// waypoints: the driver drives to them). The session's record counts the driver's outputs
 // and the executed poses (those newer than the last recorded one): evaluation.yaml's num_steps and
 // num_executed_poses.
 #pragma once

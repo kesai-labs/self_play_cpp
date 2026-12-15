@@ -14,12 +14,11 @@
 # The topology follows the job's GPUs (8, 2 or 1), e.g.
 #   sbatch --gres gpu:2 --mem 200G --cpus-per-task 48 scripts/kesai/7_eval_alpasim.sh
 #   N_SCENES=2 sbatch --gres gpu:1 --mem 200G --cpus-per-task 48 scripts/kesai/7_eval_alpasim.sh   # smoke test
-#   PROTOCOL=405 RUN_DIR=<run> sbatch ...   # the evaluation until 2026-12-14: 400 scenes, goals every 5 s of the log
 # One-time setup, outside this repository (read here, never written): AlpaSim's checkout ALPASIM_ROOT with its synced
-# .venv, the scenes' bins (BINS) and NuRec scenes as real files (USDZ_DIR), the base and renderer images in SQSH_DIR as
-# <image basename with ':' and '-' replaced by '_'>.sqsh, the fuse tools in FUSE_DIR. Protocol 441's scenes are a copy
-# in the project folder (experiments/alpasim_eval441, its SOURCE.txt: the bins of the released weights' evaluation and
-# links to the scenes in $SHARED_DATA/nurec/sample_set, of which $SHARED_DATA/nurec/usdz holds only the 405):
+# .venv, the base and renderer images in SQSH_DIR as <image basename with ':' and '-' replaced by '_'>.sqsh, the fuse
+# tools in FUSE_DIR. The scenes of protocol 441 are a copy in the project folder (experiments/alpasim_eval441, its
+# SOURCE.txt: the bins (BINS) of the released weights' evaluation and links (USDZ_DIR) to the scenes in
+# $SHARED_DATA/nurec/sample_set, of which $SHARED_DATA/nurec/usdz holds only 405):
 #   enroot import -o $SQSH_DIR/nre_ga_26.04.sqsh docker://nvcr.io#nvidia/nre/nre-ga:26.04
 #   python scripts/kesai/docker_archive_to_sqsh.py alpasim-base-<version>.tar.zst $SQSH_DIR/alpasim_base_<version>.sqsh
 # Replaced against the reference (eval/README.md): the reference's script ran alpasim-training's host and teacher, which
@@ -29,26 +28,21 @@ source scripts/kesai/cluster_env.sh || exit 1
 
 set -a  # every assignment up to "set +a" reaches scripts/slurm/eval_alpasim.sh
 ALPASIM_ROOT=${ALPASIM_ROOT:-$EXTERNAL_HOME/alpasim}
-# scripts/slurm/eval_alpasim.sh: 441, the AlpaSim challenge's scenes and goals (our evaluations since 2026-12-15, user: "Make
-# it the default now") | 405 (our evaluations until then: section 1.2's column)
+# scripts/slurm/eval_alpasim.sh: 441, the AlpaSim challenge's scenes and goals, our evaluation since 2026-12-15 (user: "Make
+# it the default now"; 405, the one before, was removed the same day and is refused)
 PROTOCOL=${PROTOCOL:-441}
-if [ "$PROTOCOL" = 441 ]; then
-    BINS=${BINS:-$PROJECT_ROOT/experiments/alpasim_eval441/bins}  # with stop marks (py123d f736f22), 2026-11-05
-    USDZ_DIR=${USDZ_DIR:-$PROJECT_ROOT/experiments/alpasim_eval441/usdz}
-    # links into $SHARED_DATA: every enroot container on this cluster mounts /cephfs (/etc/enroot/mounts.d/20-cluster.fstab)
-    USDZ_LINKS=${USDZ_LINKS:-mounted}
-else
-    BINS=${BINS:-$SHARED_DATA/nurec/bins/eval405_130kmh_ndshoulders}  # shoulder lanes off-road (py123d 1_bernhard_dev)
-    USDZ_DIR=${USDZ_DIR:-$SHARED_DATA/nurec/usdz}
-fi
+BINS=${BINS:-$PROJECT_ROOT/experiments/alpasim_eval441/bins}  # with stop marks (py123d f736f22), 2026-11-05
+USDZ_DIR=${USDZ_DIR:-$PROJECT_ROOT/experiments/alpasim_eval441/usdz}
+# links into $SHARED_DATA: every enroot container on this cluster mounts /cephfs (/etc/enroot/mounts.d/20-cluster.fstab)
+USDZ_LINKS=${USDZ_LINKS:-mounted}
 SQSH_DIR=${SQSH_DIR:-$SHARED_DATA/nurec/sqsh}
 FUSE_DIR=${FUSE_DIR:-$EXTERNAL_HOME/.cache/alpasim-fuse-tools}  # squashfuse + fuse-overlayfs, downloaded once by a wizard
 CONTAINER_RUNTIME=${CONTAINER_RUNTIME:-enroot}  # enroot | pyxis
 STAGE_DIR=${STAGE_DIR-$([ "$CLUSTER" = kesai ] && echo /dev/shm)}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
-# The corrected steering: off by default in the driver and the generic job, on in our evaluations of either protocol (user,
-# 2026-12-08: "Off by default but on in our evals", "The alpasim score in our evals should include it"). The released weights'
-# protocol-441 numbers are without it: CORRECT_COMMANDS=0 gives their evaluation (eval/README.md, "AlpaSim's two protocols").
+# The corrected steering: off by default in the driver and the generic job, on in our evaluations (user, 2026-12-08: "Off by
+# default but on in our evals", "The alpasim score in our evals should include it"). The released weights' protocol-441
+# numbers are without it: CORRECT_COMMANDS=0 gives their evaluation (eval/README.md, "AlpaSim's protocol").
 CORRECT_COMMANDS=${CORRECT_COMMANDS:-1}
 REPORT_TO_WANDB=${REPORT_TO_WANDB:-0}  # 1: this job reports its result at its end (eval_then_report.sh)
 set +a

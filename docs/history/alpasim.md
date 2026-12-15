@@ -8,6 +8,25 @@ says which file holds it. "Section 12", "this section",
 "above" and "below" that point beyond an item mean the other files of this folder, which its `README.md` lists in
 the order they had. Add to the log as the work goes on.
 
+- **Protocol 441 for three runs, and protocol 405 removed** (2026-12-15, after the user had committed the item below
+  as 26b346f and pulled it on the cluster): "ok queue Alpasim evals on the 441 setting for the policies 163, 170 and
+  171." and "Afterward remove the old 405 setting we don't need it anymore". Every GPU of the cluster was taken: jobs
+  15432 (`k_0163_1000`), 15433 (`k_0170_2000`) and 15434 (`k_0171_2000`), whole 8-GPU nodes in `dev`, reporting, kept
+  off `rtx-07`, whose `low` job of another user had run for 7 h 45 min; 15432 started on `rtx-04` at 18:20 and
+  requeued the `low` job there (2 h old), the other two wait for an 8-GPU node (`docs/cluster.md` section 9.2). Then
+  in the working tree: the job refuses `PROTOCOL=405`, `SCENE_CHECKS` and `GOAL_MODE`, the 405 scene list is gone
+  (all 405 of its scenes are among the 441), the tests and docs follow. Asked whether `spc_alpasim`'s goal modes of the
+  3b8a0b0 teacher should go too: "yes". Gone the same day: `--goal-mode` and the modes `gt_time:<s>`, `gt` and
+  `route` (the driver's time goals, lane snap, route polyline and route goals ahead, the env's route-goal setting), the
+  teacher's goldens in `tests/golden/alpasim/` (the four scenes' inputs, recorded policy outputs and expected lines,
+  `scenes.txt`) and the test cases that drove it. The tests that used it as a vehicle (the cornering at the told limit,
+  the driver's and the service's refusals, the gRPC server, the stand-in runtime's evaluation) drive the route teacher's
+  recorded rollouts now; two cases are new, because the route rollouts never have more actors than slots and send
+  their poses in order: a tick with more actors than slots, and a rollout whose poses come newest first. The AlpaSim
+  tests passed on the desktop `jaeger-home` (a release build of their targets, CPU only). Job 15432 ended after 35 min
+  on the 8-GPU topology, all 441 scenes and none failed: `k_0163_1000` scores 0.9181 with 6.37 km per at-fault incident,
+  the colleague's numbers from the shared benchmark (91.81 and 6.37 km) to the digit; reported to wandb.
+
 - **Protocol 441 the default** (2026-12-15). The colleague who distills our teachers wrote that the shared
   benchmarking repository does not reach our AlpaSim numbers, and that our teacher gets the logged drive's poses every
   5 s as goals, more than the AlpaSim challenge allows. The colleague's numbers of `k_0163_1000`: 93.69 with our

@@ -351,16 +351,9 @@ std::expected<CosimEnvSetup, std::string> cosim_alpasim_env_setup(const TrainerC
         {"control_mode", "control_sdc_only"},
         {"sdc_controller", "policy"},
         {"non_sdc_controller", "replay"},
+        {"goal_source", "gt_map"},  // the driver overwrites the goals every tick
     };
-    if (settings.route_goals) {
-        keys.insert(keys.end(), {{"goal_source", "route"},
-                                 {"min_goal_spacing", "30.0"},
-                                 {"max_goal_spacing", "30.0"},
-                                 {"goal_regen_mode", "rolling"}});
-    } else {
-        keys.emplace_back("goal_source", "gt_map");
-    }
-    keys.emplace_back("goal_radius", cfg::format_scalar(settings.goal_radius.value_or(6.0)));
+    keys.emplace_back("goal_radius", cfg::format_scalar(settings.goal_radius));
     const std::pair<std::string_view, std::string> rest[] = {
         {"max_speed_mps", cfg::format_scalar(cosim_alpasim_max_speed_mps(run))},
         {"init_step", std::to_string(settings.init_step)},

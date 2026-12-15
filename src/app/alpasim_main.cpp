@@ -11,18 +11,18 @@
 //       the group without a camera, for AlpaSim's headless rollouts (a skipped renderer, the evaluation's RENDERER=0)
 //   spc_alpasim evaluate --checkpoint <run>/final_model.safetensors --bins <dir> --runtime <host:port>
 //                        --run-dir <dir> --wizard-dir <dir> --scene-file <file> --parallel <n>
-//                        [--goal-mode gt_time:5|gt|route|alpasim_route] [--goal-radius <m>] [--vru-size-pad-m <m>]
-//                        [--partner-split-length-m <m>] [--correct-commands 0|1] [--init-step <k>] [--obs-replay-dir <dir>]
+//                        [--goal-radius 2] [--vru-size-pad-m <m>] [--partner-split-length-m <m>]
+//                        [--correct-commands 0|1] [--init-step <k>] [--obs-replay-dir <dir>]
 //                        [--startup-timeout-s 1200] [--simulation-timeout-s 600] [--aggregation-python <python>]
 //                        [--results <file>] [--shut-down-runtime 0|1]
 //       serves the egodriver service on localhost, runs the scenes in the runtime and writes evaluation.yaml,
-//       failed_rollouts.json, AlpaSim's aggregate (with --aggregation-python) and results.txt. --goal-mode is the
-//       teacher (src/cosim/alpasim_driver.hpp): gt_time:<s>, gt and route are alpasim-training 3b8a0b0's (goals from
-//       the logged drive or the bin's route; --goal-radius defaults to 6), alpasim_route is 2469b83's (three goals
-//       from AlpaSim's route every step, a takeover that continues the ego's motion; --goal-radius defaults to 2;
-//       the runtime must send its route from 40 m ahead: runtime.simulation_config.route_start_offset_m=40.0).
-//       --correct-commands 1: steering and acceleration commands that make AlpaSim's car drive what the policy's car
-//       would (alpasim_correct_command); 0, the default, sends the policy's own
+//       failed_rollouts.json, AlpaSim's aggregate (with --aggregation-python) and results.txt. The teacher
+//       (src/cosim/alpasim_driver.hpp) is alpasim-training 2469b83's: three goals from AlpaSim's route every step, a
+//       takeover that continues the ego's motion; the runtime must send its route from 40 m ahead
+//       (runtime.simulation_config.route_start_offset_m=40.0). --goal-mode, which chose 3b8a0b0's teacher with goals
+//       from the logged drive, went with it on 2026-12-15. --correct-commands 1: steering and acceleration commands
+//       that make AlpaSim's car drive what the policy's car would (alpasim_correct_command); 0, the default, sends the
+//       policy's own
 //   spc_alpasim shut-down --runtime <host:port>
 //
 // Exit code 0 when the evaluation completed, 1 on any error (the message on stderr).
@@ -169,8 +169,7 @@ int run_evaluate(Options options) {
         text[name] = *value;
     }
     auto parallel = number("parallel", take(options, "parallel"));
-    auto goal_mode = spc::alpasim_goal_mode_parse(take(options, "goal-mode", "gt_time:5"));
-    const std::string goal_radius_text = take(options, "goal-radius");
+    auto goal_radius = number("goal-radius", take(options, "goal-radius", "2"));
     auto vru_pad = number("vru-size-pad-m", take(options, "vru-size-pad-m", "0"));
     auto split = number("partner-split-length-m", take(options, "partner-split-length-m", "0"));
     const std::string correct_commands = take(options, "correct-commands", "0");
@@ -178,15 +177,8 @@ int run_evaluate(Options options) {
     auto init_step = number("init-step", take(options, "init-step", "17"));
     auto startup_timeout = number("startup-timeout-s", take(options, "startup-timeout-s", "1200"));
     auto simulation_timeout = number("simulation-timeout-s", take(options, "simulation-timeout-s", "600"));
-    for (const auto *checked : {&parallel, &vru_pad, &split, &init_step, &startup_timeout, &simulation_timeout}) {
+    for (const auto *checked : {&parallel, &goal_radius, &vru_pad, &split, &init_step, &startup_timeout, &simulation_timeout}) {
         if (!*checked) return fail(checked->error());
-    }
-    if (!goal_mode) return fail(goal_mode.error());
-    std::optional<double> goal_radius;
-    if (!goal_radius_text.empty()) {
-        auto radius = number("goal-radius", goal_radius_text);
-        if (!radius) return fail(radius.error());
-        goal_radius = *radius;
     }
     const std::string obs_replay_dir = take(options, "obs-replay-dir");
     const std::string aggregation_python = take(options, "aggregation-python");
@@ -219,10 +211,8 @@ int run_evaluate(Options options) {
     if (!manifest) return fail(manifest.error());
     auto first_bin = spc::alpasim_scene_bin(text["bins"], scene_ids.front());
     if (!first_bin) return fail(first_bin.error());
-    if (!goal_radius) goal_radius = spc::alpasim_default_goal_radius(*goal_mode);
     auto setup = spc::cosim_alpasim_env_setup(run, spc::CosimAlpasimSettings{.scene_bin = *first_bin,
-                                                                             .route_goals = goal_mode->route,
-                                                                             .goal_radius = goal_radius,
+                                                                             .goal_radius = *goal_radius,
                                                                              .init_step = static_cast<int>(*init_step),
                                                                              .partner_split_length_m = *split});
     if (!setup) return fail(setup.error());
@@ -231,8 +221,7 @@ int run_evaluate(Options options) {
 
     spc::AlpasimServiceSettings service_settings;
     service_settings.bins_dir = text["bins"];
-    service_settings.driver = spc::AlpasimDriverSettings{.goal_mode = *goal_mode,
-                                                         .goal_radius = goal_radius,
+    service_settings.driver = spc::AlpasimDriverSettings{.goal_radius = *goal_radius,
                                                          .init_step = static_cast<int>(*init_step),
                                                          .vru_size_pad_m = *vru_pad,
                                                          .partner_split_length_m = *split,
