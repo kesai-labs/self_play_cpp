@@ -203,11 +203,44 @@ of commit 449320c (job 13008, as job 13007 above; byte-identical too). More work
   (job 13100) every scored infraction flag was that evaluation's, the score 82.21 against 82.22, and the egos of four
   rollouts compared with its logs stayed within 0.05 mm to 13.8 cm of its egos over the 20 s, although its network
   ran in PyTorch on a GPU and this one runs on the CPU. The three released seeds on all 441 scenes (jobs 13103, 13102 and
-  13104, one GPU each, no scene failed, without the correction, as that evaluation): seed 1000 0.8628 with 9.71 km per
+  13104, one GPU each, all scenes driven to their end, without the correction, as that evaluation): seed 1000 0.8628 with 9.71 km per
   at-fault incident, seed 2000 0.8406 with 10.65 km, seed 3000 0.8232 with 6.18 km; seeds 2000 and 3000 are that
   evaluation's own numbers to the digit (84.06 and 10.65 km, 82.32 and 6.18 km), which has no run of seed 1000
   (`docs/history/alpasim.md`). On the 8-GPU topology, which a training's own evaluations use, it first ran in job 15432
-  (2026-12-15, `k_0163_1000`: all 441 scenes in 35 min, none failed).
+  (2026-12-15, `k_0163_1000`: all 441 scenes driven to their end in 35 min). What the change of protocol did to three runs
+  (163, 170, 171): on the 400 scenes both drive, 441 scores them 0.003 to 0.014 lower (together about -0.007 +- 0.006),
+  with more at-fault collisions and off-road scenes (25 against 13 over the three), and the 41 new scenes are harder
+  (0.87 to 0.91); the runs keep their order (`docs/history/alpasim.md`).
+- **Protocol 441's goals lead no car off the road; what its failures are** (2026-12-15: the replay pages of every
+  failed scene of `k_0163_1000`, `k_0170_2000` and `k_0171_2000`, jobs 15432 to 15434; `docs/history/alpasim.md`). In
+  all 20 scenes lost to off-road, goals 1 and 2 lay within 0.13 m of a lane centre on the road the route takes, 1.1 m
+  or more from any road edge, through the 5 s before the flag, without a jump. The off-roads are lateral errors of 0.04
+  to about 1 m at tight places, with egos 5.2 to 5.4 m long and 2.11 to 2.16 m wide: the inner kerb of a right turn at
+  3 to 4 m/s, about 2 m inside the logged car's line (three scenes, all `k_0163_1000`), a traffic island, the nose of a
+  median, a lane 3 m wide between kerb and median, a left turn one lane too wide, a step in a freeway's edge. What
+  decides a scene beside that:
+  - *Sharp turns are lost under either protocol.* Of the 400 scenes both protocols drive, 36 have a goal 42 m ahead on
+    the logged path that lies more than 45 degrees off the path's direction for 0.5 s or more. On them the three runs
+    fail 21 of 108 scene-runs under 441 and 20 under 405 (scores 0.75 to 0.86 under either); on the other 364 they fail
+    43 against 31 (0.93 to 0.96 against 0.95 to 0.97). What 441 costs is lost in ordinary scenes, not in the turns.
+  - *Goal 1 has no lane, or a neighbouring one, while it lies around a corner.* The teacher passes the step from the ego
+    to the goal as the goal's direction (the reference's `ShadowScene.sync`) and `find_goal_lane` takes lanes within 45
+    degrees of it, so for 0.8 to 8.4 s before a sharp turn, until about 20 m before the corner, every lane row's two
+    goal-distance columns are 0, which training never shows. 20 of the three runs' 44 corridor exits follow such a
+    phase, but by the item above it costs nothing measurable (441 against 405 on those 36 scenes: -0.002 +- 0.05, at
+    most a few thousandths of the score; 405's goals carried the logged heading).
+  - *A recording that ends before its scene, with a route that goes on.* AlpaSim's corridor continues the recording's
+    last metre straight, its route follows the lane graph. A car that is at the recording's end before the logged car
+    and follows the route is counted out where the two part: `a64b1333` (the route turns left there) and `9b21431c`
+    (the logged car swings right into a turn, the route goes straight; lost under 405 too).
+  - *A logged car that stands for the whole scene* (3 of the 441; `5fcb2ba7` and `24535266` are one queue at a traffic
+    light). The goals lie 41 and 79 m ahead, in and past the junction, and AlpaSim gives no light a state: the bins
+    hold the lights' stop lines, their state is unknown in every frame (all 57 replay pages with lights among the 134
+    read), and the driver sets none. `k_0170_2000` and `k_0171_2000` pull out past the queue at once and are counted
+    out after 3 to 4 s, 4 m from the standing car; `k_0163_1000` waits, and under 405 all three did.
+  - *The 12 scenes that fail the logged-replay check* (none among 405's): the runs score 0.82 to 0.84 on them against
+    0.92 to 0.95 on the other 429. `593ebf97` starts off the road and is 0 for every run (0.0023 of a score); in
+    `b661da67` the logged car has 0.15 m to the road edge.
 - **The benchmark is not the training distribution:** time step 0.0667 s (training 0.3 s), the probability-weighted
   mean action, nominal reward coefficients at the upper end of their training range, all 70 lane, 50 boundary and 40
   partner slots filled, 9,000 steps. The comfort score falls from 0.99 at 0.3 s to 0.54 to 0.61 at the benchmark's

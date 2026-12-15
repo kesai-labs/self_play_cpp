@@ -305,14 +305,15 @@ settled. The test `test_agents_md_size` fails when this section grows beyond 15,
 logs were in this section: a citation of "AGENTS.md section 12" with a title in quotes or a run, in the code, points
 into `docs/history/` (search the folder for the title).
 
-Running (2026-12-15): AlpaSim's protocol 441 for `k_0170_2000` and `k_0171_2000` (jobs 15433, 15434; `docs/cluster.md` 9.2).
+Running (2026-12-15): nothing.
 
 Open, the newest first:
 
 - **AlpaSim's protocol 441 is the only one since 2026-12-15** (user: "Make it the default now", then 405 removed; section 11):
-  wandb's AlpaSim numbers are 441's from then on, 405's before. `k_0163_1000`: 0.9181 and 6.37 km (job 15432, 35 min on 8
-  GPUs); 170 and 171 run (above). `spc_alpasim` lost 405's teacher too. The user's call: evaluating section 1.2's other runs again (one GPU
-  each, about 2 h 15 min). `eval/README.md`, "AlpaSim's protocol".
+  wandb's AlpaSim numbers are 441's from then on, 405's before: 163 0.9181, 170 0.9488, 171 0.9326 (jobs 15432 to 15434, 35 min
+  each on 8 GPUs; `docs/results.md` 1.2). `spc_alpasim` lost 405's teacher too. The user's call: evaluating section 1.2's other runs again (one GPU
+  each, about 2 h 15 min). `eval/README.md`, "AlpaSim's protocol". Its goals lead no car off the road; what its failures are:
+  `docs/evaluation.md` 8.3.
 - **`k_0170_2000`: today's defaults, `k_0169_2000` with 12 actions and the truncation cap of 30** (user, 2026-12-14; f6bd5a7). Ended and
   evaluated (training 15365, longest6 v2, Town13, AlpaSim 15366 to 15368; Town13 with its new goal settings 15418); the numbers are not yet in
   `docs/results.md`. `README.md`'s numbers follow it. Open from

@@ -409,7 +409,11 @@ protocol 441 (`eval/README.md`, "AlpaSim's protocol"), whose goals are what the 
   `runtime.simulation_config.route_start_offset_m=40`, which the reference's wizard call and the job pass, the first
   lies 800/19 = 42.1 m ahead, so the goals are about 42, 80 and 280 m away and are written into the env at the ego's
   height (`alpasim_goal_write`). A route with fewer than two finite waypoints keeps the goals of the tick before. The
-  goal radius is 2 m (`--goal-radius`), the reference's.
+  goal radius is 2 m (`--goal-radius`), the reference's. Each goal's direction is the step towards it, from the ego or
+  from the goal before (the reference's), and the simulator takes as a goal's lane one within 45 degrees of that
+  direction (`find_goal_lane`): a goal around a corner has no lane, or a neighbouring one, until the ego is about 20 m
+  before the corner, and the lane rows' two goal-distance columns are 0 meanwhile. It costs nothing measurable
+  (`docs/evaluation.md` section 8.3).
 - **The handover:** at a session's first drive the jerk integrator starts from the ego's own motion, not from zero:
   its speed, yaw rate and longitudinal acceleration from parabolas fitted to its poses of the last 0.5 s
   (`alpasim_motion_from_poses`, `alpasim_takeover_state`: the reference's `motion_from_poses` and `takeover_state`),

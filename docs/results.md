@@ -250,9 +250,11 @@ directly with them: `k_0162_1000` has 67.43 with the new ones (job 15126) and 71
   `k_0171_2000` 7.6, 43.5 %, 12.1 (15419; 7.51, 28.5 %, 7.67 without, 15372): over the four +14.4 +- 4.0 points of route completion and +4.7
   +- 1.4 NDS, the DS unchanged (`eval/README.md`, "Goal lanes and turn gates").
 - AlpaSim (official score, 400 scenes: protocol 405, the evaluations' until 2026-12-14; since 2026-12-15 they run protocol
-  441, whose numbers do not belong into this column, and the job no longer has 405, section 8.3; its first run of ours,
-  `k_0163_1000` with the corrected steering, scores 0.9181 with 6.37 km per at-fault incident, job 15432, where this
-  column has 0.9369): the reference's run 86 model (`reference_runs/k_scaled_0086_1000`) 0.7901,
+  441, whose numbers do not belong into this column, and the job no longer has 405, section 8.3. Its first runs of ours,
+  with the corrected steering: `k_0163_1000` 0.9181 with 6.37 km per at-fault incident, `k_0170_2000` 0.9488 with 12.96
+  km, `k_0171_2000` 0.9326 with 8.83 km, jobs 15432 to 15434, where protocol 405 gave them 0.9369, 0.9561 and 0.9422;
+  scene by scene 170 is 0.031 +- 0.013 above 163 and 171 0.016 +- 0.011 below 170): the reference's run 86
+  model (`reference_runs/k_scaled_0086_1000`) 0.7901,
   with the reference's pipeline (the user's job 6823) and with `spc_alpasim`; since 2026-11-29 in every evaluation
   suite (user). Job 10770's run 0.7427 (5.83 km per at-fault incident, a collision in 11.5 % of the scenes) and
   `k_0105_3000` 0.7498 (5.19 km, 14.0 %), jobs 11980 and 11979 with the tree `carl_gf`'s `spc_alpasim`: the CaRL

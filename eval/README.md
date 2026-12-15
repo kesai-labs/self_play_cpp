@@ -850,7 +850,7 @@ training once it has finished.
   own on one GPU: `RUN_DIR=<run> bash scripts/kesai/submit_eval.sh 7_eval_alpasim.sh -w <node> --gres gpu:1 --mem 100G
   --cpus-per-task 48`; one GPU runs the 441 scenes about as fast as two, in about 2 h 15 min (a 2-GPU job held 30 GB of
   its 200 GB itself, the rest was page cache). The suite's job and a training's own evaluations take the whole 8-GPU
-  node, where protocol 441 first ran in job 15432 (2026-12-15, `k_0163_1000`: 35 min, no scene failed).
+  node, where protocol 441 first ran in job 15432 (2026-12-15, `k_0163_1000`: 35 min, all scenes driven to their end).
 - **AlpaSim without its renderer** (`RENDERER`, `scripts/slurm/eval_alpasim.sh`). Commit 8088a43 (2026-12-04) made
   0 the default, to make the evaluation faster (the user, 2026-12-06: "the removing cameras was a change to speed up
   eval"): the teacher never looks at the cameras, so the job skips AlpaSim's NRE renderer

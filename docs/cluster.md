@@ -263,8 +263,8 @@ approval of exactly this:
   and `k_0171_2000` with the clone's defaults (protocol 441 with the corrected steering), reporting: `EVALUATIONS=7_eval_alpasim.sh`
   of `submit_run_evals.sh`, a whole 8-GPU node each in `dev`, not on `rtx-03` and not on `rtx-07`, where another user's `low` job had
   run for 7 h 45 min (every GPU was taken; the `low` job on `rtx-04` had run for 2 h). Jobs 15432 (`k_0163_1000`, started on
-  `rtx-04` at 18:20, which requeued that `low` job, and ended after 35 min, reported), 15433 (`k_0170_2000`, on `rtx-04`
-  after it) and 15434 (`k_0171_2000`, waiting for an 8-GPU node);
+  `rtx-04` at 18:20, which requeued that `low` job), 15433 (`k_0170_2000`) and 15434 (`k_0171_2000`), one after the other
+  on `rtx-04`, 35 min each, all reported by 20:05. Used up by them;
 - requests to the wandb server that create or update this trainer's runs in the projects `self_play_cpp` and
   `self_play_cpp_scratch` of the team `bern_jaeger-ke-sai`. No model upload, no deletion, no other project.
 
