@@ -408,9 +408,10 @@ code path.
   reference's own AlpaSim evaluation drove with (job 10994 of `spc_alpasim` reproduced job 6823's score and every
   scene's discrete metrics, `eval/README.md`). The goals come from the scene's bin: `gt_time:5`, the evaluation's,
   puts one every 5 s of the logged drive. The jerk integrator starts from zero at the handover. This is the evaluation
-  job's protocol 405, whose scores `docs/results.md` section 1.2 lists.
+  job's protocol 405, the default until 2026-12-15, whose scores `docs/results.md` section 1.2 lists.
 - **`alpasim_route`: that `main` at `2469b83`** (merged 2026-11-27), ported on 2026-12-04 because the released
-  opengigaflow v1.0.0 weights were evaluated with it (the job's protocol 441, `eval/README.md`). Every tick the
+  opengigaflow v1.0.0 weights were evaluated with it (the job's protocol 441, the default since 2026-12-15 because
+  its goals are what the AlpaSim challenge allows, `eval/README.md`). Every tick the
   teacher takes three goals from the route AlpaSim sends with the drive request (`AlpasimRouteGoals`, the reference's
   `RouteGoals`): the route's first finite waypoint, its last, and a third 200 m beyond the last on the line through
   both. AlpaSim sends 20 waypoints up to 80 m ahead; with `runtime.simulation_config.route_start_offset_m=40`, which

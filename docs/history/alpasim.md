@@ -8,6 +8,20 @@ says which file holds it. "Section 12", "this section",
 "above" and "below" that point beyond an item mean the other files of this folder, which its `README.md` lists in
 the order they had. Add to the log as the work goes on.
 
+- **Protocol 441 the default** (2026-12-15). The colleague who distills our teachers wrote that the shared
+  benchmarking repository does not reach our AlpaSim numbers, and that our teacher gets the logged drive's poses every
+  5 s as goals, more than the AlpaSim challenge allows. The colleague's numbers of `k_0163_1000`: 93.69 with our
+  settings (our 0.9369, protocol 405 with the corrected steering), 91.81 with all 441 maps and the challenge's goals
+  (13.57 against 6.37 km per at-fault incident), and 7.28 km on the 405 maps with the challenge's goals. The user
+  asked "so our protocol 441 is not the default?" and, told it was not, "Make it the default now". Changed: `PROTOCOL`
+  441 in `eval_alpasim.sh` and
+  `7_eval_alpasim.sh`, the corrected steering on for both protocols in the site script, the wandb report taking
+  `alpasim_p441_corrected_*` alone, their tests, the docs. A protocol-405 folder keeps its name without the protocol's
+  tag. Read on the cluster the same day, the scores of the released weights' runs of 2026-12-04 (below), which nobody
+  had recorded: seed 1000 0.8628 (9.71 km per at-fault incident, job 13103), seed 2000 0.8406 (10.65 km, job 13102),
+  seed 3000 0.8232 (6.18 km, job 13104), all 441 scenes, none failed; those of seeds 2000 and 3000 are that
+  evaluation's own numbers to the digit.
+
 - **Model 148 as a PyTorch teacher** (user, 2026-12-08: a writeup for the agents of the colleague who distills it in alpasim-training;
   https://claude.ai/artifact/NaXna1QLapYtNaH7ftJjdC, private until the user shares it). It has the network, the filter for our extra
   `env` settings and the corrected steering, for their teacher and their student. *Checked* (`experiments/scratch/pytorch_teacher_148/`,

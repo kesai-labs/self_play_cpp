@@ -126,7 +126,7 @@ def add_all_results(site):
         "town13_val": add_result(site, "carla_town13_val_20261209_120000_7001", "results.csv", WHOLE_BENCHMARK),
         "town13_1_0": add_result(site, "carla_town13_1_0_20261214_120000_7002", "results.csv", WHOLE_BENCHMARK),
         "selfplay": add_result(site, "selfplay_cpp_run/20261122_021500", "evaluation_summary.json"),
-        "alpasim": add_result(site, "alpasim_corrected_20261122_030000_6829", "results.txt", "checkpoint x\nscenes 405\nn_scenes 0\n"),
+        "alpasim": add_result(site, "alpasim_p441_corrected_20261122_030000_6829", "results.txt", "checkpoint x\nscenes 441\nn_scenes 0\n"),
     }  # fmt: skip
 
 
@@ -189,7 +189,7 @@ def test_every_finished_evaluation_is_reported_once(site):
         f"{report} town13_val {results['town13_val']} --run-dir {run_dir} {project} --expected-episode-count 60 | {environment}",
         f"{report} town13_1_0 {results['town13_1_0']} --run-dir {run_dir} {project} --expected-episode-count 60 | {environment}",
         f"{report} selfplay {results['selfplay']} --run-dir {run_dir} {project} | {environment}",
-        f"{report} alpasim {results['alpasim']} --run-dir {run_dir} {project} --expected-episode-count 405 | {environment}",
+        f"{report} alpasim {results['alpasim']} --run-dir {run_dir} {project} --expected-episode-count 441 | {environment}",
     ]  # fmt: skip
     # (no Python ran: its stand-in would have left a line)
     for result_file in results.values():
@@ -494,12 +494,14 @@ def test_a_named_program_that_is_no_program_is_an_error(site):
 
 def test_an_alpasim_subset_or_an_ablation_is_not_reported(site):
     """Only a complete AlpaSim evaluation with our settings is reported: a run of N_SCENES scenes (n_scenes in
-    run_info.txt) is left out; one without the corrected steering (alpasim_2..., a run's number until 2026-12-08) or with
-    another setting changed (alpasim_r6_...) is not the evaluation's result."""
-    subset = add_result(site, "alpasim_corrected_20261122_030000_6829", "results.txt", "scenes 2\nn_scenes 2\n")
-    for other in ("alpasim_20261123_030000_6830", "alpasim_r6_20261123_030000_6831", "alpasim_r6_corrected_20261123_030000_6832",
-                  "alpasim_corrected_headless_20261123_030000_6833", "alpasim_p441_corrected_20261123_030000_6834"):
-        add_result(site, other, "results.txt", "scenes 405\nn_scenes 0\n")
+    run_info.txt) is left out; one without the corrected steering (alpasim_p441_2...), with another setting changed
+    (alpasim_p441_r6_...) or of protocol 405 (alpasim_corrected_..., a run's number until 2026-12-14, and alpasim_2...,
+    until 2026-12-08) is not the evaluation's result."""
+    subset = add_result(site, "alpasim_p441_corrected_20261122_030000_6829", "results.txt", "scenes 2\nn_scenes 2\n")
+    for other, scenes in (("alpasim_p441_20261123_030000_6830", 441), ("alpasim_p441_r6_corrected_20261123_030000_6831", 441),
+                          ("alpasim_p441_corrected_headless_20261123_030000_6832", 441),
+                          ("alpasim_corrected_20261123_030000_6833", 400), ("alpasim_20261123_030000_6834", 400)):
+        add_result(site, other, "results.txt", f"scenes {scenes}\nn_scenes 0\n")
     result = run_report(site, arguments=["alpasim"])
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls(site) == []
@@ -547,8 +549,9 @@ def test_a_named_folder_is_reported_whatever_else_lies_in_eval(site):
         ("town13_val=../../another_run/eval/carla_town13_val_brake7_20261214_090000_16000", "is not a result of town13_val"),
         ("town13_val=", "is not a result of town13_val"),
         ("nuplan_nonreactive=nuplan_val14_nonreactive_margin0.2_20261214_100000_16002", "is not a result of nuplan_nonreactive"),
-        ("alpasim=alpasim_r6_corrected_20261214_100000_16003", "is not a result of alpasim"),
-        ("alpasim=alpasim_corrected_20261214_110000_16004", "is a subset of the scenes"),
+        ("alpasim=alpasim_p441_r6_corrected_20261214_100000_16003", "is not a result of alpasim"),
+        ("alpasim=alpasim_corrected_20261214_100000_16006", "is not a result of alpasim"),  # protocol 405's
+        ("alpasim=alpasim_p441_corrected_20261214_110000_16004", "is a subset of the scenes"),
         ("selfplay=selfplay_fast_cpp_run/20261214-100000", "is not a result of selfplay"),
     ],
 )  # fmt: skip
@@ -563,8 +566,9 @@ def test_a_named_folder_that_cannot_be_reported_ends_the_call(site, named, messa
     (another_run / "results.csv").write_text("a result\n")
     (another_run / "run_info.txt").write_text(WHOLE_BENCHMARK)
     add_result(site, "nuplan_val14_nonreactive_margin0.2_20261214_100000_16002", "overview.csv")
-    add_result(site, "alpasim_r6_corrected_20261214_100000_16003", "results.txt", "scenes 405\nn_scenes 0\n")
-    add_result(site, "alpasim_corrected_20261214_110000_16004", "results.txt", "scenes 2\nn_scenes 2\n")
+    add_result(site, "alpasim_p441_r6_corrected_20261214_100000_16003", "results.txt", "scenes 441\nn_scenes 0\n")
+    add_result(site, "alpasim_corrected_20261214_100000_16006", "results.txt", "scenes 400\nn_scenes 0\n")
+    add_result(site, "alpasim_p441_corrected_20261214_110000_16004", "results.txt", "scenes 2\nn_scenes 2\n")
     add_result(site, "selfplay_fast_cpp_run/20261214-100000", "evaluation_summary.json")
     add_result(site, "nuplan_val14_20261214_090000_16005", "overview.csv")
     result = run_report(site, arguments=["nuplan_reactive", named])

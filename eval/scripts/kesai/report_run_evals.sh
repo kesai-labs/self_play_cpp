@@ -73,7 +73,9 @@ fi
 
 # The evaluations in the order they are reported, the names of their result folders in $RUN_DIR/eval, and where the result
 # file can lie in one. A nuPlan or AlpaSim folder with a tag is an ablation and not the evaluation's result; of AlpaSim the
-# result is the one with the corrected steering (user, 2026-12-08: "The alpasim score in our evals should include it").
+# result is protocol 441's (user, 2026-12-15: "Make it the default now") with the corrected steering (user, 2026-12-08: "The
+# alpasim score in our evals should include it"). Until 2026-12-14 it was protocol 405's, alpasim_corrected_<date>_<job>,
+# which is not reported any more: the two protocols' scores do not compare.
 # The CARLA jobs also tag what a standard evaluation tells the policy of its car (_brake7_steer0.83_lateral7), so there
 # the name alone does not tell an ablation.
 EVALUATIONS="nuplan_reactive nuplan_nonreactive longest6_v2 longest6_v1 town13_val town13_1_0 selfplay alpasim"
@@ -81,7 +83,7 @@ declare -A FOLDER_NAMES=(
     [nuplan_reactive]='nuplan_val14_[0-9]*' [nuplan_nonreactive]='nuplan_val14_nonreactive_[0-9]*'
     [longest6_v2]='carla_longest6_v2_*' [longest6_v1]='carla_longest6_v1_*' [town13_val]='carla_town13_val_*'
     [town13_1_0]='carla_town13_1_0_*'
-    [selfplay]="selfplay_$(basename "$RUN_DIR")/*" [alpasim]='alpasim_corrected_2[0-9]*'
+    [selfplay]="selfplay_$(basename "$RUN_DIR")/*" [alpasim]='alpasim_p441_corrected_2[0-9]*'
 )
 declare -A RESULT_FILES=(
     [nuplan_reactive]=overview.csv [nuplan_nonreactive]=overview.csv [longest6_v2]="results.csv aggregate/results.csv"

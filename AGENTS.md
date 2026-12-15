@@ -305,10 +305,15 @@ settled. The test `test_agents_md_size` fails when this section grows beyond 15,
 logs were in this section: a citation of "AGENTS.md section 12" with a title in quotes or a run, in the code, points
 into `docs/history/` (search the folder for the title).
 
-Running (2026-12-15): Town 13 1.0 for `k_0170_2000` (job 15429) and `k_0163_1000` (job 15430); `docs/cluster.md` section 9.2.
+Running (2026-12-15): nothing.
 
 Open, the newest first:
 
+- **AlpaSim's protocol 441 is the default since 2026-12-15** (user: "Make it the default now"; section 11): the challenge's
+  scenes and goals, with the corrected steering; wandb's AlpaSim numbers are 441's from then on, 405's before. No run of ours has
+  a 441 number yet: evaluating section 1.2's runs again (one GPU each, about 2 h 15 min) is the user's call. 441 has never run on
+  the 8-GPU topology that a training's own evaluations use. The cluster's clone has it once the user commits and pulls.
+  `eval/README.md`, "AlpaSim's two protocols".
 - **`k_0170_2000`: today's defaults, `k_0169_2000` with 12 actions and the truncation cap of 30** (user, 2026-12-14; f6bd5a7). Ended and
   evaluated (training 15365, longest6 v2, Town13, AlpaSim 15366 to 15368; Town13 with its new goal settings 15418); the numbers are not yet in
   `docs/results.md`. `README.md`'s numbers follow it. Open from
@@ -318,8 +323,8 @@ Open, the newest first:
   (training 15370, longest6 v2, Town13, AlpaSim 15371 to 15373, longest6 v2 told 4.2 m/s² 15374; Town13 with the new goal settings 15419); the
   numbers are not yet in `docs/results.md`. It was to launch harder where it is told more than 3 m/s² and score as `k_0170_2000` elsewhere.
   `docs/history/launch_accel.md`, the last section.
-- **Town 13 1.0** (CARLA 1.0; user, 2026-12-14): the whole benchmark ran on the cluster for `k_0169_2000` (job 15417: 49.6 %, NDS 10.76)
-  and runs for `k_0170_2000` and `k_0163_1000` (15429, 15430). `eval/README.md`, "Town 13 1.0".
+- **Town 13 1.0** (CARLA 1.0; user, 2026-12-14): the whole benchmark ran on the cluster for `k_0169_2000` (job 15417: 49.6 %, NDS 10.76),
+  `k_0170_2000` (15429: 52.2 %, NDS 14.71) and `k_0163_1000` (15430: 67.9 %, NDS 17.04). `eval/README.md`, "Town 13 1.0".
 - **Remove `env.swerve_jerk_mps3` (16-action swerve classes) once existing policies no longer need loading** (user, 2026-12-14:
   "Ok revert to the original action space. I guess only by default for now to not brake existing policies but make a note that we
   remove this feature in the future."). Default reverted to `null` (12 actions); option kept temporarily for `k_0167_1000`–`k_0169_2000`.
@@ -379,8 +384,8 @@ Open, the newest first:
   `k_0128_1000` (59 GB). The list with its conditions: `docs/history/highway_130.md`, "Proposed to delete, not
   approved".
 - **Model 148 as a PyTorch teacher** (user, 2026-12-08): the writeup for the colleague's agents is done and checked
-  (`experiments/scratch/pytorch_teacher_148/`). Not run: AlpaSim itself with their goals (`PROTOCOL=441
-  CORRECT_COMMANDS=1`, one GPU, about 2 h 15 min), the user's call. `docs/history/alpasim.md`.
+  (`experiments/scratch/pytorch_teacher_148/`). Not run: `k_0148_1000` in AlpaSim itself with their goals (protocol 441, the
+  default since 2026-12-15; one GPU, about 2 h 15 min), the user's call. `docs/history/alpasim.md`.
 - **Log-replay training** is in the defaults since 2026-12-07 (sections 4.2 and 4.3; results in section 1.2, decisions
   in section 11). Its log, `docs/history/log_replay.md`, records calls left to the user with nothing changed (search
   it for "the user's call" and "Not done") and what is not measured: self-play's SPS with the option off since the
@@ -390,11 +395,6 @@ Open, the newest first:
   cluster's `experiments/k_0122_3000` holds its `config.yaml`, `config_full.yaml` and `metrics.jsonl` (copied on
   2026-12-07 for a wandb upload from there, which then ran on the dev PC); the suite
   (`eval/scripts/kesai/submit_run_evals.sh`) needs `final_model.safetensors` (16 MB) there too.
-- **AlpaSim of the released weights** (opengigaflow v1.0.0, seeds 1000, 2000 and 3000; user, 2026-12-04, to compare
-  with the numbers of their own evaluation: 84.06 for seed 2000 and 82.32 for seed 3000). The code is committed. The
-  three runs on all 441 scenes (jobs 13102 to 13104) have their results in each run's
-  `eval/alpasim_p441_<date>_<job>/`. Open: nobody has recorded their scores yet; read them there and put them into
-  section 8.3 beside the numbers to compare with. `docs/history/alpasim.md`.
 - **What holds the rollout at 1.30 s is not measured** (`k_0121_1000`, commit 2de5c1b; section 1.1). It stands 0.13 to
   0.14 s above the simulator's ceiling, and neither that ceiling nor the GPU's floor (section 5) explains it. A 2-rank
   stage profile of the rollout, or the half-scale copy with `runtime.collector_gpu_slots` varied, would tell. The runs

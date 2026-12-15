@@ -16,8 +16,9 @@
 # driver on localhost, the run's network on the CPU driving the ego in a shadow env of each scene's bin (the port of
 # alpasim-training's teacher, bit for bit: tests/cosim/test_alpasim_driver), submits the scenes in batches and has
 # AlpaSim's own aggregation score them, as alpasim-training's closed_loop_evaluation.py did.
-# Two protocols (PROTOCOL): 405, this repository's evaluations since 2026-11-24 (the default: section 1.2's numbers),
-# and 441, the one the released opengigaflow v1.0.0 weights were evaluated with (2026-12-04).
+# Two protocols (PROTOCOL): 441, the AlpaSim challenge's validation split, which the released opengigaflow v1.0.0
+# weights were evaluated with (2026-12-04; the default since 2026-12-15), and 405, this repository's evaluations from
+# 2026-11-24 to 2026-12-14 (section 1.2's numbers).
 # Results in $RUN_DIR/eval/alpasim<tags>_<date>_<job>: results.txt (the official score, AlpaSim's distance between
 # incidents, every metric's mean), run_info.txt, obs_html/ (replay pages), details/ (logs, per-scene scores and
 # metrics, after scripts/eval/tidy_alpasim_run.py).
@@ -26,15 +27,17 @@
 #   RUN_DIR                the training run (final_model.safetensors, config.yaml, config_full.yaml); required
 #   ALPASIM_ROOT           AlpaSim's checkout (the fork with the actor states and the direct control), its .venv
 #                          synced; only read
-#   PROTOCOL (405)         which evaluation; it sets the defaults of SCENE_LIST, SCENE_CHECKS and GOAL_MODE, and BINS
+#   PROTOCOL (441)         which evaluation; it sets the defaults of SCENE_LIST, SCENE_CHECKS and GOAL_MODE, and BINS
 #                          and USDZ_DIR must hold its scenes:
 #                          405  the held-out scenes of $PD/cosim/alpasim_eval_405.txt that passed the conversion
 #                               checks (400 with the eval405_130kmh_ndshoulders bins), the teacher of alpasim-training
-#                               3b8a0b0 with goals every 5 s of the logged drive (GOAL_MODE gt_time:5)
+#                               3b8a0b0 with goals every 5 s of the logged drive (GOAL_MODE gt_time:5); results in
+#                               alpasim_<date>_<job>. The default until 2026-12-15
 #                          441  every scene of $PD/cosim/alpasim_eval_441.txt (the AlpaSim challenge's validation
 #                               split nurec_curated_val), the teacher of alpasim-training 2469b83, which takes its
 #                               goals from AlpaSim's route (GOAL_MODE alpasim_route), the bins built with stop marks
-#                               (bins_2202_130kmh_ndshoulders_stopmark); results in alpasim_p441_<date>_<job>
+#                               (bins_2202_130kmh_ndshoulders_stopmark); results in alpasim_p441_<date>_<job>. The
+#                               default since 2026-12-15
 #   BINS                   the scenes' converted bins and scene_manifest.jsonl (alpasim-training's converter); read
 #   USDZ_DIR               the NuRec scenes; read
 #   USDZ_LINKS (refuse)    refuse: the scenes must be real files (a link dangles inside the renderer's container,
@@ -97,7 +100,7 @@ unset SLURM_ARRAY_TASK_COUNT SLURM_ARRAY_TASK_ID SLURM_ARRAY_TASK_MIN SLURM_ARRA
 RUN_DIR=${RUN_DIR:?set RUN_DIR to the run directory}
 case "$RUN_DIR" in /*) ;; *) RUN_DIR=$PD/$RUN_DIR ;; esac
 ALPASIM_ROOT=${ALPASIM_ROOT:-/path/to/alpasim}
-PROTOCOL=${PROTOCOL:-405}
+PROTOCOL=${PROTOCOL:-441}
 case "$PROTOCOL" in
     405) PROTOCOL_LIST=$PD/cosim/alpasim_eval_405.txt; PROTOCOL_CHECKS=require; PROTOCOL_GOAL_MODE=gt_time:5
          PROTOCOL_BINS=/path/to/nurec/bins/eval405_130kmh_ndshoulders ;;
@@ -239,7 +242,8 @@ fi
 echo "Evaluating checkpoint: $CKPT"
 
 # results in the model's own eval folder, alpasim_<date>_<job> plus a tag for every setting that differs from the
-# above: the protocol (the default one has none), then what differs from the protocol's
+# above: the protocol (405 has none, as while it was the default, so that a folder's name keeps saying what it holds;
+# 441's is _p441), then what differs from the protocol's
 FOLDER_TAG=$([ "$PROTOCOL" = 405 ] || echo "_p$PROTOCOL")
 FOLDER_TAG=$FOLDER_TAG$([ "$GOAL_MODE" = "$PROTOCOL_GOAL_MODE" ] || echo "_${GOAL_MODE//:/}")$([ "$GOAL_RADIUS_M" = "2" ] || echo "_r$GOAL_RADIUS_M")
 FOLDER_TAG=$FOLDER_TAG$([ "$VRU_SIZE_PAD_M" = "0.8" ] || echo "_vrupad$VRU_SIZE_PAD_M")$([ "$PARTNER_SPLIT_LENGTH_M" = "7" ] || echo "_split$PARTNER_SPLIT_LENGTH_M")

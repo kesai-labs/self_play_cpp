@@ -10,10 +10,11 @@ the run's folder as its log folder), runs from AlpaSim's checkout without venv v
 spc_alpasim gets the runtime's port and the evaluation's settings; nothing outside the run changes (AlpaSim's
 checkout, the bins, scenes and images); a missing image, scenes given as links, FUSE tools that the wizard would
 download again, a wizard that dies before its runtime is up and an unknown container runtime stop the job before
-spc_alpasim evaluates. The two protocols: 405 (the default: the checked scenes of its list, the teacher with goals
-every 5 s, an untagged result folder, which is the one a run's wandb number is read from) and 441 (every scene of its
-list, the route teacher with AlpaSim's route from 40 m ahead, a folder tagged _p441), the tags of settings that differ
-from the protocol's, and scenes given as links where the site mounts their targets (USDZ_LINKS=mounted). And
+spc_alpasim evaluates. The two protocols: 441 (the default since 2026-12-15: every scene of its list, the route teacher
+with AlpaSim's route from 40 m ahead, a folder tagged _p441, which with the corrected steering is the one a run's wandb
+number is read from) and 405 (the default until then: the checked scenes of its list, the teacher with goals every 5 s,
+an untagged result folder), the tags of settings that differ from the protocol's, and scenes given as links where the
+site mounts their targets (USDZ_LINKS=mounted). And
 scripts/eval/alpasim_fuse_tools_ready.py, the job's fuse check, with the wizard's own code where an AlpaSim checkout
 is at hand, and scripts/eval/alpasim_port_window.py, the job's ports, against a port held on another address (job
 13016).
@@ -244,7 +245,7 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
         assert expected in arguments, expected
     assert not any(argument.startswith("runtime.endpoints.renderer.skip") for argument in arguments)
     assert not any(argument.startswith("wizard.fuse_dir=") for argument in arguments)  # pyxis: no fuse tools
-    assert not any("route_start_offset_m" in argument for argument in arguments)  # AlpaSim's default: from the ego on
+    assert ROUTE_OFFSET in arguments  # protocol 441, the default: the route teacher's route from 40 m ahead
     code, base, _ = port_window(7777)  # the job's SLURM_JOB_ID
     assert code == 0 and f"wizard.baseport={base}" in arguments
     environment = job["wizard_record"].with_name("wizard_args.txt.env").read_text().splitlines()
@@ -255,7 +256,7 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     calls = program_calls(job)
     assert [call[0] for call in calls] == ["select", "cameras", "evaluate"]
     assert calls[0] == ["select", "--bins", str(job["shared"] / "bins"), "--scene-list", str(job["scene_list"]),
-                        "--n-scenes", "0", "--checks", "require"]
+                        "--n-scenes", "0", "--checks", "ignore"]
     assert calls[1] == ["cameras", "--out", f"{wiz}/configs/cameras/student.yaml", "--width", "640", "--height", "360",
                         "--render-video", "0"]
     evaluate = calls[2]
@@ -265,7 +266,7 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     assert options["--run-dir"] == str(out / "alpagym") and options["--wizard-dir"] == str(wiz)
     assert options["--scene-file"] == str(out / "scenes.txt")
     assert (options["--parallel"], options["--init-step"], options["--goal-mode"], options["--goal-radius"]) == (
-        "4", "17", "gt_time:5", "2")
+        "4", "17", "alpasim_route", "2")
     assert (options["--vru-size-pad-m"], options["--partner-split-length-m"]) == ("0.8", "7")
     assert options["--aggregation-python"] == str(alpasim / ".venv" / "bin" / "python")
     assert options["--results"] == str(out / "results.txt") and options["--shut-down-runtime"] == "1"
@@ -273,7 +274,7 @@ def test_the_wizard_and_spc_alpasim_get_the_evaluations_settings(job):
     assert (out / "results.txt").read_text().startswith("official_score 0.5000  scenes 2  failed 0")
     run_info = (out / "run_info.txt").read_text().splitlines()
     assert "scenes 2" in run_info and "n_scenes 0" in run_info and "renderer 1" in run_info
-    for line in ("protocol 405", f"bins {job['shared'] / 'bins'}", f"scene_list {job['scene_list']}", "scene_checks require"):
+    for line in ("protocol 441", f"bins {job['shared'] / 'bins'}", f"scene_list {job['scene_list']}", "scene_checks ignore"):
         assert line in run_info, line
     assert (out / "scenes.txt").read_text().split() == list(SCENES)
     for name, before in untouched.items():
@@ -294,7 +295,7 @@ def test_without_the_renderer_the_rollouts_are_headless_in_a_tagged_folder(job):
     result = run_job(job, RENDERER="0")
     assert result.returncode == 0, result.stdout + result.stderr
     out = output_folder(job)
-    assert out.name.startswith("alpasim_headless_2"), out.name
+    assert out.name.startswith("alpasim_p441_headless_2"), out.name
     wiz = out / "alpagym" / "alpasim" / "wizard_0"
     arguments = job["wizard_record"].read_text().splitlines()
     for expected in ("runtime.endpoints.renderer.skip=true", "services.physics.replicas_per_container=4",
@@ -309,19 +310,19 @@ def test_without_the_renderer_the_rollouts_are_headless_in_a_tagged_folder(job):
 
 @pytest.mark.parametrize(
     ("protocol", "checks", "goal_mode", "folder"),
-    [(None, "require", "gt_time:5", "alpasim_2"), ("405", "require", "gt_time:5", "alpasim_2"),
-     ("441", "ignore", "alpasim_route", "alpasim_p441_2")],
+    [(None, "ignore", "alpasim_route", "alpasim_p441_2"), ("441", "ignore", "alpasim_route", "alpasim_p441_2"),
+     ("405", "require", "gt_time:5", "alpasim_2")],
 )
 def test_a_protocol_sets_the_scenes_the_checks_the_teacher_and_the_folder(job, protocol, checks, goal_mode, folder):
-    """Without SCENE_LIST, SCENE_CHECKS and GOAL_MODE the protocol decides: 405 (also without PROTOCOL) is this
-    repository's evaluation, whose folder has no tag but that of the corrected steering, which our site script switches on
-    (scripts/kesai/report_run_evals.sh reads a run's wandb number from an alpasim_corrected_<date> alone); 441 is the
-    released weights' evaluation."""
+    """Without SCENE_LIST, SCENE_CHECKS and GOAL_MODE the protocol decides: 441 (also without PROTOCOL, since
+    2026-12-15) is this repository's evaluation, whose folder has the protocol's tag and that of the corrected steering,
+    which our site script switches on (scripts/kesai/report_run_evals.sh reads a run's wandb number from an
+    alpasim_p441_corrected_<date> alone); 405, the evaluation until then, has no tag of its own."""
     result = run_job(job, PROTOCOL=protocol, SCENE_LIST=None)
     assert result.returncode == 0, result.stdout + result.stderr
     out = output_folder(job)
     assert out.name.startswith(folder), out.name
-    scene_list = job["root"] / "cosim" / PROTOCOL_LISTS[protocol or "405"]
+    scene_list = job["root"] / "cosim" / PROTOCOL_LISTS[protocol or "441"]
     calls = program_calls(job)
     assert calls[0] == ["select", "--bins", str(job["shared"] / "bins"), "--scene-list", str(scene_list),
                         "--n-scenes", "0", "--checks", checks]
@@ -331,7 +332,7 @@ def test_a_protocol_sets_the_scenes_the_checks_the_teacher_and_the_folder(job, p
     assert (ROUTE_OFFSET in arguments) == (goal_mode == "alpasim_route")
     assert "runtime.simulation_config.skip_driver_during_force_gt=true" in arguments
     run_info = (out / "run_info.txt").read_text().splitlines()
-    for line in (f"protocol {protocol or '405'}", f"scene_list {scene_list}", f"scene_checks {checks}"):
+    for line in (f"protocol {protocol or '441'}", f"scene_list {scene_list}", f"scene_checks {checks}"):
         assert line in run_info, line
     assert any(line.endswith(f"goal_mode {goal_mode} goal_radius_m 2") for line in run_info)
 
@@ -351,23 +352,24 @@ def test_the_protocols_lists_are_the_evaluations_scenes():
 @pytest.mark.parametrize(
     ("settings", "folder", "route_offset"),
     [
-        ({"GOAL_MODE": "alpasim_route"}, "alpasim_alpasim_route_2", True),  # the route teacher on protocol 405's scenes
-        ({"PROTOCOL": "441", "GOAL_MODE": "gt_time:5"}, "alpasim_p441_gt_time5_2", False),
-        ({"PROTOCOL": "441", "GOAL_RADIUS_M": "6", "VRU_SIZE_PAD_M": "0"}, "alpasim_p441_r6_vrupad0_2", True),
-        ({"GOAL_MODE": "gt", "PARTNER_SPLIT_LENGTH_M": "0"}, "alpasim_gt_split0_2", False),
-        ({"CORRECT_COMMANDS": "1"}, "alpasim_corrected_2", False),
+        ({"PROTOCOL": "405", "GOAL_MODE": "alpasim_route"}, "alpasim_alpasim_route_2", True),  # on protocol 405's scenes
+        ({"GOAL_MODE": "gt_time:5"}, "alpasim_p441_gt_time5_2", False),  # the time goals on protocol 441's scenes
+        ({"GOAL_RADIUS_M": "6", "VRU_SIZE_PAD_M": "0"}, "alpasim_p441_r6_vrupad0_2", True),
+        ({"PROTOCOL": "405", "GOAL_MODE": "gt", "PARTNER_SPLIT_LENGTH_M": "0"}, "alpasim_gt_split0_2", False),
+        ({"CORRECT_COMMANDS": "1"}, "alpasim_p441_corrected_2", True),
+        ({"PROTOCOL": "405", "CORRECT_COMMANDS": "1"}, "alpasim_corrected_2", False),
     ],
 )
 def test_a_setting_that_differs_from_the_protocols_tags_the_folder(job, settings, folder, route_offset):
-    """A tagged folder is never the one a run's wandb number is read from; AlpaSim sends its route from 40 m ahead
-    for the route teacher, whatever the protocol."""
+    """Of these folders only alpasim_p441_corrected_<date> (our site script's default) is one a run's wandb number is read
+    from; AlpaSim sends its route from 40 m ahead for the route teacher, whatever the protocol."""
     result = run_job(job, **settings)
     assert result.returncode == 0, result.stdout + result.stderr
     assert output_folder(job).name.startswith(folder), output_folder(job).name
     assert (ROUTE_OFFSET in job["wizard_record"].read_text().splitlines()) == route_offset
     evaluate = program_calls(job)[2]
     options = dict(zip(evaluate[1::2], evaluate[2::2]))
-    assert options["--goal-mode"] == settings.get("GOAL_MODE", "alpasim_route" if settings.get("PROTOCOL") == "441" else "gt_time:5")
+    assert options["--goal-mode"] == settings.get("GOAL_MODE", "gt_time:5" if settings.get("PROTOCOL") == "405" else "alpasim_route")
     assert options["--goal-radius"] == settings.get("GOAL_RADIUS_M", "2")
     assert options["--correct-commands"] == settings.get("CORRECT_COMMANDS", "0")
 
@@ -411,7 +413,7 @@ def test_enroot_mounts_the_renderers_rc_local_read_only_and_names_the_fuse_tools
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = job["wizard_record"].read_text().splitlines()
     out = output_folder(job)
-    assert out.name.startswith("alpasim_2"), out.name
+    assert out.name.startswith("alpasim_p441_2"), out.name
     assert "wizard.run_method=SLURM_ENROOT" in arguments and f"wizard.fuse_dir={job['fuse']}" in arguments
     renderer = next(argument for argument in arguments if argument.startswith("services.renderer.volumes="))
     assert renderer.endswith(f',"{out}/nre_rc.local:/etc/rc.local:ro"]')

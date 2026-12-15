@@ -442,7 +442,8 @@ What is left under `experiments/` there:
   `reference_runs/opengigaflow_v_1_0_0_seed_2000` and `..._seed_3000` (2026-12-04): the release's other two seeds
   (the reference's `k_scaled_0085_2000` and `_3000`, the same `final_model.pt` files), set up the same way.
 - `alpasim_eval441/` (2026-12-04): the scenes of AlpaSim's protocol 441, `bins/` (real copies, 644 MB) and `usdz/`
-  (links into `/cephfs/data/nurec/sample_set`), with `SOURCE.txt` (`eval/README.md`, "AlpaSim's two protocols").
+  (links into `/cephfs/data/nurec/sample_set`), with `SOURCE.txt` (`eval/README.md`, "AlpaSim's two protocols"). Every
+  AlpaSim evaluation reads them since 2026-12-15, when protocol 441 became the default.
 - The runs of the tuned kernels (2026-12-02 and 03, sections 1.6 and 12), which came after that clean-up:
   `k_0120_3000` and `k_0117_3000` (500 and 300 B; their evaluations in `eval/`), `k_0118_3000` and `k_0119_3000`
   (200 and 100 B), each with `final_model.safetensors`, `best_models/`, `models/`, `metrics.jsonl`,

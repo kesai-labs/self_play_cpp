@@ -274,10 +274,18 @@ that number:
   https://github.com/NVlabs/alpasim/tree/e2e_challenge/e2e_challenge/local_evaluation Damiano also changed the eval
   scenes and I want to match him." and "I want to use the same eval settings as him for now also"; asked whether to
   port that evaluation's teacher for it: "Yes". That is the AlpaSim job's `PROTOCOL=441` (`eval/README.md`,
-  "AlpaSim's two protocols"; section 8.3). This file's reading of "for now": the evaluation suite's AlpaSim job and
-  the wandb number stay protocol 405 (the default) until the user says otherwise; making 441 the default is one
-  word in `eval/scripts/slurm/eval_alpasim.sh` and `eval/scripts/kesai/7_eval_alpasim.sh` (`PROTOCOL`), and the
-  runs of section 1.2 would then need evaluating again to compare.
+  "AlpaSim's two protocols"; section 8.3). This file's reading of "for now" was that the evaluation suite's AlpaSim
+  job and the wandb number stay protocol 405 until the user says otherwise; they did on 2026-12-15 (next entry).
+- **AlpaSim's protocol 441 is the default** (2026-12-15). A colleague had found that protocol 405's goals, where the
+  logged drive was every 5 s, tell the policy more than the AlpaSim challenge allows. The user asked "so our protocol 441
+  is not the default?", was told it was not, and answered the question whether to make it so: "Make it the default now".
+  Since then the evaluation suite, a training's own evaluations and wandb's `final_eval/alpasim_score` and
+  `final_eval/alpasim_km_per_at_fault_incident` are protocol 441's with the corrected steering (result folder
+  `alpasim_p441_corrected_<date>_<job>`, which the summary's `final_eval/alpasim_score_source` names); before, they were
+  protocol 405's (`alpasim_corrected_*`), and the two do not compare (section 8.3). This file's reading of what the words
+  left open: the corrected steering stays on in our evaluations (the entry of 2026-12-08), wandb keeps its two keys, as
+  when the corridor verdict changed (above), and the runs evaluated before keep their protocol-405 numbers until they
+  are evaluated again, which is the user's call (section 12).
 - **CaRL's wrong-way and overspeed shares over a fixed 30 m** (2026-11-30), of two proposals (the other: GigaFlow's
   additive overspeed and lane-alignment terms in their place): "Keep CaRL's multiplicative form but count wrong-way and
   overspeed metres against a fixed 30 m instead of the ride's length ... Implement this." (`env.carl_share_length_m`,
@@ -331,8 +339,9 @@ that number:
 - **AlpaSim's corrected steering is off by default and on in our evaluations** (2026-12-08): "Off by default but on in our evals",
   "The alpasim score in our evals should include it"; earlier that day "keep this an option. i want to investigste solutions
   later that dont assume knowledge of the vehicle model". So the driver and the generic job keep `CORRECT_COMMANDS` 0, our site
-  script (`eval/scripts/kesai/7_eval_alpasim.sh`) sets 1 for protocol 405, and a run's AlpaSim number on wandb is an
-  `alpasim_corrected_*`'s. The runs before it have the number without the correction there, 0.016 and 0.019 lower in the two
+  script (`eval/scripts/kesai/7_eval_alpasim.sh`) sets 1 for protocol 405 (since 2026-12-15 for both protocols), and a run's
+  AlpaSim number on wandb is an `alpasim_corrected_*`'s (since 2026-12-15 an `alpasim_p441_corrected_*`'s: the entry on
+  protocol 441 above). The runs before it have the number without the correction there, 0.016 and 0.019 lower in the two
   runs that have both (`k_0129_1000`, `k_0146_1000`).
 - **An evaluation job reports the folder it wrote, and a run's CARLA number on wandb is the whole benchmark's** (2026-12-14, "Ok
   fix it", to the finding that the report took the result folder whose name sorted last and that a one-seed run passed its check,
